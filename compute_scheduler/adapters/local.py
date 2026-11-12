@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import time
 from .container import limits
+from .cpu import sample
 
 
 def parse_nvidia(output):
@@ -32,6 +33,10 @@ def collect(machine):
     quota = limits()
     out['cpu_total'] = min(out['cpu_total'], quota.get('cpu', out['cpu_total']))
     out['memory_free_gib'] = min(out.get('memory_free_gib', 0), quota.get('memory_free_gib', float('inf')))
+    try:
+        out.update(sample(quota=quota.get('cpu')))
+    except (OSError, ValueError, KeyError) as exc:
+        out.update(ok=False, error=f'CPU telemetry unavailable: {exc}')
     if machine['gpus']:
         try:
             proc = subprocess.run(['nvidia-smi', '--query-gpu=index,memory.total,memory.used,utilization.gpu,temperature.gpu',

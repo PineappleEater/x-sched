@@ -39,8 +39,9 @@ Submission snapshots scripts and validates data tags, dependencies, evidence and
 static limits. Placement rechecks policy, fresh telemetry, exact GPU eligibility,
 shared-card resumability, CPU/process counts and physical headroom. GPU usage is
 attributed as `max(reservation, observed)` rather than subtracted twice. Known
-peaks reduce accounting within requested limits. CPU admission uses current load,
-recent launches and hard caps. Failed dependencies remain held until explicit
+peaks reduce accounting within requested limits. CPU admission uses sampled active
+CPU and tagged process time, affinity/cgroup quotas, recent launches and hard caps.
+Legacy adapter snapshots retain conservative load-based admission. Failed dependencies remain held until explicit
 retry; cancellation does not trigger automatic retry. Running inputs never change.
 Shared keeper computes base/excess permissions and yields only owned resumable
 excess jobs when external memory reaches `yield_mem_frac`; base cards are retained.

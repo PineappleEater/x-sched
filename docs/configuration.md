@@ -53,6 +53,14 @@ outputs are accessible on other candidates or no upstream artifact is consumed.
 CPU-only jobs can set `--cpu-max` to borrow idle CPU within policy; GPU jobs use
 fixed CPU. `set-cpu` adjusts accounting, not live process thread settings.
 The base CPU target never overrides external load or the physical CPU limit.
+CPU admission uses active time from two `/proc/stat` readings; I/O wait and guest
+double counting are excluded. Affinity and cgroup CPU quotas bound capacity;
+quota-limited collectors use cgroup usage time instead of host busy time. Owned
+CPU credit requires tagged processes with matching PID/start identity (and the
+same cgroup when quota-limited). Unreadable attribution grants no CPU credit.
+Recent allocations already visible in active time are not charged twice. Legacy
+adapter snapshots without active counters use conservative load-based admission;
+partial or inconsistent active counters reject placement.
 Missing/nonfinite resource telemetry and explicit node memory pressure reject
 placement. Recent starts reserve requested host memory until the policy telemetry
 catch-up horizon; this deliberately favors safety while allocations become visible.

@@ -79,12 +79,15 @@ def accounted(job, p):
 def cpu_capacity(machine, params, snapshot, running, p, now):
     reserved = sum(j['allocated_cpu'] for j in running)
     recent = sum(j['allocated_cpu'] for j in running if now - j.get('started', now) < p['gates']['recent_launch_s'])
-    observed = max(0, snapshot.get('cpu_load', float('inf')))
+    observed = snapshot.get('cpu_busy_cores', snapshot.get('cpu_load', float('inf')))
+    owned = snapshot.get('cpu_owned_cores', reserved)
     total = snapshot.get('cpu_total', 0)
-    outside = max(0, observed - reserved)
+    outside = max(0, observed - owned)
     elastic = min(params['cpu_hard_max'], total - outside - params['cpu_margin'])
-    # Recent requests compensate for lagging load averages. Never exceed the hard ceiling.
-    overcommit = reserved + total - params['cpu_margin'] - observed - recent
+    # Charge only the part of recent launches not yet visible in active CPU time.
+    # Older snapshots use the conservative legacy reservation charge.
+    unseen = max(0, recent - owned) if 'cpu_busy_cores' in snapshot else recent
+    overcommit = reserved + total - params['cpu_margin'] - observed - unseen
     # The base target is never a right to displace external load. Both the
     # elastic target and recent-launch headroom must fit actual capacity.
     return max(0, int(min(params['cpu_hard_max'], elastic, overcommit)))
@@ -99,6 +102,11 @@ def placement(p, job, name, snap, jobs, now=None):
         value = snap.get(key)
         require(type(value) in (int, float) and math.isfinite(value) and value >= 0,
                 'invalid resource telemetry', 'refresh complete finite node telemetry')
+    if 'cpu_busy_cores' in snap or 'cpu_owned_cores' in snap:
+        values = [snap.get(k) for k in ('cpu_busy_cores', 'cpu_owned_cores')]
+        require(all(type(v) in (int, float) and math.isfinite(v) and v >= 0 for v in values)
+                and values[1] <= values[0] <= snap['cpu_total'],
+                'invalid resource telemetry', 'refresh consistent active and owned CPU counters')
     require(not snap.get('mem_low'), 'node memory pressure', 'wait for memory recovery')
     m, par = p['machines'][name], effective(p, name)
     running = [j for j in jobs.values() if j['state'] in ('running', 'placed') and j.get('machine') == name and j['name'] != job['name']]

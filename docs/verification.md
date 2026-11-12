@@ -18,6 +18,7 @@ datasets or write remote deployment configuration.
 | Cooperative zero-exit yield remains incomplete and holds consumers | local CPU race fixture and explicit retry |
 | Explicit cancellation and SSH-input disconnect cleanup | owned PID/start identity and child-process fixtures |
 | Atomic policy, CAS, hard-limit rejection and rollback | injected I/O failure plus concurrent writers |
+| Active CPU time, I/O wait exclusion, quotas and process attribution | counter fixtures, PID reuse/cgroup isolation and live CPU-only collection |
 | Demo HTTP tokens, origin/Host checks and rollback | loopback API integration |
 | Three tabs, language/theme, small viewport and stable overview DOM | headless Chromium integration |
 | Build-free artifacts and packaged agent skill | wheel/sdist build and clean-install smoke |

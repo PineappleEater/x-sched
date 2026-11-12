@@ -35,3 +35,7 @@
 * **Resource telemetry must fail closed.** Missing or nonfinite memory, disk or
   CPU data cannot grant capacity. A node reporting memory pressure must reject
   new placements at both controller and launch guard.
+* **Load averages are not active CPU.** Blocked I/O can make a mostly idle host
+  look overloaded. Use CPU counter deltas, respect affinity/container limits,
+  measure tagged pool processes independently and never credit reused PIDs or
+  another cgroup. Keep unknown attribution conservative and charge unseen starts.
