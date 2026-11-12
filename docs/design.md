@@ -50,6 +50,10 @@ keeper computes base/excess permissions. With known external work present, total
 device memory above `yield_mem_frac` across the configured consecutive samples
 yields the newest resumable excess job first. It waits for fresh telemetry and
 completion of that yield before another signal; base cards are retained.
+Yielded attempts are archived and resumable jobs return to pending; checkpoint
+exit zero cannot release consumers. Invalid deployment policy rejects new work
+while the router remains alive. Swap pressure is considered only under the
+configured physical-RAM trigger, independently of absolute/container RAM floors.
 
 ## HTTP API
 

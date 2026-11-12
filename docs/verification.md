@@ -15,13 +15,16 @@ datasets or write remote deployment configuration.
 | Base/excess permissions, policy yield threshold and unknown ownership | shared keeper fixtures |
 | Fresh same-entrypoint/model probe on slowest candidate | probe rejection/acceptance fixtures |
 | Immutable commands, original-name retry and downstream release | full CPU queue lifecycle |
-| Cooperative zero-exit yield remains incomplete and holds consumers | local CPU race fixture and explicit retry |
+| Cooperative zero-exit yield requeues without releasing consumers | local CPU race, automatic resume and downstream completion |
 | Explicit cancellation and SSH-input disconnect cleanup | owned PID/start identity and child-process fixtures |
 | Atomic policy, CAS, hard-limit rejection and rollback | injected I/O failure plus concurrent writers |
 | Active CPU time, I/O wait exclusion, quotas and process attribution | counter fixtures, PID reuse/cgroup isolation and live CPU-only collection |
 | Sustained CPU underuse, guarded overcommit and telemetry gaps | controlled timestamp/counter admission fixtures |
 | Total-memory yield pressure, sequential release and checkpoint grace | consecutive-sample fixtures, durable marker ordering and noisy CPU checkpoint process |
 | CPU lanes, measured throughput, editable parameters and preset table | pure annotations and desktop/mobile browser controls |
+| Swap check limited to RAM pressure, including disabled branch | below/at/above memory-trigger fixtures |
+| Invalid policy denies admission without losing the daemon | schema failure, guarded node and repaired-policy reload |
+| Preview policy/cache isolation | two app instances with unchanged deployment bytes and no state writes |
 | Demo HTTP tokens, origin/Host checks and rollback | loopback API integration |
 | Three tabs, language/theme, small viewport and stable overview DOM | headless Chromium integration |
 | Build-free artifacts and packaged agent skill | wheel/sdist build and clean-install smoke |

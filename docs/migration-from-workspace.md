@@ -46,5 +46,5 @@ local research/data/budget instructions. Do not duplicate resource thresholds.
 Stop new submissions, drain or explicitly cancel only this pool's jobs, retain the
 new state and logs, restore the previous private entrypoints and policy snapshot,
 then restart the old writer. Never run both routers against the same work.
-Policy `rollback` reverses mode/priority edits; it does not undo running jobs or
+Policy `rollback` reverses runtime resource edits; it does not undo running jobs or
 replace this deployment rollback procedure.

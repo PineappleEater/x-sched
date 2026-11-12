@@ -10,7 +10,8 @@ def machine(adapter='local', gpus=None, shared=False):
     return dict(adapter=adapter, mode='normal', priority=1, probe_rank=1, gpu_priority={g: 5 for g in gpus},
                 gpus=gpus, cpu=8, cpu_hard_max=12, memory_floor_gib=1, data={}, work='.',
                 python='python3', shared=shared, base_cards=min(1, len(gpus)), max_cards=len(gpus),
-                allow_jobs=adapter != 'colab', ssh='', colab_cli='colab', ledger='', disk_min_gib=1)
+                allow_jobs=adapter != 'colab', ssh='', colab_cli='colab', ledger='', disk_min_gib=1,
+                swap_check_below_gib=32, swap_min_free_gib=2)
 
 
 def policy(machines):

@@ -30,8 +30,9 @@
   admission ceiling below the nominal base target. Recent starts also need host
   memory reservations while their allocations are absent from telemetry.
 * **A checkpoint exit is not completion.** A yielded job may exit successfully
-  after saving state. Preserve the incomplete marker and hold consumers until
-  explicit recovery; a zero exit code alone must not release the dependency.
+  after saving state. Persist the incomplete marker before signalling, archive
+  the yielded attempt, then return resumable work to pending. Consumers wait
+  until a resumed attempt actually completes; explicit cancellation stays final.
 * **Resource telemetry must fail closed.** Missing or nonfinite memory, disk or
   CPU data cannot grant capacity. A node reporting memory pressure must reject
   new placements at both controller and launch guard.
@@ -43,3 +44,18 @@
   reason to yield. Debounce total device memory, release the newest owned job
   first, and remeasure before releasing another. Checkpoints need a grace period
   and drained output pipes. Persist incomplete state before sending a signal.
+* **Full swap alone is not memory pressure.** Check swap headroom only when
+  physical RAM is below its configured trigger. Keep the absolute RAM floor and
+  container limit independent; a deployment may disable the swap branch.
+* **Node pressure must reach routing.** A node's `mem_low` rejects both controller
+  placement and launch-guard admission. Leaving the flag only in a status page
+  creates a queue that appears dispatchable but cannot start.
+* **Invalid policy grants no capacity.** Validate the full schema before using
+  parameters. Record the error, keep the daemon alive for correction, and reject
+  new work; do not index a partial fallback dictionary.
+* **Waiting reasons have one author.** Show the controller's recorded rejection
+  instead of reimplementing scheduling in the monitor. Missing information is
+  unknown, not proof of a quota problem.
+* **Previews need independent state.** Synthetic preview caches and policy edits
+  stay in their own application instance, never in deployment configuration or
+  production history. Packaged backend and browser assets travel together.

@@ -38,7 +38,8 @@ def decide(machine, parameters, gpus, previous, demand, resumable_demand, now, g
         base = [g for g in base if gpus[g].get('owned_jobs', 0)]
     # An acquired excess card stays eligible while our jobs run alongside small
     # external jobs. Memory admission, not instantaneous utilization, limits stacking.
-    retained = [g for g in previous.get('excess', []) if g in machine['gpus'] and g in gpus
+    acquired = set(previous.get('excess', [])) | {g for g, row in gpus.items() if row.get('owned_jobs', 0)}
+    retained = [g for g in sorted(acquired) if g in machine['gpus'] and g in gpus
                 and gpus[g].get('owned_jobs', 0) and g not in base and g not in yielded]
     eligible = retained + [g for g in candidates if g not in base and g not in yielded and g not in retained]
     excess = eligible[:max(0, parameters['max_cards'] - len(base))] if resumable_demand else retained

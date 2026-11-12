@@ -22,6 +22,15 @@ def wait_terminal(queue, name, timeout=12):
     raise AssertionError(queue.load())
 
 
+def wait_yielded(queue,name,timeout=12):
+    end=time.monotonic()+timeout
+    while time.monotonic()<end:
+        j=queue.load()[name]
+        if j['state']=='pending' and j.get('history') and j['history'][-1]['state']=='yielded':return j
+        time.sleep(.05)
+    raise AssertionError(queue.load())
+
+
 def test_local_full_chain_progress_metrics(queue):
     script="\"$XP_PY\" -c 'from compute_scheduler.progress import update, report_metrics; update(1,1,\"done\"); report_metrics(peak_gib=2, gpu_busy_ratio=0.8, util_pct=90)'"
     p=queue.policy.load();p['machines']['desktop']['python']=sys.executable;atomic(queue.policy.path,p)
@@ -161,12 +170,15 @@ def test_cooperative_yield_zero_exit_holds_consumers_and_can_retry(queue, tmp_pa
     # Model a checkpoint completing as the controller requests a yield. Even a
     # successful backend exit must not override the durable incomplete marker.
     completed.touch()
-    result=wait_terminal(queue,'checkpoint')
-    assert result['rc']==0 and result['state']=='failed' and 'yielded' in result['error']
+    result=wait_yielded(queue,'checkpoint')
+    assert result['history'][-1]['rc']==0 and 'yielded' in result['history'][-1]['error']
     tick(queue, {}, launch=False)
-    assert queue.load()['consumer']['state']=='held'
-    assert queue.retry('checkpoint', cascade=True)==['checkpoint', 'consumer']
+    assert queue.load()['consumer']['state']=='pending'
     assert not queue.load()['checkpoint'].get('yield_requested')
+    tick(queue)
+    assert wait_terminal(queue,'checkpoint')['state']=='done'
+    tick(queue)
+    assert wait_terminal(queue,'consumer')['state']=='done'
 
 
 def test_yield_signal_allows_checkpoint_grace_without_releasing_consumers(queue,tmp_path):
@@ -194,7 +206,7 @@ while True: time.sleep(.1)
     with locked(queue.lock):
         jobs=queue.load();jobs['yielding']['yield_requested']=True;atomic(queue.path,jobs)
         assert signal_owned(jobs['yielding'])
-    result=wait_terminal(queue,'yielding')
-    assert checkpoint.exists() and result['state']=='failed' and 'yielded' in result['error']
+    result=wait_yielded(queue,'yielding')
+    assert checkpoint.exists() and result['state']=='pending' and result['history'][-1]['state']=='yielded'
     tick(queue,{},launch=False)
-    assert queue.load()['consumer']['state']=='held'
+    assert queue.load()['consumer']['state']=='pending'

@@ -69,6 +69,20 @@ def test_history_retention_and_missing_coverage(tmp_path,cfg):
     assert timeline[0]['kind']=='unknown'
 
 
+def test_demo_preview_cache_and_policy_are_isolated(tmp_path,cfg):
+    from compute_scheduler.monitor.server import App
+    from compute_scheduler.storage import atomic
+    path=tmp_path/'policy.json';atomic(path,cfg);original=path.read_bytes()
+    first=App(path,tmp_path/'live',True);second=App(path,tmp_path/'preview',True)
+    edited=copy.deepcopy(first.policy);edited['machines']['desktop']['mode']='aggressive'
+    first.edit(first.token(),edited)
+    first.snapshot();second.snapshot()
+    assert first.policy['revision']==1 and second.policy['revision']==0
+    assert first.cached is not second.cached
+    assert path.read_bytes()==original
+    assert not (tmp_path/'live').exists() and not (tmp_path/'preview').exists()
+
+
 def test_browser_tabs_language_theme_policy_and_stable_dom(server,tmp_path):
     from playwright.sync_api import sync_playwright
     with sync_playwright() as pw:

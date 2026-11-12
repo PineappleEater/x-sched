@@ -66,7 +66,8 @@ def _validate(p):
         require(bool(IDENTIFIER.fullmatch(name)), 'invalid machine name', 'use a simple identifier')
         fields = {'adapter', 'mode', 'priority', 'gpu_priority', 'gpus', 'cpu', 'cpu_hard_max',
                   'memory_floor_gib', 'data', 'work', 'python', 'shared', 'base_cards',
-                  'max_cards', 'allow_jobs', 'ssh', 'colab_cli', 'ledger', 'disk_min_gib', 'probe_rank'}
+                  'max_cards', 'allow_jobs', 'ssh', 'colab_cli', 'ledger', 'disk_min_gib', 'probe_rank',
+                  'swap_check_below_gib', 'swap_min_free_gib'}
         require(set(m) == fields, f'{name}: invalid fields', 'use the example machine schema')
         require(m['mode'] in MODES and m['adapter'] in ('local', 'ssh_nvidia', 'colab'),
                 f'{name}: invalid adapter or mode', 'choose a supported adapter and mode')
@@ -83,7 +84,7 @@ def _validate(p):
             number(m[k], k, integer=True)
         require(m['base_cards'] <= m['max_cards'] <= len(m['gpus']), 'invalid card counts', 'use base <= max <= allowed GPU count')
         require(m['cpu'] <= m['cpu_hard_max'], 'CPU base exceeds ceiling', 'reduce base CPU')
-        for k in ('memory_floor_gib', 'disk_min_gib'):
+        for k in ('memory_floor_gib', 'disk_min_gib', 'swap_check_below_gib', 'swap_min_free_gib'):
             number(m[k], k)
         require(isinstance(m['data'], dict), 'invalid data labels', 'map labels to local paths')
         require(len({k.upper().replace('-', '_') for k in m['data']}) == len(m['data']),

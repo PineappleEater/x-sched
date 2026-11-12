@@ -16,6 +16,7 @@ CLI/HTTP; an administrator changes them offline and restarts/revalidates a deplo
 | `gpus`, `gpu_priority` | Allowed device capacities in GiB and preference 1–9 |
 | `cpu`, `cpu_hard_max` | Base allocation target and absolute admission ceiling |
 | `memory_floor_gib`, `disk_min_gib` | Minimum free node resources before launch |
+| `swap_check_below_gib`, `swap_min_free_gib` | Check swap headroom only below this physical RAM threshold; zero swap minimum disables that branch |
 | `shared`, `base_cards`, `max_cards` | Keeper-managed base/excess permission |
 | `probe_rank` | Relative speed class for probe placement; larger means slower, independent of machine preference |
 | `priority`, `mode`, `allow_jobs` | Machine preference, preset and submission permission |
@@ -71,6 +72,10 @@ evidence; this changes admission only, never an active process's thread count.
 Missing/nonfinite resource telemetry and explicit node memory pressure reject
 placement. Recent starts reserve requested host memory until the policy telemetry
 catch-up horizon; this deliberately favors safety while allocations become visible.
+The local/SSH collector sets memory pressure when effective available RAM falls
+below its floor, or when physical RAM is below `swap_check_below_gib` and a
+configured swap reserve is exhausted. Full swap with ample RAM does not block
+jobs. Container memory floors remain independent of the host swap check.
 
 A GPU probe uses `--is-probe`, actual `--perf-probe` in its script, entrypoint and
 model identity. Record `gpu_busy_ratio`, `util_pct` and `peak_gib` with the progress
@@ -82,6 +87,10 @@ are visible in retained queue records and never override hard limits.
 is the same controller-side local dispatch spelling, not a separately writable
 remote queue. Remote guards are invoked only by the controller over SSH; they
 recheck the policy payload and fresh telemetry. Only one router owns a state dir.
+Invalid/unavailable policy grants zero new placements; a running router records
+the actionable error in `router-health.json`, remains alive and reloads on its
+next pass. One-shot CLI calls return the rejection. Node guards reject malformed
+policy before collecting resources or starting a job.
 A controller crash does not kill its independent supervisors. Losing a supervisor's
 SSH input channel makes the remote guard clean up its owned child process group.
 
@@ -101,9 +110,11 @@ report_metrics(gpu_busy_ratio=0.85, util_pct=90, peak_gib=8)
 Single-controller queue JSON uses file locks and durable atomic replacement.
 Attempt history is retained on retry; scripts remain immutable. Explicit cancellation
 is terminal. A failed upstream holds downstream work until `retry --cascade`.
-Resumable work interrupted for a shared-card yield is retained as failed with a
-yield reason, including when a cooperative checkpoint exits successfully. Its
-consumers remain held; explicit retry clears the yield marker and retains history.
+Resumable work interrupted for a shared-card yield returns to pending with an
+archived yielded attempt, including when a cooperative checkpoint exits
+successfully. Its consumers continue waiting; only a successful resumed attempt
+releases them. Stale metrics and the incomplete marker are cleared for the new
+placement. Explicit cancellation remains terminal and is never auto-requeued.
 
 GPU process ownership that cannot be read is marked unknown. It cannot justify an
 external-owner yield; high unexplained usage also prevents new excess admission.

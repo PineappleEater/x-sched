@@ -19,7 +19,8 @@ def policy():
                               gpus=gpus, cpu=cpu, cpu_hard_max=cpu, memory_floor_gib=1, data={'demo_train': './data/train'},
                               work='.', python='python3', shared=name.startswith('shared'), base_cards=1,
                               max_cards=count, allow_jobs=adapter != 'colab', ssh=name + '.example',
-                              colab_cli='colab', ledger='', disk_min_gib=1)
+                              colab_cli='colab', ledger='', disk_min_gib=1,
+                              swap_check_below_gib=32, swap_min_free_gib=2)
     return validate(dict(version=1, revision=0, modes=modes, machines=machines,
                          gates=dict(probe_hours=1, family_size=3, min_gpu_busy_ratio=.7, min_util_pct=50,
                                     peak_request_factor=1.5, peak_account_factor=1.1, peak_margin_gib=1,

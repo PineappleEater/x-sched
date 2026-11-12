@@ -139,7 +139,15 @@ CHILDREN = []
 def run(queue, once=False, interval=5):
     with locked(queue.root / 'router.lock'):
         while True:
-            tick(queue)
+            try:
+                tick(queue)
+                atomic(queue.root / 'router-health.json', dict(ok=True, ts=time.time()))
+            except (Rejected, OSError, ValueError) as exc:
+                # A malformed or temporarily unavailable deployment policy grants
+                # no placements. Keep the daemon alive so a repaired policy loads.
+                atomic(queue.root / 'router-health.json', dict(ok=False, ts=time.time(), error=str(exc)))
+                if once:
+                    raise
             if once:
                 return
             time.sleep(interval)

@@ -161,3 +161,71 @@ def test_cpu_timeline_separates_owned_external_booked_and_unknown(cfg):
     assert timeline[0]['gpu']=='cpu' and timeline[0]['owned']==2 and timeline[0]['external']==3 and timeline[0]['booked']==4
     b['ts']=1000
     assert build(cfg,{},[a,b],1000)[0][0]['kind']=='unknown'
+
+
+def test_swap_pressure_only_when_physical_ram_is_low(cfg):
+    from compute_scheduler.adapters.memory import pressure
+    machine=cfg['machines']['desktop'];machine['memory_floor_gib']=8
+    row=dict(memory_free_gib=64,memory_physical_free_gib=64,swap_total_gib=16,swap_free_gib=0)
+    assert not pressure(machine,row)
+    row.update(memory_free_gib=16,memory_physical_free_gib=16)
+    assert pressure(machine,row)
+    machine['swap_min_free_gib']=0
+    assert not pressure(machine,row)
+    row['memory_free_gib']=7
+    assert pressure(machine,row)
+    row.update(memory_free_gib=32,memory_physical_free_gib=32)
+    machine['swap_min_free_gib']=2
+    assert not pressure(machine,row)
+
+
+def test_invalid_policy_keeps_daemon_alive_until_repaired(queue):
+    from compute_scheduler.pool.router import run
+    from compute_scheduler.storage import read
+    queue.submit('queued','true')
+    good=queue.policy.load();bad=copy.deepcopy(good);bad['version']=999
+    atomic(queue.policy.path,bad)
+    class StopFixture(Exception):pass
+    sleeps=[]
+    def pause(_):
+        sleeps.append(1)
+        health=read(queue.root/'router-health.json')
+        if len(sleeps)==1:
+            assert not health['ok'] and 'fix:' in health['error']
+            assert queue.load()['queued']['state']=='pending'
+            atomic(queue.policy.path,good)
+        else:
+            assert health['ok']
+            raise StopFixture
+    with patch('compute_scheduler.pool.router.time.sleep',side_effect=pause), patch('compute_scheduler.pool.router.collect_all',return_value={'desktop':snap()}):
+        with pytest.raises(StopFixture):run(queue)
+    assert len(sleeps)==2
+    deadline=time.monotonic()+5
+    while queue.load()['queued']['state'] not in ('done','failed') and time.monotonic()<deadline:time.sleep(.05)
+    assert queue.load()['queued']['state']=='done'
+
+
+def test_node_invalid_policy_fails_before_collect_or_launch(queue):
+    from compute_scheduler.pool.worker import guard
+    job=queue.submit('guard','true');job.update(machine='desktop',gpu=None,allocated_cpu=1,gpu_fraction=0)
+    bad=queue.policy.load();bad['version']=999
+    with patch('compute_scheduler.pool.worker.collect') as collect:
+        with pytest.raises(Rejected):guard(bad,job,{'guard':job})
+    collect.assert_not_called()
+
+
+def test_node_memory_pressure_reaches_router_guard_and_monitor(queue):
+    from compute_scheduler.pool.worker import guard
+    from compute_scheduler.monitor.server import App
+    queue.submit('waiting','true')
+    snapshot=snap();snapshot['mem_low']=True
+    jobs=tick(queue,{'desktop':snapshot},launch=False)
+    reason=jobs['waiting']['reason']
+    assert jobs['waiting']['state']=='pending' and 'memory pressure' in reason and 'plan' not in jobs['waiting']
+    job=dict(jobs['waiting'],machine='desktop',gpu=None,allocated_cpu=1,gpu_fraction=0)
+    with patch('compute_scheduler.pool.worker.collect',return_value=snapshot):
+        with pytest.raises(Rejected,match='memory pressure'):guard(queue.policy.load(),job,{'waiting':job})
+    app=App(queue.policy.path,queue.root)
+    with patch('compute_scheduler.monitor.server.collect_all',return_value={'desktop':snapshot}):
+        displayed=app.snapshot()
+    assert displayed['jobs']['waiting']['reason']==reason

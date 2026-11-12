@@ -73,6 +73,11 @@ accounting; it does not change a running process's environment. Do not edit queu
 JSON, kill unrelated processes, reset relay services, or bypass node guards.
 Shared excess cards require resumable jobs and yield under policy; base/excess
 ownership is determined by the keeper, not by the agent.
+An interrupted shared-card job returns to pending automatically with its attempt
+history retained. Do not duplicate it or use failure retry for that pending job;
+its consumers wait for a successful resumed completion. Explicit cancellation
+remains final. Invalid deployment policy stops new placements while the router
+stays alive; correct authorized configuration and let it reload.
 
 ## Report
 

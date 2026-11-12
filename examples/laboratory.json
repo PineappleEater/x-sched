@@ -68,7 +68,9 @@
       "ssh": "shared-a.example",
       "colab_cli": "colab",
       "ledger": "",
-      "disk_min_gib": 1
+      "disk_min_gib": 1,
+      "swap_check_below_gib": 32,
+      "swap_min_free_gib": 2
     },
     "shared-b": {
       "adapter": "ssh_nvidia",
@@ -98,7 +100,9 @@
       "ssh": "shared-b.example",
       "colab_cli": "colab",
       "ledger": "",
-      "disk_min_gib": 1
+      "disk_min_gib": 1,
+      "swap_check_below_gib": 32,
+      "swap_min_free_gib": 2
     },
     "desktop": {
       "adapter": "local",
@@ -124,7 +128,9 @@
       "ssh": "",
       "colab_cli": "colab",
       "ledger": "",
-      "disk_min_gib": 1
+      "disk_min_gib": 1,
+      "swap_check_below_gib": 32,
+      "swap_min_free_gib": 2
     },
     "notebook": {
       "adapter": "colab",
@@ -146,7 +152,9 @@
       "ssh": "",
       "colab_cli": "colab",
       "ledger": "",
-      "disk_min_gib": 1
+      "disk_min_gib": 1,
+      "swap_check_below_gib": 32,
+      "swap_min_free_gib": 2
     }
   },
   "hard_limits": {

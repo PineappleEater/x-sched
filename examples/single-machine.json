@@ -60,7 +60,9 @@
       "ssh": "",
       "colab_cli": "colab",
       "ledger": "",
-      "disk_min_gib": 1
+      "disk_min_gib": 1,
+      "swap_check_below_gib": 32,
+      "swap_min_free_gib": 2
     }
   },
   "hard_limits": {

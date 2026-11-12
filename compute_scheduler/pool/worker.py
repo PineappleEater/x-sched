@@ -195,10 +195,18 @@ def supervise(queue, name):
             # A cooperative checkpoint may exit zero after a yield signal. It
             # has not finished its work: never release dependent consumers.
             if job.get('yield_requested'):
-                error = 'yielded before completion; retry the resumable job explicitly'
+                error = 'yielded before completion; resumable job returned to queue'
             job.update(state='cancelled' if job.get('cancel_requested') else
                        'failed' if job.get('yield_requested') else 'done' if rc == 0 else 'failed',
                        ended=time.time(), rc=rc, error=error, metrics=metrics, progress=progress)
+            if job.get('yield_requested') and not job.get('cancel_requested'):
+                job.setdefault('history', []).append(dict(state='yielded', attempts=job['attempts'],
+                    ended=job['ended'], rc=rc, error=error, metrics=metrics, progress=progress))
+                for key in ('pid', 'pid_start', 'machine', 'gpu', 'started', 'ended', 'rc', 'error', 'yield_requested'):
+                    job.pop(key, None)
+                job.update(state='pending', metrics={}, progress={}, reason='yielded; waiting for a permitted placement')
+                atomic(queue.root / 'metrics' / (name + '.json'), {})
+                atomic(queue.root / 'progress' / (name + '.json'), {})
             atomic(queue.path, jobs)
 
 

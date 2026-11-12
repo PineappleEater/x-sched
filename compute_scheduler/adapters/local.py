@@ -8,6 +8,7 @@ import subprocess
 import time
 from .container import limits
 from .cpu import sample
+from .memory import pressure
 
 
 def parse_nvidia(output):
@@ -27,12 +28,16 @@ def collect(machine):
     try:
         fields = dict((line.split(':')[0], int(line.split()[1])) for line in Path('/proc/meminfo').read_text().splitlines())
         out['memory_free_gib'] = fields['MemAvailable'] / 2**20
+        out['memory_physical_free_gib'] = out['memory_free_gib']
+        out['swap_total_gib'] = fields['SwapTotal'] / 2**20
+        out['swap_free_gib'] = fields['SwapFree'] / 2**20
         out['disk_free_gib'] = shutil.disk_usage(machine['work']).free / 2**30
     except (OSError, ValueError, KeyError) as exc:
         out.update(ok=False, error=str(exc))
     quota = limits()
     out['cpu_total'] = min(out['cpu_total'], quota.get('cpu', out['cpu_total']))
     out['memory_free_gib'] = min(out.get('memory_free_gib', 0), quota.get('memory_free_gib', float('inf')))
+    out['mem_low'] = pressure(machine, out)
     try:
         out.update(sample(quota=quota.get('cpu')))
     except (OSError, ValueError, KeyError) as exc:
