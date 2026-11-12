@@ -2,6 +2,7 @@
 import copy
 import json
 from pathlib import Path
+from compute_scheduler.monitor.demo import policy as demo_policy
 
 
 def machine(adapter='local', gpus=None, shared=False):
@@ -24,9 +25,7 @@ def policy(machines):
                 hard_limits={n: dict(gpus=list(m['gpus']), gpu_gib=max(m['gpus'].values(), default=0),
                                      cpu=m['cpu_hard_max'], max_cards=m['max_cards'], excess_resumable_only=True)
                              for n, m in machines.items()},
-                gates=dict(probe_hours=1, family_size=3, min_gpu_busy_ratio=.7, min_util_pct=50,
-                           peak_request_factor=1.5, peak_account_factor=1.1, peak_margin_gib=1,
-                           telemetry_max_age_s=60, recent_launch_s=180, probe_max_age_s=86400))
+                gates=copy.deepcopy(demo_policy()['gates']))
 
 
 if __name__ == '__main__':

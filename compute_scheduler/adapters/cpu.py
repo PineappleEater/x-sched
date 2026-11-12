@@ -17,7 +17,7 @@ def cpu_counters(text, cpu_ids):
     return sum(sum(v) for v in selected), sum(v[3] + v[4] for v in selected)
 
 
-def owned_counters(root, group=None):
+def owned_counters(root, group=None, names=None):
     ticks = {}
     for path in Path(root).iterdir():
         if not path.name.isdigit():
@@ -27,12 +27,15 @@ def owned_counters(root, group=None):
                 continue
             if group is not None and (path / 'cgroup').read_text() != group:
                 continue
-            if not any(v.startswith(b'COMPUTE_SCHEDULER_JOB=')
-                       for v in (path / 'environ').read_bytes().split(b'\0')):
+            tag = next((v for v in (path / 'environ').read_bytes().split(b'\0')
+                        if v.startswith(b'COMPUTE_SCHEDULER_JOB=')), None)
+            if tag is None:
                 continue
             fields = (path / 'stat').read_text().rsplit(') ', 1)[1].split()
             # Pair PID with start time so PID reuse cannot create a CPU spike.
             ticks[(path.name, fields[19])] = int(fields[11]) + int(fields[12])
+            if names is not None:
+                names[(path.name, fields[19])] = tag.split(b'=', 1)[1].decode(errors='replace')
         except (OSError, ValueError, IndexError):
             # Unreadable ownership is never credited as pool CPU consumption.
             continue
@@ -56,12 +59,13 @@ def sample(cpu_ids=None, quota=None, interval=.1, proc_root='/proc', cgroup_root
     group = (root / 'self' / 'cgroup').read_text() if quota is not None else None
     def read():
         counters = cpu_counters((root / 'stat').read_text(), cpu_ids)
-        owned = owned_counters(root, group)
+        names = {}
+        owned = owned_counters(root, group, names)
         usage = usage_usec(cgroup_root) if quota is not None else None
-        return counters, owned, usage, time.monotonic()
-    a, before, group_a, start = read()
+        return counters, owned, usage, time.monotonic(), names
+    a, before, group_a, start, _ = read()
     time.sleep(interval)
-    b, after, group_b, end = read()
+    b, after, group_b, end, names = read()
     elapsed = end - start
     if elapsed <= 0 or b[0] <= a[0] or b[1] < a[1]:
         raise ValueError('CPU sample did not advance')
@@ -72,6 +76,12 @@ def sample(cpu_ids=None, quota=None, interval=.1, proc_root='/proc', cgroup_root
     else:
         busy = total * (1 - (b[1] - a[1]) / (b[0] - a[0]))
     busy = min(total, max(0, busy))
-    owned = sum(max(0, v - before[k]) for k, v in after.items() if k in before)
-    owned /= os.sysconf('SC_CLK_TCK') * elapsed
-    return dict(cpu_total=total, cpu_busy_cores=busy, cpu_owned_cores=min(busy, owned))
+    jobs = {}
+    for k, v in after.items():
+        if k in before:
+            name = names[k]
+            jobs[name] = jobs.get(name, 0) + max(0, v - before[k]) / os.sysconf('SC_CLK_TCK') / elapsed
+    owned = sum(jobs.values())
+    scale = min(1, busy / owned) if owned else 1
+    return dict(cpu_total=total, cpu_busy_cores=busy, cpu_owned_cores=min(busy, owned),
+                cpu_jobs={n: v * scale for n, v in jobs.items()})

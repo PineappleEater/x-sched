@@ -12,8 +12,9 @@ alias (never credentials), work directory, data-label paths, GPU capacities and
 priorities, mode, CPU bounds, memory floor, shared base/excess cards and priority.
 The three modes are `conservative`, `normal`, `aggressive`; their parameters live
 in configuration, not prose. Hard limits restrict machine/GPU sets, card count,
-CPU, per-card memory and excess-card resumability. Runtime edits only change mode
-and GPU priority. Policy CLI cannot change deployer-owned fields; redeployment is
+CPU, per-card memory and excess-card resumability. Runtime edits change mode,
+GPU priority, CPU targets/ceilings, CPU margins and yield fractions, all within
+deployer-owned hard limits. Policy CLI cannot change deployment permissions; redeployment is
 an explicit filesystem operation. Policy revisions use compare-and-swap, a lock,
 atomic fsync/rename, retained history, an audit log, diff and reversible rollback.
 
@@ -43,8 +44,12 @@ peaks reduce accounting within requested limits. CPU admission uses sampled acti
 CPU and tagged process time, affinity/cgroup quotas, recent launches and hard caps.
 Legacy adapter snapshots retain conservative load-based admission. Failed dependencies remain held until explicit
 retry; cancellation does not trigger automatic retry. Running inputs never change.
-Shared keeper computes base/excess permissions and yields only owned resumable
-excess jobs when external memory reaches `yield_mem_frac`; base cards are retained.
+Sustained measured CPU underuse permits policy-bounded accounting overcommit;
+actual CPU demand and recent starts must still fit physical capacity. Shared
+keeper computes base/excess permissions. With known external work present, total
+device memory above `yield_mem_frac` across the configured consecutive samples
+yields the newest resumable excess job first. It waits for fresh telemetry and
+completion of that yield before another signal; base cards are retained.
 
 ## HTTP API
 
@@ -53,7 +58,10 @@ Monitor binds loopback. `GET /api/snapshot`, `/api/history`, `/api/policy` and
 require a single-use session token and same-origin Host/Origin validation. Request
 size is bounded. Writes cannot alter hard limits. Demo writes affect only an
 in-memory synthetic policy, never a deployment. UI exposes Overview / Timeline /
-Rules, English and Chinese, themes, mode/priority edits, diff and rollback.
+Rules, English and Chinese, themes, editable mode/CPU/yield controls, a preset
+table, diff and rollback. CPU timeline areas separate measured pool, external,
+idle and booked usage. Throughput, probe-best ratios and sustained high-busy,
+low-memory opportunities use reported data; missing evidence stays explicit.
 History records samples; plans are labelled estimates, missing readings remain
 unknown. Synthetic demo uses no network, GPUs, datasets or cloud APIs.
 

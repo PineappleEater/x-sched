@@ -77,6 +77,10 @@ def accounted(job, p):
 
 
 def cpu_capacity(machine, params, snapshot, running, p, now):
+    return cpu_budget(machine, params, snapshot, running, p, now)['accounting_cap']
+
+
+def cpu_budget(machine, params, snapshot, running, p, now):
     reserved = sum(j['allocated_cpu'] for j in running)
     recent = sum(j['allocated_cpu'] for j in running if now - j.get('started', now) < p['gates']['recent_launch_s'])
     observed = snapshot.get('cpu_busy_cores', snapshot.get('cpu_load', float('inf')))
@@ -90,7 +94,22 @@ def cpu_capacity(machine, params, snapshot, running, p, now):
     overcommit = reserved + total - params['cpu_margin'] - observed - unseen
     # The base target is never a right to displace external load. Both the
     # elastic target and recent-launch headroom must fit actual capacity.
-    return max(0, int(min(params['cpu_hard_max'], elastic, overcommit)))
+    if 'cpu_busy_cores' not in snapshot:
+        cap = max(0, int(min(params['cpu_hard_max'], elastic, overcommit)))
+        return dict(physical_cap=cap, accounting_cap=cap, ratio=1, overcommit=False)
+    physical = max(0, min(params['cpu_hard_max'], total - outside - params['cpu_margin']))
+    gates = p['gates']
+    since = snapshot.get('cpu_underuse_since')
+    enabled = (reserved > 0 and owned < gates['cpu_underuse_frac'] * reserved and
+               type(since) in (int, float) and math.isfinite(since) and
+               0 <= since <= now - gates['cpu_underuse_seconds'])
+    ratio = min(1, max(gates['cpu_min_charge_frac'], owned / reserved)) if enabled else 1
+    # Deployment CPU is an absolute accounting limit even when a mode permits
+    # borrowing above its physical target. Observed load must still fit below it.
+    book_limit = min(machine['cpu_hard_max'], physical * gates['cpu_overcommit_factor']) if enabled else physical
+    headroom = max(0, physical - owned - unseen)
+    cap = max(0, int(min(book_limit, reserved + headroom / ratio)))
+    return dict(physical_cap=physical, accounting_cap=cap, ratio=ratio, overcommit=bool(enabled))
 
 
 def placement(p, job, name, snap, jobs, now=None):
@@ -133,6 +152,10 @@ def placement(p, job, name, snap, jobs, now=None):
         if g not in snap.get('gpus', {}) or (g not in active_cards and len(active_cards) >= par['max_cards']):
             continue
         row = snap['gpus'][g]
+        readings = [row.get(k) for k in ('total_gib', 'used_gib', 'util')]
+        if not (all(type(v) in (int, float) and math.isfinite(v) and v >= 0 for v in readings)
+                and readings[0] > 0 and readings[1] <= readings[0] and readings[2] <= 100):
+            continue
         if m['shared'] and (g not in base and (g not in excess or not job['resumable'])):
             continue
         peers = [j for j in running if j.get('gpu') == g]

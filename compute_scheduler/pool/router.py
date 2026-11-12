@@ -8,7 +8,7 @@ from compute_scheduler.adapters import collect_all
 from compute_scheduler.adapters.shared_keeper import decide
 from compute_scheduler.policy.core import Rejected, effective
 from compute_scheduler.storage import atomic, locked, read
-from .admission import candidates, family, placement, validate_job
+from .admission import candidates, cpu_budget, family, placement, validate_job
 from .queue import ACTIVE, process_identity, signal_owned
 
 
@@ -28,18 +28,41 @@ def tick(queue, snapshots=None, launch=True):
             snap = snapshots.get(name, {})
             if not snap.get('ok'):
                 continue
+            prior = keepers.get(name, {})
+            reserved_cpu = sum(j['allocated_cpu'] for j in jobs.values() if j['state'] in ACTIVE and j.get('machine') == name)
+            measured_cpu = snap.get('cpu_owned_cores')
+            low = (type(measured_cpu) in (int, float) and measured_cpu >= 0 and reserved_cpu > 0
+                   and measured_cpu < p['gates']['cpu_underuse_frac'] * reserved_cpu)
+            since = prior.get('cpu_underuse_since', snap['ts']) if low else None
+            if low and since is None:
+                since = snap['ts']
+            if low and snap['ts'] - prior.get('sample_ts', snap['ts']) > p['gates']['telemetry_max_age_s']:
+                since = snap['ts']
             if m['shared']:
                 for g, row in snap.get('gpus', {}).items():
                     # Unknown attribution cannot justify an external-owner yield.
                     row['owned_jobs'] = sum(j['state'] in ACTIVE and j.get('machine') == name and j.get('gpu') == g for j in jobs.values())
                 demand = [j for j in jobs.values() if j['state'] in ('pending', 'backlog') and name in candidates(p, j)]
                 keepers[name] = decide(m, effective(p, name), snap.get('gpus', {}), keepers.get(name, {}), bool(demand),
-                                       any(j['resumable'] for j in demand), now)
+                                       any(j['resumable'] for j in demand), snap['ts'], p['gates'])
                 snap.update(keepers[name])
-                for j in jobs.values():
-                    if j['state'] in ACTIVE and j.get('machine') == name and j.get('gpu') in snap['yield_gpus'] and j['resumable']:
+                for g in snap['yield_gpus']:
+                    active = [j for j in jobs.values() if j['state'] in ACTIVE and j.get('machine') == name
+                              and j.get('gpu') == g and j['resumable']]
+                    if any(j.get('yield_requested') for j in active) or snap['ts'] <= keepers[name]['last_yield'].get(g, 0):
+                        continue
+                    if active and launch:
+                        j = max(active, key=lambda item: item.get('started', 0))
                         j['yield_requested'] = True
+                        # Persist the incomplete marker before signalling a checkpoint exit.
+                        atomic(queue.path, jobs)
                         signal_owned(j)
+                        keepers[name]['last_yield'][g] = snap['ts']
+            keepers.setdefault(name, {})
+            keepers[name].update(cpu_underuse_since=since, sample_ts=snap['ts'])
+            snap['cpu_underuse_since'] = since
+            active = [j for j in jobs.values() if j['state'] in ACTIVE and j.get('machine') == name]
+            snap['cpu_budget'] = cpu_budget(m, effective(p, name), snap, active, p, now)
         for j in jobs.values():
             if j['state'] in ACTIVE and j.get('pid') and not process_identity(j['pid']):
                 j.update(state='cancelled' if j.get('cancel_requested') else 'failed', ended=now, error='supervisor exited without a completion record')

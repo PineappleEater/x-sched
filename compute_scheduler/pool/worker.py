@@ -17,11 +17,11 @@ from .admission import placement, validate_job
 from .queue import Queue
 
 
-def stop_group(proc):
+def stop_group(proc, grace=5):
     if proc and proc.poll() is None:
         try:
             os.killpg(proc.pid, signal.SIGTERM)
-            proc.wait(timeout=5)
+            proc.wait(timeout=grace)
         except subprocess.TimeoutExpired:
             os.killpg(proc.pid, signal.SIGKILL)
             proc.wait()
@@ -47,6 +47,10 @@ def guard(p, job, jobs, permissions=None):
     validate_job(p, job, jobs)
     machine = p['machines'][job['machine']]
     snap = collect(machine)
+    if permissions and 'cpu_underuse_since' in permissions:
+        require(0 <= time.time() - permissions.get('ts', 0) <= p['gates']['telemetry_max_age_s'],
+                'CPU evidence expired', 'refresh controller telemetry')
+        snap['cpu_underuse_since'] = permissions['cpu_underuse_since']
     if machine['shared']:
         # The controller-issued lease is short lived and still checked against fresh memory.
         lease = permissions or {}
@@ -93,9 +97,12 @@ def remote_main():
                                 stdin=subprocess.DEVNULL, start_new_session=True)
         while proc.poll() is None:
             emit()
-            if cancelled[0] or selector.select(timeout=.2):
+            ready = selector.select(timeout=.2)
+            if cancelled[0] or ready:
                 # EOF or an explicit cancel message means the controller is gone.
-                stop_group(proc)
+                message = sys.stdin.readline() if ready else ''
+                yielding = bool(message and json.loads(message).get('action') == 'yield')
+                stop_group(proc, p['gates']['yield_grace_s'] if yielding else 5)
                 return 143
         emit()
         return proc.returncode
@@ -157,10 +164,16 @@ def supervise(queue, name):
         while proc.poll() is None:
             receive()
             if cancelled[0]:
-                proc.stdin.close()  # remote guard sees EOF and cleans its owned process group
-                try:
-                    proc.wait(timeout=8)
-                except subprocess.TimeoutExpired:
+                yielding = queue.load()[name].get('yield_requested', False)
+                if yielding:
+                    proc.stdin.write(json.dumps({'action': 'yield'}) + '\n'); proc.stdin.flush()
+                else:
+                    proc.stdin.close()  # remote guard sees EOF and cleans its owned process group
+                deadline = time.monotonic() + (p['gates']['yield_grace_s'] + 3 if yielding else 8)
+                while proc.poll() is None and time.monotonic() < deadline:
+                    receive()  # Checkpoint logging must not block on a full SSH pipe.
+                    time.sleep(.05)
+                if proc.poll() is None:
                     stop_group(proc)
                 break
             time.sleep(.1)

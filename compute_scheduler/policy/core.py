@@ -46,10 +46,17 @@ def _validate(p):
         require(mode['idle_util_pct'] <= 100, 'invalid idle utilization', 'use a percentage')
     gate_fields = {'probe_hours', 'family_size', 'min_gpu_busy_ratio', 'min_util_pct',
                    'peak_request_factor', 'peak_account_factor', 'peak_margin_gib', 'telemetry_max_age_s',
-                   'recent_launch_s', 'probe_max_age_s'}
+                   'recent_launch_s', 'probe_max_age_s', 'yield_samples', 'yield_grace_s',
+                   'cpu_underuse_frac', 'cpu_underuse_seconds', 'cpu_overcommit_factor', 'cpu_min_charge_frac',
+                   'opportunity_util_pct', 'opportunity_mem_frac', 'opportunity_seconds'}
     require(set(p['gates']) == gate_fields, 'invalid gates', 'use the example gate schema')
     for k, v in p['gates'].items():
         number(v, k)
+    number(p['gates']['yield_samples'], 'yield samples', 1, integer=True)
+    for k in ('cpu_underuse_frac', 'cpu_min_charge_frac', 'opportunity_mem_frac'):
+        require(0 < p['gates'][k] <= 1, f'invalid {k}', 'use a fraction in (0, 1]')
+    require(p['gates']['cpu_overcommit_factor'] >= 1 and p['gates']['opportunity_util_pct'] <= 100,
+            'invalid accounting or opportunity gate', 'use a factor at least one and a valid percentage')
     require(0 < p['gates']['min_gpu_busy_ratio'] <= 1 and p['gates']['min_util_pct'] <= 100,
             'invalid efficiency gates', 'use fraction and percentage ranges')
     require(p['gates']['peak_request_factor'] >= 1 and p['gates']['family_size'] >= 1,
@@ -123,11 +130,15 @@ def runtime_edit(before, after):
     a, b = copy.deepcopy(before), copy.deepcopy(after)
     for name in a['machines']:
         require(name in b['machines'], 'machine set is locked', 'redeploy configuration offline')
-        for key in ('mode', 'gpu_priority'):
+        for key in ('mode', 'gpu_priority', 'cpu', 'cpu_hard_max'):
             a['machines'][name].pop(key)
             b['machines'][name].pop(key)
+    for mode in MODES:
+        for key in ('yield_mem_frac', 'cpu_margin'):
+            a['modes'][mode].pop(key)
+            b['modes'][mode].pop(key)
     a.pop('revision'); b.pop('revision')
-    require(a == b, 'deployment constraints are locked', 'edit only machine mode and GPU priority')
+    require(a == b, 'deployment constraints are locked', 'edit only modes, priorities, CPU targets/margins and yield fraction')
 
 
 def diff(a, b):

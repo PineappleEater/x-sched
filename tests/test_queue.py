@@ -167,3 +167,34 @@ def test_cooperative_yield_zero_exit_holds_consumers_and_can_retry(queue, tmp_pa
     assert queue.load()['consumer']['state']=='held'
     assert queue.retry('checkpoint', cascade=True)==['checkpoint', 'consumer']
     assert not queue.load()['checkpoint'].get('yield_requested')
+
+
+def test_yield_signal_allows_checkpoint_grace_without_releasing_consumers(queue,tmp_path):
+    import shlex
+    ready=tmp_path/'ready';checkpoint=tmp_path/'checkpoint'
+    code=f'''import signal,time,sys
+from pathlib import Path
+def finish(*args):
+    print('checkpointing' * 20000,flush=True)
+    time.sleep(.3)
+    Path({str(checkpoint)!r}).touch()
+    sys.exit(0)
+signal.signal(signal.SIGTERM,finish)
+Path({str(ready)!r}).touch()
+while True: time.sleep(.1)
+'''
+    queue.submit('yielding','exec '+shlex.join([sys.executable,'-c',code]),resumable=True)
+    queue.submit('consumer','true',after=['yielding'])
+    p=queue.policy.load();p['gates']['yield_grace_s']=2;atomic(queue.policy.path,p)
+    tick(queue)
+    deadline=time.monotonic()+5
+    while not ready.exists() and time.monotonic()<deadline:time.sleep(.05)
+    assert ready.exists()
+    from compute_scheduler.storage import locked
+    with locked(queue.lock):
+        jobs=queue.load();jobs['yielding']['yield_requested']=True;atomic(queue.path,jobs)
+        assert signal_owned(jobs['yielding'])
+    result=wait_terminal(queue,'yielding')
+    assert checkpoint.exists() and result['state']=='failed' and 'yielded' in result['error']
+    tick(queue,{},launch=False)
+    assert queue.load()['consumer']['state']=='held'

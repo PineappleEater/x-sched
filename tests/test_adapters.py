@@ -3,7 +3,7 @@ from unittest.mock import patch
 import subprocess
 from compute_scheduler.adapters.container import limits
 from compute_scheduler.adapters.local import parse_nvidia
-from compute_scheduler.adapters.shared_keeper import decide
+from compute_scheduler.adapters.shared_keeper import decide as keeper_decide
 from compute_scheduler.adapters.ssh_nvidia import collect,command
 from compute_scheduler.adapters.colab import collect as colab_collect
 from compute_scheduler.policy.core import effective
@@ -36,6 +36,11 @@ def test_colab_read_only(cfg):
     assert call.call_args.args[0]==['colab','sessions','--json']
 
 
+def decide(machine, parameters, gpus, previous, demand, resumable, now):
+    from compute_scheduler.monitor.demo import policy
+    return keeper_decide(machine, parameters, gpus, previous, demand, resumable, now, policy()['gates'])
+
+
 def rows(external=0):
     return {str(g):dict(total_gib=48,used_gib=external,external_gib=external,util=0,owned_jobs=0) for g in range(2)}
 
@@ -50,7 +55,9 @@ def test_keeper_idle_base_excess_and_demand(cfg):
 
 def test_keeper_75_percent_yield_only_excess(cfg):
     m=cfg['machines']['shared-a'];par=effective(cfg,'shared-a')
-    r=decide(m,par,rows(36),{'base':['0']},True,True,1000)
+    first=decide(m,par,rows(37),{'base':['0']},True,True,999)
+    assert first['yield_gpus']==[]
+    r=decide(m,par,rows(37),first,True,True,1000)
     assert r['yield_gpus']==['1'] and r['base']==['0']
     assert decide(m,par,rows(35.9),{'base':['0']},True,True,1000)['yield_gpus']==[]
 

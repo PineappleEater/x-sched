@@ -13,6 +13,7 @@ from compute_scheduler.storage import read
 from . import demo
 from .history import History
 from .timeline import build
+from .statistics import annotate
 
 
 class App:
@@ -27,7 +28,8 @@ class App:
     def snapshot(self):
         with self.lock:
             if self.demo:
-                return demo.snapshot(self.policy)
+                self.cached = annotate(self.policy, demo.snapshot(self.policy), self.cached)
+                return self.cached
             if time.time() - self.cached_at < 10 and self.cached:
                 return self.cached
             self.policy = self.store.load()
@@ -35,11 +37,13 @@ class App:
             for j in jobs.values():
                 if j['state'] in ('running', 'placed'):
                     j['progress'] = read(self.state / 'progress' / (j['name'] + '.json'), j.get('progress', {}))
+                    j['metrics'] = read(self.state / 'metrics' / (j['name'] + '.json'), j.get('metrics', {}))
             snap = dict(ts=time.time(), demo=False, machines=collect_all(self.policy), jobs=jobs)
             leases = read(self.state / 'keepers.json', {})
             for n, lease in leases.items():
                 if n in snap['machines']:
                     snap['machines'][n].update(lease)
+            annotate(self.policy, snap, self.cached)
             self.history.add(snap)
             snap['timeline'], snap['unscheduled'] = build(self.policy, jobs, self.history.read(), snap['ts'])
             self.cached, self.cached_at = snap, time.time()

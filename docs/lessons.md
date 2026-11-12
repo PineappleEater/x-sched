@@ -39,3 +39,7 @@
   look overloaded. Use CPU counter deltas, respect affinity/container limits,
   measure tagged pool processes independently and never credit reused PIDs or
   another cgroup. Keep unknown attribution conservative and charge unseen starts.
+* **Shared work needs a pressure history.** Small external jobs alone are not a
+  reason to yield. Debounce total device memory, release the newest owned job
+  first, and remeasure before releasing another. Checkpoints need a grace period
+  and drained output pipes. Persist incomplete state before sending a signal.

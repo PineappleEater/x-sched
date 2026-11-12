@@ -36,3 +36,5 @@ Colab 适配器只读，不创建会话。需要大集群身份、隔离与公�
 
 [配置与 CLI](docs/configuration.md) · [Agent skill](compute_scheduler/agent/SKILL.md) ·
 [迁移方案（未执行）](docs/migration-from-workspace.md) · [当前限制](docs/roadmap.md)
+
+CPU 准入使用活跃计数与容器配额；持续低用量后按规则放宽记账，实测负载仍受上限约束。共享卡按整卡压力连续采样、逐个让出最近作业并给检查点留宽限。CPU 时间线、已上报吞吐和冒烟最佳值比例见面板；[移植核对](docs/portability-review.md)列出通用化边界。

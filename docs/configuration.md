@@ -2,8 +2,9 @@
 
 JSON is the only supported policy encoding in this release. See the complete
 [portable schema example](../examples/laboratory.json). Unknown fields are rejected.
-Runtime policy apply accepts the complete document but permits only `mode` and
-`gpu_priority` changes. Deployment fields and `hard_limits` cannot change through
+Runtime policy apply accepts the complete document and permits machine `mode`,
+`gpu_priority`, `cpu`, `cpu_hard_max` and mode `cpu_margin`, `yield_mem_frac` edits.
+All must remain within deployment bounds. Other fields and `hard_limits` cannot change through
 CLI/HTTP; an administrator changes them offline and restarts/revalidates a deployment.
 
 | Field | Meaning |
@@ -61,6 +62,12 @@ same cgroup when quota-limited). Unreadable attribution grants no CPU credit.
 Recent allocations already visible in active time are not charged twice. Legacy
 adapter snapshots without active counters use conservative load-based admission;
 partial or inconsistent active counters reject placement.
+After the policy's continuous underuse window, CPU accounting may borrow above
+the current physical target up to the configured accounting factor, bounded by
+the machine's absolute ceiling. New work's estimated CPU demand, observed pool
+CPU and unseen recent starts must still fit physical headroom. A telemetry gap
+resets the underuse window. Launch guards recheck fresh counters and controller
+evidence; this changes admission only, never an active process's thread count.
 Missing/nonfinite resource telemetry and explicit node memory pressure reject
 placement. Recent starts reserve requested host memory until the policy telemetry
 catch-up horizon; this deliberately favors safety while allocations become visible.
@@ -100,6 +107,20 @@ consumers remain held; explicit retry clears the yield marker and retains histor
 
 GPU process ownership that cannot be read is marked unknown. It cannot justify an
 external-owner yield; high unexplained usage also prevents new excess admission.
+Shared excess cards with small external jobs remain usable. Yielding requires
+known external work and total device usage strictly above the policy fraction
+for `gates.yield_samples` fresh consecutive readings. Signal only the most recent
+owned resumable job, preserve its incomplete marker first, and allow
+`gates.yield_grace_s` for checkpoints. Wait for that job and a new reading before
+another yield; usage at or below the threshold clears pressure.
+
+Progress/metrics may report `samples_per_s` or `tokens_per_s`, plus matching
+`best_samples_per_s` or `best_tokens_per_s`. The monitor displays measured values
+and their ratio; it never derives throughput from utilization. `batch_scan`
+measurements are available in GPU tooltips. Sustained optimization opportunities
+use `opportunity_*` gates and require a running pool job and known GPU ownership.
+CPU timeline areas show sampled pool/external usage, idle core-hours and a dashed
+booked-CPU line. GPU counts exclude CPU lanes; machine groups retain collapse state.
 
 Optional PyTorch helpers in `compute_scheduler.performance` profile steps and
 report peaks in the owning process. GPU compute time uses the union of kernel

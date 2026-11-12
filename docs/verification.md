@@ -19,6 +19,9 @@ datasets or write remote deployment configuration.
 | Explicit cancellation and SSH-input disconnect cleanup | owned PID/start identity and child-process fixtures |
 | Atomic policy, CAS, hard-limit rejection and rollback | injected I/O failure plus concurrent writers |
 | Active CPU time, I/O wait exclusion, quotas and process attribution | counter fixtures, PID reuse/cgroup isolation and live CPU-only collection |
+| Sustained CPU underuse, guarded overcommit and telemetry gaps | controlled timestamp/counter admission fixtures |
+| Total-memory yield pressure, sequential release and checkpoint grace | consecutive-sample fixtures, durable marker ordering and noisy CPU checkpoint process |
+| CPU lanes, measured throughput, editable parameters and preset table | pure annotations and desktop/mobile browser controls |
 | Demo HTTP tokens, origin/Host checks and rollback | loopback API integration |
 | Three tabs, language/theme, small viewport and stable overview DOM | headless Chromium integration |
 | Build-free artifacts and packaged agent skill | wheel/sdist build and clean-install smoke |

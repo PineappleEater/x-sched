@@ -42,6 +42,8 @@ policy; identities remain in your existing SSH configuration.
   Mode/priority edits cannot cross deployer-owned hard limits.
 * Atomic policy revisions, compare-and-swap, diff and rollback; local, SSH,
   cgroup-aware telemetry and a read-only Colab adapter.
+* Sampled CPU admission with guarded accounting overcommit; CPU timeline areas,
+  reported throughput and sequential shared-card yields with checkpoint grace.
 
 [Example laboratory policy](examples/laboratory.json) includes two shared
 servers, a personal machine and read-only Colab. Data labels map to paths in each
@@ -49,6 +51,7 @@ machine's `data` map. Declare `--needs demo_train` instead of guessing placement
 Policy numbers are deployment choices; examples do not grant resource access.
 
 [CLI and schema](docs/configuration.md) · [Design/API](docs/design.md) ·
+[Portability review](docs/portability-review.md) ·
 [Agent skill](compute_scheduler/agent/SKILL.md) · [Migration proposal](docs/migration-from-workspace.md)
 
 ## Safety and scope

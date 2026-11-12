@@ -197,6 +197,15 @@
     "peak_margin_gib": 1,
     "telemetry_max_age_s": 60,
     "recent_launch_s": 180,
-    "probe_max_age_s": 86400
+    "probe_max_age_s": 86400,
+    "yield_samples": 2,
+    "yield_grace_s": 300,
+    "cpu_underuse_frac": 0.6,
+    "cpu_underuse_seconds": 300,
+    "cpu_overcommit_factor": 1.5,
+    "cpu_min_charge_frac": 0.2,
+    "opportunity_util_pct": 80,
+    "opportunity_mem_frac": 0.4,
+    "opportunity_seconds": 1800
   }
 }

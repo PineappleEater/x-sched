@@ -67,3 +67,10 @@ def test_malformed_policy_rejected(value):
 def test_data_environment_collision(cfg):
     cfg['machines']['desktop']['data']={'a-b':'./one','a_b':'./two'}
     with pytest.raises(Rejected,match='collide'):validate(cfg)
+
+
+@pytest.mark.parametrize('filename',['single-machine.json','laboratory.json'])
+def test_documented_example_is_a_valid_deployable_policy(filename):
+    from pathlib import Path
+    path=Path(__file__).resolve().parents[1]/'examples'/filename
+    validate(json.loads(path.read_text()))

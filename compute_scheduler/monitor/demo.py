@@ -23,7 +23,10 @@ def policy():
     return validate(dict(version=1, revision=0, modes=modes, machines=machines,
                          gates=dict(probe_hours=1, family_size=3, min_gpu_busy_ratio=.7, min_util_pct=50,
                                     peak_request_factor=1.5, peak_account_factor=1.1, peak_margin_gib=1,
-                                    telemetry_max_age_s=60, recent_launch_s=180, probe_max_age_s=86400),
+                                    telemetry_max_age_s=60, recent_launch_s=180, probe_max_age_s=86400,
+                                    yield_samples=2, yield_grace_s=300, cpu_underuse_frac=.6,
+                                    cpu_underuse_seconds=300, cpu_overcommit_factor=1.5, cpu_min_charge_frac=.2,
+                                    opportunity_util_pct=80, opportunity_mem_frac=.4, opportunity_seconds=1800),
                          hard_limits={n: dict(gpus=list(m['gpus']), gpu_gib=max(m['gpus'].values()), cpu=m['cpu'],
                                                max_cards=m['max_cards'], excess_resumable_only=True) for n, m in machines.items()}))
 
@@ -54,12 +57,19 @@ def snapshot(p=None, now=None):
                 n = f'train-{i}-{g}'
                 done = 240 + int(now) % 120
                 jobs[n] = dict(name=n, machine=name, gpu=g, state='running', gpu_gib=cap * .6, cpu=4,
-                               started=anchor-1200, est_h=1, after=[], needs=[], progress=dict(done=done, total=800), team=teams[i % 3])
+                               started=anchor-1200, est_h=1, after=[], needs=[],
+                               progress=dict(done=done, total=800, samples_per_s=120+i*15, best_samples_per_s=180), team=teams[i % 3])
                 timeline.append(dict(machine=name, gpu=g, start=anchor, end=anchor+5400, name=n, team=teams[i % 3],
-                                     kind='job', memory_gib=cap*.6, total_gib=cap, estimated=True))
+                                     kind='job', memory_gib=cap*.6, total_gib=cap, estimated=True,
+                                     throughput=dict(value=120+i*15,unit='sample/s',ratio=(120+i*15)/180)))
             timeline.append(dict(machine=name, gpu=g, start=anchor+5700, end=anchor+7800, name='planned-grid', team=teams[(i+1)%3],
                                  kind='plan', memory_gib=cap*.4, total_gib=cap, estimated=True))
+        for slot in range(6):
+            timeline.append(dict(machine=name,gpu='cpu',start=anchor-(6-slot)*3600,end=anchor-(5-slot)*3600,
+                                 kind='cpu',name='CPU',owned=m['cpu']*.25,external=m['cpu']*.15,booked=m['cpu']*.5,
+                                 memory_gib=0,total_gib=m['cpu'],estimated=False))
         machines[name] = dict(ok=True, ts=now, gpus=gpus, cpu_total=m['cpu'], cpu_load=m['cpu']*.56,
+                              cpu_busy_cores=m['cpu']*.4,cpu_owned_cores=m['cpu']*.25,
                               memory_free_gib=64, disk_free_gib=512, **(dict(sessions=[{'name':'demo-session'}], cu_used=42) if m['adapter']=='colab' else {}))
     jobs['eval-pending'] = dict(name='eval-pending', state='pending', reason='CPU capacity exhausted', after=[], gpu_gib=0, cpu=8)
     return dict(ts=now, demo=True, machines=machines, jobs=jobs, timeline=timeline, unscheduled=[])

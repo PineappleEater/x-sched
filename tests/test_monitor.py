@@ -87,11 +87,31 @@ def test_browser_tabs_language_theme_policy_and_stable_dom(server,tmp_path):
         page.on('dialog',lambda dialog:dialog.accept())
         page.locator('#apply').click();page.wait_for_function('() => policy.revision === 1')
         page.locator('#rollback').click();page.wait_for_function('() => policy.revision === 2')
+        page.locator('[aria-label="desktop cpu"]').fill('8')
+        page.locator('[aria-label="desktop cpu"]').dispatch_event('change')
+        page.locator('[aria-label="normal yield_mem_frac"]').fill('.8')
+        page.locator('[aria-label="normal yield_mem_frac"]').dispatch_event('change')
+        page.locator('#apply').click();page.wait_for_function('() => policy.revision === 3')
+        assert page.evaluate('policy.machines.desktop.cpu') == 8
+        assert page.evaluate('policy.modes.normal.yield_mem_frac') == .8
+        page.locator('[data-tab="timeline"]').click()
+        page.wait_for_selector('.machine-group')
+        assert page.locator('.lane-label').filter(has_text='/ CPU').count() == 4
+        assert '4 GPU' not in page.locator('.machine-group').first.locator('summary').inner_text()
+        page.locator('.machine-group').first.evaluate('(el)=>el.open=false')
+        page.evaluate('refresh()');page.wait_for_timeout(200)
+        assert not page.locator('.machine-group').first.evaluate('(el)=>el.open')
+        page.locator('.machine-group').first.evaluate('(el)=>el.open=true')
+        page.evaluate('window.persisted=[...document.querySelectorAll(".card,.gpu,.bar,.lane,.machine-group,#jobs tr")]')
+        page.evaluate('async()=>{for(let i=0;i<10;i++)await refresh()}')
+        assert page.evaluate('window.persisted.every(el=>el.isConnected)')
         page.locator('#lang').click();assert page.locator('[data-tab="overview"]').inner_text()=='总览'
         page.locator('#theme').click();assert page.locator('body').evaluate('(el)=>el.classList.contains("dark")')
         page.set_viewport_size({'width':390,'height':844})
         for tab in ('overview','timeline','rules'):
             page.locator(f'[data-tab="{tab}"]').click()
             assert page.evaluate('document.documentElement.scrollWidth<=window.innerWidth')
+            sizes=page.evaluate('Array.from(new Set(Array.from(document.querySelectorAll("body *"),el=>getComputedStyle(el).fontSize)))')
+            assert set(sizes) <= {'12px','14px','18px','24px'}, sizes
         assert not errors,errors
         browser.close()
