@@ -15,7 +15,7 @@ def policy():
     for name, total, count, cpu, adapter in [('desktop', 24, 1, 12, 'local'), ('shared-a', 48, 2, 32, 'ssh_nvidia'),
                                              ('shared-b', 80, 2, 48, 'ssh_nvidia'), ('notebook', 16, 1, 8, 'colab')]:
         gpus = {str(g): total for g in range(count)}
-        machines[name] = dict(adapter=adapter, mode='normal', priority=1, gpu_priority={g: 5 for g in gpus},
+        machines[name] = dict(adapter=adapter, mode='normal', priority=1, probe_rank=1, gpu_priority={g: 5 for g in gpus},
                               gpus=gpus, cpu=cpu, cpu_hard_max=cpu, memory_floor_gib=1, data={'demo_train': './data/train'},
                               work='.', python='python3', shared=name.startswith('shared'), base_cards=1,
                               max_cards=count, allow_jobs=adapter != 'colab', ssh=name + '.example',

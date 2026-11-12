@@ -44,6 +44,7 @@
       "adapter": "local",
       "mode": "normal",
       "priority": 1,
+      "probe_rank": 1,
       "gpu_priority": {},
       "gpus": {},
       "cpu": 8,

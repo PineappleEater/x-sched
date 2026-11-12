@@ -11,7 +11,7 @@ datasets or write remote deployment configuration.
 | Per-card limits, stacking and priority | multi-card synthetic placement |
 | Dynamic CPU, recent starts, process counts and mode ceilings | CPU admission fixtures |
 | Cgroup CPU and memory quotas | synthetic cgroup filesystem |
-| Base/excess permissions and policy yield threshold | shared keeper fixtures |
+| Base/excess permissions, policy yield threshold and unknown ownership | shared keeper fixtures |
 | Fresh same-entrypoint/model probe on slowest candidate | probe rejection/acceptance fixtures |
 | Immutable commands, original-name retry and downstream release | full CPU queue lifecycle |
 | Explicit cancellation and SSH-input disconnect cleanup | owned PID/start identity and child-process fixtures |

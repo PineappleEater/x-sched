@@ -30,8 +30,7 @@ def tick(queue, snapshots=None, launch=True):
                 continue
             if m['shared']:
                 for g, row in snap.get('gpus', {}).items():
-                    # If attribution is unavailable, conservatively treat all observed use as external.
-                    row.setdefault('external_gib', row['used_gib'])
+                    # Unknown attribution cannot justify an external-owner yield.
                     row['owned_jobs'] = sum(j['state'] in ACTIVE and j.get('machine') == name and j.get('gpu') == g for j in jobs.values())
                 demand = [j for j in jobs.values() if j['state'] in ('pending', 'backlog') and name in candidates(p, j)]
                 keepers[name] = decide(m, effective(p, name), snap.get('gpus', {}), keepers.get(name, {}), bool(demand),

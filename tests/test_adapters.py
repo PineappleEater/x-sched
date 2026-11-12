@@ -58,3 +58,11 @@ def test_keeper_75_percent_yield_only_excess(cfg):
 def test_keeper_no_resumable_no_excess(cfg):
     m=cfg['machines']['shared-a'];par=effective(cfg,'shared-a')
     assert decide(m,par,rows(),{'idle_since':{'0':0,'1':0}},True,False,1000)['excess']==[]
+
+
+def test_unknown_ownership_never_triggers_external_yield(cfg):
+    m=cfg['machines']['shared-a'];par=effective(cfg,'shared-a')
+    unknown=rows(40)
+    for row in unknown.values():row.pop('external_gib')
+    r=decide(m,par,unknown,{'base':['0']},True,True,1000)
+    assert r['yield_gpus']==[] and r['excess']==[]

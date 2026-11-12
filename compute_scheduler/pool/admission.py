@@ -51,8 +51,8 @@ def validate_job(p, job, jobs, now=None):
         valid = valid and probe.get('entrypoint') == job['entrypoint'] and probe.get('model') == job['model']
         valid = valid and probe.get('machine') in names
         if valid:
-            slowest = max(names, key=lambda n: p['machines'][n]['priority'])
-            valid = probe['machine'] == slowest
+            slowest_rank = max(p['machines'][n]['probe_rank'] for n in names)
+            valid = p['machines'][probe['machine']]['probe_rank'] == slowest_rank
         if valid:
             busy, util, peak = (evidence.get(k, -1) for k in ('gpu_busy_ratio', 'util_pct', 'peak_gib'))
             valid = all(type(x) in (float, int) and math.isfinite(x) for x in (busy, util, peak))

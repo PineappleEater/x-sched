@@ -92,7 +92,7 @@ def test_probe_invalid_metrics(cfg,field,value):
 
 def test_same_entrypoint_model_slowest_and_recency(cfg):
     j=spec(est_h=2,probe='probe',gpu_gib=3,entrypoint='train.py',model='x',machines=['desktop','shared-a'])
-    cfg['machines']['shared-a']['priority']=2
+    cfg['machines']['shared-a']['probe_rank']=2
     pr=spec(name='probe',state='done',is_probe=True,machine='desktop',ended=time.time(),entrypoint='train.py',model='x',
             metrics={'gpu_busy_ratio':.8,'util_pct':90,'peak_gib':2})
     with pytest.raises(Rejected):validate_job(cfg,j,{'probe':pr})

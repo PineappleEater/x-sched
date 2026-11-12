@@ -44,6 +44,7 @@
       "adapter": "ssh_nvidia",
       "mode": "normal",
       "priority": 2,
+      "probe_rank": 2,
       "gpu_priority": {
         "0": 5,
         "1": 5
@@ -73,6 +74,7 @@
       "adapter": "ssh_nvidia",
       "mode": "normal",
       "priority": 2,
+      "probe_rank": 1,
       "gpu_priority": {
         "0": 5,
         "1": 5
@@ -102,6 +104,7 @@
       "adapter": "local",
       "mode": "normal",
       "priority": 1,
+      "probe_rank": 1,
       "gpu_priority": {
         "0": 5
       },
@@ -127,6 +130,7 @@
       "adapter": "colab",
       "mode": "normal",
       "priority": 1,
+      "probe_rank": 1,
       "gpu_priority": {},
       "gpus": {},
       "cpu": 8,

@@ -44,6 +44,7 @@ def collect(machine):
             processes = subprocess.run(['nvidia-smi', '--query-compute-apps=gpu_uuid,pid,used_gpu_memory',
                                         '--format=csv,noheader,nounits'], capture_output=True, text=True, timeout=10, check=True)
             owned = {g: 0.0 for g in out['gpus']}
+            known = {g: True for g in out['gpus']}
             for fields in csv.reader(io.StringIO(processes.stdout)):
                 if len(fields) != 3:
                     continue
@@ -53,9 +54,12 @@ def collect(machine):
                     if tagged and uuid in uuids:
                         owned[uuids[uuid]] += float(memory) / 1024
                 except (OSError, ValueError):
-                    pass
+                    if uuid in uuids:
+                        known[uuids[uuid]] = False
             for g, row in out['gpus'].items():
-                row['external_gib'] = max(0, row['used_gib'] - owned[g])
+                row['ownership_known'] = known[g]
+                if known[g]:
+                    row['external_gib'] = max(0, row['used_gib'] - owned[g])
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
             out.update(gpu_error=str(exc))
     return out

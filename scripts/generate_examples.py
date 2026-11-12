@@ -6,7 +6,7 @@ from pathlib import Path
 
 def machine(adapter='local', gpus=None, shared=False):
     gpus = gpus if gpus is not None else {'0': 24}
-    return dict(adapter=adapter, mode='normal', priority=1, gpu_priority={g: 5 for g in gpus},
+    return dict(adapter=adapter, mode='normal', priority=1, probe_rank=1, gpu_priority={g: 5 for g in gpus},
                 gpus=gpus, cpu=8, cpu_hard_max=12, memory_floor_gib=1, data={}, work='.',
                 python='python3', shared=shared, base_cards=min(1, len(gpus)), max_cards=len(gpus),
                 allow_jobs=adapter != 'colab', ssh='', colab_cli='colab', ledger='', disk_min_gib=1)
@@ -41,4 +41,5 @@ if __name__ == '__main__':
         lab[n]['work'] = '/srv/lab/jobs'
         lab[n]['data'] = {'demo_train': '/srv/lab/data/train'}
         lab[n]['priority'] = 2
+        lab[n]['probe_rank'] = 2 if n == 'shared-a' else 1
     (root / 'laboratory.json').write_text(json.dumps(policy(lab), indent=2) + '\n')

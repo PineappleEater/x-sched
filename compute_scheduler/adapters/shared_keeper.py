@@ -11,7 +11,7 @@ def decide(machine, parameters, gpus, previous, demand, resumable_demand, now):
             idle_since.setdefault(g, now)
         else:
             idle_since.pop(g, None)
-        if g not in base and row.get('external_gib', row['used_gib']) >= row['total_gib'] * parameters['yield_mem_frac']:
+        if g not in base and row.get('external_gib') is not None and row['external_gib'] >= row['total_gib'] * parameters['yield_mem_frac']:
             yielded.append(g)
     candidates = sorted((g for g in machine['gpus'] if g in idle_since and now - idle_since[g] >= parameters['idle_seconds']),
                         key=lambda g: (machine['gpu_priority'][g], int(g)))

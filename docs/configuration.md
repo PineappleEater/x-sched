@@ -16,6 +16,7 @@ CLI/HTTP; an administrator changes them offline and restarts/revalidates a deplo
 | `cpu`, `cpu_hard_max` | Base allocation target and absolute admission ceiling |
 | `memory_floor_gib`, `disk_min_gib` | Minimum free node resources before launch |
 | `shared`, `base_cards`, `max_cards` | Keeper-managed base/excess permission |
+| `probe_rank` | Relative speed class for probe placement; larger means slower, independent of machine preference |
 | `priority`, `mode`, `allow_jobs` | Machine preference, preset and submission permission |
 | `colab_cli`, `ledger` | Read-only CLI executable and optional JSONL CU ledger |
 | `modes` | All three presets: GPU fraction/margin, CPU fraction/margin, launch gap, stack limit, idle thresholds and yield fraction |
@@ -81,3 +82,11 @@ report_metrics(gpu_busy_ratio=0.85, util_pct=90, peak_gib=8)
 Single-controller queue JSON uses file locks and durable atomic replacement.
 Attempt history is retained on retry; scripts remain immutable. Explicit cancellation
 is terminal. A failed upstream holds downstream work until `retry --cascade`.
+
+GPU process ownership that cannot be read is marked unknown. It cannot justify an
+external-owner yield; high unexplained usage also prevents new excess admission.
+
+Optional PyTorch helpers in `compute_scheduler.performance` profile steps and
+report peaks in the owning process. GPU compute time uses the union of kernel
+intervals across streams; overlapping kernels are not counted twice. The runtime
+package does not install PyTorch or invoke CUDA during monitoring.

@@ -59,7 +59,7 @@ def _validate(p):
         require(bool(IDENTIFIER.fullmatch(name)), 'invalid machine name', 'use a simple identifier')
         fields = {'adapter', 'mode', 'priority', 'gpu_priority', 'gpus', 'cpu', 'cpu_hard_max',
                   'memory_floor_gib', 'data', 'work', 'python', 'shared', 'base_cards',
-                  'max_cards', 'allow_jobs', 'ssh', 'colab_cli', 'ledger', 'disk_min_gib'}
+                  'max_cards', 'allow_jobs', 'ssh', 'colab_cli', 'ledger', 'disk_min_gib', 'probe_rank'}
         require(set(m) == fields, f'{name}: invalid fields', 'use the example machine schema')
         require(m['mode'] in MODES and m['adapter'] in ('local', 'ssh_nvidia', 'colab'),
                 f'{name}: invalid adapter or mode', 'choose a supported adapter and mode')
@@ -72,7 +72,7 @@ def _validate(p):
             number(cap, 'GPU capacity', 0.01)
             number(m['gpu_priority'][g], 'GPU priority', 1, integer=True)
             require(m['gpu_priority'][g] <= 9, 'GPU priority out of range', 'use configured priority range 1..9')
-        for k in ('priority', 'cpu', 'cpu_hard_max', 'base_cards', 'max_cards'):
+        for k in ('priority', 'cpu', 'cpu_hard_max', 'base_cards', 'max_cards', 'probe_rank'):
             number(m[k], k, integer=True)
         require(m['base_cards'] <= m['max_cards'] <= len(m['gpus']), 'invalid card counts', 'use base <= max <= allowed GPU count')
         require(m['cpu'] <= m['cpu_hard_max'], 'CPU base exceeds ceiling', 'reduce base CPU')
