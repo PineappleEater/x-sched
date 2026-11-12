@@ -1,0 +1,13 @@
+.repo/
+.private/
+HANDOFF.md
+results.md
+*.bundle
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+build/
+dist/
+*.egg-info/
+.compute_scheduler/

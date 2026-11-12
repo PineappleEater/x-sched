@@ -1,0 +1,83 @@
+# Policy and CLI reference
+
+JSON is the only supported policy encoding in this release. See the complete
+[portable schema example](../examples/laboratory.json). Unknown fields are rejected.
+Runtime policy apply accepts the complete document but permits only `mode` and
+`gpu_priority` changes. Deployment fields and `hard_limits` cannot change through
+CLI/HTTP; an administrator changes them offline and restarts/revalidates a deployment.
+
+| Field | Meaning |
+| --- | --- |
+| `version`, `revision` | Schema and compare-and-swap revision |
+| `machines.<name>.adapter` | `local`, `ssh_nvidia`, `colab` |
+| `work`, `python`, `ssh` | Existing node working directory, interpreter, SSH alias |
+| `data` | Label-to-path map exported as normalized uppercase `XP_DATA_*` |
+| `gpus`, `gpu_priority` | Allowed device capacities in GiB and preference 1–9 |
+| `cpu`, `cpu_hard_max` | Base allocation target and absolute admission ceiling |
+| `memory_floor_gib`, `disk_min_gib` | Minimum free node resources before launch |
+| `shared`, `base_cards`, `max_cards` | Keeper-managed base/excess permission |
+| `priority`, `mode`, `allow_jobs` | Machine preference, preset and submission permission |
+| `colab_cli`, `ledger` | Read-only CLI executable and optional JSONL CU ledger |
+| `modes` | All three presets: GPU fraction/margin, CPU fraction/margin, launch gap, stack limit, idle thresholds and yield fraction |
+| `hard_limits` | Per-machine allowed GPUs, GPU/CPU/card ceilings and excess resumability |
+| `gates` | Probe scale/family threshold, freshness, efficiency, peak safety/accounting factors and recent-launch horizon |
+
+The minimal example intentionally contains no GPU. For GPU work, explicitly add
+the permitted device to both machine and hard-limit sets; configure physical
+capacity and margins. There is no auto-discovery that grants new GPU permissions.
+`hard_limits.excess_resumable_only` is always enforced for shared excess work in
+this release even if disabled in config; base/non-resumable work never moves.
+
+## Commands
+
+```sh
+compute-scheduler --policy policy.json --state .pool submit --name JOB --script job.sh \
+  --needs demo_train --gpu-gib 12 --cpu 4 --processes 4 --est-h 2 \
+  --probe PROBE --entrypoint train.py --model tiny
+compute-scheduler status
+compute-scheduler show JOB
+compute-scheduler cancel JOB
+compute-scheduler retry JOB --cascade
+compute-scheduler set-cpu JOB 4
+compute-scheduler backlog add --name OPTIONAL --script optional.sh --priority 9
+compute-scheduler policy diff proposed.json
+compute-scheduler policy apply proposed.json
+compute-scheduler policy rollback
+```
+
+All pool verbs also work under `compute-scheduler pool ...`. Dependencies use
+comma-separated `--after`; data uses comma-separated `--needs`. Default dependencies
+pin consumers to the producer machine. `--anywhere` is an explicit statement that
+outputs are accessible on other candidates or no upstream artifact is consumed.
+CPU-only jobs can set `--cpu-max` to borrow idle CPU within policy; GPU jobs use
+fixed CPU. `set-cpu` adjusts accounting, not live process thread settings.
+
+A GPU probe uses `--is-probe`, actual `--perf-probe` in its script, entrypoint and
+model identity. Record `gpu_busy_ratio`, `util_pct` and `peak_gib` with the progress
+metrics helper. Large/family runs require successful fresh matching evidence from
+the slowest candidate, or an explicitly authorized `--util-waiver` reason. Waivers
+are visible in retained queue records and never override hard limits.
+
+`router` runs until stopped; `router --once` performs one admission pass. `node`
+is the same controller-side local dispatch spelling, not a separately writable
+remote queue. Remote guards are invoked only by the controller over SSH; they
+recheck the policy payload and fresh telemetry. Only one router owns a state dir.
+A controller crash does not kill its independent supervisors. Losing a supervisor's
+SSH input channel makes the remote guard clean up its owned child process group.
+
+## Job contract
+
+Environment: `XP_WORK`, `XP_PY`, `XP_CPU`, `XP_GPU_FRACTION`, `XP_DATA_*`,
+`CUDA_VISIBLE_DEVICES`, `JOB_PROGRESS`, `JOB_METRICS`. CUDA memory fractions and
+worker counts are cooperative; no per-job cgroup sandbox is installed.
+
+```python
+from compute_scheduler.progress import update, report_metrics
+update(done=25, total=100, stage="train")
+# Call from the measurement/owning process, using actual measured values.
+report_metrics(gpu_busy_ratio=0.85, util_pct=90, peak_gib=8)
+```
+
+Single-controller queue JSON uses file locks and durable atomic replacement.
+Attempt history is retained on retry; scripts remain immutable. Explicit cancellation
+is terminal. A failed upstream holds downstream work until `retry --cascade`.
