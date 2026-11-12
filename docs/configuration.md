@@ -52,6 +52,10 @@ pin consumers to the producer machine. `--anywhere` is an explicit statement tha
 outputs are accessible on other candidates or no upstream artifact is consumed.
 CPU-only jobs can set `--cpu-max` to borrow idle CPU within policy; GPU jobs use
 fixed CPU. `set-cpu` adjusts accounting, not live process thread settings.
+The base CPU target never overrides external load or the physical CPU limit.
+Missing/nonfinite resource telemetry and explicit node memory pressure reject
+placement. Recent starts reserve requested host memory until the policy telemetry
+catch-up horizon; this deliberately favors safety while allocations become visible.
 
 A GPU probe uses `--is-probe`, actual `--perf-probe` in its script, entrypoint and
 model identity. Record `gpu_busy_ratio`, `util_pct` and `peak_gib` with the progress
@@ -82,6 +86,9 @@ report_metrics(gpu_busy_ratio=0.85, util_pct=90, peak_gib=8)
 Single-controller queue JSON uses file locks and durable atomic replacement.
 Attempt history is retained on retry; scripts remain immutable. Explicit cancellation
 is terminal. A failed upstream holds downstream work until `retry --cascade`.
+Resumable work interrupted for a shared-card yield is retained as failed with a
+yield reason, including when a cooperative checkpoint exits successfully. Its
+consumers remain held; explicit retry clears the yield marker and retains history.
 
 GPU process ownership that cannot be read is marked unknown. It cannot justify an
 external-owner yield; high unexplained usage also prevents new excess admission.

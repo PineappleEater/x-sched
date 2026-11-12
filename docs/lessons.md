@@ -26,3 +26,12 @@
   time. Plans are estimates, not promises of future hardware availability.
 * **Sampler termination must not change the job result.** A background sampler's
   signal exit code must not overwrite a successful training return code.
+* **A base target is not reserved ownership.** External CPU demand reduces the
+  admission ceiling below the nominal base target. Recent starts also need host
+  memory reservations while their allocations are absent from telemetry.
+* **A checkpoint exit is not completion.** A yielded job may exit successfully
+  after saving state. Preserve the incomplete marker and hold consumers until
+  explicit recovery; a zero exit code alone must not release the dependency.
+* **Resource telemetry must fail closed.** Missing or nonfinite memory, disk or
+  CPU data cannot grant capacity. A node reporting memory pressure must reject
+  new placements at both controller and launch guard.

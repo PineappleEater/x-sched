@@ -125,3 +125,30 @@ def test_completed_peak_bound_can_admit_without_changing_request(cfg):
     assert chosen['gpu']=='0'
     assert chosen['gpu_fraction']==pytest.approx(5.4/24)
     assert j['gpu_gib']==15
+
+
+def test_cpu_base_target_yields_to_external_load(cfg):
+    with pytest.raises(Rejected, match='CPU'):
+        placement(cfg, spec(gpu_gib=0), 'desktop', snap(cpu=12, load=12), {})
+    assert placement(cfg, spec(gpu_gib=0, cpu=2), 'desktop', snap(cpu=12, load=8), {})['allocated_cpu']==2
+
+
+@pytest.mark.parametrize('field', ['memory_free_gib', 'disk_free_gib', 'cpu_total', 'cpu_load'])
+@pytest.mark.parametrize('value', [None, float('nan'), float('inf'), -1])
+def test_resource_telemetry_fails_closed(cfg, field, value):
+    snapshot=snap();snapshot[field]=value
+    with pytest.raises(Rejected, match='resource telemetry'):
+        placement(cfg, spec(gpu_gib=0), 'desktop', snapshot, {})
+
+
+def test_host_memory_pressure_and_unobserved_recent_starts(cfg):
+    snapshot=snap();snapshot['mem_low']=True
+    with pytest.raises(Rejected, match='memory pressure'):
+        placement(cfg, spec(gpu_gib=0), 'desktop', snapshot, {})
+    snapshot.pop('mem_low');snapshot['memory_free_gib']=10
+    peer=spec(name='peer', state='placed', machine='desktop', allocated_cpu=1,
+              started=time.time(), memory_gib=8)
+    with pytest.raises(Rejected, match='host memory'):
+        placement(cfg, spec(gpu_gib=0, memory_gib=8), 'desktop', snapshot, {'peer':peer})
+    peer['started']=0
+    assert placement(cfg, spec(gpu_gib=0, memory_gib=8), 'desktop', snapshot, {'peer':peer})

@@ -10,10 +10,12 @@ datasets or write remote deployment configuration.
 | Peak accounting without double deduction | independent observed/reserved memory fixture |
 | Per-card limits, stacking and priority | multi-card synthetic placement |
 | Dynamic CPU, recent starts, process counts and mode ceilings | CPU admission fixtures |
+| External CPU load below base target, memory-pressure rejection, missing/nonfinite telemetry and recent host-memory reservations | fail-closed admission fixtures |
 | Cgroup CPU and memory quotas | synthetic cgroup filesystem |
 | Base/excess permissions, policy yield threshold and unknown ownership | shared keeper fixtures |
 | Fresh same-entrypoint/model probe on slowest candidate | probe rejection/acceptance fixtures |
 | Immutable commands, original-name retry and downstream release | full CPU queue lifecycle |
+| Cooperative zero-exit yield remains incomplete and holds consumers | local CPU race fixture and explicit retry |
 | Explicit cancellation and SSH-input disconnect cleanup | owned PID/start identity and child-process fixtures |
 | Atomic policy, CAS, hard-limit rejection and rollback | injected I/O failure plus concurrent writers |
 | Demo HTTP tokens, origin/Host checks and rollback | loopback API integration |

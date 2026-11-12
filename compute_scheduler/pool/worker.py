@@ -179,7 +179,12 @@ def supervise(queue, name):
             job = jobs[name]
             progress = read(queue.root / 'progress' / (name + '.json'), {})
             metrics = read(queue.root / 'metrics' / (name + '.json'), {})
-            job.update(state='cancelled' if job.get('cancel_requested') else 'done' if rc == 0 else 'failed',
+            # A cooperative checkpoint may exit zero after a yield signal. It
+            # has not finished its work: never release dependent consumers.
+            if job.get('yield_requested'):
+                error = 'yielded before completion; retry the resumable job explicitly'
+            job.update(state='cancelled' if job.get('cancel_requested') else
+                       'failed' if job.get('yield_requested') else 'done' if rc == 0 else 'failed',
                        ended=time.time(), rc=rc, error=error, metrics=metrics, progress=progress)
             atomic(queue.path, jobs)
 

@@ -143,3 +143,27 @@ def test_policy_change_affects_pending_only(queue):
     rec=queue.load()['kept'];p=queue.policy.load();p['machines']['desktop']['mode']='conservative';queue.policy.apply(p)
     assert queue.load()['kept']['pid']==rec['pid']
     assert wait_terminal(queue,'kept')['state']=='done'
+
+
+def test_cooperative_yield_zero_exit_holds_consumers_and_can_retry(queue, tmp_path):
+    ready=tmp_path/'ready'
+    completed=tmp_path/'checkpointed'
+    queue.submit('checkpoint', f'touch {ready}; while [ ! -e {completed} ]; do sleep 0.1; done; exit 0', resumable=True)
+    queue.submit('consumer', 'true', after=['checkpoint'])
+    tick(queue)
+    deadline=time.monotonic()+5
+    while not ready.exists() and time.monotonic()<deadline:time.sleep(.05)
+    assert ready.exists()
+    from compute_scheduler.storage import locked
+    with locked(queue.lock):
+        jobs=queue.load();jobs['checkpoint']['yield_requested']=True
+        atomic(queue.path,jobs)
+    # Model a checkpoint completing as the controller requests a yield. Even a
+    # successful backend exit must not override the durable incomplete marker.
+    completed.touch()
+    result=wait_terminal(queue,'checkpoint')
+    assert result['rc']==0 and result['state']=='failed' and 'yielded' in result['error']
+    tick(queue, {}, launch=False)
+    assert queue.load()['consumer']['state']=='held'
+    assert queue.retry('checkpoint', cascade=True)==['checkpoint', 'consumer']
+    assert not queue.load()['checkpoint'].get('yield_requested')

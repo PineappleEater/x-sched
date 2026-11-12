@@ -85,7 +85,9 @@ def cpu_capacity(machine, params, snapshot, running, p, now):
     elastic = min(params['cpu_hard_max'], total - outside - params['cpu_margin'])
     # Recent requests compensate for lagging load averages. Never exceed the hard ceiling.
     overcommit = reserved + total - params['cpu_margin'] - observed - recent
-    return max(0, int(min(params['cpu_hard_max'], max(min(params['cpu'], elastic), overcommit))))
+    # The base target is never a right to displace external load. Both the
+    # elastic target and recent-launch headroom must fit actual capacity.
+    return max(0, int(min(params['cpu_hard_max'], elastic, overcommit)))
 
 
 def placement(p, job, name, snap, jobs, now=None):
@@ -93,9 +95,18 @@ def placement(p, job, name, snap, jobs, now=None):
     require(name in candidates(p, job), 'machine/data restriction', 'select a permitted machine with all labels')
     require(snap.get('ok') and 0 <= now - snap.get('ts', 0) <= p['gates']['telemetry_max_age_s'],
             'missing or stale telemetry', 'refresh node telemetry')
+    for key in ('memory_free_gib', 'disk_free_gib', 'cpu_total', 'cpu_load'):
+        value = snap.get(key)
+        require(type(value) in (int, float) and math.isfinite(value) and value >= 0,
+                'invalid resource telemetry', 'refresh complete finite node telemetry')
+    require(not snap.get('mem_low'), 'node memory pressure', 'wait for memory recovery')
     m, par = p['machines'][name], effective(p, name)
     running = [j for j in jobs.values() if j['state'] in ('running', 'placed') and j.get('machine') == name and j['name'] != job['name']]
-    require(snap.get('memory_free_gib', 0) >= m['memory_floor_gib'] + job['memory_gib'],
+    # Starts sharing one snapshot have not necessarily allocated their working
+    # sets yet. Reserve their host memory until the telemetry catch-up horizon.
+    recent_memory = sum(j['memory_gib'] for j in running
+                        if now - j.get('started', now) < p['gates']['recent_launch_s'])
+    require(snap['memory_free_gib'] >= m['memory_floor_gib'] + job['memory_gib'] + recent_memory,
             'insufficient host memory', 'reduce concurrency or memory request')
     require(snap.get('disk_free_gib', 0) >= m['disk_min_gib'], 'disk below floor', 'free only owned regenerable outputs')
     reserved = sum(j['allocated_cpu'] for j in running)
