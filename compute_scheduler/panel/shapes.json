@@ -1,0 +1,199 @@
+{
+ "quota": {
+  "schema": 1,
+  "balance_cu": null,
+  "observed_ts": null,
+  "events": [],
+  "tranches": [],
+  "balance_source": "xcluster 策略 paid.balance_cu",
+  "burn_rate": {
+   "ts": null,
+   "tranches": [],
+   "min_daily_cu": null,
+   "max_daily_cu": null,
+   "capacity_gap_cu": null,
+   "queued_cu": null,
+   "active_only_with_real_queue": false,
+   "urgency": false
+  },
+  "collection_ok": false,
+  "collection_error": "暂无数据",
+  "usage": {},
+  "rates_cu_h": {},
+  "stale": true,
+  "age_s": null,
+  "total_remaining_cu": null,
+  "eligible_gpus": [],
+  "source": "xcluster"
+ },
+ "daily": {
+  "idle_hours": {},
+  "low_hours": {},
+  "low_hours_by_line": {},
+  "alerts_by_line": {},
+  "alert_outcomes": {},
+  "plan_events": [],
+  "plan_deadline_conflicts": {},
+  "retry_escalations": {},
+  "filler_stock": {},
+  "idle_runnable": {}
+ },
+ "core": {
+  "demo": false,
+  "muted_recent": [],
+  "router_health": {
+   "code_sha": "",
+   "sha_match": true,
+   "backlog": {},
+   "hosts_old_agent": []
+  },
+  "schedule_plan": {
+   "total": 0,
+   "scheduled_count": 0,
+   "blocked_count": 0,
+   "jobs": {},
+   "order": [],
+   "by_machine": {},
+   "solver": {
+    "actions": [],
+    "rejected": [],
+    "eta": {}
+   }
+  },
+  "ops_agent": {
+   "installed": false,
+   "observation": {},
+   "budget": {},
+   "runs": [],
+   "today_counts": {},
+   "operations": [],
+   "outbox": [],
+   "daily_briefing": {}
+  },
+  "chat_history": [],
+  "log_source": "router",
+  "log_sources": {},
+  "log_lines": [
+   "（xcluster 面板暂无调度核心日志）"
+  ]
+ },
+ "card": {
+  "error": "xcluster 面板没有任务卡报告（暂无数据）"
+ },
+ "_note": "现网 /api/* 里 xcluster 还没有来源的部分：按现网格式给空值，页面显示“暂无”。server.py 运行时只填动态字段。",
+ "gpu": {
+  "goodput_ratio": null,
+  "goodput_mean_ratio": null,
+  "throughput_saturated": null,
+  "throughput_reason": "",
+  "memory_fill_ratio": null
+ },
+ "machine": {
+  "same_host_as": null,
+  "gpu_stale": null,
+  "sessions": null,
+  "colab": null,
+  "node_queued_count": 0,
+  "throughput": [],
+  "node_status": {}
+ },
+ "session": {
+  "total_memory_gib": null,
+  "util_history": [],
+  "util_15m": null,
+  "util_30m": null,
+  "cu_estimate": null,
+  "idle_minutes": null,
+  "underfilled": false,
+  "orphan": false,
+  "data_ts": null,
+  "source": "xcluster",
+  "expected_end": null,
+  "client": "调度 xcluster",
+  "cpu_pct": null,
+  "cpu_n": null,
+  "ram_used_gib": null,
+  "ram_total_gib": null,
+  "underfull": false,
+  "cu_used": null,
+  "history": [],
+  "capabilities": {
+   "claim": false,
+   "stop": false
+  }
+ },
+ "colab_row": {
+  "same_host_as": null,
+  "fast_age_s": 0.0,
+  "gpu_stale": null,
+  "gpu_age_s": 0.0,
+  "jobs": [],
+  "node_queued_count": 0,
+  "ok": true,
+  "err": "",
+  "stale_s": null,
+  "display_stale": null,
+  "cpu_busy_pct": null,
+  "cpu_cores": null,
+  "load1": null,
+  "mem_total_gb": null,
+  "mem_avail_gb": null,
+  "gpus": [],
+  "gpu_availability": {},
+  "running_count": 0,
+  "cpu_own_cores": null,
+  "mem_own_gb": null,
+  "thru_jobs": null,
+  "throughput": null
+ },
+ "colab": {
+  "ok": true,
+  "err": "",
+  "ledger_source": null,
+  "ledger_mtime": null,
+  "cu": {},
+  "idle_warning": null
+ },
+ "colab_frame": {
+  "source": "xcluster",
+  "resolution_s": 10,
+  "mem": null,
+  "other": 0.0,
+  "cpu": null,
+  "memory": null,
+  "reasons": {
+   "cpu": "来源未记录此指标"
+  }
+ },
+ "tl_job": {
+  "kind": "history",
+  "approximate": false,
+  "source": "xcluster",
+  "active": null,
+  "forecast_error_s": null,
+  "pid": null,
+  "proc": null,
+  "user": null,
+  "cancel_requested": null
+ },
+ "timeline": {
+  "custom": true,
+  "unlocated": [],
+  "external_users": [],
+  "plan": [],
+  "format": "columns-v1",
+  "method": "xcluster 面板：作业区间来自本服务记录的 hub 尝试；占卡状态按 10 秒/1 分钟采样"
+ },
+ "alert": {
+  "gpu": "-",
+  "card": null,
+  "notified": false,
+  "capped": false,
+  "held": false,
+  "muted_hold": false,
+  "resolution": null,
+  "resolution_at": null,
+  "waived": false,
+  "waiver": ""
+ }
+}

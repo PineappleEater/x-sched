@@ -1,0 +1,605 @@
+"""2026-11-23 调度效率与可靠性硬化全套回归测试：
+1. relay 超长文件清单走 bash -s + tar -T，免疫 OSError(7, 'Argument list too long')；
+2. acquire 遇到 rc=2 / quota full 时对整个 quota_group 统一冷却，release 成功立即清零；
+3. 全池静态致命 lost 立即终态失败 + 非数组任务全局尝试上限（不计 preempted）；
+4. Colab require_local_smoke 门禁与 rc=42 / IMPORT_ERR 退避；
+5. 短作业 done (>=45s) 进入同族样本库 + 同族实测 CPU 向下校准（治理 16 核虚报）+ cpu_lend warmup_s 可配；
+6. DB.archive 自动回收 freelist 空洞 + gc_code_snapshots 仅清过期未引用快照；
+7. solver.admit 放行构建脚本 tests-v4.init.gradle 同时严守数据测试集红线；
+8. compute_efficiency_audit 合并读取 archive-*.jsonl 覆盖 7 天并准确拆分抢占纯损。
+"""
+import importlib.util
+import json
+import os
+import shutil
+import sys
+import tempfile
+import time
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+XK = os.path.join(os.path.dirname(HERE), 'compute_scheduler', 'kernel')
+SCRIPTS = os.path.join(os.path.dirname(XK), 'gates')
+sys.path.insert(0, XK)
+sys.path.insert(0, HERE)
+
+import hub as H  # noqa: E402
+import relay as R  # noqa: E402
+import solver  # noqa: E402
+from schema import DB, Req, Slot, Task  # noqa: E402
+from test_calib_pin import Base, run_att, round_, submit  # noqa: E402
+
+
+class LocalRunner(R.Runner):
+    """把任意 ssh 别名重定向到本地 bash 执行，用于真实 tar/bash 端到端测试。"""
+    def argv(self, alias, cmd='bash -s'):
+        return ['bash', '-c', cmd] if cmd != 'bash -s' else ['bash', '-s']
+
+
+class EfficiencyHardeningTests(Base):
+    def test_relay_long_rels_shared_and_pipe_no_arg_max(self):
+        td = tempfile.mkdtemp(prefix='xk_longrels_')
+        try:
+            src_d = os.path.join(td, 'src')
+            dst_d = os.path.join(td, 'dst')
+            os.makedirs(os.path.join(src_d, 'many'), exist_ok=True)
+            rels = []
+            # 220 files with long paths (~26 KB total) -> triggers _needs_tar_list + bash -s + tar -T
+            for i in range(220):
+                name = f'many/unit_{i:04d}_' + ('a' * 95) + '.txt'
+                p = os.path.join(src_d, name)
+                with open(p, 'w') as f:
+                    f.write(f'payload-{i}\n')
+                rels.append(name)
+            self.assertTrue(R._needs_tar_list(rels))
+            cfg = dict(
+                pools={'pool:a': {'ssh': ''}, 'pool:b': {'ssh': ''}},
+                relay=dict(
+                    enabled=True, inline=True,
+                    pool_dirs={'pool:a': {'work': src_d}, 'pool:b': {'work': dst_d}},
+                    shared_fs=[{'pools': ['pool:a', 'pool:b'], 'prefix': td, 'run_on': 'pool:a', 'max': 2}],
+                ),
+            )
+            rl = R.Relay(cfg, runner=LocalRunner())
+            m = rl.measure('pool:a', [('x', 'work', rels)])['x']
+            self.assertEqual(m['rc'], 0)
+            self.assertEqual(m['files'], 220)
+            # 1. Shared-fs bypass path
+            job = dict(kind='copy', key=('copy', 'work:t1', 'pool:b'), aid='work:t1',
+                       src='pool:a', dst='pool:b', root='work', rels=rels, sha=m['sha'],
+                       _route='shared:pool:a+pool:b')
+            res = rl.do_copy(job)
+            self.assertTrue(res.get('ok'), res)
+            self.assertEqual(res.get('sha'), m['sha'])
+            # 2. Normal pipe path (no bypass)
+            dst_d2 = os.path.join(td, 'dst2')
+            cfg2 = dict(
+                pools={'pool:a': {'ssh': ''}, 'pool:b': {'ssh': ''}},
+                relay=dict(enabled=True, inline=True,
+                           pool_dirs={'pool:a': {'work': src_d}, 'pool:b': {'work': dst_d2}}),
+            )
+            rl2 = R.Relay(cfg2, runner=LocalRunner())
+            job2 = dict(kind='copy', key=('copy', 'work:t2', 'pool:b'), aid='work:t2',
+                        src='pool:a', dst='pool:b', root='work', rels=rels, sha=m['sha'])
+            res2 = rl2.do_copy(job2)
+            self.assertTrue(res2.get('ok'), res2)
+            self.assertEqual(res2.get('sha'), m['sha'])
+        finally:
+            shutil.rmtree(td, ignore_errors=True)
+
+    def test_quota_group_cooldown_and_release_clears(self):
+        self.hub.slots['gpu-cluster/0'] = Slot('gpu-cluster/0', 'gpu-cluster', '0', '32g', 32.0, 'pool:gpu-cluster', 'booting', quota_group='gpu-cluster')
+        self.hub.slots['gpu-cluster/1'] = Slot('gpu-cluster/1', 'gpu-cluster', '1', '32g', 32.0, 'pool:gpu-cluster', 'acquirable', quota_group='gpu-cluster')
+        self.hub.slots['gpu-node-c/1'] = Slot('gpu-node-c/1', 'gpu-node-c', '1', '141g', 141.0, 'pool:gpu-node-c', 'acquirable', quota_group='gpu-cluster')
+        self.hub.slots['other/0'] = Slot('other/0', 'other', '0', '24g', 24.0, 'pool:other', 'acquirable', quota_group='other')
+        self.hub.acquire_failed('gpu-cluster/0', 2, 'account quota full (gpu-cluster + gpu-node-c share 6 cards)')
+        now = time.time()
+        self.assertGreater(self.hub.cool.get('gpu-cluster/0', 0), now + 60)
+        self.assertGreater(self.hub.cool.get('gpu-cluster/1', 0), now + 60)
+        self.assertGreater(self.hub.cool.get('gpu-node-c/1', 0), now + 60)
+        self.assertNotIn('other/0', self.hub.cool)
+        # Releasing a card in the group clears cooldown immediately
+        self.hub.quota_released('gpu-cluster')
+        self.assertNotIn('gpu-cluster/0', self.hub.cool)
+        self.assertNotIn('gpu-cluster/1', self.hub.cool)
+        self.assertNotIn('gpu-node-c/1', self.hub.cool)
+
+    def test_static_lost_fails_fast_and_attempt_cap_ignores_preempted(self):
+        # 1. Static code snapshot unsafe path fails immediately without bouncing across hosts
+        t_bad = submit(self.hub, 'bad-snap', self.now, gpu_gib=8, cpu=4)
+        a0 = run_att(self.hub, t_bad, 'a/0', self.now - 5)
+        self.hub.end_attempt(a0, None, self.now, 'lost: code snapshot unsafe path ../foo.py')
+        self.assertEqual(t_bad.state, 'failed')
+
+        # 2. Repeated lost/quick-fail hits max_total_attempts cap, while preempted does NOT count toward cap
+        self.hub.cfg['max_total_attempts'] = 4
+        t_cap = submit(self.hub, 'storm-job', self.now, gpu_gib=8, cpu=4)
+        # 5 preempted attempts should never trip the cap
+        for i in range(5):
+            ap = run_att(self.hub, t_cap, 'a/0', self.now - 200 + i)
+            ap.stopping = True
+            self.hub.end_attempt(ap, -15, self.now - 100 + i, 'preempted for priority')
+        self.assertEqual(t_cap.state, 'pending')
+        # 4 lost attempts trip cap -> failed
+        for i in range(4):
+            al = run_att(self.hub, t_cap, 'a/0', self.now - 50 + i)
+            self.hub.end_attempt(al, None, self.now - 40 + i, 'lost: agent no longer reports it')
+        self.assertEqual(t_cap.state, 'failed')
+
+    def test_short_done_job_samples_and_cpu_down_calibration(self):
+        # 3 short done jobs (60s each, req cpu=16, actual cpu_cores_avg=1.0) -> enter fam & calibrate new job cpu 16 -> 4
+        for i in range(3):
+            ti = submit(self.hub, f'eval-fast-f{i}', self.now - 500, gpu_gib=12, cpu=16)
+            ai = run_att(self.hub, ti, 'a/0', self.now - 400 + i * 70,
+                         receipt=dict(vram_peak_gib=6.0, cpu_cores_avg=1.0, cpu_granted=16.0, gpu_busy_ratio=0.25))
+            self.hub.end_attempt(ai, 0, self.now - 340 + i * 70, '')
+        # Also verify a short FAILED job (60s) is NOT added with 0 peaks
+        tf = submit(self.hub, 'eval-shortfail-f0', self.now - 500, gpu_gib=12, cpu=16)
+        af = run_att(self.hub, tf, 'a/0', self.now - 100, receipt=dict(vram_peak_gib=0.05, cpu_cores_avg=0.1))
+        self.hub.end_attempt(af, 1, self.now - 40, 'rc=1')
+        self.assertNotIn(('eval-shortfail', '24g'), self.hub.fam)
+
+        t_new = submit(self.hub, 'eval-fast-f9', self.now, gpu_gib=12, cpu=16)
+        t_strict = submit(self.hub, 'eval-fast-f10', self.now, gpu_gib=12, cpu=16, cpu_strict='1')
+        snap = round_(self.hub, self.now)
+        by_id = {x.id: x for x in snap.tasks}
+        self.assertEqual(by_id[t_new.id].req.cpu, 4.0, '同族实测 1.0 核应将申报 16 核校准至 GPU_CPU_MIN=4 核')
+        self.assertLess(by_id[t_new.id].req.vram, 12.0, '短 done 作业实测 6G 显存应触发显存校准')
+        self.assertEqual(by_id[t_strict.id].req.cpu, 16.0, '# cpu_strict=1 应退出 CPU 校准')
+
+    def test_cpu_lend_configurable_warmup(self):
+        self.hub.cfg['cpu_lend'] = dict(window_s=240, warmup_s=60)
+        t = submit(self.hub, 'short-lend-f0', self.now, gpu_gib=8, cpu=16)
+        run_att(self.hub, t, 'a/0', self.now - 320,
+                receipt=dict(cpu_cores_avg=1.0, cpu_granted=16.0, window_s=240))
+        snap = round_(self.hub, self.now)
+        D = {r.task: r.D for r in snap.running}[t.id]
+        self.assertEqual(D.cpu, 2.0)
+
+    def test_colab_require_local_smoke_and_rc42_backoff(self):
+        # Register colab slot and policy
+        self.hub.slots['colab/0'] = Slot('colab/0', 'colab', '0', 'l4', 22.0, 'pool:drive', 'acquirable')
+        self.hub.pool_of['colab'] = 'pool:drive'
+        cp = {'enabled': True, 'auto': True, 'require_local_smoke': True}
+        t = submit(self.hub, 'freshfam-f0', self.now, gpu_gib=8, cpu=4)
+        why1 = self.hub.colab_auto_check(t, None, t.req, cp, 22.0, (), self.now)
+        self.assertIn('require_local_smoke', why1)
+        # Once one member finishes locally, smoke gate clears
+        a_ok = run_att(self.hub, t, 'a/0', self.now - 120, receipt=dict(vram_peak_gib=5.0, cpu_cores_avg=1.0))
+        self.hub.end_attempt(a_ok, 0, self.now - 60, '')
+        self.assertTrue(self.hub.fam_has_success(t.family))
+        # rc=42 on Colab triggers stage/env backoff
+        t2 = submit(self.hub, 'freshfam-f1', self.now, gpu_gib=8, cpu=4)
+        a_col = run_att(self.hub, t2, 'colab/0', self.now - 30)
+        a_col.state, a_col.rc, a_col.reason = 'failed', 42, 'rc=42'
+        self.assertTrue(self.hub.colab_stage_result(t2, a_col, self.now))
+        self.assertTrue(self.hub.colab_blocked(t2.family, auto=False, now=self.now))
+
+    def test_gc_code_snapshots_preserves_active_deletes_old(self):
+        cdir = tempfile.mkdtemp(prefix='xk_codegc_')
+        try:
+            self.hub.cfg['code_dir'] = cdir
+            self.hub.cfg['code_gc_keep_s'] = 3600
+            old_active = os.path.join(cdir, 'sha_active.tgz')
+            old_orphan = os.path.join(cdir, 'sha_orphan.tgz')
+            fresh_orphan = os.path.join(cdir, 'sha_fresh.tgz')
+            for p in (old_active, old_orphan, fresh_orphan):
+                with open(p, 'wb') as f:
+                    f.write(b'x' * 1024)
+            old_t = self.now - 7200
+            os.utime(old_active, (old_t, old_t))
+            os.utime(old_orphan, (old_t, old_t))
+            os.utime(fresh_orphan, (self.now - 100, self.now - 100))
+            submit(self.hub, 'live-code-job', self.now, gpu_gib=8, cpu=4, code_sha='sha_active')
+            removed = self.hub.gc_code_snapshots(self.now)
+            self.assertEqual(removed, 1)
+            self.assertTrue(os.path.exists(old_active))
+            self.assertFalse(os.path.exists(old_orphan))
+            self.assertTrue(os.path.exists(fresh_orphan))
+        finally:
+            shutil.rmtree(cdir, ignore_errors=True)
+
+    def test_solver_allows_gradle_and_blocks_data_tests(self):
+        ok_gradle = Task('g', script='gradle -I _scratch/android-build/r7/tests-v4.init.gradle assembleDebug\n', req=Req(0, 0, 2, 0))
+        self.assertEqual(solver.admit(ok_gradle, known_tasks={}), [])
+        bad_data = Task('d', script='python eval.py --split $XP_DATA/x/test-split/ids.json\n', req=Req(4, 0, 2, 0))
+        self.assertTrue(solver.admit(bad_data, known_tasks={}))
+
+    def test_efficiency_audit_reads_archive_and_preempt_loss(self):
+        spec = importlib.util.spec_from_file_location('cea', os.path.join(SCRIPTS, 'audit.py'))
+        cea = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cea)
+        td = tempfile.mkdtemp(prefix='xk_audit_')
+        try:
+            dbp = os.path.join(td, 'hub.db')
+            adir = os.path.join(td, 'archive')
+            os.makedirs(adir, exist_ok=True)
+            db = DB(dbp, adir)
+            now = time.time()
+            # 1 hot done task (1h, busy=0.8)
+            t1 = Task(id='fam-hot-s0', line='sm', req=Req(16, 0, 8, 8), state='done', finished_ts=now - 60)
+            db.put_task(t1)
+            from schema import Attempt
+            a1 = Attempt('fam-hot-s0~1', 'fam-hot-s0', 'gpu-cluster', 'gpu-cluster/0', '0', Req(16, 0, 8, 8), 'done',
+                         now - 3660, now - 3660, now - 60, 0, '', receipt={'gpu_busy_ratio': 0.8, 'cpu_cores_avg': 1.0, 'cpu_granted': 16.0})
+            db.put_attempt(a1)
+            db.commit()
+            # 2 archived attempts 3 days ago: one acquire-failed preempted (loss=2h), one resumable normal preempted (ckpt=1h)
+            day_str = time.strftime('%Y-%m-%d', time.gmtime(now - 3 * 86400))
+            arch = os.path.join(adir, f'archive-{day_str}.jsonl')
+            with open(arch, 'w') as f:
+                f.write(json.dumps({'kind': 'task', 'id': 'fam-old-s0', 'line': 'vision', 'req': {'vram': 16, 'cpu': 16}, 'resumable': True}) + '\n')
+                f.write(json.dumps({'kind': 'attempt', 'id': 'fam-old-s0~1', 'task': 'fam-old-s0', 'host': 'gpu-node-c',
+                                    'slot': 'gpu-node-c/0', 'state': 'preempted', 'reason': 'acquire failed: card not booked',
+                                    'started_ts': now - 3 * 86400, 'finished_ts': now - 3 * 86400 + 7200}) + '\n')
+                f.write(json.dumps({'kind': 'attempt', 'id': 'fam-old-s0~2', 'task': 'fam-old-s0', 'host': 'gpu-node-c',
+                                    'slot': 'gpu-node-c/0', 'state': 'preempted', 'reason': 'preempt for high prio',
+                                    'started_ts': now - 3 * 86400 + 7300, 'finished_ts': now - 3 * 86400 + 10900}) + '\n')
+            rep = cea.audit_db(dbp, days=7.0, now=now, archive_dir=adir)
+            self.assertGreaterEqual(rep['span_days'], 2.9)
+            self.assertEqual(rep['archived_loaded'], 2)
+            self.assertAlmostEqual(rep['tot_gpu_h'], 4.0, places=1)
+            self.assertAlmostEqual(rep['tot_wasted_gpu_h'], 2.0, places=1)
+            self.assertAlmostEqual(rep['tot_preempt_ckpt_gpu_h'], 1.0, places=1)
+            self.assertAlmostEqual(rep['tot_eff_gpu_h'], 0.8, places=1)
+        finally:
+            shutil.rmtree(td, ignore_errors=True)
+
+    def test_standby_off_host_skips_revive_and_relay_but_resumes_on_use(self):
+        # cloud-gpu 等关机待命机：保留配置在册，全卡 off 且离线时不发 revive / measure SSH；开卡或恢复心跳即刻回归
+        self.hub.pools_of['cloud-4gpu'] = ['pool:4v']
+        self.hub.pool_of['cloud-4gpu'] = 'pool:4v'
+        self.hub.hosts['cloud-4gpu'] = dict(pool='pool:4v', last=self.now - 3600, paused=False, caps=frozenset(), cpu=32, ram=64)
+        self.hub.policy['gpu_access'] = {'cloud-4gpu': {'0': {'state': 'off'}, '1': {'state': 'off'}}}
+        self.hub.cfg['revive'] = {'cloud-4gpu': 'echo should-not-run'}
+        self.assertTrue(self.hub.host_all_off('cloud-4gpu'))
+        self.assertTrue(self.hub.pool_standby_off('pool:4v', self.now))
+        self.hub.revive(self.now)
+        self.assertNotIn('cloud-4gpu', self.hub.revived)
+        # 一旦重新开机上报心跳，自动退出待命态
+        self.hub.hosts['cloud-4gpu']['last'] = self.now - 5
+        self.assertFalse(self.hub.pool_standby_off('pool:4v', self.now))
+        # 或者面板把任意卡切回 use，立即解除待命静默
+        self.hub.hosts['cloud-4gpu']['last'] = self.now - 3600
+        self.hub.policy['gpu_access']['cloud-4gpu']['0']['state'] = 'use'
+        self.assertFalse(self.hub.host_all_off('cloud-4gpu'))
+        self.assertFalse(self.hub.pool_standby_off('pool:4v', self.now))
+
+
+class Round2ComputeUtilization(Base):
+    def test_calibrated_req_pushed_to_agent_and_no_cpu_burst_back(self):
+        import agent as A
+        self.hub.slots['a/0'].vram = 80.0
+        t = submit(self.hub, 'eval-lowcpu-s1', self.now, gpu_gib=40, cpu=16)
+        self.hub.fam[(H.fam_key(t), '24g')] = dict(vram=[8.0, 9.0, 10.0], cpu=[1.0, 1.1, 1.2])
+        s = round_(self.hub, self.now)
+        # 1. apply() 下发校准后的 cpu=4, cpu_calibrated=True, 以及带 25% 缓冲的显存上限（不再原样发 40G/16核）
+        self.hub.apply(H.solver.Decision('run', t.id, 'a/0'), self.now)
+        cmd = [c for c in self.hub.pending_cmds('a') if c.get('cmd') == 'run'][-1]
+        self.assertEqual(cmd['cpu'], 4.0)
+        self.assertTrue(cmd['cpu_calibrated'])
+        self.assertLess(cmd['gpu_gib'], 20.0)
+        self.assertEqual(self.hub.attempts[cmd['attempt']].D.cpu, 4.0)
+        # 2. agent.cpu_grant() 尊重 cpu_calibrated，不再在空闲机上弹性拉回 16 核
+        ag = A.Agent.__new__(A.Agent)
+        ag.cfg, ag.lock, ag.jobs, ag.cpu_view = {}, __import__('threading').RLock(), {}, (5.0, 128.0)
+        ag.gpus = {'0': dict(total_gib=80, limit_gib=79.5, tier='80g')}
+        self.assertEqual(ag.cpu_grant(cmd), 4.0)
+        # 3. 预热期内即便旧 agent 报了 cpu_granted=16，cpu_upward_adjust 也不顶回 16 核；真实飙升才顶起
+        att = self.hub.attempts[cmd['attempt']]
+        att.state, att.started_ts = 'running', self.now - 40
+        att.receipt = dict(cpu_granted=16.0)
+        s2 = round_(self.hub, self.now)
+        booked = {r.task: r.D for r in s2.running}[t.id]
+        self.assertEqual(booked.cpu, 4.0)
+        att.samples = {'cpu_now': [10.0] * 5}
+        s3 = round_(self.hub, self.now)
+        self.assertAlmostEqual({r.task: r.D for r in s3.running}[t.id].cpu, 11.5, places=2)
+
+    def test_short_job_70s_emits_gpu_busy_and_cpu_receipt(self):
+        import tempfile, unittest.mock
+        import agent as A
+        ag = A.Agent.__new__(A.Agent)
+        ag.cfg, ag.lock, ag.cpu_view = {}, __import__('threading').RLock(), (20.0, 64.0)
+        ag.root = tempfile.mkdtemp()
+        for d in ('peaks', 'progress', 'memory', 'checkpoints'):
+            os.makedirs(os.path.join(ag.root, d), exist_ok=True)
+        ag.gpu_state = lambda: {'0': dict(used=8.0, util=22.0, temp=50.0, ext=0.0, own={201: 8.0}, own_procs={201: 1}, card_own_procs=1)}
+        t0 = 2000.0
+        j = dict(attempt='short~1', name='short-eval', pid=201, t0=t0, gpu='0', gpu_gib=8, cpu=4, cpu_granted=4, cpu_cores=1.4, rcpt={})
+        ag.jobs = {'short~1': j}
+        with unittest.mock.patch.object(A, 'group_mem_gib', return_value={201: 2.0}):
+            for dt in range(5, 75, 5):
+                ag.sample(t0 + dt)
+        rc = ag.receipt(j, final=True)
+        self.assertAlmostEqual(rc['gpu_busy_ratio'], 0.22, places=3)
+        self.assertAlmostEqual(rc['card_util_avg'], 0.22, places=3)
+        self.assertAlmostEqual(rc['cpu_cores_avg'], 1.4, places=2)
+
+    def test_pythonpath_ignored_and_stage_cool_prevents_deadlock(self):
+        script = (
+            '#!/usr/bin/env bash\n'
+            'PYTHONPATH="$XP_WORK/tools/scripts:$XP_WORK/lib" "$XP_PY" run.py '
+            '--data "$XP_WORK/frozen/val.json" --out "$XP_WORK/out/res"\n'
+        )
+        _, inp = R.inputs_of(script, ['out/res'])
+        self.assertEqual(inp, ['frozen/val.json'])
+        # 冷却中不再发出死 stage/run，why 如实报 cooling 而非 fits now
+        self.hub.cfg['solver'] = {'allow_stage': True}
+        self.hub.artifacts['work-static:sm:foo'] = H.Artifact('work-static:sm:foo', bytes=1024, kind='work-static', rels=['foo'])
+        self.hub.replicas['work-static:sm:foo'] = {'pool:a': '$XP_WORK'}
+        self.hub.port_cool[('work-static:sm:foo', 'pool:b')] = self.now + 600
+        self.hub.port_err[('work-static:sm:foo', 'pool:b')] = 'sha mismatch'
+        t = submit(self.hub, 'cool-task', self.now, gpu_gib=4, pools=['pool:b'], pin_reason='debug_single_host: test',
+                   needs=['work-static:sm:foo'])
+        s = round_(self.hub, self.now)
+        self.assertEqual(H.solver.solve(s, self.now), [])
+        w = H.why(self.hub, t.id)
+        hb = {r['host']: r['reason'] for r in w['hosts']}['b']
+        self.assertIn('cooling', hb)
+        self.assertIn('sha mismatch', hb)
+
+    def test_measured_relay_bw_beats_static_hub_cfg_bw(self):
+        self.hub.relay.enabled = True
+        self.hub.relay.pools = {'pool:a': dict(ssh='a', work='/w'), 'pool:b': dict(ssh='b', work='/w')}
+        self.hub.relay.bw = {'pool:a->pool:b': 42000.0}
+        self.hub.cfg['bw'] = {'pool:a->pool:b': 4_000_000.0, 'pool:drive->pool:a': 15_000_000.0}
+        s = round_(self.hub, self.now)
+        self.assertEqual(s.bw['pool:a->pool:b'], 42000.0, '实测带宽必须优先于静态配置')
+        self.assertEqual(s.bw['pool:drive->pool:a'], 15_000_000.0, '未实测路由保留静态兜底')
+
+    def test_heavy_prefers_empty_card_over_stacking_past_baseline(self):
+        from schema import HostV, SlotV, TaskV, RunV, Snapshot, Req
+        hs = {
+            'gpu-node-a': HostV('gpu-node-a', 'pool:vol', 218.0, 1880.0, cpu_phys=128.0),
+            'gpu-node-b': HostV('gpu-node-b', 'pool:qian', 64.0, 500.0, cpu_phys=64.0),
+        }
+        sl = tuple(
+            [SlotV(f'gpu-node-a/{i}', 'gpu-node-a', str(i), '80g', 78.0) for i in range(4)]
+            + [SlotV(f'gpu-node-b/{i}', 'gpu-node-b', str(i), '24g', 22.0) for i in range(3)]
+        )
+        # gpu-node-a 已占 2 卡（达到 baseline=2），且 util=0.50 允许叠放；卡 2/3 为空
+        runs = tuple(
+            RunV(f'r{i}', f'tr{i}', f'gpu-node-a/{i}', 'gpu-node-a', 'sm', 5, Req(12.0, 0.0, 4.0, 8.0),
+                 self.now - 900, est_s=3600, family='tr', kind='train-small')
+            for i in range(2)
+        )
+        sutil = {'gpu-node-a/0': 0.5, 'gpu-node-a/1': 0.5}
+        ts = {'80g': 0.65, '24g': 0.85}
+        # 1. 不限池的重训练：优先去 gpu-node-b 保底空卡
+        t_any = TaskV('t-any', 'sm', 5, Req(12.0, 0.0, 4.0, 8.0), self.now, family='tr', kind='train-small')
+        d1 = H.solver.solve(Snapshot(sl, hs, (t_any,), runs, tier_speed=ts, slot_util=sutil, params={'host_baseline': {'gpu-node-a': 2, 'gpu-node-b': 3}}), self.now)
+        self.assertEqual(d1[0].slot, 'gpu-node-b/0')
+        # 2. 只能留在 gpu-node-a 的重训练：开空卡 gpu-node-a/2，绝不硬叠到在用卡 gpu-node-a/0
+        t_vol = TaskV('t-vol', 'sm', 5, Req(12.0, 0.0, 4.0, 8.0), self.now, pools=frozenset({'pool:vol'}), family='tr', kind='train-small')
+        d2 = H.solver.solve(Snapshot(sl, hs, (t_vol,), runs, tier_speed=ts, slot_util=sutil, params={'host_baseline': {'gpu-node-a': 2, 'gpu-node-b': 3}}), self.now)
+        self.assertEqual(d2[0].slot, 'gpu-node-a/2')
+        # 3. 轻评测任务在 gpu-node-a 仍优先填在用卡空余显存
+        t_ev = TaskV('t-ev', 'sm', 5, Req(8.0, 0.0, 4.0, 4.0), self.now, pools=frozenset({'pool:vol'}), family='ev', kind='eval')
+        d3 = H.solver.solve(Snapshot(sl, hs, (t_ev,), runs, tier_speed=ts, slot_util=sutil, fam_sm={'ev': 0.1}, params={'host_baseline': {'gpu-node-a': 2, 'gpu-node-b': 3}}), self.now)
+        self.assertIn(d3[0].slot, ('gpu-node-a/0', 'gpu-node-a/1'))
+
+    def test_agent_extra_disk_floors_pause_check(self):
+        import unittest.mock
+        import agent as A
+        ag = A.Agent.__new__(A.Agent)
+        ag.root = '/tmp/xk_none'
+        ag.gs = {}
+        ag.cfg = dict(disk_path='/data', disk_min_gb=100, extra_disk_floors={'/home': 30})
+        fake_ok = lambda p: type('U', (), {'free': (500 if p == '/data' else 50) * 2**30})()
+        fake_low_home = lambda p: type('U', (), {'free': (500 if p == '/data' else 20) * 2**30})()
+        with unittest.mock.patch('shutil.disk_usage', side_effect=fake_ok):
+            self.assertFalse(ag.paused())
+        with unittest.mock.patch('shutil.disk_usage', side_effect=fake_low_home):
+            self.assertTrue(ag.paused())
+
+
+class Round3NorthStar(Base):
+    """2026-11-23 第三轮（全算力北极星）：CPU 智能路由 + OOM 优先保 GPU + 智能解钉 + 运行时 TF32/线程/CUDA 预警 + Colab 遥测 + perf_kit/receipt。"""
+    def setUp(self):
+        super().setUp()
+        self.tmp = tempfile.mkdtemp()
+        self.hub.cfg['pin_soften'] = dict(enabled=True, debug_max_24h=2, debug_max_est_s=3600, vram_min_gib=22.0, hw_fairness_group=True)
+
+    def test_cpu_smart_routing_avoids_control_plane_and_low_ram_oom_hosts(self):
+        from schema import HostV, SlotV, TaskV, Snapshot, Req
+        hs = {
+            'hub-host': HostV('hub-host', 'pool:win', 28.0, 96.0, cpu_phys=28.0, load1m=1.0),
+            'gpu-cluster': HostV('gpu-cluster', 'pool:gpu-cluster', 64.0, 128.0, cpu_phys=64.0, load1m=2.0),
+            'gpu-node-b': HostV('gpu-node-b', 'pool:qian', 96.0, 500.0, cpu_phys=96.0, load1m=4.0),
+            'gpu-node-a': HostV('gpu-node-a', 'pool:vol', 218.0, 1880.0, cpu_phys=128.0, load1m=10.0),
+        }
+        sl = tuple(SlotV(f'{h}/cpu', h, None, 'cpu', 0.0) for h in hs)
+        # 一批普通 CPU 作业：先路由到大内存/低负载的 gpu-node-a 与 gpu-node-b，绝不优先打爆 hub-host 和小内存 gpu-cluster
+        tasks = tuple(TaskV(f'cpu-{i}', 'sm', 5, Req(0.0, 0.0, 8.0, 8.0), self.now + i) for i in range(4))
+        decs = H.solver.solve(Snapshot(sl, hs, tasks, (), params={'cpu_control_hosts': ('hub-host',)}), self.now)
+        chosen = [d.slot.split('/')[0] for d in decs]
+        self.assertTrue(all(h in ('gpu-node-a', 'gpu-node-b') for h in chosen), f'expected big-RAM compute hosts, got {chosen}')
+        # 当 gpu-node-a 实测 load1m 极高时自动切向空闲的 gpu-node-b
+        hs_hot = dict(hs)
+        hs_hot['gpu-node-a'] = HostV('gpu-node-a', 'pool:vol', 218.0, 1880.0, cpu_phys=128.0, load1m=240.0)
+        d_hot = H.solver.solve(Snapshot(sl, hs_hot, (TaskV('cpu-hot', 'sm', 5, Req(0.0, 0.0, 4.0, 4.0), self.now),), (), params={'cpu_control_hosts': ('hub-host',)}), self.now)
+        self.assertEqual(d_hot[0].slot.split('/')[0], 'gpu-node-b')
+
+    def test_oom_memory_protect_sacrifices_cpu_before_gpu(self):
+        import unittest.mock
+        import agent as A
+        ag = A.Agent.__new__(A.Agent)
+        ag.cfg = dict(mem_floor_gib=16.0, oom_batch_max=1)
+        ag.oom_last = 0.0
+        ag.mem = {101: 40.0, 102: 12.0}
+        ag.jobs = {
+            'gpu-job~1': dict(attempt='gpu-job~1', name='gpu-job', slot='gpu-cluster/0', gpu='0',
+                              pid=101, filler=False, t0=self.now - 100, ckpt_ts=0, est_s=3600),
+            'cpu-job~1': dict(attempt='cpu-job~1', name='cpu-job', slot='gpu-cluster/cpu', gpu=None,
+                              pid=102, filler=False, t0=self.now - 500, ckpt_ts=0, est_s=3600),
+        }
+        killed = []
+        with unittest.mock.patch.object(A, 'effective_available_gib', return_value=(4.0, 128.0)), \
+             unittest.mock.patch('os.killpg', side_effect=lambda pid, sig: killed.append((pid, sig))), \
+             unittest.mock.patch.object(ag, 'save_job'), \
+             unittest.mock.patch.object(ag, 'emit'):
+            ag.memory_protect(self.now)
+        # 即使 GPU 作业占 40G、CPU 作业只占 12G 且跑得更久，也必须先牺牲 CPU 作业保 GPU 作业！
+        self.assertEqual(killed[0][0], 102)
+
+    def test_pin_soften_rules_and_strict_pins_preserved(self):
+        # 1. debug_single_host：同族 24h 内前 2 个短作业保留硬钉，第 3 个及长作业自动软化
+        t1 = submit(self.hub, 'dbg-f0', self.now, gpu_gib=8, pools=['pool:a'], est_s=1800, pin_reason='debug_single_host: repro 1')
+        t2 = submit(self.hub, 'dbg-f1', self.now, gpu_gib=8, pools=['pool:a'], est_s=1800, pin_reason='debug_single_host: repro 2')
+        t3 = submit(self.hub, 'dbg-f2', self.now, gpu_gib=8, pools=['pool:a'], est_s=1800, pin_reason='debug_single_host: repro 3')
+        t_long = submit(self.hub, 'dbglong-f0', self.now, gpu_gib=8, pools=['pool:a'], est_s=7200, pin_reason='debug_single_host: long')
+        self.assertEqual(t1.pools, ['pool:a'])
+        self.assertEqual(t2.pools, ['pool:a'])
+        self.assertIsNone(t3.pools)
+        self.assertIn('pool:a', t3.prefer)
+        self.assertIsNone(t_long.pools)
+        # 2. vram_physical_min：<=22G 软化，>22G 保留硬钉
+        tv_small = submit(self.hub, 'vsmall', self.now, gpu_gib=12, pools=['pool:a'], pin_reason='vram_physical_min: wants big card')
+        tv_big = submit(self.hub, 'vbig', self.now, gpu_gib=23.5, pools=['pool:a'], pin_reason='vram_physical_min: needs >22G')
+        self.assertIsNone(tv_small.pools)
+        self.assertEqual(tv_big.pools, ['pool:a'])
+        # 3. hw_timing_fairness：转为 fairness_group + 软偏好
+        tf = submit(self.hub, 'fair-s1', self.now, gpu_gib=12, pools=['pool:a'], pin_reason='hw_timing_fairness: seed compare')
+        self.assertIsNone(tf.pools)
+        self.assertIn('pool:a', tf.prefer)
+        self.assertTrue(bool(tf.fairness_group))
+        # 4. sealed_data / checkpoint_resume 绝不软化
+        ts = submit(self.hub, 'sealed-eval', self.now, gpu_gib=8, pools=['pool:a'], pin_reason='sealed_data: frozen test')
+        self.assertEqual(ts.pools, ['pool:a'])
+        # why() 展示 pin_softened 说明
+        round_(self.hub, self.now)
+        w = H.why(self.hub, tf.id)
+        self.assertIn('pin_softened', w)
+
+    def test_perf_family_hold_not_blindly_autoresumed(self):
+        r = self.hub.op_family('slow-fam', 'hold', reason='gpu_idle_guard: idle', kind='perf')
+        self.assertTrue(r['held'])
+        self.assertEqual(self.hub.fam_hold['slow-fam']['kind'], 'perf')
+        t = submit(self.hub, 'slow-fam-f0', self.now, gpu_gib=8)
+        t.family = 'slow-fam'
+        a = H.Attempt('slow-fam-f0~1', t.id, 'a', 'a/0', '0', 'done', self.now, self.now, self.now + 60, rc=0)
+        self.hub.family_autoresume(t, a, self.now + 60)
+        self.assertIn('slow-fam', self.hub.fam_hold, 'kind=perf 熔断不应被任意 rc=0 自动解锁')
+
+    def test_runtime_env_guards_tf32_and_colab_telemetry(self):
+        import threading
+        import agent as A
+        import colab as C
+        # 1. TORCH_STARTUP 含 TF32 与子进程 CUDA 泄漏预警
+        self.assertIn('allow_tf32', A.TORCH_STARTUP)
+        self.assertIn('XP_STRICT_FP32', A.TORCH_STARTUP)
+        self.assertIn('XP_PERF_WARN', A.TORCH_STARTUP)
+        # 2. job_environment 注入 BLAS 线程上限、PASSIVE 与 PYTHONPATH=$XP_WORK
+        ag = A.Agent.__new__(A.Agent)
+        ag.root = self.tmp
+        ag.work = '/w/phd'
+        ag.host = 'gpu-node-a'
+        ag.cfg = dict(pool='pool:vol', cpu=16, cpu_burst=False)
+        ag.hub = None
+        ag.jobs = {}
+        ag.gpus = {'0': dict(total_gib=80.0, tier='80g')}
+        ag.gs = {}
+        ag.lock = threading.Lock()
+        env = ag.job_environment(dict(attempt='t~1', task='t', name='t', slot='gpu-node-a/0', gpu='0', gpu_gib=12, cpu=4))
+        self.assertEqual(env['OPENBLAS_NUM_THREADS'], '4')
+        self.assertEqual(env['OMP_WAIT_POLICY'], 'PASSIVE')
+        self.assertEqual(env['TOKENIZERS_PARALLELISM'], 'false')
+        self.assertIn('/w/phd', env['PYTHONPATH'].split(':'))
+        # 3. colab.write_gpu_status 写出读数 + agent._gpu_basic 读 telemetry_statusfile 不影响 acquirable
+        from pathlib import Path
+        st_path = os.path.join(self.tmp, 'gpu-status.json')
+        old_state = C.STATE
+        try:
+            C.STATE = Path(self.tmp)
+            C.write_gpu_status({'0': dict(stage='up', gpu='L4')}, hb_idx='0',
+                               hb=dict(util_pct=74.0, memory_used_gib=6.0, total_memory_gib=22.5))
+        finally:
+            C.STATE = old_state
+        ag.cfg['telemetry_statusfile'] = st_path
+        ag.cfg['gpu_source'] = ''
+        gpus, _ = ag._gpu_basic()
+        self.assertEqual(len(gpus), 1)
+        self.assertEqual(gpus[0]['i'], '0')
+        self.assertAlmostEqual(gpus[0]['util'], 74.0, places=1)
+        self.assertAlmostEqual(gpus[0]['used'], 6144.0, places=1)
+        self.assertEqual(gpus[0]['name'], 'Colab-L4')
+
+    def test_xctl_perf_kit_autoship_and_receipt_builder(self):
+        import unittest.mock
+        import xctl
+        # 1. 脚本引用 perf_kit 时 ship_code 自动打进 tools/perf_kit
+        pk_dir = os.path.join(self.tmp, 'tools', 'perf_kit')
+        os.makedirs(pk_dir, exist_ok=True)
+        open(os.path.join(pk_dir, '__init__.py'), 'w').write('X = 1\n')
+        os.makedirs(os.path.join(self.tmp, 'exp'), exist_ok=True)
+        open(os.path.join(self.tmp, 'exp', 'train.py'), 'w').write('from compute_scheduler.perf_kit import X\n')
+        specs = [dict(name='t-pk', script='#!/usr/bin/env bash\npython3 exp/train.py\n', header={})]
+        posted = []
+        with unittest.mock.patch.object(xctl, 'post', side_effect=lambda p, o, *a: posted.append((p, o)) or {'ok': True}):
+            xctl.ship_code(specs, root=self.tmp)
+        self.assertIn('tools/perf_kit', specs[0]['header']['code'])
+        self.assertEqual(len(posted), 1)
+        # 2. build_receipt_text 生成的字段符合 perf_gate 解析规范
+        doc = dict(
+            task=dict(id='sm-probe-1', req=dict(vram=16.0, cpu=8.0)),
+            attempts=[dict(id='sm-probe-1~1', slot='gpu-node-a/0', state='done', started_ts=1000.0, finished_ts=1300.0,
+                           samples=dict(vram=[12.4, 14.2]),
+                           receipt=dict(gpu_busy_ratio=0.812, window_s=240, cpu_cores_avg=6.4, cpu_granted=8.0, rate_per_s=2.5))]
+        )
+        txt, meta = xctl.build_receipt_text(doc)
+        self.assertEqual(meta['recommended_gpu_gib'], 17.0)
+        self.assertIn('gpu_busy: 0.812', txt)
+        self.assertIn('vram_peak: 14.20 GiB', txt)
+        self.assertIn('cpu_util: 6.40/8', txt)
+        self.assertIn('tf32: on', txt)
+
+    def test_pure_gate_after_relaxes_dep_local_while_data_after_stays_local(self):
+        # 1. 纯门禁父作业（preflight）跑在 pool:a，下游并行分片未写 --anywhere 也不应被硬锁在 pool:a
+        p_gate = submit(self.hub, 'vision-crop-preflight-01', self.now, gpu_gib=8, pools=['pool:a'],
+                        pin_reason='debug_single_host: preflight')
+        p_gate.state = 'done'
+        self.hub.done_host[p_gate.id] = 'a'
+        self.hub.db.put_task(p_gate)
+        # 占满 pool:a 的卡，让 pool:b 空着
+        a_busy = submit(self.hub, 'fill-a', self.now, gpu_gib=20, pools=['pool:a'],
+                        pin_reason='debug_single_host: occupy a')
+        run_att(self.hub, a_busy, 'a/0', self.now)
+        child_gate = submit(self.hub, 'vision-crop-shard-01', self.now + 1, gpu_gib=12, after=[p_gate.id])
+        s = round_(self.hub, self.now + 2)
+        decs = H.solver.solve(s, self.now + 2)
+        placed = {d.task: d.slot for d in decs}
+        self.assertIn(child_gate.id, placed, '纯门禁 --after 子作业应能跨去空闲 pool:b 并行')
+        self.assertTrue(placed[child_gate.id].startswith('b/'))
+        # 2. 真实训练 -> 评测链（非门禁父作业）仍保持 dep_local=1，不乱跨无产物池
+        p_train = submit(self.hub, 'sm-sft-v1', self.now, gpu_gib=8, pools=['pool:a'],
+                         pin_reason='checkpoint_resume: local')
+        p_train.state = 'done'
+        self.hub.done_host[p_train.id] = 'a'
+        self.hub.db.put_task(p_train)
+        child_eval = submit(self.hub, 'sm-eval-v1', self.now + 1, gpu_gib=12, after=[p_train.id])
+        s2 = round_(self.hub, self.now + 3)
+        decs2 = H.solver.solve(s2, self.now + 3)
+        self.assertNotIn(child_eval.id, {d.task for d in decs2}, '非门禁父作业子任务应保持 dep_local 不乱跨池')
+        # 3. 门禁父作业但子脚本显式读了父输出路径 → 仍保持 dep_local=1
+        child_gate.state = 'done'
+        self.hub.db.put_task(child_gate)
+        p_probe = submit(self.hub, 'sm-probe-01', self.now, gpu_gib=8, pools=['pool:a'],
+                         pin_reason='debug_single_host: p', outputs=['runs/probe_cfg.json'])
+        p_probe.state = 'done'
+        self.hub.done_host[p_probe.id] = 'a'
+        self.hub.db.put_task(p_probe)
+        r3 = self.hub.op_submit([dict(
+            name='sm-main-01',
+            script='#!/usr/bin/env bash\npython3 run.py --cfg runs/probe_cfg.json\n',
+            header=dict(gpu_gib=12, after=[p_probe.id]),
+        )], self.now + 1)
+        self.assertEqual(r3['accepted'], ['sm-main-01'])
+        child_reads = self.hub.tasks['sm-main-01']
+        s3 = round_(self.hub, self.now + 4)
+        decs3 = H.solver.solve(s3, self.now + 4)
+        self.assertNotIn(child_reads.id, {d.task for d in decs3}, '读取了父输出路径的作业必须保留 dep_local')
+
+
+if __name__ == '__main__':
+    unittest.main()

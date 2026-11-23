@@ -1,0 +1,14 @@
+{
+  "revision": 1,
+  "gpu_access": {
+    "workstation": {
+      "0": {"state": "use", "note": "Local RTX GPU"}
+    }
+  },
+  "line_weights": {
+    "vision": 1.0,
+    "nlp": 1.0,
+    "bio": 1.0
+  },
+  "machines": {}
+}

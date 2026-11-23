@@ -1,0 +1,500 @@
+"""11-20 可移植作业：relay 中转（假 ssh 执行器：每个“主机”是一个临时目录，命令在本机 bash 里跑，真 tar/sha256）、
+产物登记与回 home、输入解析、env→XP_PY、解钉迁移、钉子准入（pin_policy 唯一真相源）。不碰生产目录、不起 HTTP。"""
+import json
+import os
+import secrets
+import sys
+import tempfile
+import threading
+import time
+import unittest
+
+XK = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'compute_scheduler', 'kernel')
+sys.path.insert(0, XK)
+import hub as H  # noqa: E402
+import relay as R  # noqa: E402
+import solver  # noqa: E402
+from schema import Artifact, Attempt, Decision, Slot  # noqa: E402
+
+
+class FakeSSH(R.Runner):
+    """假 ssh：别名只记账，命令在本机 bash 里跑（主机目录是临时目录）。记录每次调用，可注入传输后篡改。"""
+    def __init__(self):
+        self.calls, self.corrupt = [], None
+
+    def argv(self, alias, cmd='bash -s'):
+        return ['FAKE', alias or 'local', cmd]
+
+    def run(self, argv, input=None, timeout=600, env=None):
+        self.calls.append(('run', argv[1], argv[2][:60]))
+        return super().run(['bash', '-c', argv[2]], input=input, timeout=timeout)
+
+    def pipe(self, src_argv, dst_argv, bps, timeout, src_input=None, dst_input_prefix=None, env=None):
+        self.calls.append(('pipe', src_argv[1] if src_argv[0] == 'FAKE' else 'local', dst_argv[1], bps))
+        s = ['bash', '-c', src_argv[2]] if src_argv[0] == 'FAKE' else src_argv
+        r = super().pipe(s, ['bash', '-c', dst_argv[2]], 0, timeout)
+        if self.corrupt:
+            self.corrupt()
+        return r
+
+
+def write(path, text):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, 'w') as f:
+        f.write(text)
+
+
+class Inference(unittest.TestCase):
+    EVAL = ('#!/usr/bin/env bash\n# needs=mcd-fp\n# code=ng\ncd "$XP_WORK"\nexec "$XP_PY" ng/export.py \\\n'
+            '--output-dir "$XP_WORK/ng/exports/m3/mcd/f0" \\\n--checkpoint "$XP_WORK/ng/checkpoints/m3-f0/train-v1/last_model.pth" \\\n'
+            '--source "$XP_WORK/ng/source" --readout "$XP_WORK/ng/readout.json" --refs "$XP_WORK/frozen/score"\n')
+
+    def test_outputs_inputs(self):
+        self.assertEqual(R.outputs_of(self.EVAL), ['ng/exports/m3/mcd/f0'])
+        self.assertEqual(R.outputs_of(self.EVAL, ['a/b', '../x', '/abs']), ['a/b'])          # 声明优先；不安全路径丢掉
+        allr, inp = R.inputs_of(self.EVAL, ['ng/exports/m3/mcd/f0'], ['ng'])
+        self.assertIn('ng/source', allr)
+        self.assertEqual(inp, ['ng/checkpoints/m3-f0/train-v1/last_model.pth', 'ng/source', 'ng/readout.json', 'frozen/score'])
+        _, inp2 = R.inputs_of(self.EVAL + '--nextgen-dir "$XP_WORK/ng"\n', ['ng/exports/m3/mcd/f0'], ['ng'])
+        self.assertNotIn('ng', inp2, '根目录参数（其他引用的上级）不搬')
+        s3 = '#!/bin/bash\ncat > ng/score-configs/x.json <<EOF\n{}\nEOF\nexec "$XP_PY" score.py --config "$XP_WORK/ng/score-configs/x.json" --refs "$XP_WORK/frozen/score"\n'
+        self.assertEqual(R.inputs_of(s3, R.outputs_of(s3), ['ng'])[1], ['frozen/score'], '脚本自己 heredoc 写的配置不当输入')
+
+    def test_norm(self):
+        self.assertEqual(R.norm('a/b/'), 'a/b')
+        self.assertIsNone(R.norm('a/../b'))
+        self.assertIsNone(R.norm('a b'))
+
+
+class Base(unittest.TestCase):
+    """两个池：pool:a = 线 rl 的 home；pool:b = 别的机器。目录都在临时目录里。"""
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory()
+        td = self.td = self._td.name
+        key = os.path.join(td, 'admin.key')
+        write(key, secrets.token_hex(16))
+        self.dirs = {p: dict(work=os.path.join(td, p[5:], 'work'), data=os.path.join(td, p[5:], 'data')) for p in ('pool:a', 'pool:b')}
+        for d in self.dirs.values():
+            os.makedirs(d['work']); os.makedirs(d['data'])
+        envs = os.path.join(td, 'repo', 'tools', 'envs')
+        write(os.path.join(envs, 'build_env.sh'), '#!/bin/bash\nset -e\nmkdir -p "$2/$1/bin"\nprintf "#!/bin/sh\\n" > "$2/$1/bin/python"\n'
+                                                   'chmod +x "$2/$1/bin/python"\necho "ENV_OK $1 0123456789abcdef"\n')
+        write(os.path.join(envs, 'env-x', 'lock.txt'), 'torch==2.8\n')
+        cfg = dict(keys=dict(admin=key), db=os.path.join(td, 'hub.db'), stale_s=60, pools_of_host={'a': 'pool:a', 'b': 'pool:b'},
+                   pools={'pool:a': {'ssh': 'host-a'}, 'pool:b': {'ssh': 'host-b'}}, line_home={'rl': 'pool:a'},
+                   solver=dict(allow_stage=True),
+                   relay=dict(inline=True, env_auto_build=True, agent_configs=os.path.join(td, 'none'), pool_dirs=self.dirs, envs_src=envs,
+                              link_bps={'pool:a': 400000}, link_max={'pool:a': 1}),
+                   portable_legacy_env=[['rl-eval-', 'env-x']])
+        self.hub = H.Hub(cfg, td)
+        self.fake = self.hub.relay.runner = FakeSSH()
+        self.now = time.time()
+        for name, pool in (('a', 'pool:a'), ('b', 'pool:b')):
+            self.hub.hosts[name] = dict(pool=pool, last=self.now, hb={}, cpu=32.0, ram=64.0, paused=False, caps=frozenset(), shared=[], cpu_phys=0.0)
+            self.hub.slots[f'{name}/0'] = Slot(f'{name}/0', name, '0', '24g', 24.0, pool)
+            self.hub.slots[f'{name}/cpu'] = Slot(f'{name}/cpu', name, None, 'cpu', 0.0, pool)
+
+    def tearDown(self):
+        self.hub.db.con.close()
+        self._td.cleanup()
+
+    def submit(self, name, script, **hdr):
+        r = self.hub.op_submit([dict(name=name, script=script, header=hdr)], self.now)
+        self.assertEqual(r['accepted'], [name], r)
+        return self.hub.tasks[name]
+
+    def finish_on(self, t, host):
+        a = Attempt(f'{t.id}~1', t.id, host, f'{host}/0', '0', t.req, 'running', self.now, self.now)
+        self.hub.attempts[a.id] = a
+        t.state = 'running'
+        self.hub.end_attempt(a, 0, self.now + 1, '')
+        self.hub.relay.pump()
+        self.hub.relay.pump()
+
+    TRAIN = '#!/bin/bash\n# line=rl\n# outputs=ng/ck/m3-f0/train-v1/last_model.pth,ng/ck/m3-f0/train-v1/complete.json\ntrue\n'
+    EVAL = ('#!/bin/bash\n# line=rl\n# code=ng\ncd "$XP_WORK"\nexec "$XP_PY" ng/export.py --output-dir "$XP_WORK/ng/exports/m3/mcd/f0" '
+            '--checkpoint "$XP_WORK/ng/ck/m3-f0/train-v1/last_model.pth" --refs "$XP_WORK/frozen/score"\n')
+
+
+class RelayCopy(Base):
+    def test_copy_verifies_sha_moves_aside_and_skips_identical(self):
+        A, B = self.dirs['pool:a']['work'], self.dirs['pool:b']['work']
+        write(os.path.join(A, 'x/out/f.txt'), 'new\n')
+        write(os.path.join(B, 'x/out/f.txt'), 'stale\n')
+        sha = self.hub.relay.measure('pool:a', [('k', 'work', ['x/out'])])['k']['sha']
+        job = dict(kind='copy', key=('copy', 'w', 'pool:b'), aid='w', src='pool:a', dst='pool:b', root='work', rels=['x/out'], sha=sha)
+        res = self.hub.relay.do_copy(job)
+        self.assertTrue(res['ok'], res)
+        self.assertEqual(open(os.path.join(B, 'x/out/f.txt')).read(), 'new\n')
+        aside = [n for n in os.listdir(os.path.join(B, 'x')) if n.startswith('out.pre-xk-')]
+        self.assertEqual(len(aside), 1, '旧内容挪开保留，不删')
+        self.assertEqual(open(os.path.join(B, 'x', aside[0], 'f.txt')).read(), 'stale\n')
+        pipes = [c for c in self.fake.calls if c[0] == 'pipe']
+        self.assertEqual(pipes, [('pipe', 'host-a', 'host-b', 400000.0)], '经中转站，链路限速按 vol 那一端')
+        self.assertTrue(self.hub.relay.do_copy(job).get('skipped'), '内容一致不再传')
+
+    def test_sha_mismatch_detected(self):
+        A, B = self.dirs['pool:a']['work'], self.dirs['pool:b']['work']
+        write(os.path.join(A, 'y/f'), 'abc\n')
+        sha = self.hub.relay.measure('pool:a', [('k', 'work', ['y'])])['k']['sha']
+        self.fake.corrupt = lambda: write(os.path.join(B, 'y/f'), 'tampered\n')
+        res = self.hub.relay.do_copy(dict(kind='copy', key=1, aid='y', src='pool:a', dst='pool:b', root='work', rels=['y'], sha=sha))
+        self.assertFalse(res['ok'])
+        self.assertIn('sha256 mismatch', res['err'])
+
+    def test_add_only_keeps_existing_files(self):
+        A, B = self.dirs['pool:a']['work'], self.dirs['pool:b']['work']
+        write(os.path.join(A, 'z/f.txt'), 'new\n')
+        write(os.path.join(A, 'z/g.txt'), 'add\n')
+        write(os.path.join(B, 'z/f.txt'), 'new\n')                # 已存在且内容相同：跳过，补齐缺失
+        sha = self.hub.relay.measure('pool:a', [('k', 'work', ['z'])])['k']['sha']
+        res = self.hub.relay.do_copy(dict(kind='copy', key=1, aid='z', src='pool:a', dst='pool:b', root='work', rels=['z'], sha=sha, add_only=True))
+        self.assertTrue(res['ok'], res)
+        self.assertEqual(open(os.path.join(B, 'z/g.txt')).read(), 'add\n', '缺失文件补齐')
+        write(os.path.join(B, 'z/f.txt'), 'old-keep\n')           # 内容不同的已存在文件：add-only 保留，sha 报 mismatch（不覆盖）
+        res = self.hub.relay.do_copy(dict(kind='copy', key=2, aid='z', src='pool:a', dst='pool:b', root='work', rels=['z'], sha=sha, add_only=True))
+        self.assertFalse(res['ok'])
+        self.assertIn('add-only', res['err'])
+        self.assertEqual(open(os.path.join(B, 'z/f.txt')).read(), 'old-keep\n', '绝不覆盖已存在文件')
+
+    def test_source_changed_after_register_is_resealed(self):
+        """11-20：登记后源目录又被写入，DST 拷到的与源端现状一致 → 按现状重封，不再 sha mismatch 无限重试。"""
+        A = self.dirs['pool:a']['work']
+        write(os.path.join(A, 'r/f.txt'), 'v1\n')
+        old = self.hub.relay.measure('pool:a', [('k', 'work', ['r'])])['k']['sha']
+        write(os.path.join(A, 'r/extra.txt'), 'later\n')
+        res = self.hub.relay.do_copy(dict(kind='copy', key=3, aid='r', src='pool:a', dst='pool:b', root='work', rels=['r'], sha=old, add_only=True))
+        self.assertTrue(res['ok'], res)
+        self.assertEqual(res['resealed']['old'], old)
+        self.assertNotEqual(res['sha'], old)
+
+    def test_link_concurrency_cap(self):
+        rl = self.hub.relay
+        rl.inline, gate = False, threading.Event()
+        rl._exec = lambda job: gate.wait(5)
+        for i in range(3):
+            rl.submit(dict(kind='copy', key=('copy', f'w{i}', 'pool:a'), aid=f'w{i}', src='pool:b', dst='pool:a'))
+        rl.submit(dict(kind='copy', key=('copy', 'z', 'pool:b'), aid='z', src='pool:c', dst='pool:b'))
+        self.assertEqual(rl.pump(), 2, 'pool:a 链路上限 1 + 另一条链路 1')
+        self.assertEqual(sorted(k[1] for k in rl.running), ['w0', 'z'])
+        gate.set()
+
+    def test_bw_recorded(self):
+        self.hub.relay.observe_bw('pool:a', 'pool:b', 4e6, 2.0)
+        self.assertEqual(self.hub.relay.bw_table()['pool:a->pool:b'], 2e6)
+        self.assertEqual(self.hub.relay.bw_table()['pool:b->pool:a'], 400000.0, '未实测按限速上限')
+
+
+class SyncRecover(Base):
+    def test_lost_relay_jobs_are_requeued_after_restart(self):
+        """11-20：hub 重启后中转队列丢失，停在 syncing/measuring 的作业由 sync_recover 补排。"""
+        t = self.submit('rl-train-m3-f0', self.TRAIN)
+        Bw = self.dirs['pool:b']['work']
+        write(os.path.join(Bw, 'ng/ck/m3-f0/train-v1/last_model.pth'), 'weights')
+        write(os.path.join(Bw, 'ng/ck/m3-f0/train-v1/complete.json'), '{}')
+        self.finish_on(t, 'b')
+        self.assertEqual(t.hdr['sync']['state'], 'synced')
+        now = time.time()
+        t.hdr['sync'] = dict(state='syncing', pool='pool:a', src='pool:b', ts=now - 600)   # 假装重启前在回 home、队列已丢
+        os.remove(os.path.join(self.dirs['pool:a']['work'], 'ng/ck/m3-f0/train-v1/last_model.pth'))
+        self.hub.replicas['work:rl-train-m3-f0'].pop('pool:a', None)
+        self.assertEqual(self.hub.sync_recover(now), 1)
+        self.assertTrue(self.hub.relay.busy(('copy', 'work:rl-train-m3-f0', 'pool:a')), '已重新排队')
+        self.hub.relay.pump()
+        self.assertEqual(t.hdr['sync']['state'], 'synced', 'inline relay 跑完即回 home')
+        t.hdr['sync'] = dict(state='syncing', pool='pool:a', src='pool:b', ts=now - 10)
+        self.assertEqual(self.hub.sync_recover(now), 0, '刚进入 syncing 的不动')
+
+
+class WorkArtifacts(Base):
+    def test_done_registers_and_syncs_home(self):
+        t = self.submit('rl-train-m3-f0', self.TRAIN)
+        Bw = self.dirs['pool:b']['work']
+        write(os.path.join(Bw, 'ng/ck/m3-f0/train-v1/last_model.pth'), 'weights')
+        write(os.path.join(Bw, 'ng/ck/m3-f0/train-v1/complete.json'), '{}')
+        self.finish_on(t, 'b')
+        art = self.hub.artifacts['work:rl-train-m3-f0']
+        self.assertEqual(sorted(self.hub.replicas['work:rl-train-m3-f0']), ['pool:a', 'pool:b'])
+        self.assertEqual(art.bytes, 9)
+        self.assertEqual(t.hdr['sync']['state'], 'synced')
+        self.assertEqual(t.hdr['sync']['sha'], art.sha256)
+        self.assertEqual(open(os.path.join(self.dirs['pool:a']['work'], 'ng/ck/m3-f0/train-v1/last_model.pth')).read(), 'weights')
+        self.assertEqual(art.rep_sha, {'pool:b': art.sha256, 'pool:a': art.sha256})
+
+    def test_home_run_no_sync_and_missing_outputs_flagged(self):
+        t = self.submit('rl-train-home', self.TRAIN.replace('m3-f0', 'h'))
+        write(os.path.join(self.dirs['pool:a']['work'], 'ng/ck/h/train-v1/last_model.pth'), 'w')
+        write(os.path.join(self.dirs['pool:a']['work'], 'ng/ck/h/train-v1/complete.json'), '{}')
+        self.finish_on(t, 'a')
+        self.assertEqual(t.hdr['sync']['state'], 'home')
+        t2 = self.submit('rl-train-miss', self.TRAIN.replace('m3-f0', 'miss'))
+        self.finish_on(t2, 'b')
+        self.assertEqual(t2.hdr['sync']['state'], 'outputs_missing')
+        self.assertNotIn('work:rl-train-miss', self.hub.artifacts)
+
+    def test_child_inputs_resolved_and_static_registered_lazily(self):
+        p = self.submit('rl-train-m3-f0', self.TRAIN)
+        Bw, Aw = self.dirs['pool:b']['work'], self.dirs['pool:a']['work']
+        write(os.path.join(Bw, 'ng/ck/m3-f0/train-v1/last_model.pth'), 'weights')
+        write(os.path.join(Bw, 'ng/ck/m3-f0/train-v1/complete.json'), '{}')
+        write(os.path.join(Aw, 'frozen/score/ref.npy'), 'ref')
+        self.finish_on(p, 'b')
+        c = self.submit('rl-eval-m3-f0-mcd', self.EVAL, after=['rl-train-m3-f0'], env='env-x')
+        self.hub.op_portable(dict(env_register=dict(tag='env-x', pool='pool:a', path='/opt/env-x')), self.now)
+        ids = [x[0] for x in self.hub.work_inputs(c)]
+        self.assertEqual(ids, ['work:rl-train-m3-f0', 'work-static:rl:frozen/score'])
+        snap = self.hub.build_snapshot(self.now)                # 第一轮：静态输入还没登记 → 先限定 home
+        tv = next(x for x in snap.tasks if x.id == c.id)
+        self.assertEqual(tv.pools, frozenset({'pool:a'}))
+        self.hub.relay.pump()
+        self.assertIn('work-static:rl:frozen/score', self.hub.artifacts)
+        snap = self.hub.build_snapshot(self.now)
+        tv = next(x for x in snap.tasks if x.id == c.id)
+        self.assertEqual(tv.pools, frozenset({'pool:a', 'pool:b'}), '登记完：中转站够得着的池都可去')
+        self.assertEqual(set(tv.artifacts_in), {'env:env-x', 'work:rl-train-m3-f0', 'work-static:rl:frozen/score'})
+        self.assertTrue(snap.artifacts['work-static:rl:frozen/score'][3], '可搬')
+        self.assertTrue(snap.artifacts['env:env-x'][3], 'tools/envs/env-x 在：可建')
+
+    def test_run_withheld_until_staged(self):
+        p = self.submit('rl-train-m3-f0', self.TRAIN)
+        write(os.path.join(self.dirs['pool:a']['work'], 'ng/ck/m3-f0/train-v1/last_model.pth'), 'w')
+        write(os.path.join(self.dirs['pool:a']['work'], 'ng/ck/m3-f0/train-v1/complete.json'), '{}')
+        self.finish_on(p, 'a')
+        c = self.submit('rl-child', '#!/bin/bash\n# line=rl\ncat "$XP_WORK/ng/ck/m3-f0/train-v1/last_model.pth"\n', after=[p.id], env='')
+        c.hdr['portable'] = '1'
+        self.hub.relay.inline = False                         # 让搬运停在队列里
+        self.hub.relay._exec = lambda job: None
+        self.hub.apply(Decision('stage', task=c.id, slot='b/0', artifact='work:' + p.id, src='pool:a', dst='pool:b'), self.now)
+        self.hub.apply(Decision('run', c.id, 'b/0', deps=('work:' + p.id,)), self.now)
+        self.assertFalse(any(a.task == c.id for a in self.hub.attempts.values()), '副本没到不派')
+        self.assertIn(('work:' + p.id, 'pool:b'), self.hub.staging)
+        self.hub.replicas['work:' + p.id]['pool:b'] = '$XP_WORK'
+        self.hub.apply(Decision('run', c.id, 'b/0', deps=('work:' + p.id,)), self.now)
+        self.assertTrue(any(a.task == c.id for a in self.hub.attempts.values()))
+        cmd = [x for x in self.hub.cmds['b'] if x['cmd'] == 'run'][-1]
+        self.assertEqual(cmd['wait_stage'], [], 'relay 模式不让目标机等 stage')
+
+    def test_solver_plans_stage_for_portable_child(self):
+        p = self.submit('rl-train-m3-f0', self.TRAIN)
+        for k in ('last_model.pth', 'complete.json'):
+            write(os.path.join(self.dirs['pool:a']['work'], 'ng/ck/m3-f0/train-v1', k), 'w')
+        self.finish_on(p, 'a')
+        c = self.submit('rl-child', '#!/bin/bash\n# line=rl\n# gpu_gib=4\ncat "$XP_WORK/ng/ck/m3-f0/train-v1/last_model.pth"\n', after=[p.id])
+        c.hdr['portable'] = '1'
+        self.hub.slots['a/0'].state = 'down'                  # home 没卡
+        snap = self.hub.build_snapshot(self.now)
+        ds = solver.solve(snap, self.now)
+        kinds = [(d.kind, d.slot, d.artifact) for d in ds if d.task == c.id]
+        self.assertEqual(kinds, [('stage', 'b/0', 'work:' + p.id), ('run', 'b/0', '')])
+
+
+class TaskHome(Base):
+    """11-21（vision）：作业头 # home=<池> 按作业覆盖 line_home。"""
+    def test_home_header_overrides_line_home(self):
+        t = self.submit('rl-train-hb', self.TRAIN.replace('m3-f0', 'hb').replace('# line=rl\n', '# line=rl\n# home=b\n'))
+        self.assertEqual(self.hub.task_home(t), 'pool:b')
+        Bw = self.dirs['pool:b']['work']
+        write(os.path.join(Bw, 'ng/ck/hb/train-v1/last_model.pth'), 'w')
+        write(os.path.join(Bw, 'ng/ck/hb/train-v1/complete.json'), '{}')
+        self.finish_on(t, 'b')
+        self.assertEqual(t.hdr['sync']['state'], 'home', '在自己的 home 上跑完，不回 line_home')
+        self.assertEqual(sorted(self.hub.replicas['work:rl-train-hb']), ['pool:b'])
+
+    def test_unknown_home_falls_back_to_line_home(self):
+        t = self.submit('rl-train-hx', self.TRAIN.replace('m3-f0', 'hx').replace('# line=rl\n', '# line=rl\n# home=nowhere\n'))
+        self.assertEqual(self.hub.task_home(t), 'pool:a')
+
+    def test_whu_nas_alias(self):
+        self.hub.relay.pools['pool:gpu-cluster'] = dict(work='/x/xk_work-gpu-cluster', ssh='gpu-cluster')
+        t = self.submit('rl-train-hw', self.TRAIN.replace('m3-f0', 'hw').replace('# line=rl\n', '# line=rl\n# home=gpu-node-c\n'))
+        self.assertEqual(self.hub.task_home(t), 'pool:gpu-cluster')
+
+    def test_no_home_header_keeps_line_home(self):
+        t = self.submit('rl-train-hn', self.TRAIN.replace('m3-f0', 'hn'))
+        self.assertEqual(self.hub.task_home(t), 'pool:a')
+
+
+class EnvPy(Base):
+    def test_env_missing_stays_pending_with_advice(self):
+        t = self.submit('rl-x', '#!/bin/bash\n# line=rl\n# env=never-built\n# gpu_gib=2\ntrue\n')
+        snap = self.hub.build_snapshot(self.now)
+        self.assertNotIn(t.id, [x.id for x in snap.tasks])
+        self.assertEqual(t.state, 'pending')
+        self.assertTrue(any(a.get('kind') == 'env_not_built' and 'never-built not built yet' in a['msg'] for a in self.hub.advice()))
+
+    def test_env_build_relayed(self):
+        r = self.hub.op_portable(dict(env_build=dict(tag='env-x', pool='pool:b')), self.now)
+        self.assertTrue(r['queued'])
+        self.hub.relay.pump()
+        self.assertEqual(self.hub.replicas['env:env-x']['pool:b'], os.path.join(self.dirs['pool:b']['data'], 'env-x'))
+        self.assertTrue(os.access(os.path.join(self.dirs['pool:b']['data'], 'env-x', 'bin', 'python'), os.X_OK))
+
+    def test_label_counts_as_env_and_run_cmd_carries_path(self):
+        self.hub.artifacts['stack-x'] = Artifact('stack-x')
+        self.hub.replicas['stack-x'] = {'pool:b': '$XP_DATA/stack-x'}
+        t = self.submit('rl-y', '#!/bin/bash\n# line=rl\n# env=stack-x\n# gpu_gib=2\ntrue\n')
+        snap = self.hub.build_snapshot(self.now)
+        tv = next(x for x in snap.tasks if x.id == t.id)
+        self.assertIn('env:stack-x', tv.artifacts_in)
+        self.hub.apply(Decision('run', t.id, 'b/0'), self.now)
+        cmd = [x for x in self.hub.cmds['b'] if x['cmd'] == 'run'][-1]
+        self.assertEqual((cmd['env'], cmd['env_path']), ('stack-x', '$XP_DATA/stack-x'))
+
+    def test_agent_sets_xp_py_or_refuses(self):
+        import agent as A
+        ag = A.Agent.__new__(A.Agent)
+        data = self.dirs['pool:b']['data']
+        ag.cfg, ag.root = dict(env=dict(XP_DATA=data)), self.td
+        self.assertEqual(ag.env_python(dict(env='e1')), '', '没有就不回落')
+        write(os.path.join(data, 'e1', 'bin', 'python'), '#!/bin/sh\n')
+        os.chmod(os.path.join(data, 'e1', 'bin', 'python'), 0o755)
+        self.assertEqual(ag.env_python(dict(env='e1')), os.path.join(data, 'e1', 'bin', 'python'))
+        self.assertEqual(ag.env_python(dict(env='zz', env_path='$XP_DATA/e1')), os.path.join(data, 'e1', 'bin', 'python'))
+
+
+class RegisterAndBackfill(Base):
+    def test_register_sealed_moves_within_compute_not_drive(self):
+        aid = 'work-static:vision:vision-std-xd/score'
+        r = self.hub.register_work([dict(aid=aid, kind='work-static', rels=['vision-std-xd/score'], bytes=100, sha256='a' * 64, sealed=True,
+                                         replicas=[dict(pool='pool:vol', path='$XP_WORK')])], self.now)
+        self.assertEqual(r, [aid])
+        a = self.hub.artifacts[aid]
+        self.assertEqual(a.privacy_tier, 'restricted')
+        self.assertNotIn('pool:drive', a.whitelist)
+        self.assertIn('pool:vol', a.whitelist)
+        self.assertIn('pool:4v', a.whitelist)
+        self.assertTrue(self.hub.stageable(aid, a), '白名单池内可搬')
+        self.assertFalse(self.hub.relay_copy(aid, 'pool:vol', 'pool:drive', self.now), '永不上 drive')
+        self.assertTrue(self.hub.relay_copy(aid, 'pool:vol', 'pool:4v', self.now), '计算池之间可搬')
+
+    def test_backfill_syncs_historical_done_to_home(self):
+        t = self.submit('rl-train-m3-f0', self.TRAIN)
+        Bw = self.dirs['pool:b']['work']
+        write(os.path.join(Bw, 'ng/ck/m3-f0/train-v1/last_model.pth'), 'w')
+        write(os.path.join(Bw, 'ng/ck/m3-f0/train-v1/complete.json'), '{}')
+        self.hub.tasks[t.id].state = 'running'
+        a = Attempt(f'{t.id}~1', t.id, 'b', 'b/0', '0', t.req, 'running', self.now, self.now)
+        self.hub.attempts[a.id] = a
+        self.hub.end_attempt(a, 0, self.now + 1, '')          # done → on_task_done 排队测量 + 回 home
+        self.hub.relay.pump(); self.hub.relay.pump()          # inline：同步跑完测量与同步
+        self.assertEqual(t.hdr['sync']['state'], 'synced')
+        self.assertIn('pool:a', self.hub.replicas['work:' + t.id])
+        # 再手动删掉 home 副本，模拟历史欠账，backfill 应补回
+        self.hub.replicas['work:' + t.id].pop('pool:a')
+        self.hub.db.del_replica('work:' + t.id, 'pool:a')
+        self.hub.backfill_ts = 0
+        n = self.hub.backfill(self.now + 100)
+        self.assertGreaterEqual(n, 1)
+        self.hub.relay.pump(); self.hub.relay.pump()
+        self.assertIn('pool:a', self.hub.replicas['work:' + t.id], 'backfill 补回 home 副本')
+
+
+class Unpin(Base):
+    PR = '# pin_reason=data_local_only: checkpoints local to a\n'
+
+    def legacy(self, name, script, **kw):
+        """旧作业（准入改之前进队列的）：直接放进 hub，不走准入。"""
+        from schema import header, task_from_header
+        h = header(script)
+        h.update(kw)
+        t = task_from_header(name, script, h, self.now, self.hub.pool_of)
+        self.hub.tasks[name] = t
+        return t
+
+    def test_rollout_prefix_then_all(self):
+        p = self.legacy('rl-train-m3-f0', self.TRAIN)
+        p.state = 'done'
+        self.hub.done_host[p.id] = 'a'
+        self.hub.artifacts['mcd'] = Artifact('mcd')
+        self.hub.replicas['mcd'] = {'pool:a': '$XP_DATA/mcd', 'pool:b': '$XP_DATA/mcd'}
+        self.hub.op_portable(dict(env_register=dict(tag='env-x', pool='pool:a', path='/opt/env-x')), self.now)
+        write(os.path.join(self.dirs['pool:a']['work'], 'frozen/score/r'), 'r')
+        ev = self.legacy('rl-eval-m3-f0-mcd', self.EVAL.replace('# line=rl\n', '# line=rl\n# machines=a\n# pin=hard\n' + self.PR) + '# needs=mcd\n',
+                         after=['rl-train-m3-f0'])
+        ev.hdr['dep_local'] = '1'
+        other = self.legacy('rl-other', '#!/bin/bash\n# line=rl\n# machines=a\n' + self.PR + 'true\n')
+        hw = self.legacy('rl-timing', '#!/bin/bash\n# line=rl\n# machines=a\n# pin_reason=hw_timing_fairness: same card\ntrue\n')
+        r = self.hub.op_portable(dict(rollout=['rl-eval-']), self.now)
+        self.assertEqual(r['unpinned_now'], 0, '静态输入先登记')
+        self.hub.relay.pump()
+        self.hub.portable_migrate(self.now, force=True)
+        self.assertIsNone(ev.pools)
+        self.assertEqual(ev.prefer, ['pool:a'])
+        self.assertEqual(ev.hdr['pin_auto_dropped']['pools'], ['pool:a'])
+        self.assertEqual((ev.hdr['dep_local'], ev.hdr['dep_prefer'], ev.hdr['env']), ('0', '1', 'env-x'))
+        self.assertEqual(other.pools, ['pool:a'], '不在试点前缀里')
+        self.hub.op_portable(dict(rollout='all'), self.now)
+        self.assertIsNone(other.pools)
+        self.assertEqual(hw.pools, ['pool:a'], 'hw_timing_fairness 永不自动解钉')
+        snap = self.hub.build_snapshot(self.now)
+        tv = next(x for x in snap.tasks if x.id == ev.id)
+        self.assertIn('pool:a', tv.prefer)
+        self.assertEqual(self.hub.portable_revert('rl-eval-'), [ev.id])
+        self.assertEqual(ev.pools, ['pool:a'])
+
+    def test_blocked_cases(self):
+        self.hub.port['rollout'] = 'all'
+        sealed = self.legacy('rl-s', '#!/bin/bash\n# line=rl\n# machines=a\n' + self.PR + 'true\n', privacy='restricted')
+        absp = self.legacy('rl-abs', '#!/bin/bash\n# line=rl\n# machines=a\n' + self.PR + 'cat /srv/storage/x\n')
+        noenv = self.legacy('rl-eval-noenv', '#!/bin/bash\n# line=rl\n# machines=a\n' + self.PR + 'true\n')
+        unreg = self.legacy('rl-unreg', '#!/bin/bash\n# line=rl\n# machines=a\n# needs=ghost\n' + self.PR + 'true\n')
+        run = self.legacy('rl-run', '#!/bin/bash\n# line=rl\n# machines=a\n' + self.PR + 'true\n')
+        self.hub.attempts['rl-run~1'] = Attempt('rl-run~1', 'rl-run', 'a', 'a/0', '0', run.req, 'running', self.now, self.now)
+        self.hub.portable_migrate(self.now, force=True)
+        for t in (sealed, absp, noenv, unreg, run):
+            self.assertEqual(t.pools, ['pool:a'], t.id)
+        self.assertIn('privacy', self.hub.port_block['rl-s'])
+        self.assertIn('绝对路径', self.hub.port_block['rl-abs'])
+        self.assertIn('env env-x not built yet', self.hub.port_block['rl-eval-noenv'])
+        self.assertIn('ghost', self.hub.port_block['rl-unreg'])
+        self.assertNotIn('rl-run', self.hub.port_block, '在跑的不动')
+
+
+class Update(unittest.TestCase):
+    def test_update_on_terminal_task_is_benign(self):
+        td = tempfile.TemporaryDirectory(); key = os.path.join(td.name, 'k')
+        write(key, secrets.token_hex(8))
+        cfg = dict(keys=dict(admin=key), db=os.path.join(td.name, 'db'), stale_s=60, pools_of_host={'a': 'pool:a'})
+        hub = H.Hub(cfg, td.name)
+        from schema import Task, Req
+        hub.tasks['x'] = Task('x', req=Req(vram=0), state='failed')
+        hub.tasks['x'].hdr['pin_reason'] = ''
+        r = hub.op_update('x', dict(pools_add=['pool:a']))
+        self.assertEqual((r['state'], r['updated']), ('failed', False))
+        hub.db.con.close(); td.cleanup()
+
+
+class Gate(Base):
+    def rej(self, name, script, **hdr):
+        r = self.hub.op_submit([dict(name=name, script=script, header=hdr)], self.now)
+        return r['rejected'].get(name)
+
+    def test_hub_gate(self):
+        msg = self.rej('g1', '#!/bin/bash\n# machines=a\n# pin_reason=data_local_only: ckpt\ntrue\n')
+        self.assertIn('# needs=', msg[0])
+        self.assertIn('调度器会自动搬运检查点、数据和环境', msg[0])
+        self.assertIn('PIN_REASON_REQUIRED', self.rej('g2', '#!/bin/bash\n# pools=pool:a\ntrue\n')[0])
+        self.assertIn('PIN_REASON_ENUM', self.rej('g3', '#!/bin/bash\n# machines=a\n# pin=hard\n# pin_reason=because\ntrue\n')[0])
+        self.assertIsNone(self.rej('g4', '#!/bin/bash\n# machines=a\n# pin_reason=hw_timing_fairness: same card\ntrue\n'))
+        self.assertIsNone(self.rej('g5', '#!/bin/bash\n# machines=a\ntrue\n'), '不带理由的 machines= 照旧（30 分钟自动解）')
+        self.assertIsNone(self.rej('g6', '#!/bin/bash\n# env=x\n# outputs=o\ntrue\n'))
+        self.assertIn('RETIRED', self.rej('g7', '#!/bin/bash\n# pin_reason=data_local_only\ntrue\n')[0], '不钉也不许写退役理由')
+        self.assertIsNone(self.rej('g8', '#!/bin/bash\n# machines=a\n# pin_reason=sealed_data: frozen test\ntrue\n'))
+
+    def test_huge_data_threshold(self):
+        self.hub.artifacts['big'] = Artifact('big', bytes=310 * 10**9)
+        self.hub.artifacts['small'] = Artifact('small', bytes=10**9)
+        self.assertIsNone(self.rej('h1', '#!/bin/bash\n# machines=a\n# needs=big\n# pin_reason=huge_data: 310 GB\ntrue\n'))
+        self.assertIn('≥300 GB', self.rej('h2', '#!/bin/bash\n# machines=a\n# needs=small\n# pin_reason=huge_data: big\ntrue\n')[0])
+
+    def test_xctl_gate(self):
+        import xctl
+        with self.assertRaises(SystemExit) as cm:
+            xctl.pin_check([dict(name='x', script='#!/bin/bash\n# machines=gpu-node-a\n# pin_reason=data_local_only: c\ntrue\n', header={})])
+        self.assertIn('data_local_only 已退役', str(cm.exception.code))
+        xctl.pin_check([dict(name='y', script='#!/bin/bash\n# machines=gpu-node-a\n# pin_reason=hw_timing_fairness: t\ntrue\n', header={})])
+        xctl.pin_check([dict(name='z', script='#!/bin/bash\n# env=vol-venv-vision\n# outputs=a\ntrue\n', header={})])
+
+
+if __name__ == '__main__':
+    unittest.main()

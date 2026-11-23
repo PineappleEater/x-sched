@@ -1,0 +1,215 @@
+"""11-19 vision 请求：同族实测校准（显存/主机内存，pending 与在跑记账）、主机内存超声明标记、钉机器检查与自动解钉。
+进程内构造 Hub（临时目录、临时密钥），直接摆主机/槽位/尝试，调 build_snapshot / publish / why，不起 HTTP、不碰生产目录。"""
+import os
+import secrets
+import sys
+import tempfile
+import time
+import unittest
+
+XK = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'compute_scheduler', 'kernel')
+sys.path.insert(0, XK)
+import hub as H  # noqa: E402
+from schema import Attempt, Slot, family  # noqa: E402
+
+
+def mk_hub(td):
+    key = os.path.join(td, 'admin.key')
+    with open(key, 'w') as f:
+        f.write(secrets.token_hex(16))
+    cfg = dict(keys=dict(admin=key), db=os.path.join(td, 'hub.db'), stale_s=60,
+               pools_of_host={'a': 'pool:a', 'b': 'pool:b'})
+    return H.Hub(cfg, td)
+
+
+def add_host(hub, name, pool, now, cards=None, ram=64.0, cpu=32.0):
+    hub.hosts[name] = dict(pool=pool, last=now, hb={}, cpu=cpu, ram=ram, paused=False, caps=frozenset(), shared=[], cpu_phys=0.0)
+    for idx, v in (cards or {'0': 24.0}).items():
+        hub.slots[f'{name}/{idx}'] = Slot(f'{name}/{idx}', name, idx, '24g', v, pool)
+    hub.slots[f'{name}/cpu'] = Slot(f'{name}/cpu', name, None, 'cpu', 0.0, pool)
+
+
+def submit(hub, name, now, **hdr):
+    r = hub.op_submit([dict(name=name, script='#!/bin/bash\nsleep 1\n', header=hdr)], now)
+    assert r['accepted'] == [name], r
+    return hub.tasks[name]
+
+
+def run_att(hub, t, slot, started, samples=None, receipt=None):
+    a = Attempt(f'{t.id}~1', t.id, slot.split('/')[0], slot, slot.split('/')[1], t.req, 'running', started, started,
+                receipt=dict(receipt or {}), samples=dict(samples or {}))
+    hub.attempts[a.id] = a
+    t.state = 'running'
+    return a
+
+
+def round_(hub, now):
+    hub.snap = hub.build_snapshot(now)
+    hub.publish(now, 0.0, 0)
+    return hub.snap
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory()
+        self.now = time.time()
+        self.hub = mk_hub(self._td.name)
+        add_host(self.hub, 'a', 'pool:a', self.now)
+        add_host(self.hub, 'b', 'pool:b', self.now)
+
+    def tearDown(self):
+        self.hub.db.con.close()
+        self._td.cleanup()
+
+    def seed_fam(self, name, vram=None, ram=None):
+        st = self.hub.fam.setdefault((family(name), '24g'), {})
+        if vram:
+            st['vram'] = list(vram)
+        if ram:
+            st['ram'] = list(ram)
+
+
+class Calibration(Base):
+    def test_running_vram_booked_with_family_estimate(self):
+        t = submit(self.hub, 'abl-export-s1', self.now, gpu_gib=16)
+        self.seed_fam('abl-export-s1', vram=[4, 5, 6])
+        run_att(self.hub, t, 'a/0', self.now - 60)              # 刚起 60 s：自身还没实测，按同族校准值记账
+        s = round_(self.hub, self.now)
+        self.assertAlmostEqual(s.running[0].D.vram, 6 * 1.15, places=2)
+        self.assertAlmostEqual(self.hub.view['attempts']['abl-export-s1~1']['booked']['vram'], 6.9, places=1)
+
+    def test_running_vram_strict_and_exclusive_untouched(self):
+        t1 = submit(self.hub, 'abl-strict-s1', self.now, gpu_gib=16, vram_strict='1')
+        t2 = submit(self.hub, 'abl-excl-s1', self.now, gpu_gib=16, exclusive_gpu='1')
+        self.seed_fam('abl-strict-s1', vram=[4, 5, 6])
+        self.seed_fam('abl-excl-s1', vram=[4, 5, 6])
+        run_att(self.hub, t1, 'a/0', self.now - 60)
+        run_att(self.hub, t2, 'b/0', self.now - 60)
+        s = round_(self.hub, self.now)
+        self.assertEqual({r.task: r.D.vram for r in s.running}, {'abl-strict-s1': 16.0, 'abl-excl-s1': 16.0})
+
+    def test_vram_never_raised_above_declared(self):
+        t = submit(self.hub, 'big-s1', self.now, gpu_gib=8)
+        self.seed_fam('big-s1', vram=[10, 11, 12])
+        round_(self.hub, self.now)
+        self.assertNotIn('calib', self.hub.view['tasks']['big-s1'])
+        self.assertEqual(next(x for x in self.hub.snap.tasks if x.id == t.id).req.vram, 8.0)
+
+    def test_ram_raised_for_pending_and_running(self):
+        t = submit(self.hub, 'robust-cpu-s1', self.now, gpu_gib=0, host_mem_gib=2)
+        submit(self.hub, 'robust-cpu-s2', self.now, gpu_gib=0, host_mem_gib=2, ram_strict='1')
+        self.seed_fam('robust-cpu-s1', ram=[3.0, 2.8, 3.0])
+        run_att(self.hub, t, 'a/cpu', self.now - 60)
+        s = round_(self.hub, self.now)
+        self.assertAlmostEqual(s.running[0].D.ram, 3.6, places=2)                      # 往上调：记账用修正值
+        pend = next(x for x in s.tasks if x.id == 'robust-cpu-s2')
+        self.assertAlmostEqual(pend.req.ram, 3.6, places=2)                            # ram_strict 也挡不住往上调
+        self.assertAlmostEqual(self.hub.view['tasks']['robust-cpu-s2']['calib']['ram'], 3.6, places=2)
+
+    def test_ram_lowered_unless_strict(self):
+        submit(self.hub, 'fat-s1', self.now, gpu_gib=0, host_mem_gib=20)
+        submit(self.hub, 'fatx-s1', self.now, gpu_gib=0, host_mem_gib=20, ram_strict='1')
+        self.seed_fam('fat-s1', ram=[3, 4, 5])
+        self.seed_fam('fatx-s1', ram=[3, 4, 5])
+        s = round_(self.hub, self.now)
+        req = {x.id: x.req.ram for x in s.tasks}
+        self.assertAlmostEqual(req['fat-s1'], 6.0, places=2)
+        self.assertEqual(req['fatx-s1'], 20.0)
+
+    def test_needs_three_samples_and_ten_minutes(self):
+        submit(self.hub, 'few-s1', self.now, gpu_gib=16, host_mem_gib=2)
+        self.seed_fam('few-s1', vram=[4, 5], ram=[9, 9])
+        t2 = submit(self.hub, 'few-s2', self.now, gpu_gib=16, host_mem_gib=2)
+        run_att(self.hub, t2, 'a/0', self.now - 300, samples=dict(vram=[5.0], ram=[9.0]))   # 只跑了 5 分钟：不算样本
+        s = round_(self.hub, self.now)
+        pend = next(x for x in s.tasks if x.id == 'few-s1')
+        self.assertEqual((pend.req.vram, pend.req.ram), (16.0, 2.0))
+        self.hub.attempts['few-s2~1'].started_ts = self.now - 700                          # 跑满 10 分钟：凑够 3 个
+        s = round_(self.hub, self.now)
+        pend = next(x for x in s.tasks if x.id == 'few-s1')
+        self.assertAlmostEqual(pend.req.vram, 5 * 1.15, places=2)
+        self.assertAlmostEqual(pend.req.ram, 9 * 1.2, places=2)
+
+    def test_fam_add_collects_ram_and_skips_short_attempts(self):
+        t = submit(self.hub, 'col-s1', self.now, gpu_gib=4)
+        a = run_att(self.hub, t, 'a/0', self.now - 900, samples=dict(ram=[1.0, 2.5]), receipt=dict(vram_peak_gib=3.0, host_pss_peak_gib=2.0))
+        a.finished_ts, a.state = self.now, 'done'
+        self.hub.fam_add(a, self.now)
+        self.assertEqual(self.hub.fam[(family('col-s1'), '24g')], dict(vram=[3.0], ram=[2.5]))
+        a.started_ts = self.now - 30
+        self.hub.fam_add(a, self.now)
+        self.assertEqual(self.hub.fam[(family('col-s1'), '24g')]['ram'], [2.5])
+
+    def test_ram_over_flag(self):
+        t = submit(self.hub, 'leak-s1', self.now, gpu_gib=0, host_mem_gib=2)
+        run_att(self.hub, t, 'a/cpu', self.now - 400, samples=dict(ram=[3.5] * 10))
+        t2 = submit(self.hub, 'ok-s1', self.now, gpu_gib=0, host_mem_gib=4)
+        run_att(self.hub, t2, 'b/cpu', self.now - 400, samples=dict(ram=[4.5] * 10))
+        round_(self.hub, self.now)
+        self.assertEqual(self.hub.view['attempts']['leak-s1~1']['ram_over'], 1.75)
+        self.assertNotIn('ram_over', self.hub.view['attempts']['ok-s1~1'])
+
+
+class Pins(Base):
+    def test_pin_without_reason_marked_and_unpinned_fit_found(self):
+        from schema import Artifact
+        self.hub.artifacts['ds'] = Artifact('ds', bytes=10**9)
+        self.hub.replicas['ds'] = {'pool:a': '/data/ds'}                          # 数据只在 a
+        submit(self.hub, 'pinned-s1', self.now, gpu_gib=4, machines=['a'], needs=['ds'])
+        self.hub.slots['a/0'].state = 'down'                                     # 钉住的机器放不下
+        round_(self.hub, self.now)
+        v = self.hub.view['tasks']['pinned-s1']
+        self.assertEqual((v['pins'], v['pin_no_reason']), (['pool:a'], True))
+        w = H.why(self.hub, 'pinned-s1', unpin=True)
+        self.assertIn('未写钉住理由', w['pin_warning'])
+        self.assertEqual(w['unpinned_fits'], [])                                   # b 上没有数据副本：不算“别处放得下”
+        submit(self.hub, 'pinned2-s1', self.now, gpu_gib=4, machines=['a'])
+        round_(self.hub, self.now)
+        self.assertEqual(H.why(self.hub, 'pinned2-s1', unpin=True)['unpinned_fits'], ['b'])
+        self.assertNotIn('unpinned_fits', H.why(self.hub, 'pinned2-s1'))
+
+    def test_pin_with_reason_not_marked(self):
+        submit(self.hub, 'why-s1', self.now, gpu_gib=4, machines=['a'], pin_reason='debug_single_host: 只在 a 复现')     # 11-20 理由须是 pin_policy 枚举
+        round_(self.hub, self.now)
+        self.assertFalse(self.hub.view['tasks']['why-s1']['pin_no_reason'])
+        self.assertNotIn('pin_warning', H.why(self.hub, 'why-s1'))
+
+
+class AutoUnpin(Base):
+    def old(self, name, **hdr):
+        t = submit(self.hub, name, self.now, gpu_gib=4, **hdr)
+        t.submit_ts = self.now - 2000
+        return t
+
+    def test_unpins_after_30_min_when_labels_registered(self):
+        from schema import Artifact
+        self.hub.artifacts['ds'] = Artifact('ds')
+        t = self.old('free-s1', machines=['a'], needs=['ds'])
+        young = submit(self.hub, 'young-s1', self.now, gpu_gib=4, machines=['a'])
+        round_(self.hub, self.now)
+        self.assertIsNone(t.pools)
+        self.assertEqual((t.prefer, t.hdr['pools0_pin']), (['pool:a'], ['pool:a']))
+        self.assertTrue(any(r['event'] == 'auto_unpin' and r['task'] == 'free-s1' for r in self.hub.log_rows))
+        self.assertEqual(young.pools, ['pool:a'])                                 # 不满 30 分钟不动
+        self.assertEqual(self.hub.view['tasks']['free-s1']['auto_unpinned'], ['pool:a'])
+
+    def test_no_unpin_with_reason(self):
+        t = self.old('keep-s1', machines=['a'], pin_reason='hw_timing_fairness: 计时对比只在 a')
+        round_(self.hub, self.now)
+        self.assertEqual(t.pools, ['pool:a'])
+
+    def test_no_unpin_with_unregistered_label(self):
+        t = self.old('unreg-s1', machines=['a'], needs=['nobody-knows'])
+        round_(self.hub, self.now)
+        self.assertEqual(t.pools, ['pool:a'])
+
+    def test_no_unpin_explicit_pools_or_excluded(self):
+        t = self.old('expl-s1', pools=['pool:a'], pin_reason='vram_physical_min: 只有 a 放得下')     # 11-20 显式 pools= 须带枚举理由
+        t2 = self.old('excl-s1', machines=['a'])
+        t2.hdr['excluded'] = {'b': 'quick fail'}
+        round_(self.hub, self.now)
+        self.assertEqual((t.pools, t2.pools), (['pool:a'], ['pool:a']))
+
+
+if __name__ == '__main__':
+    unittest.main()

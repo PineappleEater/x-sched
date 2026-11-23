@@ -1,0 +1,916 @@
+#!/usr/bin/env python3
+"""xcluster 面板服务 = 旧接口适配层（2026-11-19 用户：“UI 要保持当前的，不要重新做”）。
+
+页面是现网 tools/scripts/compute_dashboard.html 的逐字副本（static/index.html）。本服务用 xcluster hub 的数据
+（/v1/snapshot、/v1/stream、/v1/policy）加自己的 SQLite 历史，按现网 compute_dashboard.py 的同名 /api/* 格式回给页面。
+- 只读 hub；写操作（卡的可用/借出/停用、线份额）只转成 PROTOCOL §5 的 patch 发给 hub /v1/policy，由 hub 校验落盘；
+  影子运行时 hub 就是影子 hub，碰不到现网。
+- 现网有、xcluster 还没有来源的数据（任务卡报告、磁盘占用、Colab 额度、调度核心日志）按原格式回空值，页面显示“暂无”。
+- 主机名按 --host-alias 换成现网面板的机器名（gpu-node-a → gpu-node-a），写回时反向换。
+
+用法：python3 server.py --hub http://127.0.0.1:18900 --port 8792 [--id panel --key-file KEY] [--dash-config tools/scripts/dashboard.config.json]
+"""
+import argparse, collections, copy, gzip, hashlib, hmac, ipaddress, json, mimetypes, os, secrets, sqlite3, threading, time
+import urllib.error, urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+STATIC = os.path.join(HERE, 'static')
+SPANS = {'30m': 1800, '1h': 3600, '3h': 10800, '6h': 21600, '24h': 86400, '7d': 604800, '30d': 2592000}
+FIELDS = ('gpu', 'mem', 'own', 'cpu', 'running', 'idle', 'memory', 'own_cards', 'other')
+KPI = ('alerts', 'available_cards', 'available_gib', 'backfill', 'colab_total_gib', 'colab_used_gib', 'coverage', 'idle_cards', 'notified',
+       'own_cards', 'own_gib', 'placeable_gib', 'pool_mem_pct', 'pool_util', 'queued', 'running', 'total_cards', 'waiting_dep')
+KEEP_S = 30 * 86400
+ALIVE = ('starting', 'running')
+TERMINAL = ('done', 'failed', 'cancelled')
+ALERT_CAT = {'family_breaker': 'FB', 'single_thread_gpu': 'ST', 'stale_host': 'OFF', 'probe_failed': 'ENV', 'legacy_pin': 'PIN',
+             'cooldown': 'CD', 'acquire_failed': 'ACQ', 'stage_failed': 'STG', 'egress_saturated': 'NET', 'paid_budget': 'CU'}
+
+
+def rj(path, default=None):
+    if not os.path.exists(path):
+        return default
+    with open(path, encoding='utf-8') as f:
+        return json.load(f)
+
+
+SHAPES = rj(os.path.join(HERE, 'shapes.json'))   # 现网格式里的常量/空值字段（xcluster 没有来源的部分）
+r1 = lambda v, n=3: None if v is None else round(float(v), n)
+
+
+def sign(key, method, path, body, ts):
+    msg = f'{method}\n{path}\n{ts}\n{hashlib.sha256(body).hexdigest()}'.encode()
+    return hmac.new(key, msg, hashlib.sha256).hexdigest()
+
+
+class Hub:
+    """hub 客户端：有密钥就签名；不走系统代理。"""
+
+    def __init__(self, url, who, key):
+        self.url, self.who, self.key = url.rstrip('/'), who, key
+        self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    def open(self, method, path, body=b'', timeout=20.0):
+        h = {'Content-Type': 'application/json'}
+        if self.key:
+            ts = repr(time.time())
+            h.update({'X-XK-Id': self.who, 'X-XK-Ts': ts, 'X-XK-Sig': sign(self.key, method, path, body, ts)})
+        req = urllib.request.Request(self.url + path, data=body if method == 'POST' else None, method=method, headers=h)
+        return self.opener.open(req, timeout=timeout)
+
+    def get(self, path, timeout=20.0):
+        with self.open('GET', path, timeout=timeout) as r:
+            return json.loads(r.read())
+
+    def post(self, path, obj):
+        try:
+            with self.open('POST', path, json.dumps(obj, ensure_ascii=False).encode()) as r:
+                return r.status, json.loads(r.read() or b'{}')
+        except urllib.error.HTTPError as e:
+            try:
+                return e.code, json.loads(e.read() or b'{}')
+            except ValueError:
+                return e.code, {'error': f'HTTP {e.code}'}
+
+
+# ---------------------------------------------------------------- xcluster 快照 → 现网 live 格式
+class Adapter:
+    def __init__(self, cfg, alias):
+        self.cfg, self.alias = cfg, alias                      # alias: xcluster 主机名 -> 面板机器名
+        self.back = {v: k for k, v in alias.items()}
+
+    def name(self, h):
+        return self.alias.get(h, h)
+
+    def machines(self, snap, tele, policy, now):
+        """返回 {面板机器名: live 行}，以及每台的 live-gpu 汇总（同一次计算，两个接口共用）。"""
+        snap, tele, policy = snap or {}, tele or {}, policy or {}
+        tasks, slots = snap.get('tasks') or {}, snap.get('slots') or {}
+        by_host = collections.defaultdict(list)
+        for aid, a in (snap.get('attempts') or {}).items():
+            if a.get('state') in ALIVE:
+                by_host[a.get('host')].append((aid, a))
+        live, frame = {}, {}
+        for h, hv in (snap.get('hosts') or {}).items():
+            t = dict(hv.get('tele') or {})
+            st = tele.get(h) or {}
+            if st.get('gpus') is not None or st.get('ts'):
+                t.update({k: v for k, v in st.items() if k not in ('cards', 'last')})
+            hs = {str(s['index']): dict(s, id=sid) for sid, s in slots.items() if s.get('host') == h and s.get('index') is not None}
+            m = self.name(h)
+            if 'colab' in (hv.get('caps') or []) or not t.get('gpus') and hs and all(s.get('tier') in ('l4', 'a100', 'g4', 't4') for s in hs.values()):
+                live[m], frame[m] = self.colab(m, hv, hs, by_host[h], tasks, policy, now)
+            else:
+                live[m], frame[m] = self.machine(h, m, hv, t, hs, by_host[h], tasks, policy, now)
+        return live, frame
+
+    def access(self, policy, h, i):
+        c = ((policy.get('cards') or {}).get(f'{h}/{i}') or
+             ((policy.get('gpu_access') or {}).get(self.name(h)) or {}).get(str(i)) or
+             ((policy.get('gpu_access') or {}).get(h) or {}).get(str(i)) or {})
+        st = {'lend': 'lent'}.get(c.get('state'), c.get('state') or 'use')
+        return {'state': st, 'note': c.get('note', ''), 'since': c.get('since'), 'by': c.get('by') or 'hub'}
+
+    def job(self, aid, a, t, tl, slot, now):
+        b, ms, r = a.get('booked') or {}, a.get('measured') or {}, a.get('receipt') or {}
+        p = (tl.get('progress') or {}).get(a.get('task')) or {}
+        rate = ms.get('rate_per_s') or r.get('rate_per_s')
+        prog = None
+        if p.get('total'):
+            done, tot = float(p.get('done') or 0), float(p['total'])
+            rate = rate or (done / max(1.0, (p.get('ts') or now) - (p.get('t0') or now)) if p.get('t0') else None)
+            prog = {'done': p.get('done'), 'total': p['total'], 'pct': round(100 * done / tot, 1), 'stage': p.get('stage', ''), 'src': 'job',
+                    'eta_s': r1((tot - done) / rate, 1) if rate else None, 'rate_h': r1(rate * 3600, 2) if rate else None,
+                    'stale_s': r1(now - p.get('ts', now), 1), 'ts': p.get('ts'), 't0': p.get('t0'), 'metrics': p.get('metrics') or {}}
+        ram = ms.get('ram') or r.get('host_pss_peak_gib')
+        over = a.get('ram_over') or (round(ram / t['ram_gib'], 2) if ram and t.get('ram_gib') and ram / t['ram_gib'] > 1.5 else None)
+        return {'name': a.get('task'), 'attempt': aid, 'gpu': None if slot.get('index') is None else str(slot['index']),
+                'gib': r1(b.get('vram', t.get('gpu_gib') or 0), 2), 'gpu_gib': r1(b.get('vram', t.get('gpu_gib') or 0), 2),
+                'gpu_gib_declared': t.get('gpu_gib'), 'cpu': b.get('cpu', t.get('cpu')), 'line': t.get('line'), 'card': t.get('card', ''),
+                't0': a.get('started_ts') or a.get('dispatched_ts'), 'est_h': r1((t.get('est_s') or 0) / 3600, 2) or None,
+                'draining': bool(a.get('draining')), 'source': 'xcluster', 'ram_over': over,
+                'cpu_measured': ms.get('cpu') if ms.get('cpu') is not None else (tl.get('cpu_by_job') or {}).get(a.get('task')),
+                'prog': prog, 'goodput_ratio': None, '_rate': rate, '_family': t.get('family'),       # 11-20 效率字段：hub goodput（tools/scripts/goodput.py）
+                **{k: (a.get('goodput') or {}).get(x) for k, x in (('eff', 'eff'), ('eff_card', 'card_eff'), ('eff_tier', 'ref_tier'), ('stack_eff', 'stack_eff'), ('mfu', 'mfu'), ('eff_n', 'n'))}}
+
+    def machine(self, h, m, hv, t, hs, runs, tasks, policy, now):
+        slots = {s['id']: s for s in hs.values()}
+        jobs = [self.job(aid, a, tasks.get(a.get('task')) or {}, t, slots.get(a.get('slot')) or {}, now) for aid, a in runs]
+        gp, whole = t.get('gproc') or {}, bool(t.get('own_whole'))
+        rows = {str(g.get('i')): g for g in t.get('gpus') or []}
+        for i, s in hs.items():                                   # 没遥测的卡（已关机/预约卡）也列出来
+            rows.setdefault(i, {'i': i, 'name': 'GPU', 'used': 0.0, 'total': float(s.get('vram') or 0) * 1024, 'util': None, 'temp': None})
+        gpus, fg, avail, res, lres = [], [], {}, {}, {}
+        for i in sorted(rows, key=lambda x: (len(x), x)):
+            g, s = rows[i], hs.get(i, {})
+            gj = [j for j in jobs if j['gpu'] == i]
+            booked = sum(j['gib'] or 0 for j in gj)
+            used, tot = float(g.get('used') or 0) / 1024, float(g.get('total') or 0) / 1024
+            if (gp.get(i) or {}).get('exact'):
+                own, att = float(gp[i].get('own_mib') or 0) / 1024, 'proc'
+            elif whole:
+                own, att = (used if gj else 0.0), 'whole'
+            else:
+                own, att = min(used, booked) if used else booked, 'booked'
+            by_line = collections.Counter()
+            for j in gj:
+                by_line[j['line'] or 'other'] += own * (j['gib'] or 0) / booked if booked else own / len(gj)
+            obl = {k: round(v, 3) for k, v in by_line.items()}
+            acc = self.access(policy, h, i)
+            idle = not gj and (g.get('util') or 0) < 10
+            gpus.append(dict(SHAPES['gpu'], i=i, name=g.get('name', 'GPU'), used=g.get('used'), total=g.get('total'), util=g.get('util'),
+                             temp=g.get('temp'), own_gib=round(own, 3), attribution=att, own_by_line=obl, idle=idle, slot_state=s.get('state'),
+                             access=acc['state']))
+            fg.append({'i': i, 'used': used, 'total': tot, 'own': round(own, 3), 'own_by_line': obl, 'other': round(max(0.0, used - own), 3),
+                       'util': g.get('util'), 'idle': idle, 'attribution': att})
+            cap = float(s.get('vram_cap') or s.get('vram') or tot)
+            avail[i] = {'placeable': s.get('state') == 'up' and acc['state'] == 'use' and cap - booked > 0.5,
+                        'free_gib': round(max(0.0, cap - booked), 2), 'xk_state': s.get('state')}
+            if gj:
+                res[i] = round(booked, 2)
+                lres[i] = dict(collections.Counter({j['line'] or 'other': j['gib'] or 0 for j in gj}))
+        stale = bool(hv.get('stale'))
+        last = t.pop('_rx', None) or hv.get('last') or now                # 面板收到这台遥测的时间（SSE 每秒一条）
+        thru = [{'name': j['name'], 'gpu': j['gpu'], 'family': j['_family'], 'rate_per_s': r1(j['_rate'], 6),
+                 'total': (j['prog'] or {}).get('total')} for j in jobs if j['_rate']]
+        for j in jobs:
+            j.pop('_rate'), j.pop('_family')
+        mt, ma = t.get('mem_total_gb'), t.get('mem_avail_gb')
+        age = r1(now - last, 1)
+        row = dict(SHAPES['machine'], fast_age_s=age, gpu_age_s=age, stale_s=age, ts=last, jobs=jobs, ok=not stale, err='节点失联' if stale else None,
+                   display_stale=stale, mem_total_gb=mt, mem_avail_gb=ma, gpus=gpus, gpu_availability=avail, running_count=len(jobs), thru_jobs=thru,
+                   cpu_telemetry={k: t.get(k) or {} for k in ('cpu_by_job', 'cpu_grant_by_job')}, gproc=gp, xk_paused=bool(hv.get('paused')),
+                   our_gpus=[i for i in rows if self.access(policy, h, i)['state'] == 'use'], own_whole=whole, disks=t.get('disks') or [],
+                   label=self.label(m), cpu_quota=t.get('cpu_cores'),          # 后几项是 /api/snapshot 机器行的额外字段
+                   **{k: t.get(k) for k in ('cpu_busy_pct', 'cpu_cores', 'load1', 'cpu_own_cores', 'mem_own_gb', 'nproc')})
+        n = len(fg)
+        utils = [g['util'] for g in fg if g['util'] is not None]
+        frame = {'ts': now, 'source': 'xcluster', 'resolution_s': 1, 'gpus': fg, 'gpu': r1(sum(utils) / len(utils), 2) if utils else None,
+                 'mem': r1(100 * sum(g['used'] for g in fg) / max(1e-9, sum(g['total'] for g in fg)), 3) if n else None,
+                 'own': r1(sum(g['own'] for g in fg)), 'other': r1(sum(g['other'] for g in fg)), 'own_cards': sum(g['own'] > 0.05 for g in fg),
+                 'cpu': t.get('cpu_busy_pct'), 'memory': r1(100 * (mt - ma) / mt, 3) if mt and ma is not None else None, 'running': len(jobs),
+                 'idle': sum(g['idle'] for g in fg), 'n': n, 'gib': r1(sum(g['total'] for g in fg)), 'reasons': {}, 'stream_ts': last,
+                 'source_ts': last, 'cores': t.get('cpu_cores'), 'memory_used_gib': r1(mt - ma) if mt and ma is not None else None,
+                 'memory_total_gib': mt, 'job_source_known': True, 'job_line_reservations': lres, 'job_reservations': res, 'cpu_own': t.get('cpu_own_cores'),
+                 'allowed_gpus': row['our_gpus']}
+        return row, frame
+
+    def label(self, m):
+        return ((self.cfg.get('machines') or {}).get(m) or {}).get('label', m)
+
+    def colab(self, m, hv, hs, runs, tasks, policy, now):
+        """Colab：开着的 VM（卡位 up/booting）= 会话；全部待开机时照现网语义显示“可开机”，不算失联。"""
+        sessions, cost = [], ((policy.get('hosts') or {}).get(self.back.get(m, m)) or {}).get('acquire_cost')
+        for i, s in sorted(hs.items()):
+            if s.get('state') not in ('up', 'booting'):
+                continue
+            mine = [a for _, a in runs if a.get('slot') == s['id']]
+            names, hw = [a.get('task') for a in mine], str(s.get('tier') or '').upper()
+            line, job = ((tasks.get(names[0]) or {}).get('line'), names[0]) if names else (None, None)
+            start = min([a.get('started_ts') or a.get('dispatched_ts') or now for a in mine], default=s.get('idle_since') or now)
+            util = None if s.get('util') is None else 100 * float(s['util'])
+            claim = {'endpoint': s['id'], 'session': s['id'], 'line': line, 'job': job, 'jobs': names, 'contact': '调度 xcluster', 'start': start,
+                     'source': 'xcluster', 'gpu': hw} if names else None
+            sessions.append(dict(SHAPES['session'], id=s['id'], name=s['id'], hardware=hw, util_pct=util, memory_used_gib=s.get('used_gib'),
+                                 cu_per_hour=cost, start=start, claim=claim, jobs=names, observed_ts=now, telemetry_missing=util is None, job=job,
+                                 line=line, claimed=bool(names), used_gib=s.get('used_gib') or 0.0, total_gib=s.get('vram'), telemetry_ts=hv.get('last'),
+                                 age_s=r1(now - (hv.get('last') or now), 1), idle_s=None if names else r1(now - (s.get('idle_since') or now), 0)))
+        bal = (policy.get('paid') or {}).get('balance_cu')
+        cb = dict(SHAPES['colab'], ts=now, sessions=sessions, display_sessions=sessions, balances={'balance_cu': bal, 'rate_cu_h': None},
+                  watchdog_ts=now, quota=quota_view(bal), account={'ts': now, 'balance_cu': bal, 'rate_cu_per_h': None, 'active_assignments': len(sessions)})
+        row = dict(SHAPES['colab_row'], sessions=sessions, colab=cb, ts=now, label=self.label(m))
+        fg = [{'i': str(k), 'endpoint': x['id'], 'used': x['used_gib'], 'total': x['total_gib'], 'own': x['used_gib'] if x['jobs'] else 0.0,
+               'own_by_line': {x['line'] or 'other': x['used_gib']} if x['jobs'] else {}, 'other': 0.0, 'util': x['util_pct'],
+               'idle': not x['jobs']} for k, x in enumerate(sessions)]
+        frame = dict(SHAPES['colab_frame'], ts=now, gpus=fg, gpu=r1(sum(g['util'] or 0 for g in fg) / len(fg), 2) if fg else None,
+                     own=r1(sum(g['own'] or 0 for g in fg)), own_cards=sum(bool(g['own']) for g in fg), running=sum(len(x['jobs']) for x in sessions),
+                     idle=sum(g['idle'] for g in fg), n=len(fg), gib=r1(sum(g['total'] or 0 for g in fg)), sessions=sessions, source_ts=now, stream_ts=now)
+        return row, frame
+
+
+def quota_view(bal):
+    """Colab 额度：xcluster 只有策略里的余额，没有账本；按现网格式给空值。"""
+    return dict(copy.deepcopy(SHAPES['quota']), balance_cu=bal, total_remaining_cu=bal, collection_ok=bal is not None,
+                collection_error=None if bal is not None else '暂无数据', stale=bal is None)
+
+
+# ---------------------------------------------------------------- 队列与告警（/api/snapshot）
+def queue_rows(snap, live, adapter, now):
+    tasks, out = snap.get('tasks') or {}, []
+    qr = {q.get('task'): q for q in snap.get('queue') or []}
+    for m, row in live.items():
+        for j in row.get('jobs') or []:
+            out.append(dict(j, status='在跑', machine=m, candidates=[m], reason_human=''))
+        for x in row.get('sessions') or []:
+            for n in x['jobs']:
+                t = tasks.get(n) or {}
+                out.append({'name': n, 'status': '在跑', 'source': 'xcluster', 'machine': m, 'gpu': None, 'gpu_gib': t.get('gpu_gib'),
+                            'gib': t.get('gpu_gib'), 'cpu': t.get('cpu'), 'line': t.get('line'), 'card': t.get('card', ''), 't0': x['start'],
+                            'prog': None, 'candidates': [m], 'reason_human': ''})
+    running = {r['name'] for r in out}
+    pools = collections.defaultdict(list)
+    for h, hv in (snap.get('hosts') or {}).items():
+        for p in hv.get('pools') or [hv.get('pool')]:
+            pools[p].append(adapter.name(h))
+    for name, t in tasks.items():
+        if t.get('state') in TERMINAL or name in running or t.get('state') == 'running':
+            continue
+        after = [p for p in t.get('after') or [] if (tasks.get(p) or {}).get('state') != 'done']
+        why = (qr.get(name) or {}).get('reason') or t.get('why') or ''
+        dep = bool(after) or why.startswith('等待父')
+        cands = sorted({h for p in t.get('prefer') or t.get('pins') or [] for h in pools.get(p, [])})
+        reason = '等上游：' + ','.join(after) if dep and after else why or '等资源'
+        out.append({'name': name, 'state': 'pending', 'status': '等依赖' if dep else '等资源（不可放）', 'source': 'xcluster',
+                    'gpu_gib': str(t.get('gpu_gib') or 0), 'cpu': str(t.get('cpu') or 1), 'line': t.get('line'), 'card': t.get('card', ''),
+                    'after': ','.join(after), 'ready': not dep, 'candidates': cands,
+                    'reasons': [{'machine': c, 'reason': reason} for c in cands] or [{'machine': '', 'reason': reason}],
+                    'age_min': r1((now - (t.get('submit_ts') or now)) / 60, 1), 'priority': str(t.get('priority', '')), 'machines': ','.join(cands),
+                    'reason_human': reason})
+    return out
+
+
+def alert_rows(snap, adapter):
+    return [dict(SHAPES['alert'], key=a.get('id'), cat=ALERT_CAT.get(a.get('kind'), str(a.get('kind') or '?')[:4].upper()), line=a.get('line'),
+                 machine=adapter.name(a['host']) if a.get('host') else 'all', text=a.get('msg', ''), since=a.get('ts'), event_type=a.get('id'),
+                 level=a.get('level')) for a in snap.get('alerts') or []]
+
+
+def public_snapshot(st, offset, machine, category):
+    v = st.view()
+    q = v['queue']
+    cat = lambda j: 'dependency' if j['status'] == '等依赖' else 'running' if j['status'] == '在跑' else 'resource'
+    sel = [j for j in q if (machine == 'all' or machine in (j.get('candidates') or []) or j.get('machine') == machine)
+           and (category == 'all' or cat(j) == category)]
+    counts, mcounts, deps = collections.Counter(j['status'] for j in q), {}, collections.Counter()
+    for j in q:
+        for h in set(j.get('candidates') or [j.get('machine')]) - {None}:
+            mcounts.setdefault(h, collections.Counter())[j['status']] += 1
+    for j in sel:
+        if j['status'] == '等依赖':
+            deps[f"{j.get('card') or j.get('line') or 'other'}|{j.get('after', '')}"] += 1
+    return {'ts': v['now'], 'cards': [], 'alerts': v['alerts'], 'errors': [] if st.ok else [f'调度器连不上：{st.err}'], 'optimization': [],
+            'daily': dict(SHAPES['daily'], date=time.strftime('%F')),
+            'mac': {}, 'machines': {m: dict(r, gpu_availability=r.get('gpu_availability') or {}) for m, r in v['live'].items()},
+            'queue_v8': sel[offset:offset + 50], 'gpu_access': st.gpu_access(),
+            'queue_page': {'offset': offset, 'limit': 50, 'total': len(sel), 'ungrouped_total': len(sel),
+                           'global_total': sum(j['status'] != '在跑' for j in q), 'machine': machine, 'counts': dict(counts),
+                           'machine_counts': {h: dict(c) for h, c in mcounts.items()}, 'category': category, 'dependency_counts': dict(deps)},
+            'xpool': {'runnable_count': counts.get('等资源（不可放）', 0)}, 'mute': st.mute, 'waste': (st.snap or {}).get('waste')}
+
+
+# ---------------------------------------------------------------- 历史：内存 10 秒环 + SQLite 分钟表（30 天环形）
+class History:
+    def __init__(self, path):
+        self.db = sqlite3.connect(path, check_same_thread=False)
+        self.lock = threading.Lock()
+        self.db.executescript('''PRAGMA journal_mode=WAL;
+            CREATE TABLE IF NOT EXISTS frame(host TEXT, t INTEGER, data TEXT, PRIMARY KEY(host, t)) WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS kpi(t INTEGER PRIMARY KEY, data TEXT);
+            CREATE TABLE IF NOT EXISTS job(id TEXT PRIMARY KEY, host TEXT, gpu TEXT, start REAL, end REAL, data TEXT);''')
+        self.ring = collections.defaultdict(lambda: collections.deque(maxlen=720))       # 每台 10 秒一点，2 小时
+        self.acc, self.minute, self.last10, self.cache = {}, None, 0.0, {}
+
+    def observe(self, frames, kpi, live, now):
+        if now - self.last10 < 10:
+            return
+        self.last10 = now
+        for h, f in frames.items():
+            self.ring[h].append(dict(f, ts=now))
+        m = int(now // 60) * 60
+        if self.minute is not None and m != self.minute:
+            self.flush()
+        self.minute = m
+        self.acc = {'frames': frames, 'kpi': kpi}                 # 每分钟取最后一次观测（遥测本身已是秒级平滑）
+        with self.lock:
+            for h, row in live.items():
+                for j in row.get('jobs') or []:
+                    self.db.execute('INSERT INTO job VALUES (?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET end=excluded.end, data=excluded.data',
+                                    (j['attempt'], h, j['gpu'], j['t0'] or now, now, json.dumps(j, ensure_ascii=False)))
+
+    def flush(self):
+        with self.lock:
+            for h, f in (self.acc.get('frames') or {}).items():
+                self.db.execute('INSERT OR REPLACE INTO frame VALUES (?,?,?)', (h, self.minute, json.dumps(f, ensure_ascii=False)))
+            if self.acc.get('kpi'):
+                self.db.execute('INSERT OR REPLACE INTO kpi VALUES (?,?)', (self.minute, json.dumps(self.acc['kpi'])))
+            if self.minute % 3600 == 0:
+                cut = self.minute - KEEP_S
+                for tb, col in (('frame', 't'), ('kpi', 't'), ('job', 'end')):
+                    self.db.execute(f'DELETE FROM {tb} WHERE {col} < ?', (cut,))
+            self.db.commit()
+        self.cache = {}
+
+    def frames(self, span, now, host=None):
+        """{host: [frame…]}：2 小时内用 10 秒环，更长用分钟表。"""
+        if span <= 7200:
+            return {h: [f for f in d if f['ts'] >= now - span] for h, d in list(self.ring.items()) if host in (None, h)}
+        out = collections.defaultdict(list)
+        with self.lock:
+            q = 'SELECT host, t, data FROM frame WHERE t >= ?' + (' AND host = ?' if host else '') + ' ORDER BY t'
+            for h, t, d in self.db.execute(q, (now - span, host) if host else (now - span,)):
+                out[h].append(dict(json.loads(d), ts=t))
+        return out
+
+    def kpis(self, span, now):
+        with self.lock:
+            return [(t, json.loads(d)) for t, d in self.db.execute('SELECT t, data FROM kpi WHERE t >= ? ORDER BY t', (now - span,))]
+
+    def jobs(self, t0, t1):
+        with self.lock:
+            return [(h, g, s, e, json.loads(d)) for h, g, s, e, d in
+                    self.db.execute('SELECT host, gpu, start, end, data FROM job WHERE end >= ? AND start <= ?', (t0, t1))]
+
+
+def series(pts, step, begin, end):
+    """[(ts, v)] → 现网 trend 序列：按 step 分桶取平均；空桶记缺口。"""
+    b = collections.defaultdict(list)
+    for t, v in pts:
+        if v is not None:
+            b[int((t - begin) // step)].append(v)
+    ts, vals, gaps, n = [], [], [], int((end - begin) // step) + 1
+    for k in range(n):
+        if b.get(k):
+            ts.append(round(begin + k * step, 1))
+            vals.append(round(sum(b[k]) / len(b[k]), 3))
+        elif not gaps or gaps[-1][1] < begin + k * step - step / 2:
+            gaps.append([begin + k * step, begin + (k + 1) * step, '采集间断'])
+        else:
+            gaps[-1][1] = begin + (k + 1) * step
+    cov = round(100 * len(ts) / max(1, n), 3)
+    return {'ts': ts, 'values': vals, 'gaps': gaps, 'coverage_pct': cov, 'observed_pct': cov, 'short_gap_s': 0, 'source_points': len(pts),
+            'avg10': [None] * len(ts), 'min': [None] * len(ts), 'max': [None] * len(ts), 'envelope_window_s': 10}
+
+
+# ---------------------------------------------------------------- 状态：hub 读数缓存 + 派生视图
+class State:
+    def __init__(self, hub, hist, adapter, template):
+        self.hub, self.hist, self.ad, self.template = hub, hist, adapter, template
+        self.snap = self.tele = self.policy = None
+        self.ok, self.err, self.last_ok, self.version, self.snap_ver = False, '还没连过调度器', 0.0, 0, 0
+        self.cv = threading.Condition()
+        self._view = None
+        self.streaming = self.no_tele = False
+        self.mute = {'muted': False, 'until': 0.0, 'remaining_s': 0.0, 'minutes': 0, 'reason': '', 'by': '', 'ts': 0.0}
+
+    def set(self, snap=None, tele=None, err=None):
+        now = time.time()
+        with self.cv:
+            if err:
+                self.ok, self.err = False, err
+            else:
+                self.ok, self.err, self.last_ok = True, '', now
+                self.snap, self.snap_ver = (snap, self.snap_ver + 1) if snap is not None else (self.snap, self.snap_ver)
+                if tele is not None:                     # 记下每台遥测的到达时间：页面的“数据新鲜度”按它算（与现网一致）
+                    self.tele = dict(self.tele or {}, **{h: dict(d or {}, _rx=now) for h, d in tele.items()})
+            self._view = None
+            self.version += 1
+            self.cv.notify_all()
+        if not err:
+            v = self.view()
+            self.hist.observe(v['frames'], v['kpi'], v['live'], now)
+
+    def view(self):
+        """派生视图（同一版本只算一次）：live 机器行、live-gpu 汇总、队列、告警、KPI。"""
+        with self.cv:
+            if self._view is not None:
+                return self._view
+            now, snap = time.time(), self.snap or {}
+            live, frames = self.ad.machines(snap, self.tele, self.policy, now)
+            q = queue_rows(snap, live, self.ad, now)
+            al = alert_rows(snap, self.ad)
+            if not self.ok:
+                al = [dict(SHAPES['alert'], key='hub_down', cat='HUB', machine='all', line=None, level='crit', since=self.last_ok, event_type='hub_down',
+                           text=f'调度器连不上（{self.hub.url}）：{self.err}；页面显示的是 {int(now - self.last_ok)} 秒前的数据')] + al
+            # 2026-11-23：排除已撤机离线（display_stale 且所有卡 off/our_gpus 为空，如 11-20 退役 cloud-4gpu）的幽灵空卡，防止扭曲全集群 KPI
+            active_m = {m for m, r in live.items() if not (r.get('display_stale') and not (r.get('our_gpus') or []))}
+            cards = [(m, g) for m, f in frames.items() if m in active_m for g in f['gpus']]
+            avail = [(m, i, a) for m, r in live.items() if m in active_m for i, a in (r.get('gpu_availability') or {}).items()]
+            kpi = {'alerts': len(al), 'available_cards': sum(a['xk_state'] == 'up' for _, _, a in avail),
+                   'available_gib': r1(sum(g['total'] or 0 for _, g in cards), 2), 'backfill': 0,
+                   'colab_total_gib': r1(sum(g['total'] or 0 for m, g in cards if 'endpoint' in g), 2),
+                   'colab_used_gib': r1(sum(g['used'] or 0 for m, g in cards if 'endpoint' in g), 2), 'coverage': len(frames),
+                   'idle_cards': sum(bool(g['idle']) for _, g in cards), 'notified': 0, 'own_cards': sum((g['own'] or 0) > 0.05 for _, g in cards),
+                   'own_gib': r1(sum(g['own'] or 0 for _, g in cards), 2), 'placeable_gib': r1(sum(a['free_gib'] for _, _, a in avail if a['placeable']), 2),
+                   'pool_mem_pct': r1(100 * sum(g['used'] or 0 for _, g in cards) / max(1e-9, sum(g['total'] or 0 for _, g in cards)), 2),
+                   'pool_util': r1(sum(g['util'] or 0 for _, g in cards) / max(1, len(cards)), 2),
+                   'queued': sum(j['status'] != '在跑' for j in q), 'running': sum(j['status'] == '在跑' for j in q), 'total_cards': len(cards),
+                   'waiting_dep': sum(j['status'] == '等依赖' for j in q)}
+            self._view = {'now': now, 'live': live, 'frames': frames, 'queue': q, 'alerts': al, 'kpi': kpi, 'version': f'xc{self.version}'}
+            return self._view
+
+    def gpu_access(self):
+        out = {}
+        for sid, s in ((self.snap or {}).get('slots') or {}).items():
+            if s.get('index') is not None:
+                out.setdefault(self.ad.name(s['host']), {})[str(s['index'])] = self.ad.access(self.policy or {}, s['host'], str(s['index']))
+        return out
+
+    def policy_payload(self):
+        v = copy.deepcopy(self.template)
+        p, xp = v.setdefault('policy', {}), self.policy or {}
+        ga = self.gpu_access()
+        p.update(revision=xp.get('revision', 0), updated=xp.get('updated', ''), gpu_access=ga)
+        lw_src = xp.get('line_weights') or {k: (v.get('weight', 1.0) if isinstance(v, dict) else float(v)) for k, v in (xp.get('lines') or {}).items()}
+        p['line_weights'] = {l: lw_src.get(l, (p.get('line_weights') or {}).get(l, 1.0)) for l in set(p.get('line_weights') or {}) | set(lw_src)}
+        v.update(gpu_access_view=ga, gpu_access_supported=True, rollback=False, combined_rollback=False, gpu_access_rollback=False,
+                 read_only_preview=False, effective={m: {'revision': p['revision'], 'state': '已生效'} for m in ga}, hub_url=self.hub.url)
+        return v
+
+    # ---------------- 读 hub
+    def poll_loop(self, every=5.0):
+        last = 0.0
+        while True:
+            try:
+                snap = None
+                if time.time() - last >= every or self.snap is None:
+                    snap, last = self.hub.get('/v1/snapshot'), time.time()
+                    self.refresh_policy(False)
+                tele = None if self.streaming or self.no_tele else self.tele_once()
+                if snap is not None or tele is not None:
+                    self.set(snap, tele)
+            except Exception as e:  # noqa: BLE001
+                self.set(err=f'{type(e).__name__}: {e}'[:300])
+            time.sleep(2.0)
+
+    def refresh_policy(self, bump=True):
+        try:
+            self.policy = self.hub.get('/v1/policy', timeout=10)
+        except Exception:  # noqa: BLE001 —— 旧 hub 没有策略读取：卡状态按 use 显示
+            return
+        if bump:
+            self.set()
+
+    def tele_once(self):
+        try:
+            return self.hub.get('/v1/telemetry').get('hosts')
+        except urllib.error.HTTPError as e:
+            if e.code != 404:
+                raise
+            self.no_tele = True
+
+    def stream_loop(self):
+        """hub SSE：tele 事件 {ts, hosts}；snapshot 事件只带 rev，由轮询去拉。404 就退回轮询。"""
+        while True:
+            try:
+                with self.hub.open('GET', '/v1/stream', timeout=30) as r:
+                    self.streaming = True
+                    for line in r:
+                        if line.startswith(b'data:'):
+                            d = json.loads(line[5:])
+                            if isinstance(d.get('hosts'), dict):
+                                self.set(None, d['hosts'])
+            except urllib.error.HTTPError as e:
+                if e.code == 404:
+                    self.streaming = False
+                    return
+            except Exception:  # noqa: BLE001
+                pass
+            self.streaming = False
+            time.sleep(5)
+
+
+# ---------------------------------------------------------------- 历史类接口
+def trends(st, rng, metric, width):
+    now, span = time.time(), SPANS[rng]
+    step = max(10 if span <= 7200 else 60, span // max(100, width))
+    fr = st.hist.frames(span, now)
+    hosts, pool = {}, collections.defaultdict(list)
+    for h, rows in fr.items():
+        pts = [(f['ts'], f.get(metric)) for f in rows]
+        for t, v in pts:
+            if v is not None:
+                pool[int(t // step)].append((t, v))
+        idle_h = sum(f.get('idle') or 0 for f in rows) * (10 if span <= 7200 else 60) / 3600
+        hosts[h] = {'series': {metric: series(pts, step, now - span, now)}, 'coverage_h': r1(len(rows) * (10 if span <= 7200 else 60) / 3600, 2),
+                    'idle_h': r1(idle_h, 2)}
+    agg = 'sum' if metric in ('own', 'running', 'idle', 'own_cards', 'other') else 'mean'
+    pp = [(min(t for t, _ in xs), sum(v for _, v in xs) / (1 if agg == 'sum' else len(xs))) for xs in pool.values()]
+    hosts['pool'] = {'series': {metric: series(sorted(pp), step, now - span, now)}, 'idle_h': None, 'coverage_h': None}
+    cur = {m: {k: f.get(k) for k in FIELDS} for m, f in st.view()['frames'].items()}
+    return {'ts': now, 'begin': now - span, 'end': now, 'range': rng, 'step': step, 'hosts': hosts, 'current': cur,
+            'summary': {'today_idle_h': {h: v['idle_h'] for h, v in hosts.items() if h != 'pool'}, 'completed_1h': {}, 'by_line': {},
+                        'throughput_per_s': {}, 'eta_s': None},
+            'server_ms': 0.0, 'note': 'xcluster 面板：本服务自己的历史（10 秒/1 分钟采样）；未知保持缺测。', 'prepared_at': now, 'fields': [metric]}
+
+
+def kpi_history(st, rng):
+    now, span = time.time(), SPANS[rng]
+    rows = st.hist.kpis(span, now) or [(int(now), st.view()['kpi'])]
+    cols = {'ts': [t for t, _ in rows], 'resolution_s': [60] * len(rows)}
+    for k in KPI:
+        cols[k] = [d.get(k) for _, d in rows]
+    ser = {k: series([(t, d.get(k)) for t, d in rows], 60, now - span, now) for k in KPI}
+    return {'format': 'columns-v1', 'range': rng, 'columns': cols, 'series': ser, 'gaps': {k: v['gaps'] for k, v in ser.items()},
+            'note': '历史队列、告警和访问规则无法追溯时保留缺测。'}
+
+
+def history_payload(st, rng):
+    now, span = time.time(), SPANS.get(rng, 1800)
+    out = {}
+    for h, rows in st.hist.frames(span, now).items():
+        out[h] = [[f['ts'], f.get('cpu'), f.get('memory'), [g.get('util') for g in f['gpus']], [g.get('used') for g in f['gpus']],
+                   [g.get('total') for g in f['gpus']]] for f in rows]
+    return {'range': rng, 'fast_s': 10, 'hosts': out}
+
+
+def machine_history(st, host, rng):
+    now, span = time.time(), SPANS.get(rng, 3600)
+    rows = st.hist.frames(span, now, host).get(host, [])
+    return {'ts': now, 'host': host, 'range': rng, 'rows': [{'ts': f['ts'], 'gpu': f.get('gpu'), 'own': f.get('own'), 'other': f.get('other'),
+                                                             'gib': f.get('gib'), 'gpus': f['gpus'], 'resolution_s': f.get('resolution_s', 10)} for f in rows]}
+
+
+def idle_payload(st, rng):
+    now, span = time.time(), SPANS[rng]
+    day0 = time.mktime(time.localtime(now)[:3] + (0, 0, 0, 0, 0, -1))
+    hosts = {}
+    for h, rows in st.hist.frames(span, now).items():
+        dt = 10 if span <= 7200 else 60
+        hosts[h] = {'idle_h': r1(sum(f.get('idle') or 0 for f in rows) * dt / 3600, 2),
+                    'today_idle_h': r1(sum(f.get('idle') or 0 for f in rows if f['ts'] >= day0) * dt / 3600, 2), 'coverage_s': len(rows) * dt}
+    return {'ts': now, 'range': rng, 'begin': now - span, 'hosts': hosts, 'definition': 'xcluster：卡上没有我们的作业且忙碌率 <10% 记为空闲',
+            'incremental': False}
+
+
+def timeline(st, rng, begin, end, res):
+    now = time.time()
+    end = float(end) if end else now
+    begin = float(begin) if begin else end - SPANS.get(rng, 86400)
+    v, ga, dt = st.view(), st.gpu_access(), 10 if end - begin <= 7200 else 60
+    jobs, frames, lanes = collections.defaultdict(list), st.hist.frames(end - begin, end), []
+    keys = ('name', 'line', 'card', 'gib', 'gpu_gib', 'gpu_gib_declared', 'cpu', 'cpu_measured', 'est_h', 'prog', 'ram_over', 'attempt', 'draining')
+    for h, g, s, e, d in st.hist.jobs(begin, end):
+        jobs[(h, g or 'CPU')].append((s, e, d))
+    for m, f in v['frames'].items():
+        for i in [str(g['i']) for g in f['gpus']] + (['CPU'] if f.get('cores') else []):
+            js = sorted(jobs.get((m, i), []), key=lambda x: x[0])
+            rows = [dict(SHAPES['tl_job'], **{k: d.get(k) for k in keys}, start=s, end=e, t0=s, seen=e, machine=m, gpu=i,
+                         state='running' if now - e < 120 else 'done', resource='cpu' if i == 'CPU' else 'gpu') for s, e, d in js]
+            ends, offs = [], []
+            for s, e, _ in js:                                     # 同卡叠放：放进第一条已空出的层
+                k = next((n for n, x in enumerate(ends) if x <= s), len(ends))
+                ends[k:k + 1] = [e]
+                offs.append(k)
+            bands = {'start': [s for s, _, _ in js], 'end': [e for _, e, _ in js], 'offset': offs, 'job': list(range(len(js)))}
+            samp, known, own_s = {'approximate': [], 'end': [], 'start': [], 'state': []}, 0, 0
+            for fr in frames.get(m, []) if i != 'CPU' else []:     # 占卡状态：我/他人/空闲，相邻同状态合并
+                gg = next((x for x in fr['gpus'] if str(x['i']) == i), None)
+                if gg:
+                    stt = 'own' if (gg.get('own') or 0) > 0.05 else 'other' if (gg.get('other') or 0) > 1 else 'idle'
+                    known, own_s = known + dt, own_s + dt * (stt == 'own')
+                    if samp['state'] and samp['state'][-1] == stt and fr['ts'] - samp['end'][-1] <= 2 * dt:
+                        samp['end'][-1] = fr['ts'] + dt
+                    else:
+                        for k, x in (('approximate', False), ('start', fr['ts']), ('end', fr['ts'] + dt), ('state', stt)):
+                            samp[k].append(x)
+            lane = {'machine': m, 'gpu': i, 'idle_h': r1((known - own_s) / 3600, 2), 'own_pct': r1(100 * own_s / known, 1) if known else None,
+                    'known_h': r1(known / 3600, 2), 'bands': bands, 'bands_own': bands, 'jobs': {k: [r[k] for r in rows] for k in (rows[0] if rows else {})}}
+            if i == 'CPU':                                         # CPU 车道：现网格式（核数、核时、逐点占用）
+                fs = [x for x in frames.get(m, []) if x.get('cores') and x.get('cpu') is not None]
+                busy = [x['cores'] * x['cpu'] / 100 for x in fs]
+                own = [min(b, x.get('cpu_own') or 0) for b, x in zip(busy, fs)]
+                cp = {'ts': [x['ts'] for x in fs], 'end': [x['ts'] + dt for x in fs], 'own': own, 'other': [b - o for b, o in zip(busy, own)], 'free': [x['cores'] - b for b, x in zip(busy, fs)],
+                      'booked': own, 'total': [x['cores'] for x in fs], 'coverage': [1] * len(fs)}
+                lane.update(resource='cpu', total=f.get('cores'), idle_core_h=r1(sum(cp['free']) * dt / 3600, 2), cpu_points=cp, samples={},
+                            known_h=r1(len(fs) * dt / 3600, 2), own_pct=r1(100 * sum(own) / max(1e-9, sum(busy)), 1) if fs else None, idle_h=0)
+            else:
+                lane.update(total=next((g['total'] for g in f['gpus'] if str(g['i']) == i), None), locked=False, cpu_points={}, samples=samp,
+                            access=(ga.get(m) or {}).get(i, st.ad.access({}, m, i)))
+            lanes.append(lane)
+    summ = {m: {'idle_h': r1(sum(x['idle_h'] or 0 for x in lanes if x['machine'] == m), 2), 'own_h': None, 'lines': {},
+                'known_h': r1(sum(x['known_h'] or 0 for x in lanes if x['machine'] == m), 2)} for m in v['frames']}
+    unsched = [{'name': j['name'], 'reason': j['reason_human'] or '等资源', 'line': j.get('line')} for j in v['queue'] if j['status'] != '在跑']
+    return dict(SHAPES['timeline'], ts=now, range=rng, begin=begin, end=end, summary=summ, unscheduled=unsched[:800], res=int(res or 60), lanes=lanes)
+
+
+def core_payload(st):
+    snap, now, v = st.snap or {}, time.time(), copy.deepcopy(SHAPES['core'])
+    v['router_health'].update(ok=st.ok, age_s=r1(now - st.last_ok, 1), source=f'xcluster hub {st.hub.url}', solve_ms=snap.get('solve_ms'),
+                              pending=sum(t.get('state') == 'pending' for t in (snap.get('tasks') or {}).values()),
+                              placed=sum(a.get('state') in ALIVE for a in (snap.get('attempts') or {}).values()), error='' if st.ok else st.err,
+                              hosts_stale=[st.ad.name(h) for h, x in (snap.get('hosts') or {}).items() if x.get('stale') and not x.get('virtual')])
+    v['schedule_plan'].update(ts=snap.get('ts'))
+    v['schedule_plan']['solver']['ts'] = snap.get('ts')
+    return dict(v, ts=now, mute=st.mute)
+
+
+# ---------------------------------------------------------------- 写操作：旧请求体 → PROTOCOL §5 patch
+class Writes:
+    def __init__(self, st):
+        self.st, self.tokens, self.tasks = st, {}, {}
+
+    def mint(self):                                   # 现网同款一次性写 token（30 分钟内有效，用一次换一个）
+        now, tok = time.time(), secrets.token_urlsafe(24)
+        self.tokens = dict({k: v for k, v in self.tokens.items() if now - v < 1800}, **{tok: now})
+        return tok
+
+    def check(self, tok):
+        if self.tokens.pop(tok, None) is None:
+            raise PermissionError('一次性 token 已失效，请重新载入')
+
+    def cards_patch(self, req):
+        if not isinstance(req, dict) or set(req) - {'changes', 'max_cards'}:
+            raise ValueError('未知改动字段')
+        if req.get('max_cards'):
+            raise ValueError('xcluster 策略没有“同时占用上限”（max_cards）；请改用线份额，或把不想用的卡设为借出/停用')
+        patch = {}
+        for r in req.get('changes') or []:
+            st = {'lent': 'lend'}.get(r.get('state'), r.get('state'))
+            if st not in ('use', 'lend', 'off'):
+                raise ValueError('无效状态：' + str(r.get('state')))
+            c = {'state': st, 'note': str(r.get('note') or '')[:200], 'evict': None, 'confirmed': None}
+            if r.get('evict') == 'now':
+                c.update(evict='now', confirmed=True)
+            patch[f"{self.st.ad.back.get(r.get('machine'), r.get('machine'))}/{r.get('gpu')}"] = c
+        return patch
+
+    def describe(self, cards, lines):
+        out = [f"{k} → {({'use': '可用', 'lend': '借出', 'off': '停用'})[v['state']]}" + (f"（{v['note']}）" if v['note'] else '') for k, v in cards.items()]
+        return out + ([f'业务线权重: {lines}'] if lines else [])
+
+    def plan(self, body):
+        """(cards patch, lines patch, 不支持的改动)"""
+        cards = self.cards_patch(body['gpu_access_request']) if body.get('gpu_access_request', {}).get('changes') or \
+            body.get('gpu_access_request', {}).get('max_cards') else {}
+        lines, bad = {}, []
+        draft = body.get('policy')
+        if isinstance(draft, dict):
+            cur = self.st.policy_payload()['policy']
+            for k in set(draft) | set(cur):
+                if k in ('revision', 'updated', 'gpu_access') or draft.get(k) == cur.get(k):
+                    continue
+                if k == 'line_weights':
+                    lines = {l: {'weight': float(w)} for l, w in (draft.get(k) or {}).items() if (cur.get(k) or {}).get(l) != w}
+                else:
+                    bad.append(k)
+        return cards, lines, bad
+
+    def apply(self, path, body):
+        rev = (self.st.policy or {}).get('revision')
+        if path == '/api/policy/rollback':
+            raise ValueError('xcluster 面板不做整份回滚；请直接把卡改回原状态（每次改动都在 hub 的 policy_log.jsonl 里）')
+        cards, lines, bad = self.plan(body)
+        if body.get('dry_run') is True:
+            notes = [f'{k}: xcluster 不管这一项，不会保存' for k in bad]
+            return {'dry_run': True, 'preview_id': secrets.token_urlsafe(24), 'revision': rev, 'changes': body.get('gpu_access_request') or {'changes': [], 'max_cards': []},
+                    'impacts': [{'change': {'machine': k}, 'result': {'dry_run': True, 'impact': [{'name': k, 'action': d}]}}
+                                for k, d in zip(cards, self.describe(cards, {}))],
+                    'policy_diff': self.describe(cards, lines) + notes, 'affected_jobs': [], 'rollback': False,
+                    'whatif': {'available': False, 'reason': '等待调度器字段'}}
+        if bad:
+            raise ValueError('xcluster 只接受卡状态与业务线权重的改动；这些字段不能在这里改：' + '、'.join(sorted(bad)))
+        if not cards and not lines:
+            raise ValueError('没有可应用的改动')
+        patch = {k: v for k, v in (('cards', cards), ('lines', lines)) if v}
+        code, out = self.st.hub.post('/v1/policy', {'patch': patch, 'expect_revision': rev, 'actor': 'panel:用户·面板',
+                                                    'note': '面板：' + '；'.join(self.describe(cards, lines))[:300]})
+        if code != 200:
+            raise ValueError(f"调度器拒绝（{code}）：{out.get('error', '')} {json.dumps(out.get('fields') or '', ensure_ascii=False)}"[:500])
+        self.st.refresh_policy()
+        return {'dry_run': False, 'revision': out.get('revision'), 'updated': time.strftime('%F %T%z'), 'rollback': False,
+                'results': [{'change': k, 'result': 'ok'} for k in list(cards) + list(lines)], 'policy': self.st.policy_payload()['policy'],
+                'sync': '已写入 xcluster hub'}
+
+    def handle(self, path, body):
+        if path in ('/api/policy/apply', '/api/policy/rollback') and body.get('async') is True:
+            tid = secrets.token_urlsafe(16)
+            b = {k: v for k, v in body.items() if k != 'async'}
+            try:
+                self.tasks[tid] = {'status': 'done', 'result': self.apply(path, b)}
+            except (ValueError, KeyError) as e:
+                self.tasks[tid] = {'status': 'failed', 'error': str(e)}
+            return {'queued': True, 'task_id': tid}
+        if path in ('/api/policy/apply', '/api/policy/rollback'):
+            return self.apply(path, body)
+        if path == '/api/core/mute':                  # 只静音本面板的告警显示，不影响 hub
+            m, now = int(body.get('minutes') or 0), time.time()
+            self.st.mute = {'muted': m > 0, 'until': now + 60 * m if m > 0 else 0.0, 'remaining_s': 60.0 * m, 'minutes': m,
+                            'reason': str(body.get('reason') or ''), 'by': '用户·面板', 'ts': now}
+            return {'mute': self.st.mute}
+        raise ValueError('xcluster 面板不支持这个写操作：' + path)
+
+
+# ---------------------------------------------------------------- HTTP
+def make_handler(st, wr, dash_cfg, origins=()):
+    class H(BaseHTTPRequestHandler):
+        protocol_version = 'HTTP/1.1'
+
+        def log_message(self, *a):
+            pass
+
+        def send(self, code, data, ctype='application/json; charset=utf-8', cache='no-store'):
+            gz = 'gzip' in (self.headers.get('Accept-Encoding') or '') and len(data) > 1400
+            data = gzip.compress(data, 5) if gz else data
+            self.head(code, {'Content-Type': ctype, 'Content-Length': str(len(data)), 'Cache-Control': cache, 'Vary': 'Accept-Encoding',
+                             **({'Content-Encoding': 'gzip'} if gz else {})})
+            self.wfile.write(data)
+
+        def head(self, code, hdr):
+            self.send_response(code)
+            for k, v in hdr.items():
+                self.send_header(k, v)
+            self.end_headers()
+
+        def js(self, obj, code=200):
+            self.send(code, json.dumps(obj, ensure_ascii=False, separators=(',', ':'), default=str).encode())
+
+        def do_GET(self):
+            try:
+                self.route()
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
+        def route(self):
+            u = urlparse(self.path)
+            p, q = u.path, {k: v[0] for k, v in parse_qs(u.query).items()}
+            rng = q.get('range', '30m')
+            if p.startswith('/api/') and p not in ('/api/config.js', '/api/dashboard-events') and rng not in SPANS and p != '/api/timeline':
+                return self.js({'error': '无效范围'}, 400)
+            if p == '/api/config.js':
+                cfg = json.dumps(dash_cfg, ensure_ascii=False, separators=(',', ':')).replace('</', '<\\/')
+                return self.send(200, f'window.__DASH_CONFIG={cfg};'.encode(), 'text/javascript; charset=utf-8')
+            if p == '/api/trends' and q.get('asset') in ('trend-chart.js', 'trend-chart.css'):
+                return self.file(q['asset'])
+            if p == '/api/trends' and q.get('metric', 'gpu') not in FIELDS:
+                return self.js({'error': '无效指标'}, 400)
+            if p == '/api/dashboard-events':
+                return self.events()
+            v = st.view() if p in ('/api/live', '/api/live-gpu') else None
+            api = {'/api/live': lambda: {'ts': v['now'], 'machines': v['live'], 'mute': st.mute, 'version': v['version'], 'full': True},
+                   '/api/live-gpu': lambda: {'ts': v['now'], 'machines': v['frames'], 'source': 'xcluster',
+                                             'streams': {h: {'source': 'xcluster'} for h in v['frames']}},
+                   '/api/snapshot': lambda: public_snapshot(st, max(0, int(q.get('offset') or 0)), q.get('machine', 'all'), q.get('category', 'all')),
+                   '/api/policy': st.policy_payload, '/api/kpi-history': lambda: kpi_history(st, rng),
+                   '/api/trends': lambda: trends(st, rng, q.get('metric', 'gpu'), int(q.get('width') or 1000)),
+                   '/api/history': lambda: history_payload(st, rng), '/api/dashboard-idle': lambda: idle_payload(st, rng),
+                   '/api/machine-history': lambda: machine_history(st, q.get('host', ''), q.get('range', '1h')),
+                   '/api/timeline': lambda: timeline(st, q.get('range', '24h'), q.get('begin'), q.get('end'), q.get('res')),
+                   '/api/card': lambda: dict(SHAPES['card'], name=q.get('name', '')), '/api/disk-usage': lambda: {'ts': time.time(), 'hosts': {}},
+                   '/api/colab-history': lambda: {'sessions': [], 'total': 0}, '/api/colab-quota/history': lambda: {'points': []},
+                   '/api/colab-quota': lambda: quota_view((st.policy or {}).get('paid', {}).get('balance_cu')),
+                   '/api/write-token': lambda: {'token': wr.mint()}}
+            if p in api or p.startswith('/api/core'):
+                return self.js(api[p]() if p in api else core_payload(st))
+            if p.startswith('/api/write-tasks/'):
+                return self.js(wr.tasks.get(p.rsplit('/', 1)[1]) or {'status': 'failed', 'error': '任务不存在'})
+            if p in ('/', '/index.html'):
+                return self.file('index.html', 'text/html; charset=utf-8')
+            if p in ('/favicon.svg', '/favicon.ico'):
+                return self.file('favicon.svg', 'image/svg+xml')
+            if p.startswith('/static/'):
+                return self.file(p[len('/static/'):])
+            self.js({'error': '路径不存在'}, 404)
+
+        def file(self, rel, ctype=None):
+            f = os.path.realpath(os.path.join(STATIC, rel))
+            if not f.startswith(os.path.realpath(STATIC) + os.sep) or not os.path.isfile(f):
+                return self.js({'error': '没有这个文件'}, 404)
+            ctype = ctype or {'.js': 'text/javascript', '.css': 'text/css', '.woff2': 'font/woff2'}.get(os.path.splitext(f)[1]) \
+                or mimetypes.guess_type(f)[0] or 'application/octet-stream'
+            with open(f, 'rb') as fh:
+                self.send(200, fh.read(), ctype if ctype.startswith(('font', 'image')) else ctype.split(';')[0] + '; charset=utf-8', 'no-cache')
+
+        def events(self):
+            """现网同名 SSE：数据变了就发 event: changed；60 秒后关闭让浏览器重连。"""
+            self.head(200, {'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', 'Connection': 'close'})
+            self.close_connection, seen = True, None
+            try:
+                for _ in range(60):
+                    if st.snap_ver != seen:                      # 只在快照变了时通知（遥测每秒都变，不算）
+                        self.wfile.write(b'event: changed\ndata: {}\n\n')
+                        self.wfile.flush()
+                        seen = st.snap_ver
+                    time.sleep(1)
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                pass
+
+        def do_POST(self):
+            p = urlparse(self.path).path
+            try:
+                ref = urlparse(self.headers.get('Referer') or '')        # 与现网同规则：只收本页同源，或经本机反代来的面板公网地址
+                origin = self.headers.get('Origin') or (f'{ref.scheme}://{ref.netloc}' if ref.netloc else '')
+                host, peer = self.headers.get('Host', ''), ipaddress.ip_address(self.client_address[0].split('%')[0])
+                if origin not in (f'http://{host}', f'https://{host}') and not (peer.is_loopback and origin in origins):
+                    raise PermissionError('Origin 不匹配')
+                if (self.headers.get('Content-Type') or '').split(';')[0] != 'application/json':
+                    raise PermissionError('只接受 JSON')
+                n = int(self.headers.get('Content-Length') or 0)
+                if not 0 < n < 32768:
+                    raise ValueError('请求大小无效')
+                body = json.loads(self.rfile.read(n))
+                if not isinstance(body, dict):
+                    raise ValueError('请求须为 JSON 对象')
+                wr.check(self.headers.get('X-Policy-Token', ''))
+                out = wr.handle(p, body)
+                out['token'] = wr.mint()
+                self.js(out)
+            except PermissionError as e:
+                self.js({'error': str(e), 'token': ''}, 403)
+            except (ValueError, KeyError, TypeError, OSError) as e:
+                self.js({'error': str(e), 'token': wr.mint()}, 409)
+    return H
+
+
+def _default_i18n():
+    return rj(os.path.join(HERE, 'i18n.json'), {'zh': {}, 'en': {}})
+
+
+def _default_dash(snap=None):
+    return {'version': 2, 'machines': {}, 'order': [], 'roles': {}, 'lines': [], 'i18n': _default_i18n()}
+
+
+def make_server(argv=None):
+    ap = argparse.ArgumentParser(description='Compute Scheduler Web Panel (Hub-direct UI + synthetic --demo mode)')
+    ap.add_argument('--demo', action='store_true', help='Run with a synthetic 4-node lab cluster (zero hardware/SSH required)')
+    ap.add_argument('--hub', default=os.environ.get('XK_HUB', 'http://127.0.0.1:18800'))
+    ap.add_argument('--id', default=os.environ.get('XK_ID', 'panel'))
+    ap.add_argument('--key-file', default=os.environ.get('XK_KEY_FILE', '~/.xkernel/keys/panel.key'))
+    ap.add_argument('--bind', default='127.0.0.1')
+    ap.add_argument('--port', type=int, default=8787)
+    ap.add_argument('--db', default=os.path.expanduser('~/.xkernel/panel-history.sqlite'))
+    ap.add_argument('--dash-config', default=os.environ.get('CS_DASH_CONFIG', ''),
+                    help='Optional JSON defining machine labels, ordering, and line colors')
+    ap.add_argument('--policy-template', default='')
+    ap.add_argument('--host-alias', action='append', default=[], metavar='HUB=PANEL')
+    ap.add_argument('--snap-every', type=float, default=5.0)
+    ap.add_argument('--public-origin', action='append', default=[], help='Allowed reverse-proxy Origin URLs for write POSTs')
+    a = ap.parse_args(argv)
+    i18n = _default_i18n()
+
+    if a.demo:
+        from . import demo as _demo
+        dash = _demo.demo_dash_config(i18n)
+        tmpl = _demo.demo_policy_template(dash)
+        hub_client = _demo.DemoHub()
+        hist = History(':memory:')
+        st = State(hub_client, hist, Adapter(dash, {}), tmpl)
+        _demo.seed_demo_history(st, minutes=360)
+        threading.Thread(target=st.poll_loop, args=(2.0,), daemon=True).start()
+    else:
+        kf = os.path.expanduser(a.key_file)
+        with open(kf, 'rb') if os.path.exists(kf) else open(os.devnull, 'rb') as f:
+            key = f.read().strip() or None
+        if a.db != ':memory:':
+            os.makedirs(os.path.dirname(os.path.abspath(a.db)), exist_ok=True)
+        dash = rj(a.dash_config, _default_dash()) if a.dash_config else _default_dash()
+        dash.setdefault('i18n', i18n)
+        tmpl = rj(a.policy_template, {'policy': {}}) if a.policy_template else {'policy': {}}
+        st = State(Hub(a.hub, a.id, key), History(a.db), Adapter(dash, dict(x.split('=', 1) for x in a.host_alias if '=' in x)), tmpl)
+        threading.Thread(target=st.stream_loop, daemon=True).start()
+        threading.Thread(target=st.poll_loop, args=(a.snap_every,), daemon=True).start()
+
+    srv = ThreadingHTTPServer((a.bind, a.port), make_handler(st, Writes(st), dash, tuple(a.public_origin)))
+    srv.daemon_threads = True
+    srv.state = st
+    mode = 'DEMO (synthetic 4-node lab)' if a.demo else f'hub={a.hub} db={a.db}'
+    print(f'Compute Scheduler Panel: http://{a.bind}:{srv.server_port}/  [{mode}]', flush=True)
+    return srv
+
+
+def main(argv=None):
+    make_server(argv).serve_forever()
+
+
+if __name__ == '__main__':
+    main()

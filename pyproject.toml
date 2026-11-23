@@ -1,16 +1,26 @@
 [build-system]
-requires = ["setuptools>=77"]
+requires = ["setuptools>=61"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "compute-scheduler"
-version = "0.1.0"
-description = "A policy-enforced compute pool and dashboard for research labs"
+version = "2.0.0"
+description = "Microkernel GPU/CPU compute scheduler, performance kit, and real-time dashboard for research labs"
 readme = "README.md"
 requires-python = ">=3.10"
-license = "MIT"
-license-files = ["LICENSE"]
+license = {text = "MIT"}
 authors = [{name = "Xuange Liang"}]
+keywords = ["gpu", "scheduler", "slurm-alternative", "research-lab", "dashboard", "pytorch", "compute-pool"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: MacOS",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: System :: Clustering",
+]
 dependencies = []
 
 [project.optional-dependencies]
@@ -18,13 +28,15 @@ dev = ["pytest>=8", "playwright>=1.45", "build>=1"]
 
 [project.scripts]
 compute-scheduler = "compute_scheduler.cli:main"
+xctl = "compute_scheduler.kernel.xctl:main"
 
 [tool.setuptools.packages.find]
 include = ["compute_scheduler*"]
 
 [tool.setuptools.package-data]
-"compute_scheduler.monitor" = ["*.html"]
+"compute_scheduler.panel" = ["*.json", "static/*", "static/fonts/*"]
 "compute_scheduler.agent" = ["*.md"]
+"compute_scheduler.perf_kit" = ["*.md"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

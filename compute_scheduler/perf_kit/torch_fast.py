@@ -1,0 +1,219 @@
+"""PyTorch 快路径模板、批处理向量化信号算子与数值等价核验器。
+
+适用：vision（带通滤波/PSD 心率提取）、sm（ECG/PPG/呼吸/IMU 多通道频域分析）、multimodal（震颤 3–12 Hz 频谱）。
+设计原则：
+1. 一行开启 TF32 / cuDNN benchmark / bf16 autocast / 安全 torch.compile。
+2. 频域带通滤波与 Welch PSD 直接在 (..., T) 批量张量上向量化执行（支持 PyTorch GPU 与 NumPy CPU），
+   取代 Python for 循环逐窗调 SciPy。
+3. 每次性能优化必须通过 `verify_numerical_equiv()` 校验数值等价。
+"""
+from __future__ import annotations
+
+import contextlib
+import math
+from typing import Any, Callable, Sequence
+
+
+def enable_fast_torch(*, cudnn_benchmark: bool = True, tf32: bool = True) -> dict[str, bool]:
+    """统一开启 PyTorch 常规算力快路径；无 torch/CUDA 时安全返回状态字典。"""
+    st = {"torch": False, "cuda": False, "tf32": False, "cudnn_benchmark": False}
+    try:
+        import torch  # type: ignore
+    except ImportError:
+        return st
+    st["torch"] = True
+    if tf32 and hasattr(torch, "set_float32_matmul_precision"):
+        try:
+            torch.set_float32_matmul_precision("high")
+        except Exception:
+            pass
+    if torch.cuda.is_available():
+        st["cuda"] = True
+        if tf32:
+            torch.backends.cuda.matmul.allow_tf32 = True
+            torch.backends.cudnn.allow_tf32 = True
+            st["tf32"] = True
+        if cudnn_benchmark:
+            torch.backends.cudnn.benchmark = True
+            st["cudnn_benchmark"] = True
+    return st
+
+
+def autocast_ctx(device: str = "cuda", dtype: str = "bf16", enabled: bool = True):
+    """安全混合精度上下文（bf16 不可用时自动退回 fp16；无 CUDA 时返回 nullcontext）。"""
+    if not enabled:
+        return contextlib.nullcontext()
+    try:
+        import torch  # type: ignore
+    except ImportError:
+        return contextlib.nullcontext()
+    dev_type = "cuda" if str(device).startswith("cuda") and torch.cuda.is_available() else "cpu"
+    if dev_type == "cpu" and dtype in ("fp16", "float16"):
+        return contextlib.nullcontext()
+    if dtype in ("bf16", "bfloat16"):
+        if dev_type == "cuda" and not torch.cuda.is_bf16_supported():
+            td = torch.float16
+        else:
+            td = torch.bfloat16
+    elif dtype in ("fp16", "float16"):
+        td = torch.float16
+    else:
+        return contextlib.nullcontext()
+    return torch.amp.autocast(device_type=dev_type, dtype=td)
+
+
+def safe_compile(model: Any, *, mode: str = "default", dynamic: bool = False, enabled: bool = True) -> tuple[Any, bool]:
+    """包装 `torch.compile`，编译不可用或环境受限时平稳回退原模型并返回 `(model, compiled_ok)`。"""
+    if not enabled:
+        return model, False
+    try:
+        import torch  # type: ignore
+
+        if not hasattr(torch, "compile"):
+            return model, False
+        return torch.compile(model, mode=mode, dynamic=dynamic), True
+    except Exception:
+        return model, False
+
+
+def batched_fft_bandpass(x: Any, fs: float, low_hz: float, high_hz: float, *, detrend: bool = True) -> Any:
+    """零相位批量频域带通滤波，支持 `(..., T)` 任意前导维的 `torch.Tensor`（GPU/CPU）或 `numpy.ndarray`。"""
+    if low_hz < 0 or high_hz <= low_hz:
+        raise ValueError(f"invalid band [{low_hz}, {high_hz}] Hz")
+    mod = type(x).__module__.split(".")[0]
+    if mod == "torch":
+        import torch  # type: ignore
+
+        xf = x.to(torch.float32) if x.dtype not in (torch.float32, torch.float64) else x
+        if detrend:
+            xf = xf - xf.mean(dim=-1, keepdim=True)
+        n = xf.shape[-1]
+        freqs = torch.fft.rfftfreq(n, d=1.0 / float(fs), device=xf.device, dtype=xf.dtype)
+        mask = (freqs >= float(low_hz)) & (freqs <= float(high_hz))
+        spec = torch.fft.rfft(xf, dim=-1) * mask
+        out = torch.fft.irfft(spec, n=n, dim=-1)
+        return out.to(x.dtype)
+    import numpy as np  # type: ignore
+
+    xf = np.asarray(x, dtype=np.float32)
+    if detrend:
+        xf = xf - xf.mean(axis=-1, keepdims=True)
+    n = xf.shape[-1]
+    freqs = np.fft.rfftfreq(n, d=1.0 / float(fs))
+    mask = (freqs >= float(low_hz)) & (freqs <= float(high_hz))
+    spec = np.fft.rfft(xf, axis=-1) * mask
+    return np.fft.irfft(spec, n=n, axis=-1).astype(np.asarray(x).dtype, copy=False)
+
+
+def batched_welch_psd(x: Any, fs: float, win_len: int, hop_len: int | None = None) -> tuple[Any, Any]:
+    """向量化批量 Welch 功率谱密度（Hann 窗，单边谱），输入 `(..., T)`，返回 `(freqs, psd)`。"""
+    w = int(win_len)
+    hop = max(1, w // 2 if hop_len is None else int(hop_len))
+    mod = type(x).__module__.split(".")[0]
+    if mod == "torch":
+        import torch  # type: ignore
+
+        xf = x.to(torch.float32) if x.dtype not in (torch.float32, torch.float64) else x
+        if xf.shape[-1] < w:
+            raise ValueError(f"signal length {xf.shape[-1]} < win_len {w}")
+        segs = xf.unfold(dimension=-1, size=w, step=hop)  # (..., n_win, w)
+        segs = segs - segs.mean(dim=-1, keepdim=True)
+        win = torch.hann_window(w, periodic=True, device=xf.device, dtype=xf.dtype)
+        scale = 1.0 / (float(fs) * float((win * win).sum().item()))
+        spec = torch.fft.rfft(segs * win, dim=-1)
+        psd = (spec.real * spec.real + spec.imag * spec.imag).mean(dim=-2) * scale
+        if w % 2 == 0:
+            psd[..., 1:-1] *= 2.0
+        else:
+            psd[..., 1:] *= 2.0
+        freqs = torch.fft.rfftfreq(w, d=1.0 / float(fs), device=xf.device, dtype=xf.dtype)
+        return freqs, psd
+    import numpy as np  # type: ignore
+
+    xf = np.asarray(x, dtype=np.float32)
+    n = xf.shape[-1]
+    if n < w:
+        raise ValueError(f"signal length {n} < win_len {w}")
+    n_win = 1 + (n - w) // hop
+    idx = np.arange(w)[None, :] + (np.arange(n_win) * hop)[:, None]
+    segs = xf[..., idx]  # (..., n_win, w)
+    segs = segs - segs.mean(axis=-1, keepdims=True)
+    win = np.hanning(w + 1)[:-1].astype(np.float32)
+    scale = 1.0 / (float(fs) * float(np.sum(win * win)))
+    spec = np.fft.rfft(segs * win, axis=-1)
+    psd = (np.abs(spec) ** 2).mean(axis=-2) * scale
+    if w % 2 == 0:
+        psd[..., 1:-1] *= 2.0
+    else:
+        psd[..., 1:] *= 2.0
+    freqs = np.fft.rfftfreq(w, d=1.0 / float(fs)).astype(np.float32)
+    return freqs, psd
+
+
+def _flatten_floats(obj: Any) -> list[float]:
+    if isinstance(obj, (int, float)):
+        return [float(obj)]
+    mod = type(obj).__module__.split(".")[0]
+    if mod == "torch":
+        return [float(v) for v in obj.detach().cpu().reshape(-1).tolist()]
+    if mod == "numpy":
+        return [float(v) for v in obj.reshape(-1).tolist()]
+    if isinstance(obj, dict):
+        out: list[float] = []
+        for k in sorted(obj):
+            out.extend(_flatten_floats(obj[k]))
+        return out
+    if isinstance(obj, (list, tuple)):
+        out = []
+        for x in obj:
+            out.extend(_flatten_floats(x))
+        return out
+    raise TypeError(f"Unsupported output type for numerical comparison: {type(obj)!r}")
+
+
+def verify_numerical_equiv(
+    ref_fn: Callable[..., Any],
+    opt_fn: Callable[..., Any],
+    inputs: Sequence[tuple[tuple[Any, ...], dict[str, Any]] | Any],
+    *,
+    rtol: float = 1e-3,
+    atol: float = 1e-4,
+) -> dict[str, Any]:
+    """对照原实现与优化实现，校验全量输入上的最大绝对/相对误差。
+
+    `inputs` 每项可为 `(args_tuple, kwargs_dict)` 或单个位置参数。返回 `{ok, cases, max_abs, max_rel, failed_case}`。
+    """
+    max_abs = 0.0
+    max_rel = 0.0
+    failed_case = None
+    for ci, item in enumerate(inputs):
+        if isinstance(item, tuple) and len(item) == 2 and isinstance(item[0], tuple) and isinstance(item[1], dict):
+            args, kwargs = item
+        else:
+            args, kwargs = (item,), {}
+        ref_vals = _flatten_floats(ref_fn(*args, **kwargs))
+        opt_vals = _flatten_floats(opt_fn(*args, **kwargs))
+        if len(ref_vals) != len(opt_vals):
+            return {"ok": False, "cases": ci + 1, "max_abs": float("inf"), "max_rel": float("inf"),
+                    "failed_case": f"case {ci}: len {len(opt_vals)} != {len(ref_vals)}"}
+        for a, b in zip(ref_vals, opt_vals):
+            if math.isnan(a) != math.isnan(b):
+                return {"ok": False, "cases": ci + 1, "max_abs": float("nan"), "max_rel": float("nan"),
+                        "failed_case": f"case {ci}: NaN mismatch ({a} vs {b})"}
+            if math.isnan(a):
+                continue
+            ad = abs(a - b)
+            rd = ad / max(abs(a), 1e-12)
+            if ad > max_abs:
+                max_abs = ad
+            if rd > max_rel:
+                max_rel = rd
+            if ad > atol + rtol * abs(a) and failed_case is None:
+                failed_case = f"case {ci}: abs={ad:.3e} rel={rd:.3e} (ref={a}, opt={b})"
+    return {
+        "ok": failed_case is None,
+        "cases": len(inputs),
+        "max_abs": round(max_abs, 10),
+        "max_rel": round(max_rel, 10),
+        "failed_case": failed_case,
+    }

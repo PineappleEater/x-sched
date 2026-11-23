@@ -1,0 +1,28 @@
+{
+  "listen": "127.0.0.1:18800",
+  "db": "~/.xkernel/hub.db",
+  "archive_dir": "~/.xkernel/archive",
+  "policy_path": "~/.xkernel/policy.json",
+  "control_host": "workstation",
+  "colab_relay_pool": "pool:local",
+  "admins": ["admin", "panel"],
+  "keys": {
+    "admin": "~/.xkernel/keys/admin.key",
+    "panel": "~/.xkernel/keys/panel.key",
+    "workstation": "~/.xkernel/keys/workstation.key"
+  },
+  "pools_of_host": {
+    "workstation": "pool:local"
+  },
+  "pin_soften": {
+    "enabled": true,
+    "debug_max_24h": 2,
+    "debug_max_est_s": 3600,
+    "vram_min_gib": 22.0,
+    "hw_fairness_group": true
+  },
+  "solver": {
+    "prime_hosts": ["workstation"],
+    "cpu_control_hosts": []
+  }
+}

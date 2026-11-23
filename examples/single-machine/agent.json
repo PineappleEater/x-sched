@@ -1,0 +1,16 @@
+{
+  "host": "workstation",
+  "id": "workstation",
+  "hub": "http://127.0.0.1:18800",
+  "key_file": "~/.xkernel/keys/workstation.key",
+  "root": "~/.xkernel/agent-workstation",
+  "work": "~/workspace",
+  "pool": "pool:local",
+  "slot_mode": "owned",
+  "gpu_source": "nvidia-smi:",
+  "cpu": 32,
+  "ram_gib": 128,
+  "disk_path": "/",
+  "disk_min_gb": 50,
+  "auto_update": true
+}

@@ -1,0 +1,1646 @@
+#!/usr/bin/env python3
+"""xkernel agent（单文件，部署只拷这一个；Python 3.10+ 标准库）。每台机器一份：主动出站长轮询 hub，
+按指令以 setsid + oom_score_adj=1000 启动作业进程组，采集 GPU / 进程组内存 / 宿主机收据，内存熔断，断线自治。
+用法：python3 agent.py agent.json"""
+from __future__ import annotations
+import hashlib, hmac, json, os, re, shlex, shutil, signal, subprocess, sys, threading, time, uuid
+import urllib.request
+
+TORCH_STARTUP = r'''
+# Limits + zero-overhead TF32 fast-path + multi-CUDA leak warning applied lazily when torch is imported.
+import builtins, os, sys
+_xp_import=builtins.__import__
+_xp_busy=False
+def _xp_limited_import(name, *args, **kwargs):
+ global _xp_busy
+ result=_xp_import(name,*args,**kwargs)
+ if name=='torch' and not _xp_busy:
+  module=sys.modules.get('torch')
+  if module is not None and hasattr(module,'set_num_threads') and hasattr(module,'cuda') and not getattr(module,'_xp_limits_applied',False):
+   _xp_busy=True
+   try:
+    module.set_num_threads(int(os.environ.get('TORCH_NUM_THREADS','1')))
+    if os.environ.get('XP_STRICT_FP32','').lower() not in ('1','true','yes'):
+     try:
+      if hasattr(module,'set_float32_matmul_precision'):module.set_float32_matmul_precision('high')
+      if hasattr(module.backends,'cuda') and hasattr(module.backends.cuda,'matmul'):module.backends.cuda.matmul.allow_tf32=True
+      if hasattr(module.backends,'cudnn'):module.backends.cudnn.allow_tf32=True
+     except Exception:pass
+    frac=float(os.environ.get('XP_GPU_FRACTION','0'))
+    if frac>0 and os.environ.get('CUDA_VISIBLE_DEVICES',''):
+     import threading
+     original_init=module.cuda._lazy_init
+     init_lock=threading.RLock()
+     def _xp_cuda_init():
+      # No CUDA context at import time: preserve vLLM/worker fork behaviour.
+      with init_lock:
+       original_init()
+       if getattr(module,'_xp_gpu_limit_pid',None)!=os.getpid():
+        module._xp_gpu_limit_pid=os.getpid()
+        try:module.cuda.set_per_process_memory_fraction(min(1.,frac))
+        except Exception:
+         module._xp_gpu_limit_pid=None
+         raise
+        mdir=os.environ.get('XP_MEMORY_DIR')
+        if mdir:
+         try:
+          os.makedirs(mdir,exist_ok=True)
+          of=os.path.join(mdir,'_owner.pid')
+          pid_s=str(os.getpid())
+          if not os.path.exists(of):
+           try:
+            fd=os.open(of,os.O_CREAT|os.O_EXCL|os.O_WRONLY,0o644)
+            os.write(fd,pid_s.encode());os.close(fd)
+           except FileExistsError:pass
+          owner=open(of).read().strip() if os.path.exists(of) else pid_s
+          if owner and owner!=pid_s and os.environ.get('XP_ALLOW_MULTI_CUDA','').lower() not in ('1','true','yes') and 'vllm' not in sys.modules and not os.environ.get('LOCAL_RANK') and not os.environ.get('RANK'):
+           sys.stderr.write(f'[XP_PERF_WARN] child pid={pid_s} initialized extra CUDA context (owner={owner}); use tools.perf_kit.run_cpu_gpu_pipeline to avoid VRAM/context bloat\n')
+         except Exception:pass
+         threading.Thread(target=_xp_sample,daemon=True).start()
+     module.cuda._lazy_init=_xp_cuda_init
+    module._xp_limits_applied=True
+    if frac>0 and os.environ.get('XP_MEMORY_DIR'):
+     import threading,time,json
+     def _xp_sample():
+      directory=os.environ['XP_MEMORY_DIR'];os.makedirs(directory,exist_ok=True)
+      target=os.path.join(directory,str(os.getpid())+'.json')
+      while True:
+       try:
+        current=module.cuda.memory_reserved()/2**30;peak=module.cuda.max_memory_reserved()/2**30
+        with open(target+'.tmp','w') as f:json.dump({'pid':os.getpid(),'ts':time.time(),'current_gib':current,'peak_gib':peak},f)
+        os.replace(target+'.tmp',target)
+       except Exception:pass
+       time.sleep(5)
+   finally:_xp_busy=False
+ return result
+builtins.__import__=_xp_limited_import
+'''
+
+
+WRAP = '{ echo 1000 > /proc/self/oom_score_adj; } 2>/dev/null; bash "$0"; echo $? > "$1"'
+WRAP_ARRAY = '{ echo 1000 > /proc/self/oom_score_adj; } 2>/dev/null; exec bash "$0"'
+
+
+def sign(key: bytes, method: str, path: str, body: bytes, ts: str) -> str:
+    msg = f'{method}\n{path}\n{ts}\n{hashlib.sha256(body).hexdigest()}'.encode()
+    return hmac.new(key, msg, hashlib.sha256).hexdigest()
+
+
+def tree_sha256(path: str) -> str:
+    """文件：内容 sha256；目录：按相对路径排序的 (路径, 文件 sha256) 清单的 sha256。"""
+    def fsha(p):
+        h = hashlib.sha256()
+        with open(p, 'rb') as f:
+            for b in iter(lambda: f.read(1 << 20), b''):
+                h.update(b)
+        return h.hexdigest()
+    if os.path.isfile(path):
+        return fsha(path)
+    h = hashlib.sha256()
+    for d, dirs, files in sorted(os.walk(path)):
+        dirs.sort()
+        for n in sorted(files):
+            p = os.path.join(d, n)
+            h.update(f'{os.path.relpath(p, path)}\0{fsha(p)}\n'.encode())
+    return h.hexdigest()
+
+
+class Client:
+    """HMAC 签名的 JSON 客户端（不走系统代理：hub 永远在本机回环或 tailnet）。"""
+
+    def __init__(self, hub: str, who: str, key: bytes):
+        self.hub, self.who, self.key = hub.rstrip('/'), who, key
+        self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    def call(self, method, path, obj=None, timeout=30.0, raw=False):
+        body = json.dumps(obj).encode() if obj is not None else b''
+        ts = repr(time.time())
+        req = urllib.request.Request(self.hub + path, data=body if method == 'POST' else None, method=method, headers={
+            'Content-Type': 'application/json', 'X-XK-Id': self.who, 'X-XK-Ts': ts, 'X-XK-Sig': sign(self.key, method, path, body, ts)})
+        with self.opener.open(req, timeout=timeout) as r:
+            data = r.read()
+        return data if raw else json.loads(data)
+
+
+def _read_json(path, default=None):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+def _write_json(path, obj):
+    with open(path + '.tmp', 'w') as f:
+        json.dump(obj, f)
+    os.replace(path + '.tmp', path)
+
+
+def effective_available_gib():
+    """(可用, 总量) GiB：MemAvailable 与 cgroup 剩余（limit − (current − inactive_file)）取小；macOS 用 vm_stat。"""
+    if os.path.exists('/proc/meminfo'):
+        mi = {l.split(':')[0]: int(l.split()[1]) for l in open('/proc/meminfo')}
+        avail, total = mi.get('MemAvailable', 0) * 1024, mi.get('MemTotal', 0) * 1024
+        try:
+            mx = open('/sys/fs/cgroup/memory.max').read().strip()
+            if mx.isdigit():
+                cur = int(open('/sys/fs/cgroup/memory.current').read().strip() or 0)
+                inactive = next((int(l.split()[1]) for l in open('/sys/fs/cgroup/memory.stat') if l.startswith('inactive_file ')), 0)
+                avail, total = min(avail, max(0, int(mx) - (cur - inactive))), min(total, int(mx))
+        except (OSError, ValueError):
+            pass
+        return avail / 2**30, total / 2**30
+    total = int(subprocess.run(['sysctl', '-n', 'hw.memsize'], capture_output=True, text=True).stdout.strip())
+    vm = subprocess.run(['vm_stat'], capture_output=True, text=True).stdout
+    page = int(vm.split('page size of')[1].split()[0]) if 'page size of' in vm else 4096
+    pages = {l.split(':')[0].strip(): int(l.split(':')[1].strip().rstrip('.')) for l in vm.splitlines()[1:] if ':' in l}
+    free = sum(pages.get(k, 0) for k in ('Pages free', 'Pages inactive', 'Pages speculative', 'Pages purgeable'))
+    return free * page / 2**30, total / 2**30
+
+
+GROUP_TICKS = {}     # 进程组号 -> 最近一次扫描时组内进程 utime+stime 之和（时钟滴答），group_mem_gib 顺手更新
+
+
+MEM_FILE_FRAC = float(os.environ.get('XK_MEM_FILE_FRAC', '0.3'))
+GPU_OOM_RE = re.compile(r'CUDA out of memory|torch\.OutOfMemoryError|OutOfMemoryError: CUDA|CUBLAS_STATUS_ALLOC_FAILED|cudaErrorMemoryAllocation'
+                        r'|No available memory for the cache blocks|larger than the available KV cache memory|CUDA error: out of memory', re.I)
+# 11-20 用户批准：缺模块（代码快照漏目录 / 环境缺包）重试多少次都不会好；只认日志末尾 40 行里 traceback 的最终异常行
+IMPORT_ERR_RE = re.compile(r'^\s*(ModuleNotFoundError|ImportError): ')
+
+
+def _pss_charge_kb(path):
+    """一个进程计入主机内存记账的量（KiB）。11-20 04:4x（vision 实测）：训练器 np.load(mmap_mode='r') 读像素缓存，
+    Pss 13–14 GiB 里 11–12 GiB 是 Pss_File（可回收、多进程共享的页缓存），私有内存只有约 2 GiB；按整个 Pss 记账把 gpu-cluster 的
+    160 GiB 上限虚占满、4 张 L40S 空着。现在记 Pss_Anon + Pss_Shmem + MEM_FILE_FRAC × Pss_File（默认 0.3）。
+    真实内存压力仍由整机 MemAvailable 守卫（mem_floor_gib，低于即结束本 agent 作业）兜底，它把页缓存算作可回收。
+    内核没有 Pss_Anon 字段时退回整个 Pss。"""
+    v = {}
+    with open(path) as f:
+        for l in f:
+            k = l.split(':', 1)[0]
+            if k in ('Pss', 'Pss_Anon', 'Pss_File', 'Pss_Shmem'):
+                v[k] = int(l.split()[1])
+    if 'Pss_Anon' not in v:
+        return v.get('Pss', 0)
+    return v['Pss_Anon'] + v.get('Pss_Shmem', 0) + MEM_FILE_FRAC * v.get('Pss_File', 0)
+
+
+def group_mem_gib(pgids, proc='/proc'):
+    """{进程组号: GiB}。Linux 取 /proc/<pid>/smaps_rollup（Pss_Anon+Pss_Shmem+0.3×Pss_File，见 _pss_charge_kb）；其他系统用 ps 的 RSS。只统计给定的组。
+    Linux 下顺手把组内 CPU 时间累计到 GROUP_TICKS，用来算我们作业实际用了几核（11-18 面板“我/他/剩”）。
+    11-21：除 utime+stime 外再加 cutime+cstime（组内进程已回收的子进程的 CPU 时间）。只算活进程时，两次扫描之间退出的
+    短命子进程（agent 评测每题一个 `env -i python` 沙箱）的 CPU 时间整段丢失：exp-batch 实测回执 4.87/16 核，作业自报 16.7 核；
+    hub-host 探针（4 路并发、每个 1.5 s 的子进程）旧算法 0.13 核、新算法 2.81 核。子进程退出被回收时，它的时间转进父进程
+    cutime，所以总和连续、不重复计。
+    11-21 16:5x：进程组不在 want 里时再按会话号（session）归属。作业以 start_new_session 启动，进程组号 = 会话号 = 作业 pid；
+    `timeout` 会给自己和子进程另开进程组（会话不变）。vision-handover-accept-k 套了 `timeout 14400`，16 个 worker 约 6.5 核，
+    回执只记到 0.031 GiB、cpu_cores_avg 为空。"""
+    want, out = set(pgids), {g: 0.0 for g in pgids}
+    if not want:
+        return out
+    if os.path.isdir(os.path.join(proc, 'self')):
+        ticks = {g: 0 for g in want}
+        for e in os.scandir(proc):
+            if not e.name.isdigit():
+                continue
+            try:
+                f_ = open(e.path + '/stat').read().rsplit(')', 1)[1].split()
+                g = int(f_[2])
+                if g not in want:
+                    g = int(f_[3])
+                if g in want:
+                    ticks[g] += int(f_[11]) + int(f_[12]) + int(f_[13]) + int(f_[14])
+                    out[g] += _pss_charge_kb(e.path + '/smaps_rollup') / 2**20
+            except (OSError, ValueError, IndexError, StopIteration):
+                continue
+        GROUP_TICKS.clear()
+        GROUP_TICKS.update(ticks)
+        return out
+    ps = subprocess.run(['ps', '-axo', 'pgid=,sess=,rss='], capture_output=True, text=True).stdout
+    for line in ps.splitlines():
+        f_ = line.split()
+        try:
+            g, rss = int(f_[0]), int(f_[-1])
+        except (ValueError, IndexError):
+            continue
+        if g not in want and len(f_) == 3 and f_[1].isdigit():   # macOS 的 sess 是内核地址，不当会话号用
+            g = int(f_[1])
+        if g in want:
+            out[g] += rss / 2**20
+    return out
+
+
+CPU_RCPT_V = 2      # 11-21 17:3x：回执用核算法版本；旧版本的 cpu_* 累计在接管时丢弃（见 tick_cores）
+
+
+def tick_cores(prev_t, cur_t, debt, dt_s, hz, cap):
+    """每组本轮用核 + 新的欠账。累计时间含已回收子进程（cutime），但扫 /proc 不是原子快照：子进程在两次读之间被回收，
+    本轮要么整段漏掉（总量下降），要么重复计一次（总量突增）。原来把负增量截成 0，下一轮补回时就成了尖峰：vision-handover-accept-k
+    每折结束一个 bench.py 子树（约 54,000 CPU·s）被重计，回执 55.67 核，实测 15.9 核（11-21 17:26 误发超核告警）。
+    处理：负增量记成欠账，只抵下一轮（漏读下一轮一定补回；真丢失也只多吃一轮）；单轮封顶 cap（机器核数），重复计的尖峰最多抬一个样本。"""
+    per, new_debt = {}, {}
+    for g, c in cur_t.items():
+        if g not in prev_t:
+            continue
+        raw = c - prev_t[g]
+        val = raw + debt.get(g, 0)
+        new_debt[g] = min(0, raw)
+        per[g] = min(float(cap), max(0.0, val / (dt_s * hz)))
+    return per, new_debt
+
+
+def job_group(pid, own):
+    """pid 归到哪个作业：进程组号在 own 里就用它，否则看会话号（`timeout` 等另开进程组但不换会话，见 group_mem_gib）。"""
+    pg = os.getpgid(pid)
+    if pg in own:
+        return pg
+    try:
+        sid = os.getsid(pid)
+    except OSError:
+        return pg
+    return sid if sid in own else pg
+
+
+def group_alive(pgid):
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except (ProcessLookupError, PermissionError):
+        return False
+
+
+def attempt_procs(proc='/proc', uid=None, owner=None):
+    """{pid: (attempt, 进程年龄 s)}：本用户进程里带 XK_ATTEMPT 环境变量的。2026-11-21：bench hm-g1l-full-q36-h200-v3 的
+    vLLM api_server 用 setsid/nohup 脱离作业进程组，作业 19:30 取消后在 gpu-node-c/1 白占 66 GiB 5 小时（面板显示“未归线”）。
+    环境变量跨 setsid/nohup 继承，按它认领比按进程组可靠。没有 /proc（macOS）返回空。
+    owner：本 agent 的 checkpoints 目录前缀；只认 XK_CHECKPOINT_FILE 在它下面的进程（gpu-node-a/gpu-node-a 同机同用户，互不误杀）。"""
+    out, uid = {}, os.getuid() if uid is None else uid
+    try:
+        names = os.listdir(proc)
+        boot = time.time() - float(open(os.path.join(proc, 'uptime')).read().split()[0])
+        hz = os.sysconf('SC_CLK_TCK')
+    except (OSError, ValueError, IndexError):
+        return out
+    me = os.getpid()
+    for n in names:
+        if not n.isdigit() or int(n) == me:
+            continue
+        d = os.path.join(proc, n)
+        try:
+            if os.stat(d).st_uid != uid:
+                continue
+            env = open(os.path.join(d, 'environ'), 'rb').read()
+            i = env.find(b'XK_ATTEMPT=')
+            if i < 0 or (i > 0 and env[i - 1] != 0):
+                continue
+            if owner is not None and b'\0XK_CHECKPOINT_FILE=' + owner.encode() not in b'\0' + env:
+                continue
+            aid = env[i + 11:env.find(b'\0', i) if env.find(b'\0', i) >= 0 else None].decode(errors='replace')
+            st = open(os.path.join(d, 'stat')).read()
+            start = int(st.rsplit(')', 1)[1].split()[19]) / hz
+            if aid:
+                out[int(n)] = (aid, time.time() - (boot + start))
+        except (OSError, ValueError, IndexError):
+            continue
+    return out
+
+
+def kill_strays(pids, grace=10.0):
+    """先 SIGTERM，grace 秒后仍在的 SIGKILL。在后台线程里调用，不卡主循环。"""
+    for p in pids:
+        try:
+            os.kill(p, signal.SIGTERM)
+        except OSError:
+            pass
+    end = time.time() + grace
+    while time.time() < end and any(_alive(p) for p in pids):
+        time.sleep(0.5)
+    for p in pids:
+        if _alive(p):
+            try:
+                os.kill(p, signal.SIGKILL)
+            except OSError:
+                pass
+
+
+def _alive(p):
+    try:
+        os.kill(p, 0)
+    except OSError:
+        return False
+    try:
+        return open(f'/proc/{p}/stat').read().rsplit(')', 1)[1].split()[0] != 'Z'
+    except (OSError, IndexError):
+        return True
+
+
+class Agent:
+    def __init__(self, cfg_path: str):
+        self.cfg_path = os.path.abspath(cfg_path)
+        cfg = self.cfg = json.load(open(cfg_path))
+        self.host, self.root, self.work = cfg['host'], cfg['root'], cfg['work']
+        for d in ('running', 'logs', 'checkpoints', 'progress', 'peaks', 'scripts', 'memory', 'data'):
+            os.makedirs(os.path.join(self.root, d), exist_ok=True)
+        key = open(os.path.expanduser(cfg['key_file']), 'rb').read().strip()
+        self.client = Client(cfg['hub'], cfg.get('id', self.host), key)
+        total = float(cfg.get('gpu_total_gib', 24.0))
+        self.gpus = {}
+        for idx, v in (cfg.get('gpus') or {}).items():
+            v = v if isinstance(v, dict) else dict(limit_gib=float(v))
+            self.gpus[str(idx)] = dict(limit_gib=float(v['limit_gib']), tier=v.get('tier', cfg.get('tier', f'{round(total)}g')),
+                                       total_gib=float(v.get('total_gib', total)))
+            if 'acquire_cost' in v:      # 逐卡开机代价（Colab：L4 比 A100 便宜，放得下就先开 L4）
+                self.gpus[str(idx)]['acquire_cost'] = float(v['acquire_cost'])
+        self.lock = threading.RLock()
+        self.jobs, self.procs, self.waiting, self.stages, self.handled = {}, {}, {}, {}, set()
+        self.outbox = _read_json(os.path.join(self.root, 'outbox.json'), []) or []
+        self.acks, self.gs, self.mem, self.caps, self.seq = set(), None, {}, [], 0
+        self.connected, self.oom_last = False, 0.0
+        # 实时上报（2026-11-20 用户：hub 和面板必须实时）：有事件要报（作业起/停、数组片、stage 结果）或作业进程退出时
+        # 立刻叫醒 monitor 线程收尸并 sync(0)，不再等下一次 sample_s 采样（原来作业结束最长要 sample_s=5 s 才报到 hub）。
+        self.wake = threading.Event()
+        self.sha = hashlib.sha256(open(os.path.abspath(__file__), 'rb').read()).hexdigest()
+        self.adopt()
+
+    # ------------------------------------------------------------ 状态持久化
+    def path(self, *p):
+        return os.path.join(self.root, *p)
+
+    def save_job(self, j):
+        _write_json(self.path('running', j['attempt'] + '.json'), {k: v for k, v in j.items() if not k.startswith('_')})
+
+    def emit(self, ev, **kw):
+        with self.lock:
+            self.outbox.append(dict(kw, ev=ev, eid=uuid.uuid4().hex, ts=time.time()))
+            _write_json(self.path('outbox.json'), self.outbox)
+        self.wake.set()          # 实时上报：monitor 立刻把 outbox 推给 hub
+
+    def adopt(self):
+        """重启后接管：单作业进程组独立会话，继续跑；数组 Worker 的管道随旧进程关闭，按结束上报。"""
+        for f in sorted(os.listdir(self.path('running'))):
+            if not f.endswith('.json'):         # running/ 里还有作业退出码 <attempt>.rc（11-18 gpu-node-b 因此重启即崩）
+                continue
+            j = _read_json(self.path('running', f))
+            if not isinstance(j, dict) or not j.get('attempt'):
+                continue
+            if j.get('array') or not j.get('pid'):
+                self.emit('exit', attempt=j['attempt'], rc=-1, reason='agent restarted: array worker pipe closed')
+                if j.get('pid') and group_alive(j['pid']):
+                    os.killpg(j['pid'], signal.SIGTERM)
+                os.remove(self.path('running', f))
+                continue
+            r = j.get('rcpt')
+            if isinstance(r, dict) and r.get('cpu_v') != CPU_RCPT_V:     # 旧算法的用核累计含回收尖峰，丢弃重计
+                for k in ('cpu_n', 'cpu_sum', 'cpu_first', 'cpu_last'):
+                    r.pop(k, None)
+                r['cpu_v'] = CPU_RCPT_V
+            self.jobs[j['attempt']] = j
+
+    # ------------------------------------------------------------ 采集
+    def gpu_state(self):
+        """{index: {used, util, temp, ext}}；读不到返回 None（不接新 GPU 作业）。ext = 外部进程显存（未知为 None）。"""
+        src = self.cfg.get('gpu_source', '')
+        try:
+            if src.startswith('statusfile:'):
+                st = json.load(open(src.split(':', 1)[1]))
+                if not st.get('ok', True) or time.time() - st.get('ts', 0) > 180:
+                    return None
+                rows = st.get('gpus') or {next(iter(self.gpus), '0'): st}
+                return {str(k): dict(used=v['mem_used_mib'] / 1024, util=float(v['util_pct']), temp=float(v.get('temp_c', 0)),
+                                     ext=v.get('external_mib', 0) / 1024 if 'external_mib' in v else None) for k, v in rows.items()}
+            if not src.startswith('nvidia-smi:'):
+                return {}
+            exe = src.split(':', 1)[1]
+            out = subprocess.run([exe, '--query-gpu=index,memory.used,utilization.gpu,temperature.gpu,uuid', '--format=csv,noheader,nounits'],
+                                 capture_output=True, text=True, timeout=25).stdout
+            r, uuids = {}, {}
+            for line in out.strip().splitlines():
+                i, m, u, t, uid = [x.strip() for x in line.split(',')][:5]
+                r[i] = dict(used=float(m) / 1024, util=float(u), temp=float(t), ext=None)
+                uuids[uid] = i
+            if self.cfg.get('device_pids_foreign'):
+                # 容器里看到的是宿主 PID，无法按进程归属。2026-11-18 vision 报 vol 批量 OOM：原来“外部”只按
+                # 已用−我们申报估算，我们作业刚起、还没涨到申报值时外部被压成 0，同卡又叠进新作业。
+                # 现在按进程首次出现时间：早于这张卡上我们最早作业启动的进程一定是别人的（ext_known），作下限。
+                apps = subprocess.run([exe, '--query-compute-apps=gpu_uuid,pid,used_memory', '--format=csv,noheader,nounits'],
+                                      capture_output=True, text=True, timeout=10)
+                if apps.returncode == 0:
+                    now, seen, live = time.time(), self._pid_seen(), set()
+                    first = {}
+                    with self.lock:
+                        for j in self.jobs.values():
+                            if j.get('gpu') is not None:
+                                for gi in str(j['gpu']).split(','):
+                                    first[gi] = min(first.get(gi, now), j.get('t0') or now)
+                    for g in r.values():
+                        g['ext_known'] = 0.0
+                        g['card_own_procs'] = 0
+                    for line in apps.stdout.splitlines():
+                        f = [x.strip() for x in line.split(',')]
+                        if len(f) < 3 or not f[1].isdigit():
+                            continue
+                        i = uuids.get(f[0])
+                        if i is None:
+                            continue
+                        key = f[0] + ':' + f[1]
+                        live.add(key)
+                        t = seen.setdefault(key, now)
+                        if t < first.get(i, now) - 5:
+                            r[i]['ext_known'] += float(f[2]) / 1024 if f[2].replace('.', '').isdigit() else 0.0
+                        elif i in first:
+                            r[i]['card_own_procs'] += 1
+                    self._pid_seen_save({k: v for k, v in seen.items() if k in live})
+                return r
+            apps = subprocess.run([exe, '--query-compute-apps=gpu_uuid,pid,used_memory', '--format=csv,noheader,nounits'],
+                                  capture_output=True, text=True, timeout=60)
+            if apps.returncode == 0:
+                own = {j['pid'] for j in self.jobs.values()}
+                for g in r.values():
+                    g['ext'], g['own'], g['own_procs'], g['card_own_procs'] = 0.0, {}, {}, 0
+                for line in apps.stdout.splitlines():
+                    gu, pid, mib = [x.strip() for x in line.split(',')][:3]
+                    g = r.get(uuids.get(gu))
+                    if g is None or not pid.isdigit():
+                        continue
+                    try:
+                        pg = job_group(int(pid), own)
+                    except OSError:
+                        pg = None
+                    if pg in own:
+                        g['own'][pg] = g['own'].get(pg, 0.0) + float(mib) / 1024
+                        g['own_procs'][pg] = g['own_procs'].get(pg, 0) + 1
+                        g['card_own_procs'] += 1
+                    else:
+                        g['ext'] += float(mib) / 1024
+            return r
+        except (OSError, ValueError, KeyError, subprocess.TimeoutExpired):
+            return None
+
+    def nice_prefix(self, j):
+        """纯 CPU 作业低优先级启动（11-18：4v 71 个 CPU 预处理作业占满 64 核，GPU 训练读数据被拖慢）。
+        CPU 照样可以用满，GPU 作业（含其 DataLoader）要 CPU 时由内核优先给它们。cfg cpu_job_nice=0 关闭。"""
+        n = int(self.cfg.get('cpu_job_nice', 15))
+        return ['nice', '-n', str(n)] if n and j.get('gpu') in (None, '') else []
+
+    def _pid_seen(self):
+        if getattr(self, '_seen', None) is None:       # 持久化：agent 重启后仍知道哪些进程早于我们的作业
+            self._seen = _read_json(self.path('memory', 'gpu_pids_seen.json'), {}) or {}
+        return self._seen
+
+    def _pid_seen_save(self, seen):
+        changed = set(seen) != set(self._seen or {})
+        self._seen = seen
+        if changed:
+            _write_json(self.path('memory', 'gpu_pids_seen.json'), seen)
+
+    def cards(self):
+        """心跳里的卡：上限按外部占用压低；预约卡/同门共享卡按 gpus_file 决定 up / acquirable / reclaim。"""
+        mode, gs, out = self.cfg.get('slot_mode', 'owned'), self.gs, {}
+        listed = None
+        if self.cfg.get('gpus_file'):
+            listed = {str(k): float(v) for k, v in (_read_json(self.cfg['gpus_file'], {}) or {}).items()}
+        margin = float(self.cfg.get('gpu_margin_gib', 2.0))
+        for idx, g in self.gpus.items():
+            row = dict(tier=g['tier'], total_gib=g['total_gib'], limit_gib=g['limit_gib'], state='up')
+            if 'acquire_cost' in g:
+                row['acquire_cost'] = g['acquire_cost']
+            mine = [j for j in self.jobs.values() if str(j.get('gpu')) == idx]
+            s = (gs or {}).get(idx)
+            if gs is None or (gs and s is None):
+                row['state'] = 'down'
+            if s:
+                own = sum(max(j.get('vram_gib') or 0, j.get('gpu_gib') or 0) for j in mine)
+                ext = s['ext'] if s.get('ext') is not None else max(s.get('ext_known') or 0.0, s['used'] - own)
+                row.update(used_gib=round(s['used'], 2), util=s['util'], external_gib=round(ext, 2),
+                           limit_gib=round(max(0.0, min(g['limit_gib'], g['total_gib'] - ext - margin)), 2))
+            if listed is not None and row['state'] == 'up':
+                if idx in listed:
+                    row['limit_gib'] = min(row['limit_gib'], listed[idx])
+                elif mode == 'reserve':
+                    row['state'] = 'acquirable' if self.cu_gate(idx) else 'down'
+                else:
+                    row['state'] = 'reclaim' if mine else 'absent'
+            if mode == 'shared' and s and row['state'] == 'up' and not mine and (row.get('external_gib') or 0) > self.cfg.get('idle_mem_gib', 2.0):
+                # 2026-11-18：外部占用只决定空卡能不能放新作业；卡上有本系统作业时“外部”= 已用−申请，作业实际显存超过申请
+                # 就会被误算成外部，不能据此收回（上线首小时 4v 同一作业被误杀 5 次）。真收回以 gpus_file（keeper）为准。
+                row['state'] = 'absent'      # 同事或过渡期 v3 作业占着这张卡
+            elif mode == 'shared' and s and row['state'] == 'up' and not mine and s['util'] > self.cfg.get('share_util_pct', 50):
+                row['state'] = 'absent'                              # 外部显存少但卡很忙：也不放
+            out[idx] = row
+        return out
+
+    def cu_gate(self, idx):
+        """付费卡（Colab）余额底线，2026-11-18 用户定 100 CU（compute_policy.json colab.cu_floor）：
+        余额 − 已开会话预留（自开机或余额观测起的时长 + 1 h）− 新会话 1 h ≥ 底线，才报 acquirable；读不到余额一律不开。"""
+        c = self.cfg.get('cu_gate')
+        if not c:
+            return True
+        st = _read_json(c['balance_file'], {}) or {}
+        bal = st.get('balance_cu')
+        if not isinstance(bal, (int, float)):
+            return False
+        floor = float(((_read_json(c.get('policy_file', ''), {}) or {}).get('colab') or {}).get('cu_floor', c.get('floor', 100)))
+        rates, now, seen = c.get('rates') or {}, time.time(), float(st.get('observed_ts') or 0)
+        held = sum(float(rates.get(str(k), 10)) * ((now - max(float(v.get('started') or now), seen)) / 3600 + 1)
+                   for k, v in (_read_json(c['sessions_file'], {}) or {}).items())
+        return bal - held - float(rates.get(str(idx), 10)) >= floor
+
+    def paused(self):
+        if os.path.exists(self.path('PAUSE')) or any(os.path.exists(os.path.expanduser(p)) for p in self.cfg.get('pause_files', [])):
+            return True
+        if self.cfg.get('disk_path'):
+            try:
+                if shutil.disk_usage(self.cfg['disk_path']).free / 2**30 < self.cfg.get('disk_min_gb', 0):
+                    return True
+            except OSError:
+                return True
+        for dp, dmin in (self.cfg.get('extra_disk_floors') or {}).items():
+            try:
+                if shutil.disk_usage(dp).free / 2**30 < float(dmin):
+                    return True
+            except OSError:
+                return True
+        if self.cfg.get('mem_min_avail_gb') and (getattr(self, 'memrow', None) or {}).get('avail_gib', 1e9) < self.cfg['mem_min_avail_gb']:
+            return True
+        if self.cfg.get('hot_c') and self.gs:
+            return max(v['temp'] for v in self.gs.values()) >= self.cfg['hot_c']
+        return False
+
+    def checkpoint_ts(self, j, now):
+        """断点回执 <root>/checkpoints/<name>.json {"checkpoint_ts": …}；或声明的 checkpoint_files 稳定的 mtime。"""
+        rec = _read_json(self.path('checkpoints', j['name'] + '.json'), {}) or {}
+        try:
+            ts = float(rec['checkpoint_ts'])
+            if j['t0'] <= ts <= now + 5:
+                return ts
+        except (KeyError, TypeError, ValueError):
+            pass
+        best = None
+        for p in j.get('checkpoint_files') or []:
+            if os.path.isabs(p) or '..' in p.split('/'):
+                continue
+            try:
+                st = os.stat(os.path.join(self.work, p))
+                if st.st_size > 0 and j['t0'] <= st.st_mtime <= now - 5:
+                    best = max(best or 0, st.st_mtime)
+            except OSError:
+                continue
+        return best
+
+    def preempt_cost(self, j, now):
+        if j.get('array'):
+            return now - j.get('item_t0', now)
+        base = j.get('ckpt_ts') if j.get('resumable') and j.get('ckpt_ts') else j['t0']
+        return now - base
+
+    def sample(self, now):
+        cfg = self.cfg
+        # 2026-11-23：67.7% GPU 作业 <3 分钟（中位 73s），原 120s 预热+120s 最小窗口导致 94.6% 作业无 gpu_busy_ratio/cpu_cores_avg，
+        # 叠放闸门与 CPU 校准长期盲驾；下调为 30s 预热、运行中 120s 窗、结束 30s 窗、最少 3 个样本（≥60s 作业即可出完整回执）。
+        warm, minw, mins = cfg.get('receipt_warmup_s', 30), cfg.get('receipt_min_window_s', 120), cfg.get('receipt_min_samples', 3)
+        self.gs = self.gpu_state()
+        if not self.gs and self.cfg.get('telemetry_statusfile'):
+            # 2026-11-23：Colab 等 exec_wrapper 节点通过只读 telemetry_statusfile 上报远端 GPU 读数进收据，不影响槽位 acquirable 状态
+            st = _read_json(self.cfg['telemetry_statusfile'], {}) or {}
+            if st.get('ok', True) and time.time() - float(st.get('ts') or 0) <= 300:
+                rows = st.get('gpus') or {}
+                self.gs = {str(k): dict(used=float(v.get('mem_used_mib', 0)) / 1024, util=float(v.get('util_pct', 0)),
+                                        temp=float(v.get('temp_c', 0)), ext=0.0) for k, v in rows.items() if isinstance(v, dict)}
+        self.mem = group_mem_gib([j['pid'] for j in self.jobs.values() if j.get('pid')])
+        prev_t, prev_ts = getattr(self, '_own_ticks', None), getattr(self, '_own_ts', None)
+        cur_t = dict(GROUP_TICKS)
+        if prev_t is not None and prev_ts and now > prev_ts:
+            hz = os.sysconf('SC_CLK_TCK') if hasattr(os, 'sysconf') else 100
+            cap = (getattr(self, 'cpu_view', (None, None)) or (None, None))[1] or os.cpu_count() or 64
+            per, self._tick_debt = tick_cores(prev_t, cur_t, getattr(self, '_tick_debt', {}), now - prev_ts, hz, cap)
+            self.own_cpu_cores = round(sum(per.values()), 2)
+            for j in self.jobs.values():
+                if j.get('pid') in per:
+                    j['cpu_cores'] = round(per[j['pid']], 2)
+        self._own_ticks, self._own_ts = cur_t, now
+        self.own_mem_gib = round(sum(self.mem.values()), 2)
+        on_card = {}
+        for j in self.jobs.values():
+            if j.get('gpu') is not None:
+                on_card.setdefault(str(j['gpu']), []).append(j)
+        for j in self.jobs.values():
+            r = j.setdefault('rcpt', {})
+            r.setdefault('cpu_v', CPU_RCPT_V)
+            pss = self.mem.get(j.get('pid'), 0.0)
+            j['pss_gib'] = round(pss, 3)
+            r['pss_peak'] = round(max(r.get('pss_peak', 0), pss), 3)
+            j['ckpt_ts'] = self.checkpoint_ts(j, now) if j.get('resumable') or j.get('checkpoint_files') else None
+            try:
+                j['progress_age_s'] = round(now - os.stat(self.path('progress', j['name'] + '.json')).st_mtime)
+            except OSError:
+                j['progress_age_s'] = None
+            self.sample_rate(j, now)
+            # 11-21 16:5x：CPU 用核采样移到 GPU 判断之前。原来在 `if not g: continue` 之后，纯 CPU 作业（exp-batch-cmp-d1f、
+            # vision-handover-accept-k）回执 cpu_cores_avg 永远为空，超核/低核都看不见。cpu_first/cpu_last 给出 CPU 采样窗口。
+            if now - j['t0'] >= warm and j.get('cpu_cores') is not None:
+                r['cpu_n'] = r.get('cpu_n', 0) + 1
+                r['cpu_sum'] = r.get('cpu_sum', 0.0) + j['cpu_cores']
+                r.setdefault('cpu_first', now)
+                r['cpu_last'] = now
+            g = (self.gs or {}).get(str(j.get('gpu'))) if j.get('gpu') is not None else None
+            j['busy'] = None
+            if not g:
+                continue
+            peak = (_read_json(self.path('peaks', j['name'] + '.peak.json'), {}) or {}).get('gib')
+            own = (g.get('own') or {}).get(j['pid'])
+            known_ext = g['ext'] if g.get('ext') is not None else (g.get('ext_known') or 0.0)   # 共享容器：只扣得掉确定是别人的
+            alone = len(on_card.get(str(j['gpu']), [])) == 1 and (g.get('ext') is None or g['ext'] < 0.5)
+            cur = own if own is not None else (max(0.0, g['used'] - known_ext) if alone else None)
+            if cur is None:
+                # 11-19：容器机（4v/vol，nvidia-smi 给宿主 PID）同卡叠第 2 个作业后单进程显存拿不到，原来就按申报值记账，
+                # 叠不满。作业内 torch 每 5 s 把 memory_reserved 写进 XP_MEMORY_DIR（memory/<作业>/<pid>.json），用它补上，
+                # 每个进程加 0.5 GiB CUDA 上下文。
+                cur, mpeak = self.torch_mem(j['name'], now)
+                if mpeak is not None:
+                    peak = max(peak or 0.0, mpeak)
+            vals = [v for v in (peak, cur) if isinstance(v, (int, float))]
+            if vals:
+                j['vram_gib'] = round(max(vals), 3)
+                r['vram_peak'] = round(max(r.get('vram_peak', 0), *vals), 3)
+            # 11-21 用户批准：破除 alone 盲区 + 抓多进程 CUDA 上下文泄漏。
+            # 即使同卡叠放（not alone），整卡利用率也是同卡每个作业 GPU 忙碌率的严格上界，始终记入 card_util_avg/card_jobs；
+            # 独占窗口语义（gpu_busy_ratio）保持不变以兼容现有收据与自动解除逻辑。
+            card_jobs = len(on_card.get(str(j['gpu']), []))
+            if now - j['t0'] >= warm and isinstance(g.get('util'), (int, float)):
+                cu = min(max(g['util'], 0.0), 100.0) / 100
+                r['card_n'] = r.get('card_n', 0) + 1
+                r['card_util_sum'] = r.get('card_util_sum', 0.0) + cu
+                r.setdefault('card_first', now)
+                r['card_last'] = now
+                r['card_jobs'] = card_jobs
+                if alone:
+                    j['busy'] = cu
+                    r['n'] = r.get('n', 0) + 1
+                    r['busy_sum'] = r.get('busy_sum', 0.0) + cu
+                    r.setdefault('first', now)
+                    r['last'] = now
+            own_p = (g.get('own_procs') or {}).get(j['pid'])
+            if own_p is None:
+                own_p = self._torch_cuda_procs(j['name'], now)
+            j['cuda_procs'] = own_p
+            j['card_own_procs'] = g.get('card_own_procs')
+            if isinstance(own_p, int) and own_p > 0:
+                r['cuda_procs_peak'] = max(r.get('cuda_procs_peak', 0), own_p)
+            r['min'] = (mins, minw)
+
+    def sample_rate(self, j, now):
+        """吞吐（11-18 用户：每张卡的吞吐要压榨到最高）：按作业自己写的进度文件（done/ts）算最近 10 分钟的速率，单位=作业自己的条/步。"""
+        pr = _read_json(self.path('progress', j['name'] + '.json'))
+        if isinstance(pr, dict):        # 11-20 逐轮淘汰：作业在进度文件里报 {"frac","metric","split"}（旧版 job_progress 会放进 metrics），随回执上报
+            hv = pr.get('halving') or (pr.get('metrics') or {}).get('halving')
+            j['halving'] = hv if isinstance(hv, dict) else None
+        if not isinstance(pr, dict) or not isinstance(pr.get('done'), (int, float)) or not pr.get('ts'):
+            return
+        h = j.setdefault('prog_hist', [])
+        if not h or pr['ts'] > h[-1][0] + 1e-6:
+            if h and pr['done'] < h[-1][1]:          # 进度回退（重启/换阶段）：重新计
+                h.clear()
+            h.append((float(pr['ts']), float(pr['done'])))
+        while len(h) > 2 and h[-1][0] - h[1][0] >= 600:
+            h.pop(0)
+        if len(h) >= 2 and h[-1][0] - h[0][0] >= 60 and h[-1][0] > now - 900:
+            j['rate'] = round((h[-1][1] - h[0][1]) / (h[-1][0] - h[0][0]), 6)
+        elif h and h[-1][0] <= now - 900:
+            j['rate'] = 0.0                        # 15 分钟没推进
+        j['prog_total'] = pr.get('total')
+
+    def receipt(self, j, final=False):
+        """宿主机侧收据：独占卡窗口内卡 util 均值 = gpu_busy_ratio；作业不需要打任何测速行。"""
+        r = j.get('rcpt') or {}
+        n = r.get('n', 0)
+        mins, minw = r.get('min', (3, 120))
+        window = r.get('last', 0) - r.get('first', 0) if n else 0
+        out = dict(host_pss_peak_gib=r.get('pss_peak'), vram_peak_gib=r.get('vram_peak'),
+                   cpu_cores_avg=round(r['cpu_sum'] / r['cpu_n'], 2) if r.get('cpu_n') else None, cpu_granted=j.get('cpu_granted'),
+                   cpu_window_s=round(r['cpu_last'] - r['cpu_first']) if r.get('cpu_first') else None)
+        if j.get('rate') is not None:
+            out.update(rate_per_s=j['rate'], prog_total=j.get('prog_total'))
+        if j.get('halving'):
+            out['halving'] = j['halving']
+        if n >= mins and window >= (min(30, minw) if final else minw):
+            out.update(gpu_busy_ratio=round(r['busy_sum'] / n, 3), samples=n, window_s=round(window), source='node-host', final=final)
+        cn = r.get('card_n', 0)
+        cwin = r.get('card_last', 0) - r.get('card_first', 0) if cn else 0
+        if cn >= mins and cwin >= (min(30, minw) if final else minw):
+            out.update(card_util_avg=round(r['card_util_sum'] / cn, 3), card_util_window_s=round(cwin), card_jobs=r.get('card_jobs'))
+        if j.get('cuda_procs') is not None:
+            out['cuda_procs'] = j['cuda_procs']
+        if r.get('cuda_procs_peak'):
+            out['cuda_procs_peak'] = r['cuda_procs_peak']
+        if j.get('card_own_procs') is not None:
+            out['card_own_procs'] = j['card_own_procs']
+        return out
+
+    def _torch_cuda_procs(self, name, now, fresh_s=60):
+        """作业内活跃的 torch CUDA 进程数（memory/<作业>/<pid>.json 60 s 内有更新的）；拿不到返回 None。"""
+        d = self.path('memory', name)
+        try:
+            files = [f for f in os.listdir(d) if f.endswith('.json')]
+        except OSError:
+            return None
+        n = 0
+        for f in files:
+            v = _read_json(os.path.join(d, f), {}) or {}
+            if isinstance(v.get('current_gib'), (int, float)) and now - float(v.get('ts') or 0) <= fresh_s:
+                n += 1
+        return n if n else None
+
+    def torch_mem(self, name, now, ctx_gib=0.5, fresh_s=60):
+        """(当前, 峰值) GiB：作业内各进程 torch 自报的 reserved 显存之和（只算 60 s 内更新过的文件）；没有就 (None, None)。"""
+        d = self.path('memory', name)
+        cur = pk = 0.0
+        n = 0
+        try:
+            files = [f for f in os.listdir(d) if f.endswith('.json')]
+        except OSError:
+            return None, None
+        for f in files:
+            v = _read_json(os.path.join(d, f), {}) or {}
+            if not isinstance(v.get('current_gib'), (int, float)) or now - float(v.get('ts') or 0) > fresh_s:
+                continue
+            cur += v['current_gib'] + ctx_gib
+            pk += float(v.get('peak_gib') or v['current_gib']) + ctx_gib
+            n += 1
+        return (round(cur, 3), round(pk, 3)) if n else (None, None)
+
+    def memory_protect(self, now):
+        """可用内存 < max(floor, 6%·总量) 时按（填空优先、PreemptCost 最小、PSS 最大）结束本 agent 启动的一个作业组。"""
+        for j in self.jobs.values():
+            if j.get('term_at') and not j.get('kill_at') and now - j['term_at'] >= 20 and group_alive(j['pid']):
+                os.killpg(j['pid'], signal.SIGKILL)
+                j['kill_at'] = now
+        try:
+            avail, total = effective_available_gib()
+        except (OSError, ValueError, IndexError):
+            return
+        floor = max(float(self.cfg.get('mem_floor_gib', 16)), float(self.cfg.get('mem_floor_pct', 0.06)) * total)
+        self.memrow = dict(avail_gib=round(avail, 1), total_gib=round(total, 1), floor_gib=round(floor, 1))
+        if avail >= floor or now - self.oom_last < float(self.cfg.get('oom_gap_s', 30)):
+            return
+        cands = [j for j in self.jobs.values() if j.get('pid') and not j.get('term_at') and self.mem.get(j['pid'], 0) >= 0.5]
+        if not cands:
+            return
+        # 2026-11-23：内存熔断优先牺牲纯 CPU 作业、保住昂贵的 GPU 训练/评测（修复 WHU 124 次连带杀 GPU 作业事故）
+        cands.sort(key=lambda j: (j.get('gpu') is not None and j.get('gpu') != '', not j.get('filler'), self.preempt_cost(j, now), -self.mem.get(j['pid'], 0)))
+        self.oom_last = now
+        need, freed = floor - avail, 0.0                 # 一轮按缺口批量结束（主循环约 25 s 一轮，逐个结束跟不上）
+        for j in cands[:int(self.cfg.get('oom_batch_max', 1))]:
+            if freed >= need:
+                break
+            freed += self.mem[j['pid']]
+            j.update(term_at=now, oom=dict(pss_gib=round(self.mem[j['pid']], 2), avail_gib=round(avail, 2), floor_gib=round(floor, 2)))
+            try:
+                os.killpg(j['pid'], signal.SIGTERM)      # 只对本 agent 记录的进程组发信号
+            except ProcessLookupError:
+                pass
+            self.save_job(j)
+            self.emit('oom', attempt=j['attempt'], job=j['name'], **j['oom'])
+            print(json.dumps(dict(ts=now, event='HOST_OOM_PREVENTED', job=j['name'], **j['oom'])), flush=True)
+
+    def detect_capabilities(self):
+        caps = []
+        def ok(cmd, timeout=10):
+            try:
+                return subprocess.run(cmd, capture_output=True, timeout=timeout, cwd='/').returncode == 0
+            except (OSError, subprocess.TimeoutExpired):
+                return False
+        # 11-23（sm：作业在 gpu-node-b/Colab 上 rc=127 缺 bwrap，但它们报告了 sandbox_bwrap——因为 unshare 也算）：
+        # 拆开上报，脚本点名要 bwrap 的作业可以 `# requires_cap=bwrap` 精确定位；sandbox_bwrap 保留（有任一种即算）。
+        has_bwrap = bool(shutil.which('bwrap')) and ok(['bwrap', '--ro-bind', '/', '/', '--dev', '/dev', '--unshare-all', '--die-with-parent', 'true'])
+        has_unshare = bool(shutil.which('unshare')) and ok(['unshare', '-Ur', 'true'])
+        if has_bwrap:
+            caps.append('bwrap')
+        if has_unshare:
+            caps.append('unshare')
+        if has_bwrap or has_unshare:
+            caps.append('sandbox_bwrap')
+        py = (self.cfg.get('env') or {}).get('XP_PY')
+        if py and os.access(py, os.X_OK) and ok([py, '-c', 'import importlib.util,sys;sys.exit(0 if importlib.util.find_spec("vllm") else 1)'], 30):
+            caps.append('vllm')
+        self.caps = caps + [c for c in self.cfg.get('caps') or [] if c not in caps]     # 配置声明的能力（如 Colab 主机的 colab）
+
+    # ------------------------------------------------------------ 与 hub 同步
+    def heartbeat(self):
+        self.seq += 1
+        running = {}
+        for aid, j in self.jobs.items():
+            running[aid] = dict(pid=j.get('pid'), t0=j.get('t0'), busy=j.get('busy'), vram_gib=j.get('vram_gib'), pss_gib=j.get('pss_gib'),
+                                ckpt_ts=j.get('ckpt_ts'), receipt=self.receipt(j), progress_age_s=j.get('progress_age_s'),
+                                cpu_now=j.get('cpu_cores'))       # 11-21：此刻实际用核（hub 的 CPU 借出/恢复用）
+        for aid in self.waiting:
+            running[aid] = dict(pid=None, waiting='stage')
+        c = self.cfg
+        return dict(seq=self.seq, pool=c.get('pool', 'pool:' + self.host), cpu=self.cpu_cap(), ram_gib=c.get('ram_gib', 0),
+                    paused=self.paused(), caps=self.caps, cards=self.cards(), running=running, agent_sha=self.sha,
+                    acquire_cost=c.get('acquire_cost', 0), boot_s=c.get('boot_s', 0), quota_group=c.get('quota_group', ''),
+                    release_idle_s=c.get('release_idle_s', 600), mem=getattr(self, 'memrow', None), shared_pools=c.get('shared_pools', []),
+                    cpu_phys=(getattr(self, 'cpu_view', (None, None))[1] or os.cpu_count() or 0),
+                    load1m=getattr(self, 'host_load1m', None))
+
+    def cpu_cap(self):
+        """CPU 记账上限。用户 11-18 02:2x：“CPU 应该都能提到满……CPU 100% 占用也没任何问题”。
+        cpu_auto（共享机）：我们已声明/实测的核数 + 机器此刻空着的核数（总核数 − 1 分钟负载 − 余量），
+        别人不用的 CPU 全拿来用，别人负载上来时自动让出；cfg 的 cpu 是保底，cpu_max 是封顶。
+        11-21 用户批准 CPU 过载软刹车：整机 1 分钟负载 ≥ cpu_overload_mult×物理核（缺省 1.35，如 vol 128 核负载 ≥173）时，
+        把记账上限收紧到本机在跑作业的当前用核，防止新作业继续往已雪崩的机器上堆，自然分流到空闲机器。"""
+        c = self.cfg
+        base = float(c.get('cpu', os.cpu_count() or 1))
+        ours = sum(max(float(j.get('cpu') or 1), float(j.get('cpu_cores') or 0)) for j in self.jobs.values())
+        cap = base
+        if c.get('cpu_auto'):
+            try:
+                total = float(os.cpu_count() or 1)
+                free = total - os.getloadavg()[0] - float(c.get('cpu_margin', 4))
+                cap = round(max(base, min(float(c.get('cpu_max', total)), ours + max(0.0, free))), 1)
+            except OSError:
+                cap = base
+        load1m = getattr(self, 'host_load1m', None)
+        mult = float(c.get('cpu_overload_mult', 1.35))
+        phys = float((getattr(self, 'cpu_view', (None, None)) or (None, None))[1] or os.cpu_count() or 0)
+        if load1m is not None and phys > 0 and mult > 0 and load1m >= phys * mult:
+            floor = float(c.get('cpu_overload_floor', 1.0))
+            cap = round(min(cap, max(floor, ours)), 1)
+        return cap
+
+    def sync(self, wait):
+        with self.lock:
+            events, acks, hb = list(self.outbox), sorted(self.acks), self.heartbeat()
+        try:
+            resp = self.client.call('POST', '/v1/poll', dict(host=self.host, hb=hb, events=events, acks=acks, wait=wait), timeout=wait + 20)
+        except Exception:  # noqa: BLE001 — 断线：作业照跑，结果留在本地 outbox
+            self.connected = False
+            return False
+        self.connected = True
+        with self.lock:
+            sent = {e['eid'] for e in events}
+            self.outbox = [e for e in self.outbox if e['eid'] not in sent]
+            _write_json(self.path('outbox.json'), self.outbox)
+            self.acks -= set(acks)
+            for cmd in resp.get('cmds', []):
+                if cmd['id'] not in self.handled:
+                    self.handled.add(cmd['id'])
+                    try:
+                        self.handle(cmd)
+                    except Exception as e:  # noqa: BLE001
+                        print(json.dumps(dict(event='cmd_error', cmd=cmd.get('cmd'), error=repr(e)[:300])), flush=True)
+                self.acks.add(cmd['id'])
+        if resp.get('agent_sha') and resp['agent_sha'] != self.sha and self.cfg.get('auto_update', True):
+            self.self_update(resp['agent_sha'])
+        return True
+
+    def handle(self, c):
+        kind = c['cmd']
+        if kind == 'run':
+            if c['attempt'] in self.jobs or c['attempt'] in self.waiting:
+                return
+            if self.cfg.get('slot_mode') == 'reserve' and c.get('gpu') is not None and self.cfg.get('gpus_file'):
+                booked = {str(k) for k in (_read_json(self.cfg['gpus_file'], {}) or {})}
+                if str(c['gpu']) not in booked:      # 2026-11-18 红线：没预约到的卡一律不启动
+                    self.emit('exit', attempt=c['attempt'], rc=None, reason=f"lost: gpu {c['gpu']} not booked on this host")
+                    return
+            if c.get('code_sha') and not c.get('_code_ready') and not os.path.exists(self.path('code', c['code_sha'] + '.applied')):
+                # 11-20 22:5x：快照下载挪到后台线程（原来在 sync() 里同步拉，慢链路上最长卡住心跳 120 s，加重试后更久）；
+                # 期间作业挂在 waiting（心跳照报 waiting），下载完再走一遍本函数的其余检查
+                key = 'code:' + c['code_sha']
+                self.stages.setdefault(key, 'pending')
+                self.waiting[c['attempt']] = dict(c, wait_stage=[key])
+                threading.Thread(target=self._prep_code, args=(c,), daemon=True).start()
+                return
+            miss = [f for f in c.get('needs_files') or [] if not os.path.exists(os.path.join(self.work, f))]
+            if miss:      # 2026-11-18：声明的代码/输入文件本机没有 → 退回 hub 改派别的机器（不算失败、不耗重试）
+                self.acks.add(c['id']) if c.get('id') else None
+                self.emit('exit', attempt=c['attempt'], rc=None, reason='lost: needs_files missing on host: ' + ','.join(miss[:3]))
+                return
+            if c.get('env'):      # 11-20 # env=<tag>：XP_PY 用该环境；本机没有就退回 hub 改派（绝不回落主机默认 XP_PY）
+                py = self.env_python(c)
+                if not py:
+                    self.acks.add(c['id']) if c.get('id') else None
+                    self.emit('exit', attempt=c['attempt'], rc=None, reason=f"lost: env {c['env']} missing on host")
+                    return
+                c['xp_py'] = py
+            if any(self.stages.get(a) != 'ok' for a in c.get('wait_stage') or []):
+                self.waiting[c['attempt']] = c
+            else:
+                self.launch(c)
+        elif kind in ('kill', 'drain'):
+            j = self.jobs.get(c['attempt'])
+            if j is None:
+                if self.waiting.pop(c['attempt'], None):
+                    self.emit('exit', attempt=c['attempt'], rc=None, reason='killed before start')
+                return
+            if kind == 'drain':
+                j['draining'] = True
+                ev = j.get('_drain')
+                if ev:
+                    ev.set()
+            elif not j.get('term_at'):
+                j.update(term_at=time.time(), stop_reason=c.get('reason', 'killed'))
+                try:
+                    os.killpg(j['pid'], signal.SIGTERM)
+                except (ProcessLookupError, TypeError):
+                    pass
+            self.save_job(j)
+        elif kind == 'stage':
+            self.stages[c['artifact']] = 'running'
+            threading.Thread(target=self.stage, args=(c,), daemon=True).start()
+        elif kind in ('acquire', 'release'):
+            cmd = self.cfg.get(kind + '_cmd')
+            if cmd:
+                threading.Thread(target=lambda: self.emit('acquired' if kind == 'acquire' else 'released', index=c['index'],
+                                 ok=subprocess.run(cmd.format(index=c['index']), shell=True, capture_output=True).returncode == 0),
+                                 daemon=True).start()
+
+    def env_python(self, c):
+        """环境解释器：hub 给的副本目录（可含 $XP_DATA）/bin/python，否则 $XP_DATA/<tag>/bin/python；都不存在返回 ''。"""
+        data = (self.cfg.get('env') or {}).get('XP_DATA') or self.path('data')
+        cands = []
+        if c.get('env_path'):
+            cands.append(os.path.join(c['env_path'].replace('${XP_DATA}', data).replace('$XP_DATA', data), 'bin', 'python'))
+        cands.append(os.path.join(data, c['env'], 'bin', 'python'))
+        return next((x for x in cands if os.path.isfile(x) and os.access(x, os.X_OK)), '')
+
+    def stage(self, c):
+        """传输由目标机执行：rsync 限速（远端 src=host:path）或本地复制，逐文件 sha256 核对后登记。"""
+        aid = c['artifact']
+        dst = os.path.join(os.path.expandvars(self.job_env({'name': 'stage', 'cpu': 1, 'gpu_gib': 0}).get('XP_DATA') or self.path('data')), aid)
+        src, err = c['src'], ''
+        try:
+            if ':' in src.split('/')[0]:
+                r = subprocess.run(['rsync', '-a', f'--bwlimit={c.get("bwlimit_kbps", 8000)}', src.rstrip('/') + ('/' if not src.endswith(('.gz', '.tar')) else ''), dst],
+                                   capture_output=True, text=True)
+                err = r.stderr[-300:] if r.returncode else ''
+            elif os.path.isdir(src):
+                shutil.copytree(src, dst, dirs_exist_ok=True)
+            else:
+                os.makedirs(os.path.dirname(dst), exist_ok=True)
+                shutil.copy2(src, dst)
+            if not err and c.get('sha256') and tree_sha256(dst) != c['sha256']:
+                err = 'sha256 mismatch after transfer'
+        except OSError as e:
+            err = repr(e)[:300]
+        with self.lock:
+            self.stages[aid] = 'failed' if err else 'ok'
+        self.emit('staged', artifact=aid, ok=not err, path=dst, error=err)
+
+    def runtime_dir(self):
+        # 2026-11-18：移植 v3 的 torch 启动钩子（按申请量 set_per_process_memory_fraction、限线程、采显存），拼卡时防互相挤爆
+        d = self.path('runtime')
+        os.makedirs(d, exist_ok=True)
+        p = os.path.join(d, 'sitecustomize.py')
+        if not os.path.exists(p) or open(p).read() != TORCH_STARTUP:
+            with open(p + '.tmp', 'w') as f:
+                f.write(TORCH_STARTUP)
+            os.replace(p + '.tmp', p)
+        return d
+
+    def cpu_grant(self, c):
+        """弹性核数（用户 11-18 22:0x：“申请任务时不要这么保守，现在都是几个核，太少了”）。
+        作业声明的 --cpu 是下限；启动时机器空着的核（按实测忙闲，容器按配额核数）分一半给它，封顶 cpu_burst_max（缺省 16）。
+        近 2 分钟刚加给别的作业、还没跑起来的核先扣掉，免得一批作业同时启动都按同一份空闲抢。cfg cpu_burst=false 关闭。
+        11-21 用户批准两道防雪崩上限：① 1 分钟负载 ≥ cpu_burst_load_max×物理核（缺省 0.75）时熔断弹性加核；
+        ② 同卡叠放 k>1 个 GPU 作业时，弹性核封顶按 物理核/卡数/k 均分（如 vol 128 核 8 卡叠 3 个 → 每作业弹性上限 5 核，不再各给 16 核）。"""
+        cfg, declared = self.cfg, float(c.get('cpu', 1) or 1)
+        gpu = (c.get('gpu_gib') or 0) > 0 and c.get('gpu') is not None
+        if gpu:                                       # 11-19 用户钉死：每个 GPU 作业最少 4 核，平时 8 核
+            declared = max(declared, float(cfg.get('gpu_cpu_min', 4)))
+        if c.get('cpu_calibrated') or not cfg.get('cpu_burst', True) or cfg.get('exec_wrapper'):
+            return declared                           # 2026-11-23：hub 已按同族实测下调 CPU 的作业不再弹性拉回 16 核与 16 线程
+        busy, cores = getattr(self, 'cpu_view', (None, None))
+        if busy is None or not cores:
+            return declared
+        load1m = getattr(self, 'host_load1m', None)
+        load_max = float(cfg.get('cpu_burst_load_max', 0.75))
+        now = time.time()
+        with self.lock:
+            recent = sum(j.get('cpu_extra', 0) for j in self.jobs.values() if now - j.get('t0', 0) < 120)
+            same_card = (1 + sum(1 for j in self.jobs.values() if j.get('gpu') is not None and str(j['gpu']) == str(c['gpu']))) if gpu else 1
+        if load1m is not None and load_max > 0 and load1m >= cores * load_max:
+            free = 0.0
+        else:
+            free_busy = cores * (1 - busy / 100.0)
+            free_load = (cores - load1m) if load1m is not None else free_busy
+            free = min(free_busy, free_load) - float(cfg.get('cpu_margin', 4)) - recent
+        burst_max = float(cfg.get('cpu_burst_max', 16))
+        ngpus = len(getattr(self, 'gpus', None) or {})
+        if gpu and same_card > 1 and ngpus > 0:
+            card_share = max(float(cfg.get('gpu_cpu_min', 4)), float(int(cores / ngpus / same_card)))
+            burst_max = min(burst_max, card_share)
+        cap = max(declared, burst_max)
+        want = max(free * 0.5, min(float(cfg.get('gpu_cpu_normal', 8)), free)) if gpu else free * 0.5
+        return float(int(min(cap, max(declared, want))))
+
+    def job_environment(self, c):
+        cfg, gib = self.cfg, c.get('gpu_gib', 0)
+        cpu = c['cpu_granted'] = self.cpu_grant(c)
+        env = dict(os.environ, **cfg.get('env', {}))
+        env.update(cfg.get('env_by_line', {}).get(c.get('line', ''), {}))
+        total = self.gpus.get(str(c.get('gpu')), {}).get('total_gib', cfg.get('gpu_total_gib', 24.0))
+        cpu_s = str(int(cpu) if float(cpu).is_integer() else cpu)
+        env.update(XP_MACHINE=cfg.get('job_machine', self.host), XP_WORK=self.work, XP_JOB=c['name'], XP_CPU=cpu_s, XP_CPU_DECLARED=str(c.get('cpu', 1)), XP_GPU_GIB=str(gib),
+                   XP_GPU_FRACTION=f'{gib / total:.4f}', SM_GPU_FRACTION=f'{gib / total:.4f}', WIN_GPU_GIB=str(gib),
+                   CUDA_VISIBLE_DEVICES=str(c['gpu']) if c.get('gpu') is not None else '',
+                   JOB_PROGRESS=self.path('progress', c['name'] + '.json'), XP_PEAK_FILE=self.path('peaks', c['name'] + '.peak.json'),
+                   XP_MEMORY_DIR=self.path('memory', c['name']), XK_CHECKPOINT_FILE=self.path('checkpoints', c['name'] + '.json'),
+                   XK_TASK=c.get('task', c['name']), XK_ATTEMPT=c.get('attempt', ''))
+        # 2026-11-23：补齐 OpenBLAS/BLIS/NumExpr/Tokenizer 全家桶线程上限与被动等待，彻底消除多 worker BLAS/libgomp 线程雪崩
+        for k in ('OMP_NUM_THREADS', 'MKL_NUM_THREADS', 'TORCH_NUM_THREADS',
+                  'OPENBLAS_NUM_THREADS', 'BLIS_NUM_THREADS', 'NUMEXPR_NUM_THREADS', 'VECLIB_MAXIMUM_THREADS'):
+            env.setdefault(k, cpu_s)
+        env.setdefault('OMP_WAIT_POLICY', 'PASSIVE')
+        env.setdefault('TOKENIZERS_PARALLELISM', 'false')
+        env.update(XP_ALLOC_GIB=str(gib), XP_ATTEMPT_ID=c.get('attempt', ''),
+                   XP_CARD_TIER=self.gpus.get(str(c.get('gpu')), {}).get('tier', ''))      # v3 契约补齐（r196 作业依赖 XP_ALLOC_GIB）
+        if c.get('xp_py'):                    # 11-20 # env=<tag>
+            env['XP_PY'] = c['xp_py']
+            # 11-21：环境的 bin/ 放到 PATH 最前（不解析软链接：bin/python 常指向共享解释器）。否则环境里的命令行工具
+            # （ninja、nvcc 包装等）子进程找不到——exp-batch 在 h200 上 flashinfer JIT 报 FileNotFoundError: 'ninja'。
+            b = os.path.dirname(c['xp_py'])
+            env['PATH'] = b + os.pathsep + env.get('PATH', '') if env.get('PATH') else b
+            env['VIRTUAL_ENV'] = os.path.dirname(b)
+        rt = self.runtime_dir()
+        pp = [rt] + ([env['PYTHONPATH']] if env.get('PYTHONPATH') else [])
+        if self.work and self.work not in pp:
+            pp.append(self.work)              # 2026-11-23：兜底让 tools.perf_kit 在所有机器可直接 import
+        env['PYTHONPATH'] = os.pathsep.join(pp)
+        return env
+    job_env = job_environment
+
+    def launch(self, c):
+        aid, now = c['attempt'], time.time()
+        sp = self.path('scripts', aid + '.sh')
+        with open(sp, 'w') as f:
+            f.write(c['script'])
+        env = self.job_environment(c)
+        if self.cfg.get('exec_wrapper'):
+            # 远程执行主机（Colab）：本机只跑一个驱动进程，由它把脚本和声明的输入送到远端执行并取回产物
+            if c.get('array'):
+                self.emit('exit', attempt=aid, rc=2, reason='array tasks are not supported on remote-exec host')
+                return
+            env['XK_NEEDS_FILES'] = json.dumps(sorted(set(c.get('needs_files') or []) | set(c.get('code') or [])))
+            env['XK_DRIVE_INPUTS'] = ','.join(c.get('drive_inputs') or [])
+            env['XK_EST_S'] = str(c.get('est_s') or '')
+            shim = self.path('scripts', aid + '.wrap.sh')
+            with open(shim, 'w') as f:
+                f.write('exec ' + ' '.join(shlex.quote(str(x)) for x in self.cfg['exec_wrapper']) + ' ' + shlex.quote(sp) + '\n')
+            sp = shim
+        j = dict(attempt=aid, task=c['task'], name=c['name'], t0=now, gpu=c.get('gpu'), gpu_gib=c.get('gpu_gib', 0), cpu=c.get('cpu', 1),
+                 line=c.get('line', ''), array=c.get('array', False), proto=c.get('item_proto', 'env'), resumable=c.get('resumable'),
+                 filler=c.get('filler'), checkpoint_files=c.get('checkpoint_files') or [], script=sp, rcpt={},
+                 cpu_granted=c.get('cpu_granted'), cpu_extra=max(0.0, float(c.get('cpu_granted') or 0) - float(c.get('cpu', 1) or 1)))
+        self.jobs[aid] = j
+        if j['array']:
+            j['_drain'] = threading.Event()
+            threading.Thread(target=self.worker, args=(j, env), daemon=True).start()
+            while 'pid' not in j and not j.get('ended'):
+                time.sleep(0.005)
+        else:
+            rcf = self.path('running', aid + '.rc')
+            with open(self.path('logs', c['name'] + '.log'), 'ab') as log:
+                p = subprocess.Popen(self.nice_prefix(j) + ['bash', '-c', WRAP, sp, rcf], cwd=self.work, env=env, stdin=subprocess.DEVNULL,
+                                     stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+            self.procs[aid], j['pid'], j['rcf'] = p, p.pid, rcf
+            self.watch_exit(p)
+        self.save_job(j)
+        self.emit('started', attempt=aid, pid=j.get('pid'), ts=now)
+
+    def watch_exit(self, p):
+        """实时上报：单作业进程一退出就叫醒 monitor（reap 照旧在 monitor 里做，这里只等待、不改状态）。
+        每个在跑作业多一个阻塞在 wait() 上的轻量线程，不占 CPU。"""
+        def w():
+            try:
+                p.wait()
+            except Exception:  # noqa: BLE001 — 等待失败就退回按 sample_s 轮询
+                pass
+            self.wake.set()
+        threading.Thread(target=w, daemon=True).start()
+
+    # ------------------------------------------------------------ TaskArray Worker：常驻进程逐片拉取
+    def lease(self, j):
+        while not j.get('draining') and not j.get('term_at'):
+            try:
+                r = self.client.call('GET', f"/v1/items/{j['task']}?worker={j['attempt']}", timeout=15)
+                return r.get('item')
+            except Exception:  # noqa: BLE001 — 断线时不领新片，等重连
+                time.sleep(1.0)
+        return None
+
+    def report_item(self, j, i, rc, elapsed):
+        try:
+            self.client.call('POST', f"/v1/items/{j['task']}/{i}", dict(worker=j['attempt'], rc=rc, elapsed=elapsed), timeout=15)
+        except Exception:  # noqa: BLE001
+            self.emit('item', task=j['task'], i=i, worker=j['attempt'], rc=rc, elapsed=elapsed)
+
+    def worker(self, j, env):
+        """stdin 行协议：写入片号一行，作业处理完向 $XK_ACK_FD 写 "<片号> <rc>"，片间进程不退出。
+        env 协议（旧脚本）：每片以 XK_ITEM=<片号> 起一次脚本。"""
+        log = open(self.path('logs', j['name'] + '.log'), 'ab')
+        rc = 0
+        try:
+            if j['proto'] == 'stdin':
+                r_fd, w_fd = os.pipe()
+                env = dict(env, XK_ACK_FD=str(w_fd), XK_ITEM_PROTO='stdin')
+                p = subprocess.Popen(self.nice_prefix(j) + ['bash', '-c', WRAP_ARRAY, j['script']], cwd=self.work, env=env, stdin=subprocess.PIPE,
+                                     stdout=log, stderr=subprocess.STDOUT, start_new_session=True, pass_fds=(w_fd,), text=True)
+                os.close(w_fd)
+                acks = os.fdopen(r_fd)
+                self.procs[j['attempt']], j['pid'] = p, p.pid
+                while p.poll() is None:
+                    i = self.lease(j)
+                    if i is None:
+                        break
+                    t0 = j['item_t0'] = time.time()
+                    try:
+                        p.stdin.write(f'{i}\n')
+                        p.stdin.flush()
+                    except (BrokenPipeError, OSError):
+                        self.report_item(j, i, -1, 0)
+                        break
+                    line = acks.readline().split()
+                    if not line:
+                        self.report_item(j, i, -1, time.time() - t0)
+                        break
+                    self.report_item(j, i, int(line[1]) if len(line) > 1 else 0, time.time() - t0)
+                try:
+                    p.stdin.close()
+                except OSError:
+                    pass
+                rc = p.wait()
+                acks.close()
+            else:
+                j['pid'] = None
+                while True:
+                    i = self.lease(j)
+                    if i is None:
+                        break
+                    t0 = j['item_t0'] = time.time()
+                    p = subprocess.Popen(self.nice_prefix(j) + ['bash', '-c', WRAP_ARRAY, j['script']], cwd=self.work, env=dict(env, XK_ITEM=str(i)),
+                                         stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+                    self.procs[j['attempt']], j['pid'] = p, p.pid
+                    rc_i = p.wait()
+                    self.report_item(j, i, rc_i, time.time() - t0)
+                    if j.get('term_at'):
+                        break
+        finally:
+            log.close()
+            with self.lock:
+                j['ended'] = True
+                self.finish(j, rc, 'drained' if j.get('draining') else '')
+
+    def gpu_oom_line(self, j, nbytes=65536):
+        """11-20 #3：作业非 0 退出时扫日志末尾，认出 GPU 显存不足（CUDA OOM / vLLM KV 放不下）返回那一行，否则 ''。"""
+        try:
+            with open(self.path('logs', j['name'] + '.log'), 'rb') as f:
+                f.seek(0, 2); f.seek(max(0, f.tell() - nbytes))
+                tail = f.read().decode(errors='replace')
+        except (OSError, KeyError):
+            return ''
+        for ln in reversed(tail.splitlines()):
+            if GPU_OOM_RE.search(ln):
+                return ln.strip()[:160]
+        return ''
+
+    def import_err_line(self, j, nbytes=65536, last=40):
+        """11-20：作业非 0 退出时，日志末尾 last 行内有 ModuleNotFoundError/ImportError 异常行就返回它，否则 ''。"""
+        try:
+            with open(self.path('logs', j['name'] + '.log'), 'rb') as f:
+                f.seek(0, 2); f.seek(max(0, f.tell() - nbytes))
+                tail = f.read().decode(errors='replace')
+        except (OSError, KeyError):
+            return ''
+        for ln in reversed([x for x in tail.splitlines() if x.strip()][-last:]):
+            if IMPORT_ERR_RE.search(ln):
+                return ln.strip()[:160]
+        return ''
+
+    def finish(self, j, rc, reason=''):
+        aid = j['attempt']
+        if rc not in (0, None) and not reason and not j.get('oom') and not j.get('term_at'):
+            ln = self.gpu_oom_line(j)
+            if ln:
+                reason = 'GPU_OOM: ' + ln
+            else:
+                ln = self.import_err_line(j)
+                if ln:
+                    reason = 'IMPORT_ERR: ' + ln
+        if j.get('oom'):
+            reason = 'HOST_OOM_PREVENTED'
+        elif j.get('term_at'):
+            reason = j.get('stop_reason', 'killed')
+        elif rc == 75 and self.cfg.get('exec_wrapper'):
+            # 远端执行主机（Colab）约定：75 = 远端会话不可用（VM 死了/连不上），不是作业失败：报 lost，不扣重试、不排除该主机（11-19）
+            rc, reason = None, 'lost: remote session unavailable'
+        self.emit('exit', attempt=aid, rc=rc, reason=reason, receipt=self.receipt(j, final=True), **({'oom': j['oom']} if j.get('oom') else {}))
+        self.reap_strays({aid})
+        self.jobs.pop(aid, None)
+        self.procs.pop(aid, None)
+        for p in (self.path('running', aid + '.json'), self.path('running', aid + '.rc')):
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+
+    def reap_strays(self, aids=None, min_age=0.0):
+        """杀掉脱离作业进程组的残留进程（XK_ATTEMPT 属于 aids；aids=None 时 = 不属于本 agent 在管/待启动的任何尝试）。"""
+        if self.cfg.get('exec_wrapper') or self.cfg.get('reap_strays') is False:
+            return []
+        live = set(self.jobs) | set(self.waiting)
+        owner = self.path('checkpoints') + os.sep
+        hits = {p: a for p, (a, age) in attempt_procs(owner=owner).items()
+                if (a in aids if aids is not None else a not in live) and age >= min_age}
+        if hits:
+            threading.Thread(target=kill_strays, args=(sorted(hits),), daemon=True).start()
+            for a in sorted(set(hits.values())):
+                pids = sorted(p for p, x in hits.items() if x == a)
+                self.emit('strays', attempt=a, pids=pids[:20], n=len(pids))
+                print(json.dumps(dict(ts=time.time(), event='STRAYS_KILLED', attempt=a, pids=pids[:20])), flush=True)
+        return sorted(hits)
+
+    def reap(self):
+        for aid, j in list(self.jobs.items()):
+            if j.get('array'):
+                continue
+            p = self.procs.get(aid)
+            if p is not None:
+                if p.poll() is None:
+                    continue
+            else:
+                try:
+                    os.kill(j['pid'], 0)
+                    try:
+                        if os.waitpid(j['pid'], os.WNOHANG)[0] == 0:
+                            continue
+                    except ChildProcessError:
+                        if not os.path.exists(j['rcf']) or group_alive(j['pid']):
+                            continue
+                except ProcessLookupError:
+                    pass
+            if j.get('term_at') and group_alive(j['pid']):
+                continue                 # 包装进程退出了，组里的子进程还在收尾
+            try:
+                rc = int(open(j['rcf']).read().strip())
+            except (OSError, ValueError):
+                rc = -signal.SIGKILL if j.get('kill_at') else -1
+            self.finish(j, rc)
+        for aid, c in list(self.waiting.items()):
+            states = [self.stages.get(a) for a in c.get('wait_stage') or []]
+            if 'failed' in states:
+                del self.waiting[aid]
+                self.emit('exit', attempt=aid, rc=-1, reason='stage failed: ' + ','.join(c['wait_stage']))
+            elif all(s == 'ok' for s in states):
+                del self.waiting[aid]
+                self.launch(c)
+
+    # ------------------------------------------------------------ 遥测（面板唯一数据源，2026-11-18 用户：面板与调度同源）
+    def _cpu_sample(self):
+        """(累计忙时 s, 累计总时 s, 核数)：容器有 cgroup 配额时按配额核数算（4v：192 逻辑核里只有 64 核配额）。"""
+        quota = None
+        try:
+            q, per = open('/sys/fs/cgroup/cpu.max').read().split()[:2]
+            quota = None if q == 'max' else int(q) / int(per)
+        except (OSError, ValueError):
+            pass
+        if quota:
+            us = next(int(l.split()[1]) for l in open('/sys/fs/cgroup/cpu.stat') if l.startswith('usage_usec'))
+            return us / 1e6, time.time() * quota, quota
+        if not os.path.exists('/proc/stat'):      # macOS（单测在笔记本上跑）：没有 /proc，CPU 忙时记 0，不让整轮遥测失败
+            return 0.0, time.time() * (os.cpu_count() or 1), float(os.cpu_count() or 1)
+        v = list(map(int, open('/proc/stat').readline().split()[1:]))
+        hz = os.sysconf('SC_CLK_TCK')
+        return (sum(v) - v[3] - v[4]) / hz, sum(v) / hz, float(os.cpu_count() or 1)
+
+    def _gpu_basic(self):
+        src = self.cfg.get('gpu_source', '')
+        if not src and self.cfg.get('telemetry_statusfile'):
+            st = _read_json(self.cfg['telemetry_statusfile'], {}) or {}
+            rows = st.get('gpus') or {}
+            age = time.time() - float(st.get('ts') or 0)
+            if rows and age <= 300:
+                return [dict(i=str(k), used=float(v.get('mem_used_mib', 0)),
+                             total=float(v.get('mem_total_mib') or self.gpus.get(str(k), {}).get('total_gib', 24) * 1024),
+                             util=float(v.get('util_pct', 0)), temp=float(v.get('temp_c', 0)), name=v.get('name', 'GPU'),
+                             stale=age > 180 or not st.get('ok', True))
+                        for k, v in rows.items() if isinstance(v, dict)], {}
+            return [], {}
+        if src.startswith('statusfile:'):
+            st = json.load(open(src.split(':', 1)[1]))
+            rows = st.get('gpus') or {next(iter(self.gpus), '0'): st}
+            age = time.time() - st.get('ts', 0)
+            return [dict(i=str(k), used=float(v['mem_used_mib']), total=float(v.get('mem_total_mib') or self.gpus.get(str(k), {}).get('total_gib', 24) * 1024),
+                         util=float(v['util_pct']), temp=float(v.get('temp_c', 0)), name=v.get('name', 'GPU'), stale=age > 180 or not st.get('ok', True))
+                    for k, v in rows.items()], {}
+        if not src.startswith('nvidia-smi:'):
+            return [], {}
+        exe = src.split(':', 1)[1]
+        out = subprocess.run([exe, '--query-gpu=index,memory.used,memory.total,utilization.gpu,temperature.gpu,name,uuid',
+                              '--format=csv,noheader,nounits'], capture_output=True, text=True, timeout=5).stdout   # vol 偶发卡 20 s：短超时，少断一段
+        rows, uu = [], {}
+        for line in out.strip().splitlines():
+            f = [x.strip() for x in line.split(',')]
+            if len(f) < 7 or not f[1].replace('.', '').isdigit():
+                continue
+            rows.append(dict(i=f[0], used=float(f[1]), total=float(f[2]), util=float(f[3]) if f[3].replace('.', '').isdigit() else None,
+                             temp=float(f[4]) if f[4].replace('.', '').isdigit() else None, name=f[5]))
+            uu[f[6]] = f[0]
+        return rows, uu
+
+    def _gproc(self, uu):
+        """每卡我们/他人显存。容器（device_pids_foreign）看到的是宿主 PID，无法按进程归属：exact=False，由 hub 侧按作业记账。"""
+        exe = self.cfg.get('gpu_source', '').split(':', 1)[1] if self.cfg.get('gpu_source', '').startswith('nvidia-smi:') else None
+        if not exe or self.cfg.get('device_pids_foreign'):
+            return {}
+        out = subprocess.run([exe, '--query-compute-apps=gpu_uuid,pid,used_memory', '--format=csv,noheader,nounits'],
+                             capture_output=True, text=True, timeout=30).stdout
+        me, mine_pg = os.getuid(), {j.get('pid') for j in self.jobs.values()}
+        res = {i: dict(own_mib=0.0, other_mib=0.0, own_n=0, other_n=0, exact=True, other_procs=[], jobs_mib={}) for i in uu.values()}
+        import pwd
+        for line in out.strip().splitlines():
+            try:
+                gu, pid, mib = [x.strip() for x in line.split(',')][:3]
+                pid, mib = int(pid), float(mib)
+            except ValueError:
+                continue
+            g = res.get(uu.get(gu))
+            if g is None:
+                continue
+            try:
+                uid = os.stat(f'/proc/{pid}').st_uid
+            except OSError:
+                uid = None
+            try:
+                pg = job_group(pid, mine_pg)
+            except OSError:
+                pg = None
+            if uid == me or pg in mine_pg:
+                g['own_mib'] += mib
+                g['own_n'] += 1
+                if pg in mine_pg:
+                    name = next((j['name'] for j in self.jobs.values() if j.get('pid') == pg), None)
+                    if name:
+                        g['jobs_mib'][name] = g['jobs_mib'].get(name, 0.0) + mib
+            else:
+                g['other_mib'] += mib
+                g['other_n'] += 1
+                if len(g['other_procs']) < 8:
+                    try:
+                        user = pwd.getpwuid(uid).pw_name if uid is not None else '?'
+                    except KeyError:
+                        user = f'uid{uid}'
+                    try:
+                        comm = open(f'/proc/{pid}/comm').read().strip()
+                    except OSError:
+                        comm = '?'
+                    g['other_procs'].append(dict(user=user, pid=pid, mib=mib, comm=comm))
+        return res
+
+    def telemetry_loop(self):
+        period, gp_every = float(self.cfg.get('tele_s', 1)), float(self.cfg.get('gproc_s', 10))
+        prev, fails = None, 0
+        gpx = dict(uu={}, gp={}, ts=0.0)
+
+        def gproc_loop():       # 逐进程归属扫描在大机器上可能要几秒到十几秒：单独线程，不拖慢每秒采样
+            while True:
+                t1 = time.time()
+                try:
+                    if gpx['uu']:
+                        gpx['gp'], gpx['ts'] = self._gproc(dict(gpx['uu'])), t1
+                except Exception:  # noqa: BLE001
+                    pass
+                time.sleep(max(1.0, gp_every - (time.time() - t1)))
+        threading.Thread(target=gproc_loop, daemon=True).start()
+        # 采样与发送分开（2026-11-18）：vol/4v 到 hub 的反向隧道会周期性卡约 10 s，原来 POST 堵住整个循环，
+        # 这几秒的采样直接丢失。现在每秒照常采样，发送线程只发最新一份，并附近 30 s 的精简样本（recent），
+        # 记录器据此补写卡住期间的读数。
+        recent, box, ev = [], dict(body=None), threading.Event()
+
+        def sender():
+            sfails = 0
+            while True:
+                ev.wait(5)
+                ev.clear()
+                body = box['body']
+                if body is None:
+                    continue
+                try:
+                    self.client.call('POST', '/v1/telemetry', body, timeout=10)
+                    sfails = 0
+                except Exception as e:  # noqa: BLE001 — 遥测失败不影响调度与作业
+                    sfails += 1
+                    if sfails in (1, 10) or sfails % 300 == 0:
+                        print(json.dumps(dict(event='telemetry_error', error=repr(e)[:200], fails=sfails)), flush=True)
+                    time.sleep(min(30.0, period * sfails) if sfails >= 5 else 0)
+        threading.Thread(target=sender, daemon=True).start()
+        while True:
+            t0 = time.time()
+            try:
+                gpus, uu = self._gpu_basic()
+                if uu:
+                    gpx['uu'] = uu
+                gp, gp_ts = gpx['gp'], gpx['ts']
+                cur = self._cpu_sample()
+                busy = None
+                if prev and cur[1] > prev[1]:
+                    busy = round(100 * min(1.0, max(0.0, (cur[0] - prev[0]) / (cur[1] - prev[1]))), 1)
+                    self.cpu_view = (busy, cur[2])
+                try:
+                    self.host_load1m = round(os.getloadavg()[0], 2)
+                except OSError:
+                    self.host_load1m = None
+                prev = cur
+                avail, total = effective_available_gib()
+                disks = []
+                for d in [self.cfg.get('disk_path')] + list(self.cfg.get('disk_paths') or []):
+                    if d:
+                        try:
+                            u = shutil.disk_usage(d)
+                            disks.append(dict(path=d, total_gb=u.total / 2**30, free_gb=u.free / 2**30))
+                        except OSError:
+                            pass
+                with self.lock:
+                    names = [j['name'] for j in self.jobs.values()]
+                    cbj = {j['name']: j.get('cpu_cores') for j in self.jobs.values() if j.get('cpu_cores') is not None}
+                    cgj = {j['name']: j.get('cpu_granted') or j.get('cpu') for j in self.jobs.values()}
+                prog = {}
+                for n in names:
+                    pr = _read_json(self.path('progress', n + '.json'))
+                    if isinstance(pr, dict):
+                        prog[n] = pr
+                body = dict(host=self.host, ts=t0, gpus=gpus, gproc=gp, gproc_ts=gp_ts, cpu_busy_pct=busy, cpu_cores=cur[2],
+                            nproc=os.cpu_count(), load1=os.getloadavg()[0], mem_total_gb=total, mem_avail_gb=avail, disks=disks,
+                            progress=prog, own_whole=bool(self.cfg.get('own_whole')),
+                            cpu_own_cores=getattr(self, 'own_cpu_cores', None), mem_own_gb=getattr(self, 'own_mem_gib', None),
+                            cpu_by_job=cbj, cpu_grant_by_job=cgj)
+                recent.append(dict(ts=t0, cpu=busy, g=[[g['i'], g['used'], g['util']] for g in gpus]))
+                del recent[:-30]
+                body['recent'] = list(recent)
+                box['body'] = body
+                ev.set()
+                fails = 0
+            except Exception as e:  # noqa: BLE001 — 遥测失败不影响调度与作业
+                fails += 1
+                if fails in (1, 10) or fails % 300 == 0:
+                    print(json.dumps(dict(event='telemetry_error', error=repr(e)[:200], fails=fails)), flush=True)
+            time.sleep(max(0.2, period - (time.time() - t0)) if fails < 5 else min(60, period * fails))
+
+    def monitor(self):
+        # 实时上报（2026-11-20）：两种节拍。
+        #   * 被 self.wake 叫醒（emit / 作业进程退出）：只做便宜的 reap + sync(0)，作业结束→hub 约 0.1 s；
+        #   * 每 sample_s：完整采样（nvidia-smi、PSS 扫描、内存熔断、SIGKILL 升级），与原来相同，开销不变。
+        caps_ts, last_full, period = 0.0, 0.0, float(self.cfg.get('sample_s', 5))
+        while True:
+            self.wake.clear()
+            now = time.time()
+            full = now - last_full >= period
+            try:
+                with self.lock:
+                    self.reap()
+                    if full:
+                        last_full = now
+                        self.sample(now)
+                        self.memory_protect(now)
+                        for j in self.jobs.values():
+                            if j.get('term_at') and not j.get('kill_at') and now - j['term_at'] >= 20 and j.get('pid') and group_alive(j['pid']):
+                                os.killpg(j['pid'], signal.SIGKILL)
+                                j['kill_at'] = now
+                            if not j.get('array'):
+                                self.save_job(j)
+                if full and now - getattr(self, '_strays_ts', 0) > float(self.cfg.get('strays_s', 300)):
+                    self._strays_ts = now        # 兜底：agent 重启前结束的作业留下的残留（不属于在管尝试、已活 ≥ 10 分钟）
+                    with self.lock:
+                        self.reap_strays(None, min_age=float(self.cfg.get('strays_min_age_s', 600)))
+                if full and now - caps_ts > 3600:
+                    caps_ts = now
+                    threading.Thread(target=self.detect_capabilities, daemon=True).start()
+                if self.outbox:
+                    self.sync(0)
+            except Exception as e:  # noqa: BLE001 — 采集失败不影响在跑作业
+                print(json.dumps(dict(event='monitor_error', error=repr(e)[:300])), flush=True)
+            self.wake.wait(max(0.05, period - (time.time() - last_full)))
+
+    def _prep_code(self, c):
+        err = self.sync_code(c['code_sha'])
+        with self.lock:
+            if self.waiting.pop(c['attempt'], None) is None:
+                return                                   # 等待期间已被 kill/drain
+            if err:      # 拉不到/校验不过：退回 hub 改派（不耗重试）
+                self.acks.add(c['id']) if c.get('id') else None
+                self.emit('exit', attempt=c['attempt'], rc=None, reason='lost: code snapshot ' + err)
+                return
+            self.handle(dict(c, _code_ready=True))
+
+    def sync_code(self, sha):
+        with self.lock:
+            lk = self.__dict__.setdefault('_code_locks', {}).setdefault(sha, threading.Lock())
+        with lk:                                         # 同一快照多个作业同时到：只下载一次
+            return self._sync_code(sha)
+
+    def _sync_code(self, sha):
+        """作业代码快照（2026-11-18）：从 hub 拉 <sha>.tgz（本机缓存），核 sha256 后展开到工作区——内容不同的文件才写，
+        先写临时文件再原子替换（在跑作业已打开的文件不受影响）。返回 None 或错误说明。"""
+        import io, tarfile
+        cache = self.path('code', sha + '.tgz')
+        done = self.path('code', sha + '.applied')
+        if os.path.exists(done):
+            return None
+        try:
+            if os.path.exists(cache):
+                data = open(cache, 'rb').read()
+            else:
+                # 11-20 22:5x：慢链路（gpu-cluster/h200/vol 经隧道）拉几十 MB 快照常被中途掐断（IncompleteRead/ConnectionReset/URLError），
+                # 原来一次失败就 lost 改派，vision r251 连重提 4 版；现在原地重试 4 次（5/15/45 s 退避），全失败才报错
+                data, last = None, None
+                for i, wait in enumerate((0, 5, 15, 45)):
+                    time.sleep(wait)
+                    try:
+                        data = self.client.call('GET', '/v1/code/' + sha, timeout=300, raw=True)
+                        break                                    # 完整收到（sha 不符在下面直接报，不重试）
+                    except Exception as e:  # noqa: BLE001     # 中途断开（IncompleteRead 等）才重试
+                        last = f'{type(e).__name__}: {str(e)[:120]}'
+                if data is None:
+                    return f'{last} after 4 tries'
+            if hashlib.sha256(data).hexdigest() != sha:
+                return 'sha256 mismatch'
+            os.makedirs(os.path.dirname(cache), exist_ok=True)
+            if not os.path.exists(cache):
+                with open(cache + '.tmp', 'wb') as f:
+                    f.write(data)
+                os.replace(cache + '.tmp', cache)
+            work = os.path.realpath(self.work)
+            n = 0
+            with tarfile.open(fileobj=io.BytesIO(data), mode='r:gz') as tf:
+                for m in tf.getmembers():
+                    if not m.isfile():
+                        continue
+                    norm = os.path.normpath(m.name)
+                    if os.path.isabs(m.name) or norm in ('.', '..') or norm.startswith('..' + os.sep):
+                        return 'unsafe path ' + m.name
+                    dst = os.path.join(work, norm)
+                    if os.path.islink(dst):
+                        os.unlink(dst)
+                    body = tf.extractfile(m).read()
+                    try:
+                        if open(dst, 'rb').read() == body:
+                            continue
+                    except OSError:
+                        pass
+                    os.makedirs(os.path.dirname(dst), exist_ok=True)
+                    with open(dst + '.xk-tmp', 'wb') as f:
+                        f.write(body)
+                    os.chmod(dst + '.xk-tmp', m.mode & 0o777 or 0o644)
+                    os.replace(dst + '.xk-tmp', dst)
+                    n += 1
+            open(done, 'w').write(str(n))
+            return None
+        except Exception as e:  # noqa: BLE001
+            return f'{type(e).__name__}: {e}'[:200]
+
+    def self_update(self, want):
+        """hub 下发 agent_sha：校验后原子替换自身并 exec（作业进程组独立会话，不受影响）。数组 Worker 在跑时推迟。"""
+        if any(j.get('array') for j in self.jobs.values()):
+            return
+        try:
+            code = self.client.call('GET', '/v1/agent', raw=True)
+        except Exception:  # noqa: BLE001
+            return
+        if hashlib.sha256(code).hexdigest() != want:
+            return
+        me = os.path.abspath(__file__)
+        with open(me + '.new', 'wb') as f:
+            f.write(code)
+        os.replace(me + '.new', me)
+        with self.lock:
+            for j in self.jobs.values():
+                self.save_job(j)
+        os.execv(sys.executable, [sys.executable, me, self.cfg_path])
+
+    def main(self):
+        import fcntl
+        lock = open(self.path('agent.lock'), 'a+')
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            print('agent already running', flush=True)
+            return
+        self.sample(time.time())
+        threading.Thread(target=self.monitor, daemon=True).start()
+        threading.Thread(target=self.telemetry_loop, daemon=True).start()
+        print(json.dumps(dict(event='agent_start', host=self.host, sha=self.sha[:12], adopted=sorted(self.jobs))), flush=True)
+        # 断线重连：指数退避 5 s → 30 s，连上即清零。hub 走本机反向隧道端点，重试很便宜；
+        # 原上限 300 s 让 11-18 13:47 隧道恢复后 4v/gpu-node-b 又多失联约 5 分钟。
+        lo = backoff = self.cfg.get('retry_min_s', 5)
+        while True:
+            if self.sync(self.cfg.get('poll_wait_s', 25)):
+                backoff = lo
+            else:
+                time.sleep(backoff)
+                backoff = min(backoff * 2, self.cfg.get('retry_max_s', 30))
+
+
+if __name__ == '__main__':
+    if len(sys.argv) != 2:
+        raise SystemExit('usage: agent.py agent.json')
+    Agent(sys.argv[1]).main()
