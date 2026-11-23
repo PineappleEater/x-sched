@@ -3,9 +3,9 @@ requires = ["setuptools>=61"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "compute-scheduler"
-version = "2.0.0"
-description = "Microkernel GPU/CPU compute scheduler, performance kit, and real-time dashboard for research labs"
+name = "x-sched"
+version = "2.1.0"
+description = "Microkernel GPU/CPU compute scheduler (x-kernel), performance kit, and bilingual real-time dashboard for research labs"
 readme = "README.md"
 requires-python = ">=3.10"
 license = {text = "MIT"}
@@ -27,16 +27,16 @@ dependencies = []
 dev = ["pytest>=8", "playwright>=1.45", "build>=1"]
 
 [project.scripts]
-compute-scheduler = "compute_scheduler.cli:main"
-xctl = "compute_scheduler.kernel.xctl:main"
+x-sched = "x_sched.cli:main"
+xctl = "x_sched.kernel.xctl:main"
 
 [tool.setuptools.packages.find]
-include = ["compute_scheduler*"]
+include = ["x_sched*"]
 
 [tool.setuptools.package-data]
-"compute_scheduler.panel" = ["*.json", "static/*", "static/fonts/*"]
-"compute_scheduler.agent" = ["*.md"]
-"compute_scheduler.perf_kit" = ["*.md"]
+"x_sched.panel" = ["*.json", "static/*", "static/fonts/*"]
+"x_sched.agent" = ["*.md"]
+"x_sched.perf_kit" = ["*.md"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

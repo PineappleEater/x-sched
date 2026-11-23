@@ -785,7 +785,7 @@ class Agent:
         cands = [j for j in self.jobs.values() if j.get('pid') and not j.get('term_at') and self.mem.get(j['pid'], 0) >= 0.5]
         if not cands:
             return
-        # 2026-11-23：内存熔断优先牺牲纯 CPU 作业、保住昂贵的 GPU 训练/评测（修复 WHU 124 次连带杀 GPU 作业事故）
+        # 2026-11-23：内存熔断优先牺牲纯 CPU 作业、保住昂贵的 GPU 训练/评测
         cands.sort(key=lambda j: (j.get('gpu') is not None and j.get('gpu') != '', not j.get('filler'), self.preempt_cost(j, now), -self.mem.get(j['pid'], 0)))
         self.oom_last = now
         need, freed = floor - avail, 0.0                 # 一轮按缺口批量结束（主循环约 25 s 一轮，逐个结束跟不上）

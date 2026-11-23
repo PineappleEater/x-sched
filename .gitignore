@@ -10,4 +10,4 @@ __pycache__/
 build/
 dist/
 *.egg-info/
-.compute_scheduler/
+.x_sched/

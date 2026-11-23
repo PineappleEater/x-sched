@@ -12,7 +12,7 @@ from schema import (GPU_CPU_MIN, Req, SlotV, HostV, TaskV, RunV, Snapshot, Task,
 import solver
 from portable import PortableHub     # 11-20 可移植作业：产物登记、回 home、输入解析、解钉迁移、经 hub-host 中转（relay.py）
 try:
-    from compute_scheduler.gates import halving, goodput as GP, pin_policy as PIN
+    from x_sched.gates import halving, goodput as GP, pin_policy as PIN
 except ImportError:
     sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'gates'))
     import halving, goodput as GP, pin_policy as PIN
@@ -2222,7 +2222,7 @@ class Hub(PortableHub):
             live = s.host in self.hosts and now - self.hosts[s.host]['last'] < self.cfg.get('stale_s', 60)
             vs = next((v for v in self.cfg.get('virtual_slots', []) if f"{v['host']}/{v['index']}" == s.id), None)
             cmd = ((self.cfg.get('booking') or {}).get(s.host) or vs or {}).get(d.kind + '_cmd')
-            if cmd:      # WHU 预约 / Colab 开关机：hub 侧执行（密码只在 hub-host），失败时把卡退回 acquirable
+            if cmd:      # 外部预约 / 云端弹性开关机：hub 侧执行（凭据只在 hub-host），失败时把卡退回 acquirable
                 threading.Thread(target=self.run_provider, args=(cmd.format(index=s.index, host=s.host), s.id, d.kind, s.quota_group), daemon=True).start()
             elif live:
                 self.push(s.host, dict(cmd=d.kind, index=s.index))
@@ -2264,7 +2264,7 @@ class Hub(PortableHub):
             return lk
 
     def run_provider(self, cmd, sid, kind, qgroup=''):
-        # 2026-11-23：按 quota_group 串行化外部预约/释放，杜绝并发同时向 WHU 平台撞穿 6 卡总额度
+        # 2026-11-23：按 quota_group 串行化外部预约/释放，杜绝并发撞穿总额度
         lk = self._provider_lock(qgroup or sid)
         with lk:
             try:

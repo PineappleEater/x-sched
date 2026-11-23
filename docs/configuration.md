@@ -39,6 +39,6 @@ All cluster-specific topology, hostnames, SSH aliases, HMAC keys, and policies l
 
 ## 3. `dashboard.json` (Optional Panel Config)
 
-Passed via `--dash-config` to `compute-scheduler panel`: defines `order` (machine card order), `machines` (display labels, GPU counts, subtitles), and `lines` (`id`, `name`, `dark`, `light`, `prefixes`). Bundled `i18n.json` is merged automatically when `i18n` is omitted.
+Passed via `--dash-config` to `x-sched panel`: defines `order` (machine card order), `machines` (display labels, GPU counts, subtitles), and `lines` (`id`, `name`, `dark`, `light`, `prefixes`). Bundled `i18n.json` is merged automatically when `i18n` is omitted.
 
 See [`examples/single-machine/`](../examples/single-machine/) and [`examples/multi-node-lab/`](../examples/multi-node-lab/) for complete templates.

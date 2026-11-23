@@ -1,10 +1,10 @@
-"""End-to-end tests for the Hub-direct Web Panel + synthetic --demo mode + live policy editing."""
+"""End-to-end tests for the Hub-direct Web Panel + interactive --demo mode + bilingual assets + live policy editing."""
 import json
 import threading
 import unittest
 import urllib.request
 
-from compute_scheduler.panel import server as P
+from x_sched.panel import server as P
 
 
 class PanelDemoTests(unittest.TestCase):
@@ -25,17 +25,36 @@ class PanelDemoTests(unittest.TestCase):
         with urllib.request.urlopen(self.base + path, timeout=10) as r:
             return r.status, r.headers.get("Content-Type", ""), r.read()
 
-    def test_index_and_config_js_served_cleanly(self):
+    def _post(self, path, obj, headers=None):
+        req = urllib.request.Request(
+            self.base + path,
+            data=json.dumps(obj).encode(),
+            method="POST",
+            headers={"Content-Type": "application/json", **(headers or {})},
+        )
+        with urllib.request.urlopen(req, timeout=10) as r:
+            return r.status, json.loads(r.read())
+
+    def test_index_config_and_bilingual_demo_assets_served(self):
         st, ct, body = self._get("/")
         self.assertEqual(st, 200)
         self.assertIn("text/html", ct)
         self.assertIn(b"dynamic-cluster-theme", body)
+        self.assertIn(b"/static/i18n-runtime.js", body)
+        self.assertIn(b"/static/demo-bar.js", body)
+
+        for asset in ("/static/i18n-runtime.js", "/static/demo-bar.js"):
+            st_a, ct_a, raw_a = self._get(asset)
+            self.assertEqual(st_a, 200, asset)
+            self.assertIn("javascript", ct_a)
+            self.assertGreater(len(raw_a), 500)
 
         st2, ct2, cfg_js = self._get("/api/config.js")
         self.assertEqual(st2, 200)
         self.assertIn("text/javascript", ct2)
         self.assertTrue(cfg_js.startswith(b"window.__DASH_CONFIG="))
         cfg = json.loads(cfg_js[len(b"window.__DASH_CONFIG="):-1])
+        self.assertTrue(cfg["demo"])
         self.assertEqual(cfg["order"], ["workstation", "gpu-node-a", "gpu-node-b", "cloud-pool"])
         self.assertIn("zh", cfg["i18n"])
 
@@ -58,35 +77,63 @@ class PanelDemoTests(unittest.TestCase):
 
         snap = json.loads(self._get("/api/snapshot")[2])
         self.assertGreaterEqual(len(snap["machines"]), 4)
-        self.assertGreaterEqual(snap["queue_page"]["total"], 10)
+        self.assertGreaterEqual(snap["queue_page"]["total"], 8)
 
         tl = json.loads(self._get("/api/timeline?range=6h")[2])
         self.assertGreaterEqual(len(tl["lanes"]), 10)
 
+    def test_demo_scenarios_run_real_solver_and_mutate_state(self):
+        # 1. Storm invokes real x-kernel solver
+        st, res = self._post("/api/demo/action", {"action": "storm"})
+        self.assertEqual(st, 200)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["mode"], "storm")
+        self.assertGreater(res["solve_ms"], 0.0)
+        self.assertIn("x-kernel solved 18 mixed jobs", res["banner"]["en"])
+        self.assertIn("x-kernel", res["banner"]["zh"])
+        snap_storm = json.loads(self._get("/api/snapshot")[2])
+        self.assertGreaterEqual(snap_storm["queue_page"]["total"], 16)
+
+        # 2. 4m Waste Guard pauses 6 queued siblings & raises critical alert
+        _, res_g = self._post("/api/demo/action", {"action": "guard"})
+        self.assertEqual(res_g["mode"], "guard")
+        snap_g = json.loads(self._get("/api/snapshot")[2])
+        self.assertTrue(any(a.get("key") == "guard-bad-decode" for a in snap_g["alerts"]))
+
+        # 3. perf_kit fix clears alert & resumes
+        _, res_f = self._post("/api/demo/action", {"action": "fix"})
+        self.assertEqual(res_f["mode"], "fixed")
+        snap_f = json.loads(self._get("/api/snapshot")[2])
+        self.assertFalse(any(a.get("key") == "guard-bad-decode" for a in snap_f["alerts"]))
+
+        # 4. Lend marks A800 GPU 6 lent
+        _, res_l = self._post("/api/demo/action", {"action": "lend"})
+        self.assertEqual(res_l["mode"], "lend")
+        pol = json.loads(self._get("/api/policy")[2])
+        self.assertEqual(pol["policy"]["gpu_access"]["gpu-node-a"]["6"]["state"], "lent")
+
+        # 5. Reset returns clean baseline
+        _, res_r = self._post("/api/demo/action", {"action": "reset"})
+        self.assertEqual(res_r["mode"], "baseline")
+
     def test_interactive_policy_dry_run_and_apply(self):
         tok = json.loads(self._get("/api/write-token")[2])["token"]
-        payload = json.dumps({
-            "dry_run": False,
-            "gpu_access_request": {
-                "changes": [{"machine": "gpu-node-a", "gpu": "6", "state": "lent", "note": "demo-test"}]
+        _, res = self._post(
+            "/api/policy/apply",
+            {
+                "dry_run": False,
+                "gpu_access_request": {
+                    "changes": [{"machine": "gpu-node-a", "gpu": "6", "state": "lent", "note": "demo-test"}]
+                },
             },
-        }).encode()
-        req = urllib.request.Request(
-            self.base + "/api/policy/apply",
-            data=payload,
-            method="POST",
-            headers={
-                "Content-Type": "application/json",
-                "Origin": self.base,
-                "X-Policy-Token": tok,
-            },
+            headers={"Origin": self.base, "X-Policy-Token": tok},
         )
-        with urllib.request.urlopen(req, timeout=10) as r:
-            res = json.loads(r.read())
         self.assertEqual(res["dry_run"], False)
         self.assertGreater(res["revision"], 12)
         pol = json.loads(self._get("/api/policy")[2])
         self.assertEqual(pol["policy"]["gpu_access"]["gpu-node-a"]["6"]["state"], "lent")
+        # Reset back to baseline for order independence
+        self._post("/api/demo/action", {"action": "reset"})
 
 
 if __name__ == "__main__":

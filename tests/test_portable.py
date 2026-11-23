@@ -9,7 +9,7 @@ import threading
 import time
 import unittest
 
-XK = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'compute_scheduler', 'kernel')
+XK = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'x_sched', 'kernel')
 sys.path.insert(0, XK)
 import hub as H  # noqa: E402
 import relay as R  # noqa: E402
@@ -304,7 +304,7 @@ class TaskHome(Base):
         t = self.submit('rl-train-hx', self.TRAIN.replace('m3-f0', 'hx').replace('# line=rl\n', '# line=rl\n# home=nowhere\n'))
         self.assertEqual(self.hub.task_home(t), 'pool:a')
 
-    def test_whu_nas_alias(self):
+    def test_shared_nas_alias(self):
         self.hub.relay.pools['pool:gpu-cluster'] = dict(work='/x/xk_work-gpu-cluster', ssh='gpu-cluster')
         t = self.submit('rl-train-hw', self.TRAIN.replace('m3-f0', 'hw').replace('# line=rl\n', '# line=rl\n# home=gpu-node-c\n'))
         self.assertEqual(self.hub.task_home(t), 'pool:gpu-cluster')

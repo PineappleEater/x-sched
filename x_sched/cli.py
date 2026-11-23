@@ -1,4 +1,4 @@
-"""Unified command-line interface for Compute Scheduler v2.
+"""Unified command-line interface for x-sched v2.
 
 Subcommands:
   demo    Launch the real-time web dashboard with a synthetic 4-node lab cluster (zero setup)
@@ -22,7 +22,7 @@ from . import __version__
 
 
 def _cmd_init(argv):
-    ap = argparse.ArgumentParser(prog="compute-scheduler init", description="Scaffold config & HMAC keys")
+    ap = argparse.ArgumentParser(prog="x-sched init", description="Scaffold config & HMAC keys")
     ap.add_argument("directory", help="Target directory for configs and keys (e.g. ~/.xkernel)")
     ap.add_argument("--host", default="workstation", help="Primary host name")
     ap.add_argument("--port", type=int, default=18800, help="Hub listen port")
@@ -93,10 +93,10 @@ def _cmd_init(argv):
     print(json.dumps({
         "initialized": str(root),
         "next_steps": [
-            f"compute-scheduler hub {root / 'hub.json'}",
-            f"compute-scheduler agent {root / f'agent-{args.host}.json'}",
+            f"x-sched hub {root / 'hub.json'}",
+            f"x-sched agent {root / f'agent-{args.host}.json'}",
             f"XK_HUB=http://127.0.0.1:{args.port} XK_KEY_FILE={keys_dir / 'admin.key'} xctl status",
-            f"compute-scheduler panel --hub http://127.0.0.1:{args.port} --key-file {keys_dir / 'panel.key'} --port 8791",
+            f"x-sched panel --hub http://127.0.0.1:{args.port} --key-file {keys_dir / 'panel.key'} --port 8791",
         ],
     }, indent=2))
     return 0
@@ -105,10 +105,10 @@ def _cmd_init(argv):
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     ap = argparse.ArgumentParser(
-        prog="compute-scheduler",
-        description=f"Compute Scheduler v{__version__} — Microkernel GPU/CPU scheduler, perf_kit, and live dashboard",
+        prog="x-sched",
+        description=f"x-sched v{__version__} — Microkernel GPU/CPU scheduler, perf_kit, and live dashboard",
     )
-    ap.add_argument("-V", "--version", action="version", version=f"compute-scheduler {__version__}")
+    ap.add_argument("-V", "--version", action="version", version=f"x-sched {__version__}")
     ap.add_argument("command", choices=("demo", "hub", "agent", "panel", "ctl", "guard", "audit", "init"),
                     help="Subcommand to invoke")
     ap.add_argument("rest", nargs=argparse.REMAINDER, help="Arguments passed to the subcommand")
@@ -124,14 +124,14 @@ def main(argv=None):
     if args.command == "hub":
         from .kernel import hub
         if not rest:
-            raise SystemExit("usage: compute-scheduler hub <hub.json>")
-        sys.argv = ["compute-scheduler hub"] + rest
+            raise SystemExit("usage: x-sched hub <hub.json>")
+        sys.argv = ["x-sched hub"] + rest
         return hub.main() if hasattr(hub, "main") else hub.serve(rest[0])
     if args.command == "agent":
         from .kernel import agent
         if not rest:
-            raise SystemExit("usage: compute-scheduler agent <agent.json>")
-        sys.argv = ["compute-scheduler agent"] + rest
+            raise SystemExit("usage: x-sched agent <agent.json>")
+        sys.argv = ["x-sched agent"] + rest
         return agent.main() if hasattr(agent, "main") else agent.Agent(rest[0]).run()
     if args.command == "ctl":
         from .kernel import xctl
@@ -141,7 +141,7 @@ def main(argv=None):
         return gpu_idle_guard.main(["guard"] + rest)
     if args.command == "audit":
         from .gates import audit
-        sys.argv = ["compute-scheduler audit"] + rest
+        sys.argv = ["x-sched audit"] + rest
         return audit.main() if hasattr(audit, "main") else 0
     if args.command == "init":
         return _cmd_init(rest)

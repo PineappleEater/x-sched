@@ -1,8 +1,8 @@
 # Architecture
 
-Compute Scheduler v2 separates **scheduling decisions**, **node execution**, **efficiency governance**, and **visualization** into four clean, zero-dependency stdlib packages under `compute_scheduler/`.
+x-sched v2 separates **scheduling decisions**, **node execution**, **efficiency governance**, and **visualization** into four clean, zero-dependency stdlib packages under `x_sched/`.
 
-## 1. Microkernel (`compute_scheduler/kernel/`)
+## 1. Microkernel (`x_sched/kernel/`)
 
 - **`schema.py`**: Immutable `Snapshot` / `Decision` / `Req` views passed to the solver, SQLite WAL persistence (6 tables + periodic `VACUUM` + JSONL archive), and job-script header parsing (`# gpu_gib=`, `# cpu=`, `# needs=`, `# outputs=`, `# env=`, `# pin_reason=`, `# items=`, `# after=`).
 - **`solver.py`**: Strictly pure function `solve(snapshot, now) -> list[Decision]`. No I/O, no wall clock, deterministic output, **~3.7 ms median** for 50 GPUs / 1,000 queued tasks.
@@ -15,14 +15,14 @@ Compute Scheduler v2 separates **scheduling decisions**, **node execution**, **e
 - **`relay.py` & `portable.py`**: Cross-pool artifact, code, and environment transport with `tar -T` (immune to `ARG_MAX`), SHA-256 verification, measured-bandwidth routing, and verified replica tracking.
 - **`xctl.py`**: CLI client (`xctl`) with automatic `perf_kit` code bundling and `xctl receipt <task>` generation from live Hub telemetry.
 
-## 2. Efficiency Gates (`compute_scheduler/gates/`)
+## 2. Efficiency Gates (`x_sched/gates/`)
 
 - **`pin_policy.py`**: Structured enum validation for hard pins (`hw_timing_fairness`, `vram_physical_min`, `vllm_whole_card`, `debug_single_host`, `checkpoint_resume`, `huge_data`, `sealed_data`).
 - **`perf_gate.py`**: Pre-submission performance receipt checks, VRAM anti-inflation / anti-cross-tier guardrails, and per-kind rules (`train-small` packing, `eval` multi-checkpoint batching, `cpu` worker matching).
 - **`gpu_idle_guard.py`**: 4-minute running guard + 1-hour short-batch detector. Automatically triggers `POST /v1/family` `hold (kind=perf)` on queued siblings once `≥2` distinct tasks confirm severe waste (never interrupts running jobs), and auto-resumes once a fixed run reaches `gpu_busy ≥ 50%`.
 - **`halving.py` & `goodput.py` & `audit.py`**: Successive halving for hyperparameter sweeps, BF16 MFU / goodput accounting, and weekly cluster efficiency auditing.
 
-## 3. Reusable Performance Kit (`compute_scheduler/perf_kit/`)
+## 3. Reusable Performance Kit (`x_sched/perf_kit/`)
 
 Drop-in primitives automatically bundled whenever imported by job scripts:
 - `packed_dataset.py`: Zero-decode contiguous binary sharded dataset I/O.
@@ -30,8 +30,8 @@ Drop-in primitives automatically bundled whenever imported by job scripts:
 - `shared_vllm.py`: Explicit KV-cache budget calculator and bounded `$XP_CPU` worker pools.
 - `torch_fast.py`: Fast-path PyTorch setup, vectorized batch signal helpers, and numerical equivalence checks.
 
-## 4. Hub-Direct Real-Time Panel (`compute_scheduler/panel/`)
+## 4. Hub-Direct Real-Time Panel (`x_sched/panel/`)
 
 - **`server.py`**: Lightweight HTTP + SSE server polling `/v1/snapshot`, `/v1/telemetry`, and `/v1/policy`, recording 10s ring + 1m SQLite history (`:memory:` in `--demo` mode), and forwarding policy mutations atomically to Hub `/v1/policy`.
-- **`demo.py`**: Self-contained 4-node synthetic cluster generator powering `compute-scheduler demo`.
+- **`demo.py`**: Self-contained 4-node synthetic cluster generator powering `x-sched demo`.
 - **`static/`**: Zero-build dark/light dashboard UI with config-driven dynamic line & host palettes.

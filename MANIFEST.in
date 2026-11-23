@@ -1,6 +1,6 @@
 include LICENSE README.md README.zh.md CONTRIBUTING.md
-recursive-include compute_scheduler/panel *.json *.html *.css *.js *.svg *.woff2
-recursive-include compute_scheduler/agent *.md
-recursive-include compute_scheduler/perf_kit *.md
+recursive-include x_sched/panel *.json *.html *.css *.js *.svg *.woff2
+recursive-include x_sched/agent *.md
+recursive-include x_sched/perf_kit *.md
 recursive-include examples *.json *.sh *.md
-recursive-include docs *.md *.png
+recursive-include docs *.md

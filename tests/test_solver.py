@@ -1,7 +1,7 @@
 """solver 单元测试 + 单轮求解基准（50 卡 / 1,000 任务 < 10 ms；11-19 用户放宽）。"""
 import dataclasses, os, random, statistics, sys, time, unittest
 
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'compute_scheduler', 'kernel'))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'x_sched', 'kernel'))
 from schema import Req, SlotV, HostV, TaskV, RunV, Snapshot, Task  # noqa: E402
 import solver  # noqa: E402
 
@@ -145,7 +145,7 @@ class SolverTests(unittest.TestCase):
         self.assertEqual(solver.solve(snap(sl, hs, [task('big', vram=10, resumable=True)]), NOW), [], '超过 8 GiB 上限')
 
     def test_cpu_jobs_leave_host_ram_for_gpus(self):
-        """11-19 vision 请求 4：WHU 降额后 CPU 作业把主机内存记账吃满，GPU 作业放不进。每张在线 GPU 给 GPU 作业留 12 GiB。"""
+        """纯 CPU 作业的主机内存记账给每张在线 GPU 留 12 GiB 余量，避免挤爆主机内存导致 GPU 作业放不进。"""
         hs = [host('a', 'pool:a', cpu=512, ram=100.0)]
         sl = [gpu('a', 0), gpu('a', 1), cpu('a')]
         cpu_runs = [RunV(f'c{i}', f'cj{i}', 'a/cpu', 'a', 'sm', 5, Req(0, 0, 1.0, 2.0), NOW - 600) for i in range(38)]   # 76 GiB
@@ -511,8 +511,8 @@ class SolverTests(unittest.TestCase):
         d2 = solver.solve(snap(sl, hs, [task('big120', vram=120)], tier_speed=ts), NOW)
         self.assertEqual(kinds(d2), [('run', 'big120', 'gpu-node-c/0')])
         # 3. 40G 卡已满、只有 H200 空：30G 作业仍可溢出到 H200，绝不造空卡
-        busy_whu = [run('r0', 'occ', 'gpu-cluster/0', vram=36, exclusive=True)]
-        d3 = solver.solve(snap(sl, hs, [task('small30', vram=30)], busy_whu, tier_speed=ts), NOW)
+        busy_booked = [run('r0', 'occ', 'gpu-cluster/0', vram=36, exclusive=True)]
+        d3 = solver.solve(snap(sl, hs, [task('small30', vram=30)], busy_booked, tier_speed=ts), NOW)
         self.assertEqual(kinds(d3), [('run', 'small30', 'gpu-node-c/0')])
 
     def test_h200_only_big_job_fast_reserves_after_60s(self):

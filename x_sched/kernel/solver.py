@@ -312,8 +312,8 @@ class _Round:
             if h.cpu_phys > 0 and ng > 0 and self.P['card_cpu_mult'] > 0:
                 self.card_cpu_lim[hname] = max(self.P['card_cpu_min'], (h.cpu_phys / ng) * self.P['card_cpu_mult'])
         self.hcpu = {h: sum(r.D.cpu for r in s.running if r.host == h and r.slot == self.cpu_slot.get(h)) for h in s.hosts}
-        # 11-19（vision 请求 4）：纯 CPU 作业的主机内存也给 GPU 作业留余量——每张在线 GPU 12 GiB、最多留一半；
-        # WHU 降额后 CPU 作业把 ram 记账吃满，h200 GPU1 空 50 分钟放不进 GPU 作业
+        # 11-19：纯 CPU 作业的主机内存也给 GPU 作业留余量——每张在线 GPU 12 GiB、最多留一半；
+        # 防止 CPU 作业把主机 ram 记账吃满导致大卡空置放不进 GPU 作业
         self.ram_lim = {h: (v.ram - min(self.P['gpu_ram_reserve'] * self.gres.get(h, 0) / max(self.P['gpu_cpu_reserve'], 1e-9), v.ram / 2))
                         if v.ram > 0 else 0.0 for h, v in s.hosts.items()}
         # 保底卡数按机器组计（gpu-cluster 与 gpu-node-c 同一预约额度组），组内在用卡数实时从 su 数

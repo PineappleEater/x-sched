@@ -150,7 +150,7 @@ def perf_check(specs, extra=None, dry=False):
     实现 tools/scripts/perf_gate.py）：每个作业要 # kind= 并过该类规则；一次提交 GPU 作业合计 ≥15 GPU·h（同卡在池的也算）
     要 # perf_receipt=；各 *_exempt= 放行但记日志并告警。通过后 spec['kind'] / header 带上 kind。"""
     try:
-        from compute_scheduler.gates import perf_gate
+        from x_sched.gates import perf_gate
     except ImportError:
         sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'gates'))
         import perf_gate
@@ -182,7 +182,7 @@ def perf_check(specs, extra=None, dry=False):
 
 def pin_policy():
     try:
-        from compute_scheduler.gates import pin_policy as m
+        from x_sched.gates import pin_policy as m
         return m
     except ImportError:
         import importlib.util
@@ -263,7 +263,7 @@ def spec_from_args(a, filler=False):
 def halving_spec(v, where):
     """11-20 逐轮淘汰声明 → 规范串（不合法当场报错，不等 hub 拒收）。"""
     try:
-        from compute_scheduler.gates import halving
+        from x_sched.gates import halving
     except ImportError:
         sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'gates'))
         import halving
@@ -519,7 +519,7 @@ def build_receipt_text(doc):
     if vpeak > 0:
         try:
             try:
-                from compute_scheduler.gates import perf_gate
+                from x_sched.gates import perf_gate
             except ImportError:
                 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'gates'))
                 import perf_gate

@@ -827,6 +827,13 @@ def make_handler(st, wr, dash_cfg, origins=()):
 
         def do_POST(self):
             p = urlparse(self.path).path
+            if p == '/api/demo/action' and dash_cfg.get('demo') and hasattr(st.hub, 'trigger'):
+                try:
+                    n = int(self.headers.get('Content-Length') or 0)
+                    body = json.loads(self.rfile.read(n)) if 0 < n < 16384 else {}
+                    return self.js(st.hub.trigger(str(body.get('action') or 'reset'), st))
+                except Exception as e:  # noqa: BLE001
+                    return self.js({'error': str(e)}, 400)
             try:
                 ref = urlparse(self.headers.get('Referer') or '')        # 与现网同规则：只收本页同源，或经本机反代来的面板公网地址
                 origin = self.headers.get('Origin') or (f'{ref.scheme}://{ref.netloc}' if ref.netloc else '')
@@ -861,7 +868,7 @@ def _default_dash(snap=None):
 
 
 def make_server(argv=None):
-    ap = argparse.ArgumentParser(description='Compute Scheduler Web Panel (Hub-direct UI + synthetic --demo mode)')
+    ap = argparse.ArgumentParser(description='x-sched Web Panel (Hub-direct UI + synthetic --demo mode)')
     ap.add_argument('--demo', action='store_true', help='Run with a synthetic 4-node lab cluster (zero hardware/SSH required)')
     ap.add_argument('--hub', default=os.environ.get('XK_HUB', 'http://127.0.0.1:18800'))
     ap.add_argument('--id', default=os.environ.get('XK_ID', 'panel'))
@@ -904,7 +911,7 @@ def make_server(argv=None):
     srv.daemon_threads = True
     srv.state = st
     mode = 'DEMO (synthetic 4-node lab)' if a.demo else f'hub={a.hub} db={a.db}'
-    print(f'Compute Scheduler Panel: http://{a.bind}:{srv.server_port}/  [{mode}]', flush=True)
+    print(f'x-sched Panel: http://{a.bind}:{srv.server_port}/  [{mode}]', flush=True)
     return srv
 
 

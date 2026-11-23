@@ -18,7 +18,7 @@ import time
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-XK = os.path.join(os.path.dirname(HERE), 'compute_scheduler', 'kernel')
+XK = os.path.join(os.path.dirname(HERE), 'x_sched', 'kernel')
 SCRIPTS = os.path.join(os.path.dirname(XK), 'gates')
 sys.path.insert(0, XK)
 sys.path.insert(0, HERE)
@@ -533,7 +533,7 @@ class Round3NorthStar(Base):
         os.makedirs(pk_dir, exist_ok=True)
         open(os.path.join(pk_dir, '__init__.py'), 'w').write('X = 1\n')
         os.makedirs(os.path.join(self.tmp, 'exp'), exist_ok=True)
-        open(os.path.join(self.tmp, 'exp', 'train.py'), 'w').write('from compute_scheduler.perf_kit import X\n')
+        open(os.path.join(self.tmp, 'exp', 'train.py'), 'w').write('from x_sched.perf_kit import X\n')
         specs = [dict(name='t-pk', script='#!/usr/bin/env bash\npython3 exp/train.py\n', header={})]
         posted = []
         with unittest.mock.patch.object(xctl, 'post', side_effect=lambda p, o, *a: posted.append((p, o)) or {'ok': True}):

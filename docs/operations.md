@@ -4,7 +4,7 @@
 
 Keep **code** and **private cluster state** completely separate:
 
-- **Code repository (Git)**: `~/compute-scheduler` (cloned from this repo; clean working tree, tagged releases).
+- **Code repository (Git)**: `~/x-sched` (cloned from this repo; clean working tree, tagged releases).
 - **Private configuration & state (never committed)**: `~/.xkernel/` (`hub.json`, `policy.json`, `keys/`, `hub.db`, `archive/`, `dashboard.json`).
 
 ## Zero-Downtime Deployment
@@ -13,7 +13,7 @@ Use the generic deployment helper with environment variables pointing to your Hu
 
 ```bash
 CS_TARGET_HOST=my-hub-host \
-CS_TARGET_DIR=~/compute-scheduler \
+CS_TARGET_DIR=~/x-sched \
 CS_HUB_CONFIG=~/.xkernel/hub.json \
 bash scripts/deploy_prod.sh
 ```
@@ -36,14 +36,14 @@ xctl eta
 xctl receipt <probe-task> --out perf_receipt.txt
 
 # Run the 4-minute GPU waste guard (dry-run or cron every 5 minutes)
-compute-scheduler guard tick --dry-run
-compute-scheduler guard tick
+x-sched guard tick --dry-run
+x-sched guard tick
 
 # Resume a family auto-held by the waste guard after fixing code
 xctl family resume <family>
 
 # Weekly compute efficiency audit
-compute-scheduler audit
+x-sched audit
 ```
 
 ## Rollback
@@ -51,5 +51,5 @@ compute-scheduler audit
 Because every release is tagged in Git and `~/.xkernel/hub.db` is backward-compatible:
 
 ```bash
-CS_TARGET_HOST=my-hub-host CS_TARGET_DIR=~/compute-scheduler CS_BRANCH=v2.0.0 bash scripts/deploy_prod.sh
+CS_TARGET_HOST=my-hub-host CS_TARGET_DIR=~/x-sched CS_BRANCH=v2.0.0 bash scripts/deploy_prod.sh
 ```

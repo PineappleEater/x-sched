@@ -6,7 +6,7 @@ import tempfile
 import time
 import unittest
 
-from compute_scheduler.gates import gpu_idle_guard as g  # noqa: E402
+from x_sched.gates import gpu_idle_guard as g  # noqa: E402
 
 
 def att(task, busy, cores, granted=16.0, window=900, age=1200, slot='gpu-node-a/0', now=None):
@@ -87,7 +87,7 @@ class Guard(unittest.TestCase):
         self.assertFalse(os.path.exists(g.state_path(self.ws)))
 
     def test_fam_root_matches_perf_gate(self):
-        from compute_scheduler.gates import perf_gate
+        from x_sched.gates import perf_gate
         for n in ('vision-stdoff-ret-physformer-f1-mcd-0-400-v14', 'exp-rsa-local-c24-rp-q314b-s0-n10-c4-v4', 'a-b-r2'):
             self.assertEqual(g.fam_root(n), perf_gate.fam_root(n))
 

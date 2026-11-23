@@ -12,7 +12,7 @@ WS = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 if WS not in sys.path:
     sys.path.insert(0, WS)
 
-from compute_scheduler.perf_kit import (  # noqa: E402
+from x_sched.perf_kit import (  # noqa: E402
     BoundedSandboxPool,
     PackedShardReader,
     PackedShardWriter,
@@ -22,7 +22,7 @@ from compute_scheduler.perf_kit import (  # noqa: E402
     run_cpu_gpu_pipeline,
     verify_numerical_equiv,
 )
-from compute_scheduler.perf_kit.torch_fast import batched_fft_bandpass, batched_welch_psd  # noqa: E402
+from x_sched.perf_kit.torch_fast import batched_fft_bandpass, batched_welch_psd  # noqa: E402
 
 
 # Top-level worker functions (picklable under spawn)

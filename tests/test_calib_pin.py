@@ -7,7 +7,7 @@ import tempfile
 import time
 import unittest
 
-XK = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'compute_scheduler', 'kernel')
+XK = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'x_sched', 'kernel')
 sys.path.insert(0, XK)
 import hub as H  # noqa: E402
 from schema import Attempt, Slot, family  # noqa: E402

@@ -1,10 +1,10 @@
 import copy
 import time
 import pytest
-from compute_scheduler.monitor.demo import policy
-from compute_scheduler.policy.core import validate
-from compute_scheduler.pool.queue import Queue
-from compute_scheduler.storage import atomic
+from x_sched.monitor.demo import policy
+from x_sched.policy.core import validate
+from x_sched.pool.queue import Queue
+from x_sched.storage import atomic
 
 
 @pytest.fixture

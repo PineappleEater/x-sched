@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Generic zero-downtime deployment helper for Compute Scheduler v2.
+# Generic zero-downtime deployment helper for x-sched v2.
 # All host/path/config details come from environment variables — zero hardcoded cluster paths.
 #
 # Example:
 #   CS_TARGET_HOST=my-hub-ssh-alias \
-#   CS_TARGET_DIR=~/compute-scheduler \
+#   CS_TARGET_DIR=~/x-sched \
 #   CS_HUB_CONFIG=~/.xkernel/hub.json \
 #   bash scripts/deploy_prod.sh
 set -euo pipefail
@@ -34,7 +34,7 @@ for _ in range(30):
     time.sleep(0.2)
 log = open(os.path.expanduser('~/.xkernel/hub.log'), 'a')
 proc = subprocess.Popen(
-    ['python3', '-m', 'compute_scheduler', 'hub', cfg],
+    ['python3', '-m', 'x_sched', 'hub', cfg],
     cwd=repo, stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True,
 )
 open(os.path.expanduser('~/.xkernel/hub.pid'), 'w').write(f'{proc.pid}\n')

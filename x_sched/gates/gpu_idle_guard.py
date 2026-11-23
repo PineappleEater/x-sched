@@ -57,7 +57,7 @@ def fam_root(name):
         pass
     base = _VER_TAIL.sub('', name or '')
     try:
-        from compute_scheduler.kernel.schema import family
+        from x_sched.kernel.schema import family
         return family(base)
     except Exception:                            # noqa: BLE001
         base = re.sub(r'(?:-(?:f|s|p|v|r|seed|fold|rep)\d+)+$', '', base)
@@ -211,7 +211,7 @@ def _log_op(text, ws):
 def _hub_family(family, action, reason=None, kind=None):
     """调用 hub /v1/family（hold/resume）。失败返回 False，不拖垮守卫巡检。"""
     try:
-        from compute_scheduler.kernel import xctl
+        from x_sched.kernel import xctl
         body = dict(family=family, action=action)
         if reason:
             body['reason'] = reason
@@ -269,7 +269,7 @@ def tick(snap=None, ws=None, now=None, post=None, dump=pyspy_dump, dry=False, ho
     """一轮：标记新空转族、短作业批次检出、严重低效自动暂停排队兄弟（绝不杀在跑）、发告警、自动解除。"""
     ws, now = ws or WS, now or time.time()
     if snap is None:
-        from compute_scheduler.kernel import view
+        from x_sched.kernel import view
         snap = view._client().get('/v1/snapshot')
     if post is None:
         sys.path.insert(0, os.path.join(ws, 'tools/scripts'))
