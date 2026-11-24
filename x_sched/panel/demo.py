@@ -65,7 +65,7 @@ def demo_dash_config(i18n):
             "cloud-pool": {
                 "name": "On-Demand Cloud",
                 "label": "Elastic Cloud GPUs",
-                "subtitle": "2× L4 24G + 1× A100 40G (auto-acquire)",
+                "subtitle": "2× L4 · 1× A100 (auto-acquire)",
                 "gpu_count": 3,
                 "allowed_gpus": ["0", "1", "2"],
                 "cpu_total": 32,
@@ -386,21 +386,24 @@ class DemoHub:
         )
 
     def _telemetry(self, now):
-        w = math.sin(now / 17.0) * 3.5
-        w2 = math.cos(now / 23.0) * 4.0
+        # Realistic multi-scale organic workload variation (slow training phases + subtle checkpoint dips)
+        t_min = (now - self.t0) / 60.0
+        w = 2.4 * math.sin(t_min * 0.23) + 1.5 * math.cos(t_min * 0.61 + 0.7) + 0.7 * math.sin(t_min * 1.73)
+        w2 = 2.8 * math.cos(t_min * 0.19 + 1.1) + 1.4 * math.sin(t_min * 0.53) + 0.6 * math.cos(t_min * 1.41)
+        dip = -4.5 if (int(abs(t_min)) % 19 == 0) else 0.0
         snap = self._snapshot(now)
         prog = snap["_progress"]
         storm, guard, fixed = self.mode == "storm", self.mode == "guard", self.mode == "fixed"
 
         a800_gpus = [
-            {"i": "0", "name": "NVIDIA A800-SXM4-80GB", "used": 25100, "total": 81920, "util": round(91 + w * 0.5, 1), "temp": 63},
-            {"i": "1", "name": "NVIDIA A800-SXM4-80GB", "used": 24700, "total": 81920, "util": round(89 + w2 * 0.5, 1), "temp": 61},
+            {"i": "0", "name": "NVIDIA A800-SXM4-80GB", "used": 25100, "total": 81920, "util": round(max(65.0, min(99.0, 92 + w * 0.6 + dip * 0.4)), 1), "temp": 63},
+            {"i": "1", "name": "NVIDIA A800-SXM4-80GB", "used": 24700, "total": 81920, "util": round(max(65.0, min(99.0, 90 + w2 * 0.6)), 1), "temp": 61},
             {"i": "2", "name": "NVIDIA A800-SXM4-80GB", "used": 24900 if (storm or fixed) else 420, "total": 81920, "util": round((94 if fixed else 92) - w * 0.4, 1) if (storm or fixed) else 0.0, "temp": 63 if (storm or fixed) else 34},
-            {"i": "3", "name": "NVIDIA A800-SXM4-80GB", "used": 37600, "total": 81920, "util": round(95 + w * 0.3, 1), "temp": 66},
+            {"i": "3", "name": "NVIDIA A800-SXM4-80GB", "used": 37600, "total": 81920, "util": round(max(70.0, min(99.0, 95 + w * 0.35)), 1), "temp": 66},
             {"i": "4", "name": "NVIDIA A800-SXM4-80GB", "used": 24500 if storm else (14300 if guard else (14600 if fixed else 420)), "total": 81920, "util": round(91 + w2 * 0.4, 1) if storm else (9.1 if guard else (94.2 if fixed else 0.0)), "temp": 62 if (storm or fixed) else 41},
             {"i": "5", "name": "NVIDIA A800-SXM4-80GB", "used": 24700 if storm else (14300 if guard else 420), "total": 81920, "util": round(90 - w * 0.3, 1) if storm else (8.8 if guard else 0.0), "temp": 61 if storm else 39},
             {"i": "6", "name": "NVIDIA A800-SXM4-80GB", "used": 39200 if storm else (48000 if self.mode == "lend" else 420), "total": 81920, "util": round(93 + w * 0.3, 1) if storm else (78.0 if self.mode == "lend" else 0.0), "temp": 64 if (storm or self.mode == "lend") else 34},
-            {"i": "7", "name": "NVIDIA A800-SXM4-80GB", "used": 61200, "total": 81920, "util": 86.0, "temp": 65},
+            {"i": "7", "name": "NVIDIA A800-SXM4-80GB", "used": 61200, "total": 81920, "util": round(86.0 + w2 * 0.4, 1), "temp": 65},
         ]
         gproc_a = {g["i"]: {"exact": True, "own_mib": 0 if (g["i"] == "7" or (g["i"] == "6" and self.mode == "lend") or g["used"] < 1000) else g["used"]} for g in a800_gpus}
 

@@ -42,11 +42,16 @@ class PanelDemoTests(unittest.TestCase):
         self.assertIn(b"dynamic-cluster-theme", body)
         self.assertIn(b"/static/i18n-runtime.js", body)
         self.assertIn(b"/static/demo-bar.js", body)
+        self.assertIn(b"/static/polish.css", body)
 
-        for asset in ("/static/i18n-runtime.js", "/static/demo-bar.js"):
+        for asset, want_ct in (
+            ("/static/i18n-runtime.js", "javascript"),
+            ("/static/demo-bar.js", "javascript"),
+            ("/static/polish.css", "css"),
+        ):
             st_a, ct_a, raw_a = self._get(asset)
             self.assertEqual(st_a, 200, asset)
-            self.assertIn("javascript", ct_a)
+            self.assertIn(want_ct, ct_a)
             self.assertGreater(len(raw_a), 500)
 
         st2, ct2, cfg_js = self._get("/api/config.js")

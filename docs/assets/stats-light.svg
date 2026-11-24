@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 132" width="1200" height="132">
+  <g font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif">
+    <rect x="1" y="1" width="286" height="130" rx="12" fill="#ffffff" stroke="#d5dde7" stroke-width="1.2"/>
+    <rect x="1" y="1" width="286" height="3" rx="1.5" fill="#2563eb"/>
+    <text x="22" y="34" fill="#64748b" font-size="12" font-weight="600" letter-spacing="0.5">SOLVER LATENCY (50 GPUS / 1K JOBS)</text>
+    <text x="22" y="84" fill="#0f172a" font-family="'JetBrains Mono', ui-monospace, monospace" font-size="38" font-weight="800">3.7 <tspan font-size="18" fill="#2563eb">ms</tspan></text>
+    <text x="22" y="111" fill="#64748b" font-size="12.5">Pure function · deterministic · zero I/O</text>
+
+    <rect x="305" y="1" width="286" height="130" rx="12" fill="#ffffff" stroke="#d5dde7" stroke-width="1.2"/>
+    <rect x="305" y="1" width="286" height="3" rx="1.5" fill="#16a34a"/>
+    <text x="326" y="34" fill="#64748b" font-size="12" font-weight="600" letter-spacing="0.5">RUNTIME DEPENDENCIES</text>
+    <text x="326" y="84" fill="#0f172a" font-family="'JetBrains Mono', ui-monospace, monospace" font-size="38" font-weight="800">0 <tspan font-size="18" fill="#16a34a">deps</tspan></text>
+    <text x="326" y="111" fill="#64748b" font-size="12.5">100% Python 3.10+ stdlib · single-file agent</text>
+
+    <rect x="609" y="1" width="286" height="130" rx="12" fill="#ffffff" stroke="#d5dde7" stroke-width="1.2"/>
+    <rect x="609" y="1" width="286" height="3" rx="1.5" fill="#d97706"/>
+    <text x="630" y="34" fill="#64748b" font-size="12" font-weight="600" letter-spacing="0.5">WASTE GUARD REACTION</text>
+    <text x="630" y="84" fill="#0f172a" font-family="'JetBrains Mono', ui-monospace, monospace" font-size="38" font-weight="800">4 <tspan font-size="18" fill="#d97706">min</tspan></text>
+    <text x="630" y="111" fill="#64748b" font-size="12.5">Holds queued siblings · never kills running</text>
+
+    <rect x="913" y="1" width="286" height="130" rx="12" fill="#ffffff" stroke="#d5dde7" stroke-width="1.2"/>
+    <rect x="913" y="1" width="286" height="3" rx="1.5" fill="#7c3aed"/>
+    <text x="934" y="34" fill="#64748b" font-size="12" font-weight="600" letter-spacing="0.5">ROLLING SELF-UPDATE DOWNTIME</text>
+    <text x="934" y="84" fill="#0f172a" font-family="'JetBrains Mono', ui-monospace, monospace" font-size="38" font-weight="800">0 <tspan font-size="18" fill="#7c3aed">sec</tspan></text>
+    <text x="934" y="111" fill="#64748b" font-size="12.5">SHA-verified execv · active runs untouched</text>
+  </g>
+</svg>

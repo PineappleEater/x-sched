@@ -520,6 +520,20 @@
     if (btn) btn.textContent = window.__LANG === "en" ? "中文" : "EN";
     const brand = document.querySelector(".brand .txt");
     if (brand) brand.textContent = "x-sched";
+    const brandWrap = document.querySelector(".brand");
+    if (brandWrap && !brandWrap.dataset.xschedLogo) {
+      brandWrap.dataset.xschedLogo = "1";
+      const oldSvg = brandWrap.querySelector("svg");
+      if (oldSvg) {
+        oldSvg.outerHTML = '<svg width="20" height="20" viewBox="0 0 64 64" aria-hidden="true"><defs><linearGradient id="xsG" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#4c9aff"/><stop offset="100%" stop-color="#199e70"/></linearGradient></defs><rect x="2" y="2" width="60" height="60" rx="15" fill="#141a24" stroke="#2c384b" stroke-width="2.5"/><path d="M16 18 L32 32 L16 46" fill="none" stroke="url(#xsG)" stroke-width="6.5" stroke-linecap="round" stroke-linejoin="round"/><path d="M48 18 L32 32 L48 46" fill="none" stroke="#f0f6fc" stroke-width="6.5" stroke-linecap="round" stroke-linejoin="round"/><circle cx="32" cy="32" r="4.8" fill="#ff8a4c"/></svg>';
+      }
+      if (!brandWrap.querySelector(".xsched-ver")) {
+        const tag = document.createElement("span");
+        tag.className = "xsched-ver";
+        tag.textContent = "v2.2";
+        brandWrap.appendChild(tag);
+      }
+    }
     document.title = window.__LANG === "en" ? "x-sched · GPU/CPU Compute Panel" : "x-sched · 算力调度面板";
   }
 

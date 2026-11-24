@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Record high-fidelity English animated GIFs and 2x Retina screenshots for x-sched README.
+"""Record studio-framed English animated GIFs and 2x Retina screenshots for x-sched README.
 
 Requires:
   - Google Chrome (headless CDP)
@@ -35,7 +35,7 @@ import time
 import urllib.request
 from pathlib import Path
 
-from PIL import Image
+from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
@@ -50,7 +50,7 @@ CHROME = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
 class CDP:
     """Minimal stdlib Chrome DevTools Protocol WebSocket client."""
 
-    def __init__(self, port=19235, width=1280, height=740, scale=1):
+    def __init__(self, port=19236, width=1220, height=710, scale=1):
         self.port = port
         self.udd = tempfile.mkdtemp(prefix="xsched-rec-")
         self.proc = subprocess.Popen(
@@ -198,12 +198,91 @@ class CDP:
         shutil.rmtree(self.udd, ignore_errors=True)
 
 
+class StudioFrame:
+    """Pre-rendered macOS studio browser window chrome so every GIF frame composites in <5ms."""
+
+    def __init__(self, inner_w: int, inner_h: int, url_text: str):
+        self.pad_x = 24
+        self.pad_top = 20
+        self.pad_bot = 26
+        self.bar_h = 36
+        self.radius = 12
+        self.inner_w = inner_w
+        self.inner_h = inner_h
+        self.win_w = inner_w
+        self.win_h = inner_h + self.bar_h
+        self.w = self.win_w + self.pad_x * 2
+        self.h = self.win_h + self.pad_top + self.pad_bot
+
+        # Ambient dark slate backdrop with subtle radial top glow
+        bg = Image.new("RGBA", (self.w, self.h), (10, 14, 21, 255))
+        glow = Image.new("RGBA", (self.w, self.h), (0, 0, 0, 0))
+        gd = ImageDraw.Draw(glow)
+        gd.ellipse((-120, -180, int(self.w * 0.55), int(self.h * 0.58)), fill=(57, 135, 229, 34))
+        gd.ellipse((int(self.w * 0.52), int(self.h * 0.35), self.w + 180, self.h + 200), fill=(25, 158, 112, 26))
+        glow = glow.filter(ImageFilter.GaussianBlur(70))
+        bg = Image.alpha_composite(bg, glow)
+
+        # Soft studio drop shadow
+        sh = Image.new("RGBA", (self.w, self.h), (0, 0, 0, 0))
+        sd = ImageDraw.Draw(sh)
+        x0, y0 = self.pad_x, self.pad_top
+        sd.rounded_rectangle((x0, y0 + 8, x0 + self.win_w, y0 + self.win_h + 10), radius=self.radius, fill=(0, 0, 0, 150))
+        sh = sh.filter(ImageFilter.GaussianBlur(16))
+        bg = Image.alpha_composite(bg, sh)
+
+        # Window body & titlebar
+        win = Image.new("RGBA", (self.win_w, self.win_h), (14, 16, 20, 255))
+        wd = ImageDraw.Draw(win)
+        wd.rectangle((0, 0, self.win_w, self.bar_h), fill=(20, 24, 32, 255))
+        wd.line((0, self.bar_h - 1, self.win_w, self.bar_h - 1), fill=(37, 44, 56, 255), width=1)
+
+        # macOS traffic lights
+        cy = self.bar_h // 2
+        for cx, col in ((18, (255, 95, 86, 255)), (38, (255, 189, 46, 255)), (58, (39, 201, 63, 255))):
+            wd.ellipse((cx - 5.5, cy - 5.5, cx + 5.5, cy + 5.5), fill=col)
+
+        # Centered address pill
+        pill_w, pill_h = 440, 22
+        px0 = (self.win_w - pill_w) // 2
+        py0 = (self.bar_h - pill_h) // 2
+        wd.rounded_rectangle((px0, py0, px0 + pill_w, py0 + pill_h), radius=6, fill=(13, 16, 22, 255), outline=(42, 50, 64, 255), width=1)
+        try:
+            font = ImageFont.truetype("/System/Library/Fonts/Menlo.ttc", 11)
+        except Exception:
+            font = ImageFont.load_default()
+        tw = wd.textlength(url_text, font=font)
+        wd.text((px0 + (pill_w - tw) / 2, py0 + 4), url_text, fill=(148, 163, 184, 255), font=font)
+
+        # Rounded window alpha mask
+        mask = Image.new("L", (self.win_w, self.win_h), 0)
+        ImageDraw.Draw(mask).rounded_rectangle((0, 0, self.win_w - 1, self.win_h - 1), radius=self.radius, fill=255)
+        self.mask = mask
+        self.base_bg = bg
+        self.win_template = win
+
+        # Border overlay
+        border = Image.new("RGBA", (self.w, self.h), (0, 0, 0, 0))
+        ImageDraw.Draw(border).rounded_rectangle(
+            (x0, y0, x0 + self.win_w - 1, y0 + self.win_h - 1),
+            radius=self.radius, outline=(51, 61, 78, 255), width=1,
+        )
+        self.border = border
+
+    def wrap(self, content_rgb: Image.Image) -> Image.Image:
+        win = self.win_template.copy()
+        win.paste(content_rgb.convert("RGBA"), (0, self.bar_h))
+        out = self.base_bg.copy()
+        out.paste(win, (self.pad_x, self.pad_top), self.mask)
+        out = Image.alpha_composite(out, self.border)
+        return out.convert("RGB")
+
+
 def save_gif(frames_and_ms, out_path: Path, max_colors=256):
     """Save [(PIL.Image RGB, duration_ms), ...] as a crisp, compact animated GIF."""
     out_path.parent.mkdir(parents=True, exist_ok=True)
     imgs = []
     durs = []
-    # Build a shared global adaptive palette from evenly sampled frames so colors never flicker
     sample = frames_and_ms[:: max(1, len(frames_and_ms) // 8)]
     w, h = frames_and_ms[0][0].size
     strip = Image.new("RGB", (w, h * len(sample)))
@@ -211,8 +290,7 @@ def save_gif(frames_and_ms, out_path: Path, max_colors=256):
         strip.paste(im, (0, i * h))
     pal = strip.quantize(colors=max_colors, method=Image.Quantize.MEDIANCUT, dither=Image.Dither.NONE)
     for im, dur in frames_and_ms:
-        q = im.quantize(palette=pal, dither=Image.Dither.NONE)
-        imgs.append(q)
+        imgs.append(im.quantize(palette=pal, dither=Image.Dither.NONE))
         durs.append(dur)
     imgs[0].save(
         out_path,
@@ -232,7 +310,7 @@ def pulse_button(cdp: CDP, selector: str):
         f"""(() => {{
           const el = document.querySelector({json.dumps(selector)});
           if (!el) return;
-          el.style.boxShadow = '0 0 0 3px rgba(57,135,229,0.85), 0 0 18px rgba(57,135,229,0.55)';
+          el.style.boxShadow = '0 0 0 3px rgba(57,135,229,0.9), 0 0 20px rgba(57,135,229,0.55)';
           el.style.transform = 'scale(1.03)';
         }})()"""
     )
@@ -249,124 +327,113 @@ def unpulse_button(cdp: CDP, selector: str):
     )
 
 
-def smooth_scroll(cdp: CDP, frames, y0, y1, steps=10, step_ms=70):
+def smooth_scroll(cdp: CDP, frame: StudioFrame, frames, y0, y1, steps=9, step_ms=65):
     for i in range(1, steps + 1):
         t = i / steps
         e = 0.5 - 0.5 * math.cos(math.pi * t)
         y = int(round(y0 + (y1 - y0) * e))
         cdp.js(f"window.scrollTo(0, {y})")
         time.sleep(0.04)
-        frames.append((cdp.grab_pil(), step_ms))
+        frames.append((frame.wrap(cdp.grab_pil()), step_ms))
+
+
+def settle_live(cdp: CDP):
+    time.sleep(1.1)
+    cdp.js("if (typeof refreshLive === 'function') refreshLive()", await_promise=True)
+    time.sleep(0.3)
 
 
 def record_hero_storm(cdp: CDP, base: str):
     print("[1/4] Recording hero-storm.gif ...")
-    cdp.set_viewport(1280, 760, 1)
+    W, H = 1280, 720
+    sf = StudioFrame(W, H, "localhost:8787  ·  x-sched demo  ·  Overview")
+    cdp.set_viewport(W, H, 1)
     cdp.goto(f"{base}/?theme=dark&lang=en#tab=overview", wait=1.5, tab="overview")
     cdp.js("window.__demoTrigger('reset')", await_promise=True)
-    time.sleep(0.7)
+    settle_live(cdp)
     cdp.js("window.scrollTo(0, 0)")
-    time.sleep(0.2)
 
-    frames = []
-    # Calm baseline hold
-    frames.append((cdp.grab_pil(), 1400))
+    frames = [(sf.wrap(cdp.grab_pil()), 1450)]
 
-    # Highlight & click Launch 18-Job Storm
     pulse_button(cdp, '[data-demo-act="storm"]')
     time.sleep(0.08)
-    frames.append((cdp.grab_pil(), 420))
+    frames.append((sf.wrap(cdp.grab_pil()), 420))
 
     cdp.js("window.__demoTrigger('storm')", await_promise=True)
     unpulse_button(cdp, '[data-demo-act="storm"]')
-    time.sleep(0.8)
-    frames.append((cdp.grab_pil(), 1700))
+    settle_live(cdp)
+    frames.append((sf.wrap(cdp.grab_pil()), 1800))
 
-    # Smooth scroll down to Machines section to show all 4 hosts & GPUs lighting up
-    target_y = cdp.js("Math.max(520, (document.getElementById('sec-machines')?.offsetTop || 680) - 24)") or 660
-    smooth_scroll(cdp, frames, 0, target_y, steps=10, step_ms=65)
-    frames.append((cdp.grab_pil(), 2200))
+    target_y = cdp.js("Math.max(520, (document.getElementById('sec-machines')?.offsetTop || 680) - 20)") or 660
+    smooth_scroll(cdp, sf, frames, 0, target_y, steps=9, step_ms=65)
+    frames.append((sf.wrap(cdp.grab_pil()), 2300))
 
-    # Scroll cleanly back to top for seamless loop
-    smooth_scroll(cdp, frames, target_y, 0, steps=8, step_ms=55)
-    frames.append((cdp.grab_pil(), 600))
+    smooth_scroll(cdp, sf, frames, target_y, 0, steps=7, step_ms=55)
+    frames.append((sf.wrap(cdp.grab_pil()), 550))
     save_gif(frames, DEMOS_DIR / "hero-storm.gif")
 
 
 def record_live_policy_lend(cdp: CDP, base: str):
     print("[2/4] Recording live-policy-lend.gif ...")
-    cdp.set_viewport(1280, 760, 1)
-    cdp.goto(f"{base}/?theme=dark&lang=en", wait=1.2)
+    W, H = 1280, 720
+    sf = StudioFrame(W, H, "localhost:8787/#tab=policy  ·  Live GPU Access & Rules")
+    cdp.set_viewport(W, H, 1)
+    cdp.goto(f"{base}/?theme=dark&lang=en#tab=policy", wait=1.4, tab="policy")
     cdp.js("window.__demoTrigger('reset')", await_promise=True)
-    time.sleep(0.5)
-    cdp.goto(f"{base}/?theme=dark&lang=en#tab=policy", wait=1.5)
+    settle_live(cdp)
     cdp.js("window.scrollTo(0, 0)")
-    time.sleep(0.2)
 
-    frames = []
-    frames.append((cdp.grab_pil(), 1600))
+    frames = [(sf.wrap(cdp.grab_pil()), 1600)]
 
-    # Highlight GPU 6 chip + Lend button
     pulse_button(cdp, '[data-demo-act="lend"]')
-    cdp.js(
-        """(() => {
-          const cards = [...document.querySelectorAll('#gpu-access .gpu-chip, #gpu-access button, #gpu-access [data-gpu="6"]')];
-          const g6 = cards.find(el => (el.dataset && el.dataset.gpu === '6') || /GPU\\s*6\\b|\\b6\\b/.test(el.textContent || ''));
-          if (g6) g6.style.outline = '2px solid #d29922';
-        })()"""
-    )
-    time.sleep(0.1)
-    frames.append((cdp.grab_pil(), 550))
+    time.sleep(0.08)
+    frames.append((sf.wrap(cdp.grab_pil()), 480))
 
-    # Trigger Lend Shared GPU -> policy v12 -> v13, GPU 6 becomes dashed Lent
     cdp.js("window.__demoTrigger('lend')", await_promise=True)
     unpulse_button(cdp, '[data-demo-act="lend"]')
-    time.sleep(0.9)
-    frames.append((cdp.grab_pil(), 2500))
+    settle_live(cdp)
+    frames.append((sf.wrap(cdp.grab_pil()), 2500))
 
-    # Scroll slightly down to show Sharing & Yield sliders + Fair-share line weights
-    smooth_scroll(cdp, frames, 0, 320, steps=7, step_ms=65)
-    frames.append((cdp.grab_pil(), 1600))
-    smooth_scroll(cdp, frames, 320, 0, steps=6, step_ms=55)
+    smooth_scroll(cdp, sf, frames, 0, 320, steps=7, step_ms=65)
+    frames.append((sf.wrap(cdp.grab_pil()), 1600))
+    smooth_scroll(cdp, sf, frames, 320, 0, steps=6, step_ms=55)
     save_gif(frames, DEMOS_DIR / "live-policy-lend.gif")
 
 
 def record_waste_guard(cdp: CDP, base: str):
     print("[3/4] Recording waste-guard.gif ...")
-    cdp.set_viewport(1280, 760, 1)
-    cdp.goto(f"{base}/?theme=dark&lang=en#tab=overview", wait=1.3, tab="overview")
+    W, H = 1280, 720
+    sf = StudioFrame(W, H, "localhost:8787  ·  4m Waste Guard & perf_kit")
+    cdp.set_viewport(W, H, 1)
+    cdp.goto(f"{base}/?theme=dark&lang=en#tab=overview", wait=1.4, tab="overview")
     cdp.js("window.__demoTrigger('reset')", await_promise=True)
-    time.sleep(0.6)
+    settle_live(cdp)
     cdp.js("window.scrollTo(0, 0)")
 
-    frames = []
-    frames.append((cdp.grab_pil(), 1100))
+    frames = [(sf.wrap(cdp.grab_pil()), 1100)]
 
-    # Click 4m Waste Guard
     pulse_button(cdp, '[data-demo-act="guard"]')
     time.sleep(0.08)
-    frames.append((cdp.grab_pil(), 420))
+    frames.append((sf.wrap(cdp.grab_pil()), 420))
 
     cdp.js("window.__demoTrigger('guard')", await_promise=True)
     unpulse_button(cdp, '[data-demo-act="guard"]')
-    time.sleep(0.85)
-    frames.append((cdp.grab_pil(), 1700))
+    settle_live(cdp)
+    frames.append((sf.wrap(cdp.grab_pil()), 1750))
 
-    # Scroll down to Queue showing 6 bad-decode siblings AUTO-HELD (kind=perf)
-    q_y = cdp.js("Math.max(400, (document.getElementById('sec-queue')?.offsetTop || 1100) - 32)") or 1050
-    smooth_scroll(cdp, frames, 0, q_y, steps=10, step_ms=60)
-    frames.append((cdp.grab_pil(), 2000))
+    q_y = cdp.js("Math.max(400, (document.getElementById('sec-queue')?.offsetTop || 1100) - 28)") or 1050
+    smooth_scroll(cdp, sf, frames, 0, q_y, steps=9, step_ms=60)
+    frames.append((sf.wrap(cdp.grab_pil()), 2100))
 
-    # Scroll back up and click perf_kit Auto-Resume
-    smooth_scroll(cdp, frames, q_y, 0, steps=8, step_ms=55)
+    smooth_scroll(cdp, sf, frames, q_y, 0, steps=7, step_ms=55)
     pulse_button(cdp, '[data-demo-act="fix"]')
     time.sleep(0.08)
-    frames.append((cdp.grab_pil(), 420))
+    frames.append((sf.wrap(cdp.grab_pil()), 420))
 
     cdp.js("window.__demoTrigger('fix')", await_promise=True)
     unpulse_button(cdp, '[data-demo-act="fix"]')
-    time.sleep(0.85)
-    frames.append((cdp.grab_pil(), 2200))
+    settle_live(cdp)
+    frames.append((sf.wrap(cdp.grab_pil()), 2300))
     save_gif(frames, DEMOS_DIR / "waste-guard.gif")
 
 
@@ -385,24 +452,24 @@ def record_cli_xctl(cdp: CDP):
 * {{ box-sizing: border-box; margin: 0; padding: 0; }}
 body {{
   width: 1120px; height: 640px; overflow: hidden;
-  background: radial-gradient(circle at 20% 10%, #172336 0%, #0b1017 65%);
+  background: radial-gradient(circle at 18% 12%, rgba(57,135,229,0.22) 0%, #0a0e15 55%, #090d14 100%);
   display: flex; align-items: center; justify-content: center;
   font-family: 'JBMono', ui-monospace, monospace;
 }}
 .win {{
-  width: 1056px; height: 584px; border-radius: 14px; overflow: hidden;
-  background: #0d1117; border: 1px solid #2b3545;
+  width: 1064px; height: 588px; border-radius: 14px; overflow: hidden;
+  background: #0d1117; border: 1px solid #303a4c;
   box-shadow: 0 24px 64px rgba(0,0,0,0.65);
   display: flex; flex-direction: column;
 }}
 .bar {{
-  height: 38px; background: #161b22; border-bottom: 1px solid #21262d;
+  height: 38px; background: #141820; border-bottom: 1px solid #252c38;
   display: flex; align-items: center; padding: 0 14px; gap: 8px;
 }}
-.dot {{ width: 12px; height: 12px; border-radius: 50%; }}
+.dot {{ width: 11px; height: 11px; border-radius: 50%; }}
 .r {{ background: #ff5f56; }} .y {{ background: #ffbd2e; }} .g {{ background: #27c93f; }}
 .title {{
-  flex: 1; text-align: center; color: #8b949e; font-size: 12.5px; margin-right: 44px;
+  flex: 1; text-align: center; color: #94a3b8; font-size: 12px; margin-right: 44px;
 }}
 .term {{
   flex: 1; padding: 18px 22px; color: #e6edf3; font-size: 13.5px; line-height: 1.56;
@@ -428,7 +495,7 @@ body {{
 <div class="win">
   <div class="bar">
     <span class="dot r"></span><span class="dot y"></span><span class="dot g"></span>
-    <span class="title">xctl — zsh · x-sched v2.1 (powered by x-kernel)</span>
+    <span class="title">xctl — zsh  ·  x-sched v2.2 (powered by x-kernel)</span>
   </div>
   <div class="term" id="t"></div>
 </div>
@@ -468,7 +535,6 @@ cloud-pool    L4      2/3     32/46G     <span class="ok">86%</span>         4.2
     history = ""
     for cmd, out, hold_ms in steps:
         prompt = '<span class="p">❯</span> '
-        # Type command in crisp chunks
         chunks = [cmd[: max(1, int(len(cmd) * f))] for f in (0.28, 0.56, 0.84, 1.0)]
         for ch in chunks:
             cur_html = history + prompt + f'<span class="cmd">{ch}</span><span class="cur"></span>'
@@ -486,23 +552,18 @@ cloud-pool    L4      2/3     32/46G     <span class="ok">86%</span>         4.2
 def capture_static_screenshots(cdp: CDP, base: str):
     print("[5/5] Capturing fresh 2x Retina screenshots (EN + ZH) ...")
     SHOTS_DIR.mkdir(parents=True, exist_ok=True)
-    # Remove stale v2.0 filenames so docs/screenshots/ stays clean
-    for old in ("overview-desktop-dark.png", "overview-desktop.png", "timeline-desktop-dark.png", "rules-desktop-dark.png"):
-        p = SHOTS_DIR / old
-        if p.exists():
-            p.unlink()
+    cdp.set_viewport(1440, 960, 2)
 
-    cdp.set_viewport(1440, 980, 2)
-
-    # 1. Overview Dark EN (active Storm state so dashboard shines!)
+    # 1. Overview Dark EN (settled Storm peak!)
     cdp.goto(f"{base}/?theme=dark&lang=en#tab=overview", wait=1.5, tab="overview")
     cdp.js("window.__demoTrigger('storm')", await_promise=True)
-    time.sleep(0.9)
+    settle_live(cdp)
     cdp.js("window.scrollTo(0, 0)")
     (SHOTS_DIR / "overview-dark.png").write_bytes(cdp.png_bytes())
 
-    # 2. Overview Light EN
+    # 2. Overview Light EN (still in Storm state -> shows 91% util crisp light mode)
     cdp.goto(f"{base}/?theme=light&lang=en#tab=overview", wait=1.5, tab="overview")
+    settle_live(cdp)
     cdp.js("window.scrollTo(0, 0)")
     (SHOTS_DIR / "overview-light.png").write_bytes(cdp.png_bytes())
 
@@ -511,17 +572,17 @@ def capture_static_screenshots(cdp: CDP, base: str):
     cdp.js("window.scrollTo(0, 0)")
     (SHOTS_DIR / "timeline-dark.png").write_bytes(cdp.png_bytes())
 
-    # 4. Rules Dark EN (reset first so GPU 7 is lent, then show clean policy page)
-    cdp.goto(f"{base}/?theme=dark&lang=en#tab=policy", wait=1.2, tab="policy")
+    # 4. Rules Dark EN (reset -> GPU 7 lent cleanly)
+    cdp.goto(f"{base}/?theme=dark&lang=en#tab=policy", wait=1.3, tab="policy")
     cdp.js("window.__demoTrigger('reset')", await_promise=True)
-    time.sleep(0.6)
+    settle_live(cdp)
     cdp.js("window.scrollTo(0, 0)")
     (SHOTS_DIR / "rules-dark.png").write_bytes(cdp.png_bytes())
 
-    # 5. Overview Dark ZH (showcases instant EN <-> 中文 toggle!)
+    # 5. Overview Dark ZH (settled Storm peak!)
     cdp.goto(f"{base}/?theme=dark&lang=zh#tab=overview", wait=1.4, tab="overview")
     cdp.js("window.__demoTrigger('storm')", await_promise=True)
-    time.sleep(0.9)
+    settle_live(cdp)
     cdp.js("window.scrollTo(0, 0)")
     (SHOTS_DIR / "overview-zh.png").write_bytes(cdp.png_bytes())
 
@@ -534,7 +595,7 @@ def main():
     port = srv.server_port
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     base = f"http://127.0.0.1:{port}"
-    cdp = CDP(port=19235, width=1280, height=760, scale=1)
+    cdp = CDP(port=19236, width=1232, height=710, scale=1)
     try:
         record_hero_storm(cdp, base)
         record_live_policy_lend(cdp, base)

@@ -1,0 +1,156 @@
+/* x-sched v2.2 Visual Polish Layer — Linear / Vercel-grade surfaces, typography, and micro-motion */
+
+:root {
+  --font: "Inter", -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", system-ui, sans-serif;
+  --mono: "JetBrains Mono", "SF Mono", ui-monospace, Menlo, Consolas, monospace;
+}
+
+/* Subtle top ambient sheen in dark mode */
+body {
+  background-image: radial-gradient(ellipse 80% 38% at 58% -8%, rgba(57, 135, 229, 0.07), transparent 65%);
+  background-attachment: fixed;
+}
+:root[data-theme="light"] body {
+  --bg: #f1f4f9;
+  --surface: #ffffff;
+  --surface-2: #f7f9fc;
+  --border: #dfe4ec;
+  --border-strong: #c8d1de;
+  background-image: radial-gradient(ellipse 85% 40% at 58% -10%, rgba(42, 120, 214, 0.055), transparent 65%);
+}
+
+/* Sidebar & brand identity */
+.side {
+  background: linear-gradient(180deg, var(--surface) 0%, color-mix(in srgb, var(--surface) 94%, var(--bg)) 100%);
+}
+.brand {
+  gap: 9px;
+  font-weight: 700;
+  font-size: 15px;
+  letter-spacing: -0.025em;
+}
+.brand .xsched-ver {
+  margin-left: auto;
+  font-family: var(--mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 999px;
+  color: var(--line-0);
+  background: color-mix(in srgb, var(--line-0) 13%, transparent);
+  border: 1px solid color-mix(in srgb, var(--line-0) 28%, transparent);
+}
+.app.collapsed .brand .xsched-ver { display: none; }
+
+@keyframes xschedPulse {
+  0%, 100% { box-shadow: 0 0 0 0 rgba(46, 165, 106, 0.55); }
+  55% { box-shadow: 0 0 0 5px rgba(46, 165, 106, 0); }
+}
+.live .dot:not(.warn):not(.crit):not(.off) {
+  animation: xschedPulse 2.4s ease-out infinite;
+}
+
+.nav a {
+  border-radius: 6px;
+  transition: background-color 0.14s ease, color 0.14s ease, box-shadow 0.14s ease;
+}
+.nav a[aria-current="page"] {
+  background: color-mix(in srgb, var(--line-0) 11%, var(--surface-2));
+  color: var(--text);
+  box-shadow: inset 2.5px 0 0 var(--line-0);
+}
+
+/* Page header polish */
+.page-head h1 {
+  font-size: 20px;
+  font-weight: 700;
+  letter-spacing: -0.025em;
+}
+
+/* Elevated surfaces with dark specular hairlines & light ambient shadows */
+.kpi,
+.mcard,
+.panel {
+  border-radius: 10px;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.045), 0 1px 2px rgba(0, 0, 0, 0.22);
+  transition: border-color 0.18s ease, box-shadow 0.18s ease, transform 0.18s ease;
+}
+:root[data-theme="light"] .kpi,
+:root[data-theme="light"] .mcard,
+:root[data-theme="light"] .panel {
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.045), 0 4px 14px rgba(15, 23, 42, 0.03);
+}
+.kpi:hover,
+.mcard:hover {
+  border-color: color-mix(in srgb, var(--line-0) 32%, var(--border-strong));
+}
+
+/* KPI typography & numeric crispness */
+.kpi .label {
+  font-weight: 500;
+  letter-spacing: 0.005em;
+}
+.kpi .value {
+  font-weight: 700;
+  letter-spacing: -0.03em;
+}
+.kpi .value small {
+  letter-spacing: 0;
+  font-weight: 500;
+}
+
+/* Machine cards & GPU tiles */
+.mhead {
+  padding: 13px 16px;
+}
+.mhead .name {
+  font-weight: 650;
+  letter-spacing: -0.015em;
+}
+.gpu {
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--surface-2) 86%, var(--bg));
+  transition: border-color 0.15s ease, background-color 0.15s ease;
+}
+.gpu:hover {
+  border-color: var(--border-strong);
+  background: var(--hover);
+}
+.gpu .util {
+  font-family: var(--mono);
+  font-size: 13px;
+  font-weight: 700;
+}
+.mem {
+  height: 6px;
+  border-radius: 999px;
+}
+.mem > i {
+  border-radius: 999px;
+}
+
+/* Buttons & segmented controls */
+.seg {
+  border-radius: 8px;
+  padding: 2.5px;
+}
+.seg button {
+  border-radius: 5.5px;
+  font-weight: 500;
+  transition: color 0.12s ease, background-color 0.12s ease;
+}
+.seg button[aria-pressed="true"] {
+  font-weight: 600;
+}
+.btn {
+  border-radius: 7px;
+  font-weight: 500;
+  transition: border-color 0.14s ease, color 0.14s ease, background-color 0.14s ease;
+}
+.btn:hover {
+  background: var(--hover);
+}
+.chip {
+  border-radius: 6px;
+  font-weight: 500;
+}
