@@ -40,6 +40,8 @@ class PanelDemoTests(unittest.TestCase):
         self.assertEqual(st, 200)
         self.assertIn("text/html", ct)
         self.assertIn(b"dynamic-cluster-theme", body)
+        self.assertIn(b"activeLineInfo", body)
+        self.assertIn(b"data-legend-line", body)
         self.assertIn(b"/static/i18n-runtime.js", body)
         self.assertIn(b"/static/demo-bar.js", body)
         self.assertIn(b"/static/polish.css", body)
