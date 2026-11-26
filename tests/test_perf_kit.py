@@ -17,10 +17,15 @@ from x_sched.perf_kit import (  # noqa: E402
     PackedShardReader,
     PackedShardWriter,
     build_vllm_cmd,
+    clamp_even_bbox,
     default_cpu_workers,
     enable_fast_torch,
+    ffmpeg_roi_filter,
+    order_longest_first,
     run_cpu_gpu_pipeline,
+    run_dynamic_pool,
     verify_numerical_equiv,
+    yuv420_roi_to_rgb8,
 )
 from x_sched.perf_kit.torch_fast import batched_fft_bandpass, batched_welch_psd  # noqa: E402
 
@@ -34,6 +39,18 @@ def _worker_check_env(x: int) -> dict:
         "mkl": os.environ.get("MKL_NUM_THREADS"),
         "openblas": os.environ.get("OPENBLAS_NUM_THREADS"),
         "pid": os.getpid(),
+    }
+
+
+def _video_pool_worker(item: tuple[str, int]) -> dict:
+    name, weight = item
+    return {
+        "name": name,
+        "weight": weight,
+        "cuda_vis": os.environ.get("CUDA_VISIBLE_DEVICES"),
+        "omp": os.environ.get("OMP_NUM_THREADS"),
+        "av_thr": os.environ.get("AV_CODEC_THREAD_TYPE"),
+        "no_pyc": os.environ.get("PYTHONDONTWRITEBYTECODE"),
     }
 
 
@@ -200,6 +217,62 @@ class TorchFastAndEquivTests(unittest.TestCase):
             self.assertTrue(eq["ok"], eq)
         except ImportError:
             pass
+
+
+class VideoRoiTests(unittest.TestCase):
+    def test_order_longest_first_and_even_bbox_and_ffmpeg_filter(self):
+        items = [("short", 10), ("huge", 500), ("mid", 120)]
+        ordered = order_longest_first(items, weight_fn=lambda x: x[1])
+        self.assertEqual([idx for idx, _ in ordered], [1, 2, 0])
+        self.assertEqual(clamp_even_bbox((3, 5, 19, 25), 20, 24), (2, 4, 20, 24))
+        self.assertEqual(clamp_even_bbox((-5, -3, 1, 1), 16, 16), (0, 0, 2, 2))
+        vf = ffmpeg_roi_filter((10, 20, 110, 220), transpose=1, out_size=(72, 72))
+        self.assertEqual(vf, "crop=100:200:10:20,transpose=1,scale=72:72")
+
+    def test_run_dynamic_pool_preserves_order_and_isolates_worker_env(self):
+        items = [("a", 10), ("b", 90), ("c", 50), ("d", 30)]
+        old_nb = os.environ.get("PYTHONDONTWRITEBYTECODE")
+        os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
+        try:
+            res, st = run_dynamic_pool(
+                items,
+                _video_pool_worker,
+                weight_fn=lambda x: x[1],
+                workers=2,
+                mp_start_method="spawn",
+            )
+        finally:
+            if old_nb is None:
+                os.environ.pop("PYTHONDONTWRITEBYTECODE", None)
+            else:
+                os.environ["PYTHONDONTWRITEBYTECODE"] = old_nb
+        self.assertEqual([r["name"] for r in res], ["a", "b", "c", "d"])
+        self.assertEqual(st["items"], 4)
+        self.assertEqual(st["workers"], 2)
+        for r in res:
+            self.assertEqual(r["cuda_vis"], "")
+            self.assertEqual(r["omp"], "1")
+            self.assertEqual(r["av_thr"], "NONE")
+            self.assertIsNone(r["no_pyc"])
+
+        res0, _ = run_dynamic_pool(items[:2], _video_pool_worker, weight_fn=lambda x: x[1], workers=0)
+        self.assertEqual([r["name"] for r in res0], ["a", "b"])
+        empty_res, empty_st = run_dynamic_pool([], _video_pool_worker)
+        self.assertEqual(empty_res, [])
+        self.assertEqual(empty_st["items"], 0)
+
+    def test_yuv420_roi_to_rgb8_if_numpy_available(self):
+        try:
+            import numpy as np  # type: ignore
+        except ImportError:
+            self.skipTest("numpy not installed in this python")
+        y = np.full((64, 80), 512, dtype=np.uint16)
+        u = np.full((32, 40), 512, dtype=np.uint16)
+        v = np.full((32, 40), 512, dtype=np.uint16)
+        roi = yuv420_roi_to_rgb8(y, u, v, (11, 7, 31, 47), bit_depth=10, rot90_k=1)
+        self.assertEqual(roi.shape, (22, 42, 3))
+        self.assertEqual(roi.dtype, np.uint8)
+        self.assertTrue(np.all(roi == 128))
 
 
 if __name__ == "__main__":

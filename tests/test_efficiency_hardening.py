@@ -600,6 +600,86 @@ class Round3NorthStar(Base):
         decs3 = H.solver.solve(s3, self.now + 4)
         self.assertNotIn(child_reads.id, {d.task for d in decs3}, '读取了父输出路径的作业必须保留 dep_local')
 
+    def test_agent_clears_no_bytecode_and_sets_local_pycache(self):
+        import threading
+        import agent as A
+
+        ag = A.Agent.__new__(A.Agent)
+        ag.root = self.tmp
+        ag.work = '/w/proj'
+        ag.host = 'gpu-node-a'
+        ag.cfg = dict(pool='pool:a', cpu=16, cpu_burst=False, local_tmp=self.tmp)
+        ag.hub = None
+        ag.jobs = {}
+        ag.gpus = {'0': dict(total_gib=24.0, tier='24g')}
+        ag.gs = {}
+        ag.lock = threading.Lock()
+        old_nb = os.environ.get('PYTHONDONTWRITEBYTECODE')
+        old_pc = os.environ.get('PYTHONPYCACHEPREFIX')
+        old_keep = os.environ.get('XK_KEEP_NO_BYTECODE')
+        try:
+            os.environ['PYTHONDONTWRITEBYTECODE'] = '1'
+            os.environ.pop('PYTHONPYCACHEPREFIX', None)
+            os.environ.pop('XK_KEEP_NO_BYTECODE', None)
+            env = ag.job_environment(dict(attempt='t~1', task='t', name='t', slot='gpu-node-a/0', gpu='0', gpu_gib=8, cpu=4))
+            self.assertNotIn('PYTHONDONTWRITEBYTECODE', env)
+            expected_pc = os.path.join(self.tmp, f'xk-pycache-{os.getuid()}')
+            self.assertEqual(env.get('PYTHONPYCACHEPREFIX'), expected_pc)
+            self.assertTrue(os.path.isdir(expected_pc))
+            self.assertEqual(os.stat(expected_pc).st_mode & 0o777, 0o700)
+
+            # Respect explicit opt-out via XK_KEEP_NO_BYTECODE=1
+            os.environ['XK_KEEP_NO_BYTECODE'] = '1'
+            env_keep = ag.job_environment(dict(attempt='t~2', task='t', name='t', slot='gpu-node-a/0', gpu='0', gpu_gib=8, cpu=4))
+            self.assertEqual(env_keep.get('PYTHONDONTWRITEBYTECODE'), '1')
+        finally:
+            for k, v in (('PYTHONDONTWRITEBYTECODE', old_nb), ('PYTHONPYCACHEPREFIX', old_pc), ('XK_KEEP_NO_BYTECODE', old_keep)):
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+    def test_perf_gate_static_antipattern_lint_and_exempt(self):
+        spec = importlib.util.spec_from_file_location('pg', os.path.join(SCRIPTS, 'perf_gate.py'))
+        pg = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(pg)
+        pg.GRACE_DIGEST = False
+
+        bad_py = os.path.join(self.tmp, 'preprocess_slow.py')
+        with open(bad_py, 'w', encoding='utf-8') as fh:
+            fh.write(
+                'stream.thread_type = "AUTO"\n'
+                'arr = frame.to_ndarray(format="rgb48le")\n'
+                'arr = np.rot90(arr, k=1)\n'
+            )
+
+        # 1. Script with PYTHONDONTWRITEBYTECODE=1 + referencing slow python file catches all 3 rules
+        script_bad = '# kind=cpu\n# workers=4\nPYTHONDONTWRITEBYTECODE=1 python3 preprocess_slow.py\n'
+        specs = [dict(name='cpu-pre', script=script_bad, header=dict(gpu_gib=0, cpu=4))]
+        res = pg.check(specs, lambda _s: {}, self.tmp)
+        joined = '\n'.join(res['problems'])
+        self.assertIn('[no_bytecode]', joined)
+        self.assertIn('[video_auto_threads]', joined)
+        self.assertIn('[fullframe_rgb48_rot90]', joined)
+
+        # 2. Commented-out lines do NOT false-trigger
+        script_clean = (
+            '# kind=cpu\n# workers=4\n'
+            '# PYTHONDONTWRITEBYTECODE=1\n'
+            'python3 -c "print(1)"\n'
+        )
+        res_clean = pg.check([dict(name='cpu-ok', script=script_clean, header=dict(gpu_gib=0, cpu=4))], lambda _s: {}, self.tmp)
+        self.assertEqual(res_clean['problems'], [])
+
+        # 3. # perf_lint_exempt=<reason >=4 chars> clears problems and records audit exempts
+        script_ex = '# kind=cpu\n# workers=4\n# perf_lint_exempt=legacy repro check\nPYTHONDONTWRITEBYTECODE=1 python3 preprocess_slow.py\n'
+        res_ex = pg.check([dict(name='cpu-ex', script=script_ex, header=dict(gpu_gib=0, cpu=4))], lambda _s: {}, self.tmp)
+        self.assertEqual(res_ex['problems'], [])
+        ex_keys = {k for k, _ in res_ex['exempts']}
+        self.assertIn('perf_lint_exempt(no_bytecode)', ex_keys)
+        self.assertIn('perf_lint_exempt(video_auto_threads)', ex_keys)
+        self.assertIn('perf_lint_exempt(fullframe_rgb48_rot90)', ex_keys)
+
 
 if __name__ == '__main__':
     unittest.main()

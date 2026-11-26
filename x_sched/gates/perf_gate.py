@@ -70,7 +70,8 @@ KIND_RULES = {
 }
 KINDS = tuple(KIND_RULES)
 GATE_KEYS = ('kind', 'kind_exempt', 'packed', 'pack_rng', 'pack_exempt', 'ckpts', 'parent_ckpts', 'ckpt_exempt', 'workers',
-             'concurrency', 'concurrency_exempt', 'perf_receipt', 'perf_exempt', 'perf_probe', 'vram_exempt', 'probe_exempt')
+             'concurrency', 'concurrency_exempt', 'perf_receipt', 'perf_exempt', 'perf_probe', 'vram_exempt', 'probe_exempt',
+             'perf_lint_exempt')
 # 2026-11-21 用户批准：收据 vram_peak 反虚报/反跨档硬门禁（配合 hub.gpu_oom_escalate 自动升档，消除“怕 OOM 多报 50%”）
 VRAM_TIERS = (22.0, 40.0, 78.0, 130.0)
 VRAM_OVER_X = 1.35
@@ -508,6 +509,59 @@ def all_gpu_problems(specs, hs, ds, root, tasks=None, now=None, ws=None, batch_g
     return probs, grace, ex
 
 
+_PY_REF_RE = re.compile(r'(?:^|[\s"\'])([A-Za-z0-9_./-]+\.py)\b')
+_ANTIPATTERNS = (
+    (
+        'no_bytecode',
+        re.compile(r'\bPYTHONDONTWRITEBYTECODE\s*=\s*["\']?1\b'),
+        '禁止设 PYTHONDONTWRITEBYTECODE=1（共享慢盘冷启动会卡 STAT=Dl 数分钟；agent 已自动重定向 .pyc 到本机 /tmp）',
+    ),
+    (
+        'video_auto_threads',
+        re.compile(r'thread_type\s*=\s*["\']AUTO["\']'),
+        '视频解码设了 thread_type="AUTO"（多 worker 并行会引发核间自旋）；改用单线程解码或 x_sched.perf_kit.video_roi.run_dynamic_pool',
+    ),
+    (
+        'fullframe_rgb48_rot90',
+        re.compile(r'rgb48le.{0,1200}rot90|rot90.{0,1200}rgb48le', re.S),
+        '检测到整帧 rgb48le 色彩转换与 np.rot90 混用（90%+ 背景像素白算）；改用 x_sched.perf_kit.video_roi.yuv420_roi_to_rgb8 先裁 ROI 再转色旋转',
+    ),
+)
+
+
+def static_antipattern_problems(name, script, d, root):
+    """<50ms 静态源码反模式拦截（可经 `# perf_lint_exempt=<理由≥4字>` 豁免并留痕）。"""
+    ex = (d.get('perf_lint_exempt') or '').strip()
+    sources = [('job_script', script or '')]
+    if root and script:
+        seen = set()
+        for m in _PY_REF_RE.finditer(script):
+            rel = m.group(1)
+            if rel in seen or rel.startswith('-'):
+                continue
+            seen.add(rel)
+            cand = rel if os.path.isabs(rel) else os.path.join(root, rel)
+            if os.path.isfile(cand):
+                try:
+                    if os.path.getsize(cand) <= 262144:
+                        with open(cand, encoding='utf-8', errors='replace') as fh:
+                            sources.append((rel, fh.read()))
+                except OSError:
+                    pass
+    probs, exempts = [], []
+    for src_name, text in sources:
+        if not text:
+            continue
+        code_only = re.sub(r'(?m)^\s*#.*$', '', text)
+        for rule_id, rx, advice in _ANTIPATTERNS:
+            if rx.search(code_only):
+                if exempt_ok(ex):
+                    exempts.append((f'perf_lint_exempt({rule_id})', ex))
+                else:
+                    probs.append(f'{name}（{src_name}）命中静态性能反模式 [{rule_id}]：{advice}；确需保留请加 `# perf_lint_exempt=<理由>`')
+    return probs, exempts
+
+
 def check(specs, header_fn, root, extra=None, prior_gpu_h=0.0, tasks=None, now=None, ws=None):
     """整份提交的闸门结果 dict(problems, exempts[(规则, 理由)], warnings, grace, kinds{name: kind}, gpu_h)。只读文件，无其他副作用。"""
     hs = merged_headers(specs, header_fn)
@@ -524,6 +578,9 @@ def check(specs, header_fn, root, extra=None, prior_gpu_h=0.0, tasks=None, now=N
         out['exempts'] += [x for x in e if x not in out['exempts']]
         out['warnings'] += w
         out['kinds'][sp.get('name', '?')] = kind
+        lp, le = static_antipattern_problems(sp.get('name', '?'), sp.get('script') or '', d, root)
+        out['problems'] += lp
+        out['exempts'] += [x for x in le if x not in out['exempts']]
     gpu_h = out['gpu_h']
     if gpu_h > 0 and gpu_h + prior_gpu_h >= GATE_GPU_H:
         keys = []

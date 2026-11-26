@@ -1053,6 +1053,17 @@ class Agent:
             env.setdefault(k, cpu_s)
         env.setdefault('OMP_WAIT_POLICY', 'PASSIVE')
         env.setdefault('TOKENIZERS_PARALLELISM', 'false')
+        # 2026-11-27: prevent slow shared-disk cold-start STAT=Dl from PYTHONDONTWRITEBYTECODE=1;
+        # redirect .pyc cache to user-isolated fast local /tmp (zero impact on other users).
+        if not cfg.get('keep_no_bytecode') and env.get('XK_KEEP_NO_BYTECODE') != '1':
+            env.pop('PYTHONDONTWRITEBYTECODE', None)
+            if not env.get('PYTHONPYCACHEPREFIX'):
+                pc = os.path.join(cfg.get('local_tmp') or '/tmp', f'xk-pycache-{os.getuid()}')
+                try:
+                    os.makedirs(pc, mode=0o700, exist_ok=True)
+                    env['PYTHONPYCACHEPREFIX'] = pc
+                except OSError:
+                    pass
         env.update(XP_ALLOC_GIB=str(gib), XP_ATTEMPT_ID=c.get('attempt', ''),
                    XP_CARD_TIER=self.gpus.get(str(c.get('gpu')), {}).get('tier', ''))      # v3 契约补齐（r196 作业依赖 XP_ALLOC_GIB）
         if c.get('xp_py'):                    # 11-20 # env=<tag>
