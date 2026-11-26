@@ -180,10 +180,14 @@ class CpuGpuPipelineTests(unittest.TestCase):
 
 class SharedVllmAndSandboxTests(unittest.TestCase):
     def test_build_vllm_cmd_uses_explicit_kv_bytes_and_blocks_greedy_util(self):
-        cmd = build_vllm_cmd("Qwen/Qwen3-8B", port=8012, kv_cache_gib=12.0, max_num_seqs=32)
+        cmd = build_vllm_cmd("Qwen/Qwen3-8B", port=8012, kv_cache_gib=12.0, max_num_seqs=32, gpu_memory_utilization=0.45)
         self.assertIn("--kv-cache-memory-bytes", cmd)
         self.assertIn(str(12 * 1024**3), cmd)
+        self.assertIn("--gpu-memory-utilization", cmd)
+        self.assertIn("0.4500", cmd)
         self.assertIn("--enable-prefix-caching", cmd)
+        with self.assertRaises(ValueError):
+            build_vllm_cmd("Qwen/Qwen3-8B", gpu_memory_utilization=0.95)
         with self.assertRaises(ValueError):
             build_vllm_cmd("Qwen/Qwen3-8B", extra=["--gpu-memory-utilization", "0.9"])
 

@@ -30,11 +30,16 @@ def build_vllm_cmd(
     prefix_cache: bool = True,
     served_model_name: str | None = None,
     python_exe: str | None = None,
+    gpu_memory_utilization: float | None = None,
     extra: Sequence[str] = (),
 ) -> list[str]:
     """生成标准化 vLLM OpenAI server 命令（显式 `--kv-cache-memory-bytes`，禁止贪婪整卡预占）。"""
     if kv_cache_gib <= 0:
         raise ValueError("kv_cache_gib must be > 0")
+    if gpu_memory_utilization is not None:
+        u = float(gpu_memory_utilization)
+        if not (0.0 < u <= 0.9):
+            raise ValueError("gpu_memory_utilization must be in (0, 0.9]")
     py = python_exe or os.environ.get("XP_PY") or "python3"
     kv_bytes = int(round(float(kv_cache_gib) * (1024**3)))
     cmd = [
@@ -48,6 +53,8 @@ def build_vllm_cmd(
         "--max-num-seqs", str(int(max_num_seqs)),
         "--kv-cache-memory-bytes", str(kv_bytes),
     ]
+    if gpu_memory_utilization is not None:
+        cmd.extend(["--gpu-memory-utilization", f"{float(gpu_memory_utilization):.4f}"])
     if prefix_cache:
         cmd.append("--enable-prefix-caching")
     if served_model_name:
