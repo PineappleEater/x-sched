@@ -1,11 +1,15 @@
-"""tools.perf_kit — PhD Workspace 跨项目高性能科研计算底座（2026-11-21 建立）。
+"""x_sched.perf_kit — Cross-project high-performance research compute primitives.
 
-提供 4 类经单测验证的标准原语，消除跨项目反复出现的慢实现与噪声邻居：
-- packed_dataset: 零解码顺序二进制分片读写（memmap + manifest），替代重复在线解 PNG/视频/EDF
-- cpu_gpu_pipeline: 隔离 CUDA 上下文与 BLAS 线程的 CPU 预处理 → 单 GPU 批量前向骨架
-- shared_vllm: 显式 --kv-cache-memory-bytes 的共享 vLLM 启动命令 + 有界 CPU 沙箱并发池
-- torch_fast: TF32/bf16/compile 快路径、批量向量化信号滤波/PSD 与数值等价核验器
+Provides 8 unit-tested, stdlib-compatible primitives that eliminate common
+research bottlenecks, silent partial outputs, and evaluation statistics bugs:
+- packed_dataset: zero-decode sequential binary shard reader/writer (mmap + manifest)
+- cpu_gpu_pipeline: CUDA-isolated CPU worker -> single-GPU batched forward pipeline
 - video_roi: ROI-first YUV420 cropping/conversion + LPT dynamic single-thread CPU pool
+- gpu_handoff: GPU forward-only async atomic shard handoff + decoupled CPU post-process pool
+- manifest_verify: cross-node fold/shard completeness, non-empty, and SHA-256 verification
+- paired_stats: subject/cluster-level paired bootstrap CI & sign-flip permutation testing
+- shared_vllm: explicit --kv-cache-memory-bytes vLLM launcher + bounded CPU sandbox pool
+- torch_fast: TF32/bf16/compile fast paths, batched FFT/Welch ops, and numerical equivalence check
 """
 from .packed_dataset import PackedShardReader, PackedShardWriter
 from .cpu_gpu_pipeline import default_cpu_workers, run_cpu_gpu_pipeline
@@ -25,6 +29,27 @@ from .video_roi import (
     order_longest_first,
     run_dynamic_pool,
     yuv420_roi_to_rgb8,
+)
+from .gpu_handoff import (
+    ShardHandoffStore,
+    load_handoff_payload,
+    run_cpu_postprocess_handoff,
+    run_gpu_forward_handoff,
+    safe_shard_stem,
+)
+from .manifest_verify import (
+    assert_complete,
+    build_manifest,
+    sha256_file,
+    verify_expected_grid,
+    verify_manifest,
+    write_manifest,
+)
+from .paired_stats import (
+    align_paired_records,
+    format_paired_summary,
+    paired_bootstrap_ci,
+    paired_sign_flip_pvalue,
 )
 
 __all__ = [
@@ -46,4 +71,19 @@ __all__ = [
     "ffmpeg_roi_filter",
     "order_longest_first",
     "run_dynamic_pool",
+    "ShardHandoffStore",
+    "safe_shard_stem",
+    "load_handoff_payload",
+    "run_gpu_forward_handoff",
+    "run_cpu_postprocess_handoff",
+    "sha256_file",
+    "build_manifest",
+    "write_manifest",
+    "verify_manifest",
+    "verify_expected_grid",
+    "assert_complete",
+    "align_paired_records",
+    "paired_bootstrap_ci",
+    "paired_sign_flip_pvalue",
+    "format_paired_summary",
 ]

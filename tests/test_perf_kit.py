@@ -16,21 +16,49 @@ from x_sched.perf_kit import (  # noqa: E402
     BoundedSandboxPool,
     PackedShardReader,
     PackedShardWriter,
+    ShardHandoffStore,
+    align_paired_records,
+    assert_complete,
+    build_manifest,
     build_vllm_cmd,
     clamp_even_bbox,
     default_cpu_workers,
     enable_fast_torch,
     ffmpeg_roi_filter,
+    format_paired_summary,
+    load_handoff_payload,
     order_longest_first,
+    paired_bootstrap_ci,
+    paired_sign_flip_pvalue,
     run_cpu_gpu_pipeline,
+    run_cpu_postprocess_handoff,
     run_dynamic_pool,
+    run_gpu_forward_handoff,
+    safe_shard_stem,
+    verify_expected_grid,
+    verify_manifest,
     verify_numerical_equiv,
+    write_manifest,
     yuv420_roi_to_rgb8,
 )
 from x_sched.perf_kit.torch_fast import batched_fft_bandpass, batched_welch_psd  # noqa: E402
 
 
 # Top-level worker functions (picklable under spawn)
+def _handoff_post_worker(key: str, shard_path: str) -> dict:
+    payload = load_handoff_payload(shard_path)
+    if isinstance(payload, dict) and "vals" in payload:
+        total = float(sum(payload["vals"]))
+    else:
+        total = float(payload["x"])
+    return {
+        "key": key,
+        "total": total,
+        "cuda_vis": os.environ.get("CUDA_VISIBLE_DEVICES"),
+        "omp": os.environ.get("OMP_NUM_THREADS"),
+    }
+
+
 def _worker_check_env(x: int) -> dict:
     return {
         "x": x * 2,
@@ -273,6 +301,160 @@ class VideoRoiTests(unittest.TestCase):
         self.assertEqual(roi.shape, (22, 42, 3))
         self.assertEqual(roi.dtype, np.uint8)
         self.assertTrue(np.all(roi == 128))
+
+
+class GpuHandoffTests(unittest.TestCase):
+    def test_gpu_forward_resume_and_decoupled_cpu_postprocess(self):
+        d = tempfile.mkdtemp()
+        self.assertNotIn("..", safe_shard_stem("../../etc/passwd"))
+        self.assertNotIn("/", safe_shard_stem("fold0/subj_01"))
+
+        calls = []
+
+        def fake_gpu_batch(batch: list[int]) -> list[dict]:
+            calls.append(list(batch))
+            return [{"x": v * 10} for v in batch]
+
+        items = [1, 2, 3, 4, 5]
+        st1 = run_gpu_forward_handoff(
+            items[:3],
+            fake_gpu_batch,
+            d,
+            key_fn=lambda _i, v: f"fold0/subj_{v}",
+            batch_size=2,
+            io_workers=2,
+        )
+        self.assertEqual(st1["computed"], 3)
+        self.assertEqual(st1["skipped"], 0)
+        self.assertFalse(any(".tmp." in fn for fn in os.listdir(d)))
+
+        st2 = run_gpu_forward_handoff(
+            items,
+            fake_gpu_batch,
+            d,
+            key_fn=lambda _i, v: f"fold0/subj_{v}",
+            batch_size=2,
+            skip_existing=True,
+        )
+        self.assertEqual(st2["skipped"], 3)
+        self.assertEqual(st2["computed"], 2)
+        self.assertEqual(calls[-1], [4, 5])
+
+        ordered_keys = [f"fold0/subj_{v}" for v in items]
+        outs, cpu_st = run_cpu_postprocess_handoff(
+            d,
+            _handoff_post_worker,
+            ordered_keys=ordered_keys,
+            workers=2,
+            mp_start_method="spawn",
+        )
+        self.assertEqual([o["total"] for o in outs], [10.0, 20.0, 30.0, 40.0, 50.0])
+        self.assertEqual(cpu_st["items"], 5)
+        for o in outs:
+            self.assertEqual(o["cuda_vis"], "")
+            self.assertEqual(o["omp"], "1")
+
+    def test_handoff_numpy_npz_roundtrip_if_available(self):
+        try:
+            import numpy as np  # type: ignore
+        except ImportError:
+            self.skipTest("numpy not installed in this python")
+        d = tempfile.mkdtemp()
+        store = ShardHandoffStore(d)
+        rec = store.save("rec_01", {"vals": np.array([1.5, 2.5, 3.0], dtype=np.float32)})
+        self.assertTrue(rec["rel"].endswith(".npz"))
+        self.assertTrue(store.has("rec_01"))
+        loaded = load_handoff_payload(os.path.join(d, rec["rel"]))
+        self.assertAlmostEqual(float(loaded["vals"].sum()), 7.0, places=5)
+
+
+class ManifestVerifyTests(unittest.TestCase):
+    def test_write_verify_manifest_and_expected_grid(self):
+        d = tempfile.mkdtemp()
+        os.makedirs(os.path.join(d, "fold_0"), exist_ok=True)
+        os.makedirs(os.path.join(d, "fold_1"), exist_ok=True)
+        p0 = os.path.join(d, "fold_0", "s1.bin")
+        p1 = os.path.join(d, "fold_1", "s1.bin")
+        with open(p0, "wb") as fh:
+            fh.write(b"fold0-payload-ok")
+        with open(p1, "wb") as fh:
+            fh.write(b"fold1-payload-ok")
+
+        mp = os.path.join(d, "manifest.json")
+        doc = write_manifest(d, mp)
+        self.assertEqual(doc["total_files"], 2)
+        ok_rep = verify_manifest(d, mp, check_sha=True, check_extra=True)
+        self.assertTrue(ok_rep["ok"], ok_rep)
+        assert_complete(ok_rep)
+
+        with open(p1, "wb") as fh:
+            fh.write(b"fold1-payload-NO")
+        bad_sha = verify_manifest(d, mp, check_sha=True)
+        self.assertFalse(bad_sha["ok"])
+        self.assertEqual(len(bad_sha["sha_mismatch"]), 1)
+
+        p_empty = os.path.join(d, "fold_0", "empty.bin")
+        open(p_empty, "wb").close()
+        grid = verify_expected_grid(d, ["fold_0/s1.bin", "fold_0/empty.bin", "fold_2/missing.bin"], min_bytes=1)
+        self.assertFalse(grid["ok"])
+        self.assertEqual(grid["missing"], ["fold_2/missing.bin"])
+        self.assertEqual(grid["empty_or_small"], ["fold_0/empty.bin"])
+        with self.assertRaises(RuntimeError):
+            assert_complete(grid, context="test-grid")
+
+
+class PairedStatsTests(unittest.TestCase):
+    def test_align_guards_against_unmatched_and_nan(self):
+        with self.assertRaises(ValueError):
+            align_paired_records({"a": 1.0, "b": 2.0}, {"a": 1.5})
+        with self.assertRaises(ValueError):
+            align_paired_records({"a": 1.0, "b": float("nan")}, {"a": 1.5, "b": 2.0})
+        ks, bv, cv = align_paired_records(
+            {"a": 1.0, "b": float("nan"), "c": 3.0},
+            {"a": 1.5, "b": 2.0},
+            allow_missing=True,
+            drop_nan=True,
+        )
+        self.assertEqual(ks, ["a"])
+        self.assertEqual(bv, [1.0])
+        self.assertEqual(cv, [1.5])
+
+    def test_bootstrap_ci_clustered_direction_and_sign_flip(self):
+        base, cand, subj = [], [], []
+        for s in range(10):
+            for w in range(4):
+                b_val = 5.0 + 0.1 * s + 0.05 * w
+                base.append(b_val)
+                cand.append(b_val - 0.8 - 0.02 * (s % 3))
+                subj.append(f"S{s:02d}")
+        r1 = paired_bootstrap_ci(base, cand, clusters=subj, n_boot=2000, seed=42, higher_is_better=False)
+        r2 = paired_bootstrap_ci(base, cand, clusters=subj, n_boot=2000, seed=42, higher_is_better=False)
+        self.assertEqual(r1, r2)
+        self.assertEqual(r1["n"], 40)
+        self.assertEqual(r1["n_clusters"], 10)
+        self.assertTrue(r1["significant"])
+        self.assertEqual(r1["direction"], "better")
+        self.assertLess(r1["ci_high"], 0.0)
+        self.assertEqual(r1["win_rate"], 1.0)
+        summary = format_paired_summary(r1, metric_name="MAE", digits=3)
+        self.assertIn("MAE:", summary)
+        self.assertIn("10 clusters", summary)
+
+        p_exact = paired_sign_flip_pvalue(base, cand, clusters=subj)
+        self.assertAlmostEqual(p_exact, 2.0 / 1024.0, places=9)
+
+        tie = paired_bootstrap_ci([1.0, 2.0, 3.0, 4.0], [1.2, 1.8, 3.2, 3.8], n_boot=500, seed=7)
+        self.assertFalse(tie["significant"])
+        self.assertEqual(tie["direction"], "tie")
+        custom = paired_bootstrap_ci(
+            [1.0, 2.0, 3.0, 4.0],
+            [2.0, 3.0, 4.0, 5.0],
+            stat=lambda b, c: (sum(c) - sum(b)) / len(b),
+            n_boot=500,
+            seed=1,
+        )
+        self.assertAlmostEqual(custom["delta"], 1.0, places=6)
+        self.assertTrue(custom["significant"])
 
 
 if __name__ == "__main__":
