@@ -1410,18 +1410,26 @@ class Agent:
 
     def telemetry_loop(self):
         period, gp_every = float(self.cfg.get('tele_s', 1)), float(self.cfg.get('gproc_s', 10))
+        gp_min_gap = float(self.cfg.get('gproc_min_gap_s', 1.5))
         prev, fails = None, 0
         gpx = dict(uu={}, gp={}, ts=0.0)
+        gp_ev = threading.Event()
+        last_used, last_jids, last_gp_trig = {}, None, 0.0
 
         def gproc_loop():       # 逐进程归属扫描在大机器上可能要几秒到十几秒：单独线程，不拖慢每秒采样
             while True:
+                gp_ev.clear()
                 t1 = time.time()
                 try:
                     if gpx['uu']:
                         gpx['gp'], gpx['ts'] = self._gproc(dict(gpx['uu'])), t1
                 except Exception:  # noqa: BLE001
                     pass
-                time.sleep(max(1.0, gp_every - (time.time() - t1)))
+                elapsed = time.time() - t1
+                if gp_ev.is_set():
+                    time.sleep(max(0.0, gp_min_gap - elapsed))
+                else:
+                    gp_ev.wait(max(1.0, gp_every - elapsed))
         threading.Thread(target=gproc_loop, daemon=True).start()
         # 采样与发送分开（2026-11-18）：vol/4v 到 hub 的反向隧道会周期性卡约 10 s，原来 POST 堵住整个循环，
         # 这几秒的采样直接丢失。现在每秒照常采样，发送线程只发最新一份，并附近 30 s 的精简样本（recent），
@@ -1451,6 +1459,17 @@ class Agent:
                 gpus, uu = self._gpu_basic()
                 if uu:
                     gpx['uu'] = uu
+                cur_used = {str(g['i']): float(g.get('used') or 0) for g in gpus}
+                with self.lock:
+                    cur_jids = frozenset(self.jobs.keys())
+                # 2026-11-27: wake _gproc immediately when VRAM shifts >=256 MiB, active jobs change, or on startup
+                vram_jumped = any(abs(cur_used.get(k, 0.0) - last_used.get(k, 0.0)) >= 256.0
+                                  for k in set(cur_used) | set(last_used))
+                jobs_changed = (last_jids is not None and cur_jids != last_jids)
+                if (gpx['ts'] == 0.0 or vram_jumped or jobs_changed) and (t0 - last_gp_trig >= gp_min_gap) and gpx['uu']:
+                    last_gp_trig = t0
+                    gp_ev.set()
+                last_used, last_jids = cur_used, cur_jids
                 gp, gp_ts = gpx['gp'], gpx['ts']
                 cur = self._cpu_sample()
                 busy = None

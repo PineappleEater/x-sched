@@ -185,13 +185,25 @@ def machines(config, access, now=None):
             for j in on:
                 book[j['line']] = book.get(j['line'], 0.0) + float(j['gib'] or 0)
             gp = gproc.get(i) or {}
+            tb = sum(book.values())
             if m['own_whole']:
                 own, attr = used, 'whole'
             elif gp.get('exact'):
-                own, attr = min(used, float(gp.get('own_mib') or 0) / 1024), 'process'
+                gp_own = float(gp.get('own_mib') or 0) / 1024
+                gp_other = float(gp.get('other_mib') or 0) / 1024
+                # 2026-11-27: _gproc polls slower than 1s _gpu_basic; if used jumped above
+                # gp_own + gp_other while our jobs are active on this card, attribute the
+                # transient delta to us (solo -> full delta, shared -> capped at booked tb)
+                # until _gproc catches up, preventing 1-10s false "other" gray flashes.
+                unexplained = used - (gp_own + gp_other)
+                if unexplained > 0.25 and on:
+                    cap = max(tb, used - gp_other) if gp_other < 0.05 else tb
+                    own = min(used, max(gp_own, min(used - gp_other, cap)))
+                else:
+                    own = min(used, gp_own)
+                attr = 'process'
             else:
-                own, attr = min(used, sum(book.values())), 'job_reservation'
-            tb = sum(book.values())
+                own, attr = min(used, tb), 'job_reservation'
             by_line = {ln: v * min(1.0, own / tb) for ln, v in book.items()} if tb and own > 0 else {}
             rest = own - sum(by_line.values())
             if rest > 0.05:
@@ -223,8 +235,11 @@ def frame_rows(config, access, now=None, machines_=None, with_recent=False):
         gs = []
         for g in m['gpus']:
             used, total = float(g['used'] or 0) / 1024, float(g['total'] or 0) / 1024
+            oth = max(0.0, used - g['own_gib'])
+            if oth < 0.005:
+                oth = 0.0
             gs.append(dict(i=g['i'], used=used, total=total, own=g['own_gib'], own_by_line=g['own_by_line'],
-                           other=max(0.0, used - g['own_gib']), util=g['util'], idle=g['idle'], attribution=g['attribution']))
+                           other=round(oth, 3), util=g['util'], idle=g['idle'], attribution=g['attribution']))
         known = bool(gs) and m['ok']
         mt, ma = m.get('mem_total_gb'), m.get('mem_avail_gb')
         books, res = {}, {}

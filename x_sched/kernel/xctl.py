@@ -142,7 +142,8 @@ def ship_code(specs, root=None):
     return specs
 
 GATE_FLAGS = ('kind', 'kind_exempt', 'packed', 'pack_rng', 'pack_exempt', 'ckpts', 'parent_ckpts', 'ckpt_exempt', 'workers',
-              'concurrency', 'concurrency_exempt', 'perf_receipt', 'perf_exempt', 'perf_probe', 'vram_exempt', 'probe_exempt')       # 与 perf_gate.GATE_KEYS 一致（测试核对）
+              'concurrency', 'concurrency_exempt', 'perf_receipt', 'perf_exempt', 'perf_probe', 'vram_exempt', 'probe_exempt',
+              'perf_lint_exempt')       # 与 perf_gate.GATE_KEYS 一致（测试核对）
 
 
 def perf_check(specs, extra=None, dry=False):

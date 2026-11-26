@@ -680,6 +680,71 @@ class Round3NorthStar(Base):
         self.assertIn('perf_lint_exempt(video_auto_threads)', ex_keys)
         self.assertIn('perf_lint_exempt(fullframe_rgb48_rot90)', ex_keys)
 
+    def test_view_transient_gproc_lag_no_gray_flash_and_rounding_clamp(self):
+        import unittest.mock
+        import view as V
+
+        now = 2000.0
+        cfg = {'machines': {
+            'shared-a': {'label': 'SharedA', 'allowed_gpus': [0, 1, 2, 3], 'own_whole': False},
+            'solo-b': {'label': 'SoloB', 'allowed_gpus': [0], 'own_whole': True},
+        }}
+        snap = {
+            'hosts': {'shared-a': {'last': now - 1}, 'solo-b': {'last': now - 1}},
+            'slots': {
+                'shared-a/0': {'host': 'shared-a', 'index': '0', 'vram': 80.0, 'state': 'up', 'tier': '80g'},
+                'shared-a/1': {'host': 'shared-a', 'index': '1', 'vram': 80.0, 'state': 'up', 'tier': '80g'},
+                'shared-a/2': {'host': 'shared-a', 'index': '2', 'vram': 80.0, 'state': 'up', 'tier': '80g'},
+                'shared-a/3': {'host': 'shared-a', 'index': '3', 'vram': 80.0, 'state': 'up', 'tier': '80g'},
+                'solo-b/0': {'host': 'solo-b', 'index': '0', 'vram': 24.0, 'state': 'up', 'tier': '24g'},
+            },
+            'tasks': {
+                'j-solo': {'line': 'sm', 'gpu_gib': 16.0, 'cpu': 4},
+                'j-shared-us': {'line': 'vision', 'gpu_gib': 12.0, 'cpu': 4},
+                'j-shared-steady': {'line': 'bench', 'gpu_gib': 8.0, 'cpu': 4},
+            },
+            'attempts': {
+                'a0': {'id': 'a0', 'task': 'j-solo', 'host': 'shared-a', 'slot': 'shared-a/0', 'state': 'running', 'booked': {'vram': 16.0}},
+                'a1': {'id': 'a1', 'task': 'j-shared-us', 'host': 'shared-a', 'slot': 'shared-a/1', 'state': 'running', 'booked': {'vram': 12.0}},
+                'a2': {'id': 'a2', 'task': 'j-shared-steady', 'host': 'shared-a', 'slot': 'shared-a/2', 'state': 'running', 'booked': {'vram': 8.0}},
+            },
+        }
+        tele = {'hosts': {
+            'shared-a': {
+                'ts': now - 1, 'recv': now - 1,
+                'gpus': [
+                    {'i': '0', 'used': 20 * 1024, 'total': 80 * 1024, 'util': 80},
+                    {'i': '1', 'used': 21 * 1024, 'total': 80 * 1024, 'util': 75},
+                    {'i': '2', 'used': 38 * 1024, 'total': 80 * 1024, 'util': 90},
+                    {'i': '3', 'used': 15 * 1024, 'total': 80 * 1024, 'util': 50},
+                ],
+                'gproc': {
+                    '0': {'exact': True, 'own_mib': 0.0, 'other_mib': 0.0, 'jobs_mib': {}},
+                    '1': {'exact': True, 'own_mib': 0.0, 'other_mib': 10 * 1024.0, 'jobs_mib': {}},
+                    '2': {'exact': True, 'own_mib': 8 * 1024.0, 'other_mib': 10 * 1024.0, 'jobs_mib': {}},
+                    '3': {'exact': True, 'own_mib': 0.0, 'other_mib': 0.0, 'jobs_mib': {}},
+                },
+            },
+            'solo-b': {
+                'ts': now - 1, 'recv': now - 1,
+                'gpus': [{'i': '0', 'used': 60267, 'total': 81920, 'util': 50}],
+                'gproc': {},
+            },
+        }}
+        with unittest.mock.patch.object(V, 'fetch', return_value=(snap, tele, None)):
+            ms = V.machines(cfg, {}, now=now)
+            rows = V.frame_rows(cfg, {}, now=now, machines_=ms)
+        by_i = {g['i']: g for g in rows['shared-a']['gpus']}
+        self.assertAlmostEqual(by_i['0']['own'], 20.0, places=2)
+        self.assertEqual(by_i['0']['other'], 0.0)
+        self.assertAlmostEqual(by_i['1']['own'], 11.0, places=2)
+        self.assertAlmostEqual(by_i['1']['other'], 10.0, places=2)
+        self.assertAlmostEqual(by_i['2']['own'], 8.0, places=2)
+        self.assertAlmostEqual(by_i['2']['other'], 30.0, places=2)
+        self.assertEqual(by_i['3']['own'], 0.0)
+        self.assertAlmostEqual(by_i['3']['other'], 15.0, places=2)
+        self.assertEqual(rows['solo-b']['gpus'][0]['other'], 0.0)
+
 
 if __name__ == '__main__':
     unittest.main()
