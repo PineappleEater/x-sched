@@ -2369,7 +2369,7 @@ class Hub(PortableHub):
                 tasks[t.id]['sync_wait'] = list(t.hdr['sync_wait'])
             if (t.hdr or {}).get('doomed'):
                 tasks[t.id]['doomed'] = t.hdr['doomed']
-            for k in ('kind', 'perf_receipt', 'perf_probe'):   # 11-19：作业类型、性能收据路径（compute_watch 收据对账用）；11-21 性能探针（闸门数探针）
+            for k in ('kind', 'perf_receipt', 'perf_probe', 'issuer_session', 'issuer_label', 'submitted_via'):
                 if (t.hdr or {}).get(k):
                     tasks[t.id][k] = t.hdr[k]
             if t.pools:                                   # 11-19：钉住的池；没写 pin_reason 的标出来（xctl why / 面板 / compute_watch PIN）

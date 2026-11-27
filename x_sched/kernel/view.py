@@ -111,6 +111,10 @@ def _line(t, name=''):
     return line_tag((t or {}).get('line'), name) if name else ((t or {}).get('line') or 'other')
 
 
+def _prov(t):
+    return {k: t[k] for k in ('issuer_session', 'issuer_label', 'submitted_via') if (t or {}).get(k)}
+
+
 def machines(config, access, now=None):
     """panel 机器名 → 面板机器对象（与旧 remote()/local_win() 同形，单位：GPU 显存 MiB）。"""
     now = now or time.time()
@@ -147,7 +151,7 @@ def machines(config, access, now=None):
                              cpu=t.get('cpu'), line=_line(t, a['task']), card=t.get('card') or '', t0=a.get('started_ts') or a.get('dispatched_ts'),
                              est_h=round((t.get('est_s') or 0) / 3600, 2) or None, draining=a.get('draining'), source='xkernel',
                              ram_over=a.get('ram_over'),      # 11-19：主机内存实测 / 声明 > 1.5（面板作业行红色标记）
-                             **_gp(a)))
+                             **_prov(t), **_gp(a)))
         m['node_jobs'] = jobs
         m['jobs'] = jobs
         m['running_count'] = len(jobs)
@@ -161,7 +165,8 @@ def machines(config, access, now=None):
         m['heartbeat_age_s'] = round(now - S['last'], 1) if S else None
         m['job_history'] = [dict(name=a['task'], gpu=(slots.get(a['slot']) or {}).get('index'), gpu_gib=(tasks.get(a['task']) or {}).get('gpu_gib'),
                                  cpu=(tasks.get(a['task']) or {}).get('cpu'), start=a.get('started_ts'), end=a.get('finished_ts'),
-                                 state='done' if a['state'] == 'done' else 'failed', line=_line(tasks.get(a['task']), a['task']))
+                                 state='done' if a['state'] == 'done' else 'failed', line=_line(tasks.get(a['task']), a['task']),
+                                 **_prov(tasks.get(a['task'])))
                             for a in snap['attempts'].values() if a['host'] == h and a['state'] not in ('starting', 'running') and a.get('started_ts')]
         if not T:
             m['err'] = '该机 agent 尚未上报遥测'
@@ -287,7 +292,7 @@ def queue(now=None):
                         # 11-20 #4：就绪后等了多久（上游都完成后起算；没有上游按提交时刻）
                         ready_age_min=(now - max([t.get('submit_ts') or now] + [(T.get(p) or {}).get('finished_ts') or 0
                                                                                for p in (t.get('after') or [])])) / 60,
-                        sync_wait=bool(t.get('sync_wait'))))
+                        sync_wait=bool(t.get('sync_wait')), **_prov(t)))
     return out
 
 
@@ -299,19 +304,7 @@ def eliminated(now=None, keep_s=6 * 3600):
     for n, t in ((snap or {}).get('tasks') or {}).items():
         if t.get('halving_elim') and now - (t.get('finished_ts') or now) <= keep_s:
             out.append(dict(name=n, line=_line(t, n), card=t.get('card') or '', gpu_gib=t.get('gpu_gib'), cpu=t.get('cpu'),
-                            priority=t.get('priority'), reason=t['halving_elim'], age_min=(now - (t.get('submit_ts') or now)) / 60))
-    return out
-
-
-def eliminated(now=None, keep_s=6 * 3600):
-    """11-20 逐轮淘汰：近 keep_s 内被淘汰（含连带取消）的作业；面板作业列表复用 status / reasons 字段显示“已淘汰”和原因。"""
-    now = now or time.time()
-    snap, _, _ = fetch()
-    out = []
-    for n, t in ((snap or {}).get('tasks') or {}).items():
-        if t.get('halving_elim') and now - (t.get('finished_ts') or now) <= keep_s:
-            out.append(dict(name=n, line=_line(t, n), card=t.get('card') or '', gpu_gib=t.get('gpu_gib'), cpu=t.get('cpu'),
-                            priority=t.get('priority'), reason=t['halving_elim'], age_min=(now - (t.get('submit_ts') or now)) / 60))
+                            priority=t.get('priority'), reason=t['halving_elim'], age_min=(now - (t.get('submit_ts') or now)) / 60, **_prov(t)))
     return out
 
 

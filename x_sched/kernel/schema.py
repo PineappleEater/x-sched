@@ -241,7 +241,8 @@ def family(name: str) -> str:
 _LISTS = ('after', 'ext_after', 'v3_parents', 'machines', 'needs', 'needs_files', 'checkpoint_files', 'pools', 'requires_cap', 'outputs', 'code')
 _FLOATS = ('gpu_gib', 'est_h', 'est_s', 'host_mem_gib', 'sm')
 _INTS = ('cpu', 'priority', 'filler', 'items', 'max_retries', 'max_workers', 'packed')
-_TEXT = ('why', 'pin_reason', 'output_key', 'anywhere', 'dep_local', 'code_sha', 'vram_strict', 'ram_strict', 'cpu_strict')
+_TEXT = ('why', 'pin_reason', 'output_key', 'anywhere', 'dep_local', 'code_sha', 'vram_strict', 'ram_strict', 'cpu_strict',
+         'issuer_session', 'issuer_label', 'submitted_via')
 HEADER_DEFAULTS = dict(gpu_gib=0.0, cpu=1, after=[], ext_after=[], priority=5, line='', card='', machines=[], needs=[],
                        needs_files=[], resumable='0', filler=0, est_h=0.0, est_s=0.0, exclusive_gpu='0',
                        host_mem_gib=0.0, checkpoint_files=[], sm=0.0, items=0, item_proto='env',
@@ -249,7 +250,8 @@ HEADER_DEFAULTS = dict(gpu_gib=0.0, cpu=1, after=[], ext_after=[], priority=5, l
                        max_retries=2, max_workers=0, why='', output_key='', pin_reason='', anywhere='', dep_local='', v3_parents=[],
                        code=[], code_sha='',
                        vram_strict='', ram_strict='', cpu_strict='', packed=0, halving='',
-                       kind='', perf_receipt='', pin='', env='', home='')     # kind：11-19 作业类型（train-small|train-large|eval|llm-serve|cpu|api，solver 按类型放置）；perf_receipt：性能收据路径（compute_watch 收据对账）；halving：11-20 逐轮淘汰声明（tools/scripts/halving.py）；11-19：写 1 退出同族实测校准（显存/CPU 只往下调 / 主机内存往下调；内存往上调不可退出）
+                       kind='', perf_receipt='', pin='', env='', home='',
+                       issuer_session='', issuer_label='', submitted_via='')
 
 
 def header(text: str) -> dict:
@@ -306,7 +308,8 @@ def task_from_header(name: str, script: str, h: dict, now: float, pools_of_host=
                 max_retries=h['max_retries'], max_workers=h['max_workers'], item_proto=h['item_proto'],
                 submit_ts=now, family=family(name),
                 hdr=dict({k: h[k] for k in ('card', 'checkpoint_files', 'needs_files', 'why', 'output_key', 'pin_reason', 'v3_parents', 'code', 'code_sha',
-                                       'vram_strict', 'ram_strict', 'cpu_strict', 'packed', 'halving', 'kind', 'perf_receipt', 'pin', 'env', 'home')},
+                                       'vram_strict', 'ram_strict', 'cpu_strict', 'packed', 'halving', 'kind', 'perf_receipt', 'pin', 'env', 'home',
+                                       'issuer_session', 'issuer_label', 'submitted_via')},
                          outputs=list(h['outputs']),     # 11-20：$XP_WORK 下的产物相对路径（# outputs=），完成后登记 work:<task>
                          **({'perf_probe': 1} if str(h.get('perf_probe') or '').strip().lower() in ('1', 'yes', 'true', 'on') else {}),   # 11-21 性能探针（闸门按同卡同族根计数）
                          # 2026-11-18：v3 dependency_locality=local（默认：有前置且未 --anywhere）→ 跟前置作业在同一存储池跑

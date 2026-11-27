@@ -221,7 +221,7 @@ def submit_args(p):
     p.add_argument('--cmd')
     for k in ('--card', '--line', '--needs', '--machines', '--after', '--why', '--pin-reason', '--probe', '--util-waiver',
               '--item-proto', '--fairness-group', '--privacy', '--pools', '--requires-cap', '--outputs', '--code', '--needs-files',
-              '--halving') + tuple('--' + g.replace('_', '-') for g in GATE_FLAGS):
+              '--halving', '--issuer') + tuple('--' + g.replace('_', '-') for g in GATE_FLAGS):
         p.add_argument(k)
     for k in ('--priority', '--cpu', '--cpu-max', '--max-retries', '--array', '--max-workers', '--smoked'):
         p.add_argument(k, type=int)
@@ -258,7 +258,34 @@ def spec_from_args(a, filler=False):
         h['cpu'] = 2                       # 与 v3 节点一致：GPU 作业未写 cpu= 时按 2 核
     if getattr(a, 'halving', None):
         h['halving'] = halving_spec(a.halving, 'submit')
+    if getattr(a, 'issuer', None):
+        h['issuer'] = a.issuer
     return dict(name=a.name, script=script, header={k: v for k, v in h.items() if v is not None})
+
+
+def stamp_provenance(specs, explicit_issuer=None, env=None):
+    """Auto-attach immutable provenance fields (issuer_session/issuer_label/submitted_via) without rejecting."""
+    import provenance as _prov
+    first_actor = None
+    for sp in specs:
+        h = sp.setdefault('header', {})
+        sh = {}
+        try:
+            sh = header(sp.get('script') or '')
+        except Exception:  # noqa: BLE001
+            sh = {}
+        explicit = explicit_issuer or h.pop('issuer', None) or sh.get('issuer')
+        card = h.get('card') or sh.get('card') or ''
+        line = h.get('line') or sh.get('line') or ''
+        p = _prov.detect_provenance(env=env, explicit_issuer=explicit, card=card, line=line)
+        for k in ('issuer_session', 'issuer_label', 'submitted_via'):
+            if not h.get(k) and not sh.get(k) and p.get(k):
+                h[k] = p[k]
+        if first_actor is None:
+            lbl = h.get('issuer_label') or sh.get('issuer_label') or ''
+            sk = h.get('issuer_session') or sh.get('issuer_session') or ''
+            first_actor = f'{lbl} ({_prov.short_session(sk)})' if (lbl and sk) else (lbl or _prov.short_session(sk) or None)
+    return first_actor
 
 
 def halving_spec(v, where):
@@ -314,7 +341,7 @@ def plan_specs(path):
 
 V3_HEADER = ('gpu_gib', 'cpu', 'priority', 'line', 'card', 'est_h', 'est_s', 'host_mem_gib', 'after', 'needs', 'needs_files',
              'checkpoint_files', 'machines', 'max_retries', 'why', 'output_key', 'pin_reason', 'fairness_group',
-             'pools', 'requires_cap', 'outputs', 'sm')
+             'pools', 'requires_cap', 'outputs', 'sm', 'issuer_session', 'issuer_label', 'submitted_via')
 
 
 def v3_plan_specs(path):
@@ -682,9 +709,10 @@ def main(argv=None):
     actor = getattr(a, 'why', None)
     if a.op == 'submit' or (a.op == 'backlog' and a.bcmd == 'add'):
         specs = [spec_from_args(a, filler=a.op == 'backlog')]
+        prov_actor = stamp_provenance(specs, explicit_issuer=getattr(a, 'issuer', None))
         pin_check(specs)
         perf_check(specs, {g: getattr(a, g, None) for g in GATE_FLAGS})
-        return show_submit(post('/v1/submit', dict(tasks=ship_code(specs)), actor), a.json)
+        return show_submit(post('/v1/submit', dict(tasks=ship_code(specs)), actor or prov_actor), a.json)
     if a.op == 'import-v3':
         return cmd_import_v3(a)
     if a.op == 'plan':
@@ -696,11 +724,12 @@ def main(argv=None):
         if a.line and any((sp['header'].get('line') or a.line) != a.line for sp in specs):
             raise SystemExit('plan: --line does not match the plan line')
         raw = json.load(open(files[0]))
+        prov_actor = stamp_provenance(specs, explicit_issuer=raw.get('issuer'))
         pin_check(specs)
         gate = perf_check(specs, {k: raw.get(k) for k in GATE_FLAGS}, dry=act == 'validate')
         if act == 'validate':
             return print(json.dumps(dict(ok=True, action='validate', jobs=[sp['name'] for sp in specs], perf_gate=gate), ensure_ascii=False))
-        return show_submit(post('/v1/submit', dict(tasks=ship_code(specs))), a.json or a.plan_json)
+        return show_submit(post('/v1/submit', dict(tasks=ship_code(specs)), actor or prov_actor), a.json or a.plan_json)
     if a.op == 'status':
         return cmd_status(a)
     if a.op == 'list' or (a.op == 'backlog' and a.bcmd == 'list'):
