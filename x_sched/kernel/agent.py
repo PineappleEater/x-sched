@@ -1228,12 +1228,55 @@ class Agent:
                 return ln.strip()[:160]
         return ''
 
+    OOM_ALLOWED_RE = re.compile(r'([0-9]+(?:\.[0-9]+)?)\s*(GiB|MiB)\s+(?:is\s+)?allowed', re.I)
+    OOM_FREE_RE = re.compile(r'of which\s+([0-9]+(?:\.[0-9]+)?)\s*(GiB|MiB)\s+is\s+free', re.I)
+    OOM_INUSE_RE = re.compile(r'([0-9]+(?:\.[0-9]+)?)\s*(GiB|MiB)\s+(?:memory\s+in\s+use|allocated\s+by\s+PyTorch)', re.I)
+
+    @staticmethod
+    def _to_gib(val_s, unit):
+        v = float(val_s)
+        return v / 1024.0 if str(unit).lower() == 'mib' else v
+
+    def classify_gpu_oom(self, j, ln, peak_gib=0.0):
+        """Distinguish per-process memory_fraction quota OOM (OOM_QUOTA) from physical VRAM OOM (OOM_PHYSICAL)."""
+        cap = float(j.get('gpu_gib') or 0.0)
+        gpus = getattr(self, 'gpus', None) or {}
+        total = float((gpus.get(str(j.get('gpu'))) or {}).get('total_gib') or 0.0)
+        m_allow = self.OOM_ALLOWED_RE.search(ln or '')
+        m_free = self.OOM_FREE_RE.search(ln or '')
+        m_inuse = self.OOM_INUSE_RE.search(ln or '')
+        allowed_gib = self._to_gib(*m_allow.groups()) if m_allow else 0.0
+        free_gib = self._to_gib(*m_free.groups()) if m_free else 0.0
+        used_gib = float(peak_gib or 0.0)
+        if used_gib <= 0 and m_inuse:
+            used_gib = self._to_gib(*m_inuse.groups())
+        is_quota = False
+        if m_allow and (total <= 0 or allowed_gib < 0.95 * total):
+            is_quota = True
+        elif 0 < cap < 0.95 * total and (free_gib >= 1.0 or (0 < used_gib < 0.90 * total)):
+            is_quota = True
+        if is_quota:
+            lim = allowed_gib or cap
+            if used_gib > 0 and lim > 0:
+                return f'OOM_QUOTA({used_gib:.1f}G/{lim:g}G)'
+            if lim > 0:
+                return f'OOM_QUOTA(cap={lim:g}G)'
+            return 'OOM_QUOTA'
+        phys = total or cap
+        if used_gib > 0 and phys > 0:
+            return f'OOM_PHYSICAL({used_gib:.1f}G/{phys:g}G)'
+        if phys > 0:
+            return f'OOM_PHYSICAL(phys={phys:g}G)'
+        return 'OOM_PHYSICAL'
+
     def finish(self, j, rc, reason=''):
         aid = j['attempt']
+        rcpt = self.receipt(j, final=True)
         if rc not in (0, None) and not reason and not j.get('oom') and not j.get('term_at'):
             ln = self.gpu_oom_line(j)
             if ln:
-                reason = 'GPU_OOM: ' + ln
+                tag = self.classify_gpu_oom(j, ln, peak_gib=float((rcpt or {}).get('vram_peak_gib') or 0.0))
+                reason = f'GPU_OOM: {tag} {ln}'
             else:
                 ln = self.import_err_line(j)
                 if ln:
@@ -1245,7 +1288,7 @@ class Agent:
         elif rc == 75 and self.cfg.get('exec_wrapper'):
             # 远端执行主机（Colab）约定：75 = 远端会话不可用（VM 死了/连不上），不是作业失败：报 lost，不扣重试、不排除该主机（11-19）
             rc, reason = None, 'lost: remote session unavailable'
-        self.emit('exit', attempt=aid, rc=rc, reason=reason, receipt=self.receipt(j, final=True), **({'oom': j['oom']} if j.get('oom') else {}))
+        self.emit('exit', attempt=aid, rc=rc, reason=reason, receipt=rcpt, **({'oom': j['oom']} if j.get('oom') else {}))
         self.reap_strays({aid})
         self.jobs.pop(aid, None)
         self.procs.pop(aid, None)

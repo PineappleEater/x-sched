@@ -210,6 +210,73 @@ class AutoUnpin(Base):
         round_(self.hub, self.now)
         self.assertEqual((t.pools, t2.pools), (['pool:a'], ['pool:a']))
 
+    def test_no_unpin_while_after_parent_unfinished_or_sync_wait(self):
+        p = submit(self.hub, 'train-p1', self.now - 7200, gpu_gib=8, machines=['a'])
+        run_att(self.hub, p, 'a/0', self.now - 7000)
+        child = submit(self.hub, 'eval-c1', self.now - 7200, gpu_gib=8, machines=['a'], after=['train-p1'])
+        sw = self.old('sync-s1', machines=['a'])
+        sw.hdr['sync_wait'] = True
+        round_(self.hub, self.now)
+        self.assertEqual(child.pools, ['pool:a'])
+        self.assertEqual(sw.pools, ['pool:a'])
+
+    def test_unpin_timer_starts_after_parent_finished(self):
+        p = submit(self.hub, 'train-p2', self.now - 7200, gpu_gib=8, machines=['a'])
+        p.state = 'done'
+        p.finished_ts = self.now - 600
+        child = submit(self.hub, 'eval-c2', self.now - 7200, gpu_gib=8, machines=['a'], after=['train-p2'])
+        round_(self.hub, self.now)
+        self.assertEqual(child.pools, ['pool:a'])
+        p.finished_ts = self.now - 1900
+        round_(self.hub, self.now)
+        self.assertIsNone(child.pools)
+        self.assertEqual(child.hdr['pools0_pin'], ['pool:a'])
+
+
+class GpuOomPoolBound(unittest.TestCase):
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory()
+        self.now = time.time()
+        self.hub = mk_hub(self._td.name)
+        add_host(self.hub, 'a', 'pool:a', self.now, cards={'0': 24.0})
+        add_host(self.hub, 'b', 'pool:b', self.now, cards={'0': 80.0})
+
+    def tearDown(self):
+        self.hub.db.con.close()
+        self._td.cleanup()
+
+    def _fail(self, t, slot, reason, peak=None):
+        a = run_att(self.hub, t, slot, self.now - 600, receipt=dict(vram_peak_gib=peak) if peak else None)
+        self.hub.end_attempt(a, 1, self.now, reason)
+        return a
+
+    def test_pinned_pool_oom_exceeds_pool_max_fails_immediately(self):
+        t = submit(self.hub, 'pin-oom-1', self.now, gpu_gib=21.0, kind='eval',
+                   pools=['pool:a'], pin_reason='vram_physical_min: data only on pool:a')
+        a = self._fail(t, 'a/0', 'GPU_OOM: OOM_PHYSICAL(23.5G/24G) CUDA out of memory', peak=23.5)
+        self.assertEqual(t.state, 'failed')
+        self.assertIn('OOM_EXCEEDS_POOL_MAX', a.reason)
+
+    def test_pinned_pool_quota_oom_escalates_within_pool_then_fails_at_cap(self):
+        t = submit(self.hub, 'pin-oom-2', self.now, gpu_gib=14.0, kind='eval',
+                   pools=['pool:a'], pin_reason='debug_single_host: pin a')
+        self._fail(t, 'a/0', 'GPU_OOM: OOM_QUOTA(13.8G/14G) CUDA out of memory. 14.00 GiB allowed', peak=13.8)
+        self.assertEqual((t.state, t.req.vram), ('pending', 21.0))
+        a2 = self._fail(t, 'a/0', 'GPU_OOM: OOM_QUOTA(20.9G/21G) CUDA out of memory. 21.00 GiB allowed', peak=20.9)
+        self.assertEqual(t.state, 'failed')
+        self.assertIn('OOM_EXCEEDS_POOL_MAX', a2.reason)
+
+    def test_agent_classifies_quota_vs_physical_oom(self):
+        import agent as A
+        ag = A.Agent.__new__(A.Agent)
+        ag.gpus = {'0': {'total_gib': 24.0}}
+        q = ag.classify_gpu_oom(dict(gpu='0', gpu_gib=14.0),
+                                'CUDA out of memory. 10.00 GiB is free. 14.00 GiB allowed', peak_gib=13.8)
+        p = ag.classify_gpu_oom(dict(gpu='0', gpu_gib=24.0),
+                                'CUDA out of memory. 100.00 MiB is free.', peak_gib=23.5)
+        self.assertEqual(q, 'OOM_QUOTA(13.8G/14G)')
+        self.assertEqual(p, 'OOM_PHYSICAL(23.5G/24G)')
+
 
 if __name__ == '__main__':
     unittest.main()

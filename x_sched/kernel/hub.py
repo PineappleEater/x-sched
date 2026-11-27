@@ -1497,8 +1497,10 @@ class Hub(PortableHub):
                        + '；'.join(rs)[:300] + "。改好作业头（池/能力/数据登记）后 xctl retry。", self.cfg.get('control_host', 'hub'))
 
     def gpu_oom_escalate(self, t, a, now):
-        """11-20 #3（用户批准的硬约束）：作业因 GPU 显存不足失败 → 不原卡重试、不耗重试，自动调大显存预约重排；
-        已占满整卡的强制换更大一档的卡（24G → 48/80G/H200）。最多 GPU_OOM_MAX 次，没有更大的卡就按普通失败走。"""
+        """Auto-escalate VRAM on GPU OOM (up to GPU_OOM_MAX times, without consuming retries).
+        Respects the task's allowed pools (and excluded hosts): if the escalated VRAM exceeds the
+        largest single-GPU slot in allowed pools (or physical OOM occurs on the pool's largest card),
+        fail immediately with OOM_EXCEEDS_POOL_MAX instead of leaving the task deadlocked in pending."""
         n = int(t.hdr.get('gpu_oom_n', 0))
         if n >= GPU_OOM_MAX or t.req.vram <= 0:
             return False
@@ -1507,13 +1509,45 @@ class Hub(PortableHub):
         peak = float((a.receipt or {}).get('vram_peak_gib') or 0)
         old = float(t.req.vram)
         new = max(old * 1.5, peak * 1.2, old + 4.0)
-        if card and old >= 0.85 * card:
-            new = max(new, card + 1.0)                 # 已经独占整卡还爆：同档卡没用，必须换更大的
-        cards = [float(x.vram) for x in self.slots.values() if x.index is not None and x.vram > 0]
-        biggest = max(cards) if cards else 0.0
-        if not biggest or old >= 0.95 * biggest:
-            self.log('GPU_OOM_NO_BIGGER', task=t.id, host=a.host, req=old, biggest=biggest)
-            return False
+        full_card = bool(card and old >= 0.85 * card)
+        if full_card:
+            new = max(new, card + 1.0)
+        excluded = set((t.hdr or {}).get('excluded') or ())
+        eligible = [
+            float(x.vram) for x in self.slots.values()
+            if x.index is not None and x.vram > 0
+            and (t.pools is None or x.pool in t.pools)
+            and x.host not in excluded
+        ]
+        biggest = max(eligible) if eligible else 0.0
+        phys_oom = 'OOM_PHYSICAL' in (a.reason or '')
+        exceeds = (
+            not biggest
+            or old >= 0.95 * biggest
+            or (peak > 0 and peak >= 0.92 * biggest)
+            or (full_card and new > biggest)
+            or (phys_oom and card > 0 and biggest <= card + 0.5)
+        )
+        if exceeds:
+            want = round(new, 1)
+            prev_reason = a.reason or ''
+            a.reason = f'OOM_EXCEEDS_POOL_MAX (need {want:g}G > pool max {biggest:g}G; {prev_reason})'
+            self.db.put_attempt(a)
+            t.hdr['oom_exceeds_pool_max'] = dict(
+                host=a.host, slot=a.slot,
+                pools=list(t.pools) if t.pools is not None else None,
+                old=old, want=want, pool_max=biggest, peak=peak, ts=round(now),
+            )
+            self.finish_task(t, 'failed', now)
+            self.log('GPU_OOM_EXCEEDS_POOL_MAX', task=t.id, host=a.host, slot=a.slot,
+                     pools=t.pools, req=old, want=want, biggest=biggest)
+            pools_s = ','.join(t.pools) if t.pools else 'all'
+            self.alert(
+                f"[{t.line}] {t.id} OOM on {a.slot} ({card:g} GiB): escalated need {want:g} GiB "
+                f"exceeds allowed pool max {biggest:g} GiB (pools={pools_s}); marked failed (OOM_EXCEEDS_POOL_MAX): "
+                f"{prev_reason[:90]}", self.cfg.get('control_host', 'hub')
+            )
+            return True
         new = round(min(new, biggest), 1)
         t.req = dataclasses.replace(t.req, vram=new)
         t.hdr['gpu_oom_n'] = n + 1
@@ -2110,19 +2144,25 @@ class Hub(PortableHub):
             return False
 
     def auto_unpin(self, now):
-        """11-19 用户要求根治“钉死在满机器上、空闲机器接不了”：--machines 钉住、未写 pin_reason、needs 标签全部已登记
-        （求解器的数据副本检查能真正约束它）、没有被 exclude_host 排除过的机器、等满 30 分钟的作业，降为软偏好：
-        原池放进 prefer、pools 置空，原值留在 hdr['pools0_pin']。换到新机器后 120 s 内非 0 退出仍按 exclude_host 排除。"""
+        """Soften legacy machine pins to soft preference after waiting PIN_UNPIN_S once ready.
+        Wait time spent blocked on --after dependencies or sync_wait is never counted: countdown
+        starts only from ready_ts = max(submit_ts, max(parent.finished_ts)) after all parents are done."""
         for t in self.tasks.values():
             if (t.state != 'pending' or not t.pools or (t.hdr or {}).get('pin_reason') or (t.hdr or {}).get('excluded')
-                    or now - t.submit_ts < PIN_UNPIN_S or not all(x in self.artifacts for x in t.artifacts_in)
+                    or (t.hdr or {}).get('sync_wait') or not all(x in self.artifacts for x in t.artifacts_in)
                     or not self.legacy_machines_pin(t)):
+                continue
+            ps = [self.tasks.get(p) for p in t.after]
+            if any(p is not None and p.state != 'done' for p in ps):
+                continue
+            ready_ts = max([t.submit_ts or now] + [(p.finished_ts or 0) for p in ps if p is not None])
+            if now - ready_ts < PIN_UNPIN_S:
                 continue
             t.hdr['pools0_pin'] = list(t.pools)
             t.prefer = sorted(set(t.prefer or []) | set(t.pools))
             t.pools = None
             self.db.put_task(t)
-            self.log('auto_unpin', task=t.id, family=t.family, pools=t.hdr['pools0_pin'], waited_s=round(now - t.submit_ts))
+            self.log('auto_unpin', task=t.id, family=t.family, pools=t.hdr['pools0_pin'], waited_s=round(now - ready_ts))
             self.dirty = True
 
     def solver_params(self, now=None):
