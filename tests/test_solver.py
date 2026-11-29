@@ -618,27 +618,72 @@ class SharedWindowAndEvalSpreadTests(unittest.TestCase):
         )
         self.assertEqual(len(d_full), 1)
 
-    def test_shared_agent_util_60s_sliding_max_blocks_transient_dip(self):
+    def test_shared_agent_util_60s_mean_and_ext_vram_10m_peak(self):
         import agent as A
         ag = A.Agent.__new__(A.Agent)
-        ag.cfg = dict(slot_mode='shared', idle_mem_gib=64.0, share_util_pct=50.0, share_util_window_s=60.0, gpu_margin_gib=2.0)
+        ag.cfg = dict(
+            slot_mode='shared', idle_mem_gib=64.0, share_util_pct=50.0,
+            share_util_window_s=60.0, share_mem_window_s=600.0,
+            share_mem_clear_gib=0.5, share_mem_clear_s=30.0, gpu_margin_gib=2.0,
+        )
         ag.gpus = {'0': dict(tier='80g', total_gib=80.0, limit_gib=79.5)}
         ag.jobs = {}
-        ag.gs = {'0': dict(used=44.0, util=85.0, temp=60.0, ext=44.0)}
+
+        # Sustained busy card with brief dip: mean (90+85+20)/3 = 65% > 50% -> absent.
+        ag.gs = {'0': dict(used=44.0, util=90.0, temp=60.0, ext=44.0)}
         self.assertEqual(ag.cards(now=1000.0)['0']['state'], 'absent')
+        ag.gs = {'0': dict(used=44.0, util=85.0, temp=60.0, ext=44.0)}
+        self.assertEqual(ag.cards(now=1010.0)['0']['state'], 'absent')
         ag.gs = {'0': dict(used=44.0, util=20.0, temp=55.0, ext=44.0)}
-        self.assertEqual(ag.cards(now=1030.0)['0']['state'], 'absent')
-        ag.gs = {'0': dict(used=44.0, util=15.0, temp=45.0, ext=44.0)}
-        c = ag.cards(now=1065.0)['0']
+        self.assertEqual(ag.cards(now=1020.0)['0']['state'], 'absent')
+
+        # Mostly idle card with brief 80% spike: mean 30% <= 50% -> up, but limit respects 10m 44G VRAM peak.
+        ag.gs = {'0': dict(used=30.0, util=10.0, temp=45.0, ext=30.0)}
+        ag.cards(now=1090.0)
+        ag.gs = {'0': dict(used=30.0, util=15.0, temp=45.0, ext=30.0)}
+        ag.cards(now=1100.0)
+        ag.gs = {'0': dict(used=30.0, util=80.0, temp=50.0, ext=30.0)}
+        ag.cards(now=1110.0)
+        ag.gs = {'0': dict(used=30.0, util=15.0, temp=45.0, ext=30.0)}
+        c = ag.cards(now=1120.0)['0']
         self.assertEqual(c['state'], 'up')
+        self.assertAlmostEqual(c['util_avg'], 30.0, places=1)
+        self.assertAlmostEqual(c['external_peak_gib'], 44.0, places=1)
         self.assertAlmostEqual(c['limit_gib'], 34.0, places=1)
-        # Own job running at high util must not taint external sliding window upon completion.
-        ag.jobs = {'a1': dict(gpu='0', vram_gib=20.0)}
-        ag.gs = {'0': dict(used=20.0, util=98.0, temp=70.0, ext=0.0)}
-        self.assertEqual(ag.cards(now=1070.0)['0']['state'], 'up')
-        ag.jobs = {}
+
+        # Neighbor spikes to 68G (>idle_mem_gib) then dips to 40G -> 10m peak still blocks as absent.
+        ag.gs = {'0': dict(used=68.0, util=20.0, temp=55.0, ext=68.0)}
+        self.assertEqual(ag.cards(now=1200.0)['0']['state'], 'absent')
+        ag.gs = {'0': dict(used=40.0, util=15.0, temp=48.0, ext=40.0)}
+        c2 = ag.cards(now=1320.0)['0']
+        self.assertEqual(c2['state'], 'absent')
+        self.assertAlmostEqual(c2['limit_gib'], 10.0, places=1)
+
+        # After 10m window expires, peak decays to 40G -> up with limit 38G.
+        ag.gs = {'0': dict(used=40.0, util=15.0, temp=45.0, ext=40.0)}
+        c3 = ag.cards(now=1810.0)['0']
+        self.assertEqual(c3['state'], 'up')
+        self.assertAlmostEqual(c3['external_peak_gib'], 40.0, places=1)
+        self.assertAlmostEqual(c3['limit_gib'], 38.0, places=1)
+
+        # Neighbor exit (<0.5G) holds for <30s then clears immediately at 30s.
         ag.gs = {'0': dict(used=0.0, util=0.0, temp=40.0, ext=0.0)}
-        self.assertEqual(ag.cards(now=1075.0)['0']['state'], 'up')
+        self.assertAlmostEqual(ag.cards(now=1820.0)['0']['limit_gib'], 38.0, places=1)
+        self.assertAlmostEqual(ag.cards(now=1835.0)['0']['limit_gib'], 38.0, places=1)
+        c6 = ag.cards(now=1850.0)['0']
+        self.assertEqual(c6['state'], 'up')
+        self.assertAlmostEqual(c6['external_peak_gib'], 0.0, places=1)
+        self.assertAlmostEqual(c6['limit_gib'], 78.0, places=1)
+
+        # Own job running at high util & VRAM must not taint external windows upon completion.
+        ag.jobs = {'a1': dict(gpu='0', vram_gib=20.0)}
+        ag.gs = {'0': dict(used=24.0, util=98.0, temp=70.0, ext=None, ext_known=0.0)}
+        self.assertEqual(ag.cards(now=1860.0)['0']['state'], 'up')
+        ag.jobs = {}
+        ag.gs = {'0': dict(used=0.0, util=0.0, temp=40.0, ext=None, ext_known=0.0)}
+        c7 = ag.cards(now=1865.0)['0']
+        self.assertEqual(c7['state'], 'up')
+        self.assertAlmostEqual(c7['limit_gib'], 78.0, places=1)
 
 
 if __name__ == '__main__':

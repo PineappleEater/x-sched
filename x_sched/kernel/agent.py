@@ -493,9 +493,9 @@ class Agent:
         if changed:
             _write_json(self.path('memory', 'gpu_pids_seen.json'), seen)
 
-    def _share_util_peak(self, idx, cur_util, now=None):
-        """Evaluate shared-slot share_util_pct over a 60s sliding max window to avoid jumping onto
-        transient dips (e.g. RL rollout/eval gaps) while still sharing genuinely idle cards."""
+    def _share_util_mean(self, idx, cur_util, now=None):
+        """Evaluate shared-slot share_util_pct over a 60s sliding mean window so brief spikes on
+        mostly-idle cards do not block sharing while sustained heavy jobs remain protected."""
         now = time.time() if now is None else float(now)
         win = float(self.cfg.get('share_util_window_s', 60.0))
         hist = getattr(self, '_util_hist', None)
@@ -503,12 +503,47 @@ class Agent:
             hist = self._util_hist = {}
         buf = hist.setdefault(str(idx), [])
         u = float(cur_util or 0.0)
-        if not buf or buf[-1][0] != now or buf[-1][1] != u:
+        if buf and buf[-1][0] == now:
+            buf[-1] = (now, u)
+        else:
             buf.append((now, u))
         if win > 0:
             cut = now - win
             buf[:] = [(t, v) for t, v in buf if t >= cut]
-        return max((v for _, v in buf), default=u)
+        return sum(v for _, v in buf) / len(buf) if buf else u
+
+    def _share_ext_peak(self, idx, cur_ext=None, now=None):
+        """Track 10-minute sliding max external VRAM high-water mark to avoid OOMing fluctuating
+        neighbor jobs; resets automatically once external VRAM stays <0.5 GiB for >=30s."""
+        now = time.time() if now is None else float(now)
+        win = float(self.cfg.get('share_mem_window_s', 600.0))
+        clear_gib = float(self.cfg.get('share_mem_clear_gib', 0.5))
+        clear_s = float(self.cfg.get('share_mem_clear_s', 30.0))
+        hist = getattr(self, '_ext_hist', None)
+        if hist is None:
+            hist = self._ext_hist = {}
+        zs = getattr(self, '_ext_zero_since', None)
+        if zs is None:
+            zs = self._ext_zero_since = {}
+        k = str(idx)
+        buf = hist.setdefault(k, [])
+        if cur_ext is not None:
+            e = max(0.0, float(cur_ext))
+            if e < clear_gib:
+                if zs.get(k) is None:
+                    zs[k] = now
+                if now - zs[k] >= clear_s:
+                    buf.clear()
+            else:
+                zs[k] = None
+            if buf and buf[-1][0] == now:
+                buf[-1] = (now, max(buf[-1][1], e))
+            else:
+                buf.append((now, e))
+        if win > 0:
+            cut = now - win
+            buf[:] = [(t, v) for t, v in buf if t >= cut]
+        return max((v for _, v in buf), default=(max(0.0, float(cur_ext)) if cur_ext is not None else 0.0))
 
     def cards(self, now=None):
         """心跳里的卡：上限按外部占用压低；预约卡/同门共享卡按 gpus_file 决定 up / acquirable / reclaim。"""
@@ -526,11 +561,20 @@ class Agent:
             s = (gs or {}).get(idx)
             if gs is None or (gs and s is None):
                 row['state'] = 'down'
+            eff_ext = 0.0
             if s:
                 own = sum(max(j.get('vram_gib') or 0, j.get('gpu_gib') or 0) for j in mine)
                 ext = s['ext'] if s.get('ext') is not None else max(s.get('ext_known') or 0.0, s['used'] - own)
+                eff_ext = ext
+                ext_peak = None
+                if mode == 'shared':
+                    ext_obs = s['ext'] if s.get('ext') is not None else (s.get('ext_known') if mine else s.get('used'))
+                    ext_peak = self._share_ext_peak(idx, ext_obs, now)
+                    eff_ext = max(ext, ext_peak)
                 row.update(used_gib=round(s['used'], 2), util=s['util'], external_gib=round(ext, 2),
-                           limit_gib=round(max(0.0, min(g['limit_gib'], g['total_gib'] - ext - margin)), 2))
+                           limit_gib=round(max(0.0, min(g['limit_gib'], g['total_gib'] - eff_ext - margin)), 2))
+                if ext_peak is not None:
+                    row['external_peak_gib'] = round(ext_peak, 2)
             if listed is not None and row['state'] == 'up':
                 if idx in listed:
                     row['limit_gib'] = min(row['limit_gib'], listed[idx])
@@ -538,16 +582,21 @@ class Agent:
                     row['state'] = 'acquirable' if self.cu_gate(idx) else 'down'
                 else:
                     row['state'] = 'reclaim' if mine else 'absent'
-            if mode == 'shared' and mine:
-                _uh = getattr(self, '_util_hist', None)
-                if _uh is not None:
-                    _uh.pop(str(idx), None)
-            if mode == 'shared' and s and row['state'] == 'up' and not mine and (row.get('external_gib') or 0) > self.cfg.get('idle_mem_gib', 2.0):
+            u_avg = None
+            if mode == 'shared':
+                if mine:
+                    _uh = getattr(self, '_util_hist', None)
+                    if _uh is not None:
+                        _uh.pop(str(idx), None)
+                elif s:
+                    u_avg = self._share_util_mean(idx, s['util'], now)
+                    row['util_avg'] = round(u_avg, 1)
+            if mode == 'shared' and s and row['state'] == 'up' and not mine and eff_ext > self.cfg.get('idle_mem_gib', 2.0):
                 # 2026-11-18：外部占用只决定空卡能不能放新作业；卡上有本系统作业时“外部”= 已用−申请，作业实际显存超过申请
                 # 就会被误算成外部，不能据此收回（上线首小时 4v 同一作业被误杀 5 次）。真收回以 gpus_file（keeper）为准。
-                row['state'] = 'absent'      # 同事或过渡期 v3 作业占着这张卡
-            elif mode == 'shared' and s and row['state'] == 'up' and not mine and self._share_util_peak(idx, s['util'], now) > self.cfg.get('share_util_pct', 50):
-                row['state'] = 'absent'                              # 60s sliding max above threshold
+                row['state'] = 'absent'      # external VRAM high-water mark exceeds idle_mem_gib
+            elif mode == 'shared' and s and row['state'] == 'up' and not mine and u_avg is not None and u_avg > self.cfg.get('share_util_pct', 50):
+                row['state'] = 'absent'      # 60s sliding mean util above threshold
             out[idx] = row
         return out
 
@@ -622,14 +671,22 @@ class Agent:
         warm, minw, mins = cfg.get('receipt_warmup_s', 30), cfg.get('receipt_min_window_s', 120), cfg.get('receipt_min_samples', 3)
         self.gs = self.gpu_state()
         if self.gs and self.cfg.get('slot_mode') == 'shared':
-            _mine_gpus = {str(j.get('gpu')) for j in self.jobs.values() if j.get('gpu') is not None}
+            _mine_gpus = {gi for j in self.jobs.values() if j.get('gpu') is not None for gi in str(j['gpu']).split(',')}
             _uh = getattr(self, '_util_hist', None)
             for _idx, _st in self.gs.items():
-                if str(_idx) in _mine_gpus:
+                if not isinstance(_st, dict):
+                    continue
+                _k = str(_idx)
+                if _k in _mine_gpus:
                     if _uh is not None:
-                        _uh.pop(str(_idx), None)
-                elif isinstance(_st, dict) and 'util' in _st:
-                    self._share_util_peak(_idx, _st['util'], now)
+                        _uh.pop(_k, None)
+                    _ext_obs = _st['ext'] if _st.get('ext') is not None else _st.get('ext_known')
+                else:
+                    if 'util' in _st:
+                        self._share_util_mean(_k, _st['util'], now)
+                    _ext_obs = _st['ext'] if _st.get('ext') is not None else _st.get('used')
+                if _ext_obs is not None:
+                    self._share_ext_peak(_k, _ext_obs, now)
         if not self.gs and self.cfg.get('telemetry_statusfile'):
             # 2026-11-23：Colab 等 exec_wrapper 节点通过只读 telemetry_statusfile 上报远端 GPU 读数进收据，不影响槽位 acquirable 状态
             st = _read_json(self.cfg['telemetry_statusfile'], {}) or {}
