@@ -20,12 +20,14 @@ from x_sched.perf_kit import (  # noqa: E402
     align_paired_records,
     assert_complete,
     build_manifest,
+    build_nvdec_roi_cmd,
     build_vllm_cmd,
     clamp_even_bbox,
     default_cpu_workers,
     enable_fast_torch,
     ffmpeg_roi_filter,
     format_paired_summary,
+    iter_nvdec_roi_frames,
     load_handoff_payload,
     order_longest_first,
     paired_bootstrap_ci,
@@ -35,6 +37,7 @@ from x_sched.perf_kit import (  # noqa: E402
     run_dynamic_pool,
     run_gpu_forward_handoff,
     safe_shard_stem,
+    stack_folds_vmap,
     verify_expected_grid,
     verify_manifest,
     verify_numerical_equiv,
@@ -459,6 +462,69 @@ class PairedStatsTests(unittest.TestCase):
         )
         self.assertAlmostEqual(custom["delta"], 1.0, places=6)
         self.assertTrue(custom["significant"])
+
+
+class NvdecAndStackFoldsTests(unittest.TestCase):
+    def test_build_nvdec_roi_cmd_and_safe_early_break_stream(self):
+        cmd_hw, shape_hw = build_nvdec_roi_cmd("clip.mp4", (11, 21, 111, 221), out_size=(72, 72), hwaccel="cuda", cuda_device=1, max_frames=50)
+        self.assertEqual(shape_hw, (72, 72))
+        self.assertIn("-hwaccel", cmd_hw)
+        self.assertIn("cuda", cmd_hw)
+        self.assertIn("-hwaccel_device", cmd_hw)
+        self.assertIn("1", cmd_hw)
+        self.assertIn("-frames:v", cmd_hw)
+        cmd_sw, shape_sw = build_nvdec_roi_cmd("clip.mp4", (0, 0, 64, 48), out_size=(32, 32), hwaccel=None)
+        self.assertEqual(shape_sw, (32, 32))
+        self.assertNotIn("-hwaccel", cmd_sw)
+
+        try:
+            import numpy as np  # type: ignore
+        except ImportError:
+            self.skipTest("numpy not installed in this python")
+
+        fake_ff = os.path.join(tempfile.mkdtemp(), "fake_ffmpeg.py")
+        with open(fake_ff, "w", encoding="utf-8") as fh:
+            fh.write(
+                f"#!{sys.executable}\n"
+                "import sys, time\n"
+                "for i in range(10):\n"
+                "    sys.stdout.buffer.write(bytes([i + 1]) * (4 * 4 * 3))\n"
+                "    sys.stdout.buffer.flush()\n"
+                "time.sleep(5)\n"
+            )
+        os.chmod(fake_ff, 0o755)
+        fake_vid = os.path.join(os.path.dirname(fake_ff), "dummy.mp4")
+        with open(fake_vid, "wb") as fh:
+            fh.write(b"00")
+
+        t0 = time.monotonic()
+        got = []
+        for idx, frm in enumerate(iter_nvdec_roi_frames(fake_vid, (0, 0, 8, 8), out_size=(4, 4), hwaccel=None, ffmpeg_bin=fake_ff)):
+            got.append((idx, int(frm[0, 0, 0]), frm.shape))
+            if idx == 1:
+                break
+        elapsed = time.monotonic() - t0
+        self.assertEqual(got, [(0, 1, (4, 4, 3)), (1, 2, (4, 4, 3))])
+        self.assertLess(elapsed, 2.0)
+
+    def test_stack_folds_vmap_numerical_equivalence(self):
+        with self.assertRaises(ValueError):
+            stack_folds_vmap([])
+        try:
+            import torch  # type: ignore
+            import torch.nn as nn  # type: ignore
+        except ImportError:
+            self.skipTest("torch not installed in this python")
+
+        torch.manual_seed(0)
+        folds = [nn.Sequential(nn.Linear(8, 16), nn.ReLU(), nn.Linear(16, 3)) for _ in range(5)]
+        x = torch.randn(6, 8)
+        ens = stack_folds_vmap(folds)
+        y_vmap = ens(x)
+        with torch.no_grad():
+            y_serial = torch.stack([m.eval()(x) for m in folds], dim=0)
+        self.assertEqual(tuple(y_vmap.shape), (5, 6, 3))
+        self.assertTrue(torch.allclose(y_vmap, y_serial, atol=1e-5))
 
 
 if __name__ == "__main__":

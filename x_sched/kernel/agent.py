@@ -64,11 +64,18 @@ def _xp_limited_import(name, *args, **kwargs):
      def _xp_sample():
       directory=os.environ['XP_MEMORY_DIR'];os.makedirs(directory,exist_ok=True)
       target=os.path.join(directory,str(os.getpid())+'.json')
+      cap_f=os.path.join(directory,'_cap.json')
+      cur_frac=frac
       while True:
        try:
         current=module.cuda.memory_reserved()/2**30;peak=module.cuda.max_memory_reserved()/2**30
         with open(target+'.tmp','w') as f:json.dump({'pid':os.getpid(),'ts':time.time(),'current_gib':current,'peak_gib':peak},f)
         os.replace(target+'.tmp',target)
+        if os.path.exists(cap_f):
+         nf=float((json.load(open(cap_f)) or {}).get('frac') or 0.0)
+         if 0.0 < nf < cur_frac - 0.005:
+          cur_frac=max(nf, min(1.0, (peak * 1.05) / max(float(os.environ.get('XP_GPU_BURST_GIB') or 1.0) / max(frac, 1e-4), 1.0)))
+          for i in range(module.cuda.device_count()):module.cuda.set_per_process_memory_fraction(min(1.0,cur_frac),i)
        except Exception:pass
        time.sleep(5)
    finally:_xp_busy=False
@@ -545,6 +552,11 @@ class Agent:
             buf[:] = [(t, v) for t, v in buf if t >= cut]
         return max((v for _, v in buf), default=(max(0.0, float(cur_ext)) if cur_ext is not None else 0.0))
 
+    def _pol(self, key, default=None):
+        """Hot policy lookup: prefer hub /v1/poll policy_overrides, falling back to local agent.json."""
+        ov = getattr(self, 'policy_ov', None) or {}
+        return ov[key] if ov.get(key) is not None else self.cfg.get(key, default)
+
     def cards(self, now=None):
         """心跳里的卡：上限按外部占用压低；预约卡/同门共享卡按 gpus_file 决定 up / acquirable / reclaim。"""
         now = time.time() if now is None else float(now)
@@ -552,9 +564,15 @@ class Agent:
         listed = None
         if self.cfg.get('gpus_file'):
             listed = {str(k): float(v) for k, v in (_read_json(self.cfg['gpus_file'], {}) or {}).items()}
-        margin = float(self.cfg.get('gpu_margin_gib', 2.0))
+        margin = float(self._pol('gpu_margin_gib', 2.0))
+        share_pct = float(self._pol('share_util_pct', 50))
+        cap_ov = self._pol('gpu_cap_gib', None)
+        pmode = (getattr(self, 'policy_ov', None) or {}).get('mode')
         for idx, g in self.gpus.items():
-            row = dict(tier=g['tier'], total_gib=g['total_gib'], limit_gib=g['limit_gib'], state='up')
+            glim = min(float(g['limit_gib']), float(cap_ov)) if cap_ov is not None else float(g['limit_gib'])
+            row = dict(tier=g['tier'], total_gib=g['total_gib'], limit_gib=round(glim, 2), state='up')
+            if pmode:
+                row['policy_mode'] = pmode
             if 'acquire_cost' in g:
                 row['acquire_cost'] = g['acquire_cost']
             mine = [j for j in self.jobs.values() if str(j.get('gpu')) == idx]
@@ -572,7 +590,7 @@ class Agent:
                     ext_peak = self._share_ext_peak(idx, ext_obs, now)
                     eff_ext = max(ext, ext_peak)
                 row.update(used_gib=round(s['used'], 2), util=s['util'], external_gib=round(ext, 2),
-                           limit_gib=round(max(0.0, min(g['limit_gib'], g['total_gib'] - eff_ext - margin)), 2))
+                           limit_gib=round(max(0.0, min(glim, g['total_gib'] - eff_ext - margin)), 2))
                 if ext_peak is not None:
                     row['external_peak_gib'] = round(ext_peak, 2)
             if listed is not None and row['state'] == 'up':
@@ -591,11 +609,9 @@ class Agent:
                 elif s:
                     u_avg = self._share_util_mean(idx, s['util'], now)
                     row['util_avg'] = round(u_avg, 1)
-            if mode == 'shared' and s and row['state'] == 'up' and not mine and eff_ext > self.cfg.get('idle_mem_gib', 2.0):
-                # 2026-11-18：外部占用只决定空卡能不能放新作业；卡上有本系统作业时“外部”= 已用−申请，作业实际显存超过申请
-                # 就会被误算成外部，不能据此收回（上线首小时 4v 同一作业被误杀 5 次）。真收回以 gpus_file（keeper）为准。
+            if mode == 'shared' and s and row['state'] == 'up' and not mine and eff_ext > self._pol('idle_mem_gib', 2.0):
                 row['state'] = 'absent'      # external VRAM high-water mark exceeds idle_mem_gib
-            elif mode == 'shared' and s and row['state'] == 'up' and not mine and u_avg is not None and u_avg > self.cfg.get('share_util_pct', 50):
+            elif mode == 'shared' and s and row['state'] == 'up' and not mine and u_avg is not None and u_avg > share_pct:
                 row['state'] = 'absent'      # 60s sliding mean util above threshold
             out[idx] = row
         return out
@@ -687,6 +703,8 @@ class Agent:
                     _ext_obs = _st['ext'] if _st.get('ext') is not None else _st.get('used')
                 if _ext_obs is not None:
                     self._share_ext_peak(_k, _ext_obs, now)
+        if self.gs and self.jobs:
+            self._refresh_vram_caps()
         if not self.gs and self.cfg.get('telemetry_statusfile'):
             # 2026-11-23：Colab 等 exec_wrapper 节点通过只读 telemetry_statusfile 上报远端 GPU 读数进收据，不影响槽位 acquirable 状态
             st = _read_json(self.cfg['telemetry_statusfile'], {}) or {}
@@ -965,6 +983,8 @@ class Agent:
             return False
         self.connected = True
         with self.lock:
+            if isinstance(resp.get('policy_overrides'), dict):
+                self.policy_ov = resp['policy_overrides']
             sent = {e['eid'] for e in events}
             self.outbox = [e for e in self.outbox if e['eid'] not in sent]
             _write_json(self.path('outbox.json'), self.outbox)
@@ -1122,15 +1142,93 @@ class Agent:
         want = max(free * 0.5, min(float(cfg.get('gpu_cpu_normal', 8)), free)) if gpu else free * 0.5
         return float(int(min(cap, max(declared, want))))
 
+    def _card_safe_cap(self, g_id):
+        """Safe usable VRAM ceiling for this card after subtracting external 10m peak and margin."""
+        g = (getattr(self, 'gpus', None) or {}).get(str(g_id)) or {}
+        total = float(g.get('total_gib', self.cfg.get('gpu_total_gib', 24.0)) or 24.0)
+        cap_ov = self._pol('gpu_cap_gib', None)
+        lim = min(float(g.get('limit_gib', total)), float(cap_ov)) if cap_ov is not None else float(g.get('limit_gib', total))
+        margin = float(self._pol('gpu_margin_gib', 2.0))
+        s = (getattr(self, 'gs', None) or {}).get(str(g_id))
+        mine = [j for j in (getattr(self, 'jobs', None) or {}).values() if str(j.get('gpu')) == str(g_id)]
+        if s:
+            own = sum(max(j.get('vram_gib') or 0, j.get('gpu_gib') or 0) for j in mine)
+            ext = s['ext'] if s.get('ext') is not None else max(s.get('ext_known') or 0.0, s['used'] - own)
+            if self.cfg.get('slot_mode') == 'shared':
+                ext = max(ext, self._share_ext_peak(str(g_id), None))
+            lim = max(0.0, min(lim, total - ext - margin))
+        if self.cfg.get('gpus_file'):
+            listed = _read_json(self.cfg['gpus_file'], {}) or {}
+            if str(g_id) in listed:
+                lim = min(lim, float(listed[str(g_id)]))
+        return lim, total, mine
+
+    def vram_grant(self, c):
+        """All-card dynamic transient VRAM headroom (no >24G gate):
+        keeps XP_ALLOC_GIB equal to declared steady-state gib while granting up to
+        min(max(0.5*gib, min(8G, 0.25*total)), 0.75*unbooked_headroom) on XP_GPU_FRACTION."""
+        gib = float(c.get('gpu_gib') or 0.0)
+        if gib <= 0 or c.get('gpu') is None:
+            return 0.0
+        if c.get('vram_strict_cap') or self.cfg.get('vram_burst') is False:
+            return gib
+        gids = [x.strip() for x in str(c['gpu']).split(',') if x.strip()]
+        if not gids:
+            return gib
+        caps = []
+        for gid in gids:
+            lim, total, mine = self._card_safe_cap(gid)
+            other = sum(max(j.get('vram_gib') or 0, j.get('gpu_gib') or 0) for j in mine if j.get('attempt') != c.get('attempt'))
+            avail_extra = max(0.0, (lim - other - gib) * 0.75)
+            want_extra = max(gib * 0.5, min(8.0, 0.25 * total))
+            caps.append(min(total, max(gib, min(lim, gib + min(want_extra, avail_extra)))))
+        return round(min(caps), 2)
+
+    def _write_vram_cap_file(self, name, cap_gib, total_gib):
+        if not name or cap_gib <= 0 or total_gib <= 0:
+            return
+        try:
+            mdir = self.path('memory', name)
+            os.makedirs(mdir, exist_ok=True)
+            p = os.path.join(mdir, '_cap.json')
+            frac = round(min(1.0, cap_gib / total_gib), 4)
+            with open(p + '.tmp', 'w') as f:
+                json.dump(dict(frac=frac, cap_gib=round(cap_gib, 2), total_gib=round(total_gib, 2)), f)
+            os.replace(p + '.tmp', p)
+        except OSError:
+            pass
+
+    def _refresh_vram_caps(self):
+        """Step down _cap.json smoothly when co-tenant jobs stack or external VRAM rises."""
+        if self.cfg.get('vram_burst') is False:
+            return
+        gpus_map = getattr(self, 'gpus', None) or {}
+        for j in list(self.jobs.values()):
+            gib = float(j.get('gpu_gib') or 0.0)
+            if gib <= 0 or j.get('gpu') is None:
+                continue
+            gid = str(j['gpu']).split(',')[0].strip()
+            total = float((gpus_map.get(gid) or {}).get('total_gib', self.cfg.get('gpu_total_gib', 24.0)) or 24.0)
+            cap = self.vram_grant(j)
+            if abs(cap - float(j.get('vram_cap_gib') or 0.0)) >= 0.25:
+                j['vram_cap_gib'] = cap
+                self._write_vram_cap_file(j.get('name'), cap, total)
+
     def job_environment(self, c):
         cfg, gib = self.cfg, c.get('gpu_gib', 0)
         cpu = c['cpu_granted'] = self.cpu_grant(c)
         env = dict(os.environ, **cfg.get('env', {}))
         env.update(cfg.get('env_by_line', {}).get(c.get('line', ''), {}))
-        total = self.gpus.get(str(c.get('gpu')), {}).get('total_gib', cfg.get('gpu_total_gib', 24.0))
+        gpus_map = getattr(self, 'gpus', None) or {}
+        gid0 = str(c.get('gpu') or '').split(',')[0].strip()
+        total = (gpus_map.get(gid0) or {}).get('total_gib', cfg.get('gpu_total_gib', 24.0))
+        cap_gib = c['vram_cap_gib'] = self.vram_grant(c) if (gib and c.get('gpu') is not None) else float(gib or 0.0)
+        frac_s = f'{min(1.0, cap_gib / total):.4f}' if (cap_gib and total) else '0.0000'
+        if cap_gib > 0 and not cfg.get('exec_wrapper'):
+            self._write_vram_cap_file(c.get('name'), cap_gib, total)
         cpu_s = str(int(cpu) if float(cpu).is_integer() else cpu)
         env.update(XP_MACHINE=cfg.get('job_machine', self.host), XP_WORK=self.work, XP_JOB=c['name'], XP_CPU=cpu_s, XP_CPU_DECLARED=str(c.get('cpu', 1)), XP_GPU_GIB=str(gib),
-                   XP_GPU_FRACTION=f'{gib / total:.4f}', SM_GPU_FRACTION=f'{gib / total:.4f}', WIN_GPU_GIB=str(gib),
+                   XP_GPU_BURST_GIB=str(cap_gib), XP_GPU_FRACTION=frac_s, SM_GPU_FRACTION=frac_s, WIN_GPU_GIB=str(gib),
                    CUDA_VISIBLE_DEVICES=str(c['gpu']) if c.get('gpu') is not None else '',
                    JOB_PROGRESS=self.path('progress', c['name'] + '.json'), XP_PEAK_FILE=self.path('peaks', c['name'] + '.peak.json'),
                    XP_MEMORY_DIR=self.path('memory', c['name']), XK_CHECKPOINT_FILE=self.path('checkpoints', c['name'] + '.json'),

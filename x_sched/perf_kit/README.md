@@ -8,12 +8,12 @@
 |---|---|---|
 | [`packed_dataset.py`](packed_dataset.py) | 评测/训练反复在线解码原始 PNG/AVI/EDF/深度图（占全组近一半 GPU·h） | `PackedShardWriter`、`PackedShardReader`、`PackedTorchDataset` |
 | [`cpu_gpu_pipeline.py`](cpu_gpu_pipeline.py) | `ProcessPool` worker 触碰 CUDA（16 worker = 16 个 CUDA 上下文）或 BLAS 线程自旋 | `run_cpu_gpu_pipeline`、`default_cpu_workers` |
-| [`video_roi.py`](video_roi.py) | 整帧 `rgb48le` + `np.rot90` 后才裁 ~6% ROI、`thread_type="AUTO"` 抢核、静态分片长尾 | `yuv420_roi_to_rgb8`、`ffmpeg_roi_filter`、`run_dynamic_pool` |
+| [`video_roi.py`](video_roi.py) | 整帧 `rgb48le` + `np.rot90` 后才裁 ~6% ROI、`thread_type="AUTO"/"FRAME"` 抢核或 Py3.12 GIL 死锁、静态分片长尾 | `iter_nvdec_roi_frames`、`build_nvdec_roi_cmd`、`yuv420_roi_to_rgb8`、`ffmpeg_roi_filter`、`run_dynamic_pool` |
 | [`gpu_handoff.py`](gpu_handoff.py) | GPU 作业前向 5 秒却被串行 CPU 解码/滤波/打分堵死整卡 0% 利用率 | `run_gpu_forward_handoff`、`run_cpu_postprocess_handoff`、`ShardHandoffStore` |
 | [`manifest_verify.py`](manifest_verify.py) | 作业标 `done` 但跨机同步缺折/空文件/截断，导致下游静默偏置汇总 | `write_manifest`、`verify_manifest`、`verify_expected_grid`、`assert_complete` |
 | [`paired_stats.py`](paired_stats.py) | 按窗口而非受试者/聚类做 bootstrap 导致 CI 假窄、或静默丢 NaN/缺 ID | `align_paired_records`、`paired_bootstrap_ci`、`paired_sign_flip_pvalue`、`format_paired_summary` |
 | [`shared_vllm.py`](shared_vllm.py) | vLLM 贪婪占满整卡显存、多轮 REPL 沙箱超订 CPU 核数 | `build_vllm_cmd`、`BoundedSandboxPool` |
-| [`torch_fast.py`](torch_fast.py) | 漏开 TF32/bf16、Python 循环逐窗调 SciPy 滤波/FFT、优化后漏做数值等价校验 | `enable_fast_torch`、`batched_fft_bandpass`、`batched_welch_psd`、`verify_numerical_equiv` |
+| [`torch_fast.py`](torch_fast.py) | 漏开 TF32/bf16、K 折同构模型串行前向、Python 循环逐窗调 SciPy 滤波/FFT、漏做数值等价校验 | `enable_fast_torch`、`stack_folds_vmap`、`batched_fft_bandpass`、`batched_welch_psd`、`verify_numerical_equiv` |
 
 ## 最小用法示例
 

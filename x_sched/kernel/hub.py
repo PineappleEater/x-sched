@@ -36,6 +36,13 @@ from agent import sign
 
 ALIVE = ('starting', 'running')
 POLICY_HOST = {}                               # Optional host -> policy name alias map (overridden by cfg['host_aliases'])
+POLICY_TWINS = {}                              # Optional host -> twin policy names for worst-case merge (overridden by cfg['policy_twins'])
+MODE_RANK = {'收敛': 0, '正常': 1, '激进': 2}
+MODE_TABLE = {
+    '收敛': dict(share_util_pct=20.0, gpu_margin_gib=4.0, pack=0.88, stack_heavy=False, stack_probe_s=900.0, tier_over=6.0),
+    '正常': dict(share_util_pct=50.0, gpu_margin_gib=2.0, pack=0.92, stack_heavy=True, stack_probe_s=600.0, tier_over=3.0),
+    '激进': dict(share_util_pct=75.0, gpu_margin_gib=1.0, pack=0.96, stack_heavy=True, stack_probe_s=180.0, tier_over=1.0),
+}
 V3_DEAD = ('FAILED', 'CANCELLED', 'SUPERSEDED')
 
 # ------------------------------------------------------------ 11-19 自动 Colab 资格（用户：“有任务在排队，按理应该自动用 colab 算力”）
@@ -719,6 +726,40 @@ class Hub(PortableHub):
     def get_policy(self):
         self.policy_refresh()
         return dict(self.policy)
+
+    def _effective_host_mode(self, host):
+        pmach = self.policy.get('machines') or {}
+        twins_cfg = self.cfg.get('policy_twins') or POLICY_TWINS
+        aliases = self.cfg.get('host_aliases') or POLICY_HOST
+        twins = twins_cfg.get(host) or (aliases.get(host, host),)
+        modes = [pmach[k]['mode'] for k in twins if isinstance(pmach.get(k), dict) and pmach[k].get('mode') in MODE_RANK]
+        return min(modes, key=lambda m: MODE_RANK[m]) if modes else '正常'
+
+    def agent_policy_overrides(self, host):
+        """Translate 3-tier mode + per-host tune/limits into hot agent overrides returned on /v1/poll."""
+        self.policy_refresh()
+        if not self.policy:
+            return {}
+        mode = self._effective_host_mode(host)
+        tpar = MODE_TABLE.get(mode, MODE_TABLE['正常'])
+        aliases = self.cfg.get('host_aliases') or POLICY_HOST
+        pk = aliases.get(host, host)
+        pm = (self.policy.get('machines') or {}).get(host) or (self.policy.get('machines') or {}).get(pk) or {}
+        mp = ((self.policy.get('mode_parameters') or {}).get(host) or (self.policy.get('mode_parameters') or {}).get(pk) or {}).get(mode) or {}
+        tune = (pm.get('tune') or {}).get(mode) or {}
+        out = dict(
+            mode=mode,
+            share_util_pct=float(mp.get('share_util_pct', tpar['share_util_pct'])),
+            gpu_margin_gib=float(tune.get('gpu_margin_gib', mp.get('gpu_margin_gib', tpar['gpu_margin_gib']))),
+            policy_revision=self.policy.get('revision'),
+        )
+        cap = tune.get('gpu_cap_gib')
+        lim_gib = ((self.policy.get('machine_limits') or {}).get(pk) or {}).get('gpu_gib')
+        if cap is not None or lim_gib is not None:
+            vals = [float(x) for x in (cap, lim_gib) if isinstance(x, (int, float))]
+            if vals:
+                out['gpu_cap_gib'] = min(vals)
+        return out
 
     def op_policy(self, body):
         self.policy_refresh()
@@ -1853,7 +1894,12 @@ class Hub(PortableHub):
         for k, v in (self.cfg.get('bw') or {}).items():
             if not self.relay.enabled or (k not in self.relay.bw and f'{k}@direct' not in bw and f'{k}@shared' not in bw):
                 bw[k] = v
-        return Snapshot(tuple(slots), hosts, tuple(ready), tuple(runs), dict(self.cfg.get('quotas', {})),
+        quotas = dict(self.cfg.get('quotas', {}))
+        bqg = self.cfg.get('booking_quota_group')
+        b_cards = (self.policy.get('booking') or {}).get('account_cards')
+        if bqg and isinstance(b_cards, int) and b_cards >= 0:
+            quotas[bqg] = b_cards
+        return Snapshot(tuple(slots), hosts, tuple(ready), tuple(runs), quotas,
                         dict(self.policy.get('line_weights', {})), arts, reps,
                         frozenset(self.staging), bw, dict(self.cfg.get('tier_speed', {})),
                         self.solver_params(now), self.thru_stats(now),
@@ -2166,7 +2212,7 @@ class Hub(PortableHub):
             self.dirty = True
 
     def solver_params(self, now=None):
-        """hub.json 的 solver 段 + compute_policy.json colab 段的溢出判据（用户 11-18：比本地排队早 ≥ 10 分钟完成才开 Colab）。"""
+        """hub.json solver section + live 3-tier mode_parameters, host_baseline, line_gates, and colab policy."""
         cp = self.policy.get('colab') or {}
         p = dict(self.cfg.get('solver', {}))
         p['colab_min_gain_s'] = float(cp.get('min_gain_s', 600))
@@ -2174,6 +2220,36 @@ class Hub(PortableHub):
         p['colab_burn'] = bool(cp.get('burn_mode', False))
         p['colab_relay_pool'] = self.cfg.get('colab_relay_pool', COLAB_RELAY_POOL)
         p['colab_speed'] = dict(solver.DEFAULTS['colab_speed'], **(cp.get('speed') or {}))
+        pmach = self.policy.get('machines') or {}
+        if pmach:
+            base = dict(p.get('host_baseline') or solver.DEFAULTS['host_baseline'])
+            for m, d in pmach.items():
+                if isinstance(d, dict) and isinstance(d.get('base_cards'), int):
+                    base[m] = int(d['base_cards'])
+            p['host_baseline'] = base
+            hmodes = {}
+            for hname in set(self.hosts) | set(pmach):
+                mode = self._effective_host_mode(hname)
+                tp = MODE_TABLE.get(mode, MODE_TABLE['正常'])
+                hmodes[hname] = dict(pack=tp['pack'], stack_heavy=tp['stack_heavy'],
+                                     stack_probe_s=tp['stack_probe_s'], tier_over=tp['tier_over'])
+            p['host_mode_params'] = hmodes
+        lg = self.policy.get('line_gates') or {}
+        if isinstance(lg, dict) and lg:
+            twins_cfg = self.cfg.get('policy_twins') or POLICY_TWINS
+            lex = {}
+            for ln, row in lg.items():
+                if isinstance(row, dict) and row.get('exclude_hosts'):
+                    ex = set()
+                    for h in row['exclude_hosts']:
+                        ex.add(h)
+                        ex.update(twins_cfg.get(h, ()))
+                    lex[ln] = sorted(ex)
+            if lex:
+                p['line_exclude_hosts'] = lex
+        dlv = self.policy.get('delivery') or {}
+        if isinstance(dlv.get('starve_wait_s'), (int, float)) and dlv['starve_wait_s'] >= 0:
+            p['reserve_after_s'] = float(dlv['starve_wait_s']) if dlv['starve_wait_s'] > 0 else 1e12
         tnow = time.time() if now is None else now
         cool = {}
         for k, ts in (getattr(self, 'port_cool', None) or {}).items():
@@ -2599,7 +2675,7 @@ def make_handler(hub: Hub):
                     wait = min(float(data.get('wait', 0)), 25.0)
                     if not cmds and wait > 0 and ev.wait(wait):
                         cmds = hub.pending_cmds(host)
-                    return self.reply(200, dict(cmds=cmds, agent_sha=hub.agent_sha, now=time.time()))
+                    return self.reply(200, dict(cmds=cmds, agent_sha=hub.agent_sha, policy_overrides=hub.agent_policy_overrides(host), now=time.time()))
                 if parts[:2] == ['v1', 'items'] and len(parts) == 3 and method == 'GET':
                     return self.reply(200, hub.call(hub.op_lease, parts[2], qs.get('worker', [''])[0], now))
                 if parts[:2] == ['v1', 'items'] and len(parts) == 4 and method == 'POST':

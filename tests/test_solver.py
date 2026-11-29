@@ -686,5 +686,68 @@ class SharedWindowAndEvalSpreadTests(unittest.TestCase):
         self.assertAlmostEqual(c7['limit_gib'], 78.0, places=1)
 
 
+class ElasticVramAndThreeTierPolicyTests(unittest.TestCase):
+    def test_all_card_elastic_vram_grant_and_cap_stepdown(self):
+        import json, os, tempfile, threading
+        import agent as A
+
+        tmp = tempfile.mkdtemp()
+        ag = A.Agent.__new__(A.Agent)
+        ag.root = tmp
+        ag.work = tmp
+        ag.host = 'gpu-node-mixed'
+        ag.cfg = dict(pool='pool:a', cpu=16, cpu_burst=False, gpu_margin_gib=2.0, local_tmp=tmp)
+        ag.hub = None
+        ag.lock = threading.Lock()
+        ag.gpus = {
+            '0': dict(tier='24g', total_gib=24.0, limit_gib=23.5),
+            '1': dict(tier='80g', total_gib=80.0, limit_gib=79.5),
+        }
+        ag.gs = {
+            '0': dict(used=0.0, util=0.0, temp=40.0, ext=0.0),
+            '1': dict(used=0.0, util=0.0, temp=40.0, ext=0.0),
+        }
+        ag.jobs = {}
+
+        env24 = ag.job_environment(dict(attempt='j24~1', task='j24', name='j24', slot='gpu-node-mixed/0', gpu='0', gpu_gib=12.0, cpu=4))
+        self.assertEqual(env24['XP_ALLOC_GIB'], '12.0')
+        self.assertEqual(env24['XP_GPU_BURST_GIB'], '18.0')
+        self.assertAlmostEqual(float(env24['XP_GPU_FRACTION']), 18.0 / 24.0, places=3)
+
+        c80 = dict(attempt='j80~1', task='j80', name='j80', slot='gpu-node-mixed/1', gpu='1', gpu_gib=12.0, cpu=4)
+        env80 = ag.job_environment(c80)
+        self.assertEqual(env80['XP_ALLOC_GIB'], '12.0')
+        self.assertEqual(env80['XP_GPU_BURST_GIB'], '20.0')
+        self.assertAlmostEqual(float(env80['XP_GPU_FRACTION']), 20.0 / 80.0, places=3)
+
+        ag.jobs = {
+            'j24~1': dict(attempt='j24~1', name='j24', gpu='0', gpu_gib=12.0, vram_gib=11.0, vram_cap_gib=18.0),
+            'j24b~1': dict(attempt='j24b~1', name='j24b', gpu='0', gpu_gib=8.0, vram_gib=7.5, vram_cap_gib=8.0),
+        }
+        ag._refresh_vram_caps()
+        with open(os.path.join(tmp, 'memory', 'j24', '_cap.json')) as f:
+            cap_doc = json.load(f)
+        self.assertLess(cap_doc['cap_gib'], 18.0)
+        self.assertGreaterEqual(cap_doc['cap_gib'], 12.0)
+
+    def test_three_tier_mode_overrides_and_line_exclude_hosts(self):
+        hs = [host('gpu-node-a', 'pool:a', cpu=128), host('gpu-node-b', 'pool:b', cpu=96)]
+        sl = [gpu('gpu-node-a', 0, vram=78.0, tier='80g'), gpu('gpu-node-b', 0, vram=22.0, tier='24g')]
+        r0 = run('r0', 'j0', 'gpu-node-a/0', vram=16.0, kind='train-small')
+        t1 = task('t1', vram=16.0, kind='train-small', pools=('pool:a',))
+
+        s_conv = snap(sl[:1], hs[:1], [t1], [r0], slot_util={'gpu-node-a/0': 0.30},
+                      params=dict(host_mode_params={'gpu-node-a': dict(pack=0.88, stack_heavy=False, stack_probe_s=900.0, tier_over=6.0)}))
+        self.assertEqual(solver.solve(s_conv, NOW), [])
+
+        s_norm = snap(sl[:1], hs[:1], [t1], [r0], slot_util={'gpu-node-a/0': 0.30},
+                      params=dict(host_mode_params={'gpu-node-a': dict(pack=0.92, stack_heavy=True, stack_probe_s=600.0, tier_over=3.0)}))
+        self.assertEqual([d.slot for d in solver.solve(s_norm, NOW)], ['gpu-node-a/0'])
+
+        t_sm = task('t-sm', line='sm', vram=12.0, kind='train-small')
+        s_ex = snap(sl, hs, [t_sm], [], params=dict(line_exclude_hosts={'sm': ['gpu-node-a']}))
+        self.assertEqual([d.slot for d in solver.solve(s_ex, NOW)], ['gpu-node-b/0'])
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -150,6 +150,44 @@ def batched_welch_psd(x: Any, fs: float, win_len: int, hop_len: int | None = Non
     return freqs, psd
 
 
+def stack_folds_vmap(models: Sequence[Any], *, randomness: str = "different") -> Callable[..., Any]:
+    """Fuse K homogeneous fold models into a single forward pass `fn(x, *args) -> (K, ...)` via `stack_module_state + vmap`."""
+    ms = list(models)
+    if not ms:
+        raise ValueError("models must be non-empty")
+    import copy
+    import torch  # type: ignore
+
+    for m in ms:
+        m.eval()
+    if len(ms) == 1:
+        def _single(x: Any, *args: Any, **kwargs: Any) -> Any:
+            with torch.no_grad():
+                return ms[0](x, *args, **kwargs).unsqueeze(0)
+        return _single
+
+    base = copy.deepcopy(ms[0]).to("meta")
+    base.eval()
+    params, buffers = torch.func.stack_module_state(ms)
+    use_fallback = False
+
+    def _call_one(p: Any, b: Any, x: Any, *args: Any) -> Any:
+        return torch.func.functional_call(base, (p, b), (x, *args))
+
+    def _batched(x: Any, *args: Any, **kwargs: Any) -> Any:
+        nonlocal use_fallback
+        with torch.no_grad():
+            if not use_fallback and not kwargs:
+                try:
+                    in_dims = (0, 0) + (None,) * (1 + len(args))
+                    return torch.vmap(_call_one, in_dims=in_dims, randomness=randomness)(params, buffers, x, *args)
+                except Exception:
+                    use_fallback = True
+            return torch.stack([m(x, *args, **kwargs) for m in ms], dim=0)
+
+    return _batched
+
+
 def _flatten_floats(obj: Any) -> list[float]:
     if isinstance(obj, (int, float)):
         return [float(obj)]

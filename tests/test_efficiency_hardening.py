@@ -680,6 +680,14 @@ class Round3NorthStar(Base):
         self.assertIn('perf_lint_exempt(video_auto_threads)', ex_keys)
         self.assertIn('perf_lint_exempt(fullframe_rgb48_rot90)', ex_keys)
 
+        # 4. PyAV thread_type = "FRAME" (Python 3.12 early-close GIL deadlock) is also caught
+        bad_frame = os.path.join(self.tmp, 'pyav_frame_deadlock.py')
+        with open(bad_frame, 'w', encoding='utf-8') as fh:
+            fh.write('video_stream.thread_type = "FRAME"\n')
+        res_frame = pg.check([dict(name='cpu-frame', script='# kind=cpu\n# workers=2\npython3 pyav_frame_deadlock.py\n',
+                                   header=dict(gpu_gib=0, cpu=2))], lambda _s: {}, self.tmp)
+        self.assertIn('[video_auto_threads]', '\n'.join(res_frame['problems']))
+
     def test_view_transient_gproc_lag_no_gray_flash_and_rounding_clamp(self):
         import unittest.mock
         import view as V

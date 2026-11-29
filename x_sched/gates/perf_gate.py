@@ -518,8 +518,8 @@ _ANTIPATTERNS = (
     ),
     (
         'video_auto_threads',
-        re.compile(r'thread_type\s*=\s*["\']AUTO["\']'),
-        '视频解码设了 thread_type="AUTO"（多 worker 并行会引发核间自旋）；改用单线程解码或 x_sched.perf_kit.video_roi.run_dynamic_pool',
+        re.compile(r'thread_type\s*=\s*["\'](?:AUTO|FRAME)["\']'),
+        '视频解码设了 thread_type="AUTO"/"FRAME"（多 worker 自旋，且 PyAV FRAME 在 Python 3.12 提前 close 必现 GIL 死锁）；改用单线程或 x_sched.perf_kit.video_roi.{iter_nvdec_roi_frames,run_dynamic_pool}',
     ),
     (
         'fullframe_rgb48_rot90',

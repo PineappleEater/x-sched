@@ -113,6 +113,111 @@ def ffmpeg_roi_filter(
     return ",".join(parts)
 
 
+def build_nvdec_roi_cmd(
+    video_path: str,
+    bbox: tuple[int, int, int, int],
+    *,
+    transpose: int | None = None,
+    out_size: tuple[int, int] | None = None,
+    hwaccel: str | None = "cuda",
+    cuda_device: str | int | None = None,
+    max_frames: int | None = None,
+    ffmpeg_bin: str = "ffmpeg",
+) -> tuple[list[str], tuple[int, int]]:
+    """Build a GIL-deadlock-free FFmpeg NVDEC + ROI crop command, returning `(cmd, (out_h, out_w))`."""
+    x0, y0, x1, y1 = (int(v) for v in bbox)
+    crop_w, crop_h = max(2, x1 - x0), max(2, y1 - y0)
+    if out_size is not None:
+        out_w, out_h = int(out_size[0]), int(out_size[1])
+    elif transpose in (0, 1, 2, 3):
+        out_w, out_h = crop_h, crop_w
+    else:
+        out_w, out_h = crop_w, crop_h
+    vf = ffmpeg_roi_filter(bbox, transpose=transpose, out_size=out_size)
+    cmd = [ffmpeg_bin, "-nostdin", "-hide_banner", "-loglevel", "error"]
+    if hwaccel:
+        cmd += ["-hwaccel", str(hwaccel)]
+        if cuda_device is not None:
+            cmd += ["-hwaccel_device", str(cuda_device)]
+    else:
+        cmd += ["-threads", "1"]
+    cmd += ["-i", str(video_path), "-vf", vf]
+    if max_frames is not None and int(max_frames) > 0:
+        cmd += ["-frames:v", str(int(max_frames))]
+    cmd += ["-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"]
+    return cmd, (out_h, out_w)
+
+
+def iter_nvdec_roi_frames(
+    video_path: str,
+    bbox: tuple[int, int, int, int],
+    *,
+    transpose: int | None = None,
+    out_size: tuple[int, int] | None = None,
+    hwaccel: str | None = "cuda",
+    cuda_device: str | int | None = None,
+    max_frames: int | None = None,
+    fallback_cpu: bool = True,
+    ffmpeg_bin: str = "ffmpeg",
+):
+    """Subprocess-isolated NVDEC ROI frame generator with safe early `break` cleanup (avoids PyAV `FRAME` GIL deadlock)."""
+    import subprocess
+    import numpy as np
+
+    modes: list[str | None] = [hwaccel]
+    if hwaccel and fallback_cpu:
+        modes.append(None)
+    last_err = ""
+    for gi, mode in enumerate(modes):
+        cmd, (out_h, out_w) = build_nvdec_roi_cmd(
+            video_path,
+            bbox,
+            transpose=transpose,
+            out_size=out_size,
+            hwaccel=mode,
+            cuda_device=cuda_device if mode else None,
+            max_frames=max_frames,
+            ffmpeg_bin=ffmpeg_bin,
+        )
+        frame_bytes = out_h * out_w * 3
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        yielded = False
+        try:
+            assert proc.stdout is not None
+            while True:
+                buf = proc.stdout.read(frame_bytes)
+                if not buf or len(buf) < frame_bytes:
+                    break
+                yielded = True
+                yield np.frombuffer(buf, dtype=np.uint8).reshape(out_h, out_w, 3).copy()
+            rc = proc.wait(timeout=5)
+            if yielded or rc == 0:
+                return
+            err = (proc.stderr.read().decode("utf-8", "replace") if proc.stderr else "").strip()
+            last_err = err[-240:] or f"rc={rc}"
+            if gi + 1 < len(modes):
+                continue
+            raise RuntimeError(f"ffmpeg decode failed ({last_err}): {video_path}")
+        finally:
+            try:
+                if proc.stdout:
+                    proc.stdout.close()
+            except Exception:
+                pass
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=2)
+            try:
+                if proc.stderr:
+                    proc.stderr.close()
+            except Exception:
+                pass
+
+
 def _video_worker_init(extra_env: dict[str, str] | None = None) -> None:
     """Enforce single-threaded decoding and zero CUDA contexts inside each CPU worker."""
     os.environ["CUDA_VISIBLE_DEVICES"] = ""

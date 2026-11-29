@@ -20,6 +20,7 @@ DEFAULTS = dict(pack=0.92, pack_sm=2.0, preempt_tries=4, w_cap=4.0, min_rem_s=60
                 #   b) 本族在该卡型上有叠 k 与 k+1 个的吞吐样本，整卡吞吐增幅 ≥ stack_min_gain（11-19 由 0.10 提到 0.15）；
                 #   c) 没有 k+1 样本（探索）：该卡最新的重训练已跑满 stack_probe_s，一次只探 +1，测到速度再走下一步。
                 stack_min_gain=0.15,
+                stack_heavy=True,
                 heavy_sm=0.35,             # 11-19：本族实测平均 GPU 忙碌率 ≥0.35 算重训练；没有实测样本也按重训练（保守）；轻作业不受闸门限制
                 stack_util_max=0.80,       # 11-19：卡实测 util < 80% 视为有余量，可再叠一个重训练
                 stack_util_settle_s=180.0, # 11-19：卡上最新作业跑满 3 分钟后 util 才可信（加载数据期间 util 偏低，否则会连叠）
@@ -45,6 +46,8 @@ DEFAULTS = dict(pack=0.92, pack_sm=2.0, preempt_tries=4, w_cap=4.0, min_rem_s=60
                 # 保底按“机器组”数：gpu-cluster 与 gpu-node-c 共用 4 张（同一预约额度组）。
                 prime_hosts=(), host_baseline={},
                 tier_shared=1.3, tier_over=3.0,
+                host_mode_params={},
+                line_exclude_hosts={},
                 # 同机先叠已在用的卡、卡忙满了再开新卡（11-19 用户：能塞一台机器的不要分到多张卡上，方便让卡）
                 open_card=2.0,
                 # 11-21 用户批准：Best-Fit 软惩罚 + H200 超大卡保护（别处放得下时小作业不抢 H200，别处全满仍可溢出，不造空卡）
@@ -443,9 +446,18 @@ class _Round:
             return True
         return sl.state == 'acquirable' and self.quota_used.get(sl.quota_group, 0) < self.s.quotas.get(sl.quota_group, 10**9)
 
+    def _hpar(self, hname, key):
+        hm = (self.P.get('host_mode_params') or {}).get(hname)
+        if hm and key in hm:
+            return hm[key]
+        return self.P[key]
+
     def host_filter(self, t, h, pools):
         if h.paused:
             return 'host paused (PAUSE file / heartbeat stale / low memory or disk)'
+        lex = (self.P.get('line_exclude_hosts') or {}).get(t.line)
+        if lex and h.name in lex:
+            return f'host {h.name} excluded for line {t.line} by line_gates'
         if pools is not None and h.pool not in pools:
             return f'pool {h.pool} not in allowed {sorted(pools)}'
         miss = t.requires_cap - h.caps - _SOFT_CAPS   # 2026-11-18：colab = “Colab 兼容”，本地机器照样能放；burn 模式下 Colab 优先；a100 = 允许用 Colab A100
@@ -464,7 +476,7 @@ class _Round:
 
     def host_room(self, hname):
         """该主机任一可用卡上还能放下的最大显存（上界，用来快速跳过主机）。"""
-        pack, m = self.P['pack'], -1.0
+        pack, m = self._hpar(hname, 'pack'), -1.0
         for sid in self.gpu_slots.get(hname, ()):
             u, sl = self.su[sid], self.slots[sid]
             if sl.state in ('reclaim', 'down'):
@@ -531,7 +543,7 @@ class _Round:
             if k0 != cur0 or k1 != cur1:
                 heapq.heapreplace(heap, (cur0, cur1, sid, hname))
                 continue
-            if (_fits(u, _sv(sl, t), rq, t.exclusive, pack) and _host_fits(self.hu[hname], self.s.hosts[hname], rq)
+            if (_fits(u, _sv(sl, t), rq, t.exclusive, self._hpar(hname, 'pack')) and _host_fits(self.hu[hname], self.s.hosts[hname], rq)
                     and (sl.index is None or self.card_cpu_fits(sid, hname, rq.cpu))
                     and (sl.index is not None or (self.hcpu.get(hname, 0) + rq.cpu <= self.cpu_lim[hname] + 1e-9
                                                   and (self.ram_lim[hname] <= 0 or self.hram.get(hname, 0) + rq.ram <= self.ram_lim[hname] + 1e-9)))):
@@ -540,7 +552,8 @@ class _Round:
         return None
 
     def elig_hosts(self, t, pools):
-        ek = (pools, t.requires_cap)
+        lex = bool((self.P.get('line_exclude_hosts') or {}).get(t.line))
+        ek = (pools, t.requires_cap, t.line if lex else '')
         hosts = self.elig.get(ek)
         if hosts is None:
             hosts = self.elig[ek] = [(n, h) for n, h in self.hosts_sorted if not self.host_filter(t, h, pools)]
@@ -600,6 +613,8 @@ class _Round:
             if sp is None:
                 continue
             pref = 1.0 if (not t.prefer or h.pool in t.prefer) else 1.25
+            hpack = self._hpar(hname, 'pack')
+            htier_over = self._hpar(hname, 'tier_over')
             if gpu and not colab:
                 gk = self.base_group.get(hname, hname)
                 base = P['host_baseline'].get(gk)
@@ -620,7 +635,7 @@ class _Round:
                 if u[2] == 0:
                     if rv > sl.vram + 2e-9:
                         continue
-                elif u[3] or excl or u[0] + rv > pack * sl.vram + 2e-9 or u[1] + rs > P['pack_sm'] + 1e-9:
+                elif u[3] or excl or u[0] + rv > hpack * sl.vram + 2e-9 or u[1] + rs > P['pack_sm'] + 1e-9:
                     continue
                 if gpu and u[2] > 0 and not self.card_cpu_fits(sid, hname, rq.cpu):
                     continue
@@ -661,14 +676,14 @@ class _Round:
                         if not hv and occupied and not (fill and hname not in fillh):
                             mult = max(mult, P['open_card'])
                         if over:
-                            mult = max(mult, P['tier_over'])
+                            mult = max(mult, htier_over)
                         score *= mult
                     elif over and (
                         (hv and hk[sid])
                         or (t.kind == 'eval' and rq.vram >= P['eval_spread_gib'] and hname not in fillh)
                         or ((self.s.slot_util.get(sid) or 0.0) >= P['stack_util_max'])
                     ):
-                        score *= P['tier_over']
+                        score *= htier_over
                 if gpu and not colab and sl.vram >= P['big_card_gib'] and rq.vram <= P['big_card_small_gib'] + 1e-9:
                     score *= P['big_card_penalty']        # 11-21 Best-Fit 软惩罚：小作业优先放 24/40/80G 卡，别处全满仍可溢出到超大卡
                 if colab and burn and COLAB_AUTO not in t.requires_cap:
@@ -701,6 +716,8 @@ class _Round:
         """11-19 重训练叠放闸门（替换 stack_saturated）。'' = 可以再叠一个重训练；否则返回中文原因。
         只在卡上已有 k≥1 个重训练（含本轮刚加的）时调用；不要求同卡同族（混族也拦）。"""
         P, k = self.P, self.hk[sid]
+        if not self._hpar(sl.host, 'stack_heavy'):
+            return '收敛模式（禁止同卡叠放第 2 个重作业）'
         if sid in self.hadd:
             return '本轮已往该卡加过一个重训练，每轮每卡最多加一个（等测速后再叠）'
         u = self.su.get(sid) or [0.0, 0.0, 0, False]
@@ -724,10 +741,11 @@ class _Round:
             gain = (k + 1) * st[k + 1] / max(k * st[k], 1e-12) - 1.0
             return '' if gain >= g - 1e-9 else f'该卡重训练已 {k} 个，实测叠加增益 {gain:+.0%} 不足 {g:.0%}'
         if (k + 1) not in st:                             # c) 探索：一次只 +1，最近一个跑满 stack_probe_s 才再叠
-            if age >= P['stack_probe_s']:
+            probe_s = self._hpar(sl.host, 'stack_probe_s')
+            if age >= probe_s:
                 return ''
             return (f'该卡重训练已 {k} 个，最近一个才跑 {max(age, 0) / 60:.0f} 分钟，'
-                    f'等满 {P["stack_probe_s"] / 60:.0f} 分钟测速后再叠' + (f'（卡 util {ut:.0%}）' if ut is not None else ''))
+                    f'等满 {probe_s / 60:.0f} 分钟测速后再叠' + (f'（卡 util {ut:.0%}）' if ut is not None else ''))
         return f'该卡重训练已 {k} 个，有叠 {k + 1} 个的样本但缺叠 {k} 个的样本，无法确认增益 ≥{g:.0%}，不再叠'
 
     def commit_run(self, t, sid, plan):
