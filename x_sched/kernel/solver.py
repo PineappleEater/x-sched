@@ -7,7 +7,8 @@ DEFAULTS = dict(pack=0.92, pack_sm=2.0, preempt_tries=4, w_cap=4.0, min_rem_s=60
                 kill_nonresumable=False, allow_stage=False,
                 preempt_only_filler=True,
                 gpu_cpu_reserve=8.0, gpu_ram_reserve=12.0,
-                sm_unknown=0.5,         # 同卡负载估算：未申报/未实测算力占比的作业按 0.5 张卡计
+                sm_unknown=0.5,         # 同卡负载估算：未申报/未实测算力占比的轻作业按 0.5 张卡计
+                default_compute_sm=0.75,# default effective SM load for unmeasured sm=0 GPU compute jobs (train-*/eval)
                 # Colab 溢出判据（compute_policy.json colab.min_gain_s / speed / upload_s 覆盖）：Colab 预计完成要比本地最早早 ≥ 600 s
                 colab_min_gain_s=600.0, colab_upload_s=60.0, colab_speed={'l4': 0.5, 'a100': 1.0},
                 # Colab 消耗模式（compute_policy colab.burn_mode，用户 11-18 “colab 赶紧跑起来”，472 CU 12-15 过期）：
@@ -129,13 +130,16 @@ def excluded_seg(tok):
 
 
 def demand(req: Req, age_s: float, samples: dict | None, P=DEFAULTS) -> Req:
-    """D(family, tier)：前 3 分钟按申请值记账，之后按实测 P95 × 1.15（缺的维度仍用申请值）。"""
+    """D(family, tier)：前 3 分钟按申请值记账，之后按实测 P95 × 1.15（sm 为 0..1 比例，单作业封顶 1.0；缺的维度仍用申请值）。"""
     if age_s < P['measure_after_s'] or not samples:
         return req
     def p95(xs):
         xs = sorted(xs)
         return xs[min(len(xs) - 1, int(0.95 * len(xs)))] * P['margin']
-    return Req(*(p95(samples[k]) if samples.get(k) else getattr(req, k) for k in ('vram', 'sm', 'cpu', 'ram')))
+    vals = [p95(samples[k]) if samples.get(k) else getattr(req, k) for k in ('vram', 'sm', 'cpu', 'ram')]
+    if samples.get('sm'):
+        vals[1] = min(1.0, vals[1])
+    return Req(*vals)
 
 
 def preempt_cost(r, now: float) -> float:
@@ -285,6 +289,7 @@ class _Round:
         self.su = {k: [0.0, 0.0, 0, False] for k in self.slots}
         self.fu = {k: [0.0, 0.0, 0, False] for k in self.slots}
         self.su_cpu = {k: 0.0 for k in self.slots}
+        self.su_eff_sm = {k: 0.0 for k in self.slots}
         self.hu = {h: [0.0, 0.0] for h in s.hosts}
         self.hf = {h: [0.0, 0.0] for h in s.hosts}
         self.by_slot, self.by_host, self.group_tier, self.lv = {}, {}, {}, {}
@@ -294,6 +299,8 @@ class _Round:
                     u[0] += r.D.vram; u[1] += r.D.sm; u[2] += 1; u[3] = u[3] or r.exclusive
             if r.slot in self.su_cpu:
                 self.su_cpu[r.slot] += r.D.cpu
+            if r.slot in self.su_eff_sm and (r.D.vram > 0 or r.exclusive):
+                self.su_eff_sm[r.slot] += self._job_eff_sm(r.kind, r.D.sm, r.family or r.task)
             for hc, live in ((self.hu.get(r.host), True), (self.hf.get(r.host), not (r.draining or r.stopping))):
                 if hc is not None and live:
                     hc[0] += r.D.cpu; hc[1] += r.D.ram
@@ -452,6 +459,17 @@ class _Round:
             return hm[key]
         return self.P[key]
 
+    def _job_eff_sm(self, kind, d_sm, fam):
+        """Effective per-job SM load for Least-SM cross-card spreading."""
+        if d_sm > 0:
+            return min(1.0, float(d_sm))
+        v = self.s.fam_sm.get(fam) if fam else None
+        if v is not None:
+            return min(1.0, max(0.1, float(v)))
+        if kind in HEAVY_KINDS or kind in ('eval', ''):
+            return float(self.P['default_compute_sm'])
+        return float(self.P['sm_unknown'])
+
     def host_filter(self, t, h, pools):
         if h.paused:
             return 'host paused (PAUSE file / heartbeat stale / low memory or disk)'
@@ -594,6 +612,8 @@ class _Round:
         # 11-19 按类型：eval/api（轻）在有待放重训练可去的机器上先填有余量的在用卡，把空卡留给重训练；没有重训练排队就照常先用空卡
         fill = gpu and not hv and t.kind in FILL_KINDS
         fillh = self.heavy_hosts() if fill else ()
+        fam_v = self.s.fam_sm.get(t.family or t.id) if gpu else None
+        eval_proven_light = (0 < rq.sm < P['heavy_sm']) or (rq.sm == 0 and fam_v is not None and fam_v < P['heavy_sm'])
         smu, est1 = P['sm_unknown'], (est or 3600.0)
         a100_gate = (rq.vram <= P['colab_a100_min_gib'] and 'a100' not in t.requires_cap
                      and self.colab_small_gib < P['colab_a100_open_gib'])
@@ -655,7 +675,7 @@ class _Round:
                 # 11-18 用户“一个作业要跑七八个小时”：vol 每卡叠 5–6 个，整卡吞吐只比单个 4090 多一点，单作业慢 5 倍。
                 # 同卡已有作业会分走算力：预计时长按同卡负载拉长（未申报算力的作业按 sm_unknown 计），有空卡先用空卡。
                 if gpu:
-                    load = max(u[1], smu * u[2]) if u[2] else 0.0
+                    load = max(u[1], self.su_eff_sm.get(sid, 0.0), smu * u[2]) if u[2] else 0.0
                     ut = self.s.slot_util.get(sid)                 # 11-22：本池在这张卡上没有作业时，util 完全是外部占用
                     if ut is not None and not u[2] and ut > 0.0:
                         load += ut * P['foreign_util_penalty']
@@ -663,6 +683,7 @@ class _Round:
                         load = max(load, ut)
                     score = (sp[0] + boot + est1 * speed.get(sl.tier, 1.0) * (1.0 + load)) * (1 + sl.acquire_cost) * pref
                 else:
+                    load = 0.0
                     # 2026-11-23：纯 CPU 作业按主机综合余量与负载打分，不再把 20 核/39G 控制面与 128 核/1880G 算力机一视同仁
                     score = (sp[0] + boot + est1 * self.cpu_host_cost(hname)) * (1 + sl.acquire_cost) * pref
                 if fill and hname in fillh and not colab and (not u[2] or (self.s.slot_util.get(sid) or 0.0) >= P['stack_util_max']):
@@ -680,7 +701,7 @@ class _Round:
                         score *= mult
                     elif over and (
                         (hv and hk[sid])
-                        or (t.kind == 'eval' and rq.vram >= P['eval_spread_gib'] and hname not in fillh)
+                        or (t.kind == 'eval' and hname not in fillh and (not eval_proven_light or rq.vram >= P['eval_spread_gib']))
                         or ((self.s.slot_util.get(sid) or 0.0) >= P['stack_util_max'])
                     ):
                         score *= htier_over
@@ -688,8 +709,9 @@ class _Round:
                     score *= P['big_card_penalty']        # 11-21 Best-Fit 软惩罚：小作业优先放 24/40/80G 卡，别处全满仍可溢出到超大卡
                 if colab and burn and COLAB_AUTO not in t.requires_cap:
                     score *= 0.01
-                if best is None or score < best[0] or (score == best[0] and (u[2], u[0] - sl.vram, sid) < best[1]):
-                    best = (score, (u[2], u[0] - sl.vram, sid), sid, sp[1])
+                tie = (u[2], round(load, 4) if gpu else 0.0, u[0] - sl.vram, sid)
+                if best is None or score < best[0] or (score == best[0] and tie < best[1]):
+                    best = (score, tie, sid, sp[1])
         return None if best is None else (best[0], best[2], best[3])
 
     def heavy(self, t):
@@ -788,6 +810,8 @@ class _Round:
         for u in (u, self.fu[sid]):
             u[0] += rq.vram; u[1] += rq.sm; u[2] += 1; u[3] = u[3] or t.exclusive
         self.su_cpu[sid] = self.su_cpu.get(sid, 0.0) + rq.cpu
+        if sl.index is not None:
+            self.su_eff_sm[sid] = self.su_eff_sm.get(sid, 0.0) + self._job_eff_sm(t.kind, rq.sm, t.family or t.id)
         for hc in (self.hu[h], self.hf[h]):
             hc[0] += rq.cpu; hc[1] += rq.ram
         if sl.index is None:

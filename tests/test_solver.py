@@ -748,6 +748,38 @@ class ElasticVramAndThreeTierPolicyTests(unittest.TestCase):
         s_ex = snap(sl, hs, [t_sm], [], params=dict(line_exclude_hosts={'sm': ['gpu-node-a']}))
         self.assertEqual([d.slot for d in solver.solve(s_ex, NOW)], ['gpu-node-b/0'])
 
+    def test_unmeasured_sm0_eval_least_sm_spread_no_triple_pileup(self):
+        from collections import Counter
+
+        hs = [host('gpu-node-a', 'pool:a', cpu=128)]
+        sl = [
+            gpu('gpu-node-a', 2, vram=73.4, tier='80g'),
+            gpu('gpu-node-a', 3, vram=78.0, tier='80g'),
+            gpu('gpu-node-a', 4, vram=78.0, tier='80g'),
+            gpu('gpu-node-a', 5, vram=78.0, tier='80g'),
+        ]
+        runs_a = [
+            run('r2', 'j2', 'gpu-node-a/2', vram=18.0, sm=0.0, kind='eval'),
+            run('r3', 'j3', 'gpu-node-a/3', vram=18.0, sm=0.0, kind='eval'),
+        ]
+        t_small_evals = [task(f'ev6-{i}', vram=6.0, sm=0.0, kind='eval') for i in range(2)]
+        d_a = solver.solve(snap(sl, hs, t_small_evals, runs_a, params=dict(host_baseline={'gpu-node-a': 2})), NOW)
+        self.assertEqual({x.slot for x in d_a}, {'gpu-node-a/4', 'gpu-node-a/5'})
+
+        d_mamba = solver.demand(Req(18.0, 0.0, 8.0, 24.0), 2100.0, {'sm': [0.99]})
+        self.assertEqual(d_mamba.sm, 1.0)
+        runs_b = [
+            run('mamba', 'mamba-t', 'gpu-node-a/3', vram=18.0, sm=d_mamba.sm, kind='eval'),
+            run('rfep', 'rfep-t', 'gpu-node-a/5', vram=18.0, sm=d_mamba.sm, kind='eval'),
+        ]
+        shards = [task(f'pf-s{i}', vram=20.0, sm=0.0, kind='eval') for i in range(6)]
+        d_b = solver.solve(snap(sl, hs, shards, runs_b, params=dict(host_baseline={'gpu-node-a': 2})), NOW)
+        per_card = Counter({'gpu-node-a/3': 1, 'gpu-node-a/5': 1})
+        for x in d_b:
+            per_card[x.slot] += 1
+        self.assertEqual(len(d_b), 6)
+        self.assertEqual(max(per_card.values()), 2)
+
 
 if __name__ == '__main__':
     unittest.main()
