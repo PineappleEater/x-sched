@@ -328,3 +328,218 @@ class PackedTorchDataset:
         x = r.get_tensor(idx, copy=self.copy) if self.as_tensor else r.get_array(idx, copy=self.copy)
         rec = r.meta(idx)
         return self.transform(x, rec) if self.transform is not None else (x, rec)
+
+
+DELTA_MAGIC = b"XKTD\x01"
+DELTA_STREAM_MAGIC = b"XKTDS\x01"
+
+
+def encode_shard_delta(shard_bytes: bytes | bytearray | memoryview, shard_items: list[dict[str, Any]]) -> bytes:
+    """对单个 shard-XXXXX.bin 执行无损时域差分 + 多字节位平面转置（保留对齐填充字节，解码后 sha256 100% 逐位一致）。"""
+    import math
+    import numpy as np  # type: ignore
+
+    mv = memoryview(shard_bytes)
+    orig_len = mv.nbytes
+    out_buf = bytearray(mv)
+    ops: list[list[Any]] = []
+    for it in sorted(shard_items, key=lambda r: int(r.get("offset", 0))):
+        off, nb = int(it.get("offset", 0)), int(it.get("nbytes", 0))
+        dt = str(it.get("dtype", ""))
+        sh = it.get("shape")
+        esz = _DTYPE_ITEMSIZE.get(dt, 0)
+        if esz not in (1, 2, 4) or not isinstance(sh, (list, tuple)) or len(sh) < 2:
+            continue
+        dims = [int(x) for x in sh]
+        if any(x <= 0 for x in dims) or max(dims) < 8 or math.prod(dims) * esz != nb or off < 0 or off + nb > orig_len:
+            continue
+        u_dt = {1: np.uint8, 2: np.uint16, 4: np.uint32}[esz]
+        ax = int(np.argmax(dims))
+        u = np.frombuffer(mv[off : off + nb], dtype=u_dt).reshape(dims)
+        d = u.copy()
+        sc, sp = [slice(None)] * len(dims), [slice(None)] * len(dims)
+        sc[ax], sp[ax] = slice(1, None), slice(0, -1)
+        d[tuple(sc)] = u[tuple(sc)] - u[tuple(sp)]
+        enc_b = d.view(np.uint8).reshape(-1, esz).T.tobytes() if esz > 1 else d.tobytes()
+        out_buf[off : off + nb] = enc_b
+        ops.append([off, nb, esz, ax, dims])
+    hdr = json.dumps({"orig_len": orig_len, "ops": ops}, separators=(",", ":")).encode("utf-8")
+    return DELTA_MAGIC + struct.pack("<I", len(hdr)) + hdr + bytes(out_buf)
+
+
+def decode_shard_delta(blob: bytes | bytearray | memoryview) -> bytes:
+    """逆变换还原原始 shard-XXXXX.bin 字节流（与源端 100% 比特级一致）。"""
+    import numpy as np  # type: ignore
+
+    mv = memoryview(blob)
+    if mv[:5].tobytes() != DELTA_MAGIC:
+        raise ValueError("Invalid XKTD shard delta magic")
+    hlen = struct.unpack("<I", mv[5:9])[0]
+    meta = json.loads(mv[9 : 9 + hlen].tobytes().decode("utf-8"))
+    buf = bytearray(mv[9 + hlen :])
+    if len(buf) != int(meta["orig_len"]):
+        raise ValueError(f"Decoded buffer size mismatch: {len(buf)} != {meta['orig_len']}")
+    for off, nb, esz, ax, dims in meta["ops"]:
+        u_dt = {1: np.uint8, 2: np.uint16, 4: np.uint32}[int(esz)]
+        sl = memoryview(buf)[off : off + nb]
+        if esz > 1:
+            d = np.frombuffer(sl, dtype=np.uint8).reshape(esz, -1).T.copy().view(u_dt).reshape(dims)
+        else:
+            d = np.frombuffer(sl, dtype=u_dt).reshape(dims)
+        u = np.cumsum(d, axis=int(ax), dtype=u_dt)
+        buf[off : off + nb] = u.tobytes()
+    return bytes(buf)
+
+
+def dump_delta_stream(src_dir: str, out_stream: Any, *, compress: bool = True) -> dict[str, Any]:
+    """将整套 PackedShard 目录（含额外附属文件）编码为无损时域差分 + zstd/zlib 单流，适合跨机直灌 `/dev/shm`。"""
+    import shutil
+    import subprocess
+    import zlib
+
+    src = os.path.abspath(src_dir)
+    idx_path = os.path.join(src, "index.json")
+    with open(idx_path, "rb") as f:
+        idx_raw = f.read()
+    doc = json.loads(idx_raw.decode("utf-8"))
+    by_shard: dict[int, list[dict[str, Any]]] = {}
+    for it in doc.get("items") or []:
+        by_shard.setdefault(int(it["shard"]), []).append(it)
+    shard_files = {s["file"]: i for i, s in enumerate(doc.get("shards") or [])}
+
+    records: list[tuple[str, str, bytes]] = [("raw", "index.json", idx_raw)]
+    raw_total = len(idx_raw)
+    for fn in sorted(os.listdir(src)):
+        if fn == "index.json" or fn.endswith(".tmp"):
+            continue
+        fp = os.path.join(src, fn)
+        if not os.path.isfile(fp):
+            continue
+        with open(fp, "rb") as fh:
+            b = fh.read()
+        raw_total += len(b)
+        if fn in shard_files:
+            records.append(("xktd", fn, encode_shard_delta(b, by_shard.get(shard_files[fn], []))))
+        else:
+            records.append(("raw", fn, b))
+
+    framing = bytearray()
+    for kind, fn, payload in records:
+        fn_b = fn.encode("utf-8")
+        k_b = kind.encode("ascii")
+        framing += struct.pack("<BBHI", len(k_b), 0, len(fn_b), len(payload)) + k_b + fn_b + payload
+
+    if not compress:
+        codec = b"none"
+        comp = bytes(framing)
+    elif shutil.which("zstd"):
+        codec = b"zstd"
+        comp = subprocess.run(["zstd", "-1", "-q", "-c", "-T2"], input=bytes(framing), capture_output=True, check=True).stdout
+    else:
+        codec = b"zlib"
+        comp = zlib.compress(bytes(framing), level=1)
+
+    out_stream.write(DELTA_STREAM_MAGIC + codec + struct.pack("<Q", len(comp)))
+    out_stream.write(comp)
+    out_stream.flush()
+    return {"raw_bytes": raw_total, "wire_bytes": len(comp) + 18, "codec": codec.decode("ascii"), "ratio": round(raw_total / max(1, len(comp)), 3)}
+
+
+def load_delta_stream(in_stream: Any, dst_dir: str, *, verify: bool = True) -> dict[str, Any]:
+    """从 `dump_delta_stream` 字节流无损还原 PackedShard 目录（可直接指向 `/dev/shm/<name>`）并核验 sha256。"""
+    import subprocess
+    import zlib
+
+    def _read_exact(n: int) -> bytes:
+        chunks, rem = [], n
+        while rem > 0:
+            b = in_stream.read(rem)
+            if not b:
+                raise EOFError(f"Unexpected EOF reading delta stream ({n - rem}/{n} bytes)")
+            chunks.append(b)
+            rem -= len(b)
+        return b"".join(chunks)
+
+    head = _read_exact(len(DELTA_STREAM_MAGIC) + 4 + 8)
+    if head[: len(DELTA_STREAM_MAGIC)] != DELTA_STREAM_MAGIC:
+        raise ValueError("Invalid XKTDS stream magic")
+    codec = head[len(DELTA_STREAM_MAGIC) : len(DELTA_STREAM_MAGIC) + 4].decode("ascii")
+    clen = struct.unpack("<Q", head[-8:])[0]
+    comp = _read_exact(clen)
+    if codec == "none":
+        framing = comp
+    elif codec == "zstd":
+        framing = subprocess.run(["zstd", "-d", "-q", "-c"], input=comp, capture_output=True, check=True).stdout
+    elif codec == "zlib":
+        framing = zlib.decompress(comp)
+    else:
+        raise ValueError(f"Unsupported codec: {codec!r}")
+
+    dst = os.path.abspath(dst_dir)
+    os.makedirs(dst, exist_ok=True)
+    mv = memoryview(framing)
+    pos, files_written, bytes_written = 0, 0, 0
+    while pos < len(mv):
+        kl, _, fnl, pl = struct.unpack("<BBHI", mv[pos : pos + 8])
+        pos += 8
+        kind = mv[pos : pos + kl].tobytes().decode("ascii")
+        pos += kl
+        fn = mv[pos : pos + fnl].tobytes().decode("utf-8")
+        pos += fnl
+        if "/" in fn or "\\" in fn or fn in ("", ".", ".."):
+            raise ValueError(f"Unsafe filename in delta stream: {fn!r}")
+        payload = mv[pos : pos + pl]
+        pos += pl
+        out_b = decode_shard_delta(payload) if kind == "xktd" else payload.tobytes()
+        tmp = os.path.join(dst, f".{fn}.tmp.{os.getpid()}")
+        with open(tmp, "wb") as fh:
+            fh.write(out_b)
+        os.replace(tmp, os.path.join(dst, fn))
+        files_written += 1
+        bytes_written += len(out_b)
+
+    ver = {"ok": True}
+    if verify:
+        r = PackedShardReader(dst)
+        ver = r.verify()
+        r.close()
+        if not ver["ok"]:
+            raise RuntimeError(f"PackedShard sha256 verification failed on {dst}: {ver['errors']}")
+    return {"dst_dir": dst, "files": files_written, "bytes": bytes_written, "verified": ver["ok"]}
+
+
+def _cli(argv: list[str] | None = None) -> int:
+    import argparse
+    import sys
+
+    ap = argparse.ArgumentParser(prog="python3 -m x_sched.perf_kit.packed_dataset")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p_enc = sub.add_parser("pack-delta", help="将 PackedShard 目录编码为时域差分压缩流")
+    p_enc.add_argument("src_dir")
+    p_enc.add_argument("out_file", nargs="?", default="-", help="输出文件路径，默认 '-' 写 stdout")
+    p_enc.add_argument("--no-compress", action="store_true")
+    p_dec = sub.add_parser("unpack-delta", help="从时域差分压缩流还原 PackedShard 目录并校验 sha256")
+    p_dec.add_argument("in_file", help="输入文件路径，或 '-' 从 stdin 读取")
+    p_dec.add_argument("dst_dir")
+    p_dec.add_argument("--no-verify", action="store_true")
+    args = ap.parse_args(argv)
+    if args.cmd == "pack-delta":
+        if args.out_file == "-":
+            meta = dump_delta_stream(args.src_dir, sys.stdout.buffer, compress=not args.no_compress)
+            sys.stderr.write(json.dumps(meta, ensure_ascii=False) + "\n")
+        else:
+            with open(args.out_file, "wb") as fh:
+                meta = dump_delta_stream(args.src_dir, fh, compress=not args.no_compress)
+            print(json.dumps(meta, ensure_ascii=False))
+        return 0
+    if args.in_file == "-":
+        res = load_delta_stream(sys.stdin.buffer, args.dst_dir, verify=not args.no_verify)
+    else:
+        with open(args.in_file, "rb") as fh:
+            res = load_delta_stream(fh, args.dst_dir, verify=not args.no_verify)
+    print(json.dumps(res, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(_cli())

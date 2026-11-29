@@ -686,7 +686,9 @@ class Hub(PortableHub):
         aid, dst = body['artifact'], body['to_pool']
         if self.relay.enabled and aid in self.artifacts:      # 11-20：经 hub-host 中转（hosts 之间不能互 ssh）
             src = body.get('from_pool') or next(iter(sorted(self.replicas.get(aid) or {})), self.cfg.get('colab_relay_pool', COLAB_RELAY_POOL))
-            return dict(artifact=aid, to_pool=dst, src=src, queued=self.relay_copy(aid, src, dst, now, purpose='manual'))
+            return dict(artifact=aid, to_pool=dst, src=src,
+                        queued=self.relay_copy(aid, src, dst, now, purpose='manual',
+                                               dst_base=body.get('dst_base'), delta=bool(body.get('delta'))))
         host = next((h for h, v in sorted(self.hosts.items()) if v['pool'] == dst and now - v['last'] < self.cfg.get('stale_s', 60)), None)
         if host is None:
             raise ValueError(f'no live agent in {dst}')

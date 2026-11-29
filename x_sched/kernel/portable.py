@@ -434,7 +434,7 @@ class PortableHub:
                     self.relay_copy(art.id, src, s['pool'], now, purpose='sync', task=t.id)
 
     # -------------------------------------------------------------- 搬运入口（替代 send_stage）
-    def relay_copy(self, aid, src, dst, now, purpose='stage', task=None, src_base=None):
+    def relay_copy(self, aid, src, dst, now, purpose='stage', task=None, src_base=None, dst_base=None, delta=False):
         a = self.artifacts.get(aid)
         if a is None or now < self.port_cool.get((aid, dst), 0):
             return False
@@ -459,12 +459,18 @@ class PortableHub:
                 job['add_only'] = True
             if src_base:
                 job['src_base'] = src_base
-        else:                                          # 小数据集：副本路径的目录名原样落到 DST 的 $XP_DATA
+            if delta:
+                job['delta'] = True
+        else:                                          # 小数据集：副本路径的目录名原样落到 DST 的 $XP_DATA（或显式 dst_base 如 /dev/shm）
             sp = (reps.get(src) or '').replace('$XP_DATA', self.relay.base(src, 'data') or '$XP_DATA')
             if not sp.startswith('/'):
                 return False
             job = dict(kind='copy', key=('copy', aid, dst), aid=aid, src=src, dst=dst, root='data', rels=[os.path.basename(sp)],
                        src_base=os.path.dirname(sp), sha='', purpose=purpose, task=task)
+            if dst_base and isinstance(dst_base, str) and dst_base.startswith('/') and '..' not in dst_base.split('/'):
+                job['dst_base'] = os.path.normpath(dst_base)
+            if delta:
+                job['delta'] = True
         job['bytes'] = int(a.bytes or 0)               # 11-20 08:2x：给中转排序用（小件、急用的先走）
         if self.relay.submit(job):
             self.staging[(aid, dst)] = now

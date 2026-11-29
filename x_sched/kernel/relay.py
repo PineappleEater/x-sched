@@ -186,6 +186,53 @@ def counter_cmd(tag, bps=0):
     return f'python3 -u -c {shlex.quote(code)} {int(bps or 0)} {tag}'
 
 
+_DELTA_TAR_CODE = r"""import io,json,math,os,re,struct,sys,tarfile
+import numpy as np
+M=b"XKTD\x01";DT={"uint8":1,"int8":1,"bool":1,"uint16":2,"int16":2,"float16":2,"bfloat16":2,"uint32":4,"int32":4,"float32":4};mode=sys.argv[1];idx_c={}
+def enc_s(raw,items):
+ mv=memoryview(raw);L=mv.nbytes;out=bytearray(mv);ops=[]
+ for it in sorted(items,key=lambda r:int(r.get("offset",0))):
+  o,nb=int(it.get("offset",0)),int(it.get("nbytes",0));esz=DT.get(str(it.get("dtype","")),0);sh=it.get("shape")
+  if esz not in (1,2,4) or not isinstance(sh,(list,tuple)) or len(sh)<2:continue
+  dm=[int(x) for x in sh]
+  if any(x<=0 for x in dm) or max(dm)<8 or math.prod(dm)*esz!=nb or o<0 or o+nb>L:continue
+  ud={1:np.uint8,2:np.uint16,4:np.uint32}[esz];ax=int(np.argmax(dm));u=np.frombuffer(mv[o:o+nb],dtype=ud).reshape(dm);d=u.copy()
+  sc,sp=[slice(None)]*len(dm),[slice(None)]*len(dm);sc[ax],sp[ax]=slice(1,None),slice(0,-1);d[tuple(sc)]=u[tuple(sc)]-u[tuple(sp)]
+  out[o:o+nb]=d.view(np.uint8).reshape(-1,esz).T.tobytes() if esz>1 else d.tobytes();ops.append([o,nb,esz,ax,dm])
+ h=json.dumps({"orig_len":L,"ops":ops},separators=(",",":")).encode();return M+struct.pack("<I",len(h))+h+bytes(out)
+def dec_s(blob):
+ mv=memoryview(blob);hl=struct.unpack("<I",mv[5:9])[0];meta=json.loads(mv[9:9+hl].tobytes().decode());buf=bytearray(mv[9+hl:])
+ for o,nb,esz,ax,dm in meta["ops"]:
+  ud={1:np.uint8,2:np.uint16,4:np.uint32}[int(esz)];sl=memoryview(buf)[o:o+nb]
+  d=np.frombuffer(sl,dtype=np.uint8).reshape(esz,-1).T.copy().view(ud).reshape(dm) if esz>1 else np.frombuffer(sl,dtype=ud).reshape(dm)
+  buf[o:o+nb]=np.cumsum(d,axis=int(ax),dtype=ud).tobytes()
+ return bytes(buf)
+with tarfile.open(fileobj=sys.stdin.buffer,mode="r|") as tin,tarfile.open(fileobj=sys.stdout.buffer,mode="w|") as tout:
+ for ti in tin:
+  f=tin.extractfile(ti) if ti.isfile() else None
+  if f is None:tout.addfile(ti);continue
+  raw=f.read()
+  if mode=="enc" and re.search(r"(^|/)shard-\d{5}\.bin$",ti.name):
+   dn=os.path.dirname(ti.name) or ".";ip=os.path.join(dn,"index.json")
+   if ip not in idx_c:
+    try:
+     doc=json.load(open(ip,"rb"));bs={}
+     for x in doc.get("items") or []:bs.setdefault(int(x["shard"]),[]).append(x)
+     idx_c[ip]=({s["file"]:i for i,s in enumerate(doc.get("shards") or [])},bs)
+    except Exception:idx_c[ip]=({}, {})
+   sf,bs=idx_c[ip];bn=os.path.basename(ti.name)
+   if bn in sf:
+    raw=enc_s(raw,bs.get(sf[bn],[]));ti.name=ti.name+".__xktd__";ti.size=len(raw)
+  elif mode=="dec" and ti.name.endswith(".__xktd__") and raw[:5]==M:
+   raw=dec_s(raw);ti.name=ti.name[:-9];ti.size=len(raw)
+  tout.addfile(ti,io.BytesIO(raw))
+"""
+
+
+def delta_tar_cmd(mode, py='python3'):
+    return f'{shlex.quote(py)} -c {shlex.quote(_DELTA_TAR_CODE)} {mode}'
+
+
 PS_TAIL = ('S=("${PIPESTATUS[@]}"); echo "XKD_PS ${S[*]}" >&2\n'
            'for s in "${S[@]}"; do [ "$s" = 0 ] || exit "$s"; done; exit 0\n')
 
@@ -844,6 +891,19 @@ class Relay:
             self.codec[pool] = 'zstd' if rc == 0 and 'zstd' in (out or '') else 'gzip'
         return self.codec[pool]
 
+    def py_np_of(self, pool):
+        cache = getattr(self, '_py_np', None)
+        if cache is None:
+            cache = self._py_np = {}
+        if pool not in cache:
+            alias = (self.pools.get(pool) or {}).get('ssh')
+            probe = ('for p in python3 "$HOME/miniconda3/bin/python3" "$HOME/anaconda3/bin/python3" /opt/conda/bin/python3 '
+                     + shlex.quote(os.sys.executable) +
+                     '; do q=$(command -v "$p" 2>/dev/null) || continue; "$q" -c "import numpy" 2>/dev/null && { echo "$q"; break; }; done || true')
+            rc, out, _ = self.runner.run(self.runner.argv(alias, probe), timeout=60)
+            cache[pool] = out.strip().splitlines()[0].strip() if rc == 0 and out and out.strip() else ''
+        return cache[pool]
+
     def do_copy(self, job):
         """job: src, dst, root, rels, sha, (src_base, dst_base 可选：数据集)。先核 DST，已一致就跳过；否则挪开旧的再传，传完核 sha。
         add_only（回 home 用）：绝不覆盖 DST 上已存在的文件——tar 解包用 --skip-old-files，只补缺失的，旧文件原样保留。"""
@@ -884,6 +944,12 @@ class Relay:
         else:
             cz = 'zstd' if self.codec_of(src) == 'zstd' and self.codec_of(dst) == 'zstd' else 'gzip'
             enc, dec = ('zstd -1 -q -c -T2', 'zstd -d -q -c') if cz == 'zstd' else ('gzip -1 -c', 'gzip -d -c')
+            if job.get('delta'):
+                pys, pyd = self.py_np_of(src), self.py_np_of(dst)
+                if pys and pyd:
+                    enc = f"{delta_tar_cmd('enc', pys)} | {enc}"
+                    dec = f"{dec} | {delta_tar_cmd('dec', pyd)}"
+                    cz = cz + '+tdelta'
         tar_setup, tar_c, tar_clean, uses_tar_list = _tar_c_parts(rels)
         # 11-20 12:2x：--keep-old-files 遇到已有文件退出 2，上次被掐的半截搬运让该件此后每次重试都失败（Cannot open: File exists）；
         # --skip-old-files 同样绝不覆盖，只是静默跳过已有文件，内容是否一致由传完后的 sha 核对把关

@@ -158,17 +158,24 @@ def perf_check(specs, extra=None, dry=False):
     from schema import header
     hs = perf_gate.merged_headers(specs, header)
     gpu_h, cards, prior = sum(perf_gate.job_gpu_h(h) for h in hs), {h.get('card') for h in hs} - {'', None}, 0.0
-    tasks = None
-    if gpu_h > 0:                                # 11-21：同卡累计卡时 + 同卡同族探针计数（所有 GPU 作业要收据，探针有上限）
+    tasks, free_cards = None, None
+    if gpu_h > 0:                                # 11-21：同卡累计卡时 + 同卡同族探针计数 + 空卡弹性拆包计数
         try:
-            tasks = get('/v1/snapshot').get('tasks')
+            snap = get('/v1/snapshot')
+            tasks = snap.get('tasks')
+            busy_slots = {a.get('slot') for a in (snap.get('attempts') or {}).values()
+                          if a.get('state') in ('starting', 'running') and a.get('slot')}
+            free_cards = sum(1 for sid, s in (snap.get('slots') or {}).items()
+                             if s.get('state') == 'up' and sid not in busy_slots and float(s.get('vram') or 0) >= 8.0)
         except (Exception, SystemExit):          # noqa: BLE001  hub 不通时提交本身也会失败，这里不另报
-            tasks = None
+            tasks, free_cards = None, None
     if 0 < gpu_h < perf_gate.GATE_GPU_H and cards and tasks is not None:
         prior = perf_gate.prior_card_gpu_h(tasks, cards)
     root = os.environ.get('XK_CODE_ROOT') or os.getcwd()
     import inspect
     params = inspect.signature(perf_gate.enforce).parameters
+    if 'free_cards' in params:
+        return perf_gate.enforce(specs, header, root, extra, prior, dry=dry, tasks=tasks, free_cards=free_cards)
     if 'tasks' in params:
         return perf_gate.enforce(specs, header, root, extra, prior, dry=dry, tasks=tasks)
     if 'dry' in params:      # 11-20：兼容尚未升级的 perf_gate（另一工作流部署）
@@ -679,8 +686,11 @@ def main(argv=None):
     sr.add_argument('--force', action='store_true', help='sha 与已登记的不一致时仍替换（11-20：默认拒绝，防残缺副本改坏标签）')
     sc = st.add_parser('copy')
     sc.add_argument('id')
-    sc.add_argument('--to', required=True)
+    sc.add_argument('--to', required=True, help='目标池（逗号分隔多池，或 all 铺开到全部在线计算池）')
     sc.add_argument('--from', dest='from_pool')
+    sc.add_argument('--delta', action='store_true', help='对 PackedShard 二进制分片启用无损时域差分 + zstd 流式镜像')
+    sc.add_argument('--to-shm', action='store_true', help='直接落地到各目标机 /dev/shm/<目录名> 并按内存盘路径登记副本')
+    sc.add_argument('--dst-base', dest='dst_base', help='自定义目标机落地父目录（如 /dev/shm）')
     po = sub.add_parser('portable').add_subparsers(dest='pcmd', required=True)     # 11-20 可移植作业
     po.add_parser('status')
     pr = po.add_parser('rollout')
@@ -825,7 +835,29 @@ def main(argv=None):
                    path=os.path.abspath(a.path), whitelist=a.whitelist.split(',') if a.whitelist else None, force=a.force)
         return j(post('/v1/stage', dict(register=reg)))
     if a.op == 'stage' and a.scmd == 'copy':
-        return j(post('/v1/stage', dict(artifact=a.id, to_pool=a.to, from_pool=a.from_pool)))
+        raw_targets = [x.strip() for x in a.to.split(',') if x.strip()]
+        dst_base = '/dev/shm' if getattr(a, 'to_shm', False) else getattr(a, 'dst_base', None)
+        if raw_targets == ['all'] or any(not x.startswith('pool:') for x in raw_targets):
+            snap = get('/v1/snapshot')
+            host_pool = {s.get('host'): s.get('pool') for s in (snap.get('slots') or {}).values() if s.get('host') and s.get('pool')}
+            all_pools = sorted({s.get('pool') for s in (snap.get('slots') or {}).values()
+                                if s.get('pool') and s.get('pool') != 'pool:colab' and s.get('state') != 'off'})
+            have = set(((snap.get('artifacts') or {}).get(a.id) or {}).get('replicas') or ())
+            if raw_targets == ['all']:
+                targets = [p for p in all_pools if p not in have and p != a.from_pool]
+            else:
+                targets = [x if x.startswith('pool:') else host_pool.get(x, 'pool:' + x) for x in raw_targets]
+        else:
+            targets = raw_targets
+        out = []
+        for t_pool in targets:
+            req = dict(artifact=a.id, to_pool=t_pool, from_pool=a.from_pool)
+            if getattr(a, 'delta', False):
+                req['delta'] = True
+            if dst_base:
+                req['dst_base'] = dst_base
+            out.append(post('/v1/stage', req))
+        return j(out[0] if len(out) == 1 else dict(artifact=a.id, targets=targets, results=out))
     if a.op == 'portable':
         if a.pcmd == 'rollout':
             r = 'all' if a.prefixes == ['all'] else [] if a.prefixes == ['none'] else a.prefixes

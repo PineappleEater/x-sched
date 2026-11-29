@@ -52,6 +52,8 @@ KIND_ENFORCE_SINCE = 1795147200.0  # 2026-11-20 12:00 HKT：此前缺 `# kind=` 
 GATE_SINCE = 1795104000.0          # 2026-11-20 00:00 HKT：同卡累计只算这之后提交的作业（在跑的旧网格不追溯）
 KEYS = ('n1_step_s', 'top_ops', 'fusion', 'equiv_test')
 PACK_MIN, PACK_MAX = 8, 16
+ELASTIC_PACK_BUSY = 0.70
+ELASTIC_PACK_VRAM_GIB = 12.0
 PACK_RNG = ('per-run', 'init-only')
 # 作业类型与各类规则（单一来源：xctl 闸门与 card_lint 都从这里读）。receipt = ≥15 GPU·h 时收据必须填的字段。
 KIND_RULES = {
@@ -290,7 +292,22 @@ def receipt_problems(path, root, keys=KEYS):
     return [f'{path}：{k} {msg}' for k, msg in bad.items()]
 
 
-def kind_problems(name, h, d, n_eval):
+def _elastic_pack_allowed(name, d, root, free_cards=None, n_train_small=0):
+    if is_probe(name, d):
+        return True
+    rec = (d.get('perf_receipt') or '').split()[0] if (d.get('perf_receipt') or '').strip() else ''
+    if not rec or not root:
+        return False
+    b = receipt_busy(rec, root)
+    pk = receipt_vram_peak(rec, root)
+    if (b is not None and b >= ELASTIC_PACK_BUSY) or (pk is not None and pk >= ELASTIC_PACK_VRAM_GIB):
+        return True
+    if free_cards is not None and n_train_small >= 1 and int(free_cards) >= int(n_train_small) and b is not None and b >= BUSY_MIN:
+        return True
+    return False
+
+
+def kind_problems(name, h, d, n_eval, root=None, free_cards=None, n_train_small=0):
     """一个作业按 kind 的规则检查 → (problems, exempts[(规则, 理由)], warnings, kind|None)。"""
     probs, ex, warn = [], [], []
     kind = (d.get('kind') or '').strip().lower()
@@ -315,11 +332,16 @@ def kind_problems(name, h, d, n_eval):
                              f'或 `# pack_rng=init-only`（只差初始化种子，报告写明与独立 run 的设计差异）')
             if k > PACK_MAX:
                 warn.append(f'{name}：packed={k} > {PACK_MAX}，确认显存与单 run 速度没有被拖垮')
+        elif k is not None and 1 <= k < PACK_MIN and _elastic_pack_allowed(name, d, root, free_cards, n_train_small):
+            if k >= 2 and rng not in PACK_RNG:
+                probs.append(f'{name}：packed={k} 要同时写 `# pack_rng=per-run` 或 `# pack_rng=init-only`')
         elif exempt_ok(d.get('pack_exempt')):
             ex.append(('pack_exempt', d['pack_exempt']))
         else:
             probs.append(f'{name}：kind=train-small 必须一个进程打包 {PACK_MIN}–{PACK_MAX} 个 run：写 `# packed=K` + `# pack_rng=per-run|init-only`'
-                         f'（torch.func.vmap 或分组实现，K=2 对单 run ≥50 步前向/梯度等价单测通过后上线）；'
+                         f'（torch.func.vmap 或分组实现，K=2 对单 run ≥50 步前向/梯度等价单测通过后上线；'
+                         f'当收据实测 gpu_busy≥{ELASTIC_PACK_BUSY:.2f} / vram_peak≥{ELASTIC_PACK_VRAM_GIB:g} GiB，或当前空闲卡数≥分片数且 gpu_busy≥{BUSY_MIN:.2f} 时，'
+                         f'写 `# packed=1..{PACK_MIN - 1}` 自动免豁免放行）；'
                          f'确实不能打包写 `# pack_exempt=<理由：run 不独立 / 动态形状 / 模型已占满卡>`')
     if rule.get('ckpts'):
         n, parent = as_int(d.get('ckpts')), max(as_int(d.get('parent_ckpts')) or 0, n_eval)
@@ -567,18 +589,20 @@ def static_antipattern_problems(name, script, d, root):
     return probs, exempts
 
 
-def check(specs, header_fn, root, extra=None, prior_gpu_h=0.0, tasks=None, now=None, ws=None):
+def check(specs, header_fn, root, extra=None, prior_gpu_h=0.0, tasks=None, now=None, ws=None, free_cards=None):
     """整份提交的闸门结果 dict(problems, exempts[(规则, 理由)], warnings, grace, kinds{name: kind}, gpu_h)。只读文件，无其他副作用。"""
     hs = merged_headers(specs, header_fn)
     ds = [job_directives(sp.get('script'), extra) for sp in specs]
     n_eval = sum((d.get('kind') or '').strip().lower() == 'eval' for d in ds)
+    n_train_small = sum((d.get('kind') or '').strip().lower() == 'train-small' for d in ds)
     out = dict(problems=[], exempts=[], warnings=[], grace=[], kinds={}, gpu_h=sum(job_gpu_h(h) for h in hs))
     p, g, e = all_gpu_problems(specs, hs, ds, root, tasks, now, ws, batch_gpu_h=out['gpu_h'] + prior_gpu_h)
     out['problems'] += p
     out['grace'] += g
     out['exempts'] += e
     for sp, h, d in zip(specs, hs, ds):
-        p, e, w, kind = kind_problems(sp.get('name', '?'), dict(h, _script=sp.get('script') or ''), d, n_eval)
+        p, e, w, kind = kind_problems(sp.get('name', '?'), dict(h, _script=sp.get('script') or ''), d, n_eval,
+                                      root=root, free_cards=free_cards, n_train_small=n_train_small)
         out['problems'] += p
         out['exempts'] += [x for x in e if x not in out['exempts']]
         out['warnings'] += w
@@ -607,9 +631,9 @@ def check(specs, header_fn, root, extra=None, prior_gpu_h=0.0, tasks=None, now=N
     return out
 
 
-def evaluate(specs, header_fn, root, extra=None, prior_gpu_h=0.0, tasks=None):
+def evaluate(specs, header_fn, root, extra=None, prior_gpu_h=0.0, tasks=None, free_cards=None):
     """→ (verdict, gpu_h, detail)。verdict: reject（detail=中文说明）| exempt（detail=豁免摘要）| ok。"""
-    r = check(specs, header_fn, root, extra, prior_gpu_h, tasks)
+    r = check(specs, header_fn, root, extra, prior_gpu_h, tasks, free_cards=free_cards)
     if r['problems']:
         return 'reject', r['gpu_h'], '性能闸门拒收：\n  ' + '\n  '.join(r['problems'])
     if r['exempts']:
@@ -792,10 +816,10 @@ def flush_exempt_agg(ws=WS, now=None, post=None):
     print('注意：' + text, file=sys.stderr)
 
 
-def enforce(specs, header_fn, root, extra=None, prior_gpu_h=0.0, actor=None, dry=False, tasks=None):
+def enforce(specs, header_fn, root, extra=None, prior_gpu_h=0.0, actor=None, dry=False, tasks=None, free_cards=None):
     """xctl 提交前调用：reject → SystemExit（中文说明缺什么、怎么补）；exempt → 留痕后放行（dry=True 只校验不留痕）。
     通过后给每个 spec 写 spec['kind']（hub/调度器读）。返回 verdict：ok | exempt。"""
-    r = check(specs, header_fn, root, extra, prior_gpu_h, tasks)
+    r = check(specs, header_fn, root, extra, prior_gpu_h, tasks, free_cards=free_cards)
     if r['problems']:
         if not dry and GRACE_DIGEST:                 # 11-21：拒收也进每日汇总（kind=perf_reject），否则只能事后 grep 接力日志
             try:
