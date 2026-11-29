@@ -499,6 +499,11 @@ def all_gpu_problems(specs, hs, ds, root, tasks=None, now=None, ws=None, batch_g
                                 f'调度器已内置 GPU OOM 自动升档重试（hub.gpu_oom_escalate，不耗重试次数），无需提前多报保险量；'
                                 f'确因全量 batch/seq 高于探针请写 `# vram_exempt=<理由>`（≥4 字）'
                             ]
+                    elif req_gib + 1e-6 < pk and not exempt_ok(d.get('vram_exempt')):
+                        warn_u = (f'{name}：申请 --gpu-gib {req_gib:g} 低于收据 {rec} 自身记录的 vram_peak={pk:g} GiB'
+                                  f'（建议 ≥{sug:g} GiB），拼卡时硬上限可能触发 OOM_QUOTA 重跑')
+                        if warn_u not in grace:
+                            grace.append(warn_u)
             bad = bad + cpu_bad + vram_bad
         if bad:
             (grace if now < ALL_GPU_SINCE else probs).extend(x for x in bad if x not in grace and x not in probs)
