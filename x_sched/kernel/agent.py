@@ -493,8 +493,26 @@ class Agent:
         if changed:
             _write_json(self.path('memory', 'gpu_pids_seen.json'), seen)
 
-    def cards(self):
+    def _share_util_peak(self, idx, cur_util, now=None):
+        """Evaluate shared-slot share_util_pct over a 60s sliding max window to avoid jumping onto
+        transient dips (e.g. RL rollout/eval gaps) while still sharing genuinely idle cards."""
+        now = time.time() if now is None else float(now)
+        win = float(self.cfg.get('share_util_window_s', 60.0))
+        hist = getattr(self, '_util_hist', None)
+        if hist is None:
+            hist = self._util_hist = {}
+        buf = hist.setdefault(str(idx), [])
+        u = float(cur_util or 0.0)
+        if not buf or buf[-1][0] != now or buf[-1][1] != u:
+            buf.append((now, u))
+        if win > 0:
+            cut = now - win
+            buf[:] = [(t, v) for t, v in buf if t >= cut]
+        return max((v for _, v in buf), default=u)
+
+    def cards(self, now=None):
         """心跳里的卡：上限按外部占用压低；预约卡/同门共享卡按 gpus_file 决定 up / acquirable / reclaim。"""
+        now = time.time() if now is None else float(now)
         mode, gs, out = self.cfg.get('slot_mode', 'owned'), self.gs, {}
         listed = None
         if self.cfg.get('gpus_file'):
@@ -520,12 +538,16 @@ class Agent:
                     row['state'] = 'acquirable' if self.cu_gate(idx) else 'down'
                 else:
                     row['state'] = 'reclaim' if mine else 'absent'
+            if mode == 'shared' and mine:
+                _uh = getattr(self, '_util_hist', None)
+                if _uh is not None:
+                    _uh.pop(str(idx), None)
             if mode == 'shared' and s and row['state'] == 'up' and not mine and (row.get('external_gib') or 0) > self.cfg.get('idle_mem_gib', 2.0):
                 # 2026-11-18：外部占用只决定空卡能不能放新作业；卡上有本系统作业时“外部”= 已用−申请，作业实际显存超过申请
                 # 就会被误算成外部，不能据此收回（上线首小时 4v 同一作业被误杀 5 次）。真收回以 gpus_file（keeper）为准。
                 row['state'] = 'absent'      # 同事或过渡期 v3 作业占着这张卡
-            elif mode == 'shared' and s and row['state'] == 'up' and not mine and s['util'] > self.cfg.get('share_util_pct', 50):
-                row['state'] = 'absent'                              # 外部显存少但卡很忙：也不放
+            elif mode == 'shared' and s and row['state'] == 'up' and not mine and self._share_util_peak(idx, s['util'], now) > self.cfg.get('share_util_pct', 50):
+                row['state'] = 'absent'                              # 60s sliding max above threshold
             out[idx] = row
         return out
 
@@ -599,6 +621,15 @@ class Agent:
         # 叠放闸门与 CPU 校准长期盲驾；下调为 30s 预热、运行中 120s 窗、结束 30s 窗、最少 3 个样本（≥60s 作业即可出完整回执）。
         warm, minw, mins = cfg.get('receipt_warmup_s', 30), cfg.get('receipt_min_window_s', 120), cfg.get('receipt_min_samples', 3)
         self.gs = self.gpu_state()
+        if self.gs and self.cfg.get('slot_mode') == 'shared':
+            _mine_gpus = {str(j.get('gpu')) for j in self.jobs.values() if j.get('gpu') is not None}
+            _uh = getattr(self, '_util_hist', None)
+            for _idx, _st in self.gs.items():
+                if str(_idx) in _mine_gpus:
+                    if _uh is not None:
+                        _uh.pop(str(_idx), None)
+                elif isinstance(_st, dict) and 'util' in _st:
+                    self._share_util_peak(_idx, _st['util'], now)
         if not self.gs and self.cfg.get('telemetry_statusfile'):
             # 2026-11-23：Colab 等 exec_wrapper 节点通过只读 telemetry_statusfile 上报远端 GPU 读数进收据，不影响槽位 acquirable 状态
             st = _read_json(self.cfg['telemetry_statusfile'], {}) or {}

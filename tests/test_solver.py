@@ -596,5 +596,50 @@ class SolverBench(unittest.TestCase):
         self.assertLess(med, limit_ms)
 
 
+class SharedWindowAndEvalSpreadTests(unittest.TestCase):
+    def test_medium_large_eval_spreads_to_empty_card_even_above_baseline(self):
+        hs = [host('node-s', 'pool:s', cpu=128)]
+        sl = [gpu('node-s', i, vram=78.0, tier='80g') for i in range(4)]
+        runs = [
+            run('r0', 'j0', 'node-s/0', vram=12.0, kind='eval'),
+            run('r1', 'j1', 'node-s/1', vram=18.0, kind='eval'),
+            run('r2', 'j2', 'node-s/2', vram=12.0, kind='eval'),
+        ]
+        t_big = task('eval-big', vram=18.0, kind='eval')
+        d = solver.solve(
+            snap(sl, hs, [t_big], runs, slot_util={'node-s/2': 0.99}, params={'host_baseline': {'node-s': 2}}),
+            NOW,
+        )
+        self.assertEqual([x.slot for x in d], ['node-s/3'])
+        runs_full = runs + [run('r3', 'j3', 'node-s/3', vram=12.0, kind='eval')]
+        d_full = solver.solve(
+            snap(sl, hs, [t_big], runs_full, params={'host_baseline': {'node-s': 2}}),
+            NOW,
+        )
+        self.assertEqual(len(d_full), 1)
+
+    def test_shared_agent_util_60s_sliding_max_blocks_transient_dip(self):
+        import agent as A
+        ag = A.Agent.__new__(A.Agent)
+        ag.cfg = dict(slot_mode='shared', idle_mem_gib=64.0, share_util_pct=50.0, share_util_window_s=60.0, gpu_margin_gib=2.0)
+        ag.gpus = {'0': dict(tier='80g', total_gib=80.0, limit_gib=79.5)}
+        ag.jobs = {}
+        ag.gs = {'0': dict(used=44.0, util=85.0, temp=60.0, ext=44.0)}
+        self.assertEqual(ag.cards(now=1000.0)['0']['state'], 'absent')
+        ag.gs = {'0': dict(used=44.0, util=20.0, temp=55.0, ext=44.0)}
+        self.assertEqual(ag.cards(now=1030.0)['0']['state'], 'absent')
+        ag.gs = {'0': dict(used=44.0, util=15.0, temp=45.0, ext=44.0)}
+        c = ag.cards(now=1065.0)['0']
+        self.assertEqual(c['state'], 'up')
+        self.assertAlmostEqual(c['limit_gib'], 34.0, places=1)
+        # Own job running at high util must not taint external sliding window upon completion.
+        ag.jobs = {'a1': dict(gpu='0', vram_gib=20.0)}
+        ag.gs = {'0': dict(used=20.0, util=98.0, temp=70.0, ext=0.0)}
+        self.assertEqual(ag.cards(now=1070.0)['0']['state'], 'up')
+        ag.jobs = {}
+        ag.gs = {'0': dict(used=0.0, util=0.0, temp=40.0, ext=0.0)}
+        self.assertEqual(ag.cards(now=1075.0)['0']['state'], 'up')
+
+
 if __name__ == '__main__':
     unittest.main()

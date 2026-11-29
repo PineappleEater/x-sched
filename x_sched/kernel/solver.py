@@ -37,6 +37,7 @@ DEFAULTS = dict(pack=0.92, pack_sm=2.0, preempt_tries=4, w_cap=4.0, min_rem_s=60
                 # 但实测 util 全是别人的。按实测 util 放大预计时长，别把作业塞进正被外部重载的卡（实测慢到 1/8）。
                 foreign_util_penalty=3.0,
                 fill_empty=10.0,           # 11-19：eval/api 在有重训练排队的机器上，空卡（及 util 已满的在用卡）得分 ×10 → 先填有余量的在用卡
+                eval_spread_gib=10.0,      # spread medium/large GPU evals to idle cards when no heavy training is queued
                 colab_a100_min_gib=22.0,   # 11-18：A100（6.73 CU/h，L4 的 3.5 倍）开机条件：单个作业 >22 GiB（L4 放不下），
                 colab_a100_open_gib=20.0,
                 reserve_after_s=1200.0,
@@ -643,6 +644,8 @@ class _Round:
                     ut = self.s.slot_util.get(sid)                 # 11-22：本池在这张卡上没有作业时，util 完全是外部占用
                     if ut is not None and not u[2] and ut > 0.0:
                         load += ut * P['foreign_util_penalty']
+                    elif ut is not None and u[2] and ut >= P['stack_util_max']:
+                        load = max(load, ut)
                     score = (sp[0] + boot + est1 * speed.get(sl.tier, 1.0) * (1.0 + load)) * (1 + sl.acquire_cost) * pref
                 else:
                     # 2026-11-23：纯 CPU 作业按主机综合余量与负载打分，不再把 20 核/39G 控制面与 128 核/1880G 算力机一视同仁
@@ -660,8 +663,11 @@ class _Round:
                         if over:
                             mult = max(mult, P['tier_over'])
                         score *= mult
-                    elif hv and over and hk[sid]:
-                        # 共享机超保底时重训练优先去别台仍有保底空卡的机器；若只能留本机，空卡（1.0×tier_over）仍优于重训练叠卡（≥1.5×tier_over）
+                    elif over and (
+                        (hv and hk[sid])
+                        or (t.kind == 'eval' and rq.vram >= P['eval_spread_gib'] and hname not in fillh)
+                        or ((self.s.slot_util.get(sid) or 0.0) >= P['stack_util_max'])
+                    ):
                         score *= P['tier_over']
                 if gpu and not colab and sl.vram >= P['big_card_gib'] and rq.vram <= P['big_card_small_gib'] + 1e-9:
                     score *= P['big_card_penalty']        # 11-21 Best-Fit 软惩罚：小作业优先放 24/40/80G 卡，别处全满仍可溢出到超大卡
