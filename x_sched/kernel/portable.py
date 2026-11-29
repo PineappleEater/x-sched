@@ -171,6 +171,10 @@ class PortableHub:
                 return ids, None, f'env {tag} not built yet（没有任何池有这个环境；tools/envs/{tag} 建好后 xctl portable env-build {tag} --pool <池>）'
             self.ensure_env_artifact(tag, reps)
             ids.append('env:' + tag)
+            unsup = self.relay.env_unsupported_pools(tag, self.pool_of) if self.relay.enabled else set()
+            if unsup:
+                allowed = (set(self.pool_of.values()) | DRIVE) - unsup
+                restrict = allowed if restrict is None else restrict & allowed
         for aid, kind, rels, pid in self.work_inputs(t):
             if aid in self.artifacts and self.replicas.get(aid):
                 ids.append(aid)
@@ -230,10 +234,13 @@ class PortableHub:
             return bool(wl) and not (wl <= DRIVE)
         if a.kind in ('work', 'work-static'):
             return bool(a.rels)
-        if a.kind == 'env':                   # 求解器自动建环境要 relay.env_auto_build 打开（8 GB/个，默认只手动 xctl portable env-build）
+        if a.kind == 'env':                   # 求解器自动建环境要 relay.env_auto_build 打开
             return bool(self.relay.rc.get('env_auto_build')) and self.relay.env_buildable(aid[4:])
-        # 数据集：relay.stage_datasets 打开、登记了大小且不大才搬（默认关：标签的目录名约定各线不一，先只搬产物与环境）
-        return bool(self.relay.rc.get('stage_datasets')) and 0 < a.bytes <= self.relay.max_dataset_bytes
+        if not self.relay.rc.get('stage_datasets'):
+            return False
+        has_drive = any(p in DRIVE for p in (self.replicas.get(aid) or {}))
+        cap = self.relay.max_dataset_bytes
+        return (a.bytes > 0 or has_drive) and (cap <= 0 or a.bytes <= cap)
 
     # -------------------------------------------------------------- 作业完成 → 登记产物 / 回 home
     def out_pool(self, host):
@@ -285,7 +292,7 @@ class PortableHub:
                         t.hdr['sync'] = dict(state='outputs_missing', pool=pool, missing=r.get('rels'), ts=round(now))
                         self.db.put_task(t)
                     continue
-                if it['kind'] == 'work-static' and r['bytes'] > self.relay.max_static_bytes:
+                if it['kind'] == 'work-static' and 0 < self.relay.max_static_bytes < r['bytes']:
                     self.port_cool[aid] = now + 6 * 3600
                     self.log('relay_static_too_big', artifact=aid, bytes=r['bytes'])
                     continue
@@ -306,7 +313,7 @@ class PortableHub:
                 self.log('work_registered', artifact=aid, pool=pool, sha=r['sha'][:16], bytes=r['bytes'], files=r['files'])
                 if t is not None and it['kind'] == 'work':
                     self.after_register(t, art, pool, now)
-        elif job['kind'] in ('copy', 'env', 'drive'):
+        elif job['kind'] in ('copy', 'env', 'drive', 'drive_push'):
             aid, dst = job['aid'], job['dst']
             self.staging.pop((aid, dst), None)
             art, t = self.artifacts.get(aid), self.tasks.get(job.get('task') or '')
@@ -341,6 +348,9 @@ class PortableHub:
                 if t is not None and job.get('purpose') == 'sync':
                     t.hdr['sync'] = dict(state='synced', pool=dst, src=job['src'], sha=res.get('sha'), ts=round(now))
                     self.db.put_task(t)
+                elif t is not None and job.get('purpose') == 'drive_archive':
+                    t.hdr['drive_archive'] = dict(state='archived', path=path, sha=res.get('sha'), ts=round(now))
+                    self.db.put_task(t)
             else:
                 n = self.port_cool.get(('fail', aid, dst), 0) + 1
                 self.port_cool[('fail', aid, dst)] = n
@@ -350,11 +360,39 @@ class PortableHub:
                 if t is not None and job.get('purpose') == 'sync':
                     t.hdr['sync'] = dict(state='sync_failed', pool=dst, err=(res.get('err') or '')[:200], n=n, ts=round(now))
                     self.db.put_task(t)
+                elif t is not None and job.get('purpose') == 'drive_archive':
+                    t.hdr['drive_archive'] = dict(state='archive_failed', err=(res.get('err') or '')[:200], n=n, ts=round(now))
+                    self.db.put_task(t)
                 if n == 3:
                     self.alert(f"中转 {aid} {job.get('src')}→{dst} 连续 3 次失败：{(res.get('err') or '')[:160]}", self.cfg.get('control_host', 'hub'))
         self.dirty = True
 
+    def queue_drive_archive(self, t, art, pool, now):
+        if not self.relay.enabled or not self.relay.rc.get('drive_auto_archive_runs') or not art.rels:
+            return False
+        ln = re.sub(r'[^a-z0-9_-]+', '-', (t.line or 'other').lower()).strip('-') or 'other'
+        excl = {str(x).lower() for x in (self.relay.rc.get('drive_exclude_restricted_lines') or ())}
+        if art.privacy_tier == 'restricted' and ln in excl:
+            return False
+        prefix = (self.relay.rc.get('drive_prefix') or 'phd-data').strip('/')
+        sub = 'sealed/runs' if art.privacy_tier == 'restricted' else 'runs'
+        day = time.strftime('%Y-%m-%d', time.localtime(now))
+        drive_dir = f'{prefix}/{ln}/{sub}/{day}/{t.id}'
+        job = dict(kind='drive_push', key=('drive_push', art.id), aid=art.id, src=pool, dst='pool:drive',
+                   root='work', rels=list(art.rels), sha=art.sha256, bytes=int(art.bytes or 0),
+                   drive_dir=drive_dir, name=t.id, purpose='drive_archive', task=t.id,
+                   meta=dict(task=t.id, line=ln, sha256=art.sha256, bytes=int(art.bytes or 0),
+                             rels=list(art.rels), git_commit=(t.hdr or {}).get('git_commit', ''),
+                             env=(t.hdr or {}).get('env', ''), ts=round(now)))
+        if self.relay.submit(job):
+            t.hdr['drive_archive'] = dict(state='archiving', src=pool, dest=drive_dir, ts=round(now))
+            self.db.put_task(t)
+            self.log('drive_archive_queued', task=t.id, src=pool, dest=drive_dir, bytes=art.bytes)
+            return True
+        return False
+
     def after_register(self, t, art, pool, now):
+        self.queue_drive_archive(t, art, pool, now)
         home = self.task_home(t)
         if not home or home == pool:
             t.hdr['sync'] = dict(state='home', pool=pool, sha=art.sha256, ts=round(now))
@@ -364,7 +402,8 @@ class PortableHub:
             t.hdr['sync'] = dict(state='restricted', pool=pool)
             self.db.put_task(t)
             return
-        if art.bytes > float(self.relay.rc.get('max_sync_bytes', 5e9)):      # 大产物不经 uplink 回 home（vol 0.4 MB/s）
+        sync_cap = float(self.relay.rc.get('max_sync_bytes', 5e9))
+        if sync_cap > 0 and art.bytes > sync_cap:      # 0 or negative = uncapped
             t.hdr['sync'] = dict(state='too_big', pool=pool, bytes=art.bytes, ts=round(now))
             self.db.put_task(t)
             self.log('sync_too_big', task=t.id, bytes=art.bytes, pool=pool)
@@ -451,6 +490,7 @@ class PortableHub:
         elif src == 'pool:drive':
             path = reps.get(src, '')
             job = dict(kind='drive', key=('copy', aid, dst), aid=aid, src=src, dst=dst, path=path,
+                       root=a.root or 'data', rels=list(a.rels or []),
                        name=path.partition('@')[2] or aid, purpose=purpose, task=task)
         elif a.kind in ('work', 'work-static'):
             job = dict(kind='copy', key=('copy', aid, dst), aid=aid, src=src, dst=dst, root='work', rels=list(a.rels or []),

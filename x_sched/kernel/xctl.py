@@ -37,7 +37,54 @@ def get(path):
 CODE_MAX_FILE = 20 * 2**20          # 单文件 >20 MiB 视为数据，不随作业打包（仍按 needs_files 检查目标机是否已有）
 CODE_MAX_TOTAL = 64 * 2**20
 CODE_DENY = re.compile(r'(^|/)(tests?|sealed[^/]*|private|keys|\.ssh|\.git|__pycache__|\.venv[^/]*|venv[^/]*)(/|$)|'
-                       r'(^|/)\.env|token|credential|id_ed25519|mimic|\.(pt|pth|ckpt|safetensors|bin|npy|npz|h5|parquet|tar|zst|zip|gz)$', re.I)
+                       r'(^|/)\.env|token|credential|id_ed25519|mimic|'
+                       r'\.(pt|pth|ckpt|safetensors|bin|npy|npz|h5|parquet|tar|zst|zip|gz|mp4|mov|avi|mkv|wav|db|sqlite|sqlite3|pkl|pickle)$', re.I)
+GIT_DIFF_ALLOW_EXT = ('.py', '.sh', '.json', '.yaml', '.yml', '.toml', '.cfg', '.ini', '.txt', '.sql', '.c', '.cc', '.cpp', '.cu', '.h', '.hpp', '.mjs', '.js')
+
+
+def git_snapshot_info(root):
+    """Capture current Git HEAD commit and uncommitted small code/config diff archive (git_commit, diff_sha, diff_bytes)."""
+    import subprocess
+    if os.environ.get('XK_NO_GIT_SHIP'):
+        return '', None, None
+    try:
+        r = subprocess.run(['git', '-C', root, 'rev-parse', '--verify', 'HEAD'],
+                           capture_output=True, text=True, timeout=5)
+        if r.returncode != 0:
+            return '', None, None
+        commit = r.stdout.strip()
+        if not re.fullmatch(r'[0-9a-f]{40}', commit):
+            return '', None, None
+        st = subprocess.run(['git', '-C', root, 'status', '--porcelain', '-z', '-unormal'],
+                            capture_output=True, timeout=10)
+        dirty = []
+        if st.returncode == 0 and st.stdout:
+            entries = st.stdout.split(b'\x00')
+            i = 0
+            while i < len(entries):
+                ent = entries[i]
+                i += 1
+                if len(ent) < 4:
+                    continue
+                xy = ent[:2].decode('ascii', errors='ignore')
+                rel = ent[3:].decode('utf-8', errors='surrogateescape')
+                if 'R' in xy or 'C' in xy:
+                    if i < len(entries):
+                        rel = entries[i].decode('utf-8', errors='surrogateescape')
+                        i += 1
+                if 'D' in xy or not rel or CODE_DENY.search(rel):
+                    continue
+                if not rel.endswith(GIT_DIFF_ALLOW_EXT):
+                    continue
+                fp = os.path.join(root, rel)
+                if os.path.isfile(fp) and os.path.getsize(fp) <= 2 * 2**20:
+                    dirty.append(rel)
+        if not dirty or len(dirty) > 256:
+            return commit, None, None
+        dsha, ddata = pack_code(dirty, root)
+        return commit, dsha, ddata
+    except Exception:  # noqa: BLE001
+        return '', None, None
 
 
 def pack_code(paths, root):
@@ -117,19 +164,30 @@ def _uses_perf_kit(script, paths, root):
 
 
 def ship_code(specs, root=None):
-    """每个作业按 # code=（缺省用 # needs_files=）打代码快照上传 hub，作业头写 code_sha；同一快照只传一次。"""
+    """Attach Git HEAD commit + uncommitted diff (git_commit / git_diff_sha), plus # code= tarball fallback."""
     from schema import header
     root = root or os.environ.get('XK_CODE_ROOT') or os.getcwd()
+    if os.environ.get('XK_NO_CODE_SHIP'):
+        return specs
     has_perf_kit = os.path.isdir(os.path.join(root, 'tools', 'perf_kit'))
     sent = set()
+    g_commit, g_diff_sha, g_diff_data = git_snapshot_info(root)
+    if g_diff_sha and g_diff_data:
+        post('/v1/code', dict(sha=g_diff_sha, data=base64.b64encode(g_diff_data).decode()))
+        sent.add(g_diff_sha)
     for sp in specs:
         script = sp.get('script') or ''
         h = header(script)
         h.update({k: v for k, v in (sp.get('header') or {}).items() if v is not None})
+        hdr_out = sp.setdefault('header', {})
+        if g_commit and not h.get('git_commit'):
+            hdr_out['git_commit'] = g_commit
+            if g_diff_sha and not h.get('git_diff_sha'):
+                hdr_out['git_diff_sha'] = g_diff_sha
         paths = list(h.get('code') or h.get('needs_files') or auto_code(script, root))
         if has_perf_kit and 'tools/perf_kit' not in paths and _uses_perf_kit(script, paths, root):
             paths.append('tools/perf_kit')
-        if not paths or h.get('code_sha') or os.environ.get('XK_NO_CODE_SHIP'):
+        if not paths or h.get('code_sha'):
             continue
         sha, data = pack_code(paths, root)
         if not sha:
@@ -137,8 +195,8 @@ def ship_code(specs, root=None):
         if sha not in sent:
             post('/v1/code', dict(sha=sha, data=base64.b64encode(data).decode()))
             sent.add(sha)
-        sp.setdefault('header', {})['code_sha'] = sha
-        sp['header']['code'] = paths
+        hdr_out['code_sha'] = sha
+        hdr_out['code'] = paths
     return specs
 
 GATE_FLAGS = ('kind', 'kind_exempt', 'packed', 'pack_rng', 'pack_exempt', 'ckpts', 'parent_ckpts', 'ckpt_exempt', 'workers',

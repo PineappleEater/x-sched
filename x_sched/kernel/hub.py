@@ -891,7 +891,13 @@ class Hub(PortableHub):
         if not os.path.isdir(cdir):
             return 0
         # 保护整个热库（含 pending/running 及 24h 内可能手动 xctl retry 的失败/取消任务）引用的快照
-        active = {(t.hdr or {}).get('code_sha') for t in self.tasks.values() if (t.hdr or {}).get('code_sha')}
+        active = set()
+        for t in self.tasks.values():
+            th = t.hdr or {}
+            if th.get('code_sha'):
+                active.add(th['code_sha'])
+            if th.get('git_diff_sha'):
+                active.add(th['git_diff_sha'])
         removed, freed = 0, 0
         for name in os.listdir(cdir):
             if not name.endswith('.tgz'):
@@ -2309,6 +2315,7 @@ class Hub(PortableHub):
                                    resumable=t.resumable, filler=t.filler, priority=t.priority, exclusive=t.exclusive,
                                    checkpoint_files=t.hdr.get('checkpoint_files', []), needs_files=nfiles, est_s=t.est_s,
                                    code_sha=t.hdr.get('code_sha') or '', code=t.hdr.get('code') or [],
+                                   git_commit=t.hdr.get('git_commit') or '', git_diff_sha=t.hdr.get('git_diff_sha') or '',
                                    wait_stage=[] if self.relay.enabled else list(d.deps),
                                    # 11-20 Colab：环境在 VM 上按锁建（agent 不查 hub-host 本机环境）；脚本补 # env= / 代码快照指针；
                                    # needs_files 加上作业读的 $XP_WORK 输入（检查点等，hub-host 上已由中转备好）

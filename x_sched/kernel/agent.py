@@ -1011,10 +1011,9 @@ class Agent:
                 if str(c['gpu']) not in booked:      # 2026-11-18 红线：没预约到的卡一律不启动
                     self.emit('exit', attempt=c['attempt'], rc=None, reason=f"lost: gpu {c['gpu']} not booked on this host")
                     return
-            if c.get('code_sha') and not c.get('_code_ready') and not os.path.exists(self.path('code', c['code_sha'] + '.applied')):
-                # 11-20 22:5x：快照下载挪到后台线程（原来在 sync() 里同步拉，慢链路上最长卡住心跳 120 s，加重试后更久）；
-                # 期间作业挂在 waiting（心跳照报 waiting），下载完再走一遍本函数的其余检查
-                key = 'code:' + c['code_sha']
+            csig = self._code_sig(c)
+            if csig and not c.get('_code_ready') and not self._code_is_ready(c, csig):
+                key = 'code:' + csig
                 self.stages.setdefault(key, 'pending')
                 self.waiting[c['attempt']] = dict(c, wait_stage=[key])
                 threading.Thread(target=self._prep_code, args=(c,), daemon=True).start()
@@ -1232,7 +1231,8 @@ class Agent:
                    CUDA_VISIBLE_DEVICES=str(c['gpu']) if c.get('gpu') is not None else '',
                    JOB_PROGRESS=self.path('progress', c['name'] + '.json'), XP_PEAK_FILE=self.path('peaks', c['name'] + '.peak.json'),
                    XP_MEMORY_DIR=self.path('memory', c['name']), XK_CHECKPOINT_FILE=self.path('checkpoints', c['name'] + '.json'),
-                   XK_TASK=c.get('task', c['name']), XK_ATTEMPT=c.get('attempt', ''))
+                   XK_TASK=c.get('task', c['name']), XK_ATTEMPT=c.get('attempt', ''),
+                   XK_GIT_COMMIT=str(c.get('git_commit') or ''), XK_GIT_DIFF_SHA=str(c.get('git_diff_sha') or ''))
         # 2026-11-23：补齐 OpenBLAS/BLIS/NumExpr/Tokenizer 全家桶线程上限与被动等待，彻底消除多 worker BLAS/libgomp 线程雪崩
         for k in ('OMP_NUM_THREADS', 'MKL_NUM_THREADS', 'TORCH_NUM_THREADS',
                   'OPENBLAS_NUM_THREADS', 'BLIS_NUM_THREADS', 'NUMEXPR_NUM_THREADS', 'VECLIB_MAXIMUM_THREADS'):
@@ -1780,8 +1780,146 @@ class Agent:
                 print(json.dumps(dict(event='monitor_error', error=repr(e)[:300])), flush=True)
             self.wake.wait(max(0.05, period - (time.time() - last_full)))
 
+    def _code_sig(self, c):
+        gc = str(c.get('git_commit') or '').strip()
+        gd = str(c.get('git_diff_sha') or '').strip()
+        cs = str(c.get('code_sha') or '').strip()
+        if gc:
+            return 'git-' + gc[:16] + ('-' + gd[:12] if gd else '') + ('-' + cs[:12] if cs and not gd else '')
+        return cs
+
+    def _read_head_sig(self):
+        try:
+            return open(self.path('code', 'HEAD.sig')).read().strip()
+        except OSError:
+            return ''
+
+    def _code_is_ready(self, c, csig):
+        if not csig:
+            return True
+        if c.get('git_commit'):
+            return os.path.exists(self.path('code', csig + '.applied')) and self._read_head_sig() == csig
+        return os.path.exists(self.path('code', csig + '.applied'))
+
+    def _find_git_mirror(self):
+        exp = self.cfg.get('git_mirror') or os.environ.get('XK_GIT_MIRROR')
+        if exp:
+            p = os.path.expanduser(exp)
+            return p if os.path.isdir(p) else ''
+        mdir = os.path.expanduser('~/.xkernel/git-mirror')
+        try:
+            for name in sorted(os.listdir(mdir)):
+                p = os.path.join(mdir, name)
+                if name.endswith('.git') and os.path.isdir(p):
+                    return p
+        except OSError:
+            pass
+        return ''
+
+    def _apply_tar_stream(self, tf):
+        work = os.path.realpath(self.work)
+        n = 0
+        for m in tf:
+            if not m.isfile():
+                continue
+            norm = os.path.normpath(m.name)
+            if os.path.isabs(m.name) or norm in ('.', '..') or norm.startswith('..' + os.sep):
+                return None, 'unsafe path ' + m.name
+            dst = os.path.join(work, norm)
+            if os.path.islink(dst):
+                os.unlink(dst)
+            fobj = tf.extractfile(m)
+            if fobj is None:
+                continue
+            body = fobj.read()
+            try:
+                if open(dst, 'rb').read() == body:
+                    continue
+            except OSError:
+                pass
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            with open(dst + '.xk-tmp', 'wb') as f:
+                f.write(body)
+            os.chmod(dst + '.xk-tmp', m.mode & 0o777 or 0o644)
+            os.replace(dst + '.xk-tmp', dst)
+            n += 1
+        return n, None
+
+    def _sync_git_commit(self, commit):
+        import tarfile
+        if not re.fullmatch(r'[0-9a-f]{7,40}', commit or ''):
+            return False, 'invalid commit'
+        mirror = self._find_git_mirror()
+        if not mirror:
+            return False, 'no local git mirror'
+        chk = subprocess.run(['git', '--git-dir', mirror, 'cat-file', '-e', commit + '^{commit}'],
+                             capture_output=True, timeout=10)
+        if chk.returncode != 0:
+            return False, f'commit {commit[:12]} not in mirror'
+        p = subprocess.Popen(['git', '--git-dir', mirror, 'archive', '--format=tar', commit],
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        err = None
+        try:
+            with tarfile.open(fileobj=p.stdout, mode='r|') as tf:
+                _n, err = self._apply_tar_stream(tf)
+        except Exception as e:  # noqa: BLE001
+            err = f'{type(e).__name__}: {e}'[:200]
+        finally:
+            try:
+                p.stdout.close()
+            except OSError:
+                pass
+            rc = p.wait(timeout=120)
+            stderr = p.stderr.read().decode(errors='replace')[-160:]
+            p.stderr.close()
+        if err:
+            return True, err
+        if rc != 0:
+            return True, f'git archive rc={rc}: {stderr}'
+        return True, None
+
+    def sync_job_code(self, c):
+        csig = self._code_sig(c)
+        if not csig:
+            return None
+        with self.lock:
+            apply_lk = self.__dict__.setdefault('_code_apply_lock', threading.Lock())
+        with apply_lk:
+            if self._code_is_ready(c, csig):
+                return None
+            gc = str(c.get('git_commit') or '').strip()
+            gd = str(c.get('git_diff_sha') or '').strip()
+            cs = str(c.get('code_sha') or '').strip()
+            if gc:
+                found, gerr = self._sync_git_commit(gc)
+                if found and gerr:
+                    return gerr
+                if found:
+                    if gd:
+                        derr = self._sync_code(gd, force=True)
+                        if derr:
+                            return 'git diff ' + derr
+                    os.makedirs(self.path('code'), exist_ok=True)
+                    open(self.path('code', 'HEAD.sig'), 'w').write(csig)
+                    open(self.path('code', csig + '.applied'), 'w').write('git')
+                    return None
+                if not cs:
+                    return gerr or f'commit {gc[:12]} unavailable and no code_sha fallback'
+            err = self.sync_code(cs) if cs else None
+            if err:
+                return err
+            if gd and gd != cs:
+                derr = self._sync_code(gd, force=True)
+                if derr:
+                    return 'git diff ' + derr
+            if gc:
+                os.makedirs(self.path('code'), exist_ok=True)
+                open(self.path('code', 'HEAD.sig'), 'w').write(csig)
+                open(self.path('code', csig + '.applied'), 'w').write('fallback')
+            return None
+
     def _prep_code(self, c):
-        err = self.sync_code(c['code_sha'])
+        err = self.sync_job_code(c)
         with self.lock:
             if self.waiting.pop(c['attempt'], None) is None:
                 return                                   # 等待期间已被 kill/drain
@@ -1797,13 +1935,13 @@ class Agent:
         with lk:                                         # 同一快照多个作业同时到：只下载一次
             return self._sync_code(sha)
 
-    def _sync_code(self, sha):
+    def _sync_code(self, sha, force=False):
         """作业代码快照（2026-11-18）：从 hub 拉 <sha>.tgz（本机缓存），核 sha256 后展开到工作区——内容不同的文件才写，
         先写临时文件再原子替换（在跑作业已打开的文件不受影响）。返回 None 或错误说明。"""
         import io, tarfile
         cache = self.path('code', sha + '.tgz')
         done = self.path('code', sha + '.applied')
-        if os.path.exists(done):
+        if os.path.exists(done) and not force:
             return None
         try:
             if os.path.exists(cache):
@@ -1828,30 +1966,10 @@ class Agent:
                 with open(cache + '.tmp', 'wb') as f:
                     f.write(data)
                 os.replace(cache + '.tmp', cache)
-            work = os.path.realpath(self.work)
-            n = 0
             with tarfile.open(fileobj=io.BytesIO(data), mode='r:gz') as tf:
-                for m in tf.getmembers():
-                    if not m.isfile():
-                        continue
-                    norm = os.path.normpath(m.name)
-                    if os.path.isabs(m.name) or norm in ('.', '..') or norm.startswith('..' + os.sep):
-                        return 'unsafe path ' + m.name
-                    dst = os.path.join(work, norm)
-                    if os.path.islink(dst):
-                        os.unlink(dst)
-                    body = tf.extractfile(m).read()
-                    try:
-                        if open(dst, 'rb').read() == body:
-                            continue
-                    except OSError:
-                        pass
-                    os.makedirs(os.path.dirname(dst), exist_ok=True)
-                    with open(dst + '.xk-tmp', 'wb') as f:
-                        f.write(body)
-                    os.chmod(dst + '.xk-tmp', m.mode & 0o777 or 0o644)
-                    os.replace(dst + '.xk-tmp', dst)
-                    n += 1
+                n, err = self._apply_tar_stream(tf)
+            if err:
+                return err
             open(done, 'w').write(str(n))
             return None
         except Exception as e:  # noqa: BLE001

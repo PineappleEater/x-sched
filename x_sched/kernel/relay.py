@@ -456,11 +456,12 @@ URGENT_PURPOSES = ('stage', 'manual')
 
 
 def job_order(job):
-    """11-20 08:2x 中转排队顺序（原来纯 FIFO：M11 f3-s0 的 149 KB 检查点排在 60 个 m9/m10 历史回填后面，挡住 M11 判读）：
-    ① 给待放作业搬输入（stage/env，作业在等）先于回 home 的 sync 与测量；② 同档里小件（<64 MiB 或未知大小的测量）先走；③ 再按提交时间。"""
-    # 11-21 00:1x：manual（xctl stage copy，管理员为待放作业手动预搬）同 stage 急用——exp-batch→vol 排在 61 个 vision 回 home sync 后面，
-    # vol 5 张 80G 卡空等数据
-    urgent = 0 if job.get('purpose') in URGENT_PURPOSES or job.get('kind') == 'env' else 1
+    if job.get('purpose') in URGENT_PURPOSES or job.get('kind') == 'env':
+        urgent = 0
+    elif job.get('purpose') == 'drive_archive' or job.get('kind') == 'drive_push':
+        urgent = 2
+    else:
+        urgent = 1
     b = job.get('bytes')
     small = 0 if job.get('kind') == 'measure' or (b is not None and b < SMALL_BYTES) else 1
     return (urgent, small, job.get('t_submit', 0.0))
@@ -772,6 +773,9 @@ class Relay:
         """Drive 源的件且 DST 能自己跑 rclone（常驻 token 或临时令牌）。"""
         return job.get('kind') == 'drive' and (job.get('dst') in self.drive.get('dst', {}) or job.get('dst') in self.eph)
 
+    def src_pushes_drive(self, job):
+        return job.get('kind') == 'drive_push' and self.drive_cfg(job.get('src')) is not None
+
     def cap_link(self, job):
         """并发限额按哪条链路算。11-21：经 Drive 进站的件（dst 配了 drive_ephemeral，或源就是 pool:drive）字节不走飞连，
         不占 dst（vol）的飞连名额，只按 源→Drive 那段算；否则同 link_of。"""
@@ -806,6 +810,16 @@ class Relay:
                     if sum(1 for j in self.running.values() if j.get('_route') == 'drive-pull:' + job['dst']) >= int(self.rc.get('drive_pull_max', 2)):
                         continue
                     job['_route'], job['_route_kind'], job['_express'] = 'drive-pull:' + job['dst'], 'drive-pull', False
+                    self.running[key] = job
+                    started.append(key)
+                    continue
+                if self.src_pushes_drive(job):
+                    rk = 'drive-push:' + str(job.get('src') or '')
+                    n_src = sum(1 for j in self.running.values() if j.get('_route') == rk)
+                    n_all = sum(1 for j in self.running.values() if str(j.get('_route') or '').startswith('drive-push:'))
+                    if n_src >= int(self.rc.get('drive_push_max', 2)) or n_all >= int(self.rc.get('drive_push_total_max', 4)):
+                        continue
+                    job['_route'], job['_route_kind'], job['_express'] = rk, 'drive-push', False
                     self.running[key] = job
                     started.append(key)
                     continue
@@ -989,43 +1003,62 @@ class Relay:
         return res
 
     # -------------------------------------------------------------- 11-21 经 Drive 进站（vol）
+    @staticmethod
+    def _proxy_alive(url):
+        if not url:
+            return False
+        m = re.match(r'^https?://([^:/]+):(\d+)', str(url))
+        if not m:
+            return True
+        try:
+            with socket.create_connection((m.group(1), int(m.group(2))), timeout=1.0):
+                return True
+        except OSError:
+            return False
+
     def _drive_token(self):
-        """hub-host 上 Drive token（自动续期的那份）里取当前访问令牌；剩余 <40 分钟先让 rclone 续一次。返回 (token dict, 过期 epoch)。"""
+        """hub-host 上 Drive token（自动续期的那份）里取当前访问令牌与公开 client_id；剩余 <40 分钟先让 rclone 续一次。"""
         import configparser
         from datetime import datetime
         def read():
             c = configparser.RawConfigParser()
             c.read(self.drive['conf'])
-            t = json.loads(c[self.drive['remote']]['token'])
+            sec = c[self.drive['remote']]
+            t = json.loads(sec['token'])
+            cid = str(sec.get('client_id') or '').strip()
             e = re.sub(r'(\.\d{6})\d+', r'\1', str(t.get('expiry', ''))).replace('Z', '+00:00')
             try:
-                return t, datetime.fromisoformat(e).timestamp()
+                return t, exp_ts(e), cid
             except ValueError:
-                return t, 0.0
-        t, exp = read()
+                return t, 0.0, cid
+        exp_ts = lambda s: datetime.fromisoformat(s).timestamp()
+        t, exp, cid = read()
         if exp - self.clock() < 2400:
             q = shlex.quote
             self.runner.run(self.runner.argv('', f"{q(self.drive['rclone'])} --config {q(self.drive['conf'])} about {q(self.drive['remote'] + ':')}"),
                             timeout=120)
-            t, exp = read()
-        return t, exp
+            t, exp, cid = read()
+        return t, exp, cid
 
     def _eph_push(self, dst):
-        """给 dst 推一份只含访问令牌（无 refresh_token、≤1 h 过期）的 rclone 配置；还剩 >30 分钟就不重推。"""
+        """给 dst 推一份只含访问令牌（保留公开 client_id，无 client_secret/refresh_token、≤1 h 过期）的 rclone 配置。"""
         cfg = self.drive_cfg(dst) or {}
         if not cfg.get('ephemeral'):
             return True                                   # 本机 / 常驻 token：不用推
         if self._eph_until.get(dst, 0) - self.clock() > 1800:
             return True
         try:
-            t, exp = self._drive_token()
+            tok_res = self._drive_token()
+            t, exp = tok_res[0], tok_res[1]
+            cid = tok_res[2] if len(tok_res) > 2 else ''
         except (OSError, KeyError, ValueError) as e:
             self.route_errors.append(f'drive token: {e!r}'[:200])
             return False
         if exp - self.clock() < 600:
             return False
         eph = dict(access_token=t['access_token'], token_type=t.get('token_type', 'Bearer'), expiry=t['expiry'])
-        text = f"[{self.drive['remote']}]\ntype = drive\nscope = drive\ntoken = {json.dumps(eph)}\n"
+        cid_line = f'client_id = {cid}\n' if cid else ''
+        text = f"[{self.drive['remote']}]\ntype = drive\nscope = drive\n{cid_line}token = {json.dumps(eph)}\n"
         conf, q = cfg['conf'], shlex.quote
         cmd = f'umask 077; mkdir -p {q(os.path.dirname(conf))} && cat > {q(conf + ".tmp")} && mv -f {q(conf + ".tmp")} {q(conf)}'
         rc, out, err = self.runner.run(self.runner.argv(self.pools[dst]['ssh'], cmd), input=text, timeout=120)
@@ -1173,6 +1206,26 @@ class Relay:
         return (os.path.isfile(os.path.join(self.envs_src, 'build_env.sh'))
                 and os.path.isdir(os.path.join(self.envs_src, tag)))
 
+    def env_unsupported_pools(self, tag, pool_of=None):
+        hp = os.path.join(self.envs_src, tag, 'hosts.json')
+        try:
+            with open(hp) as f:
+                doc = json.load(f)
+        except (OSError, ValueError):
+            return set()
+        pmap = dict(pool_of or {})
+        out = set()
+        for hname, info in (doc or {}).items():
+            if not isinstance(info, dict) or info.get('status') != 'unsupported':
+                continue
+            for cand in (hname, hname + '-native', hname.replace('-theta', '-native')):
+                if cand in pmap:
+                    out.add(pmap[cand])
+            for p, d in (self.pools or {}).items():
+                if d.get('ssh') == hname or p == 'pool:' + hname:
+                    out.add(p)
+        return out
+
     def do_env(self, job):
         """把 tools/envs/build_env.sh 与 tools/envs/<tag>/ 送到 DST 的 $XP_DATA/_xk_envsrc，再跑
         build_env.sh <tag> <XP_DATA>；契约：退出 0 且打印 'ENV_OK <tag> <sha>'。"""
@@ -1201,24 +1254,49 @@ class Relay:
 
     # -------------------------------------------------------------- pool:drive 源（rclone）
     def do_drive(self, job):
-        """job: path（phd-data/…，可带 @挂载名）、name（落到 $XP_DATA/<name>）、dst。
-        DST 配了 rclone+token：在 DST 上 rclone copy / cat|解包；否则 hub-host rclone 经 proxy 代理 cat，经 ssh 流到 DST。"""
+        """job: path（可带 @挂载名）、name（落到 $XP_DATA/<name>；root=='work' 时直接解回 $XP_WORK）、dst。"""
         dst, name = job['dst'], job['name']
         path = job['path'].partition('@')[0]
-        data = self.base(dst, 'data')
-        if not data or not self.reachable(dst):
+        is_work = job.get('root') == 'work'
+        base_dir = self.base(dst, 'work' if is_work else 'data')
+        if not base_dir or not self.reachable(dst):
             return dict(ok=False, err=f'{dst} not reachable')
         da, remote = self.pools[dst]['ssh'], f"{self.drive['remote']}:{path}"
-        target = os.path.join(data, name)
-        packed = path.endswith(('.tar.zst', '.tar'))
+        target = base_dir if is_work else os.path.join(base_dir, name)
+        packed = path.endswith(('.tar.zst', '.tar.gz', '.tgz', '.tar'))
+        dec = 'zstd -d -q -c |' if path.endswith('.zst') else ('gzip -dc |' if path.endswith(('.tar.gz', '.tgz')) else '')
         on = self.drive['dst'].get(dst)
         if not on and dst in self.eph:
             if not self._eph_push(dst):
                 return dict(ok=False, err=f'push drive token to {dst} failed')
             on = self.eph[dst]
-        # 11-21 exp-batch：打包副本自带顶层目录 <name>/，直接解到 target 成了 target/<name>/…；target 里还留着上次中断的半截拷贝，
-        # 作业读外层缺 run.json。改为：解到同盘临时目录 → 包里只有一个与 <name> 同名的顶层目录就上提一层 → 旧 target 挪开 → 换上。
         q = shlex.quote
+        if is_work:
+            if not packed:
+                return dict(ok=False, err='work replica on Drive must be packed .tar/.tar.zst/.tar.gz')
+            if on:
+                envs = ''.join(f'{k}={q(v)} ' for k, v in (on.get('env') or {}).items())
+                rcl = f"{envs}{on.get('rclone', 'rclone')} --config {q(on['conf'])}"
+                cmd = f'set -o pipefail; mkdir -p {q(base_dir)} && {rcl} cat {q(remote)} | {dec} tar -xf - -C {q(base_dir)}'
+                rc, out, err = self.runner.run(self.runner.argv(da, 'bash -c ' + q(cmd)), timeout=self.timeout_s)
+                if rc:
+                    return dict(ok=False, err=f'rclone work on {dst}: {err[-300:]}')
+            else:
+                env = {k: v for k, v in os.environ.items() if k.lower() not in ('http_proxy', 'https_proxy', 'all_proxy', 'no_proxy')}
+                if self.drive.get('proxy') and self._proxy_alive(self.drive['proxy']):
+                    env.update(HTTPS_PROXY=self.drive['proxy'], HTTP_PROXY=self.drive['proxy'])
+                d_cmd = f'set -o pipefail; mkdir -p {q(base_dir)} && {dec} tar -xf - -C {q(base_dir)}'
+                rc, n, secs, err = self.runner.pipe([self.drive['rclone'], '--config', self.drive['conf'], 'cat', remote],
+                                                    self.runner.argv(da, 'bash -c ' + q(d_cmd)), self.link_bps_cap('pool:drive', dst),
+                                                    self.timeout_s, env=env)
+                if rc:
+                    return dict(ok=False, err=f'drive work relay -> {dst}: {err}')
+            rels = list(job.get('rels') or [])
+            post = self._measure_at(dst, base_dir, rels) if rels else dict(rc=0, sha='', bytes=0)
+            if post.get('rc') != 0:
+                return dict(ok=False, err=f'work outputs missing after rclone: {post.get("rels")}')
+            return dict(ok=True, sha=post['sha'], path='$XP_WORK', data_bytes=post.get('bytes', 0))
+
         tmp = f'{target}.xk-part-{os.urandom(4).hex()}'
         ts = time.strftime('%Y%m%d%H%M%S', time.localtime(self.clock()))
         fin = (f'set -e; n=$(ls -A {q(tmp)} | wc -l | tr -d " "); if [ "$n" = 1 ] && [ -d {q(tmp + "/" + name)} ]; then src={q(tmp + "/" + name)}; '
@@ -1228,7 +1306,7 @@ class Relay:
             envs = ''.join(f'{k}={shlex.quote(v)} ' for k, v in (on.get('env') or {}).items())
             rcl = f"{envs}{on.get('rclone', 'rclone')} --config {shlex.quote(on['conf'])}"
             cmd = (f'set -o pipefail; mkdir -p {q(tmp)} && ' +
-                   (f'{rcl} cat {q(remote)} | {"zstd -d -q -c |" if path.endswith(".zst") else ""} tar -xf - -C {q(tmp)}'
+                   (f'{rcl} cat {q(remote)} | {dec} tar -xf - -C {q(tmp)}'
                     if packed else f'{rcl} copy {q(remote)} {q(tmp)} --transfers 4 -q') +
                    f' && ( {fin} ) || {{ r=$?; rm -rf {q(tmp)}; exit $r; }}')
             rc, out, err = self.runner.run(self.runner.argv(da, 'bash -c ' + q(cmd)), timeout=self.timeout_s)
@@ -1238,15 +1316,59 @@ class Relay:
             if not packed:
                 return dict(ok=False, err=f'Drive 目录副本经 hub-host 中转需先落盘；{dst} 没配 rclone，改登记打包副本（.tar.zst）')
             env = {k: v for k, v in os.environ.items() if k.lower() not in ('http_proxy', 'https_proxy', 'all_proxy', 'no_proxy')}
-            env.update(HTTPS_PROXY=self.drive['proxy'], HTTP_PROXY=self.drive['proxy'])
-            dec = 'zstd -d -q -c |' if path.endswith('.zst') else ''
+            if self.drive.get('proxy') and self._proxy_alive(self.drive['proxy']):
+                env.update(HTTPS_PROXY=self.drive['proxy'], HTTP_PROXY=self.drive['proxy'])
             d_cmd = f'set -o pipefail; mkdir -p {q(tmp)} && {dec} tar -xf - -C {q(tmp)} && ( {fin} ) || {{ r=$?; rm -rf {q(tmp)}; exit $r; }}'
             rc, n, secs, err = self.runner.pipe([self.drive['rclone'], '--config', self.drive['conf'], 'cat', remote],
                                                 self.runner.argv(da, 'bash -c ' + q(d_cmd)), self.link_bps_cap('pool:drive', dst),
                                                 self.timeout_s, env=env)
             if rc:
                 return dict(ok=False, err=f'drive relay -> {dst}: {err}')
-        post = self._measure_at(dst, data, [name])
+        post = self._measure_at(dst, base_dir, [name])
         if post.get('rc') != 0:
             return dict(ok=False, err=f'{target} missing after rclone')
         return dict(ok=True, sha=post['sha'], path=target, data_bytes=post.get('bytes', 0))
+
+    def do_drive_push(self, job):
+        src, rels, drive_dir = job['src'], job.get('rels') or [], (job.get('drive_dir') or '').strip('/')
+        sb = job.get('src_base') or self.base(src, job.get('root', 'work'))
+        if not sb or not rels or not drive_dir or '..' in drive_dir.split('/') or not self.reachable(src):
+            return dict(ok=False, err=f'invalid drive_push spec for {src}: {drive_dir}')
+        sa = self.pools.get(src, {}).get('ssh')
+        scfg = self.drive_cfg(src)
+        q = shlex.quote
+        cz = 'zstd' if self.codec_of(src) == 'zstd' else 'gzip'
+        ext, enc = ('zst', 'zstd -1 -q -c -T2') if cz == 'zstd' else ('gz', 'gzip -1 -c')
+        arc_rel = f'{drive_dir}/outputs.tar.{ext}'
+        rem_arc = f"{self.drive['remote']}:{arc_rel}"
+        rem_mani = f"{self.drive['remote']}:{drive_dir}/MANIFEST.json"
+        tar_setup, tar_c, tar_clean, uses_tar_list = _tar_c_parts(rels)
+        sec_excl = "--exclude='*.env' --exclude='*.env.*' --exclude='*secret*' --exclude='*token*' --exclude='*.key' --exclude='*.pem'"
+        tar_c = tar_c.replace('tar -chf - ', f'tar -chf - {sec_excl} ', 1)
+        rcl_local = f"{q(self.drive['rclone'])} --config {q(self.drive['conf'])}"
+        on_fn = lambda c: ''.join(f'{k}={q(v)} ' for k, v in (c.get('env') or {}).items()) + f"{c.get('rclone', 'rclone')} --config {q(c['conf'])}"
+        t0 = self.clock()
+        if scfg and not scfg.get('local') and self._eph_push(src):
+            if uses_tar_list:
+                up = f'set -o pipefail\ncd {q(sb)} || exit 3\n{tar_setup}trap {q(tar_clean)} EXIT\n{tar_c} | {enc} | {on_fn(scfg)} rcat {q(rem_arc)}\n'
+                rc, _, err = self.runner.run(self.runner.argv(sa, 'bash -s'), input=up, timeout=self.timeout_s)
+            else:
+                up = f'set -o pipefail; cd {q(sb)} && {tar_c} | {enc} | {on_fn(scfg)} rcat {q(rem_arc)}'
+                rc, _, err = self.runner.run(self.runner.argv(sa, 'bash -c ' + q(up)), timeout=self.timeout_s)
+        elif scfg and scfg.get('local'):
+            up = f'set -o pipefail; cd {q(sb)} && {tar_setup}{tar_c} | {enc} | {rcl_local} rcat {q(rem_arc)}'
+            rc, _, err = self.runner.run(self.runner.argv('', 'bash -c ' + q(up)), timeout=self.timeout_s)
+        else:
+            env = {k: v for k, v in os.environ.items() if k.lower() not in ('http_proxy', 'https_proxy', 'all_proxy', 'no_proxy')}
+            if self.drive.get('proxy') and self._proxy_alive(self.drive['proxy']):
+                env.update(HTTPS_PROXY=self.drive['proxy'], HTTP_PROXY=self.drive['proxy'])
+            s_cmd = f'cd {q(sb)} && {tar_c} | {enc}'
+            rc, _, _, err = self.runner.pipe(self.runner.argv(sa, s_cmd),
+                                             self.runner.argv('', f'{rcl_local} rcat {q(rem_arc)}'),
+                                             0, self.timeout_s, env=env)
+        if rc:
+            return dict(ok=False, err=f'drive_push {src}->{arc_rel}: {err[-300:]}')
+        meta_json = json.dumps(dict(job.get('meta') or {}, archive=arc_rel), ensure_ascii=False, indent=2) + '\n'
+        self.runner.run(self.runner.argv('', f'{rcl_local} rcat {q(rem_mani)}'), input=meta_json, timeout=120)
+        return dict(ok=True, sha=job.get('sha', ''), path=arc_rel, route='drive-push',
+                    secs=self.clock() - t0, data_bytes=int(job.get('bytes') or 0))
