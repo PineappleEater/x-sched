@@ -188,6 +188,114 @@ def stack_folds_vmap(models: Sequence[Any], *, randomness: str = "different") ->
     return _batched
 
 
+def batched_causal_recurrence(
+    x_arms: Any,
+    models_or_step: Sequence[Any] | Callable[..., tuple[Any, Any]],
+    *,
+    init_state: Any = None,
+    chunk_steps: int = 1,
+    valid_lengths: Sequence[int] | None = None,
+    randomness: str = "error",
+) -> tuple[Any, Any]:
+    """Batched multi-arm (`B_arms`) x K-fold (`stack_module_state + vmap`) causal streaming recurrence."""
+    import copy
+    import torch  # type: ignore
+
+    if x_arms.ndim < 2:
+        raise ValueError(f"x_arms must have shape (B_arms, T, ...), got {tuple(x_arms.shape)}")
+    b_arms, total_t = int(x_arms.shape[0]), int(x_arms.shape[1])
+    step = max(1, int(chunk_steps))
+    lens_t = None
+    if valid_lengths is not None:
+        if len(valid_lengths) != b_arms:
+            raise ValueError(f"valid_lengths len {len(valid_lengths)} != B_arms {b_arms}")
+        lens_t = torch.as_tensor(valid_lengths, device=x_arms.device, dtype=torch.long)
+
+    is_model_list = not callable(models_or_step)
+    if is_model_list:
+        ms = list(models_or_step)
+        if not ms:
+            raise ValueError("models_or_step sequence must be non-empty")
+        for m in ms:
+            m.eval()
+        k_folds = len(ms)
+        base = copy.deepcopy(ms[0]).to("meta")
+        base.eval()
+        params, buffers = torch.func.stack_module_state(ms)
+        use_fallback = False
+
+        if init_state is None:
+            state = [None] * k_folds
+        elif isinstance(init_state, torch.Tensor) and init_state.shape[0] == k_folds:
+            state = init_state
+        else:
+            state = torch.stack([init_state.clone() for _ in range(k_folds)], dim=0)
+
+        def _step_k(x_ch: Any, st: Any) -> tuple[Any, Any]:
+            nonlocal use_fallback
+            if k_folds == 1:
+                st0 = st[0] if isinstance(st, list) else st.squeeze(0)
+                y0, ns0 = ms[0](x_ch, st0)
+                return y0.unsqueeze(0), (ns0.unsqueeze(0) if isinstance(ns0, torch.Tensor) else [ns0])
+            if not use_fallback and isinstance(st, torch.Tensor):
+                try:
+                    def _one(p: Any, b: Any, s_i: Any) -> tuple[Any, Any]:
+                        return torch.func.functional_call(base, (p, b), (x_ch, s_i))
+                    return torch.vmap(_one, in_dims=(0, 0, 0), randomness=randomness)(params, buffers, st)
+                except Exception:
+                    use_fallback = True
+            ys_l, ns_l = [], []
+            for idx, m in enumerate(ms):
+                s_i = st[idx] if isinstance(st, (list, tuple, torch.Tensor)) else st
+                yi, nsi = m(x_ch, s_i)
+                ys_l.append(yi)
+                ns_l.append(nsi)
+            ns_out = torch.stack(ns_l, dim=0) if all(isinstance(z, torch.Tensor) for z in ns_l) else ns_l
+            return torch.stack(ys_l, dim=0), ns_out
+
+        ys_chunks = []
+        with torch.no_grad():
+            for t0 in range(0, total_t, step):
+                t1 = min(total_t, t0 + step)
+                x_ch = x_arms[:, t0:t1]
+                prev_state = state
+                y_ch, next_state = _step_k(x_ch, state)
+                if lens_t is not None:
+                    t_idx = torch.arange(t0, t1, device=x_arms.device).unsqueeze(0)
+                    mask = (t_idx < lens_t.unsqueeze(1)).to(y_ch.dtype)
+                    while mask.ndim < y_ch.ndim - 1:
+                        mask = mask.unsqueeze(-1)
+                    y_ch = y_ch * mask.unsqueeze(0)
+                    if isinstance(next_state, torch.Tensor) and isinstance(prev_state, torch.Tensor):
+                        active = (lens_t > t0).view(1, b_arms, *([1] * (next_state.ndim - 2)))
+                        next_state = torch.where(active, next_state, prev_state)
+                ys_chunks.append(y_ch)
+                state = next_state
+        return torch.cat(ys_chunks, dim=2), state
+
+    step_fn = models_or_step
+    state = init_state
+    ys_chunks = []
+    with torch.no_grad():
+        for t0 in range(0, total_t, step):
+            t1 = min(total_t, t0 + step)
+            x_ch = x_arms[:, t0:t1]
+            prev_state = state
+            y_ch, next_state = step_fn(x_ch, state)
+            if lens_t is not None:
+                t_idx = torch.arange(t0, t1, device=x_arms.device).unsqueeze(0)
+                mask = (t_idx < lens_t.unsqueeze(1)).to(y_ch.dtype)
+                while mask.ndim < y_ch.ndim:
+                    mask = mask.unsqueeze(-1)
+                y_ch = y_ch * mask
+                if isinstance(next_state, torch.Tensor) and isinstance(prev_state, torch.Tensor):
+                    active = (lens_t > t0).view(b_arms, *([1] * (next_state.ndim - 1)))
+                    next_state = torch.where(active, next_state, prev_state)
+            ys_chunks.append(y_ch)
+            state = next_state
+    return torch.cat(ys_chunks, dim=1), state
+
+
 def _flatten_floats(obj: Any) -> list[float]:
     if isinstance(obj, (int, float)):
         return [float(obj)]

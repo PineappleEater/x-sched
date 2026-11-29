@@ -9,13 +9,15 @@ research bottlenecks, silent partial outputs, and evaluation statistics bugs:
 - manifest_verify: cross-node fold/shard completeness, non-empty, and SHA-256 verification
 - paired_stats: subject/cluster-level paired bootstrap CI & sign-flip permutation testing
 - shared_vllm: explicit --kv-cache-memory-bytes vLLM launcher + bounded CPU sandbox pool
-- torch_fast: TF32/bf16/compile fast paths, batched FFT/Welch ops, and numerical equivalence check
+- torch_fast: TF32/bf16/compile fast paths, batched FFT/Welch/causal recurrence ops, and numerical equivalence check
+- api_eval_runner: subject-ordered window concurrency + fcntl-locked budget ledger + drain-tail ETA
 """
 from .packed_dataset import PackedShardReader, PackedShardWriter
 from .cpu_gpu_pipeline import default_cpu_workers, run_cpu_gpu_pipeline
-from .shared_vllm import BoundedSandboxPool, build_vllm_cmd
+from .shared_vllm import BoundedSandboxPool, build_vllm_cmd, recommend_kv_cache_gib
 from .torch_fast import (
     autocast_ctx,
+    batched_causal_recurrence,
     batched_fft_bandpass,
     batched_welch_psd,
     enable_fast_torch,
@@ -35,10 +37,20 @@ from .video_roi import (
 )
 from .gpu_handoff import (
     ShardHandoffStore,
+    build_three_stage_plan,
+    codec_worker_env,
     load_handoff_payload,
+    run_cpu_codec_handoff,
     run_cpu_postprocess_handoff,
     run_gpu_forward_handoff,
     safe_shard_stem,
+    x264_single_thread_flags,
+)
+from .api_eval_runner import (
+    LockedBudgetLedger,
+    compute_api_eta,
+    run_subject_window_eval,
+    tapered_concurrency_limit,
 )
 from .manifest_verify import (
     assert_complete,
@@ -62,12 +74,14 @@ __all__ = [
     "run_cpu_gpu_pipeline",
     "BoundedSandboxPool",
     "build_vllm_cmd",
+    "recommend_kv_cache_gib",
     "enable_fast_torch",
     "autocast_ctx",
     "safe_compile",
     "batched_fft_bandpass",
     "batched_welch_psd",
     "stack_folds_vmap",
+    "batched_causal_recurrence",
     "verify_numerical_equiv",
     "clamp_even_bbox",
     "crop_yuv420_planes",
@@ -82,6 +96,14 @@ __all__ = [
     "load_handoff_payload",
     "run_gpu_forward_handoff",
     "run_cpu_postprocess_handoff",
+    "codec_worker_env",
+    "x264_single_thread_flags",
+    "run_cpu_codec_handoff",
+    "build_three_stage_plan",
+    "LockedBudgetLedger",
+    "tapered_concurrency_limit",
+    "compute_api_eta",
+    "run_subject_window_eval",
     "sha256_file",
     "build_manifest",
     "write_manifest",

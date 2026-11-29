@@ -361,3 +361,174 @@ def run_cpu_postprocess_handoff(
         mp_start_method=mp_start_method,
         extra_env=extra_env,
     )
+
+
+def codec_worker_env(extra_env: dict[str, str] | None = None) -> dict[str, str]:
+    """Single-thread codec worker environment with CUDA isolated and BLAS/FFmpeg/x264 pinned to 1 thread."""
+    env = {
+        "CUDA_VISIBLE_DEVICES": "",
+        "HIP_VISIBLE_DEVICES": "",
+        "OMP_NUM_THREADS": "1",
+        "MKL_NUM_THREADS": "1",
+        "OPENBLAS_NUM_THREADS": "1",
+        "NUMEXPR_NUM_THREADS": "1",
+        "VECLIB_MAXIMUM_THREADS": "1",
+        "FFMPEG_THREADS": "1",
+        "X264_THREADS": "1",
+    }
+    if extra_env:
+        env.update(extra_env)
+    return env
+
+
+def x264_single_thread_flags() -> list[str]:
+    return ["-threads", "1", "-x264-params", "threads=1:lookahead_threads=1"]
+
+
+def _codec_one_worker(
+    codec_fn: Callable[[str, Any], Any],
+    root_dir: str,
+    save_fn: Callable[[str, str, Any], tuple[str, int]] | None,
+    pair: tuple[str, Any],
+) -> dict[str, Any]:
+    key, item = pair
+    payload = codec_fn(key, item)
+    store = ShardHandoffStore(root_dir, save_fn=save_fn)
+    return store.save(key, payload)
+
+
+def run_cpu_codec_handoff(
+    items: Iterable[T],
+    codec_fn: Callable[[str, T], Any],
+    out_dir: str,
+    *,
+    key_fn: Callable[[int, T], str] | None = None,
+    workers: int | None = None,
+    skip_existing: bool = True,
+    weight_fn: Callable[[tuple[str, T]], float] | None = None,
+    mp_start_method: str = "spawn",
+    save_fn: Callable[[str, str, Any], tuple[str, int]] | None = None,
+    extra_env: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """Stage 1 CPU-only multi-process codec/crop handoff into a ShardHandoffStore."""
+    seq = list(items)
+    store = ShardHandoffStore(out_dir, save_fn=save_fn)
+    make_key = key_fn or (lambda idx, _item: f"item_{idx:06d}")
+    todo: list[tuple[str, T]] = []
+    skipped = 0
+    for idx, item in enumerate(seq):
+        k = str(make_key(idx, item))
+        if skip_existing:
+            rel = store.existing_rel(k)
+            if rel is not None:
+                p = os.path.join(store.root_dir, rel)
+                store._index[k] = {"key": k, "rel": rel, "bytes": os.path.getsize(p)}
+                skipped += 1
+                continue
+        todo.append((k, item))
+
+    pool_stats: dict[str, Any] = {"workers": 0, "wall_s": 0.0}
+    bytes_written = 0
+    if todo:
+        runner = functools.partial(_codec_one_worker, codec_fn, store.root_dir, save_fn)
+        recs, pool_stats = run_dynamic_pool(
+            todo,
+            runner,
+            weight_fn=weight_fn,
+            workers=workers,
+            mp_start_method=mp_start_method,
+            extra_env=codec_worker_env(extra_env),
+        )
+        for rec in recs:
+            store._index[rec["key"]] = rec
+            bytes_written += int(rec["bytes"])
+    index_path = store.flush_index()
+    return {
+        "total": len(seq),
+        "computed": len(todo),
+        "skipped": skipped,
+        "bytes_written": bytes_written,
+        "out_dir": store.root_dir,
+        "index_path": index_path,
+        "pool": pool_stats,
+    }
+
+
+def build_three_stage_plan(
+    prefix: str,
+    *,
+    line: str,
+    stage1_cmd: str,
+    stage2_cmd: str,
+    stage3_cmd: str,
+    handoff1_rel: str,
+    handoff2_rel: str,
+    final_outputs: Sequence[str],
+    cpu_workers: int = 16,
+    gpu_gib: float = 16.0,
+    gpu_cpu: int = 8,
+    est_s: tuple[int, int, int] = (600, 900, 300),
+    card: str = "",
+    env_tag: str = "",
+    perf_receipt: str = "",
+) -> list[dict[str, Any]]:
+    """Build a 3-stage decoupled DAG plan (CPU codec -> batched GPU forward -> CPU postprocess)."""
+    s1_name = f"{prefix}-s1-codec"
+    s2_name = f"{prefix}-s2-gpu"
+    s3_name = f"{prefix}-s3-post"
+    common_hdr = [f"# line={line}"]
+    if card:
+        common_hdr.append(f"# card={card}")
+    if env_tag:
+        common_hdr.append(f"# env={env_tag}")
+
+    h1 = handoff1_rel.strip().lstrip("./")
+    h2 = handoff2_rel.strip().lstrip("./")
+    outs_s3 = ",".join(x.strip().lstrip("./") for x in final_outputs if x.strip())
+
+    s1_lines = [
+        "#!/usr/bin/env bash",
+        "set -euo pipefail",
+        *common_hdr,
+        "# kind=cpu",
+        f"# cpu={int(cpu_workers)}",
+        f"# workers={int(cpu_workers)}",
+        f"# est_s={int(est_s[0])}",
+        f"# outputs={h1}",
+        "export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 FFMPEG_THREADS=1 X264_THREADS=1",
+        stage1_cmd.strip(),
+    ]
+    s2_lines = [
+        "#!/usr/bin/env bash",
+        "set -euo pipefail",
+        *common_hdr,
+        "# kind=eval",
+        "# ckpts=1",
+        f"# gpu_gib={float(gpu_gib):g}",
+        f"# cpu={int(gpu_cpu)}",
+        f"# est_s={int(est_s[1])}",
+        f"# after={s1_name}",
+        f"# outputs={h2}",
+    ]
+    if perf_receipt:
+        s2_lines.append(f"# perf_receipt={perf_receipt}")
+    s2_lines.append(stage2_cmd.strip())
+
+    s3_lines = [
+        "#!/usr/bin/env bash",
+        "set -euo pipefail",
+        *common_hdr,
+        "# kind=cpu",
+        f"# cpu={int(cpu_workers)}",
+        f"# workers={int(cpu_workers)}",
+        f"# est_s={int(est_s[2])}",
+        f"# after={s2_name}",
+        f"# outputs={outs_s3}",
+        "export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1",
+        stage3_cmd.strip(),
+    ]
+    return [
+        {"name": s1_name, "script": "\n".join(s1_lines) + "\n"},
+        {"name": s2_name, "script": "\n".join(s2_lines) + "\n"},
+        {"name": s3_name, "script": "\n".join(s3_lines) + "\n"},
+    ]

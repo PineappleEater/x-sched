@@ -73,7 +73,7 @@ KIND_RULES = {
 KINDS = tuple(KIND_RULES)
 GATE_KEYS = ('kind', 'kind_exempt', 'packed', 'pack_rng', 'pack_exempt', 'ckpts', 'parent_ckpts', 'ckpt_exempt', 'workers',
              'concurrency', 'concurrency_exempt', 'perf_receipt', 'perf_exempt', 'perf_probe', 'vram_exempt', 'probe_exempt',
-             'perf_lint_exempt')
+             'perf_lint_exempt', 'stream_predictions')
 # 2026-11-21 用户批准：收据 vram_peak 反虚报/反跨档硬门禁（配合 hub.gpu_oom_escalate 自动升档，消除“怕 OOM 多报 50%”）
 VRAM_TIERS = (22.0, 40.0, 78.0, 130.0)
 VRAM_OVER_X = 1.35
@@ -556,7 +556,11 @@ _ANTIPATTERNS = (
 )
 
 
-def static_antipattern_problems(name, script, d, root):
+_VLLM_INVOKE_RE = re.compile(r'\bvllm\s+serve\b|\bvllm\.entrypoints\b|\bvllm\.LLM\s*\(')
+_VLLM_EXPLICIT_KV_RE = re.compile(r'--kv-cache-memory-bytes\b|\bkv_cache_memory_bytes\b|\bnum_gpu_blocks_override\b|\bbuild_vllm_cmd\b')
+
+
+def static_antipattern_problems(name, script, d, root, h=None):
     """<50ms 静态源码反模式拦截（可经 `# perf_lint_exempt=<理由≥4字>` 豁免并留痕）。"""
     ex = (d.get('perf_lint_exempt') or '').strip()
     sources = [('job_script', script or '')]
@@ -576,16 +580,37 @@ def static_antipattern_problems(name, script, d, root):
                 except OSError:
                     pass
     probs, exempts = [], []
+    all_code = []
+    vllm_src = None
     for src_name, text in sources:
         if not text:
             continue
         code_only = re.sub(r'(?m)^\s*#.*$', '', text)
+        all_code.append(code_only)
+        if vllm_src is None and _VLLM_INVOKE_RE.search(code_only):
+            vllm_src = src_name
         for rule_id, rx, advice in _ANTIPATTERNS:
             if rx.search(code_only):
                 if exempt_ok(ex):
                     exempts.append((f'perf_lint_exempt({rule_id})', ex))
                 else:
                     probs.append(f'{name}（{src_name}）命中静态性能反模式 [{rule_id}]：{advice}；确需保留请加 `# perf_lint_exempt=<理由>`')
+    excl = str((h or {}).get('exclusive_gpu') or '0').strip().lower() in ('1', 'true', 'yes')
+    gpu_gib = float((h or {}).get('gpu_gib') or 0.0)
+    if vllm_src is not None and gpu_gib > 0 and not excl:
+        joined_code = '\n'.join(all_code)
+        if not _VLLM_EXPLICIT_KV_RE.search(joined_code):
+            rule_id = 'vllm_shared_no_kv_bytes'
+            advice = (
+                '共享卡（非 exclusive_gpu=1）启动 vLLM 未显式指定 --kv-cache-memory-bytes：'
+                '多实例合租时仅靠 --gpu-memory-utilization 会将同卡其他租户显存计入扣减导致负 KV 缓存崩溃；'
+                '请改用 shared_vllm.build_vllm_cmd / recommend_kv_cache_gib 显式传 --kv-cache-memory-bytes，'
+                '或写 # exclusive_gpu=1'
+            )
+            if exempt_ok(ex):
+                exempts.append((f'perf_lint_exempt({rule_id})', ex))
+            else:
+                probs.append(f'{name}（{vllm_src}）命中静态性能反模式 [{rule_id}]：{advice}；确需保留请加 `# perf_lint_exempt=<理由>`')
     return probs, exempts
 
 
@@ -607,7 +632,7 @@ def check(specs, header_fn, root, extra=None, prior_gpu_h=0.0, tasks=None, now=N
         out['exempts'] += [x for x in e if x not in out['exempts']]
         out['warnings'] += w
         out['kinds'][sp.get('name', '?')] = kind
-        lp, le = static_antipattern_problems(sp.get('name', '?'), sp.get('script') or '', d, root)
+        lp, le = static_antipattern_problems(sp.get('name', '?'), sp.get('script') or '', d, root, h=h)
         out['problems'] += lp
         out['exempts'] += [x for x in le if x not in out['exempts']]
     gpu_h = out['gpu_h']

@@ -242,7 +242,7 @@ _LISTS = ('after', 'ext_after', 'v3_parents', 'machines', 'needs', 'needs_files'
 _FLOATS = ('gpu_gib', 'est_h', 'est_s', 'host_mem_gib', 'sm')
 _INTS = ('cpu', 'priority', 'filler', 'items', 'max_retries', 'max_workers', 'packed')
 _TEXT = ('why', 'pin_reason', 'output_key', 'anywhere', 'dep_local', 'code_sha', 'git_commit', 'git_diff_sha',
-         'vram_strict', 'ram_strict', 'cpu_strict', 'issuer_session', 'issuer_label', 'submitted_via')
+         'vram_strict', 'ram_strict', 'cpu_strict', 'issuer_session', 'issuer_label', 'submitted_via', 'stream_predictions')
 HEADER_DEFAULTS = dict(gpu_gib=0.0, cpu=1, after=[], ext_after=[], priority=5, line='', card='', machines=[], needs=[],
                        needs_files=[], resumable='0', filler=0, est_h=0.0, est_s=0.0, exclusive_gpu='0',
                        host_mem_gib=0.0, checkpoint_files=[], sm=0.0, items=0, item_proto='env',
@@ -250,7 +250,7 @@ HEADER_DEFAULTS = dict(gpu_gib=0.0, cpu=1, after=[], ext_after=[], priority=5, l
                        max_retries=2, max_workers=0, why='', output_key='', pin_reason='', anywhere='', dep_local='', v3_parents=[],
                        code=[], code_sha='', git_commit='', git_diff_sha='',
                        vram_strict='', ram_strict='', cpu_strict='', packed=0, halving='',
-                       kind='', perf_receipt='', pin='', env='', home='',
+                       kind='', perf_receipt='', pin='', env='', home='', stream_predictions='',
                        issuer_session='', issuer_label='', submitted_via='')
 
 

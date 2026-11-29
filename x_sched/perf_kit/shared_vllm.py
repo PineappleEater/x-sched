@@ -17,6 +17,21 @@ import time
 from typing import Any, Sequence
 
 
+def recommend_kv_cache_gib(
+    alloc_gib: float,
+    model_weights_gib: float,
+    *,
+    overhead_gib: float = 3.5,
+) -> float:
+    """Compute safe explicit KV cache GiB from scheduler VRAM grant and model weight footprint."""
+    budget = float(alloc_gib) - float(model_weights_gib) - float(overhead_gib)
+    if budget < 1.0:
+        raise ValueError(
+            f"alloc_gib={alloc_gib} insufficient for model_weights_gib={model_weights_gib} + overhead_gib={overhead_gib} + >=1 GiB KV cache"
+        )
+    return round(budget, 2)
+
+
 def build_vllm_cmd(
     model: str,
     *,
@@ -31,11 +46,15 @@ def build_vllm_cmd(
     served_model_name: str | None = None,
     python_exe: str | None = None,
     gpu_memory_utilization: float | None = None,
+    alloc_gib: float | None = None,
+    card_total_gib: float | None = None,
     extra: Sequence[str] = (),
 ) -> list[str]:
     """生成标准化 vLLM OpenAI server 命令（显式 `--kv-cache-memory-bytes`，禁止贪婪整卡预占）。"""
     if kv_cache_gib <= 0:
         raise ValueError("kv_cache_gib must be > 0")
+    if gpu_memory_utilization is None and alloc_gib is not None and card_total_gib and card_total_gib > 0:
+        gpu_memory_utilization = min(0.88, max(0.05, (float(alloc_gib) * 0.92) / float(card_total_gib)))
     if gpu_memory_utilization is not None:
         u = float(gpu_memory_utilization)
         if not (0.0 < u <= 0.9):

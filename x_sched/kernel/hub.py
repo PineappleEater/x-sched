@@ -1684,6 +1684,10 @@ class Hub(PortableHub):
                 if bad_n >= cap:
                     self.log('ATTEMPT_CAP_EXCEEDED', task=t.id, bad_attempts=bad_n, cap=cap, reason=(a.reason or '')[:160])
                     self.finish_task(t, 'failed', now)
+                    try:
+                        self.on_task_failed_partial(t, a.host, now)
+                    except Exception:  # noqa: BLE001
+                        traceback.print_exc()
                     return
             if quick:
                 if self.exclude_host(t, a.host, 'quick fail ' + a.reason, now, fail_if_none=False):
@@ -1694,6 +1698,10 @@ class Hub(PortableHub):
                 t.tries += 1
             if t.tries > t.max_retries:
                 self.finish_task(t, 'failed', now)
+                try:
+                    self.on_task_failed_partial(t, a.host, now)
+                except Exception:  # noqa: BLE001
+                    traceback.print_exc()
             else:
                 t.state = 'pending'
                 self.db.put_task(t)
@@ -1707,7 +1715,11 @@ class Hub(PortableHub):
         access = self.policy.get('gpu_access', {})
         hosts = {}
         for name, h in self.hosts.items():
-            paused = h['paused'] or now - h['last'] > stale
+            hb_mem = (h.get('hb') or {}).get('mem') or {}
+            low_mem = (h['ram'] > 0 and isinstance(hb_mem.get('avail_gib'), (int, float))
+                       and isinstance(hb_mem.get('floor_gib'), (int, float))
+                       and float(hb_mem['avail_gib']) < float(hb_mem['floor_gib']))
+            paused = h['paused'] or low_mem or now - h['last'] > stale
             near = frozenset([h['pool']] + list(h.get('shared', [])) + self.pools_of.get(name, []))
             hosts[name] = HostV(name, h['pool'], h['cpu'], h['ram'], paused, h['caps'], near, h.get('cpu_phys', 0.0), float(h.get('load1m') or 0.0))
         for s in self.slots.values():
@@ -2486,7 +2498,7 @@ class Hub(PortableHub):
                     atts[aid]['ram_over'] = self.ram_over[aid]     # 主机内存实测 P95 / 声明 > 1.5
         hosts = {h: dict(pool=v['pool'], last=v['last'], stale=now - v['last'] > self.cfg.get('stale_s', 60), paused=v['paused'],
                          caps=sorted(v['caps']), mem=(v['hb'] or {}).get('mem'), agent_sha=v.get('agent_sha'), ram=v.get('ram'),
-                         load1m=v.get('load1m'))
+                         cpu=v.get('cpu'), load1m=v.get('load1m'))
                  for h, v in self.hosts.items()}
         eff = getattr(self, 'eff_state', {})
         slots = {s.id: dict(host=s.host, index=s.index, tier=s.tier, vram=s.vram, state=eff.get(s.id, s.state), idle_since=s.idle_since, quota_group=s.quota_group,

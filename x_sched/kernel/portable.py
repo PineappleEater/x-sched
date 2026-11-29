@@ -148,13 +148,14 @@ class PortableHub:
                 if p and self.task_outputs(p) and ('work:' + pid) not in seen:
                     seen.add('work:' + pid)
                     out.append(('work:' + pid, 'work', self.task_outputs(p), pid))
+        skip_static = str(h.get('pin_reason') or '').strip().lower().startswith('checkpoint_resume')
         for r in refs:
             pid = self.producer_of(t, r)
             if pid:
                 if 'work:' + pid not in seen:
                     seen.add('work:' + pid)
                     out.append(('work:' + pid, 'work', self.task_outputs(self.tasks[pid]), pid))
-            else:
+            elif not skip_static:
                 aid = f'work-static:{t.line}:{r}'
                 if aid not in seen:
                     seen.add(aid)
@@ -220,10 +221,11 @@ class PortableHub:
             if pool not in cur:
                 cur[pool] = path                      # 数据标签镜像（只在内存，与 import_machines 一样每次重建）
 
-    def request_measure(self, aid, pool, rels, kind, now, task=None):
+    def request_measure(self, aid, pool, rels, kind, now, task=None, allow_partial=False):
         if now < self.port_cool.get(aid, 0) or not self.relay.reachable(pool) or (hasattr(self, 'pool_standby_off') and self.pool_standby_off(pool, now)):
             return False
-        return self.relay.submit(dict(kind='measure', pool=pool, items=[dict(aid=aid, rels=list(rels), root='work', kind=kind, task=task)]))
+        return self.relay.submit(dict(kind='measure', pool=pool,
+                                      items=[dict(aid=aid, rels=list(rels), root='work', kind=kind, task=task, allow_partial=bool(allow_partial))]))
 
     def stageable(self, aid, a):
         """求解器能否计划搬运它（Snapshot.artifacts 第 4 项）。"""
@@ -277,6 +279,27 @@ class PortableHub:
         self.db.put_task(t)                            # 11-20 08:3x：先落盘，hub 重启后 sync_tick 才能把丢掉的测量补排
         self.request_measure('work:' + t.id, pool, outs, kind='work', task=t.id, now=now)
 
+    def on_task_failed_partial(self, t, host, now):
+        """Salvage partial thin outputs from non-home pool on terminal failure via add-only copy without registering work:<task>."""
+        outs = list(self.task_outputs(t))
+        sp = str((t.hdr or {}).get('stream_predictions') or '').strip()
+        if sp:
+            for pre in ('$XP_WORK/', '${XP_WORK}/'):
+                if sp.startswith(pre):
+                    sp = sp[len(pre):]
+                    break
+            nr = R.norm(sp)
+            if nr and nr not in outs:
+                outs.append(nr)
+        home = self.task_home(t)
+        pool = self.out_pool(host)
+        if not outs or not home or not pool or pool == home or not self.relay.reachable(pool):
+            return
+        aid = 'work-partial:' + t.id
+        if self.request_measure(aid, pool, outs, kind='work-partial', task=t.id, now=now, allow_partial=True):
+            t.hdr['partial_sync'] = dict(state='measuring', pool=pool, home=home, ts=round(now))
+            self.db.put_task(t)
+
     def on_relay(self, job):
         from schema import Artifact
         now, res = time.time(), job.get('result') or {}
@@ -288,7 +311,10 @@ class PortableHub:
                 if not r.get('ok'):
                     self.port_cool[aid] = now + RETRY_S
                     self.log('relay_measure_failed', artifact=aid, pool=pool, rc=r.get('rc'), missing=r.get('rels'), err=res.get('err'))
-                    if t is not None and t.hdr.get('sync', {}).get('state') == 'measuring':
+                    if t is not None and it.get('kind') == 'work-partial':
+                        t.hdr['partial_sync'] = dict(state='none', pool=pool, ts=round(now))
+                        self.db.put_task(t)
+                    elif t is not None and t.hdr.get('sync', {}).get('state') == 'measuring':
                         t.hdr['sync'] = dict(state='outputs_missing', pool=pool, missing=r.get('rels'), ts=round(now))
                         self.db.put_task(t)
                     continue
@@ -296,6 +322,13 @@ class PortableHub:
                     self.port_cool[aid] = now + 6 * 3600
                     self.log('relay_static_too_big', artifact=aid, bytes=r['bytes'])
                     continue
+                if it['kind'] == 'work-partial':
+                    cap_b = int(self.relay.rc.get('max_partial_salvage_bytes', 512 * 1024 * 1024))
+                    if r['bytes'] <= 0 or (cap_b > 0 and r['bytes'] > cap_b):
+                        if t is not None:
+                            t.hdr['partial_sync'] = dict(state='too_big' if r['bytes'] > 0 else 'none', bytes=r['bytes'], pool=pool, ts=round(now))
+                            self.db.put_task(t)
+                        continue
                 old = self.artifacts.get(aid)
                 priv = 'restricted' if (t and t.privacy_tier != 'normal') or any(_RED.search(x) for x in r['rels']) else 'normal'
                 art = Artifact(aid, r['sha'], int(r['bytes']), priv, it['kind'], [pool] if priv != 'normal' else None,
@@ -313,6 +346,12 @@ class PortableHub:
                 self.log('work_registered', artifact=aid, pool=pool, sha=r['sha'][:16], bytes=r['bytes'], files=r['files'])
                 if t is not None and it['kind'] == 'work':
                     self.after_register(t, art, pool, now)
+                elif t is not None and it['kind'] == 'work-partial':
+                    home = self.task_home(t)
+                    if home and home != pool and not (art.privacy_tier == 'restricted' and art.whitelist and home not in art.whitelist):
+                        t.hdr['partial_sync'] = dict(state='syncing', pool=home, src=pool, sha=art.sha256, bytes=art.bytes, files=r['files'], ts=round(now))
+                        self.db.put_task(t)
+                        self.relay_copy(art.id, pool, home, now, purpose='partial_sync', task=t.id)
         elif job['kind'] in ('copy', 'env', 'drive', 'drive_push'):
             aid, dst = job['aid'], job['dst']
             self.staging.pop((aid, dst), None)
@@ -348,6 +387,9 @@ class PortableHub:
                 if t is not None and job.get('purpose') == 'sync':
                     t.hdr['sync'] = dict(state='synced', pool=dst, src=job['src'], sha=res.get('sha'), ts=round(now))
                     self.db.put_task(t)
+                elif t is not None and job.get('purpose') == 'partial_sync':
+                    t.hdr['partial_sync'] = dict(state='salvaged', pool=dst, src=job['src'], sha=res.get('sha'), ts=round(now))
+                    self.db.put_task(t)
                 elif t is not None and job.get('purpose') == 'drive_archive':
                     t.hdr['drive_archive'] = dict(state='archived', path=path, sha=res.get('sha'), ts=round(now))
                     self.db.put_task(t)
@@ -359,6 +401,9 @@ class PortableHub:
                 self.log('relay_failed', artifact=aid, src=job.get('src'), dst=dst, purpose=job.get('purpose'), err=(res.get('err') or '')[:300], n=n)
                 if t is not None and job.get('purpose') == 'sync':
                     t.hdr['sync'] = dict(state='sync_failed', pool=dst, err=(res.get('err') or '')[:200], n=n, ts=round(now))
+                    self.db.put_task(t)
+                elif t is not None and job.get('purpose') == 'partial_sync':
+                    t.hdr['partial_sync'] = dict(state='salvage_failed', pool=dst, err=(res.get('err') or '')[:200], n=n, ts=round(now))
                     self.db.put_task(t)
                 elif t is not None and job.get('purpose') == 'drive_archive':
                     t.hdr['drive_archive'] = dict(state='archive_failed', err=(res.get('err') or '')[:200], n=n, ts=round(now))
@@ -492,10 +537,10 @@ class PortableHub:
             job = dict(kind='drive', key=('copy', aid, dst), aid=aid, src=src, dst=dst, path=path,
                        root=a.root or 'data', rels=list(a.rels or []),
                        name=path.partition('@')[2] or aid, purpose=purpose, task=task)
-        elif a.kind in ('work', 'work-static'):
+        elif a.kind in ('work', 'work-static', 'work-partial'):
             job = dict(kind='copy', key=('copy', aid, dst), aid=aid, src=src, dst=dst, root='work', rels=list(a.rels or []),
                        sha=a.sha256 if a.ts else '', purpose=purpose, task=task)
-            if purpose == 'sync':                     # 回 home 只补不覆盖（home 是规范副本，绝不 clobber 已存在的）
+            if purpose in ('sync', 'partial_sync'):
                 job['add_only'] = True
             if src_base:
                 job['src_base'] = src_base

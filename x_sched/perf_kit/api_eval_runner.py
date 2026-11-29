@@ -1,0 +1,360 @@
+"""受试者保序滑动窗口并发 + `fcntl` 锁预算账本 + 近闸门并发渐缩与排空长尾 ETA 原语。
+
+覆盖复盘工单：
+- SF-20261129-2217-44bb：跨受试者有界窗口并发 + 带锁预算预留/结算（`LockedBudgetLedger`）+ 仅完整受试者落盘提交（防半截受试者污染与并发冲穿预算上限）。
+- SF-20261129-2346-01c2：接近预算闸门时自动渐缩并发窗口（`tapered_concurrency_limit`）+ 纳入在途请求 P95 排空长尾计算 ETA。
+- SF-20261129-2347-938f：结构化区分 `settled_usd / reserved_usd / draining` 状态与全程有效速率（`compute_api_eta`），防止把瞬时完成尖峰或排空等待误读为停滞或乐观秒完。
+"""
+from __future__ import annotations
+
+import concurrent.futures
+import fcntl
+import json
+import math
+import os
+import threading
+import time
+from typing import Any, Callable, Sequence, TypeVar
+
+T = TypeVar("T")
+
+
+class LockedBudgetLedger:
+    """进程/线程双安全（`threading.Lock` + `fcntl.flock`）的预留-结算式 API 预算账本。"""
+
+    def __init__(self, ledger_path: str, *, cap_usd: float) -> None:
+        if cap_usd <= 0:
+            raise ValueError(f"cap_usd must be > 0, got {cap_usd}")
+        self.ledger_path = os.path.abspath(ledger_path)
+        self.lock_path = self.ledger_path + ".lock"
+        self.cap_usd = float(cap_usd)
+        self._tlock = threading.Lock()
+        os.makedirs(os.path.dirname(self.ledger_path) or ".", exist_ok=True)
+        with self._locked_state(write=True) as st:
+            st["cap_usd"] = self.cap_usd
+
+    class _Ctx:
+        def __init__(self, parent: "LockedBudgetLedger", write: bool) -> None:
+            self.p = parent
+            self.write = write
+            self.fh: Any = None
+            self.state: dict[str, Any] = {}
+
+        def __enter__(self) -> dict[str, Any]:
+            self.p._tlock.acquire()
+            self.fh = open(self.p.lock_path, "a+", encoding="utf-8")
+            fcntl.flock(self.fh.fileno(), fcntl.LOCK_EX)
+            try:
+                with open(self.p.ledger_path, encoding="utf-8") as f:
+                    st = json.load(f)
+            except (OSError, ValueError):
+                st = {}
+            st.setdefault("cap_usd", self.p.cap_usd)
+            st.setdefault("settled_usd", 0.0)
+            st.setdefault("settled_calls", 0)
+            st.setdefault("reservations", {})
+            self.state = st
+            return st
+
+        def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+            try:
+                if exc_type is None and self.write:
+                    tmp = f"{self.p.ledger_path}.tmp.{os.getpid()}"
+                    with open(tmp, "w", encoding="utf-8") as f:
+                        json.dump(self.state, f, ensure_ascii=False, sort_keys=True)
+                        f.flush()
+                        os.fsync(f.fileno())
+                    os.replace(tmp, self.p.ledger_path)
+            finally:
+                try:
+                    fcntl.flock(self.fh.fileno(), fcntl.LOCK_UN)
+                    self.fh.close()
+                finally:
+                    self.p._tlock.release()
+
+    def _locked_state(self, *, write: bool) -> "_Ctx":
+        return self._Ctx(self, write=write)
+
+    def reserve(self, token_id: str, est_usd: float) -> bool:
+        """发起单次 API 调用前原子预留 `est_usd`；若 `settled + reserved + est > cap` 返回 False。"""
+        est = max(0.0, float(est_usd))
+        with self._locked_state(write=True) as st:
+            res = st["reservations"]
+            if token_id in res:
+                return True
+            reserved_sum = sum(float(v) for v in res.values())
+            if float(st["settled_usd"]) + reserved_sum + est > float(st["cap_usd"]) + 1e-9:
+                return False
+            res[str(token_id)] = round(est, 8)
+            return True
+
+    def settle(self, token_id: str, actual_usd: float) -> dict[str, Any]:
+        """调用完成后将预留转为真实结算金额 `actual_usd`。"""
+        act = max(0.0, float(actual_usd))
+        with self._locked_state(write=True) as st:
+            st["reservations"].pop(str(token_id), None)
+            st["settled_usd"] = round(float(st["settled_usd"]) + act, 8)
+            st["settled_calls"] = int(st["settled_calls"]) + 1
+            return self._format_snapshot(st)
+
+    def release(self, token_id: str) -> dict[str, Any]:
+        """调用取消或未扣费失败时释放预留额度。"""
+        with self._locked_state(write=True) as st:
+            st["reservations"].pop(str(token_id), None)
+            return self._format_snapshot(st)
+
+    @staticmethod
+    def _format_snapshot(st: dict[str, Any]) -> dict[str, Any]:
+        res = st.get("reservations") or {}
+        reserved = round(sum(float(v) for v in res.values()), 8)
+        settled = round(float(st.get("settled_usd") or 0.0), 8)
+        cap = float(st.get("cap_usd") or 0.0)
+        return {
+            "cap_usd": cap,
+            "settled_usd": settled,
+            "reserved_usd": reserved,
+            "available_usd": round(max(0.0, cap - settled - reserved), 8),
+            "active_reservations": len(res),
+            "settled_calls": int(st.get("settled_calls") or 0),
+        }
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._locked_state(write=False) as st:
+            return self._format_snapshot(st)
+
+
+def tapered_concurrency_limit(
+    available_usd: float,
+    est_unit_usd: float,
+    max_concurrency: int,
+    *,
+    safety_factor: float = 1.25,
+) -> int:
+    """近预算闸门并发渐缩（SF-20261129-2346-01c2）：
+
+    当可用预算充足时放满 `max_concurrency`；接近上限时按 `available_usd / (est_unit_usd * safety_factor)`
+    线性收窄窗口至 `1`，不足 1 个完整单元时返回 `0`（进入纯排空阶段）。
+    """
+    mx = max(1, int(max_concurrency))
+    unit = max(1e-9, float(est_unit_usd))
+    avail = float(available_usd)
+    if avail + 1e-12 < unit:
+        return 0
+    safe_units = int(math.floor(avail / (unit * max(1.0, float(safety_factor)))))
+    return min(mx, max(1, safe_units))
+
+
+def _percentile(vals: Sequence[float], q: float) -> float:
+    if not vals:
+        return 0.0
+    xs = sorted(float(v) for v in vals)
+    idx = min(len(xs) - 1, max(0, int(math.ceil(q * len(xs))) - 1))
+    return xs[idx]
+
+
+def compute_api_eta(
+    *,
+    completed_units: int,
+    elapsed_s: float,
+    remaining_units: int,
+    inflight_latencies_s: Sequence[float] = (),
+    historical_call_s: Sequence[float] = (),
+    settled_usd: float = 0.0,
+    reserved_usd: float = 0.0,
+    cap_usd: float | None = None,
+    current_window: int | None = None,
+    max_window: int | None = None,
+) -> dict[str, Any]:
+    """区分全程有效速率、预留占额与 P95 排空长尾的 API 评测进度/ETA 估算器（SF-20261129-2346-01c2, SF-20261129-2347-938f）。"""
+    el = max(1e-6, float(elapsed_s))
+    done = max(0, int(completed_units))
+    rem = max(0, int(remaining_units))
+    eff_per_s = (done / el) if done > 0 else 0.0
+    steady_rem_s = (rem / eff_per_s) if (rem > 0 and eff_per_s > 0) else (0.0 if rem == 0 else float("inf"))
+
+    # P95 单请求耗时（结合历史已完成请求与当前在途已耗时下界）
+    p95_hist = _percentile(historical_call_s, 0.95)
+    p95_inflight = _percentile(inflight_latencies_s, 0.95)
+    drain_tail_s = max(p95_hist, p95_inflight) if inflight_latencies_s else 0.0
+
+    draining_only = (rem == 0 and len(inflight_latencies_s) > 0) or (current_window == 0 and len(inflight_latencies_s) > 0)
+    if draining_only:
+        mode = "draining"
+        eta_s = drain_tail_s
+    elif current_window is not None and max_window is not None and 0 < current_window < max_window:
+        mode = "tapering"
+        eta_s = max(steady_rem_s, drain_tail_s)
+    else:
+        mode = "steady"
+        eta_s = max(steady_rem_s, drain_tail_s)
+
+    avail = round(max(0.0, float(cap_usd) - float(settled_usd) - float(reserved_usd)), 6) if cap_usd is not None else None
+    return {
+        "mode": mode,
+        "completed_units": done,
+        "remaining_units": rem,
+        "draining_inflight": len(inflight_latencies_s),
+        "effective_units_per_min": round(eff_per_s * 60.0, 3),
+        "steady_rem_s": round(steady_rem_s, 2) if math.isfinite(steady_rem_s) else None,
+        "p95_drain_tail_s": round(drain_tail_s, 2),
+        "eta_s": round(eta_s, 2) if math.isfinite(eta_s) else None,
+        "settled_usd": round(float(settled_usd), 6),
+        "reserved_usd": round(float(reserved_usd), 6),
+        "available_usd": avail,
+    }
+
+
+def _load_committed_subjects(out_jsonl: str, subject_counts: dict[str, int]) -> set[str]:
+    if not os.path.isfile(out_jsonl):
+        return set()
+    seen: dict[str, int] = {}
+    with open(out_jsonl, encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            s = line.strip()
+            if not s:
+                continue
+            try:
+                rec = json.loads(s)
+            except ValueError:
+                continue
+            sid = str(rec.get("subject_id") or "")
+            if sid:
+                seen[sid] = seen.get(sid, 0) + 1
+    return {sid for sid, cnt in seen.items() if cnt >= subject_counts.get(sid, 1)}
+
+
+def run_subject_window_eval(
+    subjects: Sequence[tuple[str, Sequence[T]]],
+    eval_item_fn: Callable[[str, int, T], tuple[dict[str, Any], float]],
+    out_jsonl: str,
+    *,
+    ledger: LockedBudgetLedger,
+    est_item_usd: float,
+    max_subject_window: int = 4,
+    max_item_concurrency: int = 16,
+    resume: bool = True,
+    safety_factor: float = 1.25,
+) -> dict[str, Any]:
+    """受试者保序滑动窗口并发 API 评测器（SF-20261129-2217-44bb）：
+
+    1. 每次仅在受试者序列前缀开 `tapered_concurrency_limit` 个受试者并发，受试者内部条目经线程池受
+       `max_item_concurrency` 限流；
+    2. 每条请求前向 `ledger.reserve` 申请预留，完成后 `ledger.settle`；
+    3. **仅 100% 完成的受试者按原始受试者顺序原子追加 + fsync 写入 `out_jsonl`**，触及预算上限时干净排空在途请求，
+       绝不写入半截受试者记录。
+    """
+    os.makedirs(os.path.dirname(os.path.abspath(out_jsonl)) or ".", exist_ok=True)
+    subj_counts = {str(sid): len(items) for sid, items in subjects}
+    committed = _load_committed_subjects(out_jsonl, subj_counts) if resume else set()
+
+    todo = [(str(sid), list(items)) for sid, items in subjects if str(sid) not in committed]
+    t0 = time.perf_counter()
+    call_durations: list[float] = []
+    committed_now = 0
+    dropped_incomplete = 0
+    budget_stopped = False
+
+    def _run_one_subject(sid: str, items: list[T], pool: concurrent.futures.ThreadPoolExecutor) -> tuple[bool, list[dict[str, Any]]]:
+        nonlocal budget_stopped
+        n_items = len(items)
+        if n_items == 0:
+            return True, []
+        # 整名受试者一次性预留所有条目预算，确保不会跑到一半因预算不足产生半截受试者
+        tokens = [f"{sid}:{idx}:{os.getpid()}:{time.monotonic_ns()}" for idx in range(n_items)]
+        reserved_idx: list[int] = []
+        for idx, tok in enumerate(tokens):
+            if ledger.reserve(tok, est_item_usd):
+                reserved_idx.append(idx)
+            else:
+                for r_i in reserved_idx:
+                    ledger.release(tokens[r_i])
+                budget_stopped = True
+                return False, []
+
+        def _do_item(idx: int) -> dict[str, Any]:
+            tok = tokens[idx]
+            ts = time.perf_counter()
+            try:
+                rec, actual_usd = eval_item_fn(sid, idx, items[idx])
+            except Exception:
+                ledger.release(tok)
+                raise
+            dur = time.perf_counter() - ts
+            call_durations.append(dur)
+            ledger.settle(tok, actual_usd)
+            out_rec = dict(rec)
+            out_rec.setdefault("subject_id", sid)
+            out_rec.setdefault("item_index", idx)
+            return out_rec
+
+        futs = [pool.submit(_do_item, idx) for idx in range(n_items)]
+        rows: list[dict[str, Any]] = []
+        try:
+            for fut in futs:
+                rows.append(fut.result())
+        except Exception:
+            for fut in futs:
+                fut.cancel()
+            return False, []
+        rows.sort(key=lambda r: int(r.get("item_index", 0)))
+        return True, rows
+
+    idx_cursor = 0
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, int(max_item_concurrency))) as item_pool:
+        while idx_cursor < len(todo) and not budget_stopped:
+            snap = ledger.snapshot()
+            sample_n = max(1, len(todo[idx_cursor][1]))
+            est_subj_usd = max(1e-9, float(est_item_usd) * sample_n)
+            win = tapered_concurrency_limit(
+                snap["available_usd"],
+                est_subj_usd,
+                max_subject_window,
+                safety_factor=safety_factor,
+            )
+            if win <= 0:
+                budget_stopped = True
+                break
+            batch = todo[idx_cursor : idx_cursor + win]
+            idx_cursor += len(batch)
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=len(batch)) as subj_pool:
+                subj_futs = [subj_pool.submit(_run_one_subject, sid, items, item_pool) for sid, items in batch]
+                results = [f.result() for f in subj_futs]
+
+            with open(out_jsonl, "a", encoding="utf-8") as fh:
+                wrote_any = False
+                for ok, rows in results:
+                    if ok:
+                        for row in rows:
+                            fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+                        committed_now += 1
+                        wrote_any = True
+                    else:
+                        dropped_incomplete += 1
+                if wrote_any:
+                    fh.flush()
+                    os.fsync(fh.fileno())
+
+    elapsed = time.perf_counter() - t0
+    final_snap = ledger.snapshot()
+    rem_subjects = max(0, len(todo) - committed_now)
+    eta_info = compute_api_eta(
+        completed_units=committed_now,
+        elapsed_s=elapsed,
+        remaining_units=rem_subjects,
+        inflight_latencies_s=(),
+        historical_call_s=call_durations,
+        settled_usd=final_snap["settled_usd"],
+        reserved_usd=final_snap["reserved_usd"],
+        cap_usd=final_snap["cap_usd"],
+    )
+    return {
+        "total_subjects": len(subjects),
+        "skipped_existing_subjects": len(committed),
+        "committed_subjects": committed_now,
+        "dropped_incomplete_subjects": dropped_incomplete,
+        "budget_stopped": budget_stopped,
+        "ledger": final_snap,
+        "eta": eta_info,
+        "out_jsonl": os.path.abspath(out_jsonl),
+    }

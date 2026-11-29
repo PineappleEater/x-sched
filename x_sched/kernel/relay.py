@@ -88,16 +88,18 @@ def inputs_of(script, outputs, code=()):
 
 # ------------------------------------------------------------------ 远端命令（bash -s 从 stdin 读，避免多层转义）
 def manifest_script(items):
-    """items: [(key, base, [rel…])]。逐项输出 'ITEM key rc sha bytes nfiles rel1|rel2…'；rc=0 成功，3=有路径不存在，4=base 不存在。
-    sha = 按路径排序的 `sha256sum` 清单（相对 base 的路径）的 sha256——两端同一命令，跨主机可比。路径允许 shell 通配。"""
+    """items: [(key, base, [rel…]) or (key, base, [rel…], allow_partial)]。"""
     out = ['set -u', 'export LC_ALL=C']
-    for key, base, rels in items:
-        pats = ' '.join(rels)             # rels 已过 SAFE 校验：只含 [\w.*/-]，不加引号以便通配展开
+    for row in items:
+        key, base, rels = row[0], row[1], row[2]
+        allow_partial = bool(row[3]) if len(row) > 3 else False
+        pats = ' '.join(rels)
+        miss_cond = '[ -z "$L" ]' if allow_partial else '[ -n "$MISS" ] || [ -z "$L" ]'
         out.append(f"""(
 cd {shlex.quote(base)} 2>/dev/null || {{ echo "ITEM {key} 4 - 0 0 -"; exit 0; }}
 L=""; MISS=""
 for r in {pats}; do if [ -e "$r" ]; then case " $L " in *" $r "*) ;; *) L="$L $r";; esac; else MISS="$MISS $r"; fi; done
-if [ -n "$MISS" ] || [ -z "$L" ]; then echo "ITEM {key} 3 - 0 0 $(echo $MISS | tr ' ' '|')"; exit 0; fi
+if {miss_cond}; then echo "ITEM {key} 3 - 0 0 $(echo $MISS | tr ' ' '|')"; exit 0; fi
 set -f; F="-type f -not -path */__pycache__/* -not -name *.pyc"
 S=$(find -L $L $F -print0 | sort -z | xargs -0 -r sha256sum | sha256sum | cut -c1-64)
 B=$(find -L $L $F -print0 | xargs -0 cat | wc -c | tr -d ' ')
@@ -879,9 +881,12 @@ class Relay:
 
     # -------------------------------------------------------------- 测量（sha256 清单 + 字节数）
     def measure(self, pool, items, timeout=900):
-        """items: [(key, root, rels)] → {key: {rc, sha, bytes, files, rels}}；ssh 一次测完。"""
+        """items: [(key, root, rels[, allow_partial])] → {key: {rc, sha, bytes, files, rels}}；ssh 一次测完。"""
         alias = (self.pools.get(pool) or {}).get('ssh')
-        script = manifest_script([(k, self.base(pool, root) or '/nonexistent', rels) for k, root, rels in items])
+        script = manifest_script([
+            (r[0], self.base(pool, r[1]) or '/nonexistent', r[2], bool(r[3]) if len(r) > 3 else False)
+            for r in items
+        ])
         rc, out, err = self.runner.run(self.runner.argv(alias), input=script, timeout=timeout)
         res = parse_manifest(out)
         if rc and not res:
@@ -890,7 +895,7 @@ class Relay:
 
     def do_measure(self, job):
         items = list(job['items'].values())
-        res = self.measure(job['pool'], [(str(i), it.get('root', 'work'), it['rels']) for i, it in enumerate(items)])
+        res = self.measure(job['pool'], [(str(i), it.get('root', 'work'), it['rels'], bool(it.get('allow_partial'))) for i, it in enumerate(items)])
         out = {}
         for i, it in enumerate(items):
             r = res.get(str(i)) or dict(rc=5, sha='', bytes=0, files=0, rels=[])
