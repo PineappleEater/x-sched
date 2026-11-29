@@ -752,6 +752,41 @@ class Round3NorthStar(Base):
         self.assertEqual(by_i['3']['own'], 0.0)
         self.assertAlmostEqual(by_i['3']['other'], 15.0, places=2)
         self.assertEqual(rows['solo-b']['gpus'][0]['other'], 0.0)
+        self.assertNotIn('other', by_i['0']['own_by_line'])
+
+    def test_elastic_burst_uses_jobs_mib_without_false_other_while_rogue_still_caught(self):
+        from x_sched.kernel import view as V
+        now = 1_700_000_000.0
+        cfg = {'machines': {'shared-q': {'host': 'shared-q', 'own_whole': False, 'allowed_gpus': ['1', '2']}}}
+        snap = {
+            'tasks': {'alpha-smoke': {'gpu_gib': 10.0, 'line': 'alpha', 'cpu': 4}},
+            'attempts': {'a1': {'id': 'a1', 'task': 'alpha-smoke', 'host': 'shared-q', 'slot': 'shared-q/1',
+                                'state': 'running', 'started_ts': now - 60, 'booked': {'vram': 10.0}}},
+            'slots': {
+                'shared-q/1': {'host': 'shared-q', 'index': '1', 'vram': 22.0, 'state': 'up'},
+                'shared-q/2': {'host': 'shared-q', 'index': '2', 'vram': 22.0, 'state': 'up'},
+            },
+            'hosts': {'shared-q': {'last': now - 1, 'paused': False}},
+            'quotas': {},
+            'throughput': [],
+        }
+        tele = {'hosts': {'shared-q': {
+            'ts': now - 1, 'recv': now - 1,
+            'gpus': [
+                {'i': '1', 'used': 15.16 * 1024, 'total': 24 * 1024, 'util': 80},
+                {'i': '2', 'used': 10.5 * 1024, 'total': 24 * 1024, 'util': 60},
+            ],
+            'gproc': {
+                '1': {'exact': True, 'own_mib': 15.16 * 1024, 'other_mib': 0.0, 'jobs_mib': {'alpha-smoke': 15.16 * 1024}},
+                '2': {'exact': True, 'own_mib': 10.5 * 1024, 'other_mib': 0.0, 'jobs_mib': {}},
+            },
+        }}}
+        with unittest.mock.patch.object(V, 'fetch', return_value=(snap, tele, None)):
+            rows = V.frame_rows(cfg, {}, now=now)
+        g1, g2 = rows['shared-q']['gpus']
+        self.assertAlmostEqual(g1['own_by_line'].get('alpha', 0.0), 15.16, places=2)
+        self.assertNotIn('other', g1['own_by_line'])
+        self.assertAlmostEqual(g2['own_by_line'].get('other', 0.0), 10.5, places=2)
 
 
 if __name__ == '__main__':

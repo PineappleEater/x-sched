@@ -209,7 +209,27 @@ def machines(config, access, now=None):
                 attr = 'process'
             else:
                 own, attr = min(used, tb), 'job_reservation'
-            by_line = {ln: v * min(1.0, own / tb) for ln, v in book.items()} if tb and own > 0 else {}
+            by_line = {}
+            if own > 0:
+                if gp.get('exact'):
+                    jm = gp.get('jobs_mib') or {}
+                    rogue_gib = max(0.0, float(gp.get('own_mib') or 0) - sum(float(v or 0) for v in jm.values())) / 1024
+                    pool_own = max(0.0, own - min(own, rogue_gib))
+                    j_line = {j['name']: j['line'] for j in on}
+                    meas = {}
+                    for nm, mib in jm.items():
+                        if mib and mib > 0:
+                            ln = j_line.get(nm) or _line(tasks.get(nm), nm)
+                            meas[ln] = meas.get(ln, 0.0) + float(mib) / 1024
+                    tm = sum(meas.values())
+                    if tm > 0 and pool_own > 0:
+                        by_line = {ln: v * (pool_own / tm) for ln, v in meas.items()}
+                    elif tb > 0 and pool_own > 0:
+                        by_line = {ln: v * (pool_own / tb) for ln, v in book.items()}
+                elif tb > 0:
+                    cap_pool = max(tb * 1.5, tb + 8.0) if m['own_whole'] else tb
+                    pool_own = min(own, cap_pool)
+                    by_line = {ln: v * (pool_own / tb) for ln, v in book.items()}
             rest = own - sum(by_line.values())
             if rest > 0.05:
                 by_line['other'] = by_line.get('other', 0.0) + rest          # 我们账号下、但不经作业池的进程
