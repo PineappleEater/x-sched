@@ -62,26 +62,86 @@ def _is_ndarray(obj: Any) -> bool:
     return type(obj).__module__ == "numpy" and type(obj).__name__ == "ndarray"
 
 
+def _is_torch_tensor(obj: Any) -> bool:
+    return type(obj).__module__.split(".")[0] == "torch" and hasattr(obj, "detach") and hasattr(obj, "cpu")
+
+
+def _to_numpy_array(obj: Any) -> Any:
+    import numpy as np  # type: ignore
+
+    if _is_ndarray(obj):
+        return obj
+    if _is_torch_tensor(obj):
+        t = obj.detach().cpu()
+        if str(getattr(t, "dtype", "")).endswith("bfloat16"):
+            t = t.float()
+        return t.numpy()
+    return np.asarray(obj)
+
+
+def to_npz_payload(payload: Any) -> dict[str, Any]:
+    if isinstance(payload, dict):
+        if not payload:
+            raise ValueError("npz payload dict must be non-empty")
+        return {str(k): _to_numpy_array(v) for k, v in payload.items()}
+    return {"pred": _to_numpy_array(payload)}
+
+
+def save_npz_handoff(
+    out_dir: str,
+    key: str,
+    payload: Any,
+    *,
+    compressed: bool = False,
+) -> tuple[str, int]:
+    import numpy as np  # type: ignore
+
+    arrays = to_npz_payload(payload)
+    stem = safe_shard_stem(key)
+    rel = f"{stem}.npz"
+    dst = os.path.join(out_dir, rel)
+    tmp = f"{dst}.tmp.{os.getpid()}.{threading.get_ident()}.npz"
+    saver = np.savez_compressed if compressed else np.savez
+    try:
+        with open(tmp, "wb") as fh:
+            saver(fh, **arrays)
+        os.replace(tmp, dst)
+    except Exception:
+        if os.path.exists(tmp):
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+        raise
+    return rel, os.path.getsize(dst)
+
+
 def _is_ndarray_dict(obj: Any) -> bool:
-    return isinstance(obj, dict) and bool(obj) and all(isinstance(k, str) and _is_ndarray(v) for k, v in obj.items())
+    return (
+        isinstance(obj, dict)
+        and bool(obj)
+        and all(isinstance(k, str) for k in obj)
+        and any(_is_ndarray(v) or _is_torch_tensor(v) for v in obj.values())
+    )
 
 
 def _default_save(out_dir: str, key: str, payload: Any) -> tuple[str, int]:
-    """Atomically persist payload (bytes / ndarray / dict[str, ndarray] / JSON) and return (rel_path, size_bytes)."""
+    """Atomically persist payload (bytes / Tensor / ndarray / dict[str, Tensor|ndarray|...] / JSON) and return (rel_path, size_bytes)."""
     stem = safe_shard_stem(key)
     if isinstance(payload, (bytes, bytearray, memoryview)):
         rel = f"{stem}.bin"
         n = _atomic_write_bytes(os.path.join(out_dir, rel), bytes(payload))
         return rel, n
-    if _is_ndarray(payload):
+    if _is_ndarray(payload) or _is_torch_tensor(payload):
         import numpy as np  # type: ignore
 
+        arr = _to_numpy_array(payload)
         rel = f"{stem}.npy"
         dst = os.path.join(out_dir, rel)
         tmp = f"{dst}.tmp.{os.getpid()}.{threading.get_ident()}.npy"
         try:
             with open(tmp, "wb") as fh:
-                np.save(fh, payload)
+                np.save(fh, arr)
             os.replace(tmp, dst)
         except Exception:
             if os.path.exists(tmp):
@@ -92,23 +152,7 @@ def _default_save(out_dir: str, key: str, payload: Any) -> tuple[str, int]:
             raise
         return rel, os.path.getsize(dst)
     if _is_ndarray_dict(payload):
-        import numpy as np  # type: ignore
-
-        rel = f"{stem}.npz"
-        dst = os.path.join(out_dir, rel)
-        tmp = f"{dst}.tmp.{os.getpid()}.{threading.get_ident()}.npz"
-        try:
-            with open(tmp, "wb") as fh:
-                np.savez(fh, **payload)
-            os.replace(tmp, dst)
-        except Exception:
-            if os.path.exists(tmp):
-                try:
-                    os.unlink(tmp)
-                except OSError:
-                    pass
-            raise
-        return rel, os.path.getsize(dst)
+        return save_npz_handoff(out_dir, key, payload, compressed=False)
     rel = f"{stem}.json"
     raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     n = _atomic_write_bytes(os.path.join(out_dir, rel), raw)
@@ -531,4 +575,206 @@ def build_three_stage_plan(
         {"name": s1_name, "script": "\n".join(s1_lines) + "\n"},
         {"name": s2_name, "script": "\n".join(s2_lines) + "\n"},
         {"name": s3_name, "script": "\n".join(s3_lines) + "\n"},
+    ]
+
+
+def _init_pure_cpu_worker(extra_env: dict[str, str] | None = None) -> None:
+    os.environ.update(codec_worker_env(extra_env))
+
+
+def _npz_stage2_worker(
+    post_fn: Callable[[str, dict[str, Any]], R],
+    pair: tuple[str, str],
+) -> R:
+    key, shard_path = pair
+    payload = load_handoff_payload(shard_path)
+    if not isinstance(payload, dict):
+        payload = {"pred": payload}
+    return post_fn(key, payload)
+
+
+def run_gpu_npz_stage1(
+    items: Iterable[T],
+    forward_batch_fn: Callable[[list[T]], Sequence[Any]],
+    out_dir: str,
+    *,
+    key_fn: Callable[[int, T], str] | None = None,
+    batch_size: int = 32,
+    compressed: bool = False,
+    skip_existing: bool = True,
+    io_workers: int = 2,
+    max_inflight_writes: int = 4,
+) -> dict[str, Any]:
+    """Two-stage decoupled eval Stage-1: batched GPU forward only, persisting `.npz` shards and releasing GPU immediately."""
+    saver = functools.partial(save_npz_handoff, compressed=compressed)
+    return run_gpu_forward_handoff(
+        items,
+        forward_batch_fn,
+        out_dir,
+        key_fn=key_fn,
+        batch_size=batch_size,
+        skip_existing=skip_existing,
+        io_workers=io_workers,
+        max_inflight_writes=max_inflight_writes,
+        save_fn=saver,
+    )
+
+
+def resolve_xp_cpu(default: int = 8) -> int:
+    raw = os.environ.get("XP_CPU", "").strip()
+    if raw:
+        try:
+            return max(1, int(float(raw)))
+        except ValueError:
+            pass
+    return max(1, int(os.cpu_count() or default))
+
+
+def run_cpu_npz_stage2(
+    handoff_dir: str,
+    post_fn: Callable[[str, dict[str, Any]], R],
+    *,
+    summary_json_path: str | None = None,
+    reduce_fn: Callable[[list[R]], Any] | None = None,
+    ordered_keys: Sequence[str] | None = None,
+    workers: int | None = None,
+    mp_start_method: str = "spawn",
+    extra_env: dict[str, str] | None = None,
+) -> tuple[list[R], dict[str, Any]]:
+    """Two-stage decoupled eval Stage-2: pure-CPU (`--gpu-gib 0`) `ProcessPoolExecutor(max_workers=XP_CPU)` with `OMP_NUM_THREADS=1`."""
+    import multiprocessing as mp
+
+    store = ShardHandoffStore(handoff_dir)
+    entries = store.list_entries(ordered_keys=ordered_keys)
+    n = len(entries)
+    eff_workers = resolve_xp_cpu() if workers is None else max(0, int(workers))
+    env_cfg = codec_worker_env(extra_env)
+    t0 = time.perf_counter()
+
+    if n == 0:
+        results: list[R] = []
+    elif eff_workers == 0:
+        old_env = {k: os.environ.get(k) for k in env_cfg}
+        os.environ.update(env_cfg)
+        try:
+            results = [_npz_stage2_worker(post_fn, pair) for pair in entries]
+        finally:
+            for k, v in old_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+    else:
+        indexed = list(enumerate(entries))
+        indexed.sort(key=lambda iv: -_entry_filesize(iv[1]))
+        ctx = mp.get_context(mp_start_method)
+        max_w = min(eff_workers, n)
+        out_slots: list[Any] = [None] * n
+        worker_fn = functools.partial(_npz_stage2_worker, post_fn)
+        with concurrent.futures.ProcessPoolExecutor(
+            max_workers=max_w,
+            mp_context=ctx,
+            initializer=_init_pure_cpu_worker,
+            initargs=(extra_env,),
+        ) as pool:
+            fut_map = {pool.submit(worker_fn, pair): orig_idx for orig_idx, pair in indexed}
+            for fut in concurrent.futures.as_completed(fut_map):
+                out_slots[fut_map[fut]] = fut.result()
+        results = out_slots  # type: ignore[assignment]
+
+    wall_s = round(max(1e-9, time.perf_counter() - t0), 4)
+    if summary_json_path:
+        summary_payload = reduce_fn(results) if reduce_fn is not None else {"count": n, "items": results}
+        os.makedirs(os.path.dirname(os.path.abspath(summary_json_path)) or ".", exist_ok=True)
+        raw = (json.dumps(summary_payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+        _atomic_write_bytes(os.path.abspath(summary_json_path), raw)
+
+    stats = {
+        "count": n,
+        "workers": eff_workers if n > 0 else 0,
+        "wall_s": wall_s,
+        "handoff_dir": store.root_dir,
+        "summary_json_path": os.path.abspath(summary_json_path) if summary_json_path else None,
+    }
+    return results, stats
+
+
+def build_two_stage_eval_plan(
+    prefix: str,
+    *,
+    line: str,
+    stage1_gpu_cmd: str,
+    stage2_cpu_cmd: str,
+    handoff_rel: str,
+    final_outputs: Sequence[str],
+    gpu_gib: float = 12.0,
+    gpu_cpu: int = 8,
+    cpu_workers: int = 16,
+    ckpts: int = 1,
+    est_s: tuple[int, int] = (300, 1800),
+    card: str = "",
+    env_tag: str = "",
+    needs: Sequence[str] = (),
+    privacy: str = "normal",
+    perf_receipt: str = "",
+    perf_probe: bool = False,
+) -> list[dict[str, Any]]:
+    """Build a 2-stage decoupled eval DAG plan (Stage-1 GPU `.npz` forward -> Stage-2 `--gpu-gib 0` pure-CPU pool)."""
+    s1_name = f"{prefix}-s1-gpu"
+    s2_name = f"{prefix}-s2-cpu"
+    common_hdr = [f"# line={line}"]
+    if card:
+        common_hdr.append(f"# card={card}")
+    if env_tag:
+        common_hdr.append(f"# env={env_tag}")
+    if privacy and privacy != "normal":
+        common_hdr.append(f"# privacy={privacy}")
+    needs_csv = ",".join(x.strip() for x in needs if x and x.strip())
+
+    h_rel = handoff_rel.strip().lstrip("./")
+    outs_s2 = ",".join(x.strip().lstrip("./") for x in final_outputs if x and x.strip())
+    if not outs_s2:
+        raise ValueError("final_outputs must contain at least one relative output path")
+
+    s1_lines = [
+        "#!/usr/bin/env bash",
+        "set -euo pipefail",
+        *common_hdr,
+        "# kind=eval",
+        f"# ckpts={max(1, int(ckpts))}",
+        f"# gpu_gib={float(gpu_gib):g}",
+        f"# cpu={max(1, int(gpu_cpu))}",
+        f"# est_s={max(1, int(est_s[0]))}",
+        f"# outputs={h_rel}",
+    ]
+    if needs_csv:
+        s1_lines.append(f"# needs={needs_csv}")
+    if perf_probe:
+        s1_lines.append("# perf_probe=1")
+    elif perf_receipt:
+        s1_lines.append(f"# perf_receipt={perf_receipt}")
+    s1_lines.append(stage1_gpu_cmd.strip())
+
+    s2_lines = [
+        "#!/usr/bin/env bash",
+        "set -euo pipefail",
+        *common_hdr,
+        "# kind=cpu",
+        "# gpu_gib=0",
+        f"# cpu={max(1, int(cpu_workers))}",
+        "# workers=$XP_CPU",
+        f"# est_s={max(1, int(est_s[1]))}",
+        f"# after={s1_name}",
+        f"# outputs={outs_s2}",
+    ]
+    if needs_csv:
+        s2_lines.append(f"# needs={needs_csv}")
+    s2_lines.extend([
+        'export CUDA_VISIBLE_DEVICES="" HIP_VISIBLE_DEVICES=""',
+        "export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1",
+        stage2_cpu_cmd.strip(),
+    ])
+    return [
+        {"name": s1_name, "script": "\n".join(s1_lines) + "\n"},
+        {"name": s2_name, "script": "\n".join(s2_lines) + "\n"},
     ]
