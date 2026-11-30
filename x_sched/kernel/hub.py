@@ -1074,21 +1074,33 @@ class Hub(PortableHub):
         if not t or not t.family or t.family in self.fam_hold:
             return
         imp = (a.reason or '').startswith('IMPORT_ERR')
+        dur = (a.finished_ts or now) - a.started_ts if a.started_ts else 1e9
+        quick = (not imp and 'HOST_OOM' not in (a.reason or '')
+                 and 0 <= dur < float(self.cfg.get('quick_fail_s', 120)))
         reason = (a.reason or '')[:120] if imp else re.sub(r'\d+', '#', a.reason or '')[:80]
         k = (t.family, reason)
-        # 11-20 用户批准：缺模块（IMPORT_ERR，agent 从日志末尾认出）重试不会好——同族 24 h 内第 import_breaker_n（默认 2）次就熔断并叫醒所属线
-        win, need = (86400, int(self.cfg.get('import_breaker_n', 2))) if imp else (3600, int(self.cfg.get('breaker_n', 20)))
+        if imp:
+            win, need = 86400, int(self.cfg.get('import_breaker_n', 2))
+        elif quick:
+            win, need = 3600, min(int(self.cfg.get('breaker_n', 20)), int(self.cfg.get('quick_breaker_n', 3)))
+        else:
+            win, need = 3600, int(self.cfg.get('breaker_n', 20))
         ts = [x for x in self.fam_fail.get(k, []) if now - x < win] + [now]
         self.fam_fail[k] = ts
         if len(ts) < need:
             return
+        kind_kw = {'kind': 'import'} if imp else ({'kind': 'quick'} if quick else {})
         self.fam_hold[t.family] = dict(since=now, reason=reason, n=len(ts), line=t.line, card=t.hdr.get('card', ''), example=a.id,
-                                       **({'kind': 'import'} if imp else {}))
+                                       **kind_kw)
         self.save_hold()
-        self.log('FAMILY_BREAKER', family=t.family, reason=reason, n=len(ts), line=t.line, card=t.hdr.get('card', ''))
+        self.log('FAMILY_BREAKER', family=t.family, reason=reason, n=len(ts), line=t.line, card=t.hdr.get('card', ''),
+                 kind=kind_kw.get('kind', 'repeat'))
         if imp:
             self.alert(f"作业族 {t.family}（{t.line}，卡 {t.hdr.get('card', '') or '?'}）连续 {len(ts)} 次缺模块失败：{reason.split(': ', 1)[-1]}（例 {a.id}）。"
                        f"多半是 # code= 代码快照漏了目录或 env 缺包，重试不会好；整族已暂停。修好后 xpool.py family resume {t.family}", 'all')
+        elif quick:
+            self.alert(f"作业族 {t.family}（{t.line}，卡 {t.hdr.get('card', '') or '?'}）连续 {len(ts)} 次秒退（<120s，原因 {reason}，例 {a.id}），"
+                       f"整族已自动熔断止血。请核查 CLI 参数/路径/环境后执行 xctl family resume {t.family}", 'all')
 
     def family_autoresume(self, t, a, now):
         """11-21 用户批准：熔断期间同族有作业成功（rc=0，结束时间晚于熔断时刻）= 失败是暂时的，自动解除。
@@ -1603,9 +1615,29 @@ class Hub(PortableHub):
         t.hdr.setdefault('gpu_oom', []).append(dict(host=a.host, slot=a.slot, card=card, old=old, new=new, peak=peak, ts=round(now)))
         t.state = 'pending'
         self.db.put_task(t)
+        sib_bumped = 0
+        if t.family:
+            for sib in self.tasks.values():
+                if (sib.id != t.id and sib.state == 'pending' and sib.family == t.family
+                        and sib.line == t.line and 0 < sib.req.vram < new):
+                    sib_excl = set((sib.hdr or {}).get('excluded') or ())
+                    sib_elig = [
+                        float(x.vram) for x in self.slots.values()
+                        if x.index is not None and x.vram > 0
+                        and (sib.pools is None or x.pool in sib.pools)
+                        and x.host not in sib_excl
+                    ]
+                    if sib_elig and max(sib_elig) >= new:
+                        sib_old = float(sib.req.vram)
+                        sib.req = dataclasses.replace(sib.req, vram=new)
+                        sib.hdr['gpu_oom_sibling_from'] = dict(task=t.id, old=sib_old, new=new, ts=round(now))
+                        self.db.put_task(sib)
+                        sib_bumped += 1
         self.dirty = True
-        self.log('GPU_OOM_ESCALATE', task=t.id, host=a.host, slot=a.slot, card=card, old=old, new=new, n=n + 1, line=a.reason[:120])
-        self.alert(f"[{t.line}] {t.id} 在 {a.slot}（{card:g} GiB 卡）显存不足，已自动把预约 {old:g}→{new:g} GiB 重排"
+        self.log('GPU_OOM_ESCALATE', task=t.id, host=a.host, slot=a.slot, card=card, old=old, new=new,
+                 n=n + 1, sib_bumped=sib_bumped, line=a.reason[:120])
+        sib_note = f"，并联动上调同族 {sib_bumped} 个待跑分片" if sib_bumped else ""
+        self.alert(f"[{t.line}] {t.id} 在 {a.slot}（{card:g} GiB 卡）显存不足，已自动把预约 {old:g}→{new:g} GiB 重排{sib_note}"
                    f"（第 {n + 1}/{GPU_OOM_MAX} 次，不耗重试）：{a.reason[9:90]}", self.cfg.get('control_host', 'hub'))
         return True
 
@@ -1627,7 +1659,7 @@ class Hub(PortableHub):
         self.log('exit', attempt=a.id, host=a.host, rc=rc, state=a.state, reason=a.reason)
         stage_fail = self.colab_stage_result(t, a, now)
         self.colab_auto_failed(t, a, now)
-        if a.state == 'failed' and not self.oom_free(a) and not a.reason.startswith('GPU_OOM'):   # 显存不足由 gpu_oom_escalate 处理，不算族熔断
+        if a.state == 'failed' and not stage_fail and not self.oom_free(a) and not a.reason.startswith('GPU_OOM'):   # 显存不足由 gpu_oom_escalate 处理，不算族熔断
             self.family_breaker(t, a, now)
         elif a.state == 'done':
             self.family_autoresume(t, a, now)

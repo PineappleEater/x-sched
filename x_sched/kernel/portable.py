@@ -394,22 +394,32 @@ class PortableHub:
                     t.hdr['drive_archive'] = dict(state='archived', path=path, sha=res.get('sha'), ts=round(now))
                     self.db.put_task(t)
             else:
-                n = self.port_cool.get(('fail', aid, dst), 0) + 1
-                self.port_cool[('fail', aid, dst)] = n
-                self.port_cool[(aid, dst)] = now + min(RETRY_S * n, 6 * 3600)
-                self.port_err[(aid, dst)] = (res.get('err') or '')[:160]
-                self.log('relay_failed', artifact=aid, src=job.get('src'), dst=dst, purpose=job.get('purpose'), err=(res.get('err') or '')[:300], n=n)
-                if t is not None and job.get('purpose') == 'sync':
-                    t.hdr['sync'] = dict(state='sync_failed', pool=dst, err=(res.get('err') or '')[:200], n=n, ts=round(now))
-                    self.db.put_task(t)
-                elif t is not None and job.get('purpose') == 'partial_sync':
-                    t.hdr['partial_sync'] = dict(state='salvage_failed', pool=dst, err=(res.get('err') or '')[:200], n=n, ts=round(now))
-                    self.db.put_task(t)
-                elif t is not None and job.get('purpose') == 'drive_archive':
-                    t.hdr['drive_archive'] = dict(state='archive_failed', err=(res.get('err') or '')[:200], n=n, ts=round(now))
-                    self.db.put_task(t)
-                if n == 3:
-                    self.alert(f"中转 {aid} {job.get('src')}→{dst} 连续 3 次失败：{(res.get('err') or '')[:160]}", self.cfg.get('control_host', 'hub'))
+                err_s = res.get('err') or ''
+                if job.get('purpose') in ('sync', 'partial_sync') and 'add-only' in err_s:
+                    self.log('relay_preserved_existing', artifact=aid, src=job.get('src'), dst=dst,
+                             purpose=job.get('purpose'), err=err_s[:240])
+                    if t is not None:
+                        hdr_k = 'sync' if job.get('purpose') == 'sync' else 'partial_sync'
+                        st_v = 'synced_preserved_existing' if hdr_k == 'sync' else 'salvaged_preserved_existing'
+                        t.hdr[hdr_k] = dict(state=st_v, pool=dst, src=job.get('src'), err=err_s[:200], ts=round(now))
+                        self.db.put_task(t)
+                else:
+                    n = self.port_cool.get(('fail', aid, dst), 0) + 1
+                    self.port_cool[('fail', aid, dst)] = n
+                    self.port_cool[(aid, dst)] = now + min(RETRY_S * n, 6 * 3600)
+                    self.port_err[(aid, dst)] = err_s[:160]
+                    self.log('relay_failed', artifact=aid, src=job.get('src'), dst=dst, purpose=job.get('purpose'), err=err_s[:300], n=n)
+                    if t is not None and job.get('purpose') == 'sync':
+                        t.hdr['sync'] = dict(state='sync_failed', pool=dst, err=err_s[:200], n=n, ts=round(now))
+                        self.db.put_task(t)
+                    elif t is not None and job.get('purpose') == 'partial_sync':
+                        t.hdr['partial_sync'] = dict(state='salvage_failed', pool=dst, err=err_s[:200], n=n, ts=round(now))
+                        self.db.put_task(t)
+                    elif t is not None and job.get('purpose') == 'drive_archive':
+                        t.hdr['drive_archive'] = dict(state='archive_failed', err=err_s[:200], n=n, ts=round(now))
+                        self.db.put_task(t)
+                    if n == 3:
+                        self.alert(f"中转 {aid} {job.get('src')}→{dst} 连续 3 次失败：{err_s[:160]}", self.cfg.get('control_host', 'hub'))
         self.dirty = True
 
     def queue_drive_archive(self, t, art, pool, now):

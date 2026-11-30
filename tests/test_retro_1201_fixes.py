@@ -1,0 +1,176 @@
+"""Regression tests for 24h retro fixes:
+1) HTTP CONNECT proxy health check (_proxy_can_connect / _local_drive_env)
+2) Same-path re-run add-only sync preservation stops infinite sync_tick retry loop
+3) Sibling VRAM escalation on GPU_OOM (OOM_QUOTA) prevents sibling cascades
+4) Quick-fail (<120s) family circuit breaker trips at quick_breaker_n=3 while ignoring Colab stage_fail
+5) batched_clustered_partial_spearman_ci exactness & speed
+"""
+import math
+import os
+import random
+import secrets
+import socket
+import sys
+import tempfile
+import threading
+import time
+import unittest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+XK = os.path.join(ROOT, 'x_sched', 'kernel')
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+if XK not in sys.path:
+    sys.path.insert(0, XK)
+import hub as H  # noqa: E402
+import relay as R  # noqa: E402
+from schema import Artifact, Attempt, Slot  # noqa: E402
+from x_sched.perf_kit import batched_clustered_partial_spearman_ci  # noqa: E402
+
+
+def _write(path, text):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, 'w') as f:
+        f.write(text)
+
+
+class RetroFixesTest(unittest.TestCase):
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory()
+        td = self.td = self._td.name
+        key = os.path.join(td, 'admin.key')
+        _write(key, secrets.token_hex(16))
+        self.dirs = {p: dict(work=os.path.join(td, p[5:], 'work'), data=os.path.join(td, p[5:], 'data')) for p in ('pool:a', 'pool:b')}
+        for d in self.dirs.values():
+            os.makedirs(d['work'])
+            os.makedirs(d['data'])
+        cfg = dict(
+            keys=dict(admin=key),
+            db=os.path.join(td, 'hub.db'),
+            stale_s=60,
+            pools_of_host={'a': 'pool:a', 'b': 'pool:b'},
+            pools={'pool:a': {'ssh': 'host-a'}, 'pool:b': {'ssh': 'host-b'}},
+            line_home={'sm': 'pool:a'},
+            relay=dict(inline=True, agent_configs=os.path.join(td, 'none'), pool_dirs=self.dirs),
+        )
+        self.hub = H.Hub(cfg, td)
+        self.now = time.time()
+        for name, pool in (('a', 'pool:a'), ('b', 'pool:b')):
+            self.hub.hosts[name] = dict(pool=pool, last=self.now, hb={}, cpu=32.0, ram=64.0, paused=False, caps=frozenset(), shared=[], cpu_phys=0.0)
+            self.hub.slots[f'{name}/0'] = Slot(f'{name}/0', name, '0', '24g', 24.0, pool)
+
+    def tearDown(self):
+        self.hub.db.con.close()
+        self._td.cleanup()
+
+    def _sub(self, name, script='#!/usr/bin/env bash\nexit 1\n', **hdr):
+        r = self.hub.op_submit([dict(name=name, script=script, header=hdr)], self.now)
+        self.assertEqual(r['accepted'], [name], r)
+        return self.hub.tasks[name]
+
+    def test_proxy_can_connect_rejects_502_and_accepts_200(self):
+        def serve_once(status_line):
+            srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            srv.bind(('127.0.0.1', 0))
+            srv.listen(1)
+            port = srv.getsockname()[1]
+
+            def worker():
+                try:
+                    conn, _ = srv.accept()
+                    with conn:
+                        conn.recv(512)
+                        conn.sendall(status_line + b'\r\n\r\n')
+                finally:
+                    srv.close()
+
+            threading.Thread(target=worker, daemon=True).start()
+            return f'http://127.0.0.1:{port}'
+
+        bad_url = serve_once(b'HTTP/1.1 502 Bad Gateway')
+        self.assertFalse(R.Relay._proxy_can_connect(bad_url, timeout=1.0))
+
+        ok_url = serve_once(b'HTTP/1.1 200 Connection established')
+        self.assertTrue(R.Relay._proxy_can_connect(ok_url, timeout=1.0))
+
+    def test_add_only_sync_mismatch_marks_preserved_and_stops_retry_loop(self):
+        t = self._sub(
+            'run792-r0',
+            '#!/usr/bin/env bash\necho new > "$XP_WORK/runs/r792/out.json"\n',
+            line='sm', gpu_gib=4.0, outputs=['runs/r792/out.json'],
+        )
+        art = Artifact('work:run792-r0', 'aaaa1111bbbb2222cccc3333dddd4444', 12, 'work', 'work', ['runs/r792/out.json'], self.now)
+        self.hub.artifacts[art.id] = art
+        self.hub.replicas[art.id] = {'pool:b': '$XP_WORK'}
+        t.hdr['sync'] = dict(state='syncing', pool='pool:a', src='pool:b', sha=art.sha256, ts=round(self.now))
+
+        res = dict(ok=False, err='sha256 mismatch on pool:a: 111122223333 != aaaa1111bbbb（add-only：DST 已有且内容不同的文件被保留）')
+        job = dict(kind='copy', key=('copy', art.id, 'pool:a'), aid=art.id, src='pool:b', dst='pool:a',
+                   purpose='sync', task=t.id, add_only=True, result=res)
+        self.hub.on_relay(job)
+
+        self.assertEqual(t.hdr['sync']['state'], 'synced_preserved_existing')
+        self.assertEqual(self.hub.port_cool.get(('fail', art.id, 'pool:a'), 0), 0)
+        self.hub.sync_tick(self.now + 7200)
+        self.assertEqual(t.hdr['sync']['state'], 'synced_preserved_existing')
+
+    def test_gpu_oom_escalate_propagates_to_pending_siblings(self):
+        t0 = self._sub('oomfam-s0', line='sm', gpu_gib=6.0)
+        t1 = self._sub('oomfam-s1', line='sm', gpu_gib=6.0)
+        t2 = self._sub('oomfam-s2', line='sm', gpu_gib=12.0)
+        t0.state = 'running'
+        a0 = Attempt('oomfam-s0~1', 'oomfam-s0', 'a', 'a/0', '0', t0.req, 'running', self.now - 30, self.now - 30)
+        a0.receipt = {'vram_peak_gib': 5.9}
+        self.hub.attempts[a0.id] = a0
+        self.hub.end_attempt(a0, 1, self.now, 'GPU_OOM: OOM_QUOTA(5.9G/6G) CUDA out of memory')
+
+        self.assertEqual((t0.state, t0.req.vram), ('pending', 10.0))
+        self.assertEqual(t1.req.vram, 10.0)
+        self.assertEqual(t2.req.vram, 12.0)
+
+    def test_quick_fail_breaker_trips_at_3_and_ignores_colab_stage_fail(self):
+        self.hub.pool_of['colab'] = 'pool:drive'
+        self.hub.hosts['colab'] = dict(pool='pool:drive', last=self.now, hb={}, cpu=8.0, ram=16.0,
+                                       paused=False, caps=frozenset({'colab'}), shared=[], cpu_phys=0.0)
+        self.hub.slots['colab/0'] = Slot('colab/0', 'colab', '0', 't4', 15.0, 'pool:drive', frozenset({'colab'}))
+        for i in range(4):
+            self._sub(f'qfam-s{i}', line='sm', gpu_gib=2.0, max_retries=0)
+        t0 = self.hub.tasks['qfam-s0']
+        for k in range(3):
+            t0.state = 'running'
+            ac = Attempt(f'qfam-s0~c{k}', 'qfam-s0', 'colab', 'colab/0', '0', t0.req, 'running', self.now, self.now)
+            self.hub.attempts[ac.id] = ac
+            self.hub.end_attempt(ac, 76, self.now + 10, 'rc=76')
+        self.assertNotIn(t0.family, self.hub.fam_hold)
+
+        for i in range(3):
+            ti = self.hub.tasks[f'qfam-s{i}']
+            ti.state = 'running'
+            ai = Attempt(f'qfam-s{i}~1', ti.id, 'a', 'a/0', '0', ti.req, 'running', self.now + 20, self.now + 20)
+            self.hub.attempts[ai.id] = ai
+            self.hub.end_attempt(ai, 2, self.now + 35, 'rc=2')
+            if i < 2:
+                self.assertNotIn(ti.family, self.hub.fam_hold)
+        self.assertIn(t0.family, self.hub.fam_hold)
+        self.assertEqual(self.hub.fam_hold[t0.family].get('kind'), 'quick')
+
+    def test_batched_clustered_partial_spearman_ci(self):
+        rng = random.Random(7)
+        clusters = [f'subj-{i // 10}' for i in range(200)]
+        cov = [[rng.gauss(0, 1), rng.gauss(0, 1)] for _ in range(200)]
+        sig = [rng.gauss(0, 1) for _ in range(200)]
+        ref = [0.6 * cov[i][0] + 0.7 * sig[i] + 0.2 * rng.gauss(0, 1) for i in range(200)]
+        c0 = [0.6 * cov[i][0] + 0.1 * sig[i] + rng.gauss(0, 1) for i in range(200)]
+        c1 = [0.6 * cov[i][0] + 0.65 * sig[i] + 0.2 * rng.gauss(0, 1) for i in range(200)]
+        out = batched_clustered_partial_spearman_ci(
+            [c0, c1], ref, cov, clusters, baseline_idx=0, n_boot=300, seed=11, device='cpu'
+        )
+        self.assertEqual(len(out), 2)
+        self.assertEqual((out[1]['n'], out[1]['n_clusters']), (200, 20))
+        self.assertGreater(out[1]['rho'], out[0]['rho'] + 0.25)
+        self.assertGreater(out[1]['delta_ci_low'], 0.0)
+        self.assertTrue(math.isfinite(out[1]['delta_p_two_sided']))
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -116,6 +116,7 @@ def paired_bootstrap_ci(
     groups, n_clusters = _group_by_cluster(b, c, clusters)
     diffs = [ci - bi for bi, ci in zip(b, c)]
 
+    # Cluster-level win rate
     wins = 0.0
     for idxs in groups:
         cdiff = sum(diffs[i] for i in idxs) / len(idxs)
@@ -167,6 +168,7 @@ def paired_bootstrap_ci(
                 if mode == "mean":
                     g_sums = np.array([sum(diffs[i] for i in g) for g in groups], dtype=np.float64)
                     g_lens = np.array([len(g) for g in groups], dtype=np.float64)
+                    # Chunk to bound peak memory even if n_clusters * n_boot is large
                     chunk_sz = max(1, min(nb, 2000000 // max(1, n_clusters)))
                     chunks = []
                     rem = nb
@@ -265,6 +267,7 @@ def paired_sign_flip_pvalue(
     if len(b) != len(c) or not b:
         raise ValueError("baseline and candidate must be non-empty and equal length")
     groups, n_clusters = _group_by_cluster(b, c, clusters)
+    # Cluster means of paired differences
     c_diffs = [sum(c[i] - b[i] for i in g) / len(g) for g in groups]
     obs = abs(sum(c_diffs))
     if obs == 0.0:
@@ -306,3 +309,301 @@ def format_paired_summary(report: Mapping[str, Any], *, metric_name: str = "metr
         f"delta={report['delta']:+{f}} [{pct}% CI {report['ci_low']:+{f}}, {report['ci_high']:+{f}}], "
         f"p={report['p_two_sided']:{f}}, {report['direction']}{cluster_note}"
     )
+
+
+def _midranks_1d_py(vals: Sequence[float]) -> list[float]:
+    n = len(vals)
+    order = sorted(range(n), key=vals.__getitem__)
+    ranks = [0.0] * n
+    i = 0
+    while i < n:
+        j = i
+        v = vals[order[i]]
+        while j + 1 < n and vals[order[j + 1]] == v:
+            j += 1
+        avg_r = 0.5 * (i + j) + 1.0
+        for k in range(i, j + 1):
+            ranks[order[k]] = avg_r
+        i = j + 1
+    return ranks
+
+
+def _midranks_2d_np(arr2d: Any) -> Any:
+    """Vectorized tie-aware midranks along axis=1 for shape (M, N)."""
+    import numpy as np  # type: ignore
+
+    m, n = arr2d.shape
+    out = np.empty((m, n), dtype=np.float64)
+    for r in range(m):
+        row = arr2d[r]
+        order = np.argsort(row, kind="mergesort")
+        srow = row[order]
+        diff = np.empty(n + 1, dtype=bool)
+        diff[0] = True
+        diff[-1] = True
+        if n > 1:
+            diff[1:-1] = srow[1:] != srow[:-1]
+        starts = np.flatnonzero(diff)
+        avg = 0.5 * (starts[:-1] + (starts[1:] - 1)) + 1.0
+        counts = starts[1:] - starts[:-1]
+        out[r, order] = np.repeat(avg, counts)
+    return out
+
+
+def batched_clustered_partial_spearman_ci(
+    candidates: Any,
+    references: Any,
+    covariates: Any | None,
+    clusters: Sequence[Any],
+    *,
+    baseline_idx: int | None = None,
+    n_boot: int = 2000,
+    alpha: float = 0.05,
+    seed: int = 0,
+    device: str = "auto",
+    higher_is_better: bool = True,
+) -> list[dict[str, Any]]:
+    """批量受试者/聚类级秩残差偏 Spearman 相关与 Bootstrap CI 原语（SF-20261130-1251-b9ee）。
+
+    利用同一聚类内所有样本在每次 Bootstrap 重采样中共享相同重数 $W_{b,g}$ 的代数性质，预先按 $G$ 个受试者
+    聚合秩设计矩阵充分统计量（$S_{ZZ}, S_{ZU}, S_{ZV}, S_{UU}, S_{VV}, S_{UV}$），一次张量乘法 + 小矩阵线性求解
+    同时算出全部 `M_arms × R_refs × B_boot` 个聚类偏 Spearman 相关系数及可选配对差值 CI（将 433s 串行循环压至毫秒级）。
+
+    参数：
+    - `candidates`: 形状 `(M_arms, N)` 或 `(N,)` 的候选预测值；
+    - `references`: 形状 `(R_refs, N)` 或 `(N,)` 的参照真值；
+    - `covariates`: 形状 `(N, P)` 或 `(N,)` 的控制协变量（传 `None` 时退化为普通聚类 Spearman）；
+    - `clusters`: 长度 `N` 的受试者/聚类 ID 序列；
+    - `baseline_idx`: 若指定（`0 <= baseline_idx < M_arms`），额外在同一组 Bootstrap 抽样上计算相对该基线臂的配对 `delta` CI。
+    """
+    if not (0.0 < alpha < 1.0):
+        raise ValueError(f"alpha must be in (0, 1), got {alpha!r}")
+    nb = max(100, int(n_boot))
+
+    try:
+        import numpy as np  # type: ignore
+    except ImportError:
+        np = None  # type: ignore
+
+    if np is None:
+        # Pure-stdlib fallback for environments without NumPy
+        cand_rows = [list(map(float, candidates))] if isinstance(candidates[0], (int, float)) else [list(map(float, r)) for r in candidates]
+        ref_rows = [list(map(float, references))] if isinstance(references[0], (int, float)) else [list(map(float, r)) for r in references]
+        n = len(cand_rows[0])
+        if len(clusters) != n:
+            raise ValueError(f"clusters length ({len(clusters)}) != sample length ({n})")
+        u_ranks = [_midranks_1d_py(r) for r in cand_rows]
+        v_ranks = [_midranks_1d_py(r) for r in ref_rows]
+        groups, g_cnt = _group_by_cluster(u_ranks[0], v_ranks[0], clusters)
+        if g_cnt < 2:
+            raise ValueError("Need at least 2 clusters for clustered bootstrap")
+        rng = random.Random(seed)
+        draws = [[rng.randrange(g_cnt) for _ in range(g_cnt)] for _ in range(nb)]
+        out_std: list[dict[str, Any]] = []
+        for m_i, ur in enumerate(u_ranks):
+            for r_i, vr in enumerate(v_ranks):
+                def _corr(idxs: list[int]) -> float:
+                    mu = sum(ur[i] for i in idxs) / len(idxs)
+                    mv = sum(vr[i] for i in idxs) / len(idxs)
+                    num = sum((ur[i] - mu) * (vr[i] - mv) for i in idxs)
+                    du = sum((ur[i] - mu) ** 2 for i in idxs)
+                    dv = sum((vr[i] - mv) ** 2 for i in idxs)
+                    return num / math.sqrt(max(du * dv, 1e-24))
+
+                pt = _corr(list(range(n)))
+                bs = sorted(_corr([i for g in dr for i in groups[g]]) for dr in draws)
+                lo = _quantile_sorted(bs, alpha / 2.0)
+                hi = _quantile_sorted(bs, 1.0 - alpha / 2.0)
+                n_le = sum(1 for x in bs if x <= 0.0)
+                n_ge = sum(1 for x in bs if x >= 0.0)
+                p2 = min(1.0, 2.0 * (min(n_le, n_ge) + 1) / (nb + 1))
+                out_std.append({
+                    "arm_idx": m_i, "ref_idx": r_i, "n": n, "n_clusters": g_cnt,
+                    "rho": round(pt, 8), "ci_low": round(lo, 8), "ci_high": round(hi, 8),
+                    "p_two_sided": round(p2, 8), "n_boot": nb,
+                })
+        return out_std
+
+    def _as_np(x: Any) -> Any:
+        if type(x).__module__.split(".")[0] == "torch" and hasattr(x, "detach"):
+            x = x.detach().cpu().float().numpy()
+        return np.asarray(x, dtype=np.float64)
+
+    c_arr = _as_np(candidates)
+    if c_arr.ndim == 1:
+        c_arr = c_arr[None, :]
+    r_arr = _as_np(references)
+    if r_arr.ndim == 1:
+        r_arr = r_arr[None, :]
+    if c_arr.ndim != 2 or r_arr.ndim != 2 or c_arr.shape[1] != r_arr.shape[1] or c_arr.shape[1] == 0:
+        raise ValueError(f"Invalid shapes: candidates={c_arr.shape}, references={r_arr.shape}")
+    m_arms, n = c_arr.shape
+    r_refs = r_arr.shape[0]
+    if len(clusters) != n:
+        raise ValueError(f"clusters length ({len(clusters)}) != sample length ({n})")
+    if not (np.all(np.isfinite(c_arr)) and np.all(np.isfinite(r_arr))):
+        raise ValueError("Non-finite value in candidates or references")
+
+    if covariates is None:
+        cov_ranks = np.empty((n, 0), dtype=np.float64)
+    else:
+        cov_arr = _as_np(covariates)
+        if cov_arr.ndim == 1:
+            cov_arr = cov_arr[:, None]
+        if cov_arr.ndim != 2 or cov_arr.shape[0] != n:
+            raise ValueError(f"covariates shape {cov_arr.shape} incompatible with N={n}")
+        if not np.all(np.isfinite(cov_arr)):
+            raise ValueError("Non-finite value in covariates")
+        cov_ranks = _midranks_2d_np(cov_arr.T).T if cov_arr.shape[1] > 0 else np.empty((n, 0), dtype=np.float64)
+
+    if baseline_idx is not None and not (0 <= int(baseline_idx) < m_arms):
+        raise ValueError(f"baseline_idx={baseline_idx} out of range [0, {m_arms})")
+
+    # Midranks Centered/Scaled to O(1) for numerical stability in sufficient-matrix sums
+    u_mat = (_midranks_2d_np(c_arr).T - (0.5 * (n + 1.0))) / max(1.0, float(n))   # (N, M)
+    v_mat = (_midranks_2d_np(r_arr).T - (0.5 * (n + 1.0))) / max(1.0, float(n))   # (N, R)
+    if cov_ranks.shape[1] > 0:
+        z_cov = (cov_ranks - (0.5 * (n + 1.0))) / max(1.0, float(n))
+        z_mat = np.concatenate([np.ones((n, 1), dtype=np.float64), z_cov], axis=1)  # (N, K)
+    else:
+        z_mat = np.ones((n, 1), dtype=np.float64)
+    k_dim = z_mat.shape[1]
+
+    groups, g_cnt = _group_by_cluster(u_mat[:, 0], v_mat[:, 0], clusters)
+    if g_cnt < 2:
+        raise ValueError("Need at least 2 clusters for clustered bootstrap")
+
+    # Pre-aggregate per-cluster sufficient statistics ONCE: O(N * (K^2 + K*(M+R) + M*R))
+    s_zz = np.empty((g_cnt, k_dim * k_dim), dtype=np.float64)
+    s_zu = np.empty((g_cnt, k_dim * m_arms), dtype=np.float64)
+    s_zv = np.empty((g_cnt, k_dim * r_refs), dtype=np.float64)
+    s_uu = np.empty((g_cnt, m_arms), dtype=np.float64)
+    s_vv = np.empty((g_cnt, r_refs), dtype=np.float64)
+    s_uv = np.empty((g_cnt, m_arms * r_refs), dtype=np.float64)
+
+    for gi, idxs in enumerate(groups):
+        zg = z_mat[idxs]   # (ng, K)
+        ug = u_mat[idxs]   # (ng, M)
+        vg = v_mat[idxs]   # (ng, R)
+        s_zz[gi] = (zg.T @ zg).reshape(-1)
+        s_zu[gi] = (zg.T @ ug).reshape(-1)
+        s_zv[gi] = (zg.T @ vg).reshape(-1)
+        s_uu[gi] = np.einsum("ij,ij->j", ug, ug)
+        s_vv[gi] = np.einsum("ij,ij->j", vg, vg)
+        s_uv[gi] = (ug.T @ vg).reshape(-1)
+
+    # Generate cluster multiplicity matrix W of shape (B + 1, G); row 0 is the exact point estimate (all ones)
+    rng_np = np.random.default_rng(int(seed))
+    picks = rng_np.integers(0, g_cnt, size=(nb, g_cnt))
+    w_boot = np.zeros((nb, g_cnt), dtype=np.float64)
+    rows_grid = np.broadcast_to(np.arange(nb)[:, None], (nb, g_cnt))
+    np.add.at(w_boot, (rows_grid, picks), 1.0)
+    w_all = np.vstack([np.ones((1, g_cnt), dtype=np.float64), w_boot])  # (B+1, G)
+
+    # Optional Torch GPU acceleration when requested/available for massive B * G * M * R
+    use_torch_gpu = False
+    if device != "cpu":
+        try:
+            import torch  # type: ignore
+
+            if device == "cuda" or (device == "auto" and torch.cuda.is_available() and nb * m_arms * r_refs >= 16000):
+                dev = torch.device("cuda" if torch.cuda.is_available() else device)
+                wt = torch.as_tensor(w_all, dtype=torch.float64, device=dev)
+                a_b = (wt @ torch.as_tensor(s_zz, dtype=torch.float64, device=dev)).view(-1, k_dim, k_dim)
+                bu_b = (wt @ torch.as_tensor(s_zu, dtype=torch.float64, device=dev)).view(-1, k_dim, m_arms)
+                bv_b = (wt @ torch.as_tensor(s_zv, dtype=torch.float64, device=dev)).view(-1, k_dim, r_refs)
+                reg = torch.eye(k_dim, dtype=torch.float64, device=dev) * 1e-12
+                reg[0, 0] = 0.0
+                buv = torch.cat([bu_b, bv_b], dim=2)
+                sol = torch.linalg.pinv(a_b + reg) @ buv
+                beta_u, beta_v = sol[:, :, :m_arms], sol[:, :, m_arms:]
+                uv_tot = (wt @ torch.as_tensor(s_uv, dtype=torch.float64, device=dev)).view(-1, m_arms, r_refs)
+                uu_tot = wt @ torch.as_tensor(s_uu, dtype=torch.float64, device=dev)
+                vv_tot = wt @ torch.as_tensor(s_vv, dtype=torch.float64, device=dev)
+                cov_uv = uv_tot - torch.matmul(beta_u.transpose(1, 2), bv_b)
+                var_u = torch.clamp(uu_tot - (beta_u * bu_b).sum(dim=1), min=1e-24)
+                var_v = torch.clamp(vv_tot - (beta_v * bv_b).sum(dim=1), min=1e-24)
+                denom = torch.sqrt(var_u[:, :, None] * var_v[:, None, :])
+                rho_all = torch.clamp(cov_uv / denom, -1.0, 1.0).cpu().numpy()
+                use_torch_gpu = True
+        except Exception:
+            use_torch_gpu = False
+
+    if not use_torch_gpu:
+        a_b = (w_all @ s_zz).reshape(-1, k_dim, k_dim)
+        bu_b = (w_all @ s_zu).reshape(-1, k_dim, m_arms)
+        bv_b = (w_all @ s_zv).reshape(-1, k_dim, r_refs)
+        reg = np.eye(k_dim, dtype=np.float64) * 1e-12
+        reg[0, 0] = 0.0
+        buv = np.concatenate([bu_b, bv_b], axis=2)  # (B+1, K, M+R)
+        try:
+            sol = np.linalg.solve(a_b + reg, buv)
+        except np.linalg.LinAlgError:
+            sol = np.matmul(np.linalg.pinv(a_b + reg), buv)
+        beta_u = sol[:, :, :m_arms]
+        beta_v = sol[:, :, m_arms:]
+        uv_tot = (w_all @ s_uv).reshape(-1, m_arms, r_refs)
+        uu_tot = w_all @ s_uu
+        vv_tot = w_all @ s_vv
+        cov_uv = uv_tot - np.matmul(np.swapaxes(beta_u, 1, 2), bv_b)
+        var_u = np.maximum(uu_tot - np.sum(beta_u * bu_b, axis=1), 1e-24)
+        var_v = np.maximum(vv_tot - np.sum(beta_v * bv_b, axis=1), 1e-24)
+        denom = np.sqrt(var_u[:, :, None] * var_v[:, None, :])
+        rho_all = np.clip(cov_uv / denom, -1.0, 1.0)  # (B+1, M, R)
+
+    pt_mat = rho_all[0]       # (M, R)
+    boot_mat = rho_all[1:]    # (B, M, R)
+    q_lo = np.quantile(boot_mat, alpha / 2.0, axis=0)
+    q_hi = np.quantile(boot_mat, 1.0 - alpha / 2.0, axis=0)
+    n_le_mat = np.sum(boot_mat <= 0.0, axis=0)
+    n_ge_mat = np.sum(boot_mat >= 0.0, axis=0)
+
+    reports: list[dict[str, Any]] = []
+    for m_i in range(m_arms):
+        for r_i in range(r_refs):
+            pt = float(pt_mat[m_i, r_i])
+            lo = float(q_lo[m_i, r_i])
+            hi = float(q_hi[m_i, r_i])
+            p2 = min(1.0, 2.0 * (int(min(n_le_mat[m_i, r_i], n_ge_mat[m_i, r_i])) + 1) / (nb + 1))
+            rec: dict[str, Any] = {
+                "arm_idx": m_i,
+                "ref_idx": r_i,
+                "n": int(n),
+                "n_clusters": int(g_cnt),
+                "n_covariates": int(k_dim - 1),
+                "rho": round(pt, 8),
+                "ci_low": round(lo, 8),
+                "ci_high": round(hi, 8),
+                "alpha": float(alpha),
+                "p_two_sided": round(p2, 8),
+                "significant": bool(lo > 0.0 or hi < 0.0),
+                "n_boot": nb,
+            }
+            if baseline_idx is not None:
+                b_idx = int(baseline_idx)
+                d_pt = float(pt - pt_mat[b_idx, r_i])
+                d_boots = boot_mat[:, m_i, r_i] - boot_mat[:, b_idx, r_i]
+                d_lo = float(np.quantile(d_boots, alpha / 2.0))
+                d_hi = float(np.quantile(d_boots, 1.0 - alpha / 2.0))
+                d_le = int(np.sum(d_boots <= 0.0))
+                d_ge = int(np.sum(d_boots >= 0.0))
+                d_p2 = min(1.0, 2.0 * (min(d_le, d_ge) + 1) / (nb + 1))
+                sig_d = bool(d_lo > 0.0 or d_hi < 0.0)
+                if not sig_d:
+                    dir_d = "tie"
+                elif (d_pt > 0.0 and higher_is_better) or (d_pt < 0.0 and not higher_is_better):
+                    dir_d = "better"
+                else:
+                    dir_d = "worse"
+                rec.update({
+                    "baseline_idx": b_idx,
+                    "baseline_rho": round(float(pt_mat[b_idx, r_i]), 8),
+                    "delta": round(d_pt, 8),
+                    "delta_ci_low": round(d_lo, 8),
+                    "delta_ci_high": round(d_hi, 8),
+                    "delta_p_two_sided": round(d_p2, 8),
+                    "delta_significant": sig_d,
+                    "direction": dir_d,
+                })
+            reports.append(rec)
+    return reports

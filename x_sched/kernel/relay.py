@@ -532,6 +532,7 @@ class Relay:
         self.direct_default_bps = float(rc.get('direct_default_bps', 50e6))   # 直连/共享盘没配 bps 时求解器用的名义速率
         self.direct, self.direct_pairs, self.shared, self.route_errors = {}, {}, {}, []
         self.direct_bad = {}                                 # 路由 key -> (降级到期时刻, 原因)
+        self._proxy_cache = {}                               # proxy_url -> (ts, usable)
         self._load_routes(rc)
 
     # -------------------------------------------------------------- 直连 / 共享盘路由（11-20）
@@ -1021,6 +1022,48 @@ class Relay:
         except OSError:
             return False
 
+    @staticmethod
+    def _proxy_can_connect(proxy_url, host='www.googleapis.com', port=443, timeout=3.0):
+        from urllib.parse import urlparse
+        try:
+            u = urlparse(proxy_url if '://' in str(proxy_url) else 'http://' + str(proxy_url))
+            if not u.hostname or not u.port:
+                return False
+            with socket.create_connection((u.hostname, u.port), timeout=timeout) as s:
+                s.settimeout(timeout)
+                req = f'CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n\r\n'.encode('ascii')
+                s.sendall(req)
+                buf = b''
+                while b'\r\n' not in buf and len(buf) < 256:
+                    chunk = s.recv(128)
+                    if not chunk:
+                        break
+                    buf += chunk
+                line = buf.split(b'\r\n', 1)[0]
+                return line.startswith((b'HTTP/1.1 200', b'HTTP/1.0 200'))
+        except OSError:
+            return False
+
+    def _proxy_usable(self, proxy_url, ttl_s=60.0):
+        if not proxy_url or self.inline:
+            return False
+        now = self.clock()
+        cache = getattr(self, '_proxy_cache', None)
+        if cache is None:
+            cache = self._proxy_cache = {}
+        hit = cache.get(proxy_url)
+        if hit and now - hit[0] < ttl_s:
+            return hit[1]
+        ok = self._proxy_can_connect(proxy_url)
+        cache[proxy_url] = (now, ok)
+        return ok
+
+    def _local_drive_env(self):
+        env = {k: v for k, v in os.environ.items() if k.lower() not in ('http_proxy', 'https_proxy', 'all_proxy', 'no_proxy')}
+        if self.drive.get('proxy') and self._proxy_usable(self.drive['proxy']):
+            env.update(HTTPS_PROXY=self.drive['proxy'], HTTP_PROXY=self.drive['proxy'])
+        return env
+
     def _drive_token(self):
         """hub-host 上 Drive token（自动续期的那份）里取当前访问令牌与公开 client_id；剩余 <40 分钟先让 rclone 续一次。"""
         import configparser
@@ -1041,7 +1084,7 @@ class Relay:
         if exp - self.clock() < 2400:
             q = shlex.quote
             self.runner.run(self.runner.argv('', f"{q(self.drive['rclone'])} --config {q(self.drive['conf'])} about {q(self.drive['remote'] + ':')}"),
-                            timeout=120)
+                            timeout=120, env=self._local_drive_env())
             t, exp, cid = read()
         return t, exp, cid
 
@@ -1082,6 +1125,7 @@ class Relay:
         tmp = f"{self.drive['remote']}:{tdir}/{src.split(':')[-1]}-{dst.split(':')[-1]}-{os.urandom(6).hex()}.tar.{ext}"
         rcl = f"{q(self.drive['rclone'])} --config {q(self.drive['conf'])}"
         on = lambda c: ''.join(f'{k}={q(v)} ' for k, v in (c.get('env') or {}).items()) + f"{c.get('rclone', 'rclone')} --config {q(c['conf'])}"
+        ld_env = self._local_drive_env()
         t0, n = self.clock(), 0
         if self.drive_hub and scfg and not scfg.get('local') and self._eph_push(src):
             if tar_setup:
@@ -1095,27 +1139,27 @@ class Relay:
                 s_script = f'set -o pipefail\ncd {q(sb)} || exit 3\n{tar_setup}trap {q(tar_clean)} EXIT\n{tar_c} | {enc}\n'
                 rc, n, secs, err = self.runner.pipe(self.runner.argv(sa, 'bash -s'),
                                                     self.runner.argv('', f'{rcl} rcat {q(tmp)}'),
-                                                    self.hub_bps_cap(src, 'pool:drive'), self.timeout_s, src_input=s_script)
+                                                    self.hub_bps_cap(src, 'pool:drive'), self.timeout_s, src_input=s_script, env=ld_env)
             else:
                 rc, n, secs, err = self.runner.pipe(self.runner.argv(sa, f'cd {q(sb)} && {tar_c} | {enc}'),
                                                     self.runner.argv('', f'{rcl} rcat {q(tmp)}'),
-                                                    self.hub_bps_cap(src, 'pool:drive'), self.timeout_s)
+                                                    self.hub_bps_cap(src, 'pool:drive'), self.timeout_s, env=ld_env)
         try:
             if rc:
                 return rc, n, self.clock() - t0, f'upload to drive ({src}): {err[-300:]}'
             if not n:
-                r2, out2, _ = self.runner.run(self.runner.argv('', f'{rcl} lsf --format s {q(tmp)}'), timeout=120)
+                r2, out2, _ = self.runner.run(self.runner.argv('', f'{rcl} lsf --format s {q(tmp)}'), timeout=120, env=ld_env)
                 n = int(out2.strip().splitlines()[0]) if r2 == 0 and out2.strip().splitlines() and out2.strip().splitlines()[0].isdigit() else 0
             body = lambda r: f'set -o pipefail; {probe}mkdir -p {q(db)} && cd {q(db)} && {r} cat {q(tmp)} | {dec} | tar -xf -{keep}'
             if dcfg.get('local'):
-                rc2, out, err2 = self.runner.run(self.runner.argv('', 'bash -c ' + q(body(rcl))), timeout=self.timeout_s)
+                rc2, out, err2 = self.runner.run(self.runner.argv('', 'bash -c ' + q(body(rcl))), timeout=self.timeout_s, env=ld_env)
             else:
                 if not self._eph_push(dst):
                     return 1, n, self.clock() - t0, f'push drive token to {dst} failed'
                 rc2, out, err2 = self.runner.run(self.runner.argv(da, 'bash -c ' + q(body(on(dcfg)))), timeout=self.timeout_s)
             return rc2, n, self.clock() - t0, (f'drive -> {dst}: {err2[-300:]}' if rc2 else '')
         finally:
-            self.runner.run(self.runner.argv('', f'{rcl} deletefile {q(tmp)}'), timeout=120)
+            self.runner.run(self.runner.argv('', f'{rcl} deletefile {q(tmp)}'), timeout=120, env=ld_env)
 
     def _bypass(self, route, src, dst, sb, db, tar_c, enc, dec, probe, keep, tar_setup='', tar_clean=''):
         """旁路搬运（直连 pull/push 或共享盘本地管道）。返回 (rc, 字节, 秒, 错误, 是否改走中转)。"""
@@ -1287,9 +1331,7 @@ class Relay:
                 if rc:
                     return dict(ok=False, err=f'rclone work on {dst}: {err[-300:]}')
             else:
-                env = {k: v for k, v in os.environ.items() if k.lower() not in ('http_proxy', 'https_proxy', 'all_proxy', 'no_proxy')}
-                if self.drive.get('proxy') and self._proxy_alive(self.drive['proxy']):
-                    env.update(HTTPS_PROXY=self.drive['proxy'], HTTP_PROXY=self.drive['proxy'])
+                env = self._local_drive_env()
                 d_cmd = f'set -o pipefail; mkdir -p {q(base_dir)} && {dec} tar -xf - -C {q(base_dir)}'
                 rc, n, secs, err = self.runner.pipe([self.drive['rclone'], '--config', self.drive['conf'], 'cat', remote],
                                                     self.runner.argv(da, 'bash -c ' + q(d_cmd)), self.link_bps_cap('pool:drive', dst),
@@ -1320,9 +1362,7 @@ class Relay:
         else:
             if not packed:
                 return dict(ok=False, err=f'Drive 目录副本经 hub-host 中转需先落盘；{dst} 没配 rclone，改登记打包副本（.tar.zst）')
-            env = {k: v for k, v in os.environ.items() if k.lower() not in ('http_proxy', 'https_proxy', 'all_proxy', 'no_proxy')}
-            if self.drive.get('proxy') and self._proxy_alive(self.drive['proxy']):
-                env.update(HTTPS_PROXY=self.drive['proxy'], HTTP_PROXY=self.drive['proxy'])
+            env = self._local_drive_env()
             d_cmd = f'set -o pipefail; mkdir -p {q(tmp)} && {dec} tar -xf - -C {q(tmp)} && ( {fin} ) || {{ r=$?; rm -rf {q(tmp)}; exit $r; }}'
             rc, n, secs, err = self.runner.pipe([self.drive['rclone'], '--config', self.drive['conf'], 'cat', remote],
                                                 self.runner.argv(da, 'bash -c ' + q(d_cmd)), self.link_bps_cap('pool:drive', dst),
@@ -1352,6 +1392,7 @@ class Relay:
         tar_c = tar_c.replace('tar -chf - ', f'tar -chf - {sec_excl} ', 1)
         rcl_local = f"{q(self.drive['rclone'])} --config {q(self.drive['conf'])}"
         on_fn = lambda c: ''.join(f'{k}={q(v)} ' for k, v in (c.get('env') or {}).items()) + f"{c.get('rclone', 'rclone')} --config {q(c['conf'])}"
+        ld_env = self._local_drive_env()
         t0 = self.clock()
         if scfg and not scfg.get('local') and self._eph_push(src):
             if uses_tar_list:
@@ -1362,18 +1403,15 @@ class Relay:
                 rc, _, err = self.runner.run(self.runner.argv(sa, 'bash -c ' + q(up)), timeout=self.timeout_s)
         elif scfg and scfg.get('local'):
             up = f'set -o pipefail; cd {q(sb)} && {tar_setup}{tar_c} | {enc} | {rcl_local} rcat {q(rem_arc)}'
-            rc, _, err = self.runner.run(self.runner.argv('', 'bash -c ' + q(up)), timeout=self.timeout_s)
+            rc, _, err = self.runner.run(self.runner.argv('', 'bash -c ' + q(up)), timeout=self.timeout_s, env=ld_env)
         else:
-            env = {k: v for k, v in os.environ.items() if k.lower() not in ('http_proxy', 'https_proxy', 'all_proxy', 'no_proxy')}
-            if self.drive.get('proxy') and self._proxy_alive(self.drive['proxy']):
-                env.update(HTTPS_PROXY=self.drive['proxy'], HTTP_PROXY=self.drive['proxy'])
             s_cmd = f'cd {q(sb)} && {tar_c} | {enc}'
             rc, _, _, err = self.runner.pipe(self.runner.argv(sa, s_cmd),
                                              self.runner.argv('', f'{rcl_local} rcat {q(rem_arc)}'),
-                                             0, self.timeout_s, env=env)
+                                             0, self.timeout_s, env=ld_env)
         if rc:
             return dict(ok=False, err=f'drive_push {src}->{arc_rel}: {err[-300:]}')
         meta_json = json.dumps(dict(job.get('meta') or {}, archive=arc_rel), ensure_ascii=False, indent=2) + '\n'
-        self.runner.run(self.runner.argv('', f'{rcl_local} rcat {q(rem_mani)}'), input=meta_json, timeout=120)
+        self.runner.run(self.runner.argv('', f'{rcl_local} rcat {q(rem_mani)}'), input=meta_json, timeout=120, env=ld_env)
         return dict(ok=True, sha=job.get('sha', ''), path=arc_rel, route='drive-push',
                     secs=self.clock() - t0, data_bytes=int(job.get('bytes') or 0))

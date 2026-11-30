@@ -68,6 +68,7 @@ from .manifest_verify import (
 )
 from .paired_stats import (
     align_paired_records,
+    batched_clustered_partial_spearman_ci,
     format_paired_summary,
     paired_bootstrap_ci,
     paired_sign_flip_pvalue,
@@ -125,5 +126,6 @@ __all__ = [
     "align_paired_records",
     "paired_bootstrap_ci",
     "paired_sign_flip_pvalue",
+    "batched_clustered_partial_spearman_ci",
     "format_paired_summary",
 ]
