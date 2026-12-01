@@ -668,6 +668,8 @@ class Hub(PortableHub):
             # 11-19：撤销登记（只删 hub 的副本记录，不动数据）。仍有未结束作业依赖该标签时拒绝。
             u = body['unregister']
             aid, pool = u['id'], u.get('pool') or None
+            if aid not in self.artifacts and aid not in self.replicas:
+                raise ValueError(f"artifact '{aid}' 未登记（先执行 xctl stage register {aid} <路径> --pool <池>）")
             if aid not in self.replicas:
                 raise ValueError(f'no such artifact replica: {aid}')
             pools = [pool] if pool else sorted(self.replicas[aid])
@@ -713,8 +715,13 @@ class Hub(PortableHub):
             self.dirty = True
             return to_doc(a)
         aid, dst = body['artifact'], body['to_pool']
-        if self.relay.enabled and aid in self.artifacts:      # 11-20：经 hub-host 中转（hosts 之间不能互 ssh）
-            src = body.get('from_pool') or next(iter(sorted(self.replicas.get(aid) or {})), self.cfg.get('colab_relay_pool', COLAB_RELAY_POOL))
+        if aid not in self.artifacts:
+            raise ValueError(f"artifact '{aid}' 未登记（先执行 xctl stage register {aid} <路径> --pool <池>）")
+        if self.relay.enabled:      # 11-20：经 hub-host 中转（hosts 之间不能互 ssh）
+            reps = self.replicas.get(aid) or {}
+            src = body.get('from_pool') or next(iter(sorted(reps)), None)
+            if not src:
+                raise ValueError(f"artifact '{aid}' 尚无已登记副本（先执行 xctl stage register {aid} <路径> --pool <池>）")
             return dict(artifact=aid, to_pool=dst, src=src,
                         queued=self.relay_copy(aid, src, dst, now, purpose='manual',
                                                dst_base=body.get('dst_base'), delta=bool(body.get('delta'))))
@@ -755,7 +762,10 @@ class Hub(PortableHub):
         return next((p for pre, p in sorted(self.cfg.get('pool_prefixes', {}).items(), key=lambda kv: -len(kv[0])) if path.startswith(pre)), default)
 
     def send_stage(self, aid, dst, host, now, src=None):
-        a, reps = self.artifacts[aid], self.replicas.get(aid, {})
+        a = self.artifacts.get(aid)
+        if a is None:
+            raise ValueError(f"artifact '{aid}' 未登记（先执行 xctl stage register {aid} <路径> --pool <池>）")
+        reps = self.replicas.get(aid, {})
         a_wl = set(a.whitelist or [])
         if a.privacy_tier == 'restricted' and (dst == 'pool:drive' or (a_wl and dst not in a_wl)):
             raise ValueError(f'artifact {aid} is restricted; {dst} is outside its whitelist')
@@ -1982,9 +1992,12 @@ class Hub(PortableHub):
                 pools = (pools if pools is not None else frozenset(self.pool_of.values())) & frozenset(known_cp)
             if port:                                      # 11-20 可移植作业：检查点/中间产物/环境当作输入，缺的经中转搬
                 ids, restrict, block = self.resolve_inputs(t, now)
+                if block and block.startswith('needs_files') and self.nf_gate_expired(t, now, block):
+                    ids, restrict, block = self.resolve_inputs(t, now)
                 if block:
                     self.port_wait[t.id] = block
                     continue
+                self.nf_gate_clear(t)
                 self.port_wait.pop(t.id, None)
                 extra_in = tuple(x for x in ids if x not in t.artifacts_in)
                 allp = frozenset(self.pool_of.values())
@@ -2000,9 +2013,13 @@ class Hub(PortableHub):
                     pools = (pools if pools is not None else allp) & frozenset(restrict)
             elif self.relay.enabled:
                 nf_ids, _, nf_block = self.resolve_needs_files(t, now)
-                if nf_block:
+                if nf_block and not self.nf_gate_expired(t, now, nf_block):
                     self.port_wait[t.id] = nf_block
                     continue
+                if nf_block:
+                    nf_ids = ()
+                else:
+                    self.nf_gate_clear(t)
                 self.port_wait.pop(t.id, None)
                 if nf_ids:
                     extra_in = tuple(x for x in nf_ids if x not in t.artifacts_in)

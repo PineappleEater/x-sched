@@ -467,6 +467,27 @@ class RetroFixesTest(unittest.TestCase):
             _, err_esc = ag._apply_tar_stream(tf)
         self.assertIn('unsafe path', err_esc or '')
 
+    def test_op_stage_copy_and_unregister_unregistered_artifact_raises_value_error(self):
+        with self.assertRaisesRegex(ValueError, r"artifact 'gitbundle-015084ae' 未登记.*xctl stage register"):
+            self.hub.op_stage(dict(artifact='gitbundle-015084ae', to_pool='pool:b'), self.now)
+
+        orig_enabled = self.hub.relay.enabled
+        self.hub.relay.enabled = False
+        try:
+            with self.assertRaisesRegex(ValueError, r"artifact 'gitbundle-015084ae' 未登记"):
+                self.hub.op_stage(dict(artifact='gitbundle-015084ae', to_pool='pool:b'), self.now)
+            with self.assertRaisesRegex(ValueError, r"artifact 'gitbundle-015084ae' 未登记"):
+                self.hub.send_stage('gitbundle-015084ae', 'pool:b', 'b', self.now)
+        finally:
+            self.hub.relay.enabled = orig_enabled
+
+        self.hub.op_stage(dict(register=dict(id='empty-art', sha256='cd' * 32, bytes=512)), self.now)
+        with self.assertRaisesRegex(ValueError, r"artifact 'empty-art' 尚无已登记副本"):
+            self.hub.op_stage(dict(artifact='empty-art', to_pool='pool:b'), self.now)
+
+        with self.assertRaisesRegex(ValueError, r"artifact 'gitbundle-015084ae' 未登记"):
+            self.hub.op_stage(dict(unregister=dict(id='gitbundle-015084ae')), self.now)
+
 
 if __name__ == '__main__':
     unittest.main()

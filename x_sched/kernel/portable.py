@@ -47,6 +47,7 @@ _RED = re.compile(r'(^|/)(tests?|test[-_][^/]*|[^/]*[-_]tests?|holdout|held-?out
 _ABS = re.compile(r'(?<![\w$}.~-])/(data|storage|home|root|mnt|nfs|opt|srv|scratch|Users|media|public|share|workspace)(/|\b)')
 MIGRATE_EVERY_S = 60.0
 RETRY_S = 600.0
+NF_GATE_MAX_S = 3600.0
 BACKFILL_EVERY_S = 60.0
 BACKFILL_MAX = 40
 DRIVE = frozenset({'pool:drive'})
@@ -160,6 +161,8 @@ class PortableHub:
     def unbundled_needs_files(self, t):
         """筛出未随代码快照（code_sha / git_commit）分发的 needs_files / checkpoint_files。"""
         h = t.hdr or {}
+        if h.get('nf_gate_expired'):
+            return []
         raw_list = list(h.get('needs_files') or [])
         skip_ckpt = str(h.get('pin_reason') or '').strip().lower().startswith('checkpoint_resume')
         if not skip_ckpt:
@@ -267,6 +270,29 @@ class PortableHub:
         if restrict is not None and not restrict:
             return ids, None, '输入分散在不同池且尚未登记：' + '；'.join(notes)
         return ids, restrict, ''
+
+    def nf_gate_expired(self, t, now, why):
+        h = t.hdr
+        since = h.get('nf_gate_since')
+        if not since:
+            h['nf_gate_since'] = round(now)
+            self.db.put_task(t)
+            return False
+        if now - float(since) < NF_GATE_MAX_S:
+            return False
+        if not h.get('nf_gate_expired'):
+            h['nf_gate_expired'] = round(now)
+            self.db.put_task(t)
+            waited = round(now - float(since))
+            self.log('needs_files_gate_timeout', task=t.id, waited_s=waited, why=str(why)[:200])
+            self.alert(f"{t.id} needs_files 就绪门已挡 {waited // 60} 分钟仍未登记副本（{str(why)[:120]}），按旧做法放行派发",
+                       self.cfg.get('control_host', 'hub'))
+        return True
+
+    def nf_gate_clear(self, t):
+        if (t.hdr or {}).get('nf_gate_since') and not t.hdr.get('nf_gate_expired'):
+            t.hdr.pop('nf_gate_since', None)
+            self.db.put_task(t)
 
     def resolve_needs_files(self, t, now):
         """非 portable 作业在放置前校验未随包分发的 needs_files / checkpoint_files 在 hub.replicas 已就绪。"""
@@ -510,6 +536,8 @@ class PortableHub:
                     self.port_err[(aid, dst)] = f'[{ek}] {err_s[:140]}'
                     self.log('relay_failed', artifact=aid, src=job.get('src'), dst=dst, purpose=job.get('purpose'),
                              err=err_s[:300], err_kind=ek, deterministic=True, n=1)
+                    self.alert(f"中转 {aid} {job.get('src')}→{dst} 确定性失败[{ek}]，已停止重试：{act}；原错误：{err_s[:120]}",
+                               self.cfg.get('control_host', 'hub'))
                     if t is not None and job.get('purpose') == 'sync':
                         t.hdr['sync'] = dict(state='sync_failed', deterministic=True, err_kind=ek, action=act,
                                              pool=dst, src=job.get('src'), err=err_s[:200], n=1, ts=round(now))
@@ -922,7 +950,9 @@ class PortableHub:
                 continue
             sync_meta = (t.hdr or {}).get('sync') or {}
             sync_st = sync_meta.get('state') or ''
-            if sync_st in ('measuring', 'syncing', 'restricted', 'too_big', 'outputs_missing', 'synced_preserved_existing'):
+            if sync_st in ('measuring', 'syncing'):
+                continue
+            if not force and sync_st in ('restricted', 'too_big', 'outputs_missing', 'synced_preserved_existing'):
                 continue
             if sync_st == 'sync_failed' and (not force or sync_meta.get('deterministic') or err_kind(sync_meta.get('err') or '') in DETERMINISTIC_ERRS):
                 continue
