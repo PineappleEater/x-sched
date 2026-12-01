@@ -4,7 +4,7 @@
 1. vLLM 默认 `--gpu-memory-utilization 0.9` 会提前吃满整张 80G/141G 卡，导致实测 vram_peak 失真且无法并放作业。
    改用显式 `--kv-cache-memory-bytes` + `--enable-prefix-caching`，按实际并发精确预留 KV cache。
 2. 多轮 agent 评测常开 32–64 路题间异步并发以喂饱 vLLM，但若同时把 32 个 Python REPL 沙箱直接放开跑，会在
-   `--cpu 16` 作业里飙到 20–40 核（如 exp-batch-rvl-c24）。`BoundedSandboxPool` 将 LLM 异步请求并发与活跃 CPU
+   `--cpu 16` 作业里飙到 20–40 核（如 sm628-rvl-c24）。`BoundedSandboxPool` 将 LLM 异步请求并发与活跃 CPU
    沙箱子进程数解耦，沙箱默认严格钉在 `$XP_CPU` 以内，且隔离 CUDA 与 BLAS 线程。
 """
 from __future__ import annotations
@@ -12,9 +12,167 @@ from __future__ import annotations
 import asyncio
 import os
 import subprocess
+import sys
 import threading
 import time
 from typing import Any, Sequence
+
+
+_ALLOWED_SYS_TOPS = frozenset({"/usr", "/lib", "/lib64", "/bin", "/sbin"})
+_FORBIDDEN_SUBROOTS = frozenset({"/private/tmp", "/private/var"})
+
+
+def _is_forbidden_mount_root(path: str) -> bool:
+    norm = os.path.normpath(path)
+    if norm in _FORBIDDEN_SUBROOTS:
+        return True
+    parts = [p for p in norm.split("/") if p]
+    if len(parts) <= 1 and norm not in _ALLOWED_SYS_TOPS:
+        return True
+    home = os.path.normpath(os.path.expanduser("~"))
+    if norm == home:
+        return True
+    if len(parts) == 2 and parts[0] in ("home", "Users"):
+        return True
+    return False
+
+
+def _expand_symlink_hops(seed_path: str, *, max_hops: int = 40) -> list[str]:
+    """逐跳展开路径自身及所有父目录组件的软链链条，保留全部中间跳（防 WHU NAS .envpack 两跳软链在 bwrap 内断链）。"""
+    if not seed_path:
+        return []
+    cur = os.path.abspath(seed_path)
+    seen: set[str] = set()
+    hops: list[str] = []
+    for _ in range(max_hops):
+        if cur in seen:
+            break
+        seen.add(cur)
+        hops.append(cur)
+        # 1) 优先展开末端自身软链（保持调用方原词法目录前缀，确保相对路径 ../../ 在 bwrap 同前缀挂载树内不断链）
+        if os.path.islink(cur):
+            try:
+                target = os.readlink(cur)
+                cur = target if os.path.isabs(target) else os.path.normpath(os.path.join(os.path.dirname(cur), target))
+                continue
+            except OSError:
+                break
+        # 2) 再从左到右展开父目录组件软链（覆盖目录级软链如 /storage/data -> /mnt/nas）
+        parts = [p for p in cur.split("/") if p]
+        jumped = False
+        prefix = ""
+        for idx, seg in enumerate(parts):
+            prefix = prefix + "/" + seg
+            if os.path.islink(prefix):
+                if prefix not in seen:
+                    hops.append(prefix)
+                try:
+                    target = os.readlink(prefix)
+                except OSError:
+                    break
+                resolved = target if os.path.isabs(target) else os.path.normpath(
+                    os.path.join(os.path.dirname(prefix), target)
+                )
+                rest = "/" + "/".join(parts[idx + 1:]) if idx + 1 < len(parts) else ""
+                cur = os.path.normpath(resolved + rest)
+                jumped = True
+                break
+        if not jumped:
+            break
+    return hops
+
+
+def _install_root_for_hop(path: str) -> str | None:
+    """将可执行文件或软链节点归并到所属 Python/工具链安装根目录，同时严禁上卷到宽泛用户主目录或盘根。"""
+    norm = os.path.normpath(path)
+    if not os.path.lexists(norm):
+        return None
+    # 若是文件或指向文件的软链，先取所在目录
+    is_dir = os.path.isdir(norm) and not os.path.islink(norm)
+    d = norm if is_dir else os.path.dirname(norm)
+    if os.path.basename(d) in ("bin", "sbin", "lib", "lib64", "libexec", "include", "Scripts"):
+        parent = os.path.dirname(d)
+        if parent and not _is_forbidden_mount_root(parent):
+            d = parent
+    if _is_forbidden_mount_root(d):
+        return None
+    return d
+
+
+def bwrap_mounts(
+    python_exe: str | None = None,
+    *,
+    extra_paths: Sequence[str] = (),
+    include_system: bool = True,
+) -> list[str]:
+    """返回 bwrap 沙箱运行 Python 所需的去重只读挂载目录列表（覆盖多跳软链中间目录与 pyvenv.cfg base home）。
+
+    解决 SF-20261202-0008-90d6：WHU NAS `.envpack` 等虚拟环境存在两跳及以上软链
+    （`env/bin/python -> .envpack/python/cpython-3.10-.../bin/python3.10 -> cpython-3.10.12-...`），
+    仅挂载 `sys.prefix` 与 `realpath(sys.base_prefix)` 会漏掉中间软链目录导致 `execvp: No such file or directory`。
+    """
+    py = python_exe or os.environ.get("XP_PY") or sys.executable
+    seeds: list[str] = [py]
+    if python_exe is None or os.path.abspath(py) == os.path.abspath(sys.executable):
+        for attr in ("prefix", "base_prefix", "exec_prefix", "base_exec_prefix"):
+            val = getattr(sys, attr, None)
+            if val:
+                seeds.append(str(val))
+    # 解析虚拟环境 pyvenv.cfg 的 home = <dir>（兼容跨环境传入 python_exe）
+    cand_venv = os.path.dirname(os.path.dirname(os.path.abspath(py)))
+    for cfg_dir in (cand_venv, os.path.abspath(py)):
+        cfg_p = os.path.join(cfg_dir, "pyvenv.cfg")
+        if os.path.isfile(cfg_p):
+            try:
+                with open(cfg_p, encoding="utf-8", errors="ignore") as fh:
+                    for ln in fh:
+                        key, sep, val = ln.partition("=")
+                        if sep and key.strip() in ("home", "base-prefix", "base-exec-prefix"):
+                            v = val.strip()
+                            if v:
+                                seeds.append(v)
+            except OSError:
+                pass
+    seeds.extend(str(x) for x in extra_paths if x)
+
+    raw_roots: list[str] = []
+    if include_system:
+        for sys_p in ("/usr", "/lib", "/lib64", "/bin", "/sbin", "/etc/alternatives", "/etc/ssl", "/etc/resolv.conf"):
+            if os.path.lexists(sys_p):
+                raw_roots.append(sys_p)
+    for seed in seeds:
+        for hop in _expand_symlink_hops(seed):
+            root = _install_root_for_hop(hop)
+            if root:
+                raw_roots.append(root)
+
+    # 保序去重（系统顶层目录如 /usr 不吞并独立挂载分区的子路径，避免跨文件系统非递归 ro-bind 漏挂）
+    sys_tops = frozenset({"/usr", "/lib", "/lib64", "/bin", "/sbin"})
+    dedup: list[str] = []
+    for r in raw_roots:
+        if r in dedup:
+            continue
+        if any(p not in sys_tops and r.startswith(p.rstrip("/") + "/") for p in dedup):
+            continue
+        dedup = [ex for ex in dedup if r in sys_tops or not ex.startswith(r.rstrip("/") + "/")]
+        dedup.append(r)
+    return dedup
+
+
+bwrap_python_ro_mounts = bwrap_mounts
+
+
+def bwrap_ro_bind_args(
+    python_exe: str | None = None,
+    *,
+    extra_paths: Sequence[str] = (),
+    include_system: bool = True,
+) -> list[str]:
+    """生成可直接拼入 `bwrap` 命令行的 `['--ro-bind', p, p, ...]` 参数列表。"""
+    args: list[str] = []
+    for m in bwrap_mounts(python_exe, extra_paths=extra_paths, include_system=include_system):
+        args.extend(["--ro-bind", m, m])
+    return args
 
 
 def recommend_kv_cache_gib(
@@ -23,11 +181,15 @@ def recommend_kv_cache_gib(
     *,
     overhead_gib: float = 3.5,
 ) -> float:
-    """Compute safe explicit KV cache GiB from scheduler VRAM grant and model weight footprint."""
+    """按调度分配显存 `alloc_gib`（如 `--gpu-gib 65`）与模型权重体积计算安全的显式 KV cache GiB。
+
+    防止在 H200/A800 共享卡上仅靠 `--gpu-memory-utilization` 把同卡邻租户显存算进自身扣减导致
+    `Available KV cache memory: -23 GiB` 秒退（SF-20261129-2102-d032, SF-20261130-0411-237b）。
+    """
     budget = float(alloc_gib) - float(model_weights_gib) - float(overhead_gib)
     if budget < 1.0:
         raise ValueError(
-            f"alloc_gib={alloc_gib} insufficient for model_weights_gib={model_weights_gib} + overhead_gib={overhead_gib} + >=1 GiB KV cache"
+            f"alloc_gib={alloc_gib} 不足以容纳 model_weights_gib={model_weights_gib} + overhead_gib={overhead_gib} + >=1 GiB KV cache"
         )
     return round(budget, 2)
 
@@ -73,6 +235,9 @@ def build_vllm_cmd(
         "--kv-cache-memory-bytes", str(kv_bytes),
     ]
     if gpu_memory_utilization is not None:
+        # vLLM still validates free-memory >= utilization*total even when an
+        # explicit KV byte cap is given.  Callers pass alloc/total so the check
+        # matches the scheduler reservation instead of greedy 0.9 of the card.
         cmd.extend(["--gpu-memory-utilization", f"{float(gpu_memory_utilization):.4f}"])
     if prefix_cache:
         cmd.append("--enable-prefix-caching")

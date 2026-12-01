@@ -191,6 +191,51 @@ class RetroFixesTest(unittest.TestCase):
         self.assertEqual(posts, [sha1])
         self.assertEqual({s['header']['code_sha'] for s in specs}, {sha1})
 
+    def test_bwrap_mounts_and_debug_single_host_guard(self):
+        import io
+        from contextlib import redirect_stderr
+        import xctl
+        from schema import header
+        from x_sched.gates import perf_gate
+        from x_sched.perf_kit import bwrap_mounts, bwrap_ro_bind_args
+
+        td = tempfile.mkdtemp()
+        real_dir = os.path.join(td, 'nas', '.envpack', 'python', 'cpython-3.10.12-real', 'bin')
+        shim_dir = os.path.join(td, 'nas', '.envpack', 'python', 'cpython-3.10-shim', 'bin')
+        venv_dir = os.path.join(td, 'envs', 'sm-vllm', 'bin')
+        for d in (real_dir, shim_dir, venv_dir):
+            os.makedirs(d, exist_ok=True)
+        real_py = os.path.join(real_dir, 'python3.10')
+        _write(real_py, '#!/bin/sh\nexit 0\n')
+        os.chmod(real_py, 0o755)
+        os.symlink('../../cpython-3.10.12-real/bin/python3.10', os.path.join(shim_dir, 'python3.10'))
+        venv_py = os.path.join(venv_dir, 'python')
+        os.symlink(os.path.join(shim_dir, 'python3.10'), venv_py)
+        mounts = bwrap_mounts(venv_py, include_system=False)
+        for sub in ('envs/sm-vllm', 'nas/.envpack/python/cpython-3.10-shim', 'nas/.envpack/python/cpython-3.10.12-real'):
+            exp = os.path.normpath(os.path.join(td, sub))
+            self.assertTrue(any(exp == m or exp.startswith(m.rstrip('/') + '/') for m in mounts), (exp, mounts))
+        self.assertEqual(len(bwrap_ro_bind_args(venv_py, include_system=False)), 3 * len(mounts))
+
+        formal_spec = [dict(
+            name='sm793-raw20-main-14b-s2',
+            script='#!/usr/bin/env bash\n# kind=eval\n# ckpts=4\n# gpu_gib=12\n# est_h=0.8\n# perf_exempt=validated short eval\n# pools=pool:a\n# pin_reason=debug_single_host: leftover\necho ok\n',
+            header={},
+        )]
+        rf = perf_gate.check(formal_spec, header, self.td)
+        self.assertTrue(any('debug_single_host' in p for p in rf['problems']), rf['problems'])
+
+        self.hub.cfg['pin_soften'] = dict(enabled=True, debug_max_est_s=3600.0, debug_max_24h=1)
+        self.hub.op_submit([dict(name='dbg-s0', script='#!/usr/bin/env bash\nsleep 1\n',
+                                 header=dict(line='sm', gpu_gib=4.0, est_s=600, pools=['pool:a'], pin_reason='debug_single_host: s0'))], self.now)
+        r2 = self.hub.op_submit([dict(name='dbg-s1', script='#!/usr/bin/env bash\nsleep 1\n',
+                                      header=dict(line='sm', gpu_gib=4.0, est_s=600, pools=['pool:a'], pin_reason='debug_single_host: s1'))], self.now + 1)
+        self.assertIn('warnings', r2)
+        err_buf = io.StringIO()
+        with redirect_stderr(err_buf):
+            xctl.show_submit(r2, as_json=False)
+        self.assertIn('WARNING dbg-s1: PIN_SOFTENED', err_buf.getvalue())
+
 
 if __name__ == '__main__':
     unittest.main()

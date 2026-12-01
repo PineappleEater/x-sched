@@ -469,6 +469,7 @@ class Hub(PortableHub):
                 rejected[t.id] = why
                 self.log('rejected', task=t.id, why=why)
         ok = [t for t in tasks if t.id not in rejected]
+        warnings = {}
         for t in ok:
             self.tasks[t.id] = t
             self.db.put_task(t)
@@ -476,8 +477,17 @@ class Hub(PortableHub):
                 self.items[t.id] = [dict(state='todo', worker=None, tries=0, rc=None) for _ in range(t.items)]
                 self.db.put_items(t.id, self.items[t.id])
             self.log('submit', task=t.id, line=t.line, items=t.items)
+            ps_info = (t.hdr or {}).get('pin_softened')
+            if ps_info:
+                warnings[t.id] = (
+                    f"PIN_SOFTENED: 硬钉 pools={ps_info.get('orig')} 已自动降为软偏好 prefer"
+                    f"（原因：{ps_info.get('why')}），作业可能跨池派发；若确需硬钉请改用受保护枚举"
+                )
         self.dirty = True
-        return dict(accepted=[t.id for t in ok], rejected=rejected)
+        res = dict(accepted=[t.id for t in ok], rejected=rejected)
+        if warnings:
+            res['warnings'] = warnings
+        return res
 
     def pin_gate(self, t, h):
         """11-20 钉子准入：硬钉（显式 pools= / pin=hard / machines= 带理由）要 pin_reason 枚举；data_local_only 退役拒收；

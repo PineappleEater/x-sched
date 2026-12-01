@@ -14,7 +14,14 @@ research bottlenecks, silent partial outputs, and evaluation statistics bugs:
 """
 from .packed_dataset import PackedShardReader, PackedShardWriter
 from .cpu_gpu_pipeline import default_cpu_workers, run_cpu_gpu_pipeline
-from .shared_vllm import BoundedSandboxPool, build_vllm_cmd, recommend_kv_cache_gib
+from .shared_vllm import (
+    BoundedSandboxPool,
+    build_vllm_cmd,
+    bwrap_mounts,
+    bwrap_python_ro_mounts,
+    bwrap_ro_bind_args,
+    recommend_kv_cache_gib,
+)
 from .torch_fast import (
     autocast_ctx,
     batched_causal_recurrence,
@@ -81,6 +88,9 @@ __all__ = [
     "run_cpu_gpu_pipeline",
     "BoundedSandboxPool",
     "build_vllm_cmd",
+    "bwrap_mounts",
+    "bwrap_python_ro_mounts",
+    "bwrap_ro_bind_args",
     "recommend_kv_cache_gib",
     "enable_fast_torch",
     "autocast_ctx",

@@ -625,6 +625,39 @@ def check(specs, header_fn, root, extra=None, prior_gpu_h=0.0, tasks=None, now=N
     out['problems'] += p
     out['grace'] += g
     out['exempts'] += e
+    dbg_pin_specs = []
+    for sp, h, d in zip(specs, hs, ds):
+        has_pin = bool(h.get('pools')) or (
+            bool(h.get('machines')) and str(h.get('anywhere') or '').strip().lower() not in ('1', 'true', 'yes')
+        )
+        r_str = str(h.get('pin_reason') or '').strip()
+        toks = {x.strip() for x in re.split(r'[,+:]', r_str.split(':', 1)[0]) if x.strip()}
+        if has_pin and 'debug_single_host' in toks and not (toks & {'sealed_data', 'checkpoint_resume', 'vllm_whole_card', 'huge_data'}):
+            dbg_pin_specs.append((sp, h, d))
+        elif has_pin and 'vram_physical_min' in toks and float(h.get('gpu_gib') or 0.0) <= 22.0:
+            out['warnings'].append(
+                f"{sp.get('name', '?')} 写了硬钉 pools/machines + vram_physical_min，但 gpu_gib={float(h.get('gpu_gib') or 0):g}<=22G："
+                f"上线后会被 hub.soften_pin 降为软偏好 prefer 并跨池派发"
+            )
+    for sp, h, d in dbg_pin_specs:
+        nm = sp.get('name', '?')
+        est_s = float(h.get('est_s') or 0) or (float(h.get('est_h') or 0) * 3600.0) or 3600.0
+        probe_like = is_probe(nm, d) or bool(re.search(r'(?:^|[-_])(smoke|probe|preflight|dbg|debug|repro|canary)(?:[-_]|$)', nm, re.I))
+        why_bits = []
+        if not probe_like:
+            why_bits.append('非探针作业（未标 # perf_probe=1 且名字不含 smoke/probe/debug）')
+        if est_s > 3600.0:
+            why_bits.append(f'预计时长 {est_s / 3600.0:.2g}h > 1h 上限')
+        if len(dbg_pin_specs) > 2:
+            why_bits.append(f'同批提交 {len(dbg_pin_specs)} 个 > 2 个上限')
+        if why_bits:
+            out['problems'].append(
+                f"{nm} 声明了硬钉（pools/machines）+ pin_reason=debug_single_host，但{'、'.join(why_bits)}："
+                f"hub.soften_pin 会自动清空 pools 导致静默扩池误派！"
+                f"请二选一：① 若正式分片确需限池（封存数据/>22G 显存/独占 vLLM/≥300G 数据/续训），改为真实枚举 "
+                f"sealed_data / vram_physical_min / vllm_whole_card / huge_data / checkpoint_resume；"
+                f"② 若可跨池运行，去掉 # pools= / # machines= 并声明 # env= / # needs= / # outputs="
+            )
     for sp, h, d in zip(specs, hs, ds):
         p, e, w, kind = kind_problems(sp.get('name', '?'), dict(h, _script=sp.get('script') or ''), d, n_eval,
                                       root=root, free_cards=free_cards, n_train_small=n_train_small)

@@ -534,6 +534,8 @@ def show_submit(r, as_json):
         return print(json.dumps(r, ensure_ascii=False, indent=1))
     for n in r['accepted']:
         print(f'submitted {n}')
+    for n, w in (r.get('warnings') or {}).items():
+        print(f'WARNING {n}: {w}', file=sys.stderr)
     for n, why in r['rejected'].items():
         print(f'REJECTED {n}: ' + '; '.join(why))
     if r['rejected']:
