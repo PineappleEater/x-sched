@@ -349,6 +349,124 @@ class RetroFixesTest(unittest.TestCase):
         self.assertEqual(staged2, staged)
         self.assertTrue(os.path.isfile(staged_stub))
 
+    def test_preplacement_needs_files_prewarm_and_code_snapshot_path_rules(self):
+        import base64
+        import gzip
+        import hashlib
+        import io
+        import json
+        import tarfile
+        import agent as A
+        import xctl
+        from schema import Attempt, Req
+        from test_portable import FakeSSH
+
+        self.hub.relay.runner = FakeSSH()
+        self.hub.cfg['solver'] = dict(allow_stage=True)
+        seed_rel = 'data/ood/seed.npz'
+        _write(os.path.join(self.dirs['pool:a']['work'], seed_rel), 'seed-bytes-v1')
+
+        hog = self._sub('hog-a', '#!/usr/bin/env bash\nsleep 10\n', line='sm', gpu_gib=24.0, exclusive_gpu='1')
+        hog.state = 'running'
+        self.hub.attempts['hog-a~1'] = Attempt('hog-a~1', 'hog-a', 'a', 'a/0', '0', Req(24, 1, 1, 0), 'running', self.now, self.now)
+
+        t_nf = self._sub('nf-prewarm', '#!/usr/bin/env bash\ncat data/ood/seed.npz\n',
+                         line='sm', gpu_gib=4.0, needs_files=[seed_rel])
+
+        self.hub.round(self.now + 1)
+        self.assertEqual(t_nf.state, 'pending')
+        self.assertIn('nf-prewarm', self.hub.port_wait)
+        self.assertEqual([a for a in self.hub.attempts if a.startswith('nf-prewarm~')], [])
+
+        self.hub.relay.pump()
+        aid = f'work-static:sm:{seed_rel}'
+        self.assertIn('pool:a', self.hub.replicas.get(aid, {}))
+
+        self.hub.round(self.now + 2)
+        self.assertEqual(t_nf.state, 'pending')
+        self.assertEqual([a for a in self.hub.attempts if a.startswith('nf-prewarm~')], [])
+
+        self.hub.relay.pump()
+        self.hub.relay.pump()
+        self.assertIn('pool:b', self.hub.replicas.get(aid, {}))
+        self.assertEqual(open(os.path.join(self.dirs['pool:b']['work'], seed_rel)).read(), 'seed-bytes-v1')
+
+        self.hub.round(self.now + 3)
+        nf_atts = [v for k, v in self.hub.attempts.items() if k.startswith('nf-prewarm~')]
+        self.assertEqual(len(nf_atts), 1)
+        self.assertEqual(nf_atts[0].host, 'b')
+
+        self.hub.cfg['pin_soften'] = dict(enabled=True, hw_fairness_group=True)
+        t_pin = self._sub('keep-pin-25gb', '#!/usr/bin/env bash\nsleep 1\n',
+                          line='rl', gpu_gib=8.0, pools=['pool:a'],
+                          pin_reason='hw_timing_fairness: 25gb local', needs=['unreg-25gb'])
+        self.assertEqual(set(t_pin.pools or []), {'pool:a'})
+
+        self.assertIsNone(xctl._norm_code_rel('sub/../../escape.py'))
+        self.assertEqual(xctl._norm_code_rel('./pkg\\mod.py'), 'pkg/mod.py')
+
+        def _make_tgz(arcname: str, payload: bytes = b'print(1)\n', sym_target: str | None = None) -> tuple[str, str]:
+            buf = io.BytesIO()
+            with gzip.GzipFile(filename='', mode='wb', fileobj=buf, mtime=0) as gz:
+                with tarfile.open(fileobj=gz, mode='w') as tf:
+                    ti = tarfile.TarInfo(name=arcname)
+                    if sym_target is not None:
+                        ti.type = tarfile.SYMTYPE
+                        ti.linkname = sym_target
+                        tf.addfile(ti)
+                    else:
+                        ti.size = len(payload)
+                        tf.addfile(ti, io.BytesIO(payload))
+            raw = buf.getvalue()
+            return hashlib.sha256(raw).hexdigest(), base64.b64encode(raw).decode()
+
+        bad_sha, bad_b64 = _make_tgz('a/../../evil.py')
+        with self.assertRaisesRegex(ValueError, 'code snapshot unsafe path'):
+            self.hub.put_code(bad_sha, bad_b64)
+        sym_sha, sym_b64 = _make_tgz('a/link.py', sym_target='/etc/passwd')
+        with self.assertRaisesRegex(ValueError, 'code snapshot unsafe path'):
+            self.hub.put_code(sym_sha, sym_b64)
+
+        key = os.path.join(self.td, 'admin.key')
+        ag_work = os.path.join(self.td, 'ag_work_sym')
+        nas_dir = os.path.join(self.td, 'nas_shared_sub')
+        os.makedirs(ag_work, exist_ok=True)
+        os.makedirs(nas_dir, exist_ok=True)
+        os.symlink(nas_dir, os.path.join(ag_work, 'nas_pkg'))
+        os.symlink('/nonexistent_other_host_mount/data_dir', os.path.join(ag_work, 'dangling_dir'))
+        os.symlink('/etc', os.path.join(ag_work, 'etc_escape'))
+        ag_cfg = os.path.join(self.td, 'ag_sym.json')
+        with open(ag_cfg, 'w') as f:
+            json.dump(dict(host='a', hub='http://127.0.0.1:9', key_file=key,
+                           root=os.path.join(self.td, 'ag_sym_root'), work=ag_work,
+                           allowed_symlink_roots=[nas_dir]), f)
+        ag = A.Agent(ag_cfg)
+
+        ok_buf = io.BytesIO()
+        with tarfile.open(fileobj=ok_buf, mode='w:gz') as tf:
+            for nm, body in (('nas_pkg/run.py', b'x=1\n'), ('dangling_dir/README.md', b'healed\n')):
+                ti = tarfile.TarInfo(name=nm)
+                ti.size = len(body)
+                tf.addfile(ti, io.BytesIO(body))
+        ok_buf.seek(0)
+        with tarfile.open(fileobj=ok_buf, mode='r:gz') as tf:
+            written_n, err = ag._apply_tar_stream(tf)
+        self.assertIsNone(err)
+        self.assertEqual(written_n, 2)
+        self.assertEqual(open(os.path.join(nas_dir, 'run.py')).read(), 'x=1\n')
+        self.assertFalse(os.path.islink(os.path.join(ag_work, 'dangling_dir')))
+        self.assertEqual(open(os.path.join(ag_work, 'dangling_dir', 'README.md')).read(), 'healed\n')
+
+        esc_buf = io.BytesIO()
+        with tarfile.open(fileobj=esc_buf, mode='w:gz') as tf:
+            ti = tarfile.TarInfo(name='etc_escape/pwn.py')
+            ti.size = 2
+            tf.addfile(ti, io.BytesIO(b'1\n'))
+        esc_buf.seek(0)
+        with tarfile.open(fileobj=esc_buf, mode='r:gz') as tf:
+            _, err_esc = ag._apply_tar_stream(tf)
+        self.assertIn('unsafe path', err_esc or '')
+
 
 if __name__ == '__main__':
     unittest.main()

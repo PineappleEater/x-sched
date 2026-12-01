@@ -157,12 +157,48 @@ class PortableHub:
             reps.setdefault(pool, path)
         return reps
 
+    def unbundled_needs_files(self, t):
+        """筛出未随代码快照（code_sha / git_commit）分发的 needs_files / checkpoint_files。"""
+        h = t.hdr or {}
+        raw_list = list(h.get('needs_files') or [])
+        skip_ckpt = str(h.get('pin_reason') or '').strip().lower().startswith('checkpoint_resume')
+        if not skip_ckpt:
+            raw_list += list(h.get('checkpoint_files') or [])
+        if not raw_list:
+            return []
+        outs = self.task_outputs(t)
+        csha = str(h.get('code_sha') or '').strip()
+        gc = str(h.get('git_commit') or '').strip()
+        has_blob = bool(csha and hasattr(self, 'code_bytes') and self.code_bytes(csha) > 0)
+        members = self.code_members(csha) if has_blob and hasattr(self, 'code_members') else frozenset()
+        code_dirs = [c.rstrip('/') for c in (h.get('code') or []) if c]
+        out = []
+        for raw in raw_list:
+            r = R.norm(raw)
+            if not r or R.under(r, outs) or r in out:
+                continue
+            if has_blob:
+                if r in members:
+                    continue
+                if gc and r.startswith('tools/') and not R.BLOB.search(r):
+                    continue
+            elif csha:
+                if not R.BLOB.search(r) and (r.startswith('tools/') or any(r == c or r.startswith(c + '/') for c in code_dirs)):
+                    continue
+            elif gc and r.startswith('tools/') and not R.BLOB.search(r):
+                continue
+            out.append(r)
+        return out
+
     def work_inputs(self, t):
         """[(artifact id, kind, rels, producer)]：产物来自上游的 work:<p>，没有上游的 work-static:<线>:<rel>。"""
         h = t.hdr or {}
         outs = self.task_outputs(t)
         _all, refs = R.inputs_of(t.script, outs, h.get('code') or [])
         refs = [r for r in refs if not r.endswith(('.py', '.sh'))]            # 代码走代码快照/needs_files，不当数据搬
+        for r in self.unbundled_needs_files(t):
+            if r not in refs:
+                refs.append(r)
         for pre, extra in (self.cfg.get('portable_extra_inputs') or {}).items():
             if t.id.startswith(pre):
                 refs += [r for r in (R.norm(x) for x in extra) if r and r not in refs]
@@ -202,10 +238,13 @@ class PortableHub:
             if unsup:
                 allowed = (set(self.pool_of.values()) | DRIVE) - unsup
                 restrict = allowed if restrict is None else restrict & allowed
+        unb_set = set(self.unbundled_needs_files(t))
+        orig_pools = list(t.pools or ((t.hdr or {}).get('pin_softened') or {}).get('orig') or [])
         for aid, kind, rels, pid in self.work_inputs(t):
             if aid in self.artifacts and self.replicas.get(aid):
                 ids.append(aid)
                 continue
+            from_nf = any(r in unb_set for r in rels)
             if kind == 'work':
                 p = self.tasks.get(pid)
                 if p is None or p.state != 'done':
@@ -215,17 +254,52 @@ class PortableHub:
                 if pool and p is not None and p.state == 'done':
                     self.request_measure(aid, pool, rels, kind='work', task=pid, now=now)
             else:
-                pool = self.task_home(t)
+                pool = (orig_pools[0] if (from_nf and len(orig_pools) == 1) else self.task_home(t)) or (orig_pools[0] if orig_pools else None)
                 if pool:
                     self.request_measure(aid, pool, rels, kind='work-static', now=now)
             if not pool:
                 return ids, None, f'输入 {aid} 无法定位（线 {t.line} 没配 line_home）'
+            if from_nf and self.relay.enabled:
+                return ids, None, f'needs_files 输入 {aid} 未在 hub replicas 登记，已在 {pool} 触发测量预热'
             notes.append(f'{aid} 登记中 → 先限定 {pool}')
             restrict = {pool} if restrict is None else restrict & {pool}
         self.port_inputs[t.id] = dict(ids=list(ids), pending=notes)
         if restrict is not None and not restrict:
             return ids, None, '输入分散在不同池且尚未登记：' + '；'.join(notes)
         return ids, restrict, ''
+
+    def resolve_needs_files(self, t, now):
+        """非 portable 作业在放置前校验未随包分发的 needs_files / checkpoint_files 在 hub.replicas 已就绪。"""
+        unb = self.unbundled_needs_files(t)
+        if not unb or not self.relay.enabled:
+            return (), None, ''
+        ids, seen = [], set()
+        orig_pools = list(t.pools or ((t.hdr or {}).get('pin_softened') or {}).get('orig') or [])
+        for r in unb:
+            pid = self.producer_of(t, r)
+            if pid:
+                aid, kind, rels = 'work:' + pid, 'work', self.task_outputs(self.tasks[pid])
+            else:
+                aid, kind, rels = f'work-static:{t.line}:{r}', 'work-static', [r]
+            if aid in seen:
+                continue
+            seen.add(aid)
+            if aid in self.artifacts and self.replicas.get(aid):
+                ids.append(aid)
+                continue
+            if kind == 'work':
+                p = self.tasks.get(pid)
+                pool = (self.out_pool(self.done_host.get(pid)) or self.task_home(p)) if (p and p.state == 'done') else (self.task_home(p) if p else self.line_home(t.line))
+                if pool and p is not None and p.state == 'done':
+                    self.request_measure(aid, pool, rels, kind='work', task=pid, now=now)
+            else:
+                pool = (orig_pools[0] if len(orig_pools) == 1 else self.task_home(t)) or (orig_pools[0] if orig_pools else None)
+                if pool:
+                    self.request_measure(aid, pool, rels, kind='work-static', now=now)
+            if not pool:
+                return tuple(ids), None, f'needs_files {r} 未登记副本且无法定位源池'
+            return tuple(ids), None, f'needs_files {r} 未登记副本，已在 {pool} 触发测量预热'
+        return tuple(ids), None, ''
 
     def env_path(self, t, s):
         """run 指令里的环境目录：该卡所在主机能读的池里的 env 副本路径（agent 用 <路径>/bin/python 作 XP_PY）；'' = agent 用 $XP_DATA/<tag>。"""

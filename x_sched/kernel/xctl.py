@@ -132,31 +132,54 @@ def git_snapshot_info(root):
         return '', None, None
 
 
+def _norm_code_rel(rel: str) -> str | None:
+    """规范化代码快照内的相对路径；绝对路径、含 '..' 越界或空路径一律返回 None（防 unsafe path）。"""
+    raw = str(rel or '').replace('\\', '/').strip()
+    while raw.startswith('./'):
+        raw = raw[2:]
+    raw = raw.strip('/')
+    if not raw or os.path.isabs(raw) or (len(raw) >= 2 and raw[1] == ':'):
+        return None
+    norm = os.path.normpath(raw).replace('\\', '/')
+    if norm in ('', '.', '..') or norm.startswith('../') or '/..' in norm or '..' in norm.split('/'):
+        return None
+    return norm
+
+
 def pack_code(paths, root):
     """作业代码快照：paths（相对 root 的文件或目录）→ (sha256, 字节)。确定性 tar.gz（排序、mtime=0、uid=0），跳过数据/敏感路径。"""
+    root_abs = os.path.abspath(root)
     files = []
-    for rel in paths:
-        rel = rel.strip().strip('/')
-        if not rel or rel.startswith('..') or os.path.isabs(rel):
+    for raw_rel in paths:
+        rel = _norm_code_rel(raw_rel)
+        if not rel:
             continue
-        p = os.path.join(root, rel)
+        p = os.path.join(root_abs, rel)
         if os.path.isdir(p):
             for d, ds, fs in os.walk(p):
-                ds[:] = sorted(x for x in ds if not CODE_DENY.search(os.path.relpath(os.path.join(d, x), root) + '/'))
-                files += [os.path.relpath(os.path.join(d, f), root) for f in sorted(fs)]
+                rel_d = _norm_code_rel(os.path.relpath(d, root_abs))
+                if rel_d is None and os.path.abspath(d) != root_abs:
+                    ds[:] = []
+                    continue
+                ds[:] = sorted(x for x in ds if _norm_code_rel(os.path.relpath(os.path.join(d, x), root_abs))
+                               and not CODE_DENY.search(os.path.relpath(os.path.join(d, x), root_abs).replace('\\', '/') + '/'))
+                for f in sorted(fs):
+                    rf = _norm_code_rel(os.path.relpath(os.path.join(d, f), root_abs))
+                    if rf:
+                        files.append(rf)
         elif os.path.isfile(p):
             files.append(rel)
-    files = sorted({f for f in files if not CODE_DENY.search(f) and os.path.getsize(os.path.join(root, f)) <= CODE_MAX_FILE})
+    files = sorted({f for f in files if not CODE_DENY.search(f) and os.path.getsize(os.path.join(root_abs, f)) <= CODE_MAX_FILE})
     if not files:
         return None, None
     buf = io.BytesIO()
     with gzip.GzipFile(filename='', mode='wb', fileobj=buf, compresslevel=6, mtime=0) as gz:
         with tarfile.open(fileobj=gz, mode='w') as tf:
             for f in files:
-                ti = tf.gettarinfo(os.path.join(root, f), arcname=f)
+                ti = tf.gettarinfo(os.path.join(root_abs, f), arcname=f)
                 ti.mtime, ti.uid, ti.gid, ti.uname, ti.gname = 0, 0, 0, '', ''
                 ti.pax_headers = {}
-                with open(os.path.join(root, f), 'rb') as fh:
+                with open(os.path.join(root_abs, f), 'rb') as fh:
                     tf.addfile(ti, fh)
     data = buf.getvalue()
     if len(data) > CODE_MAX_TOTAL:

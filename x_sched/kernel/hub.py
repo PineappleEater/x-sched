@@ -512,6 +512,12 @@ class Hub(PortableHub):
         toks = set(PIN.parse(reason))
         if not toks or (toks & {'sealed_data', 'checkpoint_resume', 'vllm_whole_card', 'huge_data'}):
             return
+        if any(x not in self.artifacts or not self.replicas.get(x) for x in t.artifacts_in):
+            return
+        if not self.relay.enabled and hasattr(self, 'unbundled_needs_files'):
+            unb = self.unbundled_needs_files(t)
+            if unb and any(f'work-static:{t.line}:{r}' not in self.replicas and not self.producer_of(t, r) for r in unb):
+                return
         soften_why = None
         if 'debug_single_host' in toks:
             max_est = float(ps.get('debug_max_est_s', 3600.0))
@@ -964,11 +970,40 @@ class Hub(PortableHub):
                     c = self.__dict__.get('_code_bytes')
                     if isinstance(c, dict):
                         c.pop(sha, None)
+                    cm = self.__dict__.get('_code_members')
+                    if isinstance(cm, dict):
+                        cm.pop(sha, None)
             except OSError:
                 continue
         if removed:
             self.log('code_gc', removed=removed, freed_mb=round(freed / 1e6, 2))
         return removed
+
+    @staticmethod
+    def validate_code_archive(data: bytes) -> frozenset[str]:
+        import io, tarfile
+        members = set()
+        with tarfile.open(fileobj=io.BytesIO(data), mode='r:gz') as tf:
+            for m in tf:
+                raw = str(m.name or '')
+                s = raw.replace('\\', '/')
+                while s.startswith('./'):
+                    s = s[2:]
+                s_clean = s.rstrip('/')
+                if not s_clean or s_clean == '.':
+                    if m.isdir():
+                        continue
+                    raise ValueError('code snapshot unsafe path ' + raw)
+                if s.startswith('/') or (len(s) >= 2 and s[1] == ':'):
+                    raise ValueError('code snapshot unsafe path ' + raw)
+                parts = [p for p in s_clean.split('/') if p and p != '.']
+                if not parts or any(p == '..' for p in parts):
+                    raise ValueError('code snapshot unsafe path ' + raw)
+                if not (m.isfile() or m.isdir()):
+                    raise ValueError('code snapshot unsafe path ' + raw)
+                for i in range(1, len(parts) + 1):
+                    members.add('/'.join(parts[:i]))
+        return frozenset(members)
 
     def put_code(self, sha, b64):
         """作业代码快照（xctl 提交时打包）：按 sha256 存一份，各机 agent 开跑前拉取对齐。"""
@@ -976,12 +1011,15 @@ class Hub(PortableHub):
         data = base64.b64decode(b64)
         if hashlib.sha256(data).hexdigest() != sha:
             raise ValueError('code snapshot sha256 mismatch')
+        members = self.validate_code_archive(data)
         p = self.code_path(sha)
         os.makedirs(os.path.dirname(p), exist_ok=True)
         if not os.path.exists(p):
             with open(p + '.tmp', 'wb') as f:
                 f.write(data)
             os.replace(p + '.tmp', p)
+        self.__dict__.setdefault('_code_bytes', {})[sha] = len(data)
+        self.__dict__.setdefault('_code_members', {})[sha] = members
         return dict(sha=sha, bytes=len(data))
 
     def finish_task(self, t, state, now):
@@ -1935,6 +1973,13 @@ class Hub(PortableHub):
             if t.hdr.get('dep_prefer') == '1' or ((port or gate_relaxed) and dep_local_active):   # 11-20 可移植 / 11-23 纯门禁：父池只是软偏好
                 prefer = prefer | {(self.pools_of.get(h) or [self.pool_of.get(h, 'pool:' + h)])[0] for h in
                                    (self.done_host.get(p) for p in t.after) if h}
+            csha_chk = str((t.hdr or {}).get('code_sha') or '').strip()
+            if self.relay.enabled and csha_chk and self.code_bytes(csha_chk) <= 0 and not (t.hdr or {}).get('git_commit'):
+                known_cp = self.code_pools().get(csha_chk, set())
+                if not known_cp:
+                    self.port_wait[t.id] = f'代码快照 {csha_chk[:12]} 未在 hub 就绪'
+                    continue
+                pools = (pools if pools is not None else frozenset(self.pool_of.values())) & frozenset(known_cp)
             if port:                                      # 11-20 可移植作业：检查点/中间产物/环境当作输入，缺的经中转搬
                 ids, restrict, block = self.resolve_inputs(t, now)
                 if block:
@@ -1953,6 +1998,21 @@ class Hub(PortableHub):
                     pools = (pools if pools is not None else allp) & reach
                 if restrict is not None:
                     pools = (pools if pools is not None else allp) & frozenset(restrict)
+            elif self.relay.enabled:
+                nf_ids, _, nf_block = self.resolve_needs_files(t, now)
+                if nf_block:
+                    self.port_wait[t.id] = nf_block
+                    continue
+                self.port_wait.pop(t.id, None)
+                if nf_ids:
+                    extra_in = tuple(x for x in nf_ids if x not in t.artifacts_in)
+                    if extra_in:
+                        allp = frozenset(self.pool_of.values())
+                        have = frozenset.intersection(*[frozenset(self.replicas.get(x) or {}) for x in extra_in])
+                        reach = frozenset(p for p in allp if self.relay.reachable(p)) | have
+                        if COLAB_POOL in allp:
+                            reach = reach | {COLAB_POOL}
+                        pools = (pools if pools is not None else allp) & reach
             rows = self.items.get(t.id)
             todo = sum(r['state'] == 'todo' for r in rows) if rows else 1
             leased = sum(r['state'] == 'leased' for r in rows) if rows else 0
@@ -2015,6 +2075,16 @@ class Hub(PortableHub):
             except OSError:
                 return 0
         return c[sha]
+
+    def code_members(self, sha) -> frozenset[str]:
+        cm = self.__dict__.setdefault('_code_members', {})
+        if sha not in cm:
+            try:
+                with open(self.code_path(sha), 'rb') as f:
+                    cm[sha] = self.validate_code_archive(f.read())
+            except (OSError, ValueError):
+                return frozenset()
+        return cm[sha]
 
     def code_pools(self):
         """code_sha -> 已经拿到过这份快照的池（该池主机上有作业以它开跑过；agent 本机缓存，同池共享 NAS 不重复算）。"""

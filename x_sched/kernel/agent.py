@@ -1833,16 +1833,66 @@ class Agent:
             pass
         return ''
 
+    _UNSAFE_SYMLINK_PREFIXES = (
+        '/etc', '/usr', '/bin', '/sbin', '/lib', '/lib64', '/var', '/tmp',
+        '/private/etc', '/private/var', '/private/tmp', '/proc', '/sys', '/dev', '/boot', '/root',
+    )
+    _UNSAFE_HOME_SUBDIRS = ('.ssh', '.gnupg', '.aws', '.config', '.xkernel')
+
+    def _is_safe_symlink_target(self, target_real: str, work_real: str) -> bool:
+        if target_real == work_real or target_real.startswith(work_real + os.sep):
+            return True
+        for extra in [self.cfg.get('data'), (self.cfg.get('env') or {}).get('XP_DATA'), *(self.cfg.get('allowed_symlink_roots') or [])]:
+            if extra:
+                er = os.path.realpath(os.path.expanduser(str(extra)))
+                if target_real == er or target_real.startswith(er + os.sep):
+                    return True
+        for bad in self._UNSAFE_SYMLINK_PREFIXES:
+            if target_real == bad or target_real.startswith(bad + os.sep):
+                return False
+        home_real = os.path.realpath(os.path.expanduser('~'))
+        for sub in self._UNSAFE_HOME_SUBDIRS:
+            hb = os.path.join(home_real, sub)
+            if target_real == hb or target_real.startswith(hb + os.sep):
+                return False
+        return target_real != '/'
+
+    def _prepare_safe_code_dst(self, work: str, raw_name: str):
+        s = str(raw_name or '').replace('\\', '/')
+        while s.startswith('./'):
+            s = s[2:]
+        if not s or s.startswith('/') or (len(s) >= 2 and s[1] == ':'):
+            return None, 'unsafe path ' + str(raw_name)
+        parts = [p for p in s.split('/') if p and p != '.']
+        if not parts or any(p == '..' for p in parts):
+            return None, 'unsafe path ' + str(raw_name)
+        cur = work
+        for seg in parts[:-1]:
+            cur = os.path.join(cur, seg)
+            if os.path.islink(cur):
+                if os.path.exists(cur):
+                    real_t = os.path.realpath(cur)
+                    if not os.path.isdir(real_t) or not self._is_safe_symlink_target(real_t, work):
+                        return None, 'unsafe path ' + str(raw_name)
+                else:
+                    try:
+                        os.unlink(cur)
+                    except OSError:
+                        pass
+                    os.makedirs(cur, exist_ok=True)
+            else:
+                os.makedirs(cur, exist_ok=True)
+        return os.path.join(cur, parts[-1]), None
+
     def _apply_tar_stream(self, tf):
         work = os.path.realpath(self.work)
         n = 0
         for m in tf:
             if not m.isfile():
                 continue
-            norm = os.path.normpath(m.name)
-            if os.path.isabs(m.name) or norm in ('.', '..') or norm.startswith('..' + os.sep):
-                return None, 'unsafe path ' + m.name
-            dst = os.path.join(work, norm)
+            dst, perr = self._prepare_safe_code_dst(work, m.name)
+            if perr:
+                return None, perr
             if os.path.islink(dst):
                 os.unlink(dst)
             fobj = tf.extractfile(m)
