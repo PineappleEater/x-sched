@@ -20,7 +20,9 @@ from .shared_vllm import (
     bwrap_mounts,
     bwrap_python_ro_mounts,
     bwrap_ro_bind_args,
+    pack_dir_tar_zst,
     recommend_kv_cache_gib,
+    stage_bundle_to_local_tmp,
 )
 from .torch_fast import (
     autocast_ctx,
@@ -91,7 +93,9 @@ __all__ = [
     "bwrap_mounts",
     "bwrap_python_ro_mounts",
     "bwrap_ro_bind_args",
+    "pack_dir_tar_zst",
     "recommend_kv_cache_gib",
+    "stage_bundle_to_local_tmp",
     "enable_fast_torch",
     "autocast_ctx",
     "safe_compile",

@@ -223,7 +223,15 @@ class RetroFixesTest(unittest.TestCase):
             header={},
         )]
         rf = perf_gate.check(formal_spec, header, self.td)
-        self.assertTrue(any('debug_single_host' in p for p in rf['problems']), rf['problems'])
+        self.assertTrue(any('debug_single_host' in p and 'hw_timing_fairness' in p for p in rf['problems']), rf['problems'])
+
+        cp_spec = [dict(
+            name='sm793-cp-bad',
+            script='#!/usr/bin/env bash\n# kind=eval\n# ckpts=4\n# gpu_gib=8\n# est_h=0.2\n# perf_probe=1\ncp -a /storage/data/toolbox /tmp/tb\n',
+            header={},
+        )]
+        rcp = perf_gate.check(cp_spec, header, self.td)
+        self.assertTrue(any('nas_cp_tree' in p and 'stage_bundle_to_local_tmp' in p for p in rcp['problems']), rcp['problems'])
 
         self.hub.cfg['pin_soften'] = dict(enabled=True, debug_max_est_s=3600.0, debug_max_24h=1)
         self.hub.op_submit([dict(name='dbg-s0', script='#!/usr/bin/env bash\nsleep 1\n',

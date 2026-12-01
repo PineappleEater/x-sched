@@ -553,6 +553,11 @@ _ANTIPATTERNS = (
         re.compile(r'rgb48le.{0,1200}rot90|rot90.{0,1200}rgb48le', re.S),
         '检测到整帧 rgb48le 色彩转换与 np.rot90 混用（90%+ 背景像素白算）；改用 x_sched.perf_kit.video_roi.yuv420_roi_to_rgb8 先裁 ROI 再转色旋转',
     ),
+    (
+        'nas_cp_tree',
+        re.compile(r'\bcp\s+-[a-zA-Z]*[arR][a-zA-Z]*\s+[^\n]*(?:/storage/|/mnt/nas/|site-packages|toolbox|\.envpack|\.venv\b)'),
+        '禁止在运行期对共享盘/虚拟环境数万小文件目录执行递归 cp -a/-r（跨机 NFS 元数据风暴会卡死数分钟）；请预打为 .tar.zst 并改用 x_sched.perf_kit.shared_vllm.stage_bundle_to_local_tmp 单流解压到本机 /tmp',
+    ),
 )
 
 
@@ -654,9 +659,9 @@ def check(specs, header_fn, root, extra=None, prior_gpu_h=0.0, tasks=None, now=N
             out['problems'].append(
                 f"{nm} 声明了硬钉（pools/machines）+ pin_reason=debug_single_host，但{'、'.join(why_bits)}："
                 f"hub.soften_pin 会自动清空 pools 导致静默扩池误派！"
-                f"请二选一：① 若正式分片确需限池（封存数据/>22G 显存/独占 vLLM/≥300G 数据/续训），改为真实枚举 "
-                f"sealed_data / vram_physical_min / vllm_whole_card / huge_data / checkpoint_resume；"
-                f"② 若可跨池运行，去掉 # pools= / # machines= 并声明 # env= / # needs= / # outputs="
+                f"请按实情改写：① 跨分片同硬件延迟/吞吐公平对照改用 hw_timing_fairness（自动绑 fairness_group 同池同硬件，不受 2/2 探针配额限制）；"
+                f"② 若封存数据/>22G 显存/独占 vLLM/≥300G 数据/续训，改为真实枚举 sealed_data / vram_physical_min / vllm_whole_card / huge_data / checkpoint_resume；"
+                f"③ 若可跨池运行，去掉 # pools= / # machines= 并务必写全 # needs=<数据标签> / # env= / # outputs="
             )
     for sp, h, d in zip(specs, hs, ds):
         p, e, w, kind = kind_problems(sp.get('name', '?'), dict(h, _script=sp.get('script') or ''), d, n_eval,

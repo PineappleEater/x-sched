@@ -175,6 +175,132 @@ def bwrap_ro_bind_args(
     return args
 
 
+def pack_dir_tar_zst(src_dir: str, out_archive: str | None = None) -> str:
+    """将含数万小文件的目录（如 `toolbox` / `site-packages`）一次性顺序打包为单文件 `.tar.zst`（无 zstd 时回退 `.tar.gz`）。"""
+    import hashlib
+    import shutil
+    import tarfile
+
+    src = os.path.abspath(src_dir)
+    if not os.path.isdir(src):
+        raise FileNotFoundError(f"src_dir is not a directory: {src}")
+    has_zstd = shutil.which("zstd") is not None
+    if out_archive is None:
+        ext = ".tar.zst" if has_zstd else ".tar.gz"
+        out_archive = src.rstrip("/") + ext
+    out = os.path.abspath(out_archive)
+    os.makedirs(os.path.dirname(out), exist_ok=True)
+    tmp = f"{out}.tmp.{os.getpid()}"
+    parent, base = os.path.dirname(src), os.path.basename(src)
+    try:
+        if out.endswith(".zst") and has_zstd:
+            cmd = f"tar -cf - -C { subprocess.list2cmdline([parent]) } { subprocess.list2cmdline([base]) } | zstd -1 -T2 -q -o { subprocess.list2cmdline([tmp]) }"
+            r = subprocess.run(["bash", "-c", f"set -o pipefail; {cmd}"], capture_output=True, text=True, timeout=600)
+            if r.returncode != 0:
+                raise RuntimeError(f"pack_dir_tar_zst failed: {r.stderr.strip()}")
+        else:
+            mode = "w:gz" if out.endswith((".tar.gz", ".tgz")) else "w"
+            with tarfile.open(tmp, mode=mode) as tf:
+                tf.add(src, arcname=base)
+        os.replace(tmp, out)
+    finally:
+        if os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+    _ = hashlib.sha256  # keep stdlib import local
+    return out
+
+
+def stage_bundle_to_local_tmp(
+    src_path: str,
+    *,
+    cache_root: str = "/tmp/xk-local-bundles",
+) -> str:
+    """将单文件归档（`.tar.zst` / `.tar.gz` / `.tar`，或同名旁路归档的目录）经跨进程 `flock` 一次性解压至本机 `/tmp`。
+
+    解决 SF-20261202-0124-02dd：避免多分片在 WHU/vol 共享 NAS 上并发 `cp -a` 数万小文件（`toolbox`/`site-packages`）
+    引发 7+ 分钟 NFS 元数据风暴。若传入目录且同路径旁存在 `<dir>.tar.zst` 或 `<dir>.tar.gz`，自动优先走单文件顺序流解压。
+    """
+    import fcntl
+    import hashlib
+    import shutil
+    import tarfile
+
+    cand = os.path.abspath(src_path)
+    if os.path.isdir(cand):
+        for ext in (".tar.zst", ".tar.gz", ".tgz", ".tar"):
+            if os.path.isfile(cand.rstrip("/") + ext):
+                cand = cand.rstrip("/") + ext
+                break
+    if not os.path.exists(cand):
+        raise FileNotFoundError(f"bundle source not found: {cand}")
+
+    st = os.stat(cand)
+    sig_raw = f"{cand}|{st.st_size}|{st.st_mtime_ns}"
+    sig = hashlib.sha1(sig_raw.encode("utf-8")).hexdigest()[:12]
+    stem = os.path.basename(cand.rstrip("/"))
+    for suf in (".tar.zst", ".tar.gz", ".tgz", ".tar"):
+        if stem.endswith(suf):
+            stem = stem[: -len(suf)]
+            break
+
+    os.makedirs(cache_root, exist_ok=True)
+    dest = os.path.join(cache_root, f"{stem}-{sig}")
+    ready = os.path.join(dest, ".xk_ready")
+    lock_p = os.path.join(cache_root, f".{stem}-{sig}.lock")
+
+    with open(lock_p, "w", encoding="utf-8") as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        if not os.path.isfile(ready):
+            part = f"{dest}.part.{os.getpid()}"
+            if os.path.exists(part):
+                shutil.rmtree(part, ignore_errors=True)
+            os.makedirs(part, exist_ok=True)
+            if os.path.isfile(cand):
+                if cand.endswith(".zst"):
+                    q_c = subprocess.list2cmdline([cand])
+                    q_p = subprocess.list2cmdline([part])
+                    r = subprocess.run(
+                        ["bash", "-c", f"set -o pipefail; zstd -dc -q {q_c} | tar -xf - -C {q_p}"],
+                        capture_output=True,
+                        text=True,
+                        timeout=600,
+                    )
+                    if r.returncode != 0:
+                        shutil.rmtree(part, ignore_errors=True)
+                        raise RuntimeError(f"zstd extract failed: {r.stderr.strip()}")
+                else:
+                    with tarfile.open(cand, mode="r:*") as tf:
+                        tf.extractall(part)
+            else:
+                # 兜底：若尚未预打 .tar.zst，也用单次顺序 tar 管道代替逐文件 cp -a 减少元数据往返
+                parent, base = os.path.dirname(cand), os.path.basename(cand)
+                q_par = subprocess.list2cmdline([parent])
+                q_base = subprocess.list2cmdline([base])
+                q_part = subprocess.list2cmdline([part])
+                r = subprocess.run(
+                    ["bash", "-c", f"set -o pipefail; tar -cf - -C {q_par} {q_base} | tar -xf - -C {q_part}"],
+                    capture_output=True,
+                    text=True,
+                    timeout=600,
+                )
+                if r.returncode != 0:
+                    shutil.rmtree(part, ignore_errors=True)
+                    raise RuntimeError(f"tar stream stage failed: {r.stderr.strip()}")
+            with open(os.path.join(part, ".xk_ready"), "w", encoding="utf-8") as rf:
+                rf.write(sig_raw + "\n")
+            if os.path.exists(dest):
+                shutil.rmtree(dest, ignore_errors=True)
+            os.replace(part, dest)
+
+    entries = [x for x in os.listdir(dest) if x != ".xk_ready"]
+    if len(entries) == 1 and os.path.isdir(os.path.join(dest, entries[0])):
+        return os.path.join(dest, entries[0])
+    return dest
+
+
 def recommend_kv_cache_gib(
     alloc_gib: float,
     model_weights_gib: float,
