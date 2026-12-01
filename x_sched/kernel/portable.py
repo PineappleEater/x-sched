@@ -14,6 +14,32 @@ import json, os, re, time
 
 import relay as R
 
+DETERMINISTIC_ERRS = ('dst_conflict', 'arg_too_long', 'src_missing')
+
+
+def err_kind(err: str) -> str:
+    e = (err or '').lower()
+    if 'add-only' in e or '内容不同' in (err or ''):
+        return 'dst_conflict'
+    if 'argument list too long' in e or 'e2big' in e:
+        return 'arg_too_long'
+    if 'missing' in e or 'no such file' in e or 'paths missing' in e or 'cannot stat' in e or 'does not exist' in e:
+        return 'src_missing'
+    if 'sha256 mismatch' in e:
+        return 'checksum'
+    if any(k in e for k in ('timed out', 'timeout', 'broken pipe', 'connection closed', 'connection reset', 'banner')):
+        return 'network'
+    if 'token' in e or 'drive' in e:
+        return 'drive'
+    return 'other' if e else 'unknown'
+
+
+DETERMINISTIC_ACTIONS = {
+    'dst_conflict': '目标池已有同名且内容不同的文件（add-only 保护不覆盖）：请将新作业输出路径改名保留，或人工核验后执行 xctl portable sync 裁决',
+    'src_missing': '源池产物文件缺失或已被清理：不再自动重试；若仍需该产物请重跑上游作业或补齐源目录',
+    'arg_too_long': '单次打包路径参数超长（E2BIG）：请改为按父目录声明 # outputs= 而非逐文件枚举',
+}
+
 LEGACY_RETIRED = 'data_local_only'
 HW_TOKENS = ('hw_timing_fairness', 'vram_physical_min', 'vllm_whole_card', 'debug_single_host', 'checkpoint_resume',
              'sealed_data', 'huge_data')
@@ -37,7 +63,7 @@ class PortableHub:
         except (OSError, ValueError):
             self.port = {}
         self.port.setdefault('rollout', self.cfg.get('portable_rollout', []))
-        self.port_ts, self.port_block, self.port_cool, self.port_err, self._outs = 0.0, {}, {}, {}, {}
+        self.port_ts, self.port_block, self.port_cool, self.port_err, self.port_det_fail, self._outs = 0.0, {}, {}, {}, {}, {}
         self.port_inputs = {}                 # task -> 本轮解析出的输入（why 用）
         self.port_wait = {}                   # task -> 不能派的原因（环境没建、输入分散）：why / advice 用
 
@@ -341,6 +367,8 @@ class PortableHub:
                     self.db.del_replica(aid, p)
                 self.artifacts[aid] = art
                 self.db.put_artifact(art)
+                for k_df in [k for k, v in list(self.port_det_fail.items()) if k[0] == aid and v.get('sha') != r['sha']]:
+                    self.port_det_fail.pop(k_df, None)
                 reps[pool] = '$XP_WORK'
                 self.db.put_replica(aid, pool, '$XP_WORK', now)
                 self.log('work_registered', artifact=aid, pool=pool, sha=r['sha'][:16], bytes=r['bytes'], files=r['files'])
@@ -358,6 +386,7 @@ class PortableHub:
             art, t = self.artifacts.get(aid), self.tasks.get(job.get('task') or '')
             if res.get('ok'):
                 self.port_err.pop((aid, dst), None)
+                self.port_det_fail.pop((aid, dst), None)
                 path = '$XP_WORK' if job['kind'] == 'copy' and job.get('root') == 'work' else res.get('path') or res.get('base') or ''
                 if job['kind'] == 'copy' and job.get('root') == 'data':
                     path = os.path.join(res.get('base') or '', job['rels'][0])
@@ -395,28 +424,48 @@ class PortableHub:
                     self.db.put_task(t)
             else:
                 err_s = res.get('err') or ''
-                if job.get('purpose') in ('sync', 'partial_sync') and 'add-only' in err_s:
-                    self.log('relay_preserved_existing', artifact=aid, src=job.get('src'), dst=dst,
-                             purpose=job.get('purpose'), err=err_s[:240])
-                    if t is not None:
-                        hdr_k = 'sync' if job.get('purpose') == 'sync' else 'partial_sync'
-                        st_v = 'synced_preserved_existing' if hdr_k == 'sync' else 'salvaged_preserved_existing'
-                        t.hdr[hdr_k] = dict(state=st_v, pool=dst, src=job.get('src'), err=err_s[:200], ts=round(now))
+                ek = err_kind(err_s)
+                if ek in DETERMINISTIC_ERRS:
+                    act = DETERMINISTIC_ACTIONS.get(ek, '确定性传输错误，需人工裁决，不再自动重试')
+                    self.port_det_fail[(aid, dst)] = dict(
+                        err_kind=ek, err=err_s[:200], action=act,
+                        sha=art.sha256 if art is not None else '', ts=round(now),
+                    )
+                    self.port_cool.pop(('fail', aid, dst), None)
+                    self.port_cool.pop((aid, dst), None)
+                    self.port_err[(aid, dst)] = f'[{ek}] {err_s[:140]}'
+                    self.log('relay_failed', artifact=aid, src=job.get('src'), dst=dst, purpose=job.get('purpose'),
+                             err=err_s[:300], err_kind=ek, deterministic=True, n=1)
+                    if t is not None and job.get('purpose') == 'sync':
+                        t.hdr['sync'] = dict(state='sync_failed', deterministic=True, err_kind=ek, action=act,
+                                             pool=dst, src=job.get('src'), err=err_s[:200], n=1, ts=round(now))
+                        self.db.put_task(t)
+                    elif t is not None and job.get('purpose') == 'partial_sync':
+                        t.hdr['partial_sync'] = dict(state='salvage_failed', deterministic=True, err_kind=ek, action=act,
+                                                     pool=dst, src=job.get('src'), err=err_s[:200], n=1, ts=round(now))
+                        self.db.put_task(t)
+                    elif t is not None and job.get('purpose') == 'drive_archive':
+                        t.hdr['drive_archive'] = dict(state='archive_failed', deterministic=True, err_kind=ek, action=act,
+                                                      err=err_s[:200], n=1, ts=round(now))
                         self.db.put_task(t)
                 else:
                     n = self.port_cool.get(('fail', aid, dst), 0) + 1
                     self.port_cool[('fail', aid, dst)] = n
                     self.port_cool[(aid, dst)] = now + min(RETRY_S * n, 6 * 3600)
                     self.port_err[(aid, dst)] = err_s[:160]
-                    self.log('relay_failed', artifact=aid, src=job.get('src'), dst=dst, purpose=job.get('purpose'), err=err_s[:300], n=n)
+                    self.log('relay_failed', artifact=aid, src=job.get('src'), dst=dst, purpose=job.get('purpose'),
+                             err=err_s[:300], err_kind=ek, deterministic=False, n=n)
                     if t is not None and job.get('purpose') == 'sync':
-                        t.hdr['sync'] = dict(state='sync_failed', pool=dst, err=err_s[:200], n=n, ts=round(now))
+                        t.hdr['sync'] = dict(state='sync_failed', deterministic=False, err_kind=ek,
+                                             pool=dst, err=err_s[:200], n=n, ts=round(now))
                         self.db.put_task(t)
                     elif t is not None and job.get('purpose') == 'partial_sync':
-                        t.hdr['partial_sync'] = dict(state='salvage_failed', pool=dst, err=err_s[:200], n=n, ts=round(now))
+                        t.hdr['partial_sync'] = dict(state='salvage_failed', deterministic=False, err_kind=ek,
+                                                     pool=dst, err=err_s[:200], n=n, ts=round(now))
                         self.db.put_task(t)
                     elif t is not None and job.get('purpose') == 'drive_archive':
-                        t.hdr['drive_archive'] = dict(state='archive_failed', err=err_s[:200], n=n, ts=round(now))
+                        t.hdr['drive_archive'] = dict(state='archive_failed', deterministic=False, err_kind=ek,
+                                                      err=err_s[:200], n=n, ts=round(now))
                         self.db.put_task(t)
                     if n == 3:
                         self.alert(f"中转 {aid} {job.get('src')}→{dst} 连续 3 次失败：{err_s[:160]}", self.cfg.get('control_host', 'hub'))
@@ -520,17 +569,27 @@ class PortableHub:
                 import traceback; traceback.print_exc()
         for t in self.tasks.values():
             s = (t.hdr or {}).get('sync') or {}
-            if s.get('state') == 'sync_failed' and now >= self.port_cool.get(('work:' + t.id, s.get('pool')), 0):
-                art = self.artifacts.get('work:' + t.id)
-                src = next(iter(sorted(p for p in self.replicas.get('work:' + t.id, {}) if p != s.get('pool'))), None)
-                if art and src:
-                    t.hdr['sync'] = dict(s, state='syncing')
-                    self.relay_copy(art.id, src, s['pool'], now, purpose='sync', task=t.id)
+            if s.get('state') == 'sync_failed':
+                if s.get('deterministic') or err_kind(s.get('err') or '') in DETERMINISTIC_ERRS:
+                    if not s.get('deterministic'):
+                        ek = err_kind(s.get('err') or '')
+                        t.hdr['sync'] = dict(s, deterministic=True, err_kind=ek, action=DETERMINISTIC_ACTIONS.get(ek, ''))
+                        self.db.put_task(t)
+                    continue
+                if now >= self.port_cool.get(('work:' + t.id, s.get('pool')), 0):
+                    art = self.artifacts.get('work:' + t.id)
+                    src = next(iter(sorted(p for p in self.replicas.get('work:' + t.id, {}) if p != s.get('pool'))), None)
+                    if art and src:
+                        t.hdr['sync'] = dict(s, state='syncing')
+                        self.relay_copy(art.id, src, s['pool'], now, purpose='sync', task=t.id)
 
     # -------------------------------------------------------------- 搬运入口（替代 send_stage）
-    def relay_copy(self, aid, src, dst, now, purpose='stage', task=None, src_base=None, dst_base=None, delta=False):
+    def relay_copy(self, aid, src, dst, now, purpose='stage', task=None, src_base=None, dst_base=None, delta=False, force=False):
         a = self.artifacts.get(aid)
-        if a is None or now < self.port_cool.get((aid, dst), 0):
+        if a is None or (not force and now < self.port_cool.get((aid, dst), 0)):
+            return False
+        det = getattr(self, 'port_det_fail', {}).get((aid, dst))
+        if det and not force and (not det.get('sha') or det.get('sha') == (a.sha256 or '')):
             return False
         if hasattr(self, 'pool_standby_off') and (self.pool_standby_off(src, now) or self.pool_standby_off(dst, now)):
             return False
@@ -730,6 +789,8 @@ class PortableHub:
             a = next((x for x in self.attempts.values() if x.task == t.id and x.state == 'done'), None)
             if t.state != 'done' or a is None:
                 raise ValueError(f'{t.id} is {t.state}')
+            for k_df in [k for k in list(self.port_det_fail) if k[0] == 'work:' + t.id]:
+                self.port_det_fail.pop(k_df, None)
             self.on_task_done(t, a.host, now)
             return dict(task=t.id, sync=t.hdr.get('sync'))
         return self.portable_status()
@@ -784,6 +845,12 @@ class PortableHub:
             aid = 'work:' + t.id
             home = self.task_home(t)
             if not home or home in (self.replicas.get(aid) or {}):
+                continue
+            sync_meta = (t.hdr or {}).get('sync') or {}
+            sync_st = sync_meta.get('state') or ''
+            if sync_st in ('measuring', 'syncing', 'restricted', 'too_big', 'outputs_missing', 'synced_preserved_existing'):
+                continue
+            if sync_st == 'sync_failed' and (not force or sync_meta.get('deterministic') or err_kind(sync_meta.get('err') or '') in DETERMINISTIC_ERRS):
                 continue
             host = self.done_host.get(t.id)
             pool = self.out_pool(host)

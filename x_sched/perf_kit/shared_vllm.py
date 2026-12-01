@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import subprocess
 import sys
@@ -220,7 +221,7 @@ def stage_bundle_to_local_tmp(
 ) -> str:
     """将单文件归档（`.tar.zst` / `.tar.gz` / `.tar`，或同名旁路归档的目录）经跨进程 `flock` 一次性解压至本机 `/tmp`。
 
-    解决 SF-20261202-0124-02dd：避免多分片在 WHU/vol 共享 NAS 上并发 `cp -a` 数万小文件（`toolbox`/`site-packages`）
+    解决 SF-20261202-0124-02dd：避免多分片在共享 NAS 上并发 `cp -a` 数万小文件（`toolbox`/`site-packages`）
     引发 7+ 分钟 NFS 元数据风暴。若传入目录且同路径旁存在 `<dir>.tar.zst` 或 `<dir>.tar.gz`，自动优先走单文件顺序流解压。
     """
     import fcntl
@@ -251,9 +252,60 @@ def stage_bundle_to_local_tmp(
     ready = os.path.join(dest, ".xk_ready")
     lock_p = os.path.join(cache_root, f".{stem}-{sig}.lock")
 
+    def _touch_tree(root_dir: str) -> int:
+        count = 0
+        now_ns = time.time_ns()
+        for rdir, dnames, fnames in os.walk(root_dir):
+            try:
+                os.utime(rdir, ns=(now_ns, now_ns))
+            except OSError:
+                pass
+            for dn in dnames:
+                p_d = os.path.join(rdir, dn)
+                try:
+                    os.utime(p_d, ns=(now_ns, now_ns), follow_symlinks=False)
+                except (OSError, NotImplementedError):
+                    pass
+            for fn in fnames:
+                if fn == ".xk_ready":
+                    continue
+                count += 1
+                p_f = os.path.join(rdir, fn)
+                try:
+                    os.utime(p_f, ns=(now_ns, now_ns), follow_symlinks=False)
+                except (OSError, NotImplementedError):
+                    pass
+        return count
+
+    def _ready_intact(dest_dir: str, ready_file: str) -> bool:
+        if not os.path.isfile(ready_file) or not os.path.isdir(dest_dir):
+            return False
+        try:
+            with open(ready_file, encoding="utf-8") as _rf:
+                raw = _rf.read().strip()
+            meta = json.loads(raw) if raw.startswith("{") else None
+        except (OSError, ValueError):
+            meta = None
+        if not isinstance(meta, dict) or meta.get("sig") != sig_raw or "n_files" not in meta:
+            return False
+        # 若距上次刷新已超 1 小时，或需核验宿主机 tmpwatch/tmpreaper 是否按旧 mtime 删空了部分文件（SF-20261202-0551-9a07），
+        # 核对文件总数；一致则顺手刷新 mtime，不一致则判失效触发完整重解压。
+        actual = sum(len([f for f in fs if f != ".xk_ready"]) for _, _, fs in os.walk(dest_dir))
+        if actual != int(meta["n_files"]):
+            return False
+        if time.time() - float(meta.get("ts") or 0) >= 3600:
+            _touch_tree(dest_dir)
+            try:
+                meta["ts"] = round(time.time(), 2)
+                with open(ready_file, "w", encoding="utf-8") as rf:
+                    json.dump(meta, rf)
+            except OSError:
+                pass
+        return True
+
     with open(lock_p, "w", encoding="utf-8") as lk:
         fcntl.flock(lk, fcntl.LOCK_EX)
-        if not os.path.isfile(ready):
+        if not _ready_intact(dest, ready):
             part = f"{dest}.part.{os.getpid()}"
             if os.path.exists(part):
                 shutil.rmtree(part, ignore_errors=True)
@@ -263,7 +315,7 @@ def stage_bundle_to_local_tmp(
                     q_c = subprocess.list2cmdline([cand])
                     q_p = subprocess.list2cmdline([part])
                     r = subprocess.run(
-                        ["bash", "-c", f"set -o pipefail; zstd -dc -q {q_c} | tar -xf - -C {q_p}"],
+                        ["bash", "-c", f"set -o pipefail; zstd -dc -q {q_c} | tar -m -xf - -C {q_p}"],
                         capture_output=True,
                         text=True,
                         timeout=600,
@@ -275,13 +327,13 @@ def stage_bundle_to_local_tmp(
                     with tarfile.open(cand, mode="r:*") as tf:
                         tf.extractall(part)
             else:
-                # 兜底：若尚未预打 .tar.zst，也用单次顺序 tar 管道代替逐文件 cp -a 减少元数据往返
+                # 兜底：若尚未预打 .tar.zst，也用单次顺序 tar 管道代替逐文件 cp -a 减少元数据往返，并加 -m 刷新 mtime
                 parent, base = os.path.dirname(cand), os.path.basename(cand)
                 q_par = subprocess.list2cmdline([parent])
                 q_base = subprocess.list2cmdline([base])
                 q_part = subprocess.list2cmdline([part])
                 r = subprocess.run(
-                    ["bash", "-c", f"set -o pipefail; tar -cf - -C {q_par} {q_base} | tar -xf - -C {q_part}"],
+                    ["bash", "-c", f"set -o pipefail; tar -cf - -C {q_par} {q_base} | tar -m -xf - -C {q_part}"],
                     capture_output=True,
                     text=True,
                     timeout=600,
@@ -289,8 +341,9 @@ def stage_bundle_to_local_tmp(
                 if r.returncode != 0:
                     shutil.rmtree(part, ignore_errors=True)
                     raise RuntimeError(f"tar stream stage failed: {r.stderr.strip()}")
+            n_files = _touch_tree(part)
             with open(os.path.join(part, ".xk_ready"), "w", encoding="utf-8") as rf:
-                rf.write(sig_raw + "\n")
+                json.dump({"sig": sig_raw, "n_files": n_files, "ts": round(time.time(), 2)}, rf)
             if os.path.exists(dest):
                 shutil.rmtree(dest, ignore_errors=True)
             os.replace(part, dest)

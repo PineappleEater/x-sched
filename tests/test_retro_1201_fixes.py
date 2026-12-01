@@ -93,26 +93,51 @@ class RetroFixesTest(unittest.TestCase):
         ok_url = serve_once(b'HTTP/1.1 200 Connection established')
         self.assertTrue(R.Relay._proxy_can_connect(ok_url, timeout=1.0))
 
-    def test_add_only_sync_mismatch_marks_preserved_and_stops_retry_loop(self):
-        t = self._sub(
-            'run792-r0',
-            '#!/usr/bin/env bash\necho new > "$XP_WORK/runs/r792/out.json"\n',
-            line='sm', gpu_gib=4.0, outputs=['runs/r792/out.json'],
-        )
-        art = Artifact('work:run792-r0', 'aaaa1111bbbb2222cccc3333dddd4444', 12, 'work', 'work', ['runs/r792/out.json'], self.now)
-        self.hub.artifacts[art.id] = art
-        self.hub.replicas[art.id] = {'pool:b': '$XP_WORK'}
-        t.hdr['sync'] = dict(state='syncing', pool='pool:a', src='pool:b', sha=art.sha256, ts=round(self.now))
+    def test_deterministic_relay_errors_stop_immediately_while_network_retries(self):
+        cases = [
+            ('run792-r0', 'dst_conflict', 'sha256 mismatch on pool:a: 111122223333 != aaaa1111bbbb（add-only：DST 已有且内容不同的文件被保留）'),
+            ('run792-r1', 'src_missing', 'transfer pool:b->pool:a: tar: runs/r792/out.json: Cannot stat: No such file or directory'),
+            ('run792-r2', 'arg_too_long', 'OSError: [Errno 7] Argument list too long'),
+        ]
+        for idx, (tname, expected_kind, err_msg) in enumerate(cases):
+            t = self._sub(
+                tname,
+                f'#!/usr/bin/env bash\necho new > "$XP_WORK/runs/{tname}/out.json"\n',
+                line='sm', gpu_gib=4.0, outputs=[f'runs/{tname}/out.json'],
+            )
+            t.state = 'done'
+            self.hub.done_host[t.id] = 'b'
+            art = Artifact(f'work:{tname}', f'{idx:032x}', 12, 'normal', 'work', None, [f'runs/{tname}/out.json'], 'work', self.now)
+            self.hub.artifacts[art.id] = art
+            self.hub.replicas[art.id] = {'pool:b': '$XP_WORK'}
+            t.hdr['sync'] = dict(state='syncing', pool='pool:a', src='pool:b', sha=art.sha256, ts=round(self.now))
 
-        res = dict(ok=False, err='sha256 mismatch on pool:a: 111122223333 != aaaa1111bbbb（add-only：DST 已有且内容不同的文件被保留）')
-        job = dict(kind='copy', key=('copy', art.id, 'pool:a'), aid=art.id, src='pool:b', dst='pool:a',
-                   purpose='sync', task=t.id, add_only=True, result=res)
-        self.hub.on_relay(job)
+            job = dict(kind='copy', key=('copy', art.id, 'pool:a'), aid=art.id, src='pool:b', dst='pool:a',
+                       purpose='sync', task=t.id, add_only=True, result=dict(ok=False, err=err_msg))
+            self.hub.on_relay(job)
 
-        self.assertEqual(t.hdr['sync']['state'], 'synced_preserved_existing')
-        self.assertEqual(self.hub.port_cool.get(('fail', art.id, 'pool:a'), 0), 0)
-        self.hub.sync_tick(self.now + 7200)
-        self.assertEqual(t.hdr['sync']['state'], 'synced_preserved_existing')
+            sync_info = t.hdr['sync']
+            self.assertEqual(sync_info['state'], 'sync_failed')
+            self.assertTrue(sync_info['deterministic'])
+            self.assertEqual(sync_info['err_kind'], expected_kind)
+            self.assertTrue(sync_info.get('action'))
+            self.assertEqual(self.hub.port_cool.get(('fail', art.id, 'pool:a'), 0), 0)
+            self.hub.sync_tick(self.now + 7200)
+            self.hub.backfill(self.now + 7200)
+            self.assertFalse(self.hub.relay_copy(art.id, 'pool:b', 'pool:a', self.now + 7200, purpose='sync', task=t.id))
+            self.assertEqual(t.hdr['sync']['state'], 'sync_failed')
+
+        tn = self._sub('run792-net', '#!/usr/bin/env bash\necho ok > "$XP_WORK/runs/net/o.json"\n',
+                       line='sm', gpu_gib=4.0, outputs=['runs/net/o.json'])
+        art_n = Artifact('work:run792-net', 'f' * 32, 8, 'normal', 'work', None, ['runs/net/o.json'], 'work', self.now)
+        self.hub.artifacts[art_n.id] = art_n
+        self.hub.replicas[art_n.id] = {'pool:b': '$XP_WORK'}
+        tn.hdr['sync'] = dict(state='syncing', pool='pool:a', src='pool:b', sha=art_n.sha256, ts=round(self.now))
+        self.hub.on_relay(dict(kind='copy', key=('copy', art_n.id, 'pool:a'), aid=art_n.id, src='pool:b', dst='pool:a',
+                               purpose='sync', task=tn.id, result=dict(ok=False, err='ssh: Connection timed out')))
+        self.assertFalse(tn.hdr['sync']['deterministic'])
+        self.assertEqual(tn.hdr['sync']['err_kind'], 'network')
+        self.assertEqual(self.hub.port_cool.get(('fail', art_n.id, 'pool:a')), 1)
 
     def test_gpu_oom_escalate_propagates_to_pending_siblings(self):
         t0 = self._sub('oomfam-s0', line='sm', gpu_gib=6.0)
@@ -299,6 +324,30 @@ class RetroFixesTest(unittest.TestCase):
             'legacy-ds.v1': os.path.join(xp_data, 'legacy-ds.v1'),
             'sots-d3-resp': os.path.join(xp_data, 'stage/sots-d3-resp'),
         })
+
+    def test_stage_bundle_refreshes_mtime_and_recovers_from_tmpwatch_eviction(self):
+        from x_sched.perf_kit import pack_dir_tar_zst, stage_bundle_to_local_tmp
+
+        td = tempfile.mkdtemp()
+        src_tb = os.path.join(td, 'nas', 'toolbox')
+        os.makedirs(os.path.join(src_tb, 'mne'), exist_ok=True)
+        stub = os.path.join(src_tb, 'mne', '__init__.pyi')
+        _write(stub, 'def read_raw() -> None: ...\n')
+        old_ts = time.time() - 30 * 86400
+        os.utime(stub, (old_ts, old_ts))
+
+        arc = pack_dir_tar_zst(src_tb)
+        cache_dir = os.path.join(td, 'local_tmp')
+        t_before = time.time()
+        staged = stage_bundle_to_local_tmp(arc, cache_root=cache_dir)
+        staged_stub = os.path.join(staged, 'mne', '__init__.pyi')
+        self.assertTrue(os.path.isfile(staged_stub))
+        self.assertGreaterEqual(os.path.getmtime(staged_stub), t_before - 5.0)
+
+        os.remove(staged_stub)
+        staged2 = stage_bundle_to_local_tmp(arc, cache_root=cache_dir)
+        self.assertEqual(staged2, staged)
+        self.assertTrue(os.path.isfile(staged_stub))
 
 
 if __name__ == '__main__':
