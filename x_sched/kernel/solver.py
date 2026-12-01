@@ -43,6 +43,7 @@ DEFAULTS = dict(pack=0.92, pack_sm=2.0, preempt_tries=4, w_cap=4.0, min_rem_s=60
                 colab_a100_min_gib=22.0,   # 11-18：A100（6.73 CU/h，L4 的 3.5 倍）开机条件：单个作业 >22 GiB（L4 放不下），
                 colab_a100_open_gib=20.0,
                 reserve_after_s=1200.0,
+                quota_release_idle_s=90.0, # fast-release idle reserved slot when another ready task in the same quota_group waits on quota
                 # 11-19 用户用卡优先规则：包月/自有（4v）和 win 第一优先；共享机保底卡数内次之，超出保底只在别处放不下时用。
                 # 保底按“机器组”数：gpu-cluster 与 gpu-node-c 共用 4 张（同一预约额度组）。
                 prime_hosts=(), host_baseline={},
@@ -354,7 +355,7 @@ class _Round:
         self.colab_fam = {(r.family or r.task) for r in s.running
                           if r.host in self.drive_hosts and now - (r.started_ts or now) < COLAB_STABLE_S}
         self.colab_booting = any(x.state == 'booting' for x in s.slots if x.host in self.drive_hosts)
-        self.leta, self.gain_blocked = {}, False
+        self.leta, self.gain_blocked, self._task_quota_wait = {}, False, set()
         # 11-19 重训练叠放闸门：每卡在跑重训练数 hk、最新一个的启动时刻 hlast、是否有关键路径重训练 hcrit；本轮已加过重训练的卡 hadd
         self.hk, self.hlast, self.hcrit, self.hadd = collections.Counter(), {}, set(), set()
         self.hwhole, self._hh = set(), None      # 11-19 按类型：有整卡作业（train-large/llm-serve 大显存）的卡；有待放重训练可去的主机（懒算）
@@ -598,6 +599,7 @@ class _Round:
         return best[1] if best else None
 
     def best_slot(self, t, pools):
+        self._task_quota_wait = set()
         P, best, rq = self.P, None, t.req
         pack = P['pack']
         gpu = rq.vram > 0 or t.exclusive
@@ -663,6 +665,8 @@ class _Round:
                     continue      # 11-19 重训练叠放闸门（Colab 不受限：burn 模式要吃满已开的卡，且有同族扇出护栏）
                 if sl.state != 'up':
                     if not self.slot_usable(sl) or (colab and sl.state == 'acquirable' and self.colab_booting):
+                        if sl.state == 'acquirable' and sl.quota_group and self.quota_used.get(sl.quota_group, 0) >= self.s.quotas.get(sl.quota_group, 10**9):
+                            self._task_quota_wait.add(sl.quota_group)
                         continue
                     boot = sl.boot_s
                 else:
@@ -937,7 +941,7 @@ def solve(s, now: float) -> list:
         return (t.filler, prio.get(t.id, t.priority), sh > 1.0, sh, t.submit_ts, t.id, line, qi)
     heap = [item(line, 0) for line in sorted(queues)]
     heapq.heapify(heap)
-    infeasible, no_victim, tries, reserved_keys = {}, set(), 0, set()     # 可行性只降不升：同约束下更大的需求向量也放不下
+    infeasible, no_victim, tries, reserved_keys, quota_blocked_groups = {}, set(), 0, set(), set()     # 可行性只降不升：同约束下更大的需求向量也放不下
     cur = heapq.heappop(heap) if heap else None
     while cur is not None:
         line, qi = cur[6], cur[7]
@@ -948,6 +952,7 @@ def solve(s, now: float) -> list:
         key = (pools, t.requires_cap, t.artifacts_in, R.group_tier.get(t.fairness_group) if t.fairness_group else None)
         vec = (rq.vram, rq.sm, rq.cpu, rq.ram, t.exclusive)
         blocked = placed = False
+        R._task_quota_wait = set()
         for f in infeasible.get(key, ()):
             if f[0] <= vec[0] and f[1] <= vec[1] and f[2] <= vec[2] and f[3] <= vec[3] and f[4] <= vec[4]:
                 blocked = True
@@ -963,8 +968,10 @@ def solve(s, now: float) -> list:
                 R.commit_run(t, best[1], best[2])
                 placed = True
                 entry[1] -= 1
-            elif not R.gain_blocked:          # 只因 Colab 收益不足没放：与 est 有关，不能推给同约束的其他作业
-                infeasible.setdefault(key, []).append(vec)
+            else:
+                quota_blocked_groups.update(R._task_quota_wait)
+                if not R.gain_blocked:        # 只因 Colab 收益不足没放：与 est 有关，不能推给同约束的其他作业
+                    infeasible.setdefault(key, []).append(vec)
         if not placed and not t.filler and (t.workers == 0 or not t.array):
             pre = False
             if tries < P['preempt_tries'] and (key, vec) not in no_victim:
@@ -981,11 +988,16 @@ def solve(s, now: float) -> list:
                 R.reserve_for(t, pools)
         nxt = item(line, qi) if placed and entry[1] > 0 else item(line, qi + 1) if qi + 1 < len(queues[line]) else None
         cur = heapq.heappushpop(heap, nxt) if nxt is not None else heapq.heappop(heap) if heap else None
-    # 退掉空闲的付费/预约卡（Colab 空闲 ≥ 60 s，预约卡按 release_idle_s）
+    # 退掉空闲的付费/预约卡（Colab 空闲 ≥ 60 s，预约卡平时按 release_idle_s；同 quota_group 有作业等配额时按 quota_release_idle_s 快退）
+    q_rel_s = float(P.get('quota_release_idle_s', 90.0))
     for sl in sorted(R.slots.values(), key=lambda x: x.id):
+        q_wait = bool(sl.quota_group and sl.quota_group in quota_blocked_groups)
+        need_idle = min(sl.release_idle_s, q_rel_s) if q_wait else sl.release_idle_s
         if ((sl.acquire_cost > 0 or sl.quota_group) and sl.index is not None and sl.state == 'up' and R.su[sl.id][2] == 0
-                and sl.id not in R.used_now and sl.idle_since is not None and now - sl.idle_since >= sl.release_idle_s):
-            out.append(Decision('release', slot=sl.id, reason=f'idle {now - sl.idle_since:.0f}s'))
+                and sl.id not in R.used_now and sl.idle_since is not None and now - sl.idle_since >= need_idle):
+            why = (f'idle {now - sl.idle_since:.0f}s (quota {sl.quota_group} waiter)'
+                   if (q_wait and need_idle < sl.release_idle_s) else f'idle {now - sl.idle_since:.0f}s')
+            out.append(Decision('release', slot=sl.id, reason=why))
     return out
 
 

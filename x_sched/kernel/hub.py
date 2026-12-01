@@ -470,6 +470,7 @@ class Hub(PortableHub):
                 self.log('rejected', task=t.id, why=why)
         ok = [t for t in tasks if t.id not in rejected]
         warnings = {}
+        ok_by_id = {t.id: t for t in ok}
         for t in ok:
             self.tasks[t.id] = t
             self.db.put_task(t)
@@ -477,12 +478,34 @@ class Hub(PortableHub):
                 self.items[t.id] = [dict(state='todo', worker=None, tries=0, rc=None) for _ in range(t.items)]
                 self.db.put_items(t.id, self.items[t.id])
             self.log('submit', task=t.id, line=t.line, items=t.items)
+            tw = []
             ps_info = (t.hdr or {}).get('pin_softened')
             if ps_info:
-                warnings[t.id] = (
+                tw.append(
                     f"PIN_SOFTENED: 硬钉 pools={ps_info.get('orig')} 已自动降为软偏好 prefer"
                     f"（原因：{ps_info.get('why')}），作业可能跨池派发；若确需硬钉请改用受保护枚举"
                 )
+            sc = t.script or ''
+            if (t.artifacts_in
+                    and not re.search(r'\b(XK_STAGE_|XK_STAGE_PATHS|XP_DATA)\b', sc)
+                    and (not re.search(r'\.py\b', sc) or re.search(r'(/storage/|/data/|/mnt/)', sc))):
+                tw.append(
+                    f"LINT_NEEDS_STAGE_ENV: declared # needs={','.join(t.artifacts_in)} without referencing XK_STAGE_<ID>/XK_STAGE_PATHS/XP_DATA"
+                )
+            if t.after and not t.artifacts_in and t.pools is None and not (hasattr(self, 'portable_on') and self.portable_on(t)):
+                for pid in t.after:
+                    par = ok_by_id.get(pid) or self.tasks.get(pid)
+                    if par is None or self.is_pure_gate_after(t, [par]):
+                        continue
+                    p_outs = (par.hdr or {}).get('outputs') or ()
+                    if p_outs and par.pools:
+                        tw.append(
+                            f"LINT_AFTER_POOL_OR_NEEDS: upstream {pid} pinned to {sorted(par.pools)} with outputs={list(p_outs)[:2]} "
+                            f"while downstream has no # needs= / pools / portable"
+                        )
+                        break
+            if tw:
+                warnings[t.id] = ' | '.join(tw)
         self.dirty = True
         res = dict(accepted=[t.id for t in ok], rejected=rejected)
         if warnings:
@@ -574,11 +597,23 @@ class Hub(PortableHub):
                     return False
         return True
 
+    def _maybe_clear_orphan_hold_on_cancel(self, fam):
+        h = self.fam_hold.get(fam) if fam else None
+        if not h or h.get('reason') == 'manual':
+            return
+        if not any(x.state not in TERMINAL for x in self.tasks.values() if x.family == fam):
+            self.fam_hold.pop(fam, None)
+            for k in [k for k in self.fam_fail if k[0] == fam]:
+                self.fam_fail.pop(k)
+            self.save_hold()
+            self.log('FAMILY_HOLD_PRUNED', family=fam, reason='cancelled_no_active_tasks')
+
     def op_cancel(self, name, now):
         t = self.tasks.get(name)
         if not t:
             raise KeyError(f'no task {name}')
         if t.state in TERMINAL:
+            self._maybe_clear_orphan_hold_on_cancel(t.family)
             return dict(task=name, state=t.state)
         self.finish_task(t, 'cancelled', now)
         for a in self.attempts.values():
@@ -586,6 +621,7 @@ class Hub(PortableHub):
                 a.stopping = True
                 self.push(a.host, dict(cmd='kill', attempt=a.id, reason='cancelled'))
                 self.db.put_attempt(a)
+        self._maybe_clear_orphan_hold_on_cancel(t.family)
         return dict(task=name, state='cancelled')
 
     def op_retry(self, name, now):
@@ -850,8 +886,28 @@ class Hub(PortableHub):
                     self.policy.setdefault('gpu_access', {}).setdefault(aliases.get(h, h), {}).setdefault(str(idx), {}).update(setting)
         if isinstance(body.get('line_weights'), dict):
             self.policy.setdefault('line_weights', {}).update(body['line_weights'])
+        now_ts = round(time.time(), 3)
+        meta_map = body.get('max_cards_meta') if isinstance(body.get('max_cards_meta'), dict) else {}
+        aliases = self.cfg.get('host_aliases') or POLICY_HOST
         for host, n in (body.get('max_cards') or {}).items():      # 写到面板认的位置：machines.<物理机名>.max_cards
-            self.policy.setdefault('machines', {}).setdefault((self.cfg.get('host_aliases') or POLICY_HOST).get(host, host), {})['max_cards'] = n
+            pk = aliases.get(host, host)
+            md = self.policy.setdefault('machines', {}).setdefault(pk, {})
+            prev = md.get('max_cards')
+            md['max_cards'] = n
+            if n is None:
+                md.pop('max_cards_since', None)
+                md.pop('max_cards_meta', None)
+            else:
+                if prev != n or 'max_cards_since' not in md:
+                    md['max_cards_since'] = now_ts
+                hm = meta_map.get(host) or meta_map.get(pk)
+                if isinstance(hm, dict):
+                    clean = {k: v for k, v in hm.items() if k in ('owner', 'reason', 'expires', 'drain', 'since')}
+                    clean.setdefault('drain', True)
+                    clean.setdefault('since', md['max_cards_since'])
+                    md['max_cards_meta'] = clean
+                else:
+                    md.setdefault('max_cards_meta', {'drain': True, 'since': md['max_cards_since']})
         self.policy.pop('max_cards', None)
         for host, cards in (body.get('gpu_access') or {}).items():
             for idx, setting in cards.items():
@@ -1218,6 +1274,39 @@ class Hub(PortableHub):
         self.log('FAMILY_AUTO_RESUME', family=t.family, line=t.line, task=t.id, attempt=a.id, held_reason=h.get('reason', ''), held_n=h.get('n', 0))
         self.alert(f"作业族 {t.family}（{t.line}）的熔断已自动解除：熔断后同族 {t.id} 成功结束（{a.id}），失败判为暂时性"
                    f"（原因：{h.get('reason', '')[:60]}，熔断时 {h.get('n', 0)} 次）。24 h 内自动解除满 2 次后不再自动，需 xctl family resume", 'all')
+
+    def prune_stale_holds(self, now):
+        """Auto-prune orphan non-manual family holds once 0 non-terminal tasks remain in the family."""
+        if not self.fam_hold:
+            return 0
+        ttl_s = float(self.cfg.get('hold_orphan_ttl_s', 1800.0))
+        by_fam = collections.defaultdict(list)
+        for t in self.tasks.values():
+            if t.family:
+                by_fam[t.family].append(t)
+        pruned = []
+        for fam, h in list(self.fam_hold.items()):
+            if (h or {}).get('reason') == 'manual':
+                continue
+            ts = by_fam.get(fam, ())
+            if any(t.state not in TERMINAL for t in ts):
+                continue
+            if ts and all(t.state == 'cancelled' for t in ts):
+                pruned.append((fam, 'all_cancelled'))
+                continue
+            last_ts = max([float((h or {}).get('since') or 0.0)] + [
+                float(getattr(t, 'finished_ts', 0) or getattr(t, 'submit_ts', 0) or 0.0) for t in ts
+            ])
+            if now - last_ts >= ttl_s:
+                pruned.append((fam, 'orphan_ttl'))
+        if pruned:
+            for fam, why in pruned:
+                self.fam_hold.pop(fam, None)
+                for k in [k for k in self.fam_fail if k[0] == fam]:
+                    self.fam_fail.pop(k)
+                self.log('FAMILY_HOLD_PRUNED', family=fam, reason=why)
+            self.save_hold()
+        return len(pruned)
 
     def colab_auto_failed(self, t, a, now):
         """自动派去 Colab（没声明 requires_cap=colab）的作业在 Colab 上真正执行后失败（作业代码的错）：记住整个作业族，以后不再自动派。
@@ -1854,6 +1943,7 @@ class Hub(PortableHub):
         stale = self.cfg.get('stale_s', 60)
         self.policy_refresh()
         self.machines_refresh()
+        self.prune_stale_holds(now)
         access = self.policy.get('gpu_access', {})
         hosts = {}
         for name, h in self.hosts.items():
@@ -2683,7 +2773,8 @@ class Hub(PortableHub):
                     atts[aid]['ram_over'] = self.ram_over[aid]     # 主机内存实测 P95 / 声明 > 1.5
         hosts = {h: dict(pool=v['pool'], last=v['last'], stale=now - v['last'] > self.cfg.get('stale_s', 60), paused=v['paused'],
                          caps=sorted(v['caps']), mem=(v['hb'] or {}).get('mem'), agent_sha=v.get('agent_sha'), ram=v.get('ram'),
-                         cpu=v.get('cpu'), load1m=v.get('load1m'))
+                         cpu=v.get('cpu'), load1m=v.get('load1m'),
+                         **({'d_zombies': (v['hb'] or {}).get('d_zombies')} if (v['hb'] or {}).get('d_zombies') else {}))
                  for h, v in self.hosts.items()}
         eff = getattr(self, 'eff_state', {})
         slots = {s.id: dict(host=s.host, index=s.index, tier=s.tier, vram=s.vram, state=eff.get(s.id, s.state), idle_since=s.idle_since, quota_group=s.quota_group,

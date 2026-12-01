@@ -930,6 +930,62 @@ class Agent:
             caps.append('vllm')
         self.caps = caps + [c for c in self.cfg.get('caps') or [] if c not in caps]     # 配置声明的能力（如 Colab 主机的 colab）
 
+    def scan_d_zombies(self, job_by_pgid=None, proc='/proc'):
+        """Non-blocking procfs scan for own-UID processes stuck in D state >= d_zombie_min_age_s (default 86400s)."""
+        if not os.path.isdir(proc):
+            return []
+        try:
+            with open(os.path.join(proc, 'uptime')) as _uf:
+                uptime_s = float(_uf.read().split()[0])
+            hz = float(os.sysconf('SC_CLK_TCK') or 100)
+        except (OSError, ValueError, AttributeError):
+            return []
+        min_age_s = float(self.cfg.get('d_zombie_min_age_s', 86400.0))
+        my_uid = os.getuid()
+        jmap = job_by_pgid or {}
+        found = []
+        try:
+            entries = os.listdir(proc)
+        except OSError:
+            return []
+        for pid_s in entries:
+            if not pid_s.isdigit():
+                continue
+            pdir = os.path.join(proc, pid_s)
+            try:
+                if os.stat(pdir).st_uid != my_uid:
+                    continue
+                with open(os.path.join(pdir, 'stat')) as _sf:
+                    st = _sf.read()
+            except OSError:
+                continue
+            lp, rp = st.find('('), st.rfind(')')
+            if lp < 0 or rp <= lp:
+                continue
+            comm = st[lp + 1:rp][:48]
+            fields = st[rp + 2:].split()
+            if len(fields) < 20 or fields[0] != 'D':
+                continue
+            try:
+                age_s = uptime_s - (int(fields[19]) / hz)
+                pgrp = int(fields[2])
+                ppid = int(fields[1])
+            except ValueError:
+                continue
+            if age_s < min_age_s:
+                continue
+            wchan = ''
+            try:
+                with open(os.path.join(pdir, 'wchan')) as _wf:
+                    wchan = _wf.read().strip()[:64]
+            except OSError:
+                pass
+            jname, jline = jmap.get(int(pid_s)) or jmap.get(pgrp) or jmap.get(ppid) or ('', '')
+            found.append(dict(pid=int(pid_s), comm=comm, age_s=round(age_s), wchan=wchan, job=jname, line=jline))
+            if len(found) >= 20:
+                break
+        return found
+
     # ------------------------------------------------------------ 与 hub 同步
     def heartbeat(self):
         self.seq += 1
@@ -946,7 +1002,8 @@ class Agent:
                     acquire_cost=c.get('acquire_cost', 0), boot_s=c.get('boot_s', 0), quota_group=c.get('quota_group', ''),
                     release_idle_s=c.get('release_idle_s', 600), mem=getattr(self, 'memrow', None), shared_pools=c.get('shared_pools', []),
                     cpu_phys=(getattr(self, 'cpu_view', (None, None))[1] or os.cpu_count() or 0),
-                    load1m=getattr(self, 'host_load1m', None))
+                    load1m=getattr(self, 'host_load1m', None),
+                    d_zombies=getattr(self, 'd_zombies', None) or [])
 
     def cpu_cap(self):
         """CPU 记账上限。用户 11-18 02:2x：“CPU 应该都能提到满……CPU 100% 占用也没任何问题”。
@@ -1788,6 +1845,8 @@ class Agent:
                     self._strays_ts = now        # 兜底：agent 重启前结束的作业留下的残留（不属于在管尝试、已活 ≥ 10 分钟）
                     with self.lock:
                         self.reap_strays(None, min_age=float(self.cfg.get('strays_min_age_s', 600)))
+                        jmap = {int(j['pid']): (j.get('name', ''), j.get('line', '')) for j in self.jobs.values() if j.get('pid')}
+                    self.d_zombies = self.scan_d_zombies(jmap)
                 if full and now - caps_ts > 3600:
                     caps_ts = now
                     threading.Thread(target=self.detect_capabilities, daemon=True).start()
