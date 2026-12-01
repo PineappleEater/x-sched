@@ -294,6 +294,35 @@ class PortableHub:
             t.hdr.pop('nf_gate_since', None)
             self.db.put_task(t)
 
+    def code_gate_hold(self, t, csha, now):
+        h = t.hdr
+        since = h.get('code_gate_since')
+        max_s = float(self.cfg.get('code_gate_max_s', NF_GATE_MAX_S))
+        ctrl = self.cfg.get('control_host', 'hub')
+        if not since:
+            h['code_gate_since'] = round(now)
+            self.db.put_task(t)
+            return f'代码快照 {csha[:12]} 未在 hub 就绪'
+        waited = round(now - float(since))
+        if waited >= max_s and not h.get('code_gate_alerted'):
+            h['code_gate_alerted'] = round(now)
+            self.db.put_task(t)
+            self.log('code_snapshot_gate_timeout', task=t.id, line=t.line, code_sha=csha[:16], waited_s=waited)
+            msg = (f"{t.id} 代码快照 {csha[:12]} 在 hub 及全池均缺失已超 {max(1, waited // 60)} 分钟，保持拦截不放行"
+                   f"（放行亦无法启动）；请重提作业重新上传代码快照或取消该作业")
+            if hasattr(self, 'alert_line'):
+                self.alert_line(t.line, msg, where=ctrl, dedup=f'code-gate-{t.id}')
+            else:
+                self.alert(f'[{t.line}] {msg}', ctrl)
+        return f'代码快照 {csha[:12]} 未在 hub 就绪（已等待 {waited // 60}m）'
+
+    def code_gate_clear(self, t):
+        h = t.hdr or {}
+        if h.get('code_gate_since') or h.get('code_gate_alerted'):
+            h.pop('code_gate_since', None)
+            h.pop('code_gate_alerted', None)
+            self.db.put_task(t)
+
     def resolve_needs_files(self, t, now):
         """非 portable 作业在放置前校验未随包分发的 needs_files / checkpoint_files 在 hub.replicas 已就绪。"""
         unb = self.unbundled_needs_files(t)

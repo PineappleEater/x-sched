@@ -1280,6 +1280,19 @@ class Hub(PortableHub):
         threading.Thread(target=lambda: subprocess.run([sh, '调度xkernel', msg, where], capture_output=True, timeout=60),
                          daemon=True).start()
 
+    def alert_line(self, line, msg, where='hub', dedup=''):
+        ln = str(line or 'scheduler').strip() or 'scheduler'
+        self.alert(f'[{ln}] {msg}', where)
+        if not self.cfg.get('policy_path'):
+            return
+        outbox = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'scripts', 'alert_outbox.py')
+        if not os.path.exists(outbox):
+            return
+        cmd = [sys.executable, outbox, ln, msg]
+        if dedup:
+            cmd += ['--dedup', dedup, '--cooldown-min', '360']
+        threading.Thread(target=lambda: subprocess.run(cmd, capture_output=True, timeout=30), daemon=True).start()
+
     # ------------------------------------------------------------ 11-20 逐轮淘汰（规则与判定在 tools/scripts/halving.py）
     def hv_report(self, a, rep, now):
         t = self.tasks.get(a.task)
@@ -1987,9 +2000,12 @@ class Hub(PortableHub):
             if self.relay.enabled and csha_chk and self.code_bytes(csha_chk) <= 0 and not (t.hdr or {}).get('git_commit'):
                 known_cp = self.code_pools().get(csha_chk, set())
                 if not known_cp:
-                    self.port_wait[t.id] = f'代码快照 {csha_chk[:12]} 未在 hub 就绪'
+                    self.port_wait[t.id] = self.code_gate_hold(t, csha_chk, now)
                     continue
+                self.code_gate_clear(t)
                 pools = (pools if pools is not None else frozenset(self.pool_of.values())) & frozenset(known_cp)
+            elif (t.hdr or {}).get('code_gate_since'):
+                self.code_gate_clear(t)
             if port:                                      # 11-20 可移植作业：检查点/中间产物/环境当作输入，缺的经中转搬
                 ids, restrict, block = self.resolve_inputs(t, now)
                 if block and block.startswith('needs_files') and self.nf_gate_expired(t, now, block):

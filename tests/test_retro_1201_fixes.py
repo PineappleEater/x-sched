@@ -488,6 +488,59 @@ class RetroFixesTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, r"artifact 'gitbundle-015084ae' 未登记"):
             self.hub.op_stage(dict(unregister=dict(id='gitbundle-015084ae')), self.now)
 
+    def test_missing_code_snapshot_gate_alerts_line_on_timeout_without_releasing(self):
+        import base64
+        import gzip
+        import hashlib
+        import io
+        import tarfile
+
+        sent_alerts = []
+        self.hub.cfg['code_dir'] = os.path.join(self.td, 'code')
+        self.hub.alert_line = lambda line, msg, where='hub', dedup='': sent_alerts.append((line, msg, dedup))
+
+        def _beat(ts):
+            for hv in self.hub.hosts.values():
+                hv['last'] = ts
+
+        buf = io.BytesIO()
+        with gzip.GzipFile(filename='', mode='wb', fileobj=buf, mtime=0) as gz:
+            with tarfile.open(fileobj=gz, mode='w') as tf:
+                ti = tarfile.TarInfo(name='pkg/run.py')
+                ti.size = 6
+                tf.addfile(ti, io.BytesIO(b'x = 1\n'))
+        raw = buf.getvalue()
+        real_sha = hashlib.sha256(raw).hexdigest()
+
+        t = self._sub('sm-missing-code', '#!/usr/bin/env bash\npython3 pkg/run.py\n',
+                      line='sm', gpu_gib=4.0, code_sha=real_sha)
+
+        _beat(self.now)
+        self.hub.round(self.now)
+        self.assertEqual(t.state, 'pending')
+        self.assertIn('code_gate_since', t.hdr)
+        self.assertEqual(sent_alerts, [])
+        self.assertEqual([a for a in self.hub.attempts if a.startswith('sm-missing-code~')], [])
+
+        _beat(self.now + 3605)
+        self.hub.round(self.now + 3605)
+        self.assertEqual(t.state, 'pending')
+        self.assertEqual(len(sent_alerts), 1)
+        self.assertEqual(sent_alerts[0][0], 'sm')
+        self.assertIn('保持拦截不放行', sent_alerts[0][1])
+        self.assertEqual([a for a in self.hub.attempts if a.startswith('sm-missing-code~')], [])
+
+        _beat(self.now + 4000)
+        self.hub.round(self.now + 4000)
+        self.assertEqual(len(sent_alerts), 1)
+
+        self.hub.put_code(real_sha, base64.b64encode(raw).decode())
+        _beat(self.now + 4010)
+        self.hub.round(self.now + 4010)
+        self.assertNotIn('code_gate_since', t.hdr)
+        self.assertNotIn('code_gate_alerted', t.hdr)
+        self.assertEqual(len([a for a in self.hub.attempts if a.startswith('sm-missing-code~')]), 1)
+
 
 if __name__ == '__main__':
     unittest.main()
