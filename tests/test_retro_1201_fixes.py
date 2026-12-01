@@ -244,6 +244,62 @@ class RetroFixesTest(unittest.TestCase):
             xctl.show_submit(r2, as_json=False)
         self.assertIn('WARNING dbg-s1: PIN_SOFTENED', err_buf.getvalue())
 
+    def test_stage_register_pool_validation_and_job_env_stage_paths(self):
+        import argparse
+        import json
+        import agent as A
+        import xctl
+
+        with self.assertRaisesRegex(ValueError, r"未知的数据池 'pool:aa'.*pool:a"):
+            self.hub.op_stage(dict(register=dict(id='sots-d3-resp', sha256='ab' * 32, bytes=1024,
+                                                 pool='pool:aa', path='/data/sots-d3')), self.now)
+        self.assertNotIn('sots-d3-resp', self.hub.artifacts)
+
+        self.hub.op_stage(dict(register=dict(id='sots-d3-resp', sha256='ab' * 32, bytes=1024,
+                                             pool='a', path='$XP_DATA/stage/sots-d3-resp')), self.now)
+        self.assertEqual(self.hub.replicas['sots-d3-resp']['pool:a'], '$XP_DATA/stage/sots-d3-resp')
+
+        fake_snap = lambda _p: dict(slots={'a/0': {'host': 'node-alpha', 'pool': 'pool:alpha'}}, artifacts={})
+        self.assertEqual(
+            xctl._resolve_stage_pool(argparse.Namespace(pool=None, path='phd-data/sm/raw', remote=None, allow_unknown_pool=False), snap_fn=fake_snap),
+            'pool:drive',
+        )
+        self.assertEqual(
+            xctl._resolve_stage_pool(argparse.Namespace(pool='auto', path='/data/x', remote='user@node-alpha-direct', allow_unknown_pool=False), snap_fn=fake_snap),
+            'pool:alpha',
+        )
+        with self.assertRaises(SystemExit) as cm:
+            xctl._resolve_stage_pool(argparse.Namespace(pool='pool:alph', path='/data/x', remote=None, allow_unknown_pool=False), snap_fn=fake_snap)
+        self.assertIn('pool:alpha', str(cm.exception))
+
+        t = self._sub('sots-p2r2-d3', '#!/usr/bin/env bash\necho "$XK_STAGE_SOTS_D3_RESP"\n',
+                      line='sm', gpu_gib=4.0, needs=['sots-d3-resp'])
+        sp = self.hub.task_stage_paths(t, 'a', 'pool:a')
+        self.assertEqual(sp, {'sots-d3-resp': '$XP_DATA/stage/sots-d3-resp'})
+
+        key = os.path.join(self.td, 'admin.key')
+        ag_root = os.path.join(self.td, 'ag_root')
+        xp_data = os.path.join(self.td, 'xp_data_dir')
+        os.makedirs(xp_data, exist_ok=True)
+        ag_cfg = os.path.join(self.td, 'agent_test.json')
+        with open(ag_cfg, 'w') as f:
+            json.dump(dict(host='a', hub='http://127.0.0.1:9', key_file=key, root=ag_root,
+                           work=self.dirs['pool:a']['work'], env={'XP_DATA': xp_data}), f)
+        ag = A.Agent(ag_cfg)
+        env = ag.job_environment(dict(
+            name='sots-p2r2-d3', task='sots-p2r2-d3', attempt='sots-p2r2-d3~1',
+            gpu='0', gpu_gib=4.0, cpu=2, stage_paths=sp,
+            wait_stage=['legacy-ds.v1', 'code:deadbeef'],
+        ))
+        self.assertEqual(env['XK_STAGE_SOTS_D3_RESP'], os.path.join(xp_data, 'stage/sots-d3-resp'))
+        self.assertEqual(env['XK_STAGE_LEGACY_DS_V1'], os.path.join(xp_data, 'legacy-ds.v1'))
+        self.assertNotIn('XK_STAGE_CODE_DEADBEEF', env)
+        parsed = json.loads(env['XK_STAGE_PATHS'])
+        self.assertEqual(parsed, {
+            'legacy-ds.v1': os.path.join(xp_data, 'legacy-ds.v1'),
+            'sots-d3-resp': os.path.join(xp_data, 'stage/sots-d3-resp'),
+        })
+
 
 if __name__ == '__main__':
     unittest.main()

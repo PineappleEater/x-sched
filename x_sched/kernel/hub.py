@@ -678,6 +678,19 @@ class Hub(PortableHub):
             return dict(unregistered=aid, pools=pools, remaining=sorted(self.replicas.get(aid, {})))
         if body.get('register'):
             r = body['register']
+            eff_pool = None
+            if r.get('pool') and r.get('path'):
+                eff_pool = self.pool_by_path(r['path'], r['pool'])
+                if eff_pool in self.pool_of:
+                    eff_pool = self.pool_of[eff_pool]
+                has_cluster = bool(self.pool_of or self.hosts or self.cfg.get('pools') or getattr(self.relay, 'pools', None))
+                if has_cluster and not r.get('allow_unknown_pool'):
+                    known = self.known_pools()
+                    if eff_pool not in known:
+                        import difflib
+                        close = difflib.get_close_matches(str(eff_pool), sorted(known), n=1, cutoff=0.5)
+                        hint = f"（是否想写 {close[0]}？）" if close else ''
+                        raise ValueError(f"未知的数据池 '{r['pool']}'{hint}；当前集群已知池：{sorted(known)}")
             old = self.artifacts.get(r['id'])
             if old is not None and old.sha256 and r.get('sha256') and r['sha256'] != old.sha256 and not r.get('force'):
                 # 11-20 09:2x 事故：vol 上 7 个文件的残缺副本被登记，覆盖了 exp-batch-fx-public-val-v1 的 sha/大小，8B raw 作业连环 DATA_NOT_FOUND
@@ -687,8 +700,8 @@ class Hub(PortableHub):
                          r.get('kind', 'dataset'), r.get('whitelist'))
             self.artifacts[a.id] = a
             self.db.put_artifact(a)
-            if r.get('pool') and r.get('path'):
-                r['pool'] = self.pool_by_path(r['path'], r['pool'])
+            if eff_pool and r.get('path'):
+                r['pool'] = eff_pool
                 self.replicas.setdefault(a.id, {})[r['pool']] = r['path']
                 self.db.put_replica(a.id, r['pool'], r['path'], now)
             self.dirty = True
@@ -704,6 +717,32 @@ class Hub(PortableHub):
             raise ValueError(f'no live agent in {dst}')
         self.send_stage(aid, dst, host, now)
         return dict(artifact=aid, to_pool=dst, host=host)
+
+    def known_pools(self):
+        pools = {COLAB_POOL, self.cfg.get('colab_relay_pool', COLAB_RELAY_POOL)}
+        pools.update(self.pool_of.values())
+        for ps in self.pools_of.values():
+            pools.update(ps)
+        for h in self.hosts.values():
+            if h.get('pool'):
+                pools.add(h['pool'])
+            pools.update(h.get('shared') or ())
+        pools.update((self.cfg.get('pools') or {}).keys())
+        pools.update((self.cfg.get('pool_prefixes') or {}).values())
+        pools.update((getattr(self.relay, 'pools', None) or {}).keys())
+        return {p for p in pools if p}
+
+    def task_stage_paths(self, t, host, pool):
+        if pool == COLAB_POOL:
+            return {}
+        near = list(dict.fromkeys([pool] + list(self.pools_of.get(host, [])) + list((self.hosts.get(host) or {}).get('shared') or [])))
+        out = {}
+        for aid in t.artifacts_in:
+            reps = self.replicas.get(aid) or {}
+            p = next((reps[pl] for pl in near if pl in reps and reps[pl]), '')
+            if p:
+                out[aid] = p
+        return out
 
     def pool_by_path(self, path, default):
         """Artifact 按路径前缀落到共享池（如 /storage/data/hkust_data → pool:gpu-node-c），否则用给定的池。"""
@@ -2371,6 +2410,7 @@ class Hub(PortableHub):
                                    code_sha=t.hdr.get('code_sha') or '', code=t.hdr.get('code') or [],
                                    git_commit=t.hdr.get('git_commit') or '', git_diff_sha=t.hdr.get('git_diff_sha') or '',
                                    wait_stage=[] if self.relay.enabled else list(d.deps),
+                                   stage_paths=self.task_stage_paths(t, s.host, s.pool),
                                    # 11-20 Colab：环境在 VM 上按锁建（agent 不查 hub-host 本机环境）；脚本补 # env= / 代码快照指针；
                                    # needs_files 加上作业读的 $XP_WORK 输入（检查点等，hub-host 上已由中转备好）
                                    env='' if s.pool == COLAB_POOL else self.env_tag(t), env_path='' if s.pool == COLAB_POOL else self.env_path(t, s),

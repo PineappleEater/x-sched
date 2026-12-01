@@ -1259,6 +1259,23 @@ class Agent:
             b = os.path.dirname(c['xp_py'])
             env['PATH'] = b + os.pathsep + env.get('PATH', '') if env.get('PATH') else b
             env['VIRTUAL_ENV'] = os.path.dirname(b)
+        xp_data = os.path.expandvars(str(env.get('XP_DATA') or self.path('data')))
+        raw_sp = dict(c.get('stage_paths') or {})
+        for aid in c.get('wait_stage') or ():
+            if isinstance(aid, str) and aid and not aid.startswith('code:') and aid not in raw_sp:
+                raw_sp[aid] = os.path.join(xp_data, aid)
+        if raw_sp:
+            resolved_sp = {}
+            for aid, raw_dst in sorted(raw_sp.items()):
+                if not aid or not raw_dst:
+                    continue
+                dst = os.path.expanduser(str(raw_dst).replace('${XP_DATA}', xp_data).replace('$XP_DATA', xp_data))
+                resolved_sp[str(aid)] = dst
+                san = re.sub(r'[^A-Za-z0-9]+', '_', str(aid)).strip('_').upper()
+                if san:
+                    env[f'XK_STAGE_{san}'] = dst
+            if resolved_sp:
+                env['XK_STAGE_PATHS'] = json.dumps(resolved_sp, ensure_ascii=False, sort_keys=True)
         rt = self.runtime_dir()
         pp = [rt] + ([env['PYTHONPATH']] if env.get('PYTHONPATH') else [])
         if self.work and self.work not in pp:

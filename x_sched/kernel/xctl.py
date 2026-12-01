@@ -32,6 +32,51 @@ def get(path):
     return client().call('GET', path)
 
 
+def _resolve_stage_pool(a, snap_fn=get):
+    import difflib, socket
+    raw = (getattr(a, 'pool', None) or '').strip()
+    if raw in ('', 'auto'):
+        if (getattr(a, 'path', None) or '').startswith('phd-data/'):
+            return 'pool:drive'
+        if not getattr(a, 'remote', None):
+            for cand in (os.environ.get('XK_AGENT_CFG'), os.path.expanduser('~/.xkernel/agent.json'), 'agent.json'):
+                if cand and os.path.isfile(cand):
+                    try:
+                        pl = (json.load(open(cand)) or {}).get('pool')
+                        if pl:
+                            raw = str(pl).strip()
+                            break
+                    except (OSError, ValueError):
+                        pass
+    snap = None
+    try:
+        snap = snap_fn('/v1/snapshot')
+    except Exception:  # noqa: BLE001
+        snap = None
+    slots = (snap or {}).get('slots') or {}
+    host_pool = {str(s.get('host')): str(s.get('pool')) for s in slots.values() if s.get('host') and s.get('pool')}
+    known = {p for p in host_pool.values() if p} | {'pool:drive'}
+    for art in ((snap or {}).get('artifacts') or {}).values():
+        known.update((art.get('replicas') or {}).keys())
+    if raw in ('', 'auto'):
+        target = (getattr(a, 'remote', None) or socket.gethostname()).split('@')[-1].lower()
+        target_base = re.sub(r'-direct$', '', target)
+        for h, pl in sorted(host_pool.items()):
+            hl = h.lower()
+            if target in (hl, re.sub(r'-native$', '', hl)) or target_base == hl or hl.startswith(target_base):
+                raw = pl
+                break
+        if raw in ('', 'auto'):
+            raise SystemExit(f"无法自动推断数据池，请显式指定 --pool（已知池：{sorted(known)}）")
+    elif raw in host_pool:
+        raw = host_pool[raw]
+    if slots and not getattr(a, 'allow_unknown_pool', False) and raw not in known:
+        close = difflib.get_close_matches(raw, sorted(known), n=1, cutoff=0.5)
+        hint = f"（是否想写 {close[0]}？）" if close else ''
+        raise SystemExit(f"未知的数据池 '{raw}'{hint}；已知池：{sorted(known)}")
+    return raw
+
+
 
 # ---------------------------------------------------------------- 代码随作业下发（2026-11-18 用户：多机不再靠 rsync 同步代码）
 CODE_MAX_FILE = 20 * 2**20          # 单文件 >20 MiB 视为数据，不随作业打包（仍按 needs_files 检查目标机是否已有）
@@ -744,12 +789,13 @@ def main(argv=None):
     sr = st.add_parser('register')
     sr.add_argument('id')
     sr.add_argument('path')
-    sr.add_argument('--pool', required=True)
+    sr.add_argument('--pool', default=None, help='所在数据池（省略或写 auto 时按路径/本机 agent.json/集群主机名自动推断）')
     sr.add_argument('--privacy', default='normal')
     sr.add_argument('--whitelist')
     sr.add_argument('--kind', default='dataset')
     sr.add_argument('--remote', help='路径在另一台机器上（ssh 别名）：在那台机器上算大小与 sha256，从这里登记（11-19：gpu-node-b /data 副本）')
     sr.add_argument('--force', action='store_true', help='sha 与已登记的不一致时仍替换（11-20：默认拒绝，防残缺副本改坏标签）')
+    sr.add_argument('--allow-unknown-pool', action='store_true', help='允许登记当前尚未入池的新池名')
     sc = st.add_parser('copy')
     sc.add_argument('id')
     sc.add_argument('--to', required=True, help='目标池（逗号分隔多池，或 all 铺开到全部在线计算池）')
@@ -875,12 +921,15 @@ def main(argv=None):
         return j(post('/v1/policy', dict(max_cards={a.host: None if a.n.lower() in ('none', 'null', '-', '') else int(a.n)})))
     if a.op == 'stage' and a.scmd == 'unregister':
         return j(post('/v1/stage', dict(unregister=dict(id=a.id, pool=a.pool))))
+    if a.op == 'stage' and a.scmd == 'register':
+        a.pool = _resolve_stage_pool(a)
     if a.op == 'stage' and a.scmd == 'register' and a.pool == 'pool:drive':
         # 2026-11-18：Drive 副本按 phd-data/... 原样登记；大小和 sha 由 colab.py 下载时按 Drive 记录逐文件核对
         if not a.path.startswith('phd-data/'):
             raise SystemExit('pool:drive 的路径须是 phd-data/...')
         return j(post('/v1/stage', dict(register=dict(id=a.id, sha256='', bytes=0, privacy_tier=a.privacy, kind=a.kind, pool=a.pool,
-                                                      path=a.path.rstrip('/'), whitelist=a.whitelist.split(',') if a.whitelist else None))))
+                                                      path=a.path.rstrip('/'), whitelist=a.whitelist.split(',') if a.whitelist else None,
+                                                      allow_unknown_pool=getattr(a, 'allow_unknown_pool', False)))))
     if a.op == 'stage' and a.scmd == 'register' and a.remote:
         import inspect, subprocess
         import agent as _agent
@@ -893,12 +942,14 @@ def main(argv=None):
             raise SystemExit(f'{a.remote} 上计算失败：{r.stderr[-400:]}')
         m = json.loads(r.stdout.strip().splitlines()[-1])
         reg = dict(id=a.id, sha256=m['sha'], bytes=m['size'], privacy_tier=a.privacy, kind=a.kind, pool=a.pool,
-                   path=m['path'], whitelist=a.whitelist.split(',') if a.whitelist else None, force=a.force)
+                   path=m['path'], whitelist=a.whitelist.split(',') if a.whitelist else None, force=a.force,
+                   allow_unknown_pool=getattr(a, 'allow_unknown_pool', False))
         return j(post('/v1/stage', dict(register=reg)))
     if a.op == 'stage' and a.scmd == 'register':
         size = sum(os.path.getsize(os.path.join(d, f)) for d, _, fs in os.walk(a.path) for f in fs) if os.path.isdir(a.path) else os.path.getsize(a.path)
         reg = dict(id=a.id, sha256=tree_sha256(a.path), bytes=size, privacy_tier=a.privacy, kind=a.kind, pool=a.pool,
-                   path=os.path.abspath(a.path), whitelist=a.whitelist.split(',') if a.whitelist else None, force=a.force)
+                   path=os.path.abspath(a.path), whitelist=a.whitelist.split(',') if a.whitelist else None, force=a.force,
+                   allow_unknown_pool=getattr(a, 'allow_unknown_pool', False))
         return j(post('/v1/stage', dict(register=reg)))
     if a.op == 'stage' and a.scmd == 'copy':
         raw_targets = [x.strip() for x in a.to.split(',') if x.strip()]
