@@ -171,6 +171,26 @@ class RetroFixesTest(unittest.TestCase):
         self.assertGreater(out[1]['delta_ci_low'], 0.0)
         self.assertTrue(math.isfinite(out[1]['delta_p_two_sided']))
 
+    def test_pack_code_zeroes_gzip_mtime_and_dedupes_shards(self):
+        from unittest import mock
+        import xctl
+        src = tempfile.mkdtemp()
+        os.makedirs(os.path.join(src, 'proj'))
+        _write(os.path.join(src, 'proj', 'main.py'), 'print(42)\n')
+        with mock.patch('time.time', return_value=1700000000.0):
+            sha1, b1 = xctl.pack_code(['proj'], src)
+        with mock.patch('time.time', return_value=1700099999.0):
+            sha2, b2 = xctl.pack_code(['proj'], src)
+        self.assertEqual(b1[4:8], b'\x00\x00\x00\x00')
+        self.assertEqual((sha1, b1), (sha2, b2))
+        posts = []
+        specs = [dict(name=f's{i}', script='#!/usr/bin/env bash\n# code=proj\nexit 0\n', header={}) for i in range(5)]
+        with mock.patch.object(xctl, 'post', side_effect=lambda p, o, actor=None: posts.append(o['sha'])), \
+             mock.patch.object(xctl, 'git_snapshot_info', return_value=('', None, None)):
+            xctl.ship_code(specs, root=src)
+        self.assertEqual(posts, [sha1])
+        self.assertEqual({s['header']['code_sha'] for s in specs}, {sha1})
+
 
 if __name__ == '__main__':
     unittest.main()

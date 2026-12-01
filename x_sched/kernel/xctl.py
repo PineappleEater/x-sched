@@ -13,7 +13,7 @@ XK_KEY_FILE（默认 ~/.xkernel/keys/admin.key）。提交者自报身份：XP_A
   portable status | rollout PREFIX…|all|none | revert PREFIX | env-register TAG PATH --pool P | env-build TAG --pool P | sync NAME | adopt PREFIX…
           （11-20 可移植作业：检查点/中间产物/环境由 hub 经 hub-host 中转搬运；钉子只认 pin_policy 枚举，data_local_only 已退役；
             adopt 回溯登记 done 作业的产物并 add-only 回 home，home 已有文件绝不覆盖）"""
-import argparse, base64, hashlib, io, json, os, re, sys, tarfile, time
+import argparse, base64, gzip, hashlib, io, json, os, re, sys, tarfile, time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from agent import Client, tree_sha256
@@ -105,12 +105,14 @@ def pack_code(paths, root):
     if not files:
         return None, None
     buf = io.BytesIO()
-    with tarfile.open(fileobj=buf, mode='w:gz', compresslevel=6) as tf:
-        for f in files:
-            ti = tf.gettarinfo(os.path.join(root, f), arcname=f)
-            ti.mtime, ti.uid, ti.gid, ti.uname, ti.gname = 0, 0, 0, '', ''
-            with open(os.path.join(root, f), 'rb') as fh:
-                tf.addfile(ti, fh)
+    with gzip.GzipFile(filename='', mode='wb', fileobj=buf, compresslevel=6, mtime=0) as gz:
+        with tarfile.open(fileobj=gz, mode='w') as tf:
+            for f in files:
+                ti = tf.gettarinfo(os.path.join(root, f), arcname=f)
+                ti.mtime, ti.uid, ti.gid, ti.uname, ti.gname = 0, 0, 0, '', ''
+                ti.pax_headers = {}
+                with open(os.path.join(root, f), 'rb') as fh:
+                    tf.addfile(ti, fh)
     data = buf.getvalue()
     if len(data) > CODE_MAX_TOTAL:
         raise SystemExit(f'代码快照 {len(data) / 2**20:.0f} MiB 超过 {CODE_MAX_TOTAL / 2**20:.0f} MiB：把 # code= / # needs_files= 收窄到代码目录')
@@ -171,6 +173,7 @@ def ship_code(specs, root=None):
         return specs
     has_perf_kit = os.path.isdir(os.path.join(root, 'tools', 'perf_kit'))
     sent = set()
+    packed = {}
     g_commit, g_diff_sha, g_diff_data = git_snapshot_info(root)
     if g_diff_sha and g_diff_data:
         post('/v1/code', dict(sha=g_diff_sha, data=base64.b64encode(g_diff_data).decode()))
@@ -189,7 +192,10 @@ def ship_code(specs, root=None):
             paths.append('tools/perf_kit')
         if not paths or h.get('code_sha'):
             continue
-        sha, data = pack_code(paths, root)
+        pkey = tuple(sorted({str(p).strip().strip('/') for p in paths if str(p).strip().strip('/')}))
+        if pkey not in packed:
+            packed[pkey] = pack_code(paths, root)
+        sha, data = packed[pkey]
         if not sha:
             continue
         if sha not in sent:
