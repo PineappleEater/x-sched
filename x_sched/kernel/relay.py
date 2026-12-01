@@ -796,17 +796,21 @@ class Relay:
     def _note_remote_drive_err(self, pool, err):
         if pool and self._REMOTE_DRIVE_BAD_RE.search(str(err or '')):
             bad = self.__dict__.setdefault('_bad_remote_drive', {})
-            bad[pool] = self.clock() + float(self.rc.get('remote_drive_cooldown_s', 1800.0))
+            rc = getattr(self, 'rc', None) or {}
+            bad[pool] = self.clock() + float(rc.get('remote_drive_cooldown_s', 1800.0))
             return True
         return False
 
     def ssh_gate_of(self, pool):
-        if not pool or pool in self.local_pools or pool == 'pool:drive':
+        local_pools = getattr(self, 'local_pools', None) or ()
+        if not pool or pool in local_pools or pool == 'pool:drive':
             return ''
-        gates = self.rc.get('ssh_gates') or {}
+        rc = getattr(self, 'rc', None) or {}
+        gates = rc.get('ssh_gates') or {}
         if pool in gates:
             return str(gates[pool])
-        alias = str((self.pools.get(pool) or {}).get('ssh') or '')
+        pools = getattr(self, 'pools', None) or {}
+        alias = str((pools.get(pool) or {}).get('ssh') or '')
         if not alias:
             return ''
         if re.search(r'-(h200|nas)$', alias):
@@ -860,7 +864,7 @@ class Relay:
     def pump(self):
         """按并发上限启动排队的作业；inline 模式同步执行。返回启动数。"""
         started = []
-        gate_cap = int(self.rc.get('ssh_gate_max', 3))
+        gate_cap = int((getattr(self, 'rc', None) or {}).get('ssh_gate_max', 3))
         with self.lock:
             for key, job in sorted(self.pending.items(), key=lambda kv: job_order(kv[1])):
                 if job['kind'] == 'measure' and not job['items']:
