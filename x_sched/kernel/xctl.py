@@ -280,17 +280,44 @@ GATE_FLAGS = ('kind', 'kind_exempt', 'packed', 'pack_rng', 'pack_exempt', 'ckpts
               'perf_lint_exempt')       # 与 perf_gate.GATE_KEYS 一致（测试核对）
 
 
+def _gate_mod(name):
+    import importlib
+    if name in sys.modules:
+        return sys.modules[name]
+    try:
+        return importlib.import_module(f'x_sched.gates.{name}')
+    except ImportError:
+        pass
+    parent = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    for sub in (('gates',), ('scripts',), ('scripts', 'xpool_pkg')):
+        sdir = os.path.join(parent, *sub)
+        if os.path.isfile(os.path.join(sdir, f'{name}.py')):
+            if sdir not in sys.path:
+                sys.path.insert(0, sdir)
+            return importlib.import_module(name)
+    raise ImportError(f'cannot locate gate module: {name}')
+
+
+def _cluster_mod():
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import cluster
+    return cluster
+
+
 def perf_check(specs, extra=None, dry=False):
     """性能闸门（用户 11-19：“必须写死，以后效率永远是第一位”“一个进程打包训练 8–16 个 run 必须用”；规则 executor-rules §1.9，
     实现 tools/scripts/perf_gate.py）：每个作业要 # kind= 并过该类规则；一次提交 GPU 作业合计 ≥15 GPU·h（同卡在池的也算）
     要 # perf_receipt=；各 *_exempt= 放行但记日志并告警。通过后 spec['kind'] / header 带上 kind。"""
-    try:
-        from x_sched.gates import perf_gate
-    except ImportError:
-        sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'gates'))
-        import perf_gate
     from schema import header
+    perf_gate = _gate_mod('perf_gate')
     hs = perf_gate.merged_headers(specs, header)
+    mode = _cluster_mod().perf_gate_mode()
+    if mode == 'off':
+        for sp, h in zip(specs, hs):
+            if h.get('kind'):
+                sp['kind'] = h['kind']
+                sp.setdefault('header', {})['kind'] = h['kind']
+        return 'off'
     gpu_h, cards, prior = sum(perf_gate.job_gpu_h(h) for h in hs), {h.get('card') for h in hs} - {'', None}, 0.0
     tasks, free_cards = None, None
     if gpu_h > 0:                                # 11-21：同卡累计卡时 + 同卡同族探针计数 + 空卡弹性拆包计数
@@ -308,31 +335,36 @@ def perf_check(specs, extra=None, dry=False):
     root = os.environ.get('XK_CODE_ROOT') or os.getcwd()
     import inspect
     params = inspect.signature(perf_gate.enforce).parameters
-    if 'free_cards' in params:
-        return perf_gate.enforce(specs, header, root, extra, prior, dry=dry, tasks=tasks, free_cards=free_cards)
-    if 'tasks' in params:
-        return perf_gate.enforce(specs, header, root, extra, prior, dry=dry, tasks=tasks)
-    if 'dry' in params:      # 11-20：兼容尚未升级的 perf_gate（另一工作流部署）
-        return perf_gate.enforce(specs, header, root, extra, prior, dry=dry)
-    if not dry:
-        return perf_gate.enforce(specs, header, root, extra, prior)
-    verdict, _, detail = perf_gate.evaluate(specs, header, root, extra, prior)
-    if verdict == 'reject':
-        raise SystemExit(detail)
-    return verdict
+
+    def _run_enforce():
+        if 'free_cards' in params:
+            return perf_gate.enforce(specs, header, root, extra, prior, dry=dry, tasks=tasks, free_cards=free_cards)
+        if 'tasks' in params:
+            return perf_gate.enforce(specs, header, root, extra, prior, dry=dry, tasks=tasks)
+        if 'dry' in params:      # 11-20：兼容尚未升级的 perf_gate（另一工作流部署）
+            return perf_gate.enforce(specs, header, root, extra, prior, dry=dry)
+        if not dry:
+            return perf_gate.enforce(specs, header, root, extra, prior)
+        verdict, _, detail = perf_gate.evaluate(specs, header, root, extra, prior)
+        if verdict == 'reject':
+            raise SystemExit(detail)
+        return verdict
+
+    if mode == 'warn':
+        try:
+            return _run_enforce()
+        except SystemExit as e:
+            for sp, h in zip(specs, hs):
+                if h.get('kind'):
+                    sp['kind'] = h['kind']
+                    sp.setdefault('header', {})['kind'] = h['kind']
+            sys.stderr.write(f"[perf_gate warn] {e}\n")
+            return 'warn'
+    return _run_enforce()
 
 
 def pin_policy():
-    try:
-        from x_sched.gates import pin_policy as m
-        return m
-    except ImportError:
-        import importlib.util
-        sp = importlib.util.spec_from_file_location('xk_pin_policy', os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-                                                                                   'gates', 'pin_policy.py'))
-        m = importlib.util.module_from_spec(sp)
-        sp.loader.exec_module(m)
-        return m
+    return _gate_mod('pin_policy')
 
 
 def pin_check(specs):
@@ -362,7 +394,7 @@ def submit_args(p):
     p.add_argument('--cmd')
     for k in ('--card', '--line', '--needs', '--machines', '--after', '--why', '--pin-reason', '--probe', '--util-waiver',
               '--item-proto', '--fairness-group', '--privacy', '--pools', '--requires-cap', '--outputs', '--code', '--needs-files',
-              '--halving', '--issuer') + tuple('--' + g.replace('_', '-') for g in GATE_FLAGS):
+              '--halving', '--issuer', '--watch-eta', '--on-timeout') + tuple('--' + g.replace('_', '-') for g in GATE_FLAGS):
         p.add_argument(k)
     for k in ('--priority', '--cpu', '--cpu-max', '--max-retries', '--array', '--max-workers', '--smoked'):
         p.add_argument(k, type=int)
@@ -435,11 +467,7 @@ def stamp_provenance(specs, explicit_issuer=None, env=None):
 
 def halving_spec(v, where):
     """11-20 逐轮淘汰声明 → 规范串（不合法当场报错，不等 hub 拒收）。"""
-    try:
-        from x_sched.gates import halving
-    except ImportError:
-        sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'gates'))
-        import halving
+    halving = _gate_mod('halving')
     try:
         return halving.canon(halving.parse(v))
     except ValueError as e:
@@ -700,12 +728,7 @@ def build_receipt_text(doc):
     rec_vram = None
     if vpeak > 0:
         try:
-            try:
-                from x_sched.gates import perf_gate
-            except ImportError:
-                sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'gates'))
-                import perf_gate
-            rec_vram = perf_gate.recommend_vram_gib(vpeak)
+            rec_vram = _gate_mod('perf_gate').recommend_vram_gib(vpeak)
         except Exception:                        # noqa: BLE001
             rec_vram = float(math.ceil(vpeak * 1.15))
     vram_s = f"{vpeak:.2f} GiB ({vsrc})" if vpeak > 0 else "<待测>"
@@ -765,6 +788,39 @@ def cmd_list(a):
         print(f"{t['state']:9s} p{t['priority']:<3d} {t['line']:10s} {t['gpu_gib']:5.1f}G {n}{items}")
 
 
+def _auto_watch_eta(specs, eta, on_timeout=None):
+    """提交时支持 --watch-eta 一键按向用户承诺的 ETA 登记 xwatch（若本地装有 scripts/xwatch.py）。"""
+    if not eta or not specs:
+        return None
+    xw = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'scripts', 'xwatch.py')
+    if not os.path.isfile(xw):
+        return None
+    import subprocess
+    import provenance as _prov
+    line = next((sp.get('header', {}).get('line') for sp in specs if sp.get('header', {}).get('line')), '')
+    sess = os.environ.get('MIRASIM_SESSION_KEY') or _prov.detect_provenance().get('issuer_session') or ''
+    if not line and not sess:
+        return None
+    jobs = ','.join(sp['name'] for sp in specs[:12]) if len(specs) <= 8 else (os.path.commonprefix([sp['name'] for sp in specs]).rstrip('-_') + '*')
+    if jobs == '*':
+        jobs = ','.join(sp['name'] for sp in specs[:12])
+    act = (on_timeout or '').strip() or '查 xctl status/why 向用户解释剩余进度与卡点，并续挂下一段 xwatch'
+    what = f"追踪提交批次 {specs[0]['name']}" + (f" 等 {len(specs)} 个作业" if len(specs) > 1 else '')
+    cmd = [sys.executable, xw, 'add', '--what', what, '--job', jobs, '--deadline', str(eta), '--on-timeout', act]
+    if line:
+        cmd += ['--line', line]
+    if sess:
+        cmd += ['--session', sess]
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+        if r.returncode == 0 and r.stdout.strip():
+            sys.stderr.write(r.stdout.strip() + '\n')
+            return r.stdout.strip()
+    except Exception:
+        pass
+    return None
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(prog='xctl', description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('--json', action='store_true')
@@ -773,6 +829,8 @@ def main(argv=None):
     pl = sub.add_parser('plan')
     pl.add_argument('args', nargs='*', help='[validate|apply] FILE（v3 xpool.py plan 与 xpool_plan.py 的调用方式都认）')
     pl.add_argument('--line')
+    pl.add_argument('--watch-eta', dest='watch_eta', help='提交成功后自动按承诺 ETA 登记 xwatch（如 45m / 1.5h）')
+    pl.add_argument('--on-timeout', dest='on_timeout', help='配合 --watch-eta 的超时默认动作')
     pl.add_argument('--json', action='store_true', dest='plan_json')
     sub.add_parser('status').add_argument('-v', '--verbose', action='store_true')
     ls = sub.add_parser('list')
@@ -839,6 +897,10 @@ def main(argv=None):
     sc.add_argument('--delta', action='store_true', help='对 PackedShard 二进制分片启用无损时域差分 + zstd 流式镜像')
     sc.add_argument('--to-shm', action='store_true', help='直接落地到各目标机 /dev/shm/<目录名> 并按内存盘路径登记副本')
     sc.add_argument('--dst-base', dest='dst_base', help='自定义目标机落地父目录（如 /dev/shm）')
+    spr = st.add_parser('pull-run', help='从 rclone 远端结果湖按作业名一键拉取历史实验产物到本地目录')
+    spr.add_argument('task')
+    spr.add_argument('--out', default='.', help='解压目标目录（默认当前目录）')
+    spr.add_argument('--rclone-conf', dest='rclone_conf', help='可选 rclone 配置文件路径')
     po = sub.add_parser('portable').add_subparsers(dest='pcmd', required=True)     # 11-20 可移植作业
     po.add_parser('status')
     pr = po.add_parser('rollout')
@@ -870,7 +932,10 @@ def main(argv=None):
         prov_actor = stamp_provenance(specs, explicit_issuer=getattr(a, 'issuer', None))
         pin_check(specs)
         perf_check(specs, {g: getattr(a, g, None) for g in GATE_FLAGS})
-        return show_submit(post('/v1/submit', dict(tasks=ship_code(specs)), actor or prov_actor), a.json)
+        res = post('/v1/submit', dict(tasks=ship_code(specs)), actor or prov_actor)
+        if getattr(a, 'watch_eta', None) and res.get('accepted'):
+            _auto_watch_eta(specs, a.watch_eta, getattr(a, 'on_timeout', None))
+        return show_submit(res, a.json)
     if a.op == 'import-v3':
         return cmd_import_v3(a)
     if a.op == 'plan':
@@ -887,7 +952,11 @@ def main(argv=None):
         gate = perf_check(specs, {k: raw.get(k) for k in GATE_FLAGS}, dry=act == 'validate')
         if act == 'validate':
             return print(json.dumps(dict(ok=True, action='validate', jobs=[sp['name'] for sp in specs], perf_gate=gate), ensure_ascii=False))
-        return show_submit(post('/v1/submit', dict(tasks=ship_code(specs)), actor or prov_actor), a.json or a.plan_json)
+        res = post('/v1/submit', dict(tasks=ship_code(specs)), actor or prov_actor)
+        w_eta = getattr(a, 'watch_eta', None) or raw.get('watch_eta')
+        if w_eta and res.get('accepted'):
+            _auto_watch_eta(specs, w_eta, getattr(a, 'on_timeout', None) or raw.get('on_timeout'))
+        return show_submit(res, a.json or a.plan_json)
     if a.op == 'status':
         return cmd_status(a)
     if a.op == 'list' or (a.op == 'backlog' and a.bcmd == 'list'):
@@ -1013,6 +1082,30 @@ def main(argv=None):
                 req['dst_base'] = dst_base
             out.append(post('/v1/stage', req))
         return j(out[0] if len(out) == 1 else dict(artifact=a.id, targets=targets, results=out))
+    if a.op == 'stage' and a.scmd == 'pull-run':
+        import shlex, shutil, subprocess
+        tdoc = get('/v1/task/' + a.task)
+        arc = (((tdoc.get('hdr') or {}).get('drive_archive') or {}).get('path') or '').partition('@')[0]
+        if not arc:
+            snap = get('/v1/snapshot')
+            arc = (((snap.get('artifacts') or {}).get('work:' + a.task) or {}).get('replicas', {}).get('pool:drive') or '').partition('@')[0]
+        if not arc:
+            raise SystemExit(f'{a.task} 尚未在远端结果湖登记归档副本（hdr.drive_archive 为空）')
+        cs = _cluster_mod().colab_settings()
+        conf = a.rclone_conf or os.environ.get('XK_RCLONE_CONF') or next(
+            (os.path.expanduser(p) for p in cs['rclone_conf_candidates'] if os.path.isfile(os.path.expanduser(p))),
+            '',
+        )
+        rcl = os.environ.get('XK_RCLONE') or shutil.which('rclone') or os.path.expanduser(str(cs['rclone']))
+        remote_name = str(cs.get('rclone_remote') or 'gdrive-own')
+        cfg_arg = f'--config {shlex.quote(conf)} ' if conf else ''
+        dec = 'zstd -d -q -c |' if arc.endswith('.zst') else ('gzip -d -c |' if arc.endswith('.gz') else '')
+        os.makedirs(a.out, exist_ok=True)
+        cmd = f'set -o pipefail; {shlex.quote(rcl)} {cfg_arg}cat {shlex.quote(remote_name + ":" + arc)} | {dec} tar -xf - -C {shlex.quote(a.out)}'
+        r = subprocess.run(['bash', '-c', cmd], capture_output=True, text=True)
+        if r.returncode:
+            raise SystemExit(f'拉取 {arc} 失败：{r.stderr[-300:]}')
+        return j(dict(task=a.task, archive=arc, out=os.path.abspath(a.out), ok=True))
     if a.op == 'portable':
         if a.pcmd == 'rollout':
             r = 'all' if a.prefixes == ['all'] else [] if a.prefixes == ['none'] else a.prefixes

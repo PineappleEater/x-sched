@@ -1,119 +1,174 @@
 """Unified command-line interface for x-sched v2.
 
 Subcommands:
-  demo    Launch the real-time web dashboard with a synthetic 4-node lab cluster (zero setup)
-  hub     Run the central microkernel scheduler hub
-  agent   Run a self-updating node agent
-  panel   Run the Hub-direct real-time web dashboard
-  ctl     Submit, inspect, explain, migrate, and control jobs (alias: `xctl`)
-  guard   Run the 4-minute GPU waste detector & automatic pending-sibling hold guard
-  stats   Build and query empirical runtime, VRAM, link-bandwidth, and node-readiness statistics
-  init    Scaffold a clean single-machine or multi-node configuration directory + HMAC keys
+  demo          Launch the real-time web dashboard with a synthetic 4-node lab cluster (zero setup)
+  init          Scaffold a single-file `cluster.json` + compile HMAC keys, Hub/Agent configs & env.sh
+  up (deploy)   Compile `cluster.json` and idempotently bring up Hub, Panel, SSH tunnels & Node Agents
+  down          Stop local Panel, Agents, SSH reverse tunnels, and Hub cleanly (keeps running jobs)
+  tunnel        Ensure, check (`--check`), or stop (`--stop`) SSH reverse tunnels for remote nodes
+  render        Re-compile `cluster.json` into `~/.xkernel/*` without starting/restarting processes
+  install-skill Install bundled `x-sched` & `x-sched-deploy` AI skills into `~/.agents/skills` (or `--claude`)
+  hub           Run the central microkernel scheduler hub directly
+  agent         Run a self-updating node agent directly
+  panel         Run the Hub-direct real-time web dashboard directly
+  ctl           Submit, inspect, explain, migrate, and control jobs (alias: `xctl`)
+  guard         Run the 4-minute GPU waste detector & automatic pending-sibling hold guard
+  audit         Run the weekly compute efficiency audit report
+  stats         Build and query empirical runtime, VRAM, link-bandwidth, and node-readiness statistics
 """
 from __future__ import annotations
 
 import argparse
 import json
 import os
-import secrets
+import shutil
 import sys
 from pathlib import Path
 
 from . import __version__
+from .kernel import cluster as cluster_mod
 
 
-def _cmd_init(argv):
-    ap = argparse.ArgumentParser(prog="x-sched init", description="Scaffold config & HMAC keys")
-    ap.add_argument("directory", help="Target directory for configs and keys (e.g. ~/.xkernel)")
-    ap.add_argument("--host", default="workstation", help="Primary host name")
-    ap.add_argument("--nodes", default="", help="Optional comma-separated remote SSH node names to scaffold (e.g. gpu01,gpu02)")
+def _cmd_init(argv: list[str]) -> int:
+    ap = argparse.ArgumentParser(prog="x-sched init", description="Scaffold cluster.json & compile HMAC keys/configs")
+    ap.add_argument("target", nargs="?", default="~/.xkernel", help="Target directory or path to cluster.json (default: ~/.xkernel)")
+    ap.add_argument("--host", default="workstation", help="Primary Hub/workstation host name")
+    ap.add_argument("--nodes", default="", help="Optional comma-separated remote SSH node names (e.g. gpu01,gpu02)")
     ap.add_argument("--port", type=int, default=18800, help="Hub listen port")
-    ap.add_argument("--work", default=os.getcwd(), help="Workspace path for jobs")
+    ap.add_argument("--panel-port", type=int, default=8791, help="Web dashboard listen port")
+    ap.add_argument("--work", default=os.getcwd(), help="Default workspace path for jobs")
+    ap.add_argument("--name", default="my-lab", help="Cluster name")
+    ap.add_argument("--gate-mode", choices=("warn", "enforce", "off"), default="warn", help="Default perf_gate mode")
     args = ap.parse_args(argv)
 
-    root = Path(args.directory).expanduser().resolve()
-    keys_dir = root / "keys"
-    keys_dir.mkdir(parents=True, exist_ok=True)
-    os.chmod(keys_dir, 0o700)
+    raw_target = Path(args.target).expanduser()
+    if raw_target.suffix == ".json":
+        cluster_file = raw_target.resolve()
+        state_dir = cluster_file.parent
+    else:
+        state_dir = raw_target.resolve()
+        cluster_file = state_dir / "cluster.json"
 
     extra_nodes = [n.strip() for n in args.nodes.split(",") if n.strip() and n.strip() != args.host]
-    all_hosts = [args.host] + extra_nodes
-
-    for who in ("admin", "panel", *all_hosts):
-        kp = keys_dir / f"{who}.key"
-        if not kp.exists():
-            kp.write_text(secrets.token_hex(32) + "\n", encoding="utf-8")
-            os.chmod(kp, 0o600)
-
-    policy_path = root / "policy.json"
-    if not policy_path.exists():
-        policy_path.write_text(json.dumps({
-            "revision": 1,
-            "gpu_access": {},
-            "line_weights": {"default": 1.0},
-            "machines": {},
-        }, indent=2) + "\n", encoding="utf-8")
-
-    pools_of_host = {args.host: "pool:local"}
-    pools_cfg = {"pool:local": {"ssh": ""}}
-    for nd in extra_nodes:
-        pname = f"pool:{nd}"
-        pools_of_host[nd] = pname
-        pools_cfg[pname] = {"ssh": nd}
-
-    hub_cfg = {
-        "listen": f"127.0.0.1:{args.port}",
-        "db": str(root / "hub.db"),
-        "archive_dir": str(root / "archive"),
-        "policy_path": str(policy_path),
-        "control_host": args.host,
-        "colab_relay_pool": "pool:local",
-        "admins": ["admin", "panel"],
-        "keys": {
-            "admin": str(keys_dir / "admin.key"),
-            "panel": str(keys_dir / "panel.key"),
-            **{h: str(keys_dir / f"{h}.key") for h in all_hosts},
-        },
-        "pools_of_host": pools_of_host,
-        "pools": pools_cfg,
-        "pin_soften": {
-            "enabled": True, "debug_max_24h": 2, "debug_max_est_s": 3600,
-            "vram_min_gib": 22.0, "hw_fairness_group": True,
-        },
-        "solver": {
-            "cpu_control_hosts": [],
-            "prime_hosts": [args.host],
-        },
-    }
-    (root / "hub.json").write_text(json.dumps(hub_cfg, indent=2) + "\n", encoding="utf-8")
-
-    for h in all_hosts:
-        is_local = (h == args.host)
-        agent_cfg = {
-            "host": h,
-            "id": h,
-            "hub": f"http://127.0.0.1:{args.port}",
-            "key_file": str(keys_dir / f"{h}.key") if is_local else f"~/.xkernel/keys/{h}.key",
-            "root": str(root / f"agent-{h}") if is_local else f"~/.xkernel/agent-{h}",
-            "work": args.work if is_local else "~/workspace",
-            "pool": "pool:local" if is_local else f"pool:{h}",
-            "slot_mode": "owned" if is_local else "shared",
-            "gpu_source": "nvidia-smi:",
-            "cpu": os.cpu_count() or 8,
-            "ram_gib": 32,
-            "auto_update": True,
-        }
-        (root / f"agent-{h}.json").write_text(json.dumps(agent_cfg, indent=2) + "\n", encoding="utf-8")
-
+    doc = cluster_mod.scaffold_cluster_doc(
+        host=args.host,
+        nodes=extra_nodes,
+        work=args.work,
+        port=args.port,
+        panel_port=args.panel_port,
+        state_dir=str(state_dir),
+        cluster_name=args.name,
+        gate_mode=args.gate_mode,
+    )
+    cluster_file.parent.mkdir(parents=True, exist_ok=True)
+    cluster_file.write_text(json.dumps(doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    rendered = cluster_mod.render_cluster(cluster_file)
     print(json.dumps({
-        "initialized": str(root),
+        "initialized": str(state_dir),
+        "cluster_json": str(cluster_file),
+        "env_sh": rendered["env_sh"],
         "next_steps": [
-            f"x-sched hub {root / 'hub.json'}",
-            f"x-sched agent {root / f'agent-{args.host}.json'}",
-            f"XK_HUB=http://127.0.0.1:{args.port} XK_KEY_FILE={keys_dir / 'admin.key'} xctl status",
-            f"x-sched panel --hub http://127.0.0.1:{args.port} --key-file {keys_dir / 'panel.key'} --port 8791",
+            f"# 1. (Optional) Edit {cluster_file} to customize nodes, pools, or lines",
+            f"x-sched up {cluster_file}",
+            f"source {rendered['env_sh']} && xctl status",
         ],
-    }, indent=2))
+    }, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _cmd_up(argv: list[str]) -> int:
+    ap = argparse.ArgumentParser(prog="x-sched up", description="Compile cluster.json and bring up Hub, Panel, SSH tunnels & Agents")
+    ap.add_argument("config", nargs="?", default=None, help="Path to cluster.json (default: ~/.xkernel/cluster.json)")
+    ap.add_argument("--dry-run", action="store_true", help="Validate & preview compilation without starting processes")
+    ap.add_argument("--local-only", action="store_true", help="Start only local Hub/Panel/Agents (skip SSH tunnels & remote nodes)")
+    ap.add_argument("--no-panel", action="store_true", help="Do not start the Web Dashboard")
+    ap.add_argument("--ssh-bin", default="ssh", help="SSH binary to use for tunnels & remote bootstrap")
+    ap.add_argument("--wait", type=float, default=6.0, help="Seconds to wait for initial agent heartbeats")
+    args = ap.parse_args(argv)
+
+    res = cluster_mod.deploy_cluster(
+        args.config,
+        dry_run=args.dry_run,
+        local_only=args.local_only,
+        start_panel=not args.no_panel,
+        ssh_bin=args.ssh_bin,
+        wait_s=args.wait,
+    )
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+    return 0 if res.get("ok") else 1
+
+
+def _cmd_down(argv: list[str]) -> int:
+    ap = argparse.ArgumentParser(prog="x-sched down", description="Stop local Panel, Agents, SSH tunnels, and Hub cleanly")
+    ap.add_argument("config", nargs="?", default=None, help="Path to cluster.json (default: ~/.xkernel/cluster.json)")
+    args = ap.parse_args(argv)
+    res = cluster_mod.stop_cluster(args.config)
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _cmd_tunnel(argv: list[str]) -> int:
+    ap = argparse.ArgumentParser(prog="x-sched tunnel", description="Manage SSH reverse tunnels for remote nodes")
+    ap.add_argument("config", nargs="?", default=None, help="Path to cluster.json (default: ~/.xkernel/cluster.json)")
+    grp = ap.add_mutually_exclusive_group()
+    grp.add_argument("--check", action="store_true", help="Check tunnel health without starting new tunnels")
+    grp.add_argument("--stop", action="store_true", help="Stop active SSH reverse tunnels")
+    ap.add_argument("--ssh-bin", default="ssh", help="SSH binary")
+    args = ap.parse_args(argv)
+
+    action = "stop" if args.stop else ("check" if args.check else "ensure")
+    res = cluster_mod.manage_tunnels(args.config, action=action, ssh_bin=args.ssh_bin)
+    print(json.dumps({"action": action, "tunnels": res}, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _cmd_render(argv: list[str]) -> int:
+    ap = argparse.ArgumentParser(prog="x-sched render", description="Compile cluster.json into hub.json, agent-*.json, policy.json & env.sh")
+    ap.add_argument("config", nargs="?", default=None, help="Path to cluster.json (default: ~/.xkernel/cluster.json)")
+    ap.add_argument("--dry-run", action="store_true")
+    args = ap.parse_args(argv)
+    res = cluster_mod.render_cluster(args.config, dry_run=args.dry_run)
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _cmd_install_skill(argv: list[str]) -> int:
+    ap = argparse.ArgumentParser(prog="x-sched install-skill", description="Install bundled x-sched & x-sched-deploy AI skills")
+    ap.add_argument("--target", default=None, help="Target skills directory (default: ~/.agents/skills)")
+    ap.add_argument("--claude", action="store_true", help="Also install into ~/.claude/skills")
+    ap.add_argument("--codex", action="store_true", help="Also install into ~/.codex/skills")
+    args = ap.parse_args(argv)
+
+    pkg_skills = Path(__file__).resolve().parent / "agent" / "skills"
+    repo_skills = Path(__file__).resolve().parent.parent / "skills"
+    src_root = pkg_skills if pkg_skills.is_dir() else repo_skills
+    if not src_root.is_dir():
+        raise SystemExit("bundled skills directory not found")
+
+    targets: list[Path] = []
+    if args.target:
+        targets.append(Path(args.target).expanduser().resolve())
+    if args.claude:
+        targets.append(Path("~/.claude/skills").expanduser().resolve())
+    if args.codex:
+        targets.append(Path("~/.codex/skills").expanduser().resolve())
+    if not targets:
+        targets.append(Path("~/.agents/skills").expanduser().resolve())
+
+    installed: list[str] = []
+    for dest_root in targets:
+        dest_root.mkdir(parents=True, exist_ok=True)
+        for skill_name in ("x-sched", "x-sched-deploy"):
+            src_md = src_root / skill_name / "SKILL.md"
+            if not src_md.is_file():
+                continue
+            dst_dir = dest_root / skill_name
+            dst_dir.mkdir(parents=True, exist_ok=True)
+            dst_md = dst_dir / "SKILL.md"
+            shutil.copy2(src_md, dst_md)
+            installed.append(str(dst_md))
+
+    print(json.dumps({"ok": True, "installed": installed}, ensure_ascii=False, indent=2))
     return 0
 
 
@@ -124,8 +179,14 @@ def main(argv=None):
         description=f"x-sched v{__version__} — Microkernel GPU/CPU scheduler, perf_kit, and live dashboard",
     )
     ap.add_argument("-V", "--version", action="version", version=f"x-sched {__version__}")
-    ap.add_argument("command", choices=("demo", "hub", "agent", "panel", "ctl", "guard", "audit", "stats", "init"),
-                    help="Subcommand to invoke")
+    ap.add_argument(
+        "command",
+        choices=(
+            "demo", "init", "up", "deploy", "down", "tunnel", "render", "install-skill",
+            "hub", "agent", "panel", "ctl", "guard", "audit", "stats",
+        ),
+        help="Subcommand to invoke",
+    )
     ap.add_argument("rest", nargs=argparse.REMAINDER, help="Arguments passed to the subcommand")
     args = ap.parse_args(argv)
     rest = list(args.rest)
@@ -133,6 +194,18 @@ def main(argv=None):
     if args.command == "demo":
         from .panel import server
         return server.main(["--demo"] + rest)
+    if args.command == "init":
+        return _cmd_init(rest)
+    if args.command in ("up", "deploy"):
+        return _cmd_up(rest)
+    if args.command == "down":
+        return _cmd_down(rest)
+    if args.command == "tunnel":
+        return _cmd_tunnel(rest)
+    if args.command == "render":
+        return _cmd_render(rest)
+    if args.command == "install-skill":
+        return _cmd_install_skill(rest)
     if args.command == "panel":
         from .panel import server
         return server.main(rest)
@@ -161,8 +234,6 @@ def main(argv=None):
     if args.command == "stats":
         from .kernel import runstats
         return runstats.main(rest)
-    if args.command == "init":
-        return _cmd_init(rest)
     return 0
 
 

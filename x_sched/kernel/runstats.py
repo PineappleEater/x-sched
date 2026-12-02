@@ -28,6 +28,7 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 from schema import family as task_family  # noqa: E402
+from cluster import stats_remote as _default_stats_remote  # noqa: E402
 
 XK = os.path.expanduser(os.environ.get("XK_STATE_DIR", "~/.xkernel"))
 OUT_DEFAULT = os.path.join(XK, "runstats.json")
@@ -420,10 +421,12 @@ def record_transfer(src: str, dst: str, ok: bool, nbytes: float = 0, secs: float
 
 
 # ---------------------------------------------------------------- 查询
-def load_stats(path: str = OUT_DEFAULT, remote: str = os.environ.get("XK_STATS_REMOTE", "")) -> dict:
+def load_stats(path: str = OUT_DEFAULT, remote: str | None = None) -> dict:
     if os.path.isfile(path):
         with open(path, encoding="utf-8") as fh:
             return json.load(fh)
+    if remote is None:
+        remote = _default_stats_remote()
     if remote in ("", "local", "none"):
         raise FileNotFoundError(path)
     r = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "-o", "ControlPath=none", remote,
@@ -489,7 +492,7 @@ def main(argv=None) -> int:
         q = sp.add_parser(name)
         q.add_argument("args", nargs="*")
         q.add_argument("--stats", default=OUT_DEFAULT)
-        q.add_argument("--remote", default=os.environ.get("XK_STATS_REMOTE", ""))
+        q.add_argument("--remote", default=None)
         q.add_argument("--json", action="store_true")
     a = ap.parse_args(argv)
 

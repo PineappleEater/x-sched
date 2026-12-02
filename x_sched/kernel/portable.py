@@ -95,8 +95,9 @@ class PortableHub:
             return None
         h = str(((t.hdr or {}).get('home')) or '').strip()
         if h:
+            import cluster as _cl
             pool = h if h.startswith('pool:') else 'pool:' + h
-            alias = dict({'pool:gpu-node-c': 'pool:gpu-cluster'}, **((self.cfg.get('relay') or {}).get('home_alias') or {}))
+            alias = dict({'pool:gpu-node-c': 'pool:gpu-cluster'}, **_cl.home_aliases(), **((self.cfg.get('relay') or {}).get('home_alias') or {}))
             pool = alias.get(pool, pool)          # 共享数据池没有 work 目录：gpu-node-c → gpu-cluster（work 在同一块 NAS 上）
             pools = getattr(getattr(self, 'relay', None), 'pools', None) or {}
             if not pools or (pool in pools and (pools[pool] or {}).get('work')):

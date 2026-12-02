@@ -27,7 +27,8 @@
   <a href="#核心架构">核心架构</a> &nbsp;·&nbsp;
   <a href="#2-分钟真机起步">快速上手</a> &nbsp;·&nbsp;
   <a href="docs/operations.md">运维部署</a> &nbsp;·&nbsp;
-  <a href="x_sched/agent/SKILL.md">AI Agent Skill</a>
+  <a href="skills/x-sched-deploy/SKILL.md">一键部署 Skill</a> &nbsp;·&nbsp;
+  <a href="skills/x-sched/SKILL.md">日常派活 Skill</a>
 </p>
 
 <br/>
@@ -152,22 +153,34 @@ x-sched demo
 
 ## 2 分钟真机起步
 
+所有用户与实验室运行**完全相同的 `x-sched` 通用代码** —— 机器拓扑、SSH 别名、数据池与业务线规则全部收敛在**唯一一份配置文件**（[`cluster.json`](examples/cluster.example.json)）中，**一行 `x-sched up` 幂等拉起全集群**。
+
+### 方式 A：AI 编程助手一键部署（Claude Code / Codex / Antigravity / Cursor）
+
 ```bash
 pip install -e .
-# 支持加 --nodes gpu01,gpu02 一键生成多机密钥、池映射与远端 agent 配置
-x-sched init ~/.xkernel --host workstation --work ~/workspace
+# 一键安装内置的 `x-sched-deploy`（自动探测建池部署）与 `x-sched`（日常提交加速）两个 Skill
+x-sched install-skill --claude --codex
+```
 
-# 启动 Hub、本机 Agent 与双语面板
-x-sched hub ~/.xkernel/hub.json &
-x-sched agent ~/.xkernel/agent-workstation.json &
-x-sched panel --hub http://127.0.0.1:18800 --key-file ~/.xkernel/keys/panel.key --port 8791 &
+随后直接对你的 AI 助手说：*“用 `x-sched-deploy` 探测我的 GPU 服务器，生成 `~/.xkernel/cluster.json` 并一键拉起 `x-sched`。”*
 
-# 提交与观测作业、生成性能收据、构建实测统计库
-export XK_HUB=http://127.0.0.1:18800 XK_KEY_FILE=~/.xkernel/keys/admin.key
-xctl submit --name probe-1 --cmd 'python3 train.py' --gpu-gib 12 --cpu 4 --kind train-large --perf-probe 1
+### 方式 B：单文件配置 + 一行命令拉起（`cluster.json` + `x-sched up`）
+
+```bash
+pip install -e .
+# 1. 生成单文件 ~/.xkernel/cluster.json 与 HMAC 密钥（多机直接加 --nodes gpu01,gpu02）
+x-sched init ~/.xkernel/cluster.json --host workstation --nodes gpu01,gpu02 --work ~/workspace
+
+# 2. 按需微调 ~/.xkernel/cluster.json 后，一行拉起 Hub、双语面板(:8791)、SSH 反向隧道与本机/远端 Agent
+#    （远端计算节点无需 git clone、无需 pip install、无需开放任何入站防火墙端口！）
+x-sched up ~/.xkernel/cluster.json
+
+# 3. 激活环境变量并提交/观测作业
+source ~/.xkernel/env.sh
 xctl status
+xctl submit --name probe-1 --cmd 'python3 train.py' --gpu-gib 12 --cpu 4
 xctl why probe-1
-xctl receipt probe-1 --out perf_receipt.txt
 x-sched stats build && x-sched stats node
 ```
 

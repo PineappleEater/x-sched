@@ -44,8 +44,29 @@ SHORT_DONE_BUSY_MAX = 0.25
 SHORT_DONE_WINDOW_S = 3600
 SHORT_DONE_MIN_WIN_S = 30
 AUTO_HOLD_MIN_TASKS = 2
+def _xk_mod(mod_name, ws=None):
+    import importlib
+    try:
+        return importlib.import_module(f'x_sched.kernel.{mod_name}')
+    except ImportError:
+        kdir = os.path.join(ws or WS, 'tools', 'xkernel')
+        if os.path.isdir(kdir) and kdir not in sys.path:
+            sys.path.insert(0, kdir)
+        return importlib.import_module(mod_name)
+
+
+def _load_ssh_aliases():
+    try:
+        return _xk_mod('cluster').ssh_aliases()
+    except Exception:  # noqa: BLE001
+        try:
+            return json.loads(os.environ.get('CS_SSH_ALIASES', '{}'))
+        except ValueError:
+            return {}
+
+
 # hub 的 slot 主机名 → ssh 别名（同一台物理机多个入口）。没有的按原名试。
-SSH_ALIAS = json.loads(os.environ.get('CS_SSH_ALIASES', '{}'))          # Optional host -> ssh alias map (None = local)
+SSH_ALIAS = _load_ssh_aliases()
 PYSPY_CANDIDATES = ('py-spy', '/root/miniconda3/bin/py-spy', '$HOME/.local/bin/py-spy', '/root/.local/bin/py-spy',
                     '$HOME/miniconda3/bin/py-spy')
 _VER_TAIL = re.compile(r'(?:-(?:v|r|c)\d+[a-z]?)+$')
@@ -62,8 +83,7 @@ def fam_root(name):
         pass
     base = _VER_TAIL.sub('', name or '')
     try:
-        from x_sched.kernel.schema import family
-        return family(base)
+        return _xk_mod('schema').family(base)
     except Exception:                            # noqa: BLE001
         base = re.sub(r'(?:-(?:f|s|p|v|r|seed|fold|rep)\d+)+$', '', base)
         return '-'.join('N' if p.isdigit() else p for p in base.split('-'))
@@ -253,7 +273,7 @@ def _log_op(text, ws):
 def _hub_family(family, action, reason=None, kind=None):
     """调用 hub /v1/family（hold/resume）。失败返回 False，不拖垮守卫巡检。"""
     try:
-        from x_sched.kernel import xctl
+        xctl = _xk_mod('xctl')
         body = dict(family=family, action=action)
         if reason:
             body['reason'] = reason
@@ -311,7 +331,7 @@ def tick(snap=None, ws=None, now=None, post=None, dump=pyspy_dump, dry=False, ho
     """一轮：标记新空转族、短作业批次检出、严重低效自动暂停排队兄弟（绝不杀在跑）、发告警、自动解除。"""
     ws, now = ws or WS, now or time.time()
     if snap is None:
-        from x_sched.kernel import view
+        view = _xk_mod('view', ws)
         snap = view._client().get('/v1/snapshot')
     if post is None:
         sys.path.insert(0, os.path.join(ws, 'tools/scripts'))

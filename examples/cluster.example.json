@@ -1,0 +1,66 @@
+{
+  "cluster_name": "heterogeneous-ai-lab",
+  "state_dir": "~/.xkernel",
+  "hub": {
+    "host": "workstation",
+    "ssh": "",
+    "listen": "127.0.0.1:18800",
+    "panel_port": 8791,
+    "work": "~/workspace"
+  },
+  "defaults": {
+    "slot_mode": "shared",
+    "auto_update": true,
+    "perf_gate_mode": "warn"
+  },
+  "nodes": {
+    "workstation": {
+      "ssh": "",
+      "pool": "pool:local",
+      "work": "~/workspace",
+      "slot_mode": "owned",
+      "tunnel": false,
+      "baseline_cards": 1
+    },
+    "gpu-a800": {
+      "ssh": "gpu-a800",
+      "pool": "pool:a800",
+      "work": "~/workspace",
+      "data": "/data/lab-datasets",
+      "slot_mode": "shared",
+      "tunnel": true,
+      "baseline_cards": 2,
+      "extra_path": ["~/.local/bin"]
+    },
+    "gpu-h200": {
+      "ssh": "gpu-h200",
+      "pool": "pool:h200",
+      "shared_pools": ["pool:lab-nas"],
+      "work": "/mnt/nas/workspace",
+      "slot_mode": "shared",
+      "tunnel": true,
+      "baseline_cards": 2,
+      "quota_group": "cluster-quota",
+      "extra_path": ["~/.local/bin"]
+    }
+  },
+  "lines": {
+    "default": 1.0,
+    "vision": 1.0,
+    "llm": 1.0,
+    "multimodal": 1.0
+  },
+  "line_prefixes": {
+    "vis-": "vision",
+    "llm-": "llm",
+    "mm-": "multimodal"
+  },
+  "line_home": {
+    "vision": "pool:a800",
+    "llm": "pool:h200"
+  },
+  "ui": {
+    "panel_to_xk": {},
+    "skip_hosts": ["colab"]
+  }
+}

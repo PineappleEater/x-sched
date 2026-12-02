@@ -27,7 +27,8 @@
   <a href="#architecture">Architecture</a> &nbsp;·&nbsp;
   <a href="#quickstart-in-2-minutes">Quickstart</a> &nbsp;·&nbsp;
   <a href="docs/operations.md">Ops</a> &nbsp;·&nbsp;
-  <a href="x_sched/agent/SKILL.md">AI-Agent Skill</a>
+  <a href="skills/x-sched-deploy/SKILL.md">1-Click Deploy Skill</a> &nbsp;·&nbsp;
+  <a href="skills/x-sched/SKILL.md">Job Skill</a>
 </p>
 
 <br/>
@@ -165,24 +166,36 @@ Deep dives: [Architecture](docs/architecture.md) · [Configuration Reference](do
 
 ## Quickstart in 2 Minutes
 
+Everyone runs the **exact same `x-sched` codebase** — your entire lab topology, SSH aliases, pools, and project lines live in **one file** ([`cluster.json`](examples/cluster.example.json)), brought up in **one command** (`x-sched up`).
+
+### Option A — 1-Click Deployment with an AI Coding Agent (Claude Code / Codex / Antigravity / Cursor)
+
 ```bash
-# 1. Install (pure Python 3.10+ stdlib, zero external dependencies)
+pip install -e .
+# Install bundled `x-sched-deploy` & `x-sched` skills into ~/.agents/skills (+ optional --claude / --codex)
+x-sched install-skill --claude --codex
+```
+
+Then ask your agent: *"Use `x-sched-deploy` to discover my SSH GPU servers, generate `~/.xkernel/cluster.json`, and bring up `x-sched`."*
+
+### Option B — 1-File Config + 1-Command Launch (`cluster.json` + `x-sched up`)
+
+```bash
+# 1. Install on your workstation / orchestrator (pure Python 3.10+ stdlib, 0 third-party deps)
 pip install -e .
 
-# 2. Scaffold private config & HMAC keys outside this repository (add --nodes gpu01,gpu02 for multi-node)
-x-sched init ~/.xkernel --host workstation --work ~/workspace
+# 2. Generate ~/.xkernel/cluster.json + HMAC keys (add --nodes gpu01,gpu02 for remote SSH servers)
+x-sched init ~/.xkernel/cluster.json --host workstation --nodes gpu01,gpu02 --work ~/workspace
 
-# 3. Start Hub, Node Agent, and Bilingual Web Panel
-x-sched hub ~/.xkernel/hub.json &
-x-sched agent ~/.xkernel/agent-workstation.json &
-x-sched panel --hub http://127.0.0.1:18800 --key-file ~/.xkernel/keys/panel.key --port 8791 &
+# 3. Bring up Hub, Bilingual Web Panel (:8791), SSH reverse tunnels, and local/remote Agents!
+#    (Remote SSH nodes need ZERO git clone, ZERO pip install, and ZERO open firewall ports.)
+x-sched up ~/.xkernel/cluster.json
 
-# 4. Submit GPU/CPU jobs, explain scheduling, emit receipts, and query empirical runstats
-export XK_HUB=http://127.0.0.1:18800 XK_KEY_FILE=~/.xkernel/keys/admin.key
-xctl submit --name hello-gpu --cmd 'python3 train.py' --gpu-gib 12 --cpu 4 --kind train-large --perf-probe 1
+# 4. Activate client environment & submit jobs
+source ~/.xkernel/env.sh
 xctl status
+xctl submit --name hello-gpu --cmd 'python3 train.py' --gpu-gib 12 --cpu 4
 xctl why hello-gpu
-xctl receipt hello-gpu --out perf_receipt.txt
 x-sched stats build && x-sched stats node
 ```
 

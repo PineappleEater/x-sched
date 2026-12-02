@@ -1,35 +1,64 @@
 ---
 name: x-sched
-description: Submit, monitor, profile, and recover trusted laboratory GPU/CPU jobs through x-sched v2 (`xctl` / `x-sched`); covers parallelism (`--array`, `packed`, pure-gate `--after`), `perf_kit`, `xctl receipt`, and waste-guard recovery.
+description: Submit, monitor, accelerate, and troubleshoot GPU/CPU experiments on `x-sched` (`xctl` + `x_sched.perf_kit`). Use when launching training/evaluation jobs, sweeping folds/seeds with `--array`, checking empirical runtimes (`x-sched stats`), or generating `perf_gate` receipts.
 ---
 
-# x-sched v2 — Agent Skill
+# `x-sched` — AI-Agent Experiment Scheduling & Acceleration Skill
 
-Use `xctl` (or `x-sched ctl`) to drive the cluster. Never bypass the scheduler with raw SSH GPU launches.
+Always submit GPU and multi-core CPU workloads through `xctl` instead of running `ssh <node> python train.py` directly.
 
-## 1. Prepare & Submit Cleanly
-
-1. **Use portable environment variables**: Reference `$XP_WORK`, `$XP_PY`, `$XP_DATA_<LABEL>`, `$XP_CPU`, `$XP_GPU_GIB`, and `$XP_ALLOC_GIB` — never hardcode host-specific absolute paths or credentials.
-2. **Declare inputs, outputs, and environment**: Use `--needs <label>`, `# outputs=<relpath>`, and `# env=<tag>` so the scheduler can stage data and run on any idle card.
-3. **Reuse `x_sched.perf_kit`**: When scripts import `perf_kit`, `xctl` automatically bundles it in the code snapshot and agents add `$XP_WORK` to `PYTHONPATH`.
-4. **Choose the right parallelism granularity**:
-   - **Independent medium/large GPU runs (15–45 min each)**: fan out in parallel across all idle cards.
-   - **Large homogeneous sweeps/shards on heterogeneous GPUs**: prefer `--array N` dynamic work-stealing over static `shard-01..K` to eliminate slow-GPU straggler tails.
-   - **Tiny model training (`≤ 8 GiB`, `≤ 50M` params)**: pack `8–16` independent runs per process (`# packed=8`).
-   - **Short independent CPU steps (`< 2 min`)**: batch into 10–30 min jobs using `ProcessPoolExecutor($XP_CPU)` instead of flooding the queue with tiny jobs.
-   - **Logic-only `--after` gates** (`smoke`/`preflight` → full batch): pass `--anywhere` (Hub also auto-relaxes non-data gate parents).
-5. **Performance probes & receipts**:
-   - Run a short probe (`# perf_probe=1`, `≤ 0.5 GPU·h`), then run `xctl receipt <probe-task> --out receipt.txt` to auto-fill measured `gpu_busy`, `vram_peak`, `cpu_util`, `step_s`, and recommended `--gpu-gib`.
-   - Runtime automatically enables PyTorch TF32 and caps BLAS/OpenMP threads (`OMP_WAIT_POLICY=PASSIVE`). Set `XP_STRICT_FP32=1` only if strict FP32 is required.
-
+## 0. Environment Activation
+If `XK_HUB` is not yet set in the shell, source the generated environment file:
 ```bash
-xctl submit --name exp-probe --script train.sh --needs train_ds --gpu-gib 16 --cpu 8 --kind train-large --perf-probe 1
-xctl receipt exp-probe --out exp_receipt.txt
-xctl submit --name exp-grid --script train.sh --needs train_ds --gpu-gib 14 --cpu 8 --kind train-large --perf-receipt exp_receipt.txt --array 24
+[ -f ~/.xkernel/env.sh ] && source ~/.xkernel/env.sh
 ```
 
-## 2. Monitor & Recover
+## 1. Inspect Cluster State & Empirical Runtime Stats Before Submitting
+```bash
+xctl status                      # Live free GPUs, queued jobs, and running jobs across all pools
+x-sched stats family <job_name>  # Empirical P50/P90 runtime & P95 VRAM from past runs (if available)
+```
 
-- Use `xctl status`, `xctl why <task>`, and `xctl eta` to diagnose placement, cooling routes, or dependency waits.
-- If the 4-minute waste guard auto-holds queued siblings (`family hold`, `kind=perf`), diagnose the root cause (often CPU bottleneck or DataLoader CUDA context leak), fix code, and either submit a fixed run (`gpu_busy ≥ 50%` auto-resumes) or run `xctl family resume <family>`.
-- After fixing an upstream failure, recover cleanly with `xctl retry <task> --cascade`.
+## 2. Declare Workload Headers & Submit via `xctl`
+Add declarative `# key=value` headers at the top of your job script (or pass CLI flags):
+```bash
+#!/usr/bin/env bash
+# kind=train-small
+# gpu_gib=12
+# cpu=8
+# est_h=1.5
+# line=vision
+# outputs=outputs/exp01
+python3 train.py --out "$XP_WORK/outputs/exp01"
+```
+Submit a single job or a dynamic work-stealing array (`$XP_ITEM_INDEX` = `0..N-1`, eliminates slow-GPU straggler tails):
+```bash
+xctl submit --name vis-exp01 --script jobs/exp01.sh
+xctl submit --name vis-sweep --array 20 --script jobs/sweep_shard.sh
+```
+- **Workload `kind`**: `train-small` (<2B params), `train-large`, `eval`, `llm-serve`, `api`, `prep` (CPU-only: `# gpu_gib=0`).
+- **Threads & GPUs**: `agent.py` automatically sets `CUDA_VISIBLE_DEVICES`, `$XP_CPU`, `OMP_NUM_THREADS`, `MKL_NUM_THREADS`, and `OPENBLAS_NUM_THREADS`. Never override `CUDA_VISIBLE_DEVICES` inside job scripts.
+
+## 3. Built-in `x_sched.perf_kit` Acceleration Primitives
+Prefer `x_sched.perf_kit` over ad-hoc slow DataLoaders or shell loops:
+- `x_sched.perf_kit.packed_dataset` — Zero-decode `mmap` binary shards (replaces decoding millions of tiny PNG/WAV files per epoch).
+- `x_sched.perf_kit.cpu_gpu_pipeline` — Single-thread, `CUDA_VISIBLE_DEVICES=""` CPU worker pool feeding a single GPU forward loop (zero child CUDA context leaks).
+- `x_sched.perf_kit.video_roi` — Crop YUV420 ROI *before* color conversion/rotation + LPT dynamic work-stealing CPU pool.
+- `x_sched.perf_kit.gpu_handoff` — Decouple pure GPU forward (`Stage 1 -> .npz`) from heavy CPU post-processing (`Stage 2`) so GPUs release immediately.
+- `x_sched.perf_kit.shared_vllm` — Explicit `--kv-cache-memory-bytes` calculation (`build_vllm_cmd`) so co-located vLLM servers never crash on neighbor VRAM changes.
+- `x_sched.perf_kit.paired_stats` & `manifest_verify` — Subject-clustered bootstrap CIs and cross-fold SHA-256 output completeness checks.
+
+## 4. `perf_gate` Receipts & Diagnostics
+- When `"perf_gate_mode": "enforce"` is enabled in `cluster.json` and a batch exceeds `15 GPU-h`:
+  1. Run one short probe (`--perf-probe 1 --est-h 0.2`).
+  2. Generate a verified receipt from live telemetry:
+     ```bash
+     xctl receipt <probe-job> --write receipts/<family>.txt
+     ```
+  3. Fill any remaining checklist lines (`on` or `n/a — reason`) and submit the full grid with `--perf-receipt receipts/<family>.txt`.
+- **Explain placement / why a job is waiting**: `xctl why <job-name>`
+- **Lend / reclaim a shared GPU from CLI**:
+  ```bash
+  xctl gpu-access <host> <gpu_idx> lent --note "teammate deadline"
+  xctl gpu-access <host> <gpu_idx> on
+  ```

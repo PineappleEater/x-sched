@@ -52,7 +52,7 @@ KIND_ENFORCE_SINCE = 1795147200.0  # 2026-11-20 12:00 HKT：此前缺 `# kind=` 
 GATE_SINCE = 1795104000.0          # 2026-11-20 00:00 HKT：同卡累计只算这之后提交的作业（在跑的旧网格不追溯）
 KEYS = ('n1_step_s', 'top_ops', 'fusion', 'equiv_test')
 PACK_MIN, PACK_MAX = 8, 16
-ELASTIC_PACK_BUSY = 0.70
+ELASTIC_PACK_BUSY = 0.70          # 2026-11-30（SF-20261130-0147-8aaf）：探针实测 gpu_busy≥70% 或 vram_peak≥12GiB，或空闲卡数≥分片数时放行 packed=1..7
 ELASTIC_PACK_VRAM_GIB = 12.0
 PACK_RNG = ('per-run', 'init-only')
 # 作业类型与各类规则（单一来源：xctl 闸门与 card_lint 都从这里读）。receipt = ≥15 GPU·h 时收据必须填的字段。
@@ -293,6 +293,11 @@ def receipt_problems(path, root, keys=KEYS):
 
 
 def _elastic_pack_allowed(name, d, root, free_cards=None, n_train_small=0):
+    """2026-11-30（SF-20261130-0147-8aaf）：小参数时空帧模型单卡塞 K≥8 会逼出梯度重算慢 4-6× 或闲置空卡。
+    满足任一客观实测条件时自动放行 packed=1..7（不触发 pack_exempt 告警）：
+    1) 本身是性能探针（perf_probe=1 / -smoke），允许探针实测 K=1..7 吞吐；
+    2) 收据实测 gpu_busy ≥ 0.70 或 vram_peak ≥ 12.0 GiB（单进程算力/显存已饱和）；
+    3) 当前全池可用完全空闲卡数 free_cards ≥ 本批 train-small 分片数，且收据实测 gpu_busy ≥ BUSY_MIN（0.50）。"""
     if is_probe(name, d):
         return True
     rec = (d.get('perf_receipt') or '').split()[0] if (d.get('perf_receipt') or '').strip() else ''
@@ -370,6 +375,11 @@ def kind_problems(name, h, d, n_eval, root=None, free_cards=None, n_train_small=
         else:
             probs.append(f'{name}：kind=api 要 `# concurrency=N`（N≥{rule["concurrency"]}，异步/线程池并发），'
                          f'或 `# concurrency_exempt=<理由：限流/串行依赖>`')
+    # 2026-11-27（付费 API 推理中断防丢结果）：逐条实时落盘，见 executor-rules §1.12a
+    if 'api' in re.split(r'[,\s]+', kind) and not d.get('stream_predictions'):
+        warn.append(f'{name}：kind=api 请在作业头写 `# stream_predictions=<predictions.jsonl 路径>`，'
+                    f'并保证每条回复即时追加 + flush + fsync、启动时跳过已答题号（executor-rules §1.12a）；'
+                    f'跑完才一次性写盘会在预算闸门或中断时丢掉已付费结果')
     return probs, ex, warn, kind
 
 
@@ -393,7 +403,7 @@ def _probe_count(tasks, card, root, now):
     for name, t in (tasks or {}).items():
         if (t.get('card') or '') == card and fam_root(name) == root and now - float(t.get('submit_ts') or 0) <= PROBE_WINDOW_S \
                 and (str(t.get('perf_probe') or '') in ('1', 'True', 'true') or _SMOKE.search(name)):
-            # 11-23（sm：exp-batch-3w 探针族被误拦）：取消且一次都没起来的探针不计额——它没量到任何东西，
+            # 11-23（sm：sm700-3w 探针族被误拦）：取消且一次都没起来的探针不计额——它没量到任何东西，
             # 占掉上限会让修好的版本要等满 24 h。失败但真的跑过的仍要计（能量坏说明卡/配置有问题）。
             if t.get('state') == 'cancelled' and not t.get('tries'):
                 continue
@@ -409,7 +419,6 @@ def all_gpu_problems(specs, hs, ds, root, tasks=None, now=None, ws=None, batch_g
     probs, grace, ex = [], [], []
     idle = idle_families(ws)
     cache, probes, missing = {}, {}, []
-    batch_by_name = {sp.get('name'): h for sp, h in zip(specs, hs) if sp.get('name')}
     for sp, h, d in zip(specs, hs, ds):
         name = sp.get('name', '?')
         if float(h.get('gpu_gib') or 0) <= 0:
@@ -428,7 +437,7 @@ def all_gpu_problems(specs, hs, ds, root, tasks=None, now=None, ws=None, batch_g
                 probes[k] = _probe_count(tasks, card, froot, now)
             probes[k] += 1
             if probes[k] > PROBE_MAX_PER_FAMILY:
-                # 11-23（sm：exp-batch-3w 两个名额都花在没采到数据的失败上）：允许 `# probe_exempt=<理由>` 放行一次，
+                # 11-23（sm：sm700-3w 两个名额都花在没采到数据的失败上）：允许 `# probe_exempt=<理由>` 放行一次，
                 # 与其它逃生口一样记调度日志并告警。
                 px = str(d.get('probe_exempt') or '').strip()
                 if exempt_ok(px):
@@ -493,9 +502,10 @@ def all_gpu_problems(specs, hs, ds, root, tasks=None, now=None, ws=None, batch_g
                             ex.append(('perf_exempt', d['perf_exempt']))
                     else:
                         bad = [f'{name}：收据 {rec} 实测 gpu_busy={b} < {CPU_BOUND_BUSY_MAX} 且 cpu_util={cu:.2f} ≥ {CPU_UTIL_MIN}（高 CPU 绑死 GPU，'
-                               f'噪声邻居风险），且本批预计 {tot_gpu_h:.1f} GPU·h ≥ {CPU_BOUND_EXEMPT_GPU_H:g}：先将在线解码/重预处理剥离到纯 CPU 作业落缓存'
-                               f'（三段式剥离），或将 LLM 推理与 CPU 沙箱解耦/提高并发；确属物理不可拆分，请在收据补写 `decouple_reason: <≥8字具体理由>` '
-                               f'并保留 `# perf_exempt=`']
+                               f'噪声邻居风险），且本批预计 {tot_gpu_h:.1f} GPU·h ≥ {CPU_BOUND_EXEMPT_GPU_H:g}：先用 tools/perf_kit/gpu_handoff.py'
+                               f'（两阶段 build_two_stage_eval_plan + run_gpu_npz_stage1/run_cpu_npz_stage2 仅 GPU 前向落盘 npz 即刻释卡、串联 --gpu-gib 0 纯 CPU 满核后处理，'
+                               f'或三段式 build_three_stage_plan + codec_worker_env 剥离重编解码），或将 LLM 推理与 CPU 沙箱解耦/提高并发；'
+                               f'确属物理不可拆分，请在收据补写 `decouple_reason: <≥8字具体理由>` 并保留 `# perf_exempt=`']
                 elif exempt_ok(d.get('perf_exempt')):
                     if ('perf_exempt', d['perf_exempt']) not in ex:
                         ex.append(('perf_exempt', d['perf_exempt']))
@@ -537,6 +547,28 @@ def all_gpu_problems(specs, hs, ds, root, tasks=None, now=None, ws=None, batch_g
     return probs, grace, ex
 
 
+def _nas_cp_regex():
+    extra = []
+    try:
+        import importlib
+        try:
+            cl = importlib.import_module('x_sched.kernel.cluster')
+        except ImportError:
+            kdir = os.path.join(WS, 'tools', 'xkernel')
+            if os.path.isdir(kdir) and kdir not in sys.path:
+                sys.path.insert(0, kdir)
+            cl = importlib.import_module('cluster')
+        for r in (cl.load_cluster_profile().get('extra_abs_roots') or ()):
+            s = str(r).strip('/')
+            if s and '\\' not in s:
+                extra.append(f'/{re.escape(s)}/')
+    except Exception:  # noqa: BLE001
+        pass
+    parts = ['/storage/', '/mnt/nas/', *extra, 'site-packages', 'toolbox', r'\.envpack', r'\.venv\b']
+    return re.compile(r'\bcp\s+-[a-zA-Z]*[arR][a-zA-Z]*\s+[^\n]*(?:' + '|'.join(parts) + r')')
+
+
+# 2026-11-27 用户拍板（调度治理 9）：<50ms 静态源码反模式拦截——把已经踩过的慢盘冷启动 / 视频解码线程自旋 / 整帧 rgb48 白算 挡在提交处。
 _PY_REF_RE = re.compile(r'(?:^|[\s"\'])([A-Za-z0-9_./-]+\.py)\b')
 _ANTIPATTERNS = (
     (
@@ -547,25 +579,23 @@ _ANTIPATTERNS = (
     (
         'video_auto_threads',
         re.compile(r'thread_type\s*=\s*["\'](?:AUTO|FRAME)["\']'),
-        '视频解码设了 thread_type="AUTO"/"FRAME"（多 worker 自旋，且 PyAV FRAME 在 Python 3.12 提前 close 必现 GIL 死锁）；改用单线程或 x_sched.perf_kit.video_roi.{iter_nvdec_roi_frames,run_dynamic_pool}',
+        '视频解码设了 thread_type="AUTO" 或 "FRAME"（AUTO 引发多进程核间自旋，FRAME 在 Python 3.12 提前 break/close 时会与 FFmpeg av_log 回调抢 GIL 死锁）；改用单线程解码、perf_kit.video_roi.iter_nvdec_roi_frames 或 run_dynamic_pool',
     ),
     (
         'fullframe_rgb48_rot90',
         re.compile(r'rgb48le.{0,1200}rot90|rot90.{0,1200}rgb48le', re.S),
-        '检测到整帧 rgb48le 色彩转换与 np.rot90 混用（90%+ 背景像素白算）；改用 x_sched.perf_kit.video_roi.yuv420_roi_to_rgb8 先裁 ROI 再转色旋转',
+        '检测到整帧 rgb48le 色彩转换与 np.rot90 混用（90%+ 背景像素白算）；改用 perf_kit.video_roi.yuv420_roi_to_rgb8 先裁 ROI 再转色旋转',
     ),
     (
         'nas_cp_tree',
-        re.compile(r'\bcp\s+-[a-zA-Z]*[arR][a-zA-Z]*\s+[^\n]*(?:/storage/|/mnt/nas/|site-packages|toolbox|\.envpack|\.venv\b)'),
-        '禁止在运行期对共享盘/虚拟环境数万小文件目录执行递归 cp -a/-r（跨机 NFS 元数据风暴会卡死数分钟）；请预打为 .tar.zst 并改用 x_sched.perf_kit.shared_vllm.stage_bundle_to_local_tmp 单流解压到本机 /tmp',
+        _nas_cp_regex(),
+        '禁止在运行期对共享盘/虚拟环境数万小文件目录执行递归 cp -a/-r（跨机 NFS 元数据风暴会卡死 5–10 分钟）；请预先用 pack_dir_tar_zst 打成单文件 .tar.zst 并改用 perf_kit.shared_vllm.stage_bundle_to_local_tmp 单流解压到本机 /tmp',
     ),
 )
 
 
 _VLLM_INVOKE_RE = re.compile(r'\bvllm\s+serve\b|\bvllm\.entrypoints\b|\bvllm\.LLM\s*\(')
 _VLLM_EXPLICIT_KV_RE = re.compile(r'--kv-cache-memory-bytes\b|\bkv_cache_memory_bytes\b|\bnum_gpu_blocks_override\b|\bbuild_vllm_cmd\b')
-
-
 _PYAV_DECODE_RE = re.compile(r'\b(?:import\s+av\b|from\s+av\s+import\b|av\.open\s*\()')
 _NVDEC_ROI_RE = re.compile(r'\b(?:video_roi|iter_nvdec_roi_frames|nvdec)\b', re.I)
 _STAGE_ENV_RE = re.compile(r'\b(?:XK_STAGE_[A-Za-z0-9_]*|XK_STAGE_PATHS|XP_DATA)\b')
@@ -641,7 +671,7 @@ def submission_lint_warnings(name, script, d, root, h=None, batch_by_name=None, 
         if pyav_src is not None:
             warns.append(
                 f"{name}（{pyav_src}）[LINT_EVAL_PYAV_DECODE]：GPU 评测作业（kind=eval）使用 PyAV CPU 软解视频，易使 GPU 利用率跌至 ~20%；"
-                f"建议接入 x_sched.perf_kit.video_roi（NVDEC 硬解 + ROI 裁剪）或先由纯 CPU 作业预解码为 .npz"
+                f"建议接入 tools/perf_kit/video_roi.py（NVDEC 硬解 + ROI 裁剪）或先由纯 CPU 作业预解码为 .npz"
             )
     return warns
 
@@ -649,22 +679,7 @@ def submission_lint_warnings(name, script, d, root, h=None, batch_by_name=None, 
 def static_antipattern_problems(name, script, d, root, h=None):
     """<50ms 静态源码反模式拦截（可经 `# perf_lint_exempt=<理由≥4字>` 豁免并留痕）。"""
     ex = (d.get('perf_lint_exempt') or '').strip()
-    sources = [('job_script', script or '')]
-    if root and script:
-        seen = set()
-        for m in _PY_REF_RE.finditer(script):
-            rel = m.group(1)
-            if rel in seen or rel.startswith('-'):
-                continue
-            seen.add(rel)
-            cand = rel if os.path.isabs(rel) else os.path.join(root, rel)
-            if os.path.isfile(cand):
-                try:
-                    if os.path.getsize(cand) <= 262144:
-                        with open(cand, encoding='utf-8', errors='replace') as fh:
-                            sources.append((rel, fh.read()))
-                except OSError:
-                    pass
+    sources = _collect_script_sources(script, root)
     probs, exempts = [], []
     all_code = []
     vllm_src = None
@@ -681,6 +696,7 @@ def static_antipattern_problems(name, script, d, root, h=None):
                     exempts.append((f'perf_lint_exempt({rule_id})', ex))
                 else:
                     probs.append(f'{name}（{src_name}）命中静态性能反模式 [{rule_id}]：{advice}；确需保留请加 `# perf_lint_exempt=<理由>`')
+    # 2026-11-30（SF-20261129-2102-d032, SF-20261130-0411-237b）：共享卡（非 exclusive_gpu=1）启动 vLLM 必须显式指定 --kv-cache-memory-bytes
     excl = str((h or {}).get('exclusive_gpu') or '0').strip().lower() in ('1', 'true', 'yes')
     gpu_gib = float((h or {}).get('gpu_gib') or 0.0)
     if vllm_src is not None and gpu_gib > 0 and not excl:
@@ -689,9 +705,9 @@ def static_antipattern_problems(name, script, d, root, h=None):
             rule_id = 'vllm_shared_no_kv_bytes'
             advice = (
                 '共享卡（非 exclusive_gpu=1）启动 vLLM 未显式指定 --kv-cache-memory-bytes：'
-                '多实例合租时仅靠 --gpu-memory-utilization 会将同卡其他租户显存计入扣减导致负 KV 缓存崩溃；'
-                '请改用 shared_vllm.build_vllm_cmd / recommend_kv_cache_gib 显式传 --kv-cache-memory-bytes，'
-                '或写 # exclusive_gpu=1'
+                '多实例合租 H200/A800 时仅靠 --gpu-memory-utilization 会把同卡邻租户显存算入扣减导致 Available KV cache memory < 0 秒退；'
+                '请改用 tools.perf_kit.shared_vllm.build_vllm_cmd / recommend_kv_cache_gib 显式传 --kv-cache-memory-bytes，'
+                '或确需整卡独占时写 # exclusive_gpu=1'
             )
             if exempt_ok(ex):
                 exempts.append((f'perf_lint_exempt({rule_id})', ex))
@@ -703,7 +719,6 @@ def static_antipattern_problems(name, script, d, root, h=None):
 def check(specs, header_fn, root, extra=None, prior_gpu_h=0.0, tasks=None, now=None, ws=None, free_cards=None):
     """整份提交的闸门结果 dict(problems, exempts[(规则, 理由)], warnings, grace, kinds{name: kind}, gpu_h)。只读文件，无其他副作用。"""
     hs = merged_headers(specs, header_fn)
-    batch_by_name = {sp.get('name'): h for sp, h in zip(specs, hs) if sp.get('name')}
     ds = [job_directives(sp.get('script'), extra) for sp in specs]
     n_eval = sum((d.get('kind') or '').strip().lower() == 'eval' for d in ds)
     n_train_small = sum((d.get('kind') or '').strip().lower() == 'train-small' for d in ds)
@@ -712,6 +727,8 @@ def check(specs, header_fn, root, extra=None, prior_gpu_h=0.0, tasks=None, now=N
     out['problems'] += p
     out['grace'] += g
     out['exempts'] += e
+    # 2026-12-02（SF-20261202-0008-90d6）：防止正式分片沿用探针脚本的 # pools=... + # pin_reason=debug_single_host
+    # 在上线时被 hub.soften_pin 静默清空 pools 扩池误派（如正式多折分片被误派异池节点）。
     dbg_pin_specs = []
     for sp, h, d in zip(specs, hs, ds):
         has_pin = bool(h.get('pools')) or (
@@ -743,8 +760,9 @@ def check(specs, header_fn, root, extra=None, prior_gpu_h=0.0, tasks=None, now=N
                 f"hub.soften_pin 会自动清空 pools 导致静默扩池误派！"
                 f"请按实情改写：① 跨分片同硬件延迟/吞吐公平对照改用 hw_timing_fairness（自动绑 fairness_group 同池同硬件，不受 2/2 探针配额限制）；"
                 f"② 若封存数据/>22G 显存/独占 vLLM/≥300G 数据/续训，改为真实枚举 sealed_data / vram_physical_min / vllm_whole_card / huge_data / checkpoint_resume；"
-                f"③ 若可跨池运行，去掉 # pools= / # machines= 并务必写全 # needs=<数据标签> / # env= / # outputs="
+                f"③ 若可跨池运行，去掉 # pools= / # machines= 并务必写全 # needs=<数据标签> / # env= / # outputs=（严禁靠 debug_single_host 代替 # needs= 防溢出到缺数据节点）"
             )
+    batch_by_name = {sp.get('name', '?'): h for sp, h in zip(specs, hs)}
     for sp, h, d in zip(specs, hs, ds):
         p, e, w, kind = kind_problems(sp.get('name', '?'), dict(h, _script=sp.get('script') or ''), d, n_eval,
                                       root=root, free_cards=free_cards, n_train_small=n_train_small)

@@ -676,20 +676,20 @@ class NvdecAndStackFoldsTests(unittest.TestCase):
         self.assertEqual(res2["skipped"], 3)
 
         plan = build_three_stage_plan(
-            "rppg-deg",
-            line="rppg",
+            "vision-deg",
+            line="vision",
             stage1_cmd="python3 s1.py",
             stage2_cmd="python3 s2.py",
             stage3_cmd="python3 s3.py",
             handoff1_rel="runs/deg/crops",
             handoff2_rel="runs/deg/preds",
             final_outputs=["runs/deg/metrics.json"],
-            perf_receipt="experiments/receipts/rppg.txt",
+            perf_receipt="experiments/receipts/vision.txt",
         )
-        self.assertEqual([p["name"] for p in plan], ["rppg-deg-s1-codec", "rppg-deg-s2-gpu", "rppg-deg-s3-post"])
+        self.assertEqual([p["name"] for p in plan], ["vision-deg-s1-codec", "vision-deg-s2-gpu", "vision-deg-s3-post"])
         self.assertIn("# kind=cpu", plan[0]["script"])
-        self.assertIn("# after=rppg-deg-s1-codec", plan[1]["script"])
-        self.assertIn("# after=rppg-deg-s2-gpu", plan[2]["script"])
+        self.assertIn("# after=vision-deg-s1-codec", plan[1]["script"])
+        self.assertIn("# after=vision-deg-s2-gpu", plan[2]["script"])
 
     def test_two_stage_npz_gpu_cpu_decoupled_eval_and_plan(self):
         try:
@@ -758,8 +758,8 @@ class NvdecAndStackFoldsTests(unittest.TestCase):
 
         # 校验 build_two_stage_eval_plan 生成的 DAG 脚本直接通过 perf_gate 规则检查
         plan2 = build_two_stage_eval_plan(
-            "rppg-fpv2p2-ds-sealed",
-            line="rppg",
+            "vision-fpv2p2-ds-sealed",
+            line="vision",
             stage1_gpu_cmd='python3 eval.py --stage gpu --out "$XP_WORK/runs/fpv2/npz"',
             stage2_cpu_cmd='python3 eval.py --stage cpu --in "$XP_WORK/runs/fpv2/npz" --out "$XP_WORK/runs/fpv2/metrics.json"',
             handoff_rel="runs/fpv2/npz",
@@ -769,13 +769,13 @@ class NvdecAndStackFoldsTests(unittest.TestCase):
             privacy="restricted",
             perf_probe=True,
         )
-        self.assertEqual([p["name"] for p in plan2], ["rppg-fpv2p2-ds-sealed-s1-gpu", "rppg-fpv2p2-ds-sealed-s2-cpu"])
+        self.assertEqual([p["name"] for p in plan2], ["vision-fpv2p2-ds-sealed-s1-gpu", "vision-fpv2p2-ds-sealed-s2-cpu"])
         self.assertIn("# kind=eval", plan2[0]["script"])
         self.assertIn("# privacy=restricted", plan2[0]["script"])
         self.assertIn("# kind=cpu", plan2[1]["script"])
         self.assertIn("# gpu_gib=0", plan2[1]["script"])
         self.assertIn("# workers=$XP_CPU", plan2[1]["script"])
-        self.assertIn("# after=rppg-fpv2p2-ds-sealed-s1-gpu", plan2[1]["script"])
+        self.assertIn("# after=vision-fpv2p2-ds-sealed-s1-gpu", plan2[1]["script"])
         self.assertIn("OMP_NUM_THREADS=1", plan2[1]["script"])
 
         sys.path.insert(0, os.path.join(WS, "tools", "scripts"))

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "x-sched"
-version = "2.3.0"
+version = "2.4.0"
 description = "Microkernel GPU/CPU compute scheduler (x-kernel), performance kit, and bilingual real-time dashboard for research labs"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -35,7 +35,7 @@ include = ["x_sched*"]
 
 [tool.setuptools.package-data]
 "x_sched.panel" = ["*.json", "static/*", "static/fonts/*"]
-"x_sched.agent" = ["*.md"]
+"x_sched.agent" = ["*.md", "skills/*/*.md"]
 "x_sched.perf_kit" = ["*.md"]
 
 [tool.pytest.ini_options]

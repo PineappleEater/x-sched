@@ -1,0 +1,1119 @@
+#!/usr/bin/env python3
+"""Declarative 1-file cluster configuration (`cluster.json`) & lifecycle manager.
+
+Unifies GitHub `x-sched` and local lab workspaces so every user/team runs the
+exact same scheduler codebase while customizing topology, pools, SSH aliases,
+UI mappings, and line rules in a single `cluster.json` file.
+
+Search order for `load_cluster_profile()`:
+  1. Explicit `path` argument
+  2. `$XK_CLUSTER_CONFIG` (set to `"none"` to force empty defaults in tests)
+  3. `$XK_STATE_DIR/cluster.json` or `~/.xkernel/cluster.json`
+  4. `<workspace>/experiments/plans/cluster.json` or `<workspace>/cluster.json`
+  5. `{}` (clean generic defaults)
+"""
+from __future__ import annotations
+
+import base64
+import hashlib
+import hmac
+import json
+import os
+import re
+import secrets
+import shlex
+import signal
+import socket
+import subprocess
+import sys
+import time
+import urllib.request
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+_CACHE: dict[str, object] = {"key": None, "doc": {}}
+_EMPTY_LINES = frozenset({"", "other", "xkernel", "none", "unknown"})
+
+
+def _candidate_paths(explicit: str | os.PathLike[str] | None = None) -> list[Path]:
+    if explicit is not None:
+        s = str(explicit).strip()
+        return [] if s.lower() in ("", "none") else [Path(s).expanduser()]
+    env_cfg = os.environ.get("XK_CLUSTER_CONFIG")
+    if env_cfg is not None:
+        s = env_cfg.strip()
+        return [] if s.lower() in ("", "none") else [Path(s).expanduser()]
+    cands: list[Path] = []
+    state_dir = os.environ.get("XK_STATE_DIR")
+    if state_dir:
+        cands.append(Path(state_dir).expanduser() / "cluster.json")
+    # Workspace-local profile takes precedence over ~/.xkernel when running from a repo checkout
+    ws_env = os.environ.get("PHD_WS") or os.environ.get("XK_WORKSPACE")
+    if ws_env:
+        ws = Path(ws_env).expanduser()
+        cands.append(ws / "experiments" / "plans" / "cluster.json")
+        cands.append(ws / "cluster.json")
+    repo_root = HERE.parent.parent
+    cands.append(repo_root / "experiments" / "plans" / "cluster.json")
+    cands.append(Path("~/.xkernel/cluster.json").expanduser())
+    return cands
+
+
+def find_cluster_config(explicit: str | os.PathLike[str] | None = None) -> Path | None:
+    for p in _candidate_paths(explicit):
+        try:
+            if p.is_file():
+                return p
+        except OSError:
+            continue
+    return None
+
+
+def load_cluster_profile(path: str | os.PathLike[str] | None = None) -> dict:
+    """Load `cluster.json` with `(path, mtime_ns)` caching; returns `{}` when absent."""
+    p = find_cluster_config(path)
+    if p is None:
+        return {}
+    try:
+        st = p.stat()
+        ck = (str(p.resolve()), st.st_mtime_ns, st.st_size)
+    except OSError:
+        return {}
+    if _CACHE.get("key") == ck:
+        return _CACHE["doc"]  # type: ignore[return-value]
+    try:
+        doc = json.loads(p.read_text(encoding="utf-8"))
+        if not isinstance(doc, dict):
+            doc = {}
+    except (OSError, ValueError):
+        doc = {}
+    if path is None:
+        _CACHE["key"] = ck
+        _CACHE["doc"] = doc
+    return doc
+
+
+def reset_profile_cache() -> None:
+    _CACHE["key"] = None
+    _CACHE["doc"] = {}
+
+
+def normalize_line(
+    line: str | None,
+    name: str = "",
+    profile: dict | None = None,
+    prefix_map: dict[str, str] | None = None,
+) -> str:
+    """Normalize project/line label from job `line` and `name` using `cluster.json` rules."""
+    prof = load_cluster_profile() if profile is None else profile
+    l = str(line or "").strip().lower()
+    n = re.sub(r"^(xp-)+", "", str(name or "").strip().lower())
+
+    # 1. Explicit ordered `line_rules` (supports both always-match and only_when_empty rules)
+    for rule in prof.get("line_rules") or ():
+        if not isinstance(rule, dict) or not rule.get("target"):
+            continue
+        target = str(rule["target"]).strip().lower()
+        if rule.get("only_when_empty") and l not in _EMPTY_LINES:
+            continue
+        lines_match = {str(x).strip().lower() for x in (rule.get("lines") or ())}
+        if l and l in lines_match:
+            return target
+        prefs = tuple(str(x).strip().lower() for x in (rule.get("prefixes") or ()) if str(x).strip())
+        if prefs and n.startswith(prefs):
+            return target
+
+    # 2. Exact alias map (`line_exact`: {"old-name": "canonical"})
+    exact = prof.get("line_exact") or {}
+    if l and l in exact:
+        return str(exact[l]).strip().lower()
+
+    if l and l not in _EMPTY_LINES:
+        return l
+
+    # 3. Simple prefix map (`prefix_map` arg or `cluster.json` `line_prefixes`)
+    pmap = prefix_map if prefix_map is not None else (prof.get("line_prefixes") or {})
+    for pref, target in pmap.items():
+        if pref and n.startswith(str(pref).lower()):
+            return str(target).strip().lower()
+
+    return l or "other"
+
+
+def perf_gate_mode(profile: dict | None = None, hub_cfg: dict | None = None) -> str:
+    """Return `'enforce' | 'warn' | 'off'` for submit-time `perf_gate` checks."""
+    env_m = (os.environ.get("XK_PERF_GATE_MODE") or "").strip().lower()
+    if env_m in ("enforce", "warn", "off"):
+        return env_m
+    if isinstance(hub_cfg, dict):
+        hm = str(hub_cfg.get("perf_gate_mode") or "").strip().lower()
+        if hm in ("enforce", "warn", "off"):
+            return hm
+    prof = load_cluster_profile() if profile is None else profile
+    dm = str(((prof.get("defaults") or {}).get("perf_gate_mode")) or "").strip().lower()
+    if dm in ("enforce", "warn", "off"):
+        return dm
+    return "enforce"
+
+
+def stats_remote(profile: dict | None = None) -> str:
+    """Return remote SSH host for `runstats` queries when local `runstats.json` is absent."""
+    env_r = os.environ.get("XK_STATS_REMOTE")
+    if env_r is not None:
+        return env_r.strip()
+    prof = load_cluster_profile() if profile is None else profile
+    hub = prof.get("hub") or {}
+    return str(hub.get("stats_remote") or hub.get("ssh") or "").strip()
+
+
+def ui_settings(profile: dict | None = None) -> tuple[dict[str, str], tuple[str, ...], frozenset[str]]:
+    """Return `(panel_to_xk, skip_hosts, own_whole_hosts)` from `cluster.json`."""
+    prof = load_cluster_profile() if profile is None else profile
+    ui = prof.get("ui") or {}
+    panel_to_xk = {str(k): str(v) for k, v in (ui.get("panel_to_xk") or {}).items()}
+    skip_raw = ui.get("skip_hosts")
+    skip_hosts = tuple(str(x) for x in skip_raw) if isinstance(skip_raw, list) else ("colab",)
+    own_whole = frozenset(str(x) for x in (ui.get("own_whole_hosts") or ()))
+    for h, ncfg in (prof.get("nodes") or {}).items():
+        if isinstance(ncfg, dict) and str(ncfg.get("slot_mode") or "") == "owned":
+            own_whole |= {str(h)}
+    return panel_to_xk, skip_hosts, own_whole
+
+
+def ssh_aliases(profile: dict | None = None) -> dict[str, str | None]:
+    """Return `{host: ssh_alias_or_None}` map for `gpu_idle_guard` / diagnostics."""
+    out: dict[str, str | None] = {}
+    env_raw = os.environ.get("CS_SSH_ALIASES") or os.environ.get("XK_SSH_ALIASES")
+    if env_raw:
+        try:
+            out.update(json.loads(env_raw))
+        except ValueError:
+            pass
+    prof = load_cluster_profile() if profile is None else profile
+    for h, ncfg in (prof.get("nodes") or {}).items():
+        if isinstance(ncfg, dict) and "ssh" in ncfg:
+            s = str(ncfg.get("ssh") or "").strip()
+            out.setdefault(str(h), s if s else None)
+    for k, v in (prof.get("ssh_aliases") or {}).items():
+        out[str(k)] = None if v is None or v == "" else str(v)
+    return out
+
+
+def home_aliases(profile: dict | None = None) -> dict[str, str]:
+    """Return `{shared_pool: writable_pool}` map for `# home=` resolution."""
+    prof = load_cluster_profile() if profile is None else profile
+    return {str(k): str(v) for k, v in (prof.get("home_alias") or {}).items()}
+
+
+def control_host(profile: dict | None = None, default: str = "hub-host") -> str:
+    prof = load_cluster_profile() if profile is None else profile
+    h = str(((prof.get("hub") or {}).get("host")) or "").strip()
+    return h or default
+
+
+def hub_work_default(profile: dict | None = None, default: str = "~/workspace") -> str:
+    prof = load_cluster_profile() if profile is None else profile
+    w = str(((prof.get("hub") or {}).get("work")) or "").strip()
+    return w or default
+
+
+def colab_relay_pool(profile: dict | None = None, default: str = "pool:hub") -> str:
+    prof = load_cluster_profile() if profile is None else profile
+    hub_sec = prof.get("hub") or {}
+    if hub_sec.get("colab_relay_pool"):
+        return str(hub_sec["colab_relay_pool"])
+    ctrl = str(hub_sec.get("host") or "").strip()
+    if ctrl:
+        ncfg = (prof.get("nodes") or {}).get(ctrl) or {}
+        if ncfg.get("pool"):
+            p = str(ncfg["pool"])
+            return p if p.startswith("pool:") else f"pool:{p}"
+    return default
+
+
+def local_pools(profile: dict | None = None) -> list[str]:
+    prof = load_cluster_profile() if profile is None else profile
+    relay_lp = ((prof.get("relay") or {}).get("local_pools"))
+    if isinstance(relay_lp, list) and relay_lp:
+        return [str(x) for x in relay_lp]
+    out: list[str] = []
+    for _, ncfg in (prof.get("nodes") or {}).items():
+        if isinstance(ncfg, dict) and not str(ncfg.get("ssh") or "").strip() and ncfg.get("pool"):
+            p = str(ncfg["pool"])
+            p = p if p.startswith("pool:") else f"pool:{p}"
+            if p not in out:
+                out.append(p)
+    return out or [colab_relay_pool(prof)]
+
+
+def policy_host_maps(profile: dict | None = None) -> tuple[dict[str, str], dict[str, tuple[str, ...]]]:
+    prof = load_cluster_profile() if profile is None else profile
+    aliases = {str(k): str(v) for k, v in (prof.get("host_aliases") or {}).items()}
+    twins = {str(k): tuple(str(x) for x in v) for k, v in (prof.get("policy_twins") or {}).items() if isinstance(v, (list, tuple))}
+    return aliases, twins
+
+
+def booking_quota_group(profile: dict | None = None) -> str:
+    prof = load_cluster_profile() if profile is None else profile
+    return str(prof.get("booking_quota_group") or "").strip()
+
+
+def solver_defaults(profile: dict | None = None) -> dict[str, object]:
+    prof = load_cluster_profile() if profile is None else profile
+    slv = prof.get("solver") or {}
+    prime = tuple(str(x) for x in (slv.get("prime_hosts") or ()))
+    if not prime:
+        prime = tuple(str(h) for h, c in (prof.get("nodes") or {}).items() if isinstance(c, dict) and c.get("prime"))
+    base: dict[str, int] = {}
+    for h, c in (prof.get("nodes") or {}).items():
+        if isinstance(c, dict) and isinstance(c.get("baseline_cards"), int) and c["baseline_cards"] > 0:
+            base[str(h)] = int(c["baseline_cards"])
+    for k, v in (slv.get("host_baseline") or {}).items():
+        base[str(k)] = int(v)
+    cpu_ctrl = tuple(str(x) for x in (slv.get("cpu_control_hosts") or ()))
+    extra_mounts = tuple(str(x) for x in (prof.get("extra_disk_mounts") or ()))
+    return {
+        "colab_relay_pool": colab_relay_pool(prof),
+        "prime_hosts": prime,
+        "host_baseline": base,
+        "cpu_control_hosts": cpu_ctrl,
+        "extra_disk_mounts": extra_mounts,
+    }
+
+
+def abs_path_regex(profile: dict | None = None) -> re.Pattern[str]:
+    prof = load_cluster_profile() if profile is None else profile
+    roots = [
+        "data", "storage", "home", "root", "mnt", "nfs", "opt", "srv",
+        "scratch", "Users", "media", "public", "share", "workspace",
+    ]
+    for extra in prof.get("extra_abs_roots") or ():
+        s = str(extra).strip("/")
+        if s and s not in roots:
+            roots.append(s)
+    return re.compile(r"(?<![\w$}.~-])/(" + "|".join(roots) + r")(/|\b)")
+
+
+def colab_settings(profile: dict | None = None) -> dict[str, object]:
+    prof = load_cluster_profile() if profile is None else profile
+    c = dict(prof.get("colab") or {})
+    cands = [str(x) for x in (c.get("rclone_conf_candidates") or ())]
+    if c.get("rclone_conf") and str(c["rclone_conf"]) not in cands:
+        cands.insert(0, str(c["rclone_conf"]))
+    for d in ("~/.config/rclone/own-client.conf", "~/.xk-drive-eph/rclone.conf", "~/.config/rclone/rclone.conf"):
+        if d not in cands:
+            cands.append(d)
+    return {
+        "deny_inputs": tuple(str(x) for x in (c.get("deny_inputs") or prof.get("colab_deny_inputs") or ())),
+        "extra_red_patterns": tuple(str(x) for x in (c.get("extra_red_patterns") or ())),
+        "rclone": str(c.get("rclone") or "rclone"),
+        "rclone_conf": str(c.get("rclone_conf") or "~/.config/rclone/rclone.conf"),
+        "rclone_conf_candidates": tuple(cands),
+        "rclone_remote": str(c.get("rclone_remote") or "gdrive-own"),
+        "drive_exclude_restricted_lines": frozenset(str(x).lower() for x in (c.get("drive_exclude_restricted_lines") or ())),
+        "drive_sealed_subdir": str(c.get("drive_sealed_subdir") or "sealed/runs"),
+    }
+
+
+def ssh_gate_group(alias: str, profile: dict | None = None) -> str:
+    prof = load_cluster_profile() if profile is None else profile
+    for prefix in prof.get("ssh_gate_prefixes") or ():
+        p = str(prefix).strip("-")
+        if p and (alias == p or alias.startswith(p + "-")):
+            return p
+    if re.search(r"-(h200|nas)$", alias):
+        return alias.split("-", 1)[0]
+    return alias
+
+
+# ------------------------------------------------------------------ Compilation (`cluster.json` -> `~/.xkernel/*`)
+
+def _parse_host_port(listen: str, default_port: int = 18800) -> tuple[str, int]:
+    s = (listen or f"127.0.0.1:{default_port}").strip()
+    if ":" in s:
+        h, p = s.rsplit(":", 1)
+        try:
+            return (h or "127.0.0.1", int(p))
+        except ValueError:
+            pass
+    return ("127.0.0.1", default_port)
+
+
+def scaffold_cluster_doc(
+    host: str = "workstation",
+    nodes: list[str] | tuple[str, ...] = (),
+    work: str = "~/workspace",
+    port: int = 18800,
+    panel_port: int = 8791,
+    state_dir: str = "~/.xkernel",
+    cluster_name: str = "my-lab",
+    gate_mode: str = "warn",
+) -> dict:
+    """Create a clean, self-explanatory `cluster.json` starter document."""
+    host = (host or "workstation").strip()
+    extra = [n.strip() for n in nodes if n and n.strip() and n.strip() != host]
+    nodes_doc: dict[str, dict] = {
+        host: {
+            "ssh": "",
+            "pool": "pool:local",
+            "work": work,
+            "slot_mode": "owned",
+            "tunnel": False,
+            "baseline_cards": 1,
+        }
+    }
+    for nd in extra:
+        nodes_doc[nd] = {
+            "ssh": nd,
+            "pool": f"pool:{nd}",
+            "shared_pools": [],
+            "work": "~/workspace",
+            "slot_mode": "shared",
+            "tunnel": True,
+            "baseline_cards": 2,
+            "extra_path": ["~/.local/bin"],
+        }
+    return {
+        "cluster_name": cluster_name,
+        "state_dir": state_dir,
+        "hub": {
+            "host": host,
+            "ssh": "",
+            "listen": f"127.0.0.1:{port}",
+            "panel_port": panel_port,
+            "work": work,
+        },
+        "defaults": {
+            "slot_mode": "shared",
+            "auto_update": True,
+            "perf_gate_mode": gate_mode,
+        },
+        "nodes": nodes_doc,
+        "lines": {"default": 1.0},
+        "line_prefixes": {},
+        "line_home": {},
+        "ui": {
+            "panel_to_xk": {},
+            "skip_hosts": ["colab"],
+        },
+    }
+
+
+def _load_doc_and_source(doc_or_path: dict | str | os.PathLike[str] | None) -> tuple[dict, Path | None]:
+    if isinstance(doc_or_path, dict):
+        return dict(doc_or_path), None
+    p = find_cluster_config(doc_or_path)
+    if p is None and doc_or_path is not None:
+        cand = Path(doc_or_path).expanduser()
+        if cand.is_dir() and (cand / "cluster.json").is_file():
+            p = cand / "cluster.json"
+        else:
+            raise FileNotFoundError(f"cluster config not found: {doc_or_path}")
+    if p is None:
+        raise FileNotFoundError("no cluster.json found (run `x-sched init` first or pass path to cluster.json)")
+    return json.loads(p.read_text(encoding="utf-8")), p
+
+
+def render_cluster(doc_or_path: dict | str | os.PathLike[str], dry_run: bool = False) -> dict:
+    """Idempotently compile `cluster.json` into `hub.json`, `policy.json`, `agent-*.json`, `keys/`, and `env.sh`."""
+    doc, src_path = _load_doc_and_source(doc_or_path)
+    state_dir = Path(doc.get("state_dir") or "~/.xkernel").expanduser().resolve()
+    keys_dir = state_dir / "keys"
+
+    hub_sec = dict(doc.get("hub") or {})
+    defaults = dict(doc.get("defaults") or {})
+    ctrl_host = str(hub_sec.get("host") or "workstation").strip()
+    listen = str(hub_sec.get("listen") or "127.0.0.1:18800").strip()
+    bind_host, hub_port = _parse_host_port(listen, 18800)
+    panel_port = int(hub_sec.get("panel_port", 8791))
+    hub_work = str(hub_sec.get("work") or "~/workspace")
+
+    raw_nodes = dict(doc.get("nodes") or {})
+    if not raw_nodes:
+        raw_nodes[ctrl_host] = {
+            "ssh": str(hub_sec.get("ssh") or ""),
+            "pool": "pool:local",
+            "work": hub_work,
+            "slot_mode": "owned",
+            "tunnel": False,
+        }
+
+    all_hosts = list(raw_nodes.keys())
+    key_principals = ["admin", "panel"] + [h for h in all_hosts if h not in ("admin", "panel")]
+
+    pools_of_host: dict[str, str] = {}
+    pools_cfg: dict[str, dict] = {}
+    host_baseline: dict[str, int] = {}
+    prime_hosts: list[str] = []
+    cpu_control_hosts: list[str] = list((doc.get("solver") or {}).get("cpu_control_hosts") or [])
+    local_pools: list[str] = []
+    agent_cfgs: dict[str, dict] = {}
+
+    for h, ncfg in raw_nodes.items():
+        ncfg = dict(ncfg or {})
+        ssh_target = str(ncfg.get("ssh") or "").strip()
+        is_local = (ssh_target == "")
+        raw_pool = str(ncfg.get("pool") or ("pool:local" if h == ctrl_host and is_local else f"pool:{h}")).strip()
+        pool_id = raw_pool if raw_pool.startswith("pool:") else f"pool:{raw_pool}"
+        pools_of_host[h] = pool_id
+
+        p_entry: dict[str, object] = {"ssh": ssh_target}
+        work_dir = str(ncfg.get("work") or (hub_work if is_local else "~/workspace"))
+        p_entry["work"] = work_dir
+        if ncfg.get("data"):
+            p_entry["data"] = str(ncfg["data"])
+        pools_cfg.setdefault(pool_id, p_entry)
+        if is_local and pool_id not in local_pools:
+            local_pools.append(pool_id)
+
+        for sp in ncfg.get("shared_pools") or ():
+            sp_id = sp if str(sp).startswith("pool:") else f"pool:{sp}"
+            pools_cfg.setdefault(sp_id, {"ssh": ssh_target})
+
+        if isinstance(ncfg.get("baseline_cards"), int) and ncfg["baseline_cards"] > 0:
+            host_baseline[h] = int(ncfg["baseline_cards"])
+        if ncfg.get("prime"):
+            prime_hosts.append(h)
+
+        remote_root = str(ncfg.get("state_dir") or "~/.xkernel")
+        tunnel = bool(ncfg.get("tunnel", not is_local))
+        default_hub_url = f"http://127.0.0.1:{hub_port}" if (is_local or tunnel) else f"http://{bind_host}:{hub_port}"
+        hub_url = str(ncfg.get("hub_url") or default_hub_url)
+
+        ram_gib = int(ncfg.get("ram_gib") or (24 if is_local else 64))
+        default_mem_floor = round(min(16.0, max(1.5, ram_gib * 0.1)), 1)
+        acfg: dict[str, object] = {
+            "host": h,
+            "id": h,
+            "hub": hub_url,
+            "key_file": str(keys_dir / f"{h}.key") if is_local else f"{remote_root}/keys/{h}.key",
+            "root": str(state_dir / f"agent-{h}") if is_local else f"{remote_root}/agent-{h}",
+            "work": work_dir,
+            "pool": pool_id,
+            "slot_mode": str(ncfg.get("slot_mode") or defaults.get("slot_mode") or ("owned" if is_local else "shared")),
+            "gpu_source": str(ncfg.get("gpu_source") or "nvidia-smi:"),
+            "cpu": int(ncfg.get("cpu") or (os.cpu_count() or 8)),
+            "ram_gib": ram_gib,
+            "mem_floor_gib": float(ncfg.get("mem_floor_gib", default_mem_floor)),
+            "disk_floor_gib": float(ncfg.get("disk_floor_gib", 5.0 if is_local else 20.0)),
+            "auto_update": bool(ncfg.get("auto_update", defaults.get("auto_update", True))),
+        }
+        if ncfg.get("shared_pools"):
+            acfg["shared_pools"] = [sp if str(sp).startswith("pool:") else f"pool:{sp}" for sp in ncfg["shared_pools"]]
+        if ncfg.get("quota_group"):
+            acfg["quota_group"] = str(ncfg["quota_group"])
+        if ncfg.get("extra_path"):
+            acfg["extra_path"] = list(ncfg["extra_path"])
+        if ncfg.get("capabilities"):
+            acfg["capabilities"] = list(ncfg["capabilities"])
+        if ncfg.get("disk_floors_gib"):
+            acfg["disk_floors_gib"] = dict(ncfg["disk_floors_gib"])
+        agent_cfgs[h] = acfg
+
+    ctrl_pool = pools_of_host.get(ctrl_host) or next(iter(pools_of_host.values()), "pool:local")
+    if not local_pools:
+        local_pools = [ctrl_pool]
+    if not prime_hosts and ctrl_host in raw_nodes and len(raw_nodes) == 1:
+        prime_hosts = [ctrl_host]
+
+    policy_path = state_dir / "policy.json"
+    existing_policy: dict = {}
+    if policy_path.is_file():
+        try:
+            existing_policy = json.loads(policy_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            existing_policy = {}
+
+    line_weights = dict(doc.get("lines") or {"default": 1.0})
+    line_weights.update(existing_policy.get("line_weights") or {})
+    machines_pol = dict(existing_policy.get("machines") or {})
+    dash_machines: dict[str, dict] = {}
+    for h, ncfg in raw_nodes.items():
+        ncfg = dict(ncfg or {})
+        own_whole = str(ncfg.get("slot_mode") or defaults.get("slot_mode") or "") == "owned"
+        cur_m = dict(machines_pol.get(h) or {})
+        cur_m.setdefault("label", str(ncfg.get("label") or h))
+        cur_m.setdefault("mode", str(ncfg.get("mode") or "正常"))
+        if "base_cards" not in cur_m and h in host_baseline:
+            cur_m["base_cards"] = host_baseline[h]
+        cur_m.setdefault("own_whole", own_whole)
+        machines_pol[h] = cur_m
+        dash_machines[h] = {
+            "label": cur_m["label"],
+            "own_whole": bool(cur_m.get("own_whole", own_whole)),
+            "retired": bool(ncfg.get("retired", False)),
+        }
+        if ncfg.get("allowed_gpus") is not None:
+            dash_machines[h]["allowed_gpus"] = list(ncfg["allowed_gpus"])
+
+    policy_doc = dict(existing_policy)
+    policy_doc.setdefault("revision", 1)
+    policy_doc.setdefault("gpu_access", {})
+    policy_doc["line_weights"] = line_weights
+    policy_doc["machines"] = machines_pol
+
+    gate_mode = str(defaults.get("perf_gate_mode") or "warn").strip().lower()
+    if gate_mode not in ("enforce", "warn", "off"):
+        gate_mode = "warn"
+
+    hub_cfg: dict[str, object] = {
+        "listen": f"{bind_host}:{hub_port}",
+        "db": str(state_dir / "hub.db"),
+        "archive_dir": str(state_dir / "archive"),
+        "policy_path": str(policy_path),
+        "control_host": ctrl_host,
+        "colab_relay_pool": ctrl_pool,
+        "perf_gate_mode": gate_mode,
+        "admins": ["admin", "panel"],
+        "keys": {who: str(keys_dir / f"{who}.key") for who in key_principals},
+        "pools_of_host": pools_of_host,
+        "pools": pools_cfg,
+        "line_home": dict(doc.get("line_home") or {}),
+        "host_aliases": dict(doc.get("host_aliases") or {}),
+        "policy_twins": dict(doc.get("policy_twins") or {}),
+        "relay": {
+            "local_pools": local_pools,
+            "home_alias": dict(doc.get("home_alias") or {}),
+            **dict(doc.get("relay") or {}),
+        },
+        "pin_soften": {
+            "enabled": True,
+            "debug_max_24h": 2,
+            "debug_max_est_s": 3600,
+            "vram_min_gib": 22.0,
+            "hw_fairness_group": True,
+            **dict(doc.get("pin_soften") or {}),
+        },
+        "solver": {
+            "cpu_control_hosts": cpu_control_hosts,
+            "prime_hosts": prime_hosts,
+            "host_baseline": host_baseline,
+            **dict(doc.get("solver") or {}),
+        },
+    }
+    if doc.get("booking_quota_group"):
+        hub_cfg["booking_quota_group"] = str(doc["booking_quota_group"])
+    if doc.get("colab_deny_inputs"):
+        hub_cfg["colab_deny_inputs"] = list(doc["colab_deny_inputs"])
+    if isinstance(doc.get("hub_extra"), dict):
+        hub_cfg.update(doc["hub_extra"])
+
+    cluster_out = state_dir / "cluster.json"
+    env_sh_path = state_dir / "env.sh"
+    hub_url_client = f"http://127.0.0.1:{hub_port}" if bind_host in ("127.0.0.1", "0.0.0.0", "localhost") else f"http://{bind_host}:{hub_port}"
+    env_sh_text = (
+        "# Generated by x-sched — source in ~/.bashrc or ~/.zshrc\n"
+        f"export XK_STATE_DIR={shlex.quote(str(state_dir))}\n"
+        f"export XK_CLUSTER_CONFIG={shlex.quote(str(cluster_out))}\n"
+        f"export XK_HUB={shlex.quote(hub_url_client)}\n"
+        f"export XK_KEY_FILE={shlex.quote(str(keys_dir / 'admin.key'))}\n"
+        f"export XK_PERF_GATE_MODE={shlex.quote(gate_mode)}\n"
+    )
+
+    written: list[str] = []
+    if not dry_run:
+        keys_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(keys_dir, 0o700)
+        (state_dir / "logs").mkdir(parents=True, exist_ok=True)
+        (state_dir / "pids").mkdir(parents=True, exist_ok=True)
+
+        for who in key_principals:
+            kp = keys_dir / f"{who}.key"
+            if not kp.exists():
+                kp.write_text(secrets.token_hex(32) + "\n", encoding="utf-8")
+            os.chmod(kp, 0o600)
+
+        def _atomic_json(target: Path, payload: dict) -> None:
+            tmp = target.with_suffix(target.suffix + ".tmp")
+            tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            os.replace(tmp, target)
+            written.append(str(target))
+
+        if src_path is None or src_path.resolve() != cluster_out.resolve():
+            _atomic_json(cluster_out, doc)
+        else:
+            written.append(str(cluster_out))
+
+        _atomic_json(policy_path, policy_doc)
+        _atomic_json(state_dir / "dashboard.config.json", {"machines": dash_machines})
+        _atomic_json(state_dir / "hub.json", hub_cfg)
+        for h, acfg in agent_cfgs.items():
+            _atomic_json(state_dir / f"agent-{h}.json", acfg)
+
+        env_sh_path.write_text(env_sh_text, encoding="utf-8")
+        os.chmod(env_sh_path, 0o600)
+        written.append(str(env_sh_path))
+        reset_profile_cache()
+
+    return {
+        "ok": True,
+        "dry_run": dry_run,
+        "state_dir": str(state_dir),
+        "cluster_config": str(cluster_out),
+        "hub_json": str(state_dir / "hub.json"),
+        "policy_json": str(policy_path),
+        "env_sh": str(env_sh_path),
+        "hub_url": hub_url_client,
+        "panel_port": panel_port,
+        "hosts": all_hosts,
+        "written": written,
+    }
+
+
+# ------------------------------------------------------------------ Process, Tunnel & SSH Agent Lifecycle
+
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def _read_pid(pid_file: Path) -> int:
+    try:
+        return int(pid_file.read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        return 0
+
+
+def _port_open(host: str, port: int, timeout: float = 0.5) -> bool:
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def _hub_get_snapshot(hub_url: str, admin_key_file: Path, timeout: float = 1.5) -> dict | None:
+    try:
+        secret = admin_key_file.read_bytes().strip()
+        path = "/v1/snapshot"
+        ts = repr(time.time())
+        msg = f"GET\n{path}\n{ts}\n{hashlib.sha256(b'').hexdigest()}".encode()
+        sig = hmac.new(secret, msg, hashlib.sha256).hexdigest()
+        req = urllib.request.Request(
+            hub_url.rstrip("/") + path,
+            headers={"Content-Type": "application/json", "X-XK-Id": "admin", "X-XK-Ts": ts, "X-XK-Sig": sig},
+            method="GET",
+        )
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _spawn_daemon(cmd: list[str], log_file: Path, pid_file: Path, env: dict | None = None) -> int:
+    log_file.parent.mkdir(parents=True, exist_ok=True)
+    pid_file.parent.mkdir(parents=True, exist_ok=True)
+    with open(log_file, "ab") as lf:
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=lf,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+            env=env,
+        )
+    pid_file.write_text(f"{proc.pid}\n", encoding="utf-8")
+    return proc.pid
+
+
+def manage_tunnels(
+    doc_or_path: dict | str | os.PathLike[str],
+    action: str = "ensure",
+    ssh_bin: str = "ssh",
+) -> list[dict]:
+    """Ensure, check, or stop SSH `-R` reverse tunnels for remote nodes with `tunnel: true`."""
+    doc, _ = _load_doc_and_source(doc_or_path)
+    state_dir = Path(doc.get("state_dir") or "~/.xkernel").expanduser().resolve()
+    tunnels_file = state_dir / "tunnels.json"
+    _, hub_port = _parse_host_port(str((doc.get("hub") or {}).get("listen") or "127.0.0.1:18800"), 18800)
+
+    saved: dict[str, int] = {}
+    if tunnels_file.is_file():
+        try:
+            saved = {k: int(v) for k, v in json.loads(tunnels_file.read_text(encoding="utf-8")).items()}
+        except (OSError, ValueError):
+            saved = {}
+
+    results: list[dict] = []
+    new_saved: dict[str, int] = {}
+    for h, ncfg in (doc.get("nodes") or {}).items():
+        ncfg = dict(ncfg or {})
+        ssh_target = str(ncfg.get("ssh") or "").strip()
+        if not ssh_target or not bool(ncfg.get("tunnel", True)):
+            continue
+        pid = saved.get(h, 0)
+        alive = _pid_alive(pid)
+
+        if action == "stop":
+            if alive:
+                try:
+                    os.kill(pid, signal.SIGTERM)
+                except OSError:
+                    pass
+            results.append({"node": h, "ssh": ssh_target, "status": "stopped", "pid": pid})
+            continue
+
+        if action == "check":
+            if alive:
+                new_saved[h] = pid
+            results.append({"node": h, "ssh": ssh_target, "status": "up" if alive else "down", "pid": pid if alive else 0})
+            continue
+
+        # action == "ensure"
+        if alive:
+            new_saved[h] = pid
+            results.append({"node": h, "ssh": ssh_target, "status": "already_up", "pid": pid})
+            continue
+
+        spec = f"{hub_port}:127.0.0.1:{hub_port}"
+        cmd = [
+            ssh_bin,
+            "-N",
+            "-o", "BatchMode=yes",
+            "-o", "ConnectTimeout=8",
+            "-o", "ExitOnForwardFailure=yes",
+            "-o", "ServerAliveInterval=30",
+            "-o", "ServerAliveCountMax=3",
+            "-R", spec,
+            ssh_target,
+        ]
+        log_f = state_dir / "logs" / f"tunnel-{h}.log"
+        pid_f = state_dir / "pids" / f"tunnel-{h}.pid"
+        new_pid = _spawn_daemon(cmd, log_f, pid_f)
+        time.sleep(0.15)
+        if _pid_alive(new_pid):
+            new_saved[h] = new_pid
+            results.append({"node": h, "ssh": ssh_target, "status": "started", "pid": new_pid, "forward": spec})
+        else:
+            err = ""
+            try:
+                err = log_f.read_text(encoding="utf-8", errors="replace").strip()[-240:]
+            except OSError:
+                pass
+            results.append({"node": h, "ssh": ssh_target, "status": "failed", "error": err or "ssh tunnel exited immediately"})
+
+    if state_dir.exists():
+        tunnels_file.write_text(json.dumps(new_saved, indent=2) + "\n", encoding="utf-8")
+    return results
+
+
+_REMOTE_BOOTSTRAP_PY = r"""
+import base64, json, os, signal, subprocess, sys
+payload = json.loads(sys.stdin.read())
+root = os.path.expanduser(payload["state_dir"])
+os.makedirs(os.path.join(root, "keys"), mode=0o700, exist_ok=True)
+os.chmod(os.path.join(root, "keys"), 0o700)
+os.makedirs(os.path.join(root, "logs"), exist_ok=True)
+os.makedirs(os.path.join(root, "pids"), exist_ok=True)
+os.makedirs(os.path.expanduser(payload["work"]), exist_ok=True)
+
+key_p = os.path.join(root, "keys", payload["host"] + ".key")
+with open(key_p, "w", encoding="utf-8") as f:
+    f.write(payload["key_text"])
+os.chmod(key_p, 0o600)
+
+cfg_p = os.path.join(root, f"agent-{payload['host']}.json")
+with open(cfg_p + ".tmp", "w", encoding="utf-8") as f:
+    f.write(payload["agent_cfg_text"])
+os.replace(cfg_p + ".tmp", cfg_p)
+
+agent_p = os.path.join(root, "agent.py")
+agent_bytes = base64.b64decode(payload["agent_b64"])
+need_write = True
+if os.path.isfile(agent_p):
+    try:
+        need_write = open(agent_p, "rb").read() != agent_bytes
+    except OSError:
+        need_write = True
+if need_write:
+    with open(agent_p + ".tmp", "wb") as f:
+        f.write(agent_bytes)
+    os.chmod(agent_p + ".tmp", 0o755)
+    os.replace(agent_p + ".tmp", agent_p)
+
+pid_p = os.path.join(root, "pids", f"agent-{payload['host']}.pid")
+pid = 0
+try:
+    pid = int(open(pid_p).read().strip())
+except Exception:
+    pid = 0
+
+alive = False
+if pid > 0:
+    try:
+        os.kill(pid, 0)
+        alive = True
+    except OSError:
+        alive = False
+
+status = "already_running"
+if not alive:
+    log_p = os.path.join(root, "logs", f"agent-{payload['host']}.log")
+    with open(log_p, "ab") as lf:
+        p = subprocess.Popen(
+            [sys.executable, agent_p, cfg_p],
+            stdin=subprocess.DEVNULL,
+            stdout=lf,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+    pid = p.pid
+    with open(pid_p, "w", encoding="utf-8") as pf:
+        pf.write(f"{pid}\n")
+    status = "started"
+
+print(json.dumps({"ok": True, "host": payload["host"], "status": status, "pid": pid}))
+"""
+
+
+def _bootstrap_remote_agent(
+    host: str,
+    ssh_target: str,
+    remote_state_dir: str,
+    work_dir: str,
+    key_file: Path,
+    agent_cfg_file: Path,
+    ssh_bin: str = "ssh",
+    python_bin: str = "python3",
+) -> dict:
+    agent_py = HERE / "agent.py"
+    payload = {
+        "host": host,
+        "state_dir": remote_state_dir,
+        "work": work_dir,
+        "key_text": key_file.read_text(encoding="utf-8"),
+        "agent_cfg_text": agent_cfg_file.read_text(encoding="utf-8"),
+        "agent_b64": base64.b64encode(agent_py.read_bytes()).decode("ascii"),
+    }
+    cmd = [
+        ssh_bin,
+        "-o", "BatchMode=yes",
+        "-o", "ConnectTimeout=10",
+        ssh_target,
+        f"{shlex.quote(python_bin)} -c {shlex.quote(_REMOTE_BOOTSTRAP_PY)}",
+    ]
+    try:
+        cp = subprocess.run(
+            cmd,
+            input=json.dumps(payload),
+            text=True,
+            capture_output=True,
+            timeout=25,
+        )
+    except subprocess.TimeoutExpired:
+        return {"host": host, "ssh": ssh_target, "ok": False, "error": "ssh bootstrap timed out (25s)"}
+    except OSError as e:
+        return {"host": host, "ssh": ssh_target, "ok": False, "error": str(e)}
+
+    if cp.returncode != 0:
+        return {
+            "host": host,
+            "ssh": ssh_target,
+            "ok": False,
+            "error": (cp.stderr or cp.stdout or f"rc={cp.returncode}").strip()[-300:],
+        }
+    for line in reversed(cp.stdout.strip().splitlines()):
+        try:
+            return json.loads(line)
+        except ValueError:
+            continue
+    return {"host": host, "ssh": ssh_target, "ok": True, "raw": cp.stdout.strip()[-200:]}
+
+
+def deploy_cluster(
+    doc_or_path: dict | str | os.PathLike[str],
+    dry_run: bool = False,
+    local_only: bool = False,
+    start_panel: bool = True,
+    ssh_bin: str = "ssh",
+    wait_s: float = 6.0,
+) -> dict:
+    """Compile `cluster.json` and idempotently bring up Hub, Panel, SSH tunnels, and all Node Agents."""
+    doc, src_path = _load_doc_and_source(doc_or_path)
+    rendered = render_cluster(doc if src_path is None else src_path, dry_run=dry_run)
+    if dry_run:
+        return {**rendered, "stage": "dry_run_complete"}
+
+    state_dir = Path(rendered["state_dir"])
+    keys_dir = state_dir / "keys"
+    pids_dir = state_dir / "pids"
+    logs_dir = state_dir / "logs"
+
+    hub_sec = dict(doc.get("hub") or {})
+    hub_ssh = str(hub_sec.get("ssh") or "").strip()
+    if hub_ssh and not local_only:
+        return {
+            **rendered,
+            "ok": False,
+            "error": (
+                f"hub.ssh is set to '{hub_ssh}'; run `x-sched up` directly on '{hub_ssh}' "
+                f"(where Hub binds {hub_sec.get('listen', '127.0.0.1:18800')}) or pass `--local-only` to render configs only."
+            ),
+        }
+
+    bind_host, hub_port = _parse_host_port(str(hub_sec.get("listen") or "127.0.0.1:18800"), 18800)
+    panel_port = int(hub_sec.get("panel_port", 8791))
+    hub_url = rendered["hub_url"]
+    admin_key = keys_dir / "admin.key"
+
+    child_env = dict(os.environ)
+    child_env["XK_STATE_DIR"] = str(state_dir)
+    child_env["XK_CLUSTER_CONFIG"] = str(state_dir / "cluster.json")
+    child_env["XK_HUB"] = hub_url
+    child_env["XK_KEY_FILE"] = str(admin_key)
+
+    # 1. Start Hub idempotently
+    snap = _hub_get_snapshot(hub_url, admin_key, timeout=0.8)
+    hub_status = "already_running"
+    hub_pid = _read_pid(pids_dir / "hub.pid")
+    if snap is None:
+        hub_py = HERE / "hub.py"
+        hub_pid = _spawn_daemon(
+            [sys.executable, str(hub_py), str(state_dir / "hub.json")],
+            logs_dir / "hub.log",
+            pids_dir / "hub.pid",
+            env=child_env,
+        )
+        hub_status = "started"
+        deadline = time.time() + 8.0
+        while time.time() < deadline:
+            snap = _hub_get_snapshot(hub_url, admin_key, timeout=0.8)
+            if snap is not None:
+                break
+            if not _pid_alive(hub_pid):
+                break
+            time.sleep(0.15)
+        if snap is None:
+            err_tail = ""
+            try:
+                err_tail = (logs_dir / "hub.log").read_text(encoding="utf-8", errors="replace")[-400:]
+            except OSError:
+                pass
+            return {**rendered, "ok": False, "error": f"Hub failed to become ready at {hub_url}: {err_tail}"}
+
+    # 2. Start Panel idempotently (when x_sched.panel is installed and panel_port > 0)
+    panel_info: dict[str, object] = {"status": "disabled"}
+    panel_srv = HERE.parent / "panel" / "server.py"
+    if start_panel and panel_port > 0 and panel_srv.is_file():
+        if _port_open("127.0.0.1", panel_port, timeout=0.4):
+            panel_info = {"status": "already_running", "url": f"http://127.0.0.1:{panel_port}", "pid": _read_pid(pids_dir / "panel.pid")}
+        else:
+            p_pid = _spawn_daemon(
+                [
+                    sys.executable, "-m", "x_sched.cli", "panel",
+                    "--hub", hub_url,
+                    "--key-file", str(keys_dir / "panel.key"),
+                    "--port", str(panel_port),
+                ],
+                logs_dir / "panel.log",
+                pids_dir / "panel.pid",
+                env=child_env,
+            )
+            panel_info = {"status": "started", "url": f"http://127.0.0.1:{panel_port}", "pid": p_pid}
+
+    # 3. Ensure SSH reverse tunnels for remote nodes
+    tunnels: list[dict] = []
+    if not local_only:
+        tunnels = manage_tunnels(doc, action="ensure", ssh_bin=ssh_bin)
+
+    # 4. Start local & remote node agents
+    agents_out: list[dict] = []
+    raw_nodes = dict(doc.get("nodes") or {})
+    if not raw_nodes:
+        ctrl = str(hub_sec.get("host") or "workstation").strip()
+        raw_nodes = {ctrl: {"ssh": "", "work": str(hub_sec.get("work") or "~/workspace")}}
+
+    for h, ncfg in raw_nodes.items():
+        ncfg = dict(ncfg or {})
+        ssh_target = str(ncfg.get("ssh") or "").strip()
+        cfg_file = state_dir / f"agent-{h}.json"
+        if not ssh_target:
+            os.makedirs(os.path.expanduser(str(ncfg.get("work") or hub_sec.get("work") or "~/workspace")), exist_ok=True)
+            pid_file = pids_dir / f"agent-{h}.pid"
+            cur_pid = _read_pid(pid_file)
+            if _pid_alive(cur_pid):
+                agents_out.append({"host": h, "mode": "local", "ok": True, "status": "already_running", "pid": cur_pid})
+            else:
+                a_pid = _spawn_daemon(
+                    [sys.executable, str(HERE / "agent.py"), str(cfg_file)],
+                    logs_dir / f"agent-{h}.log",
+                    pid_file,
+                    env=child_env,
+                )
+                agents_out.append({"host": h, "mode": "local", "ok": True, "status": "started", "pid": a_pid})
+        elif not local_only:
+            res = _bootstrap_remote_agent(
+                host=h,
+                ssh_target=ssh_target,
+                remote_state_dir=str(ncfg.get("state_dir") or "~/.xkernel"),
+                work_dir=str(ncfg.get("work") or "~/workspace"),
+                key_file=keys_dir / f"{h}.key",
+                agent_cfg_file=cfg_file,
+                ssh_bin=ssh_bin,
+                python_bin=str(ncfg.get("python") or "python3"),
+            )
+            res["mode"] = "ssh"
+            agents_out.append(res)
+
+    # 5. Wait briefly for expected agents to register heartbeats on Hub
+    expected = [a["host"] for a in agents_out if a.get("ok")]
+    nodes_online: list[str] = []
+    deadline = time.time() + max(0.2, wait_s)
+    while time.time() < deadline:
+        snap = _hub_get_snapshot(hub_url, admin_key, timeout=1.0) or {}
+        hosts_map = snap.get("hosts") or {}
+        nodes_online = sorted(h for h in expected if h in hosts_map)
+        if len(nodes_online) >= len(expected):
+            break
+        time.sleep(0.2)
+
+    nodes_pending = [h for h in expected if h not in nodes_online]
+    return {
+        "ok": all(a.get("ok", False) for a in agents_out),
+        "state_dir": str(state_dir),
+        "cluster_config": str(state_dir / "cluster.json"),
+        "env_sh": str(state_dir / "env.sh"),
+        "hub": {"status": hub_status, "url": hub_url, "pid": hub_pid},
+        "panel": panel_info,
+        "tunnels": tunnels,
+        "agents": agents_out,
+        "nodes_online": nodes_online,
+        "nodes_pending": nodes_pending,
+        "activate_cmd": f"source {shlex.quote(str(state_dir / 'env.sh'))}",
+        "keepalive_cron": f"*/5 * * * * {shlex.quote(sys.executable)} -m x_sched up {shlex.quote(str(state_dir / 'cluster.json'))} >/dev/null 2>&1",
+    }
+
+
+def stop_cluster(doc_or_path: dict | str | os.PathLike[str], ssh_bin: str = "ssh") -> dict:
+    """Stop local Panel, local Agents, SSH reverse tunnels, and Hub cleanly (never kills detached user jobs)."""
+    doc, _ = _load_doc_and_source(doc_or_path)
+    state_dir = Path(doc.get("state_dir") or "~/.xkernel").expanduser().resolve()
+    pids_dir = state_dir / "pids"
+    stopped: list[dict] = []
+
+    if pids_dir.is_dir():
+        for pf in sorted(pids_dir.glob("*.pid")):
+            if pf.name.startswith("tunnel-"):
+                continue
+            pid = _read_pid(pf)
+            if _pid_alive(pid):
+                try:
+                    os.kill(pid, signal.SIGTERM)
+                    stopped.append({"service": pf.stem, "pid": pid, "status": "stopped"})
+                except OSError as e:
+                    stopped.append({"service": pf.stem, "pid": pid, "status": "error", "error": str(e)})
+            try:
+                pf.unlink()
+            except OSError:
+                pass
+
+    tunnels = manage_tunnels(doc, action="stop", ssh_bin=ssh_bin)
+    return {"ok": True, "state_dir": str(state_dir), "stopped": stopped, "tunnels": tunnels}

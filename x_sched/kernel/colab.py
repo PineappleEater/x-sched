@@ -38,9 +38,13 @@ DENIED = re.compile(r'(^|/)(tests?|private|keys|\.ssh|\.config|\.git)(/|$)|(^|/)
 REMOTE = '/content/xk'
 # Drive 通道（2026-11-18 用户授权：所有数据都可以放 Google Drive 给 Colab 用）。国内各机上行 Drive 约 1 MB/s，
 # 所以大文件只传一次：按 sha256 内容寻址放 phd-data/xk-cache/sha256/<sha>（去重），VM 在 Google 内网按文件 ID 拉取并核 sha256。
-RCLONE = os.environ.get('XK_RCLONE', 'rclone')
+sys.path.insert(0, str(HERE))
+import cluster as _cluster_mod  # noqa: E402
+_COLAB_CFG = _cluster_mod.colab_settings()
+
+RCLONE = os.path.expanduser(os.environ.get('XK_RCLONE') or str(_COLAB_CFG['rclone']))
 RCLONE_CONF = os.path.expanduser('~/.config/rclone/own-client.conf')
-TOKEN_CONF = os.path.expanduser(os.environ.get('XK_RCLONE_CONF', '~/.config/rclone/rclone.conf'))     # 只含 access token、≤1 h，source_drive.py 每 10 分钟续
+TOKEN_CONF = os.path.expanduser(os.environ.get('XK_RCLONE_CONF') or str(_COLAB_CFG['rclone_conf']))     # 只含 access token、≤1 h，source_drive.py 每 10 分钟续
 CACHE = 'phd-data/xk-cache/sha256'
 BIG = 16 * 1024**2                     # needs_files 中 ≥ 16 MiB 的文件走 Drive，其余随代码包直传
 PREWARM_IN_SESSION_MAX = 512 * 1024**2  # 开着会话时最多现场预热这么多（约 1 MB/s）；更多先跑 colab.py prewarm，免得空烧 CU
@@ -520,7 +524,7 @@ def prewarm_cmd(script):
     sys.path.insert(0, str(HERE))
     import schema
     text = Path(script).read_text()
-    work = os.environ.get('XP_WORK') or os.path.expanduser('~/workspace')
+    work = os.environ.get('XP_WORK') or os.path.expanduser(_cluster_mod.hub_work_default())
     files = [(r, p) for r, p in collect_inputs(work, schema.header(text)['needs_files']) if p.stat().st_size >= BIG]
     items = prewarm_files(files)
     di = drive_inputs(text)

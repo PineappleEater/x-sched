@@ -634,8 +634,9 @@ class Relay:
         self._eph_until = {}
         # 11-21 用户同意：Drive 作通用中转站——两端主机都能跑 rclone（本机 / 常驻 token / 临时令牌）且没有直连或共享盘旁路时，
         # 源端直接 rcat 上 Drive、目的端直接 cat 下来，字节不经 hub-host。gpu-cluster/h200 经用户本人的 127.0.0.1:17890 代理连 Google。
+        import cluster as _cl
         self.drive_hub = bool(rc.get('drive_hub', False))
-        self.local_pools = set(rc.get('local_pools', ['pool:hub']))
+        self.local_pools = set(rc.get('local_pools') or _cl.local_pools())
         self.pools = self.load_pools(cfg, rc)
         self.bw_path = os.path.expanduser(rc.get('bw_file', '~/.xkernel/relay_bw.json')) if not self.inline else None
         self.bw = {}

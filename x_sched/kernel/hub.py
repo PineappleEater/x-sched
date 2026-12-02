@@ -33,10 +33,10 @@ CPU_LEND_WINDOW_S, CPU_LEND_FRAC, CPU_LEND_RESTORE = 900.0, 0.25, 0.8    # 11-21
 SAMPLES_KEEP_S, SAMPLES_FLUSH_S = 14 * 86400.0, 60.0    # 11-19：测量样本（吞吐/同族/卡 util）落 hub.db samples 表，最多每 60 s 写一次，保留 14 天
 PIN_UNPIN_S = 1800.0      # 11-19：--machines 钉住、未写 pin_reason、数据标签都已登记的作业，等满 30 分钟自动降为软偏好
 from agent import sign
+import cluster as _cluster_mod
 
 ALIVE = ('starting', 'running')
-POLICY_HOST = {}                               # Optional host -> policy name alias map (overridden by cfg['host_aliases'])
-POLICY_TWINS = {}                              # Optional host -> twin policy names for worst-case merge (overridden by cfg['policy_twins'])
+POLICY_HOST, POLICY_TWINS = _cluster_mod.policy_host_maps()
 MODE_RANK = {'收敛': 0, '正常': 1, '激进': 2}
 MODE_TABLE = {
     '收敛': dict(share_util_pct=20.0, gpu_margin_gib=4.0, pack=0.88, stack_heavy=False, stack_probe_s=900.0, tier_over=6.0),
@@ -56,9 +56,9 @@ RC_STAGE = 76                             # colab.py：上传/准备失败的退
 RC_ENV = 79                               # 11-20 colab.py：VM 上按 # env=<tag> 建/恢复环境或探针失败（不是作业代码的错，也不是 76）
 COLAB_STAGE_MAX = 2                       # 同族连续 2 次准备失败 → 退避停派 Colab（含声明 colab 的作业）并告警
 COLAB_BACKOFF_S, COLAB_BACKOFF_MAX = 600.0, 6 * 3600.0   # 11-20 用户“colab 当普通算力池”：rc 76/75 是暂时的 → 指数退避 10 min×2^(n−1)，封顶 6 h，首次成功清零
-COLAB_RELAY_POOL = 'pool:hub'         # 11-20：colab.py 在 hub-host 上从 XP_WORK 打包输入、把产物解回 XP_WORK → work: 输入/产物都以 hub-host 副本为准
+COLAB_RELAY_POOL = _cluster_mod.colab_relay_pool()
 # 11-20 封存/冻结参照输入（含 dataset-a held-out-7 参照）：无论登记成什么，一律不进 Colab/Drive（hub.json colab_deny_inputs 可追加）
-COLAB_DENY_INPUTS = ()
+COLAB_DENY_INPUTS = _cluster_mod.colab_settings()['deny_inputs']
 COLAB_MAX_UPLOAD_MIB = 100.0              # 代码包上限（compute_policy colab.max_upload_mib 覆盖），与 colab.py MAX_UPLOAD_MIB 一致
 COLAB_BIG = 16 * 2**20                    # colab.py BIG：≥16 MiB 的文件走 Drive 预热，不进代码包
 _CA_VLLM = re.compile(r'vllm', re.I)

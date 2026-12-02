@@ -252,10 +252,10 @@ class SF0920RelayTimeoutAndZombieTests(unittest.TestCase):
 
             ag = A.Agent.__new__(A.Agent)
             ag.cfg = {"d_zombie_min_age_s": 86400.0}
-            ag.jobs = {"att-live-1": {"pid": 700, "name": "train-job", "line": "rppg"}}
+            ag.jobs = {"att-live-1": {"pid": 700, "name": "train-job", "line": "vision"}}
             ag.waiting = {}
 
-            zs = ag.scan_d_zombies({700: ("train-job", "rppg")}, proc=td, uid=os.getuid(), agent_pid=999999)
+            zs = ag.scan_d_zombies({700: ("train-job", "vision")}, proc=td, uid=os.getuid(), agent_pid=999999)
             by_pid = {z["pid"]: z for z in zs}
             self.assertEqual(sorted(by_pid), [1001, 1002])
             self.assertEqual(by_pid[1001]["kind"], "orphan_py")

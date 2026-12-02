@@ -16,8 +16,19 @@ import threading
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-PANEL_TO_XK = {}      # 面板机器名（物理机）→ xkernel 主机名
-SKIP = ('colab',)                  # Colab 另有来源；gpu-node-a 已并入 gpu-node-a
+
+
+def _cluster():
+    import importlib.util
+    if 'xk_cluster' not in sys.modules:
+        spec = importlib.util.spec_from_file_location('xk_cluster', os.path.join(HERE, 'cluster.py'))
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules['xk_cluster'] = mod
+        spec.loader.exec_module(mod)
+    return sys.modules['xk_cluster']
+
+
+PANEL_TO_XK, SKIP, _OWN_WHOLE = _cluster().ui_settings()
 STALE_S = 15.0                                  # 遥测超过这么久算过期
 IDLE_UTIL, IDLE_FREE_GIB, PLACE_MIN_GIB = 15.0, 8.0, 4.0
 _C = {'ts': 0.0, 'snap': None, 'tele': None, 'err': ''}
@@ -68,15 +79,8 @@ def attempts_since(since):
 
 
 def line_tag(line, name='', prefix_map=None):
-    """Normalize project/line label; optional prefix_map maps job-name prefixes when line is omitted."""
-    l = str(line or '').strip().lower()
-    if l and l not in ('other', 'xkernel', 'none', 'unknown'):
-        return l
-    n = re.sub(r'^(xp-)+', '', str(name or '').strip().lower())
-    for pref, target in (prefix_map or {}).items():
-        if n.startswith(pref):
-            return target
-    return l or 'other'
+    """Normalize project/line label via declarative `cluster.json` rules (`line_rules` / `line_prefixes`)."""
+    return _cluster().normalize_line(line, name, prefix_map=prefix_map)
 
 
 def colab_attempt_lines(since):
@@ -119,14 +123,17 @@ def machines(config, access, now=None):
     """panel 机器名 → 面板机器对象（与旧 remote()/local_win() 同形，单位：GPU 显存 MiB）。"""
     now = now or time.time()
     snap, tele, err = fetch()
+    p2x_cfg, skip_cfg, own_whole_cfg = _cluster().ui_settings()
+    p2x = {**p2x_cfg, **PANEL_TO_XK}
+    skip_set = set(skip_cfg) | set(SKIP)
     out = {}
     for ph, mc in (config.get('machines') or {}).items():
-        if ph in SKIP or mc.get('retired'):      # 11-20：退役机器（如到期的 cloud-4gpu）不上面板、不进部署核对
+        if ph in skip_set or mc.get('retired'):  # 11-20：退役机器（如到期的 cloud-4gpu）不上面板、不进部署核对
             continue
-        h = PANEL_TO_XK.get(ph, ph)
+        h = p2x.get(ph, ph)
         m = dict(label=mc.get('label', ph), our_gpus=mc.get('allowed_gpus'), kind='xkernel', ok=False, gpus=[], jobs=[],
                  node_jobs=[], job_progress={}, job_history=[], gproc={}, gpu_availability={}, running_count=0,
-                 own_whole=bool(mc.get('own_whole', False)))
+                 own_whole=bool(mc.get('own_whole', ph in own_whole_cfg)))
         out[ph] = m
         if snap is None:
             m['err'] = err or 'hub 无数据'
@@ -180,7 +187,12 @@ def machines(config, access, now=None):
         if age > STALE_S:
             m['err'] = f'遥测过期 {age:.0f} s'
         gproc = T.get('gproc') or {}
-        m['gproc'] = {i: {k: v for k, v in g.items() if k != 'jobs_mib'} for i, g in gproc.items()}
+        # 2026-11-27：rogue_mib = 本账号在这张卡上的显存 − 作业池作业（agent 按进程组/XK_ATTEMPT 认出）占的部分，
+        # 即“绕池直跑”的进程占用；只在 exact（agent 能逐进程归属）的机器上有值。
+        m['gproc'] = {i: dict({k: v for k, v in g.items() if k != 'jobs_mib'},
+                              **({'rogue_mib': round(max(0.0, float(g.get('own_mib') or 0) - sum((g.get('jobs_mib') or {}).values())), 1)}
+                                 if g.get('exact') else {}))
+                      for i, g in gproc.items()}
         allowed = {str(i) for i in (mc.get('allowed_gpus') or [])}
         for g in T.get('gpus') or []:
             i = str(g['i'])

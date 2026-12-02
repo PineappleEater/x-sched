@@ -64,18 +64,18 @@ def _xp_limited_import(name, *args, **kwargs):
      def _xp_sample():
       directory=os.environ['XP_MEMORY_DIR'];os.makedirs(directory,exist_ok=True)
       target=os.path.join(directory,str(os.getpid())+'.json')
-      cap_f=os.path.join(directory,'_cap.json')
-      cur_frac=frac
+      capf=os.path.join(directory,'_cap.json')
+      cur_frac=min(1.,frac)
       while True:
        try:
         current=module.cuda.memory_reserved()/2**30;peak=module.cuda.max_memory_reserved()/2**30
-        with open(target+'.tmp','w') as f:json.dump({'pid':os.getpid(),'ts':time.time(),'current_gib':current,'peak_gib':peak},f)
+        with open(target+'.tmp','w') as f:json.dump({'pid':os.getpid(),'ts':time.time(),'current_gib':current,'peak_gib':peak,'cap_frac':cur_frac},f)
         os.replace(target+'.tmp',target)
-        if os.path.exists(cap_f):
-         nf=float((json.load(open(cap_f)) or {}).get('frac') or 0.0)
-         if 0.0 < nf < cur_frac - 0.005:
-          cur_frac=max(nf, min(1.0, (peak * 1.05) / max(float(os.environ.get('XP_GPU_BURST_GIB') or 1.0) / max(frac, 1e-4), 1.0)))
-          for i in range(module.cuda.device_count()):module.cuda.set_per_process_memory_fraction(min(1.0,cur_frac),i)
+        if os.path.exists(capf):
+         cd=json.load(open(capf))
+         nf=float(cd.get('frac',0));tot=float(cd.get('total_gib',0))
+         if 0<nf<=1.0 and abs(nf-cur_frac)>0.005 and (nf>cur_frac or (tot>0 and current/tot+0.02<nf)):
+          module.cuda.set_per_process_memory_fraction(min(1.,nf));cur_frac=min(1.,nf)
        except Exception:pass
        time.sleep(5)
    finally:_xp_busy=False
@@ -938,7 +938,7 @@ class Agent:
 
     _ORPHAN_PY_WHITELIST = (
         'agent.py', 'mem_guard.py', 'gpu_idle_guard.py', 'hub.py', 'compute_dashboard.py', 'dashboard_recorder.py',
-        'eth4proxy.py', 'openai_meter.py', 'sm_queue.py', 'qiancpu_idle_keeper.py', 'whu_booking_keeper.py',
+        'eth4proxy.py', 'openai_meter.py', 'sm_queue.py', 'gpu-node-b_idle_keeper.py', 'whu_booking_keeper.py',
         'colab.py', 'mirasim', 'jupyter', 'ipykernel', 'vscode', 'tensorboard',
     )
 

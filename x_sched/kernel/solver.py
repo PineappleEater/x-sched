@@ -588,7 +588,7 @@ class _Round:
                 continue          # 11-19：没有数据副本、也传不过去的机器不预留（曾把 4v/gpu-node-b 的卡白锁给只能在 vol 跑的 e4）
             for sid in self.gpu_slots.get(hname, ()):
                 sl, u = self.slots[sid], self.su[sid]
-                if sid in self.reserved or sl.state != 'up' or sl.vram + 1e-9 < t.req.vram or u[3]:
+                if sid in self.reserved or sl.state != 'up' or _sv(sl, t) + 1e-9 < t.req.vram or u[3]:
                     continue
                 k = (u[0], u[2], sid)
                 if best is None or k < best[0]:

@@ -512,7 +512,7 @@ def _cli(argv: list[str] | None = None) -> int:
     import argparse
     import sys
 
-    ap = argparse.ArgumentParser(prog="python3 -m x_sched.perf_kit.packed_dataset")
+    ap = argparse.ArgumentParser(prog=f"python3 -m {__package__ or 'perf_kit'}.packed_dataset")
     sub = ap.add_subparsers(dest="cmd", required=True)
     p_enc = sub.add_parser("pack-delta", help="将 PackedShard 目录编码为时域差分压缩流")
     p_enc.add_argument("src_dir")
