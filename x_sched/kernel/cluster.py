@@ -22,6 +22,7 @@ import os
 import re
 import secrets
 import shlex
+import shutil
 import signal
 import socket
 import subprocess
@@ -303,11 +304,18 @@ def colab_settings(profile: dict | None = None) -> dict[str, object]:
     for d in ("~/.config/rclone/own-client.conf", "~/.xk-drive-eph/rclone.conf", "~/.config/rclone/rclone.conf"):
         if d not in cands:
             cands.append(d)
+    rclone_bin = str(c.get("rclone") or "").strip()
+    if not rclone_bin:
+        local_rc = os.path.expanduser("~/.local/bin/rclone")
+        rclone_bin = shutil.which("rclone") or ("~/.local/bin/rclone" if os.path.isfile(local_rc) else "rclone")
+    rclone_conf = str(c.get("rclone_conf") or "").strip()
+    if not rclone_conf:
+        rclone_conf = next((p for p in cands if os.path.isfile(os.path.expanduser(p))), "~/.config/rclone/rclone.conf")
     return {
         "deny_inputs": tuple(str(x) for x in (c.get("deny_inputs") or prof.get("colab_deny_inputs") or ())),
         "extra_red_patterns": tuple(str(x) for x in (c.get("extra_red_patterns") or ())),
-        "rclone": str(c.get("rclone") or "rclone"),
-        "rclone_conf": str(c.get("rclone_conf") or "~/.config/rclone/rclone.conf"),
+        "rclone": rclone_bin,
+        "rclone_conf": rclone_conf,
         "rclone_conf_candidates": tuple(cands),
         "rclone_remote": str(c.get("rclone_remote") or "gdrive-own"),
         "drive_exclude_restricted_lines": frozenset(str(x).lower() for x in (c.get("drive_exclude_restricted_lines") or ())),

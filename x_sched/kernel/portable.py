@@ -95,9 +95,13 @@ class PortableHub:
             return None
         h = str(((t.hdr or {}).get('home')) or '').strip()
         if h:
-            import cluster as _cl
+            try:
+                import cluster as _cl
+                base_alias = _cl.home_aliases()
+            except ImportError:
+                base_alias = {}
             pool = h if h.startswith('pool:') else 'pool:' + h
-            alias = dict({'pool:gpu-node-c': 'pool:gpu-cluster'}, **_cl.home_aliases(), **((self.cfg.get('relay') or {}).get('home_alias') or {}))
+            alias = dict({'pool:gpu-node-c': 'pool:gpu-cluster'}, **base_alias, **((self.cfg.get('relay') or {}).get('home_alias') or {}))
             pool = alias.get(pool, pool)          # 共享数据池没有 work 目录：gpu-node-c → gpu-cluster（work 在同一块 NAS 上）
             pools = getattr(getattr(self, 'relay', None), 'pools', None) or {}
             if not pools or (pool in pools and (pools[pool] or {}).get('work')):
@@ -436,9 +440,10 @@ class PortableHub:
             t.hdr['sync'] = dict(state='unreachable', pool=pool)
             self.db.put_task(t)
             return
-        if started_ts is None:
-            done_a = next((x for x in self.attempts.values() if x.task == t.id and x.state == 'done' and x.started_ts), None)
-            started_ts = done_a.started_ts if done_a else 0
+        starts = [x.started_ts for x in self.attempts.values() if x.task == t.id and x.started_ts]
+        if started_ts:
+            starts.append(started_ts)
+        started_ts = min(starts) if starts else 0
         min_mtime = max(0, int(started_ts) - 5) if (started_ts and started_ts > 0 and self.pool_of.get(host) not in DRIVE) else 0
         t.hdr['sync'] = dict(state='measuring', pool=pool, ts=round(now))
         self.db.put_task(t)                            # 11-20 08:3x：先落盘，hub 重启后 sync_tick 才能把丢掉的测量补排

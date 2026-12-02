@@ -28,7 +28,11 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 from schema import family as task_family  # noqa: E402
-from cluster import stats_remote as _default_stats_remote  # noqa: E402
+try:
+    from cluster import stats_remote as _default_stats_remote  # noqa: E402
+except ImportError:
+    def _default_stats_remote():
+        return ""
 
 XK = os.path.expanduser(os.environ.get("XK_STATE_DIR", "~/.xkernel"))
 OUT_DEFAULT = os.path.join(XK, "runstats.json")

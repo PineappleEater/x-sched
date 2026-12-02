@@ -522,6 +522,19 @@ class VerifyOutputsGuards(Base):
         self.assertEqual(res['state'], 'pending')
         self.assertNotIn('sync', t.hdr)
 
+    def test_resumed_attempt_outputs_from_earlier_attempt_not_stale(self):
+        script = '#!/bin/bash\n# line=rl\n# outputs=ng/runs/rl-long-s0/part1.jsonl\ntrue\n'
+        t = self.submit('rl-long-s0', script)
+        Bw = self.dirs['pool:b']['work']
+        f = os.path.join(Bw, 'ng/runs/rl-long-s0/part1.jsonl')
+        write(f, '{"i":1}\n')
+        t1 = self.now - 3600
+        os.utime(f, (t1 + 60, t1 + 60))
+        a1 = Attempt('rl-long-s0~0', t.id, 'b', 'b/0', '0', t.req, 'lost', t1, t1)
+        self.hub.attempts[a1.id] = a1
+        self.finish_on(t, 'b')
+        self.assertEqual(t.hdr['sync']['state'], 'synced', t.hdr['sync'])
+
     def test_submit_lint_and_xp_job_base(self):
         s_bad = '#!/bin/bash\n# line=rl\n# outputs=ng/runs/rl-eval-s0\nmkdir -p "$XP_WORK/ng/runs/$XP_JOB"\n'
         r1 = self.hub.op_submit([dict(name='rl-eval-s0-r1', script=s_bad, header={})], self.now)

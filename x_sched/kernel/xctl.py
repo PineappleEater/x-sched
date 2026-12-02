@@ -300,8 +300,11 @@ def _gate_mod(name):
 
 def _cluster_mod():
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-    import cluster
-    return cluster
+    try:
+        import cluster
+        return cluster
+    except ImportError:
+        return None
 
 
 def perf_check(specs, extra=None, dry=False):
@@ -311,7 +314,8 @@ def perf_check(specs, extra=None, dry=False):
     from schema import header
     perf_gate = _gate_mod('perf_gate')
     hs = perf_gate.merged_headers(specs, header)
-    mode = _cluster_mod().perf_gate_mode()
+    _cl = _cluster_mod()
+    mode = _cl.perf_gate_mode() if _cl else 'enforce'
     if mode == 'off':
         for sp, h in zip(specs, hs):
             if h.get('kind'):
@@ -1091,7 +1095,8 @@ def main(argv=None):
             arc = (((snap.get('artifacts') or {}).get('work:' + a.task) or {}).get('replicas', {}).get('pool:drive') or '').partition('@')[0]
         if not arc:
             raise SystemExit(f'{a.task} 尚未在远端结果湖登记归档副本（hdr.drive_archive 为空）')
-        cs = _cluster_mod().colab_settings()
+        _cl = _cluster_mod()
+        cs = _cl.colab_settings() if _cl else {'rclone': '~/.local/bin/rclone', 'rclone_conf_candidates': ('~/.config/rclone/own-client.conf', '~/.config/rclone/rclone.conf'), 'rclone_remote': 'gdrive-own'}
         conf = a.rclone_conf or os.environ.get('XK_RCLONE_CONF') or next(
             (os.path.expanduser(p) for p in cs['rclone_conf_candidates'] if os.path.isfile(os.path.expanduser(p))),
             '',

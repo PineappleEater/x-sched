@@ -258,6 +258,117 @@ class ClusterConfigAndDeployTests(unittest.TestCase):
                 txt = md.read_text(encoding="utf-8")
                 self.assertTrue(txt.startswith("---\nname: " + sname))
 
+    def test_colab_settings_defaults_and_profile_override(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            rc_bin = home / ".local" / "bin" / "rclone"
+            rc_bin.parent.mkdir(parents=True)
+            rc_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+            rc_bin.chmod(0o755)
+            rc_conf = home / ".config" / "rclone" / "own-client.conf"
+            rc_conf.parent.mkdir(parents=True)
+            rc_conf.write_text("[gdrive-own]\ntype = drive\n", encoding="utf-8")
+
+            os.environ["HOME"] = str(home)
+            os.environ["PATH"] = ""
+            cfg = cluster.colab_settings(profile={})
+            self.assertEqual(cfg["rclone"], "~/.local/bin/rclone")
+            self.assertEqual(cfg["rclone_conf"], "~/.config/rclone/own-client.conf")
+
+            explicit = {
+                "hub": {"work": "/opt/lab-work"},
+                "home_alias": {"pool:shared-nas": "pool:node-a"},
+                "colab": {
+                    "rclone": "~/.local/bin/rclone",
+                    "rclone_conf": "~/orch/rclone-token.conf",
+                },
+            }
+            cfg2 = cluster.colab_settings(profile=explicit)
+            self.assertEqual(cfg2["rclone"], "~/.local/bin/rclone")
+            self.assertEqual(cfg2["rclone_conf"], "~/orch/rclone-token.conf")
+            self.assertEqual(cluster.hub_work_default(profile=explicit), "/opt/lab-work")
+            self.assertEqual(cluster.home_aliases(profile=explicit), {"pool:shared-nas": "pool:node-a"})
+
+    def test_modules_fail_safe_when_cluster_absent(self):
+        import shutil
+        import subprocess
+        kdir = str(Path(cluster.__file__).resolve().parent)
+        probe = (
+            "import sys, types\n"
+            f"sys.path.insert(0, {kdir!r})\n"
+            "sys.modules['cluster'] = None\n"
+            "import colab, runstats, xctl, portable\n"
+            "assert isinstance(colab.RCLONE, str) and colab.RCLONE\n"
+            "assert isinstance(colab.TOKEN_CONF, str) and colab.TOKEN_CONF\n"
+            "assert runstats._default_stats_remote() == ''\n"
+            "assert xctl._cluster_mod() is None\n"
+            "class DummyHub(portable.PortableHub):\n"
+            "    def __init__(self):\n"
+            "        self.cfg = {'relay': {'home_alias': {'pool:shared': 'pool:main'}}}\n"
+            "        self.relay = types.SimpleNamespace(pools={'pool:main': {'work': '/tmp'}})\n"
+            "    def line_home(self, line): return 'pool:fallback'\n"
+            "t = types.SimpleNamespace(id='j1', line='ml', hdr={'home': 'pool:shared'})\n"
+            "assert DummyHub().task_home(t) == 'pool:main'\n"
+            "print('FAILSAFE_OK')\n"
+        )
+        r = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, check=False)
+        self.assertEqual(r.returncode, 0, msg=f"stdout={r.stdout}\nstderr={r.stderr}")
+        self.assertIn("FAILSAFE_OK", r.stdout)
+
+        # Also verify view.py works when cluster.py is not present in the same directory
+        with tempfile.TemporaryDirectory() as td:
+            shutil.copy2(Path(view.__file__), Path(td) / "view.py")
+            vprobe = (
+                "import sys\n"
+                f"sys.path.insert(0, {td!r})\n"
+                "import view\n"
+                "assert view._cluster() is None\n"
+                "assert view.PANEL_TO_XK == {}\n"
+                "assert view.line_tag('ml', 'ml-1') == 'ml'\n"
+                "print('VIEW_OK')\n"
+            )
+            r2 = subprocess.run([sys.executable, "-c", vprobe], capture_output=True, text=True, check=False)
+            self.assertEqual(r2.returncode, 0, msg=f"stdout={r2.stdout}\nstderr={r2.stderr}")
+            self.assertIn("VIEW_OK", r2.stdout)
+
+    def test_git_mirror_mac_excludes_prod_code_dirs(self):
+        import subprocess
+        mirror_sh = Path(__file__).resolve().parents[3] / "tools" / "scripts" / "git_mirror.sh"
+        if not mirror_sh.is_file():
+            self.skipTest("git_mirror.sh only present in workspace repo")
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            def _git(*args):
+                return subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, check=True)
+            _git("init", "-q")
+            _git("config", "user.name", "Test")
+            _git("config", "user.email", "test@example.com")
+            (repo / "tools" / "xkernel").mkdir(parents=True)
+            (repo / "tools" / "scripts").mkdir(parents=True)
+            (repo / "notes").mkdir(parents=True)
+            (repo / ".gitignore").write_text("_xpool/\n", encoding="utf-8")
+            (repo / "tools" / "xkernel" / "portable.py").write_text("v1\n", encoding="utf-8")
+            (repo / "notes" / "doc.md").write_text("v1\n", encoding="utf-8")
+            _git("add", "-A")
+            _git("commit", "-qm", "init")
+
+            # Dirty prod code (modified + untracked) alongside a normal doc edit
+            (repo / "tools" / "xkernel" / "portable.py").write_text("v2-draft\n", encoding="utf-8")
+            (repo / "tools" / "xkernel" / "cluster.py").write_text("unreviewed\n", encoding="utf-8")
+            (repo / "tools" / "scripts" / "draft_tool.py").write_text("draft\n", encoding="utf-8")
+            (repo / "notes" / "doc.md").write_text("v2-doc\n", encoding="utf-8")
+
+            env = dict(os.environ, XK_GIT_MIRROR_WS=str(repo), XK_GIT_MIRROR_NO_PUSH="1")
+            res = subprocess.run(["bash", str(mirror_sh), "mac"], env=env, capture_output=True, text=True, check=False)
+            self.assertEqual(res.returncode, 0, msg=f"stdout={res.stdout}\nstderr={res.stderr}")
+
+            committed = _git("diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD").stdout.splitlines()
+            self.assertEqual(committed, ["notes/doc.md"])
+            status = _git("status", "--short", "-uall").stdout
+            self.assertIn("tools/xkernel/portable.py", status)
+            self.assertIn("tools/xkernel/cluster.py", status)
+            self.assertIn("tools/scripts/draft_tool.py", status)
+
 
 if __name__ == "__main__":
     unittest.main()

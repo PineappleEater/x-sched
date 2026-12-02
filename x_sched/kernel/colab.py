@@ -39,8 +39,20 @@ REMOTE = '/content/xk'
 # Drive 通道（2026-11-18 用户授权：所有数据都可以放 Google Drive 给 Colab 用）。国内各机上行 Drive 约 1 MB/s，
 # 所以大文件只传一次：按 sha256 内容寻址放 phd-data/xk-cache/sha256/<sha>（去重），VM 在 Google 内网按文件 ID 拉取并核 sha256。
 sys.path.insert(0, str(HERE))
-import cluster as _cluster_mod  # noqa: E402
-_COLAB_CFG = _cluster_mod.colab_settings()
+try:
+    import cluster as _cluster_mod  # noqa: E402
+    _COLAB_CFG = _cluster_mod.colab_settings()
+except ImportError:
+    _cluster_mod = None
+    _local_rc = os.path.expanduser('~/.local/bin/rclone')
+    _COLAB_CFG = {
+        'rclone': '~/.local/bin/rclone' if os.path.isfile(_local_rc) else 'rclone',
+        'rclone_conf': '~/.config/rclone/own-client.conf',
+        'rclone_conf_candidates': ('~/.config/rclone/own-client.conf', '~/.config/rclone/rclone.conf'),
+        'rclone_remote': 'gdrive-own',
+        'deny_inputs': (),
+        'extra_red_patterns': (),
+    }
 
 RCLONE = os.path.expanduser(os.environ.get('XK_RCLONE') or str(_COLAB_CFG['rclone']))
 RCLONE_CONF = os.path.expanduser('~/.config/rclone/own-client.conf')
@@ -524,7 +536,7 @@ def prewarm_cmd(script):
     sys.path.insert(0, str(HERE))
     import schema
     text = Path(script).read_text()
-    work = os.environ.get('XP_WORK') or os.path.expanduser(_cluster_mod.hub_work_default())
+    work = os.environ.get('XP_WORK') or os.path.expanduser(_cluster_mod.hub_work_default() if _cluster_mod else '~/workspace')
     files = [(r, p) for r, p in collect_inputs(work, schema.header(text)['needs_files']) if p.stat().st_size >= BIG]
     items = prewarm_files(files)
     di = drive_inputs(text)

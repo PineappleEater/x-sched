@@ -21,14 +21,17 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 def _cluster():
     import importlib.util
     if 'xk_cluster' not in sys.modules:
-        spec = importlib.util.spec_from_file_location('xk_cluster', os.path.join(HERE, 'cluster.py'))
+        cp = os.path.join(HERE, 'cluster.py')
+        if not os.path.isfile(cp):
+            return None
+        spec = importlib.util.spec_from_file_location('xk_cluster', cp)
         mod = importlib.util.module_from_spec(spec)
         sys.modules['xk_cluster'] = mod
         spec.loader.exec_module(mod)
     return sys.modules['xk_cluster']
 
 
-PANEL_TO_XK, SKIP, _OWN_WHOLE = _cluster().ui_settings()
+PANEL_TO_XK, SKIP, _OWN_WHOLE = _cluster().ui_settings() if _cluster() else ({}, frozenset(), frozenset())
 STALE_S = 15.0                                  # 遥测超过这么久算过期
 IDLE_UTIL, IDLE_FREE_GIB, PLACE_MIN_GIB = 15.0, 8.0, 4.0
 _C = {'ts': 0.0, 'snap': None, 'tele': None, 'err': ''}
@@ -80,7 +83,8 @@ def attempts_since(since):
 
 def line_tag(line, name='', prefix_map=None):
     """Normalize project/line label via declarative `cluster.json` rules (`line_rules` / `line_prefixes`)."""
-    return _cluster().normalize_line(line, name, prefix_map=prefix_map)
+    cl = _cluster()
+    return cl.normalize_line(line, name, prefix_map=prefix_map) if cl else str(line or '').strip()
 
 
 def colab_attempt_lines(since):
@@ -123,7 +127,8 @@ def machines(config, access, now=None):
     """panel 机器名 → 面板机器对象（与旧 remote()/local_win() 同形，单位：GPU 显存 MiB）。"""
     now = now or time.time()
     snap, tele, err = fetch()
-    p2x_cfg, skip_cfg, own_whole_cfg = _cluster().ui_settings()
+    cl = _cluster()
+    p2x_cfg, skip_cfg, own_whole_cfg = cl.ui_settings() if cl else ({}, frozenset(), frozenset())
     p2x = {**p2x_cfg, **PANEL_TO_XK}
     skip_set = set(skip_cfg) | set(SKIP)
     out = {}
