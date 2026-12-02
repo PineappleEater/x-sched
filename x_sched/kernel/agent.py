@@ -224,19 +224,41 @@ def group_mem_gib(pgids, proc='/proc'):
         return out
     if os.path.isdir(os.path.join(proc, 'self')):
         ticks = {g: 0 for g in want}
+        ptbl = {}
         for e in os.scandir(proc):
             if not e.name.isdigit():
                 continue
             try:
                 f_ = open(e.path + '/stat').read().rsplit(')', 1)[1].split()
-                g = int(f_[2])
-                if g not in want:
-                    g = int(f_[3])
-                if g in want:
-                    ticks[g] += int(f_[11]) + int(f_[12]) + int(f_[13]) + int(f_[14])
-                    out[g] += _pss_charge_kb(e.path + '/smaps_rollup') / 2**20
+                ptbl[int(e.name)] = (int(f_[1]), int(f_[2]), int(f_[3]),
+                                     int(f_[11]) + int(f_[12]) + int(f_[13]) + int(f_[14]), e.path)
             except (OSError, ValueError, IndexError, StopIteration):
                 continue
+        for pid, (ppid, pgid, sid, tk, epath) in ptbl.items():
+            g = pgid if pgid in want else (sid if sid in want else None)
+            if g is None:
+                seen, cur = {pid}, ppid
+                while cur > 1 and cur not in seen:
+                    if cur in want:
+                        g = cur
+                        break
+                    seen.add(cur)
+                    pinfo = ptbl.get(cur)
+                    if not pinfo:
+                        break
+                    if pinfo[1] in want:
+                        g = pinfo[1]
+                        break
+                    if pinfo[2] in want:
+                        g = pinfo[2]
+                        break
+                    cur = pinfo[0]
+            if g in want:
+                ticks[g] += tk
+                try:
+                    out[g] += _pss_charge_kb(epath + '/smaps_rollup') / 2**20
+                except OSError:
+                    pass
         GROUP_TICKS.clear()
         GROUP_TICKS.update(ticks)
         return out
@@ -949,8 +971,12 @@ class Agent:
         cands = [j for j in self.jobs.values() if j.get('pid') and not j.get('term_at') and self.mem.get(j['pid'], 0) >= 0.5]
         if not cands:
             return
+        cold_s = float(self.cfg.get('mem_cold_grace_s', 180.0))
+        def _cold(j):
+            is_gpu = j.get('gpu') is not None and j.get('gpu') != ''
+            return is_gpu and avail >= 0.7 * floor and (now - float(j.get('t0') or 0.0)) < cold_s
         # 2026-11-23：内存熔断优先牺牲纯 CPU 作业、保住昂贵的 GPU 训练/评测
-        cands.sort(key=lambda j: (j.get('gpu') is not None and j.get('gpu') != '', not j.get('filler'), self.preempt_cost(j, now), -self.mem.get(j['pid'], 0)))
+        cands.sort(key=lambda j: (_cold(j), j.get('gpu') is not None and j.get('gpu') != '', not j.get('filler'), self.preempt_cost(j, now), -self.mem.get(j['pid'], 0)))
         self.oom_last = now
         need, freed = floor - avail, 0.0                 # 一轮按缺口批量结束（主循环约 25 s 一轮，逐个结束跟不上）
         for j in cands[:int(self.cfg.get('oom_batch_max', 1))]:

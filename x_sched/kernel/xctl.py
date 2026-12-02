@@ -825,6 +825,55 @@ def _auto_watch_eta(specs, eta, on_timeout=None):
     return None
 
 
+def check_plan_eta_scale(specs, raw=None):
+    """SF-20261203-0202-bd7b / SF-20261203-0624-b403: detect under-scaled est_h vs manifest clips / packed / epochs."""
+    raw = raw if isinstance(raw, dict) else {}
+    raw_jobs = {j.get('name'): j for j in (raw.get('jobs') or []) if isinstance(j, dict) and j.get('name')}
+    warnings = []
+    _CLIP_RE = re.compile(r'(?:clips|n_clips|samples|n_samples)\s*[:=]\s*(\d+)', re.I)
+    for sp in specs:
+        name = sp.get('name') or ''
+        hdr = sp.get('header') or {}
+        rj = raw_jobs.get(name) or {}
+        est_h = float(hdr.get('est_h') or (float(hdr.get('est_s') or 0) / 3600.0) or rj.get('est_h') or 0.0)
+        if est_h <= 0:
+            continue
+        cur_clips = rj.get('manifest_clips') or raw.get('manifest_clips') or hdr.get('manifest_clips')
+        base_clips = rj.get('receipt_clips') or raw.get('receipt_clips') or hdr.get('receipt_clips')
+        # If perf_receipt file exists and base_clips not explicitly given, extract clips=<N> from receipt text
+        rec_p = hdr.get('perf_receipt') or rj.get('perf_receipt') or raw.get('perf_receipt')
+        if base_clips is None and rec_p:
+            try:
+                txt = open(os.path.expanduser(str(rec_p)), encoding='utf-8', errors='ignore').read(8192)
+                m = _CLIP_RE.search(txt)
+                if m:
+                    base_clips = int(m.group(1))
+            except OSError:
+                pass
+        ratios = []
+        factor = 1.0
+        for label, cv, bv in (
+            ('clips', cur_clips, base_clips),
+            ('packed', rj.get('packed') or hdr.get('packed'), rj.get('base_packed') or raw.get('base_packed')),
+            ('epochs', rj.get('epochs') or hdr.get('epochs'), rj.get('base_epochs') or raw.get('base_epochs')),
+        ):
+            try:
+                if cv is not None and bv is not None and float(cv) > 0 and float(bv) > 0:
+                    r = float(cv) / float(bv)
+                    factor *= r
+                    ratios.append(f'{label} {float(cv):g}/{float(bv):g} (×{r:.2f})')
+            except (TypeError, ValueError):
+                pass
+        if factor > 1.2:
+            rec_h = round(est_h * factor, 2)
+            warnings.append(dict(
+                job=name, declared_est_h=round(est_h, 3), recommended_est_h=rec_h,
+                scale_factor=round(factor, 2), basis=' × '.join(ratios),
+                hint=f'{name}: est_h={est_h:g}h 未按 {" × ".join(ratios)} 放大，建议调至 {rec_h}h（或先跑 compute_eta.py --family {name} 折算）',
+            ))
+    return warnings
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(prog='xctl', description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('--json', action='store_true')
@@ -954,8 +1003,15 @@ def main(argv=None):
         prov_actor = stamp_provenance(specs, explicit_issuer=raw.get('issuer'))
         pin_check(specs)
         gate = perf_check(specs, {k: raw.get(k) for k in GATE_FLAGS}, dry=act == 'validate')
+        eta_warn = check_plan_eta_scale(specs, raw)
         if act == 'validate':
-            return print(json.dumps(dict(ok=True, action='validate', jobs=[sp['name'] for sp in specs], perf_gate=gate), ensure_ascii=False))
+            out_v = dict(ok=True, action='validate', jobs=[sp['name'] for sp in specs], perf_gate=gate)
+            if eta_warn:
+                out_v['eta_scale_warnings'] = eta_warn
+            return print(json.dumps(out_v, ensure_ascii=False))
+        if eta_warn:
+            for ew in eta_warn[:5]:
+                sys.stderr.write('[xctl plan eta-scale] ' + ew['hint'] + '\n')
         res = post('/v1/submit', dict(tasks=ship_code(specs)), actor or prov_actor)
         w_eta = getattr(a, 'watch_eta', None) or raw.get('watch_eta')
         if w_eta and res.get('accepted'):

@@ -319,6 +319,19 @@ def norm_pools(items, pools_of_host=None) -> list[str]:
     return sorted(out)
 
 
+OUTPUTS_NONE_TOKENS = frozenset({'none', 'null', 'nil', '-', 'n/a', 'na'})
+
+
+def clean_outputs_list(raw):
+    """Normalize # outputs= list; returns (clean_paths, explicit_none).
+    When user writes `# outputs=none` (only sentinel tokens), returns ([], True) so downstream
+    output verification skips sync instead of looking for a literal file named 'none'."""
+    items = [str(x).strip() for x in (raw or ()) if str(x).strip()]
+    if items and all(x.lower() in OUTPUTS_NONE_TOKENS for x in items):
+        return [], True
+    return [x for x in items if x.lower() not in OUTPUTS_NONE_TOKENS], False
+
+
 def task_from_header(name: str, script: str, h: dict, now: float, pools_of_host=None) -> Task:
     """v3 脚本头 → Task。machines= 旧硬钉换算成存储池（pools_of_host: host -> pool）；pools= 自动补全 pool: 前缀。"""
     pools, prefer = norm_pools(h.get('pools'), pools_of_host) or None, []
@@ -334,18 +347,20 @@ def task_from_header(name: str, script: str, h: dict, now: float, pools_of_host=
     est = h['est_s'] or h['est_h'] * 3600 or 3600.0
     excl = str(h['exclusive_gpu']) == '1'
     sm = h['sm'] or (1.0 if excl else 0.0)
+    clean_outs, outs_none = clean_outputs_list(h['outputs'])
     return Task(id=name, line=h['line'] or 'unassigned', script=script, items=h['items'] or None,
                 req=Req(h['gpu_gib'], sm, max(float(h['cpu']), GPU_CPU_MIN) if h['gpu_gib'] > 0 else float(h['cpu']), h['host_mem_gib']),
                 resumable=str(h['resumable']) == '1', exclusive=excl, fairness_group=h['fairness_group'],
                 priority=h['priority'], filler=bool(h['filler']), after=list(h['after']), ext_after=list(h['ext_after']),
-                artifacts_in=list(h['needs']), artifacts_out=list(h['outputs']) or ([h['output_key']] if h['output_key'] else []),
+                artifacts_in=list(h['needs']), artifacts_out=clean_outs or ([h['output_key']] if h['output_key'] else []),
                 privacy_tier=h['privacy'], pools=pools, prefer=prefer, requires_cap=list(h['requires_cap']), est_s=est,
                 max_retries=h['max_retries'], max_workers=h['max_workers'], item_proto=h['item_proto'],
                 submit_ts=now, family=family(name),
                 hdr=dict({k: h[k] for k in ('card', 'checkpoint_files', 'needs_files', 'why', 'output_key', 'pin_reason', 'v3_parents', 'code', 'code_sha',
                                        'vram_strict', 'ram_strict', 'cpu_strict', 'packed', 'halving', 'kind', 'perf_receipt', 'pin', 'env', 'home',
                                        'issuer_session', 'issuer_label', 'submitted_via')},
-                         outputs=list(h['outputs']),     # 11-20：$XP_WORK 下的产物相对路径（# outputs=），完成后登记 work:<task>
+                         outputs=clean_outs,             # 11-20：$XP_WORK 下的产物相对路径（# outputs=），完成后登记 work:<task>
+                         **({'outputs_none': True} if outs_none else {}),
                          **({'perf_probe': 1} if str(h.get('perf_probe') or '').strip().lower() in ('1', 'yes', 'true', 'on') else {}),   # 11-21 性能探针（闸门按同卡同族根计数）
                          # 2026-11-18：v3 dependency_locality=local（默认：有前置且未 --anywhere）→ 跟前置作业在同一存储池跑
                          dep_local=h['dep_local'] if h['dep_local'] in ('0', '1') else

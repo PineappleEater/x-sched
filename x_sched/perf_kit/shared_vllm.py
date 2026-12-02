@@ -580,3 +580,150 @@ class BoundedSandboxPool:
                 "max_active": self.max_active,
                 "avg_s": round(self.total_s / self.runs, 4) if self.runs else 0.0,
             }
+
+
+def discover_sibling_journals(
+    journal_path: str,
+    *,
+    work_dir: str | None = None,
+    sibling_glob: str = "xk_work-*",
+) -> list[str]:
+    """Find sibling prediction journal files under peer work roots on a shared filesystem.
+
+    Given `/shared/xk_work-node-b/runs/exp1/predictions.journal.jsonl`, locates all existing
+    `/shared/xk_work-*/runs/exp1/predictions.journal.jsonl` files sorted by mtime ascending,
+    with `journal_path` itself always placed last so local entries win on key collision.
+    """
+    import fnmatch
+
+    target = os.path.abspath(os.path.expanduser(str(journal_path)))
+    wdir = os.path.abspath(os.path.expanduser(str(work_dir or os.environ.get("XP_WORK") or ""))) if (work_dir or os.environ.get("XP_WORK")) else ""
+    work_root = ""
+    if wdir and (target == wdir or target.startswith(wdir + os.sep)) and fnmatch.fnmatch(os.path.basename(wdir), sibling_glob):
+        work_root = wdir
+    else:
+        cur = os.path.dirname(target)
+        while cur and cur != os.path.dirname(cur):
+            if fnmatch.fnmatch(os.path.basename(cur), sibling_glob):
+                work_root = cur
+                break
+            cur = os.path.dirname(cur)
+
+    siblings: list[tuple[float, str]] = []
+    if work_root:
+        parent = os.path.dirname(work_root)
+        rel = os.path.relpath(target, work_root)
+        try:
+            for entry in sorted(os.listdir(parent)):
+                if not fnmatch.fnmatch(entry, sibling_glob):
+                    continue
+                cand_root = os.path.join(parent, entry)
+                if not os.path.isdir(cand_root):
+                    continue
+                cand = os.path.abspath(os.path.join(cand_root, rel))
+                if cand == target or not os.path.isfile(cand):
+                    continue
+                try:
+                    mt = os.path.getmtime(cand)
+                except OSError:
+                    mt = 0.0
+                siblings.append((mt, cand))
+        except OSError:
+            pass
+    siblings.sort(key=lambda x: (x[0], x[1]))
+    out = [p for _, p in siblings]
+    if os.path.isfile(target):
+        out.append(target)
+    return out
+
+
+def load_resumed_predictions(
+    journal_path: str,
+    *,
+    key_field: str | Any = "id",
+    work_dir: str | None = None,
+    sibling_glob: str = "xk_work-*",
+    backfill: bool = False,
+) -> tuple[dict[Any, dict[str, Any]], dict[str, Any]]:
+    """Load completed prediction records from `journal_path` and any shared-NAS sibling `xk_work-*` journals.
+
+    Corrupt or truncated trailing JSONL lines are skipped safely. When `backfill=True`, entries
+    recovered solely from sibling journals are atomically appended to `journal_path` so local
+    downstream consumers see a complete unified journal.
+    """
+    target = os.path.abspath(os.path.expanduser(str(journal_path)))
+    files = discover_sibling_journals(target, work_dir=work_dir, sibling_glob=sibling_glob)
+    get_key = key_field if callable(key_field) else (lambda rec: rec.get(key_field))
+
+    merged: dict[Any, dict[str, Any]] = {}
+    local_keys: set[Any] = set()
+    sibling_files: list[str] = []
+    from_siblings = 0
+    bad_lines = 0
+
+    for fp in files:
+        is_local = os.path.abspath(fp) == target
+        if not is_local:
+            sibling_files.append(fp)
+        try:
+            with open(fp, encoding="utf-8", errors="replace") as fh:
+                for raw in fh:
+                    s = raw.strip()
+                    if not s:
+                        continue
+                    try:
+                        rec = json.loads(s)
+                    except ValueError:
+                        bad_lines += 1
+                        continue
+                    if not isinstance(rec, dict):
+                        continue
+                    k = get_key(rec)
+                    if k is None:
+                        continue
+                    if is_local:
+                        local_keys.add(k)
+                        merged[k] = rec
+                    else:
+                        if k not in merged:
+                            from_siblings += 1
+                        merged[k] = rec
+        except OSError:
+            continue
+
+    backfilled = 0
+    if backfill and sibling_files:
+        to_write = [rec for k, rec in merged.items() if k not in local_keys]
+        if to_write:
+            os.makedirs(os.path.dirname(target) or ".", exist_ok=True)
+            with open(target, "a", encoding="utf-8") as fh:
+                for rec in to_write:
+                    fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                fh.flush()
+                os.fsync(fh.fileno())
+            backfilled = len(to_write)
+
+    stats = {
+        "target": target,
+        "scanned_files": files,
+        "sibling_files": sibling_files,
+        "merged_from_siblings": from_siblings,
+        "backfilled": backfilled,
+        "bad_lines": bad_lines,
+        "total_loaded": len(merged),
+    }
+    return merged, stats
+
+
+def append_prediction_journal(journal_path: str, record: dict[str, Any], *, fsync: bool = True) -> None:
+    """Append one JSONL prediction record with flush (+ optional fsync) for crash-safe streaming."""
+    target = os.path.abspath(os.path.expanduser(str(journal_path)))
+    os.makedirs(os.path.dirname(target) or ".", exist_ok=True)
+    with open(target, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+        fh.flush()
+        if fsync:
+            os.fsync(fh.fileno())
+
+
+stream_predictions_resume = load_resumed_predictions

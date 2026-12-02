@@ -85,7 +85,48 @@ class PortableHub:
         self.q.put((self.on_relay, (job,), {}, threading.Event()))
 
     def line_home(self, line):
-        return (self.cfg.get('line_home') or {}).get(line)
+        lh = self.cfg.get('line_home') or {}
+        if not line:
+            return self.cfg.get('default_line_home') or lh.get('*')
+        if line in lh:
+            return lh[line]
+        if '-' in line:
+            pfx = line.split('-', 1)[0]
+            if pfx in lh:
+                return lh[pfx]
+        return self.cfg.get('default_line_home') or lh.get('*')
+
+    def output_paths_on(self, pool, rels):
+        base = ''
+        if pool and getattr(self, 'relay', None):
+            try:
+                base = self.relay.base(pool, 'work') or ''
+            except Exception:  # noqa: BLE001
+                base = ''
+        clean = [r for r in (rels or ()) if r]
+        paths = [os.path.join(base, r) for r in clean] if base else list(clean)
+        return base, paths
+
+    def output_locations(self, t):
+        """Return resolved landing pool, work_dir, concrete output paths and drive_archive info for xctl show."""
+        hdr = t.hdr or {}
+        sy = hdr.get('sync') or {}
+        art = self.artifacts.get('work:' + t.id)
+        rels = list((art.rels if art else None) or self.task_outputs(t) or [])
+        done_host = getattr(self, 'done_host', {}).get(t.id)
+        pool = sy.get('pool') or (self.out_pool(done_host) if done_host else None) or self.task_home(t)
+        wdir = sy.get('work_dir') or ''
+        paths = list(sy.get('paths') or [])
+        if not paths and rels:
+            wdir2, paths = self.output_paths_on(pool, rels)
+            wdir = wdir or wdir2
+        out = dict(state=sy.get('state') or ('none' if hdr.get('outputs_none') else ('done' if t.state == 'done' else t.state)),
+                   pool=pool, host=done_host, work_dir=wdir, paths=paths)
+        if hdr.get('drive_archive'):
+            out['drive_archive'] = hdr['drive_archive']
+        if hdr.get('partial_sync'):
+            out['partial_sync'] = hdr['partial_sync']
+        return out
 
     def task_home(self, t):
         """11-21（vision）：作业头 # home=<池> 按作业覆盖 line_home（大扫描产出回 gpu-node-c、不回 vol）。
@@ -118,6 +159,8 @@ class PortableHub:
 
     # -------------------------------------------------------------- 产物与输入
     def task_outputs(self, t):
+        if (t.hdr or {}).get('outputs_none'):
+            return []
         k = (t.id, len(t.script or ''))
         if k not in self._outs:
             decl = (t.hdr or {}).get('outputs')
@@ -578,7 +621,9 @@ class PortableHub:
                          sha=(res.get('sha') or '')[:16], skipped=res.get('skipped', False), secs=round(res.get('secs') or 0, 1),
                          route=res.get('route') or 'hub', fallback=(job.get('direct_fallback') or '')[:160])
                 if t is not None and job.get('purpose') == 'sync':
-                    t.hdr['sync'] = dict(state='synced', pool=dst, src=job['src'], sha=res.get('sha'), ts=round(now))
+                    wdir, opaths = self.output_paths_on(dst, (art.rels if art else None) or self.task_outputs(t))
+                    t.hdr['sync'] = dict(state='synced', pool=dst, src=job['src'], sha=res.get('sha'), ts=round(now),
+                                         **({'work_dir': wdir} if wdir else {}), **({'paths': opaths} if opaths else {}))
                     self.db.put_task(t)
                 elif t is not None and job.get('purpose') == 'partial_sync':
                     t.hdr['partial_sync'] = dict(state='salvaged', pool=dst, src=job['src'], sha=res.get('sha'), ts=round(now))
@@ -666,7 +711,9 @@ class PortableHub:
         self.queue_drive_archive(t, art, pool, now)
         home = self.task_home(t)
         if not home or home == pool:
-            t.hdr['sync'] = dict(state='home', pool=pool, sha=art.sha256, ts=round(now))
+            wdir, opaths = self.output_paths_on(pool, art.rels or self.task_outputs(t))
+            t.hdr['sync'] = dict(state='home', pool=pool, sha=art.sha256, ts=round(now),
+                                 **({'work_dir': wdir} if wdir else {}), **({'paths': opaths} if opaths else {}))
             self.db.put_task(t)
             return
         no_priv = bool(hasattr(self, 'no_privacy_rules') and self.no_privacy_rules())

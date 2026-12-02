@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import contextlib
 import math
+import os
 from typing import Any, Callable, Sequence
 
 
@@ -363,3 +364,135 @@ def verify_numerical_equiv(
         "max_rel": round(max_rel, 10),
         "failed_case": failed_case,
     }
+
+
+def recommend_backward_chunk(
+    batch_size: int,
+    seq_len: int,
+    channels: int = 64,
+    n_models: int = 1,
+    *,
+    vram_budget_gib: float | None = None,
+    activation_layers: int = 20,
+    bytes_per_elem: int = 4,
+    safety_margin: float = 0.60,
+    max_chunk: int = 8,
+) -> dict[str, Any]:
+    """Recommend chunk size for fused multi-model `.backward()` so stacked activations fit VRAM budget.
+
+    Prevents multi-arm OOMs caused by simultaneously holding `backward_chunk` full fp32 activation
+    graphs on long sequences: each chunk frees its autograd graph before the next chunk runs while
+    all models still share a single `foreach=True` optimizer step.
+    """
+    if vram_budget_gib is None:
+        raw = os.environ.get("XP_GPU_GIB") or os.environ.get("XP_ALLOC_GIB")
+        try:
+            vram_budget_gib = float(raw) if raw else 16.0
+        except ValueError:
+            vram_budget_gib = 16.0
+    budget = max(1.0, float(vram_budget_gib))
+    per_model_gib = (
+        max(1, int(batch_size))
+        * max(1, int(seq_len))
+        * max(1, int(channels))
+        * max(1, int(activation_layers))
+        * max(1, int(bytes_per_elem))
+    ) / float(1024 ** 3)
+    usable = max(0.5, budget * max(0.1, min(0.9, float(safety_margin))))
+    raw_chunk = int(usable // max(per_model_gib, 1e-6))
+    cap = min(max(1, int(n_models)), max(1, int(max_chunk)))
+    chunk = max(1, min(cap, raw_chunk))
+    return {
+        "backward_chunk": chunk,
+        "est_per_model_gib": round(per_model_gib, 3),
+        "est_peak_act_gib": round(per_model_gib * chunk, 3),
+        "vram_budget_gib": round(budget, 2),
+    }
+
+
+def fused_multi_arm_step(
+    models: Sequence[Any],
+    forward_loss_fn: Callable[[int, Any], Any],
+    optimizer: Any,
+    *,
+    backward_chunk: int = 2,
+    max_grad_norm: float | None = 2.0,
+    autocast_dtype: str = "bf16",
+    probe_vram: bool = False,
+) -> dict[str, Any]:
+    """Run one fused training step over multiple independent models with chunked `.backward()` and one optimizer step.
+
+    `forward_loss_fn(model_idx, model)` must return a scalar loss tensor for model `model_idx`.
+    Only `backward_chunk` autograd graphs reside in memory at once, cutting activation VRAM linearly
+    while preserving single-call `foreach` AdamW throughput.
+    """
+    import torch  # type: ignore
+
+    n = len(models)
+    if n == 0:
+        return {"losses": [], "n_models": 0, "backward_chunk": 0}
+    chunk = max(1, int(backward_chunk))
+    dev_type = "cpu"
+    for m in models:
+        p = next(m.parameters(), None)
+        if p is not None:
+            dev_type = p.device.type
+            break
+    if probe_vram and dev_type == "cuda" and torch.cuda.is_available():
+        torch.cuda.reset_peak_memory_stats()
+
+    optimizer.zero_grad(set_to_none=True)
+    losses_out: list[float] = []
+    for g0 in range(0, n, chunk):
+        g1 = min(n, g0 + chunk)
+        chunk_losses = []
+        with autocast_ctx(device_type=dev_type, dtype=autocast_dtype, enabled=(dev_type == "cuda")):
+            for idx in range(g0, g1):
+                ls = forward_loss_fn(idx, models[idx])
+                if ls is not None and not torch.isnan(ls).any():
+                    chunk_losses.append(ls)
+                    losses_out.append(float(ls.detach().item()))
+                else:
+                    losses_out.append(float("nan"))
+        if chunk_losses:
+            torch.stack(chunk_losses).sum().backward()
+
+    if max_grad_norm is not None and max_grad_norm > 0:
+        for m in models:
+            torch.nn.utils.clip_grad_norm_(m.parameters(), float(max_grad_norm))
+    optimizer.step()
+
+    res: dict[str, Any] = {"losses": losses_out, "n_models": n, "backward_chunk": chunk}
+    if probe_vram:
+        if dev_type == "cuda" and torch.cuda.is_available():
+            alloc = torch.cuda.max_memory_allocated() / float(1024 ** 3)
+            rsv = torch.cuda.max_memory_reserved() / float(1024 ** 3)
+            res["peak_alloc_gib"] = round(alloc, 3)
+            res["peak_reserved_gib"] = round(rsv, 3)
+            res["recommended_gpu_gib"] = round(max(alloc, rsv) * 1.2 + 0.5, 2)
+        else:
+            res["peak_alloc_gib"] = None
+            res["peak_reserved_gib"] = None
+            res["recommended_gpu_gib"] = None
+    return res
+
+
+def probe_fused_step_vram_gib(
+    models: Sequence[Any],
+    forward_loss_fn: Callable[[int, Any], Any],
+    optimizer: Any,
+    *,
+    backward_chunk: int = 2,
+    max_grad_norm: float | None = 2.0,
+    autocast_dtype: str = "bf16",
+) -> dict[str, Any]:
+    """Execute 1 real-shape fused step and return measured CUDA peak VRAM + recommended `--gpu-gib`."""
+    return fused_multi_arm_step(
+        models,
+        forward_loss_fn,
+        optimizer,
+        backward_chunk=backward_chunk,
+        max_grad_norm=max_grad_norm,
+        autocast_dtype=autocast_dtype,
+        probe_vram=True,
+    )

@@ -61,9 +61,15 @@ def written_paths(script):
     return out
 
 
+_OUTPUTS_NONE = frozenset({'none', 'null', 'nil', '-', 'n/a', 'na'})
+
+
 def outputs_of(script, declared=()):
-    """作业产物（相对 $XP_WORK）：# outputs= 优先；旧作业没写就从 --out*/--output-dir "$XP_WORK/…" 推断。"""
-    outs = [r for r in (norm(x) for x in declared or ()) if r]
+    """作业产物（相对 $XP_WORK）：# outputs= 优先；显式写 none/null/- 时返回空（不核验也不回传）；旧作业没写就从 --out*/--output-dir 推断。"""
+    raw = [str(x).strip() for x in (declared or ()) if str(x).strip()]
+    if raw and all(x.lower() in _OUTPUTS_NONE for x in raw):
+        return []
+    outs = [r for r in (norm(x) for x in raw if x.lower() not in _OUTPUTS_NONE) if r]
     if outs:
         return sorted(dict.fromkeys(outs))
     return sorted(dict.fromkeys(r for r in (norm(x) for x in OUT_ARG.findall(body(script))) if r))

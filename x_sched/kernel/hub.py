@@ -163,11 +163,13 @@ def script_data_mounts(text):
     return frozenset(_CA_DATA.findall(body))
 
 
+_CALIB_TOK = re.compile(r'((?:^|(?<=-))(?:p\d+r\d+|v\d+(?:\.\d+)?|r\d+)(?=-|$))|\d+', re.I)
+
+
 def calib_key(fam):
-    """校准用的粗族名：数字全部换成 #（11-19：family() 把 -s3-c1、-m3-f2-mcd 这类分得太细，每族只有 1–2 个样本，
-    永远凑不够 3 个，校准不生效；同一提交批次的作业显存基本一致）。"""
-    base, sep, k = (fam or '').partition(':pack')        # 11-20：打包作业的 :packK 后缀原样保留（K 不同显存不同）
-    return re.sub(r'\d+', '#', base) + sep + k
+    """Coarse calibration family key: normalizes numeric shard indices while preserving version/revision tokens (p3r3, v2, r3) and :packK."""
+    base, sep, k = (fam or '').partition(':pack')
+    return _CALIB_TOK.sub(lambda m: m.group(1) if m.group(1) else '#', base) + sep + k
 
 
 def fam_key(t):
@@ -2140,9 +2142,15 @@ class Hub(PortableHub):
         self.db.put_task(t)
         sib_bumped = 0
         if t.family:
+            src_csha = (t.hdr or {}).get('code_sha') or ''
+            src_gcom = (t.hdr or {}).get('git_commit') or ''
             for sib in self.tasks.values():
                 if (sib.id != t.id and sib.state == 'pending' and sib.family == t.family
                         and sib.line == t.line and 0 < sib.req.vram < new):
+                    sib_csha = (sib.hdr or {}).get('code_sha') or ''
+                    sib_gcom = (sib.hdr or {}).get('git_commit') or ''
+                    if (src_csha and sib_csha and src_csha != sib_csha) or (src_gcom and sib_gcom and src_gcom != sib_gcom):
+                        continue
                     sib_excl = set((sib.hdr or {}).get('excluded') or ())
                     sib_elig = [
                         float(x.vram) for x in self.slots.values()
@@ -2175,14 +2183,17 @@ class Hub(PortableHub):
             return
         t = self.tasks.get(a.task)
         a.finished_ts, a.rc, a.reason = now, rc, reason or ('' if rc == 0 else f'rc={rc}')
-        preempted = a.stopping and 'HOST_OOM' not in a.reason
+        is_host_oom = 'HOST_OOM' in (a.reason or '')
+        if is_host_oom:
+            a.receipt = dict(a.receipt or {}, failure_class='infra')
+        preempted = a.stopping and not is_host_oom
         a.state = 'preempted' if preempted else 'lost' if reason.startswith('lost') else 'done' if rc == 0 else 'failed'
         self.gp_stamp(a)
         self.db.put_attempt(a)
         self.log('exit', attempt=a.id, host=a.host, rc=rc, state=a.state, reason=a.reason)
         stage_fail = self.colab_stage_result(t, a, now)
         self.colab_auto_failed(t, a, now)
-        if a.state == 'failed' and not stage_fail and not self.oom_free(a) and not a.reason.startswith('GPU_OOM'):   # 显存不足由 gpu_oom_escalate 处理，不算族熔断
+        if a.state == 'failed' and not stage_fail and not is_host_oom and not a.reason.startswith('GPU_OOM'):
             self.family_breaker(t, a, now)
         elif a.state == 'done':
             self.family_autoresume(t, a, now)
@@ -2232,7 +2243,7 @@ class Hub(PortableHub):
             if a.state == 'failed' and a.reason.startswith('GPU_OOM') and self.gpu_oom_escalate(t, a, now):
                 return
             # 2026-11-23：全局硬熔断上限（持久化在 t.hdr['bad_attempts']，op_retry 清零），终结 lost / quick fail 不消耗 tries 导致的数百次风暴（绝不计入 preempted）
-            if a.state in ('failed', 'lost'):
+            if a.state in ('failed', 'lost') and not self.oom_free(a):
                 bad_n = int((t.hdr or {}).get('bad_attempts') or 0) + 1
                 t.hdr['bad_attempts'] = bad_n
                 cap = int(self.cfg.get('max_total_attempts', max(12, (t.max_retries + 1) * 4)))
@@ -3084,6 +3095,12 @@ class Hub(PortableHub):
             sy = (t.hdr or {}).get('sync')
             if sy:                                        # 11-20 产物回 home 状态（measuring/syncing/synced/home/sync_failed…）
                 tasks[t.id]['sync'] = sy.get('state')
+                if sy.get('pool'):
+                    tasks[t.id]['sync_pool'] = sy.get('pool')
+                if sy.get('work_dir'):
+                    tasks[t.id]['sync_work_dir'] = sy.get('work_dir')
+                if sy.get('paths'):
+                    tasks[t.id]['output_paths'] = list(sy.get('paths')[:4])
             if (t.hdr or {}).get('pin_auto_dropped'):     # 11-20 portable_rollout 解钉
                 tasks[t.id]['pin_auto_dropped'] = t.hdr['pin_auto_dropped'].get('pools')
             if (t.hdr or {}).get('pin_softened'):         # 11-23 智能解钉（软化为 prefer / fairness_group）
@@ -3367,7 +3384,10 @@ def make_handler(hub: Hub):
 
 def show(hub, name):
     t = hub.tasks[name]
-    return dict(task=to_doc(t), items=hub.items.get(name), attempts=[to_doc(a) for a in hub.attempts.values() if a.task == name])
+    out = dict(task=to_doc(t), items=hub.items.get(name), attempts=[to_doc(a) for a in hub.attempts.values() if a.task == name])
+    if hasattr(hub, 'output_locations'):
+        out['output_locations'] = hub.output_locations(t)
+    return out
 
 
 def why(hub, name, unpin=False):
@@ -3399,6 +3419,18 @@ def why(hub, name, unpin=False):
         out['waiting_for'] = {p: hub.view['tasks'][p]['state'] for p in waiting}
     if ht is not None and ht.hdr.get('sync_wait'):
         out['waiting_for_sync'] = {p: ((hub.tasks[p].hdr or {}).get('sync') or {}).get('state') for p in ht.hdr['sync_wait'] if p in hub.tasks}
+    if ht is not None:
+        v_src = []
+        if ht.hdr.get('gpu_oom_sibling_from'):
+            sf = ht.hdr['gpu_oom_sibling_from']
+            v_src.append(f"同族 OOM 联动抬升 {sf.get('old')}G→{sf.get('new')}G（来源作业 {sf.get('task')}）")
+        if ht.hdr.get('gpu_oom'):
+            last_o = ht.hdr['gpu_oom'][-1]
+            v_src.append(f"自身 GPU_OOM 自动升档 {last_o.get('old')}G→{last_o.get('new')}G（峰值 {last_o.get('peak')}G @ {last_o.get('slot')}）")
+        if t.get('calib') and t['calib'].get('vram') != t.get('gpu_gib'):
+            v_src.append(f"同族校准 {t.get('gpu_gib')}G→{t['calib'].get('vram')}G（calib_key={calib_key(fam_key(ht))}）")
+        if v_src:
+            out['vram_adjusted'] = '；'.join(v_src)
     if hub.snap is not None:
         out.update(solver.explain(hub.snap, name, time.time()))
         exc = (ht.hdr.get('excluded') or {}) if ht is not None else {}

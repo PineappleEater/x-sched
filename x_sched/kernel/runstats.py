@@ -42,13 +42,16 @@ TRANSFERS_LEDGER = os.path.join(XK, "transfers.jsonl")
 WINDOWS = dict(family_days=60.0, link_days=30.0, node_days=14.0)
 MIN_DUR_S = 30.0          # 短于此的 done 不进时长统计（冒烟/秒退）
 KEEP_EVENTS = ("relay_done", "relay_failed", "lost")
-CACHE_VERSION = 2          # 2：紧凑任务行加 fkey（精确族键）
+CACHE_VERSION = 3          # 3：calib_key 保留版本/修订段（p3r3/v2/r3），避免跨版本混桶
 
 
 # ---------------------------------------------------------------- 口径（与 hub.calib_key / fam_key 保持一致，见单测）
+_CALIB_TOK = re.compile(r'((?:^|(?<=-))(?:p\d+r\d+|v\d+(?:\.\d+)?|r\d+)(?=-|$))|\d+', re.I)
+
+
 def calib_key(fam: str) -> str:
     base, sep, k = (fam or "").partition(":pack")
-    return re.sub(r"\d+", "#", base) + sep + k
+    return _CALIB_TOK.sub(lambda m: m.group(1) if m.group(1) else "#", base) + sep + k
 
 
 def fam_key_of(task: dict) -> str:
