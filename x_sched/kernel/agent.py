@@ -137,10 +137,27 @@ def _read_json(path, default=None):
         return default
 
 
+def _safe_log(obj):
+    """Best-effort JSON stdout log; never crash the agent if stdout hits EDQUOT/ENOSPC."""
+    try:
+        print(json.dumps(obj, ensure_ascii=False), flush=True)
+    except OSError:
+        pass
+
+
 def _write_json(path, obj):
-    with open(path + '.tmp', 'w') as f:
-        json.dump(obj, f)
-    os.replace(path + '.tmp', path)
+    tmp = path + '.tmp'
+    try:
+        with open(tmp, 'w') as f:
+            json.dump(obj, f)
+        os.replace(tmp, path)
+    except OSError:
+        try:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def effective_available_gib():
@@ -377,13 +394,29 @@ class Agent:
     def path(self, *p):
         return os.path.join(self.root, *p)
 
+    def _persist_json(self, path, obj, label='state'):
+        """Never crash the agent on EDQUOT(122)/ENOSPC(28); keep state in memory and report disk_write_err in heartbeat."""
+        try:
+            _write_json(path, obj)
+            cur = getattr(self, '_disk_write_err', None)
+            if cur and (label == 'outbox' or cur.get('label') == label):
+                self._disk_write_err = None
+            return True
+        except OSError as e:
+            now = time.time()
+            self._disk_write_err = dict(ts=round(now, 1), label=label, errno=getattr(e, 'errno', None), err=str(e)[:180])
+            if now - getattr(self, '_disk_err_log_ts', 0.0) >= 60.0:
+                self._disk_err_log_ts = now
+                _safe_log(dict(event='disk_write_error', label=label, errno=getattr(e, 'errno', None), error=str(e)[:200]))
+            return False
+
     def save_job(self, j):
-        _write_json(self.path('running', j['attempt'] + '.json'), {k: v for k, v in j.items() if not k.startswith('_')})
+        self._persist_json(self.path('running', j['attempt'] + '.json'), {k: v for k, v in j.items() if not k.startswith('_')}, label='job')
 
     def emit(self, ev, **kw):
         with self.lock:
             self.outbox.append(dict(kw, ev=ev, eid=uuid.uuid4().hex, ts=time.time()))
-            _write_json(self.path('outbox.json'), self.outbox)
+            self._persist_json(self.path('outbox.json'), self.outbox, label='outbox')
         self.wake.set()          # 实时上报：monitor 立刻把 outbox 推给 hub
 
     def adopt(self):
@@ -502,7 +535,7 @@ class Agent:
         changed = set(seen) != set(self._seen or {})
         self._seen = seen
         if changed:
-            _write_json(self.path('memory', 'gpu_pids_seen.json'), seen)
+            self._persist_json(self.path('memory', 'gpu_pids_seen.json'), seen, label='pid_seen')
 
     def _share_util_mean(self, idx, cur_util, now=None):
         """Evaluate shared-slot share_util_pct over a 60s sliding mean window so brief spikes on
@@ -1311,7 +1344,8 @@ class Agent:
                     release_idle_s=c.get('release_idle_s', 600), mem=getattr(self, 'memrow', None), shared_pools=c.get('shared_pools', []),
                     cpu_phys=(getattr(self, 'cpu_view', (None, None))[1] or os.cpu_count() or 0),
                     load1m=getattr(self, 'host_load1m', None),
-                    d_zombies=getattr(self, 'd_zombies', None) or [])
+                    d_zombies=getattr(self, 'd_zombies', None) or [],
+                    disk_write_err=getattr(self, '_disk_write_err', None))
 
     def cpu_cap(self):
         """CPU 记账上限。用户 11-18 02:2x：“CPU 应该都能提到满……CPU 100% 占用也没任何问题”。
@@ -1352,7 +1386,7 @@ class Agent:
                 self.policy_ov = resp['policy_overrides']
             sent = {e['eid'] for e in events}
             self.outbox = [e for e in self.outbox if e['eid'] not in sent]
-            _write_json(self.path('outbox.json'), self.outbox)
+            self._persist_json(self.path('outbox.json'), self.outbox, label='outbox')
             self.acks -= set(acks)
             for cmd in resp.get('cmds', []):
                 if cmd['id'] not in self.handled:
@@ -1360,10 +1394,14 @@ class Agent:
                     try:
                         self.handle(cmd)
                     except Exception as e:  # noqa: BLE001
-                        print(json.dumps(dict(event='cmd_error', cmd=cmd.get('cmd'), error=repr(e)[:300])), flush=True)
+                        _safe_log(dict(event='cmd_error', cmd=cmd.get('cmd'), error=repr(e)[:300]))
                 self.acks.add(cmd['id'])
         if resp.get('agent_sha') and resp['agent_sha'] != self.sha and self.cfg.get('auto_update', True):
-            self.self_update(resp['agent_sha'])
+            try:
+                self.self_update(resp['agent_sha'])
+            except OSError as e:
+                self._disk_write_err = dict(ts=round(time.time(), 1), label='self_update', errno=getattr(e, 'errno', None), err=str(e)[:180])
+                _safe_log(dict(event='self_update_error', errno=getattr(e, 'errno', None), error=str(e)[:200]))
         return True
 
     def handle(self, c):
@@ -2468,7 +2506,12 @@ class Agent:
         # 原上限 300 s 让 11-18 13:47 隧道恢复后 4v/gpu-node-b 又多失联约 5 分钟。
         lo = backoff = self.cfg.get('retry_min_s', 5)
         while True:
-            if self.sync(self.cfg.get('poll_wait_s', 25)):
+            try:
+                ok = self.sync(self.cfg.get('poll_wait_s', 25))
+            except Exception as e:  # noqa: BLE001 — never crash main loop on transient OS/quota error
+                ok = False
+                _safe_log(dict(event='sync_error', error=repr(e)[:240]))
+            if ok:
                 backoff = lo
             else:
                 time.sleep(backoff)

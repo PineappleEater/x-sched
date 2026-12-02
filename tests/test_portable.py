@@ -541,6 +541,34 @@ class VerifyOutputsGuards(Base):
         env1 = ag.job_environment(dict(name='rl-eval-s0-r1', task='rl-eval-s0-r1', gpu='0', gpu_gib=4.0, cpu=2, line='rl'))
         self.assertEqual(env1['XP_JOB_BASE'], 'rl-eval-s0')
 
+    def test_agent_survives_edquot_on_outbox_and_state_writes(self):
+        import errno
+        from unittest import mock
+        import agent as A
+        ag = A.Agent.__new__(A.Agent)
+        ag.host, ag.root, ag.work = 'n0', self.td, self.td
+        for d in ('running', 'memory'):
+            os.makedirs(os.path.join(self.td, d), exist_ok=True)
+        ag.cfg = dict(pool='pool:n0', cpu=8, ram_gib=32, auto_update=False)
+        ag.lock, ag.wake = threading.RLock(), threading.Event()
+        ag.jobs, ag.waiting, ag.outbox, ag.acks, ag.handled = {}, {}, [], set(), set()
+        ag.caps, ag.gpus, ag.seq, ag.sha, ag._seen = [], {}, 0, 'abc123', {}
+        ag.connected = True
+        ag.paused = lambda: False
+        ag.cards = lambda: []
+        ag.cpu_cap = lambda: 8.0
+        ag.client = mock.Mock()
+        ag.client.call.return_value = dict(cmds=[])
+
+        with mock.patch.object(A, '_write_json', side_effect=OSError(errno.EDQUOT, 'Disk quota exceeded')):
+            ag.emit('exit', attempt='j~1', rc=0, reason='')
+            ag.save_job(dict(attempt='j~1', name='j'))
+            self.assertEqual((ag.heartbeat().get('disk_write_err') or {}).get('errno'), errno.EDQUOT)
+            self.assertTrue(ag.sync(0))
+            self.assertEqual(ag.outbox, [])
+        self.assertTrue(ag.sync(0))
+        self.assertIsNone(ag.heartbeat().get('disk_write_err'))
+
 
 if __name__ == '__main__':
     unittest.main()
