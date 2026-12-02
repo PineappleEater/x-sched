@@ -224,6 +224,13 @@ class Hub(PortableHub):
         pools = {h: [v] if isinstance(v, str) else list(v) for h, v in cfg.get('pools_of_host', {}).items()}
         self.pool_of = {h: v[0] for h, v in pools.items()}            # 本机池（工作区）
         self.pools_of = pools                                          # 本机池 + 共享池（如 gpu-cluster 的 pool:gpu-node-c）
+        from schema import norm_pools
+        for t in self.tasks.values():                                  # 12-02（SF-1156-b3e1）：重启时自愈历史未带 pool: 前缀的待跑作业
+            if t.pools and t.state not in TERMINAL:
+                fixed_p = norm_pools(t.pools, self.pool_of)
+                if fixed_p and fixed_p != list(t.pools):
+                    t.pools = fixed_p
+                    self.db.put_task(t)
         self.v3_states, self.v3_polled, self.cool, self.host_missing_files = {}, 0.0, {}, {}
         self.done_host, self.v3_hosts = {}, {}
         for a in sorted(self.attempts.values(), key=lambda a: a.finished_ts or 0):
@@ -446,6 +453,22 @@ class Hub(PortableHub):
             except (ValueError, TypeError) as e:
                 rejected[name] = [str(e)]
                 continue
+            has_static_pools = bool(self.cfg.get('pools_of_host') or self.cfg.get('pools'))
+            if has_static_pools and t.pools:
+                known_p = self.known_pools()
+                bad_p = [p for p in t.pools if p not in known_p]
+                if bad_p:
+                    import difflib
+                    hints = []
+                    for bp in bad_p:
+                        cl = difflib.get_close_matches(bp, sorted(known_p), n=1, cutoff=0.5)
+                        if cl:
+                            hints.append(f'{bp} -> 是否想写 {cl[0]}？')
+                    hint_s = f'（{"; ".join(hints)}）' if hints else ''
+                    why_p = [f'UNKNOWN_POOL: 未知池 {bad_p}{hint_s}；已知池：{sorted(known_p)}']
+                    rejected[name] = why_p
+                    self.log('rejected', task=name, why=why_p)
+                    continue
             bad = self.pin_gate(t, h)
             if bad:
                 rejected[name] = bad
@@ -685,10 +708,12 @@ class Hub(PortableHub):
                     raise ValueError(f'{k} must be in (0, 2000] GiB')
                 t.req = dataclasses.replace(t.req, **{k: v})
             elif k in ('pools_add', 'pools_set'):        # 11-19 migrate：作业名不变改可去的池（--after 链不断）
-                want = sorted({x if x.startswith('pool:') else self.pool_of.get(x, 'pool:' + x) for x in v})
-                bad = [x for x in want if x not in set(self.pool_of.values())]
+                from schema import norm_pools
+                want = norm_pools(v, self.pool_of)
+                known_u = self.known_pools() | set(self.pool_of.values())
+                bad = [x for x in want if x not in known_u]
                 if bad:
-                    raise ValueError(f'unknown pool(s): {bad}')
+                    raise ValueError(f'unknown pool(s): {bad}; known: {sorted(known_u)}')
                 if k == 'pools_set':
                     t.pools = want
                     t.hdr.pop('excluded', None)

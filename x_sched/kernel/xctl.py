@@ -382,7 +382,11 @@ def spec_from_args(a, filler=False):
     for k in ('needs', 'machines', 'after', 'pools', 'requires_cap', 'outputs', 'code', 'needs_files'):
         v = getattr(a, k, None)
         if v is not None:
-            h[k] = [x for x in v.split(',') if x]
+            vals = [x.strip() for x in v.split(',') if x.strip()]
+            if k == 'pools':
+                from schema import norm_pools
+                vals = norm_pools(vals)
+            h[k] = vals
     if a.resumable:
         h['resumable'] = '1'
     if a.anywhere:
@@ -462,9 +466,13 @@ def plan_specs(path):
         h = {k: j[k] for k in ('gpu_gib', 'cpu', 'priority', 'est_h', 'host_mem_gib', 'card', 'line', 'why', 'pin_reason') if j.get(k) is not None}
         h.setdefault('line', plan.get('line'))
         h.setdefault('card', plan.get('card'))
-        for k in ('after', 'needs', 'machines'):
+        for k in ('after', 'needs', 'machines', 'pools'):
             if j.get(k):
-                h[k] = j[k] if isinstance(j[k], list) else [x for x in str(j[k]).split(',') if x]
+                vals = j[k] if isinstance(j[k], list) else [x.strip() for x in str(j[k]).split(',') if x.strip()]
+                if k == 'pools':
+                    from schema import norm_pools
+                    vals = norm_pools(vals)
+                h[k] = vals
         for k in ('resumable', 'exclusive_gpu'):
             if j.get(k):
                 h[k] = '1'
@@ -507,7 +515,10 @@ def v3_plan_specs(path):
         h = {k: j[k] for k in V3_HEADER if j.get(k) not in (None, '', [])}
         for k in ('after', 'needs', 'needs_files', 'checkpoint_files', 'machines', 'pools', 'requires_cap', 'outputs'):
             if isinstance(h.get(k), str):
-                h[k] = [x for x in h[k].split(',') if x]
+                h[k] = [x.strip() for x in h[k].split(',') if x.strip()]
+        if h.get('pools'):
+            from schema import norm_pools
+            h['pools'] = norm_pools(h['pools'])
         for k in ('resumable', 'exclusive_gpu', 'anywhere'):
             if j.get(k) in (True, 1, '1', 'true'):
                 h[k] = '1'
@@ -925,7 +936,7 @@ def main(argv=None):
         out = {}
         for n in a.names:
             try:
-                out[n] = post('/v1/update', dict(task=n, fields={k: [x for x in a.to.split(',') if x]})).get('pools')
+                out[n] = post('/v1/update', dict(task=n, fields={k: [x.strip() for x in a.to.split(',') if x.strip()]})).get('pools')
             except Exception as e:                 # noqa: BLE001  逐个报错，不中断整批
                 out[n] = f'error: {e}'
         return j(out)

@@ -266,10 +266,12 @@ def header(text: str) -> dict:
         k = k.strip()
         if not eq or k not in h:
             continue
-        v = v.strip() if k in _TEXT else (v.strip().split() or [''])[0]
+        raw_v = re.sub(r',\s+', ',', v.strip()) if k in _LISTS else v.strip()
+        v = raw_v if k in _TEXT else (raw_v.split() or [''])[0]
         try:
             if k in _LISTS:
-                h[k] = [x for x in v.split(',') if x]
+                items = [x.strip() for x in v.split(',') if x.strip()]
+                h[k] = norm_pools(items) if k == 'pools' else items
             elif k in _FLOATS:
                 h[k] = float(v)
             elif k in _INTS:
@@ -284,9 +286,42 @@ def header(text: str) -> dict:
 GPU_CPU_MIN = 4.0      # 11-19 用户钉死：每个 GPU 作业最少记 4 核（agent 启动时平时给 8 核）
 
 
+def norm_pool_token(tok: str, pools_of_host=None) -> str:
+    """SF-20261202-1156-b3e1：统一规范化池名/主机别名为 'pool:<id>'（对齐 compute_eta.py 与 migrate）。"""
+    s = str(tok or '').strip()
+    if not s:
+        return ''
+    if s.startswith('pool:'):
+        rest = s[5:].strip()
+        if not rest:
+            return ''
+        if pools_of_host and rest in pools_of_host:
+            mapped = pools_of_host[rest]
+            return mapped[0] if isinstance(mapped, (list, tuple)) else str(mapped)
+        return 'pool:' + rest
+    if pools_of_host and s in pools_of_host:
+        mapped = pools_of_host[s]
+        return mapped[0] if isinstance(mapped, (list, tuple)) else str(mapped)
+    return 'pool:' + s
+
+
+def norm_pools(items, pools_of_host=None) -> list[str]:
+    out = []
+    if isinstance(items, str):
+        seq = items.split(',')
+    else:
+        seq = items or ()
+    for raw in seq:
+        for part in (raw.split(',') if isinstance(raw, str) else [raw]):
+            p = norm_pool_token(part, pools_of_host)
+            if p and p not in out:
+                out.append(p)
+    return sorted(out)
+
+
 def task_from_header(name: str, script: str, h: dict, now: float, pools_of_host=None) -> Task:
-    """v3 脚本头 → Task。machines= 旧硬钉换算成存储池（pools_of_host: host -> pool）。"""
-    pools, prefer = list(h['pools']) or None, []
+    """v3 脚本头 → Task。machines= 旧硬钉换算成存储池（pools_of_host: host -> pool）；pools= 自动补全 pool: 前缀。"""
+    pools, prefer = norm_pools(h.get('pools'), pools_of_host) or None, []
     mach = sorted({(pools_of_host or {}).get(m, m) for m in h['machines']})
     # 2026-11-18 调度负责人：与 v3 一致，--machines（及导入作业的 v3 可去机器）是硬白名单——各线脚本依赖该机本地数据；
     # 只有显式 --anywhere 才降为软偏好。（上线首小时按软偏好导入，数百作业被派到缺数据的机器 rc=2。）
