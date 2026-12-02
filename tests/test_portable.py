@@ -496,5 +496,51 @@ class Gate(Base):
         xctl.pin_check([dict(name='z', script='#!/bin/bash\n# env=vol-venv-vision\n# outputs=a\ntrue\n', header={})])
 
 
+class VerifyOutputsGuards(Base):
+    def test_stale_leftovers_rejected_alerted_and_retryable(self):
+        script = '#!/bin/bash\n# line=rl\n# outputs=ng/runs/rl-eval-s0\necho "$XP_JOB"\n'
+        t = self.submit('rl-eval-s0-r1', script)
+        Bw = self.dirs['pool:b']['work']
+        stale_file = os.path.join(Bw, 'ng/runs/rl-eval-s0/engine.json')
+        write(stale_file, '{"old":true}')
+        old_ts = self.now - 600
+        os.utime(stale_file, (old_ts, old_ts))
+
+        alerts = []
+        self.hub.alert_line = lambda line, msg, where='', dedup='': alerts.append((line, msg, where, dedup))
+        self.finish_on(t, 'b')
+
+        self.assertEqual(t.hdr['sync']['state'], 'outputs_missing', t.hdr['sync'])
+        self.assertEqual(t.hdr['sync']['reason'], 'outputs_stale_only', t.hdr['sync'])
+        self.assertEqual(t.hdr['sync']['stale'], ['ng/runs/rl-eval-s0'])
+        self.assertNotIn('work:rl-eval-s0-r1', self.hub.artifacts)
+        self.assertEqual(len(alerts), 1)
+        self.assertEqual(alerts[0][0], 'rl')
+        self.assertIn('rl-eval-s0-r1', alerts[0][1])
+
+        res = self.hub.op_retry('rl-eval-s0-r1', self.now + 10)
+        self.assertEqual(res['state'], 'pending')
+        self.assertNotIn('sync', t.hdr)
+
+    def test_submit_lint_and_xp_job_base(self):
+        s_bad = '#!/bin/bash\n# line=rl\n# outputs=ng/runs/rl-eval-s0\nmkdir -p "$XP_WORK/ng/runs/$XP_JOB"\n'
+        r1 = self.hub.op_submit([dict(name='rl-eval-s0-r1', script=s_bad, header={})], self.now)
+        self.assertIn('LINT_OUTPUTS_JOB_MISMATCH', (r1.get('warnings') or {}).get('rl-eval-s0-r1', ''))
+
+        s_ok = '#!/bin/bash\n# line=rl\n# outputs=ng/runs/rl-eval-s0\nmkdir -p "$XP_WORK/ng/runs/$XP_JOB_BASE"\n'
+        r2 = self.hub.op_submit([dict(name='rl-eval-s0-r2', script=s_ok, header={})], self.now)
+        self.assertNotIn('LINT_OUTPUTS_JOB_MISMATCH', (r2.get('warnings') or {}).get('rl-eval-s0-r2', ''))
+
+        import agent as A
+        ag = A.Agent.__new__(A.Agent)
+        ag.host, ag.work, ag.gpus = 'b', self.dirs['pool:b']['work'], {'0': {'total_gib': 24.0, 'tier': '24g'}}
+        ag.cfg = dict(job_machine='b', gpu_total_gib=24.0, exec_wrapper='echo')
+        ag.cpu_grant = lambda c: 2
+        ag.vram_grant = lambda c: 4.0
+        ag.path = lambda *p: os.path.join(self.td, *p)
+        env1 = ag.job_environment(dict(name='rl-eval-s0-r1', task='rl-eval-s0-r1', gpu='0', gpu_gib=4.0, cpu=2, line='rl'))
+        self.assertEqual(env1['XP_JOB_BASE'], 'rl-eval-s0')
+
+
 if __name__ == '__main__':
     unittest.main()

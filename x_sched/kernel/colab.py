@@ -979,7 +979,7 @@ def run(script, be=None, poll_s=15):
             return g
     be = _Locked()
     env = {k: os.environ[k] for k in ('XP_GPU_GIB', 'XP_ALLOC_GIB', 'XP_CPU', 'OMP_NUM_THREADS', 'MKL_NUM_THREADS', 'TORCH_NUM_THREADS', 'XK_TASK', 'XK_ATTEMPT',
-                                       'XP_JOB', 'XP_MACHINE') if k in os.environ}
+                                       'XP_JOB', 'XP_JOB_BASE', 'XP_MACHINE') if k in os.environ}
     env['XP_GPU_FRACTION'] = f"{min(0.95, float(os.environ.get('XP_GPU_GIB') or 0) / SLOTS[idx][1]):.4f}"
     est_h = max(0.25, float(os.environ.get('XK_EST_S') or h['est_s'] or h['est_h'] * 3600 or 3600) / 3600)
     stop = {'v': False}

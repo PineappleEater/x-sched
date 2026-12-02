@@ -88,20 +88,42 @@ def inputs_of(script, outputs, code=()):
 
 # ------------------------------------------------------------------ 远端命令（bash -s 从 stdin 读，避免多层转义）
 def manifest_script(items):
-    """items: [(key, base, [rel…]) or (key, base, [rel…], allow_partial)]。"""
+    """items: [(key, base, [rel…]) | (key, base, [rel…], allow_partial) | (key, base, [rel…], allow_partial, min_mtime)]。
+    rc=0 ok, 3=missing, 4=base missing, 6=stale leftovers only (no file newer than min_mtime)."""
+    import time as _time
     out = ['set -u', 'export LC_ALL=C']
     for row in items:
         key, base, rels = row[0], row[1], row[2]
         allow_partial = bool(row[3]) if len(row) > 3 else False
+        min_mtime = int(row[4]) if len(row) > 4 and row[4] else 0
         pats = ' '.join(rels)
         miss_cond = '[ -z "$L" ]' if allow_partial else '[ -n "$MISS" ] || [ -z "$L" ]'
+        stale_check = ''
+        if min_mtime > 0:
+            t_stamp = _time.strftime('%Y%m%d%H%M.%S', _time.gmtime(max(1, min_mtime - 1)))
+            stale_cond = '[ -z "$FRESH" ]' if allow_partial else '[ -n "$STALE" ]'
+            narrow_l = 'L="$FRESH"' if allow_partial else ':'
+            tr_pipe = "tr ' ' '|'"
+            stale_check = (
+                f'TREF=$(mktemp /tmp/xk-mref.XXXXXX 2>/dev/null || mktemp -t xk-mref); '
+                f'TZ=UTC0 touch -t {t_stamp} "$TREF" 2>/dev/null || {{ rm -f "$TREF"; TREF=""; }};\n'
+                f'if [ -n "$TREF" ]; then\n'
+                f'  FRESH=""; STALE=""\n'
+                f'  for r in $L; do\n'
+                f'    if [ -n "$(find -L "$r" $F -newer "$TREF" -print 2>/dev/null | head -n 1)" ]; then FRESH="$FRESH $r"; else STALE="$STALE $r"; fi\n'
+                f'  done\n'
+                f'  rm -f "$TREF"\n'
+                f'  if {stale_cond}; then echo "ITEM {key} 6 - 0 0 $(echo $STALE | {tr_pipe})"; exit 0; fi\n'
+                f'  {narrow_l}\n'
+                f'fi\n'
+            )
         out.append(f"""(
 cd {shlex.quote(base)} 2>/dev/null || {{ echo "ITEM {key} 4 - 0 0 -"; exit 0; }}
 L=""; MISS=""
 for r in {pats}; do if [ -e "$r" ]; then case " $L " in *" $r "*) ;; *) L="$L $r";; esac; else MISS="$MISS $r"; fi; done
 if {miss_cond}; then echo "ITEM {key} 3 - 0 0 $(echo $MISS | tr ' ' '|')"; exit 0; fi
 set -f; F="-type f -not -path */__pycache__/* -not -name *.pyc"
-S=$(find -L $L $F -print0 | sort -z | xargs -0 -r sha256sum | sha256sum | cut -c1-64)
+{stale_check}S=$(find -L $L $F -print0 | sort -z | xargs -0 -r sha256sum | sha256sum | cut -c1-64)
 B=$(find -L $L $F -print0 | xargs -0 cat | wc -c | tr -d ' ')
 N=$(find -L $L $F | wc -l | tr -d ' ')
 echo "ITEM {key} 0 $S $B $N $(echo $L | tr ' ' '|')"
@@ -1056,7 +1078,9 @@ class Relay:
         """items: [(key, root, rels[, allow_partial])] → {key: {rc, sha, bytes, files, rels}}；ssh 一次测完。"""
         alias = (self.pools.get(pool) or {}).get('ssh')
         script = manifest_script([
-            (r[0], self.base(pool, r[1]) or '/nonexistent', r[2], bool(r[3]) if len(r) > 3 else False)
+            (r[0], self.base(pool, r[1]) or '/nonexistent', r[2],
+             bool(r[3]) if len(r) > 3 else False,
+             int(r[4]) if len(r) > 4 and r[4] else 0)
             for r in items
         ])
         rc, out, err = self.runner.run(self.runner.argv(alias), input=script, timeout=timeout)
@@ -1067,11 +1091,15 @@ class Relay:
 
     def do_measure(self, job):
         items = list(job['items'].values())
-        res = self.measure(job['pool'], [(str(i), it.get('root', 'work'), it['rels'], bool(it.get('allow_partial'))) for i, it in enumerate(items)])
+        res = self.measure(job['pool'], [
+            (str(i), it.get('root', 'work'), it['rels'], bool(it.get('allow_partial')), int(it.get('min_mtime') or 0))
+            for i, it in enumerate(items)
+        ])
         out = {}
         for i, it in enumerate(items):
             r = res.get(str(i)) or dict(rc=5, sha='', bytes=0, files=0, rels=[])
-            out[it['aid']] = dict(r, ok=r['rc'] == 0)
+            extra = dict(stale=list(r.get('rels') or [])) if r['rc'] == 6 else {}
+            out[it['aid']] = dict(r, ok=r['rc'] == 0, **extra)
         return dict(ok=True, items=out)
 
     # -------------------------------------------------------------- 搬运 work / work-static / 小数据集

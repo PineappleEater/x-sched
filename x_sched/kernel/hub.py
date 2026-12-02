@@ -527,6 +527,27 @@ class Hub(PortableHub):
                             f"while downstream has no # needs= / pools / portable"
                         )
                         break
+            outs_decl = (t.hdr or {}).get('outputs') or ()
+            if outs_decl:
+                base_id = re.sub(r'-r\d+$', '', t.id)
+                uses_xp_job = bool(re.search(r'\$\{?XP_JOB\}?(?![A-Za-z0-9_])', sc))
+                uses_xp_base = bool(re.search(r'\$\{?XP_JOB_BASE\}?(?![A-Za-z0-9_])', sc))
+                if base_id != t.id:
+                    stale_refs = [p for p in outs_decl if base_id in p and t.id not in p]
+                    if stale_refs and uses_xp_job and not uses_xp_base:
+                        tw.append(
+                            f"LINT_OUTPUTS_JOB_MISMATCH: resubmitted task {t.id} uses $XP_JOB while # outputs={stale_refs[:2]} still points to {base_id} "
+                            f"(update # outputs= to {t.id} or use $XP_JOB_BASE)"
+                        )
+                m_sh = re.match(r'^(.+)-(s|fold|seed)(\d+)$', base_id)
+                if m_sh:
+                    pfx, tag, idx = m_sh.group(1), m_sh.group(2), m_sh.group(3)
+                    sib_pat = re.compile(re.escape(pfx) + r'-' + tag + r'(\d+)(?![0-9])')
+                    bad_sib = [p for p in outs_decl if base_id not in p and any(m.group(1) != idx for m in sib_pat.finditer(p))]
+                    if bad_sib:
+                        tw.append(
+                            f"LINT_OUTPUTS_JOB_MISMATCH: task {t.id} # outputs={bad_sib[:2]} references a different shard id"
+                        )
             if tw:
                 warnings[t.id] = ' | '.join(tw)
         self.dirty = True
@@ -649,10 +670,13 @@ class Hub(PortableHub):
 
     def op_retry(self, name, now):
         t = self.tasks[name]
-        if t.state not in ('failed', 'cancelled'):
-            raise ValueError(f'task {name} is {t.state}; only failed/cancelled tasks can be retried')
+        sync_missing = t.state == 'done' and ((t.hdr or {}).get('sync') or {}).get('state') == 'outputs_missing'
+        if t.state not in ('failed', 'cancelled') and not sync_missing:
+            raise ValueError(f'task {name} is {t.state}; only failed/cancelled (or done with outputs_missing) tasks can be retried')
         t.state, t.tries, t.finished_ts = 'pending', 0, None
         t.hdr.pop('bad_attempts', None)
+        t.hdr.pop('sync', None)
+        t.hdr.pop('partial_sync', None)
         if t.hdr.pop('halving_elim', None):          # 11-20：手动重试被逐轮淘汰的作业 = 人工推翻淘汰，之后的 rung 照常参加
             t.hdr.pop('cancel_reason', None)
             self.log('halving_override', task=name)
@@ -1916,7 +1940,7 @@ class Hub(PortableHub):
             self.done_host[a.task] = a.host
             self.finish_task(t, 'done', now)
             try:
-                self.on_task_done(t, a.host, now)       # 11-20：登记 work:<task>，不在 home 跑的回 home
+                self.on_task_done(t, a.host, now, started_ts=a.started_ts)       # 11-20：登记 work:<task>，不在 home 跑的回 home
             except Exception:  # noqa: BLE001 — 登记失败不影响作业结束
                 traceback.print_exc()
         else:

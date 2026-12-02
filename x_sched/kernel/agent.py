@@ -1591,7 +1591,8 @@ class Agent:
         if cap_gib > 0 and not cfg.get('exec_wrapper'):
             self._write_vram_cap_file(c.get('name'), cap_gib, total)
         cpu_s = str(int(cpu) if float(cpu).is_integer() else cpu)
-        env.update(XP_MACHINE=cfg.get('job_machine', self.host), XP_WORK=self.work, XP_JOB=c['name'], XP_CPU=cpu_s, XP_CPU_DECLARED=str(c.get('cpu', 1)), XP_GPU_GIB=str(gib),
+        job_base = re.sub(r'-r\d+$', '', str(c['name'] or ''))
+        env.update(XP_MACHINE=cfg.get('job_machine', self.host), XP_WORK=self.work, XP_JOB=c['name'], XP_JOB_BASE=job_base, XP_CPU=cpu_s, XP_CPU_DECLARED=str(c.get('cpu', 1)), XP_GPU_GIB=str(gib),
                    XP_GPU_BURST_GIB=str(cap_gib), XP_GPU_FRACTION=frac_s, SM_GPU_FRACTION=frac_s, WIN_GPU_GIB=str(gib),
                    CUDA_VISIBLE_DEVICES=str(c['gpu']) if c.get('gpu') is not None else '',
                    JOB_PROGRESS=self.path('progress', c['name'] + '.json'), XP_PEAK_FILE=self.path('peaks', c['name'] + '.peak.json'),

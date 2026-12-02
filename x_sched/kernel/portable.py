@@ -380,11 +380,13 @@ class PortableHub:
             if pool not in cur:
                 cur[pool] = path                      # 数据标签镜像（只在内存，与 import_machines 一样每次重建）
 
-    def request_measure(self, aid, pool, rels, kind, now, task=None, allow_partial=False):
+    def request_measure(self, aid, pool, rels, kind, now, task=None, allow_partial=False, min_mtime=0):
         if now < self.port_cool.get(aid, 0) or not self.relay.reachable(pool) or (hasattr(self, 'pool_standby_off') and self.pool_standby_off(pool, now)):
             return False
-        return self.relay.submit(dict(kind='measure', pool=pool,
-                                      items=[dict(aid=aid, rels=list(rels), root='work', kind=kind, task=task, allow_partial=bool(allow_partial))]))
+        item = dict(aid=aid, rels=list(rels), root='work', kind=kind, task=task, allow_partial=bool(allow_partial))
+        if min_mtime and int(min_mtime) > 0:
+            item['min_mtime'] = int(min_mtime)
+        return self.relay.submit(dict(kind='measure', pool=pool, items=[item]))
 
     def stageable(self, aid, a):
         """求解器能否计划搬运它（Snapshot.artifacts 第 4 项）。"""
@@ -419,7 +421,7 @@ class PortableHub:
             return []
         return [r for r in (R.norm(x) for x in outs) if r]
 
-    def on_task_done(self, t, host, now):
+    def on_task_done(self, t, host, now, started_ts=None):
         outs = self.task_outputs(t)
         if not outs and self.pool_of.get(host) in DRIVE:      # 11-20：Colab 自动收集的产物
             outs = self.colab_outputs(t.id)
@@ -434,9 +436,14 @@ class PortableHub:
             t.hdr['sync'] = dict(state='unreachable', pool=pool)
             self.db.put_task(t)
             return
+        if started_ts is None:
+            done_a = next((x for x in self.attempts.values() if x.task == t.id and x.state == 'done' and x.started_ts), None)
+            started_ts = done_a.started_ts if done_a else 0
+        min_mtime = max(0, int(started_ts) - 5) if (started_ts and started_ts > 0 and self.pool_of.get(host) not in DRIVE) else 0
         t.hdr['sync'] = dict(state='measuring', pool=pool, ts=round(now))
         self.db.put_task(t)                            # 11-20 08:3x：先落盘，hub 重启后 sync_tick 才能把丢掉的测量补排
-        self.request_measure('work:' + t.id, pool, outs, kind='work', task=t.id, now=now)
+        kw = dict(min_mtime=min_mtime) if min_mtime else {}
+        self.request_measure('work:' + t.id, pool, outs, kind='work', task=t.id, now=now, **kw)
 
     def on_task_failed_partial(self, t, host, now):
         """Salvage partial thin outputs from non-home pool on terminal failure via add-only copy without registering work:<task>."""
@@ -474,8 +481,25 @@ class PortableHub:
                         t.hdr['partial_sync'] = dict(state='none', pool=pool, ts=round(now))
                         self.db.put_task(t)
                     elif t is not None and t.hdr.get('sync', {}).get('state') == 'measuring':
-                        t.hdr['sync'] = dict(state='outputs_missing', pool=pool, missing=r.get('rels'), ts=round(now))
+                        is_stale = r.get('rc') == 6
+                        miss_rels = [] if is_stale else list(r.get('rels') or [])
+                        stale_rels = list(r.get('stale') or r.get('rels') or []) if is_stale else []
+                        reason = 'outputs_stale_only' if is_stale else 'outputs_missing'
+                        t.hdr['sync'] = dict(state='outputs_missing', reason=reason, pool=pool,
+                                             missing=miss_rels, stale=stale_rels, ts=round(now))
                         self.db.put_task(t)
+                        self.log('outputs_missing', task=t.id, line=t.line, pool=pool, reason=reason, missing=miss_rels, stale=stale_rels)
+                        if hasattr(self, 'alert_line'):
+                            base_id = re.sub(r'-r\d+$', '', t.id)
+                            r_hint = ''
+                            if base_id != t.id and any(base_id in p and t.id not in p for p in self.task_outputs(t)):
+                                r_hint = f' (suspected -rN resubmit mismatch: # outputs= references {base_id} while script uses $XP_JOB={t.id})'
+                            detail = f'only stale pre-start files found in {stale_rels[:4]}' if is_stale else f'missing declared outputs {miss_rels[:4]}'
+                            self.alert_line(
+                                t.line,
+                                f'[OUTPUTS_MISSING · {t.id}] task exited rc=0 on {pool} but {detail}{r_hint}; not synced to home.',
+                                where=pool, dedup=f'outputs_missing:{t.id}',
+                            )
                     continue
                 if it['kind'] == 'work-static' and 0 < self.relay.max_static_bytes < r['bytes']:
                     self.port_cool[aid] = now + 6 * 3600
