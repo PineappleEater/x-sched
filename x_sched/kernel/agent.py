@@ -656,8 +656,7 @@ class Agent:
         return out
 
     def cu_gate(self, idx):
-        """付费卡（Colab）余额底线，2026-11-18 用户定 100 CU（compute_policy.json colab.cu_floor）：
-        余额 − 已开会话预留（自开机或余额观测起的时长 + 1 h）− 新会话 1 h ≥ 底线，才报 acquirable；读不到余额一律不开。"""
+        """Paid slot (Colab) CU balance floor; auto-drops floor to 0 when any tranche is within 14d of its exhaust deadline."""
         c = self.cfg.get('cu_gate')
         if not c:
             return True
@@ -665,8 +664,26 @@ class Agent:
         bal = st.get('balance_cu')
         if not isinstance(bal, (int, float)):
             return False
-        floor = float(((_read_json(c.get('policy_file', ''), {}) or {}).get('colab') or {}).get('cu_floor', c.get('floor', 100)))
+        cp = ((_read_json(c.get('policy_file', ''), {}) or {}).get('colab') or {})
+        floor = float(cp.get('cu_floor', c.get('floor', 100)))
+        lead_days = float(cp.get('exhaust_lead_days', 10.0))
         rates, now, seen = c.get('rates') or {}, time.time(), float(st.get('observed_ts') or 0)
+        for tr in st.get('tranches') or ():
+            try:
+                if float(tr.get('remaining_cu') or 0) <= 1e-6:
+                    continue
+                exp_s = str(tr.get('expires_at') or '')
+                if not exp_s:
+                    continue
+                from datetime import datetime, timezone, timedelta
+                dt = datetime.fromisoformat(exp_s.replace('Z', '+00:00'))
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone(timedelta(hours=8)))
+                if (dt.timestamp() - lead_days * 86400.0 - now) / 86400.0 <= 14.0:
+                    floor = 0.0
+                    break
+            except (ValueError, TypeError):
+                continue
         held = sum(float(rates.get(str(k), 10)) * ((now - max(float(v.get('started') or now), seen)) / 3600 + 1)
                    for k, v in (_read_json(c['sessions_file'], {}) or {}).items())
         return bal - held - float(rates.get(str(idx), 10)) >= floor

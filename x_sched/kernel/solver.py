@@ -14,6 +14,10 @@ DEFAULTS = dict(pack=0.92, pack_sm=2.0, preempt_tries=4, w_cap=4.0, min_rem_s=60
                 # Colab 消耗模式（compute_policy colab.burn_mode，用户 11-18 “colab 赶紧跑起来”，472 CU 12-15 过期）：
                 # 声明 requires_cap=colab 的作业不再要求“比本地早 10 分钟”，并优先放 Colab（得分 ×0.01）
                 colab_burn=False,
+                colab_score_mult=1.0,      # Expiry-driven urgency weight (<1.0 prioritizes Colab across all eligible jobs)
+                colab_urgency=0.0,
+                colab_open_a100=False,
+                no_privacy_rules=False,    # Open-compute mode: disable all job/data privacy restrictions across reachable pools
                 colab_relay_pool='pool:hub',   # 11-20：Colab 的 work:/work-static: 输入以该池副本为准（colab.py 在 hub-host 打包）
                 # 11-19 实测叠放无收益（A800 1→4 个整卡吞吐 2.49→2.40；H200 4→7 个 4.60→4.71；L40S 叠 2 个 1.42 < 单张 4090D 1.83），
                 # 重训练叠放闸门（stack_gate）：卡上已有 k≥1 个重训练时，再加一个须满足其一——
@@ -173,7 +177,9 @@ def _host_fits(hc, h, rq):
 
 
 def effective_pools(s, t):
-    """硬白名单 ∩ 受限 Artifact 白名单；受限数据永不上 pool:drive（Colab）。"""
+    """硬白名单 ∩ 受限 Artifact 白名单；受限数据永不上 pool:drive（Colab）。no_privacy_rules=True 时放行所有可达池。"""
+    if (s.params or {}).get('no_privacy_rules'):
+        return t.pools
     pools, restricted = t.pools, t.privacy_tier == 'restricted'
     for a in t.artifacts_in:
         info = s.artifacts.get(a)
@@ -415,10 +421,12 @@ class _Round:
         sp = max(1e-3, float((P.get('colab_speed') or {}).get(sl.tier, 1.0)))
         ceta = (0.0 if sl.state == 'up' else sl.boot_s) + P['colab_upload_s'] + t.est_s / sp
         leta = self.local_eta(t, pools)
-        if leta is None or leta - ceta >= P['colab_min_gain_s']:
+        urg = float(P.get('colab_urgency', 0.0))
+        min_gain = float(P['colab_min_gain_s']) * max(0.0, 1.0 - urg / 0.35) if urg > 0.0 else float(P['colab_min_gain_s'])
+        if leta is None or leta - ceta >= min_gain:
             return ''
         return (f'Colab（{sl.tier}）预计 {ceta / 60:.0f} 分钟后完成，本地预计 {leta / 60:.0f} 分钟后，'
-                f'未达 {P["colab_min_gain_s"] / 60:.0f} 分钟收益')
+                f'未达 {min_gain / 60:.0f} 分钟收益')
 
     def colab_block(self, t):
         """Colab 主机对该作业的阻挡原因（'' = 可以）。不进 elig 缓存：依赖 est_s/可续跑/族与本轮状态。"""
@@ -651,7 +659,8 @@ class _Round:
         fill_vram = self.heavy_min_vram() if fill else {}
         eval_proven_light = self._eval_proven_light(t)
         smu, est1 = P['sm_unknown'], (est or 3600.0)
-        a100_gate = (rq.vram <= P['colab_a100_min_gib'] and 'a100' not in t.requires_cap
+        a100_gate = (not P.get('colab_open_a100') and float(P.get('colab_urgency', 0.0)) < 0.5
+                     and rq.vram <= P['colab_a100_min_gib'] and 'a100' not in t.requires_cap
                      and self.colab_small_gib < P['colab_a100_open_gib'])
         # 动态超大卡保护：仅当存在可用的中小空卡，或有 >h200_only_gib 超大作业排队时，才对小作业施加 big_card_penalty；
         # 中小卡全忙且无超大作业排队时惩罚自动降为 1.0，立刻把空闲大卡吃满
@@ -734,7 +743,9 @@ class _Round:
                     boot = 0.0
                 if lock and sl.tier != lock:
                     continue
-                if colab and not burn and self.colab_gain(t, pools, sl):
+                colab_mult = float(P.get('colab_score_mult', 1.0))
+                colab_urg = float(P.get('colab_urgency', 0.0))
+                if colab and not burn and colab_urg < 0.35 and self.colab_gain(t, pools, sl):
                     self.gain_blocked = True
                     continue
                 # 11-18 用户“一个作业要跑七八个小时”：vol 每卡叠 5–6 个，整卡吞吐只比单个 4090 多一点，单作业慢 5 倍。
@@ -773,8 +784,11 @@ class _Round:
                 if (gpu and not colab and sl.vram >= P['big_card_gib'] and rq.vram <= P['big_card_small_gib'] + 1e-9
                         and (has_empty_small or hname in ov_hosts)):
                     score *= P['big_card_penalty']        # 动态 Best-Fit 保护：有中小空卡或超大作业排队时保护大卡；否则零惩罚立即吃满空大卡
-                if colab and burn and COLAB_AUTO not in t.requires_cap:
-                    score *= 0.01
+                if colab:
+                    if colab_mult < 1.0:
+                        score *= colab_mult
+                    elif burn and COLAB_AUTO not in t.requires_cap:
+                        score *= 0.01
                 tie = (u[2], round(load, 4) if gpu else 0.0, u[0] - sl.vram, sid)
                 if best is None or score < best[0] or (score == best[0] and tie < best[1]):
                     best = (score, tie, sid, sp[1])
@@ -1166,7 +1180,7 @@ def explain(s, task_id: str, now: float) -> dict:
     return dict(task=task_id, ready=True, pools=sorted(pools) if pools is not None else None, hosts=rows)
 
 
-def admit(task, *, known_tasks, batch=(), slot_caps=None, artifacts=None, script_bytes=None) -> list:
+def admit(task, *, known_tasks, batch=(), slot_caps=None, artifacts=None, script_bytes=None, no_privacy_rules=False) -> list:
     """布尔硬红线：返回拒收原因（空列表 = 收下）。slot_caps: pool -> 最大单卡可用显存。"""
     why = []
     if script_bytes is not None:
@@ -1178,22 +1192,23 @@ def admit(task, *, known_tasks, batch=(), slot_caps=None, artifacts=None, script
         text = task.script
     if not text.strip():
         why.append('script is empty')
-    for tok in re.findall(r'[\w.$/{}-]*/[\w./-]*', text):
-        bad = excluded_seg(tok)
-        if bad:
-            why.append(f'script path {tok!r} touches excluded segment {bad!r}')
-            break
-    arts = artifacts or {}
-    for a in task.artifacts_in:
-        art = arts.get(a)
-        if art and art.privacy_tier == 'restricted':
-            wl = set(art.whitelist or [])
-            if task.pools is not None and wl and not (set(task.pools) & wl):
-                why.append(f'artifact {a} is restricted to {sorted(wl)}; task pools {task.pools} are outside it')
-            if task.pools is not None and set(task.pools) <= DRIVE:
-                why.append(f'artifact {a} is restricted and may never go to pool:drive/Colab')
-    if task.privacy_tier == 'restricted' and task.pools is not None and set(task.pools) <= DRIVE:
-        why.append('privacy_tier=restricted task may never run on pool:drive/Colab')
+    if not no_privacy_rules:
+        for tok in re.findall(r'[\w.$/{}-]*/[\w./-]*', text):
+            bad = excluded_seg(tok)
+            if bad:
+                why.append(f'script path {tok!r} touches excluded segment {bad!r}')
+                break
+        arts = artifacts or {}
+        for a in task.artifacts_in:
+            art = arts.get(a)
+            if art and art.privacy_tier == 'restricted':
+                wl = set(art.whitelist or [])
+                if task.pools is not None and wl and not (set(task.pools) & wl):
+                    why.append(f'artifact {a} is restricted to {sorted(wl)}; task pools {task.pools} are outside it')
+                if task.pools is not None and set(task.pools) <= DRIVE:
+                    why.append(f'artifact {a} is restricted and may never go to pool:drive/Colab')
+        if task.privacy_tier == 'restricted' and task.pools is not None and set(task.pools) <= DRIVE:
+            why.append('privacy_tier=restricted task may never run on pool:drive/Colab')
     if slot_caps and task.req.vram > 0:
         allowed = {p: c for p, c in slot_caps.items() if task.pools is None or p in task.pools}
         if allowed and max(allowed.values()) < task.req.vram:

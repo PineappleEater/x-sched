@@ -396,7 +396,8 @@ class PortableHub:
         """求解器能否计划搬运它（Snapshot.artifacts 第 4 项）。"""
         if not self.relay.enabled:
             return True                       # 没配 relay：旧行为（allow_stage 决定，目标机 agent 自己拉）
-        if a.privacy_tier == 'restricted':        # 封存/test 输入：只在其白名单池内搬，永不上 drive
+        no_priv = bool(hasattr(self, 'no_privacy_rules') and self.no_privacy_rules())
+        if not no_priv and a.privacy_tier == 'restricted':        # 封存/test 输入：只在其白名单池内搬，永不上 drive
             wl = set(a.whitelist or [])
             return bool(wl) and not (wl <= DRIVE)
         if a.kind in ('work', 'work-static'):
@@ -518,7 +519,8 @@ class PortableHub:
                             self.db.put_task(t)
                         continue
                 old = self.artifacts.get(aid)
-                priv = 'restricted' if (t and t.privacy_tier != 'normal') or any(_RED.search(x) for x in r['rels']) else 'normal'
+                no_priv = bool(hasattr(self, 'no_privacy_rules') and self.no_privacy_rules())
+                priv = 'normal' if no_priv else ('restricted' if (t and t.privacy_tier != 'normal') or any(_RED.search(x) for x in r['rels']) else 'normal')
                 art = Artifact(aid, r['sha'], int(r['bytes']), priv, it['kind'], [pool] if priv != 'normal' else None,
                                rels=r['rels'], root='work', ts=now, rep_sha=dict((old.rep_sha if old else {}) or {}))
                 art.rep_sha[pool] = r['sha']
@@ -538,7 +540,7 @@ class PortableHub:
                     self.after_register(t, art, pool, now)
                 elif t is not None and it['kind'] == 'work-partial':
                     home = self.task_home(t)
-                    if home and home != pool and not (art.privacy_tier == 'restricted' and art.whitelist and home not in art.whitelist):
+                    if home and home != pool and (no_priv or not (art.privacy_tier == 'restricted' and art.whitelist and home not in art.whitelist)):
                         t.hdr['partial_sync'] = dict(state='syncing', pool=home, src=pool, sha=art.sha256, bytes=art.bytes, files=r['files'], ts=round(now))
                         self.db.put_task(t)
                         self.relay_copy(art.id, pool, home, now, purpose='partial_sync', task=t.id)
@@ -639,11 +641,12 @@ class PortableHub:
         if not self.relay.enabled or not self.relay.rc.get('drive_auto_archive_runs') or not art.rels:
             return False
         ln = re.sub(r'[^a-z0-9_-]+', '-', (t.line or 'other').lower()).strip('-') or 'other'
+        no_priv = bool(hasattr(self, 'no_privacy_rules') and self.no_privacy_rules())
         excl = {str(x).lower() for x in (self.relay.rc.get('drive_exclude_restricted_lines') or ())}
-        if art.privacy_tier == 'restricted' and ln in excl:
+        if not no_priv and art.privacy_tier == 'restricted' and ln in excl:
             return False
         prefix = (self.relay.rc.get('drive_prefix') or 'phd-data').strip('/')
-        sub = 'sealed/runs' if art.privacy_tier == 'restricted' else 'runs'
+        sub = 'runs' if (no_priv or art.privacy_tier != 'restricted') else 'sealed/runs'
         day = time.strftime('%Y-%m-%d', time.localtime(now))
         drive_dir = f'{prefix}/{ln}/{sub}/{day}/{t.id}'
         job = dict(kind='drive_push', key=('drive_push', art.id), aid=art.id, src=pool, dst='pool:drive',
@@ -666,7 +669,8 @@ class PortableHub:
             t.hdr['sync'] = dict(state='home', pool=pool, sha=art.sha256, ts=round(now))
             self.db.put_task(t)
             return
-        if art.privacy_tier == 'restricted' and art.whitelist and home not in art.whitelist:
+        no_priv = bool(hasattr(self, 'no_privacy_rules') and self.no_privacy_rules())
+        if not no_priv and art.privacy_tier == 'restricted' and art.whitelist and home not in art.whitelist:
             t.hdr['sync'] = dict(state='restricted', pool=pool)
             self.db.put_task(t)
             return
@@ -758,7 +762,8 @@ class PortableHub:
         if hasattr(self, 'pool_standby_off') and (self.pool_standby_off(src, now) or self.pool_standby_off(dst, now)):
             return False
         wl = set(a.whitelist or [])
-        if dst == 'pool:drive' or (a.privacy_tier == 'restricted' and wl and dst not in wl):
+        no_priv = bool(hasattr(self, 'no_privacy_rules') and self.no_privacy_rules())
+        if not no_priv and (dst == 'pool:drive' or (a.privacy_tier == 'restricted' and wl and dst not in wl)):
             self.log('relay_refused', artifact=aid, dst=dst, why='restricted or drive')
             return False
         reps = self.replicas.get(aid) or {}
@@ -818,7 +823,8 @@ class PortableHub:
         h = t.hdr or {}
         reason = str(h.get('pin_reason') or '')
         toks = [x.strip() for x in re.split(r'[,+:]', reason.split(':')[0]) if x.strip()]
-        if t.privacy_tier != 'normal' or re.search(r'sealed|test', reason, re.I):
+        no_priv = bool(hasattr(self, 'no_privacy_rules') and self.no_privacy_rules())
+        if not no_priv and (t.privacy_tier != 'normal' or re.search(r'sealed|test', reason, re.I)):
             return '封存/test 数据（privacy）'
         if any(x in HW_TOKENS for x in toks) or 'hw_timing_fairness' in reason:
             return '有硬件/计时要求'

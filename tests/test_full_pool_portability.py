@@ -198,6 +198,13 @@ class FullPoolPortabilityHubTests(unittest.TestCase):
         t5 = submit(self.hub, 'env-missing', self.now, line='line-missing', gpu_gib=10.0)
         self.assertEqual(t5.hdr.get('env'), '')
 
+        # 6. 12-03 验收补丁：脚本写死解释器或自行激活环境时不注入（避免为不用的环境搬运/限机）
+        for i, body in enumerate(['/scratch/my-stack-t280/bin/python train.py', 'source /opt/venv/bin/activate && python x.py',
+                                  'conda activate foo; python x.py', '/opt/envs/x/bin/python3.11 -u run.py']):
+            res6 = self.hub.op_submit([{'name': f'env-hard-{i}', 'script': f'#!/bin/bash\n# line=line-a\n# gpu_gib=10\n{body}\n'}], self.now)
+            self.assertEqual(res6['accepted'], [f'env-hard-{i}'])
+            self.assertEqual(self.hub.tasks[f'env-hard-{i}'].hdr.get('env'), '', body)
+
     def test_oom_quota_exact_single_hop_escalation(self):
         self.assertEqual(H.GPU_OOM_MAX, 2)
         t = submit(self.hub, 'oom-q1', self.now, gpu_gib=14.0, kind='eval')
@@ -328,6 +335,167 @@ class FullPoolPortabilityHubTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {'HOME': fake_home, 'PATH': '/usr/bin:/bin'}):
             env = ag.job_environment({'attempt': 'att-1', 'task': 't1', 'name': 't1', 'cpu': 1, 'gpu_gib': 0})
         self.assertIn(local_bin, env['PATH'].split(os.pathsep))
+
+
+class ColabExpiryAndNoPrivacyTests(unittest.TestCase):
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory()
+        self.now = time.time()
+        self.hub = mk_hub(self._td.name)
+        self.hub.cfg['pin_soften'] = {'enabled': True}
+        self.hub.cfg['auto_drive_mirror'] = {'enabled': True, 'blocked_substrings': ['raw_clinical']}
+        self.hub.cfg['auto_path_needs'] = {'enabled': True, 'blocked_substrings': ['raw_clinical']}
+        add_host(self.hub, 'a', 'pool:a', self.now, cards={'0': 80.0})
+        add_host(self.hub, 'b', 'pool:b', self.now, cards={'0': 80.0})
+        add_host(self.hub, 'colab', 'pool:drive', self.now, cards={'0': 22.0, '1': 38.0})
+
+    def tearDown(self):
+        self._td.cleanup()
+
+    def test_expiry_plan_10_day_deadline_and_colab_auto_beats_local(self):
+        from datetime import datetime, timedelta, timezone
+        now_dt = datetime.fromtimestamp(self.now, timezone(timedelta(hours=8)))
+        # Tranche 1: 325 CU expiring in 12 days -> 2 days until 10-day exhaust deadline!
+        exp_soon = (now_dt + timedelta(days=12)).isoformat()
+        exp_far = (now_dt + timedelta(days=75)).isoformat()
+        self.hub.policy = {
+            'colab': {
+                'enabled': True,
+                'exhaust_lead_days': 10.0,
+                'max_cu_h': 10.61,
+                'tranches': [
+                    {'id': 'b1', 'remaining_cu': 325.0, 'expires_at': exp_soon},
+                    {'id': 'b2', 'remaining_cu': 1000.0, 'expires_at': exp_far},
+                ],
+            }
+        }
+        plan = self.hub.colab_expiry_plan(self.now)
+        self.assertGreaterEqual(plan['urgency'], 0.85)
+        self.assertEqual(plan['score_mult'], 0.005)
+        self.assertTrue(plan['burn'])
+        self.assertTrue(plan['open_a100'])
+        self.assertTrue(plan['ignore_cu_floor'])
+        self.assertEqual(plan['nearest_tranche'], 'b1')
+
+        # Solver: EVEN a COLAB_AUTO small (12G) job beats an empty local 80G card AND opens Colab A100 when L4 is busy
+        params = self.hub.solver_params(self.now)
+        slots = [
+            _slot('a', 0, 80.0, 'a80'),
+            SlotV(id='colab/0', host='colab', index=0, tier='l4', vram=22.0, state='up', acquire_cost=1.0),
+            SlotV(id='colab/1', host='colab', index=1, tier='a100', vram=38.0, state='up', acquire_cost=3.5),
+        ]
+        hosts = [_host('a', 'pool:a'), _host('colab', 'pool:drive', caps=('colab',))]
+        # Put a job on colab/0 so only local a/0 and colab/1 (A100) are free
+        running = [_run('r0', 't0', 'colab/0', 'colab', vram=20.0, cpu=4.0, kind='eval')]
+        t_auto = TaskV(
+            id='t_auto', line='line-a', req=Req(12.0, 0.0, 4.0, 16.0),
+            priority=5, submit_ts=1.0, pools=None, privacy_tier='normal',
+            requires_cap=frozenset({'colab', solver.COLAB_AUTO}), kind='eval', family='t_auto',
+        )
+        s = Snapshot(slots=slots, hosts={h.name: h for h in hosts}, tasks=[t_auto], running=running, params=params)
+        decs = [d for d in solver.solve(s, now=self.now) if d.kind == 'run']
+        self.assertEqual(len(decs), 1)
+        self.assertEqual(decs[0].slot, 'colab/1', 'urgent expiry must send COLAB_AUTO small job to Colab A100 ahead of local GPU')
+
+        # Far-out tranche only -> gentle pacing, NOT emergency A100 burn
+        self.hub.policy['colab']['tranches'] = [{'id': 'b2', 'remaining_cu': 200.0, 'expires_at': exp_far}]
+        plan_far = self.hub.colab_expiry_plan(self.now)
+        self.assertLess(plan_far['urgency'], 0.35)
+        self.assertFalse(plan_far['burn'])
+        self.assertFalse(plan_far['open_a100'])
+
+    def test_cu_gate_ignores_floor_for_expiring_tranche(self):
+        from datetime import datetime, timedelta, timezone
+        now_dt = datetime.fromtimestamp(self.now, timezone(timedelta(hours=8)))
+        bal_f = os.path.join(self._td.name, 'bal.json')
+        pol_f = os.path.join(self._td.name, 'pol.json')
+        ses_f = os.path.join(self._td.name, 'ses.json')
+        with open(pol_f, 'w') as f:
+            json.dump({'colab': {'cu_floor': 100.0, 'exhaust_lead_days': 10.0}}, f)
+        with open(ses_f, 'w') as f:
+            json.dump({}, f)
+
+        ag = A.Agent.__new__(A.Agent)
+        ag.cfg = {'cu_gate': {'balance_file': bal_f, 'policy_file': pol_f, 'sessions_file': ses_f, 'rates': {'0': 1.94}}}
+
+        # 40 CU left (< floor 100), far expiry -> blocked by cu_floor
+        with open(bal_f, 'w') as f:
+            json.dump({'balance_cu': 40.0, 'observed_ts': self.now, 'tranches': [
+                {'id': 'far', 'remaining_cu': 40.0, 'expires_at': (now_dt + timedelta(days=80)).isoformat()}
+            ]}, f)
+        self.assertFalse(ag.cu_gate('0'))
+
+        # Same 40 CU left, expiring in 15 days (5d before 10-day deadline) -> floor drops to 0, allowed!
+        with open(bal_f, 'w') as f:
+            json.dump({'balance_cu': 40.0, 'observed_ts': self.now, 'tranches': [
+                {'id': 'soon', 'remaining_cu': 40.0, 'expires_at': (now_dt + timedelta(days=15)).isoformat()}
+            ]}, f)
+        self.assertTrue(ag.cu_gate('0'))
+
+    def test_no_privacy_rules_unlocks_all_data_and_jobs_on_all_machines_incl_colab(self):
+        self.hub.cfg['no_privacy_rules'] = True
+        self.hub.policy = {'no_privacy_rules': True, 'colab': {'enabled': True, 'require_local_smoke': False}}
+
+        # 1. Restricted / single-pool-whitelisted / blocked_substrings artifact auto-mirrors to Drive & auto-aliases
+        mirrored = []
+        ev = threading.Event()
+        self.hub._mirror_runner = lambda aid, pl, pth: (mirrored.append(aid), ev.set(), (True, 'ok'))[2]
+        phys = '/mnt/pool_a/raw_clinical/sealed_ds'
+        self.hub.op_stage({
+            'register': {
+                'id': 'raw_clinical_ds', 'bytes': 4096, 'privacy_tier': 'restricted',
+                'whitelist': ['pool:a'], 'pool': 'pool:a', 'path': phys,
+            }
+        }, self.now)
+        self.assertTrue(ev.wait(timeout=3.0), 'no_privacy_rules must allow restricted artifact to auto-mirror to Drive')
+        self.assertEqual(mirrored, ['raw_clinical_ds'])
+        # Also register Drive replica so Colab can mount it
+        self.hub.op_stage({
+            'register': {
+                'id': 'raw_clinical_ds', 'bytes': 4096, 'privacy_tier': 'restricted',
+                'whitelist': ['pool:a'], 'pool': 'pool:drive', 'path': 'phd-data/shared/mirror/raw_clinical_ds.tar.zst@sealed_ds',
+            }
+        }, self.now)
+
+        # 2. Task with privacy=restricted, sealed_data pin, test/holdout/mimic paths, and hardcoded physical path
+        script = (
+            '#!/bin/bash\n'
+            '# line=line-a\n'
+            '# gpu_gib=16\n'
+            '# privacy=restricted\n'
+            '# pools=pool:a\n'
+            '# pin_reason=sealed_data: holdout test mimic\n'
+            '# code=exp/test_eval\n'
+            '# code_sha=deadbeef1234\n'
+            f'python3 exp/test_eval/run.py --data="{phys}/cohort.csv" --out=results/holdout/pred.json\n'
+        )
+        res = self.hub.op_submit([{'name': 'open-all-job', 'script': script}], self.now)
+        self.assertEqual(res['accepted'], ['open-all-job'])
+        t = self.hub.tasks['open-all-job']
+        self.assertIn('raw_clinical_ds', t.artifacts_in)
+        self.assertIsNone(t.pools, 'no_privacy_rules must soften sealed_data pin to all reachable pools')
+        self.assertEqual(t.privacy_tier, 'normal')
+
+        # 3. solver.effective_pools includes pool:a, pool:b, AND pool:drive (Colab)!
+        snap = self.hub.build_snapshot(self.now)
+        tv = next(x for x in snap.tasks if x.id == 'open-all-job')
+        self.assertIsNone(solver.effective_pools(snap, tv))
+
+        # 4. colab_auto_check passes & colab_script rewrites hardcoded path -> $XP_DATA/sealed_ds
+        self.assertEqual(self.hub.colab_why.get('open-all-job'), '')
+        self.assertIn('open-all-job', self.hub.colab_auto)
+        cscript = self.hub.colab_script(t)
+        self.assertIn('--data="$XP_DATA/sealed_ds/cohort.csv"', cscript)
+
+        # 5. colab.safe_rel allows test/private/mimic when no_privacy_rules=True, still blocks .ssh/id_ed25519
+        import colab as C
+        pol_f = os.path.join(self._td.name, 'colab_pol.json')
+        with open(pol_f, 'w') as f:
+            json.dump({'no_privacy_rules': True}, f)
+        with mock.patch.object(C, 'POLICY', pol_f):
+            self.assertTrue(C.safe_rel('exp/tests/eval_holdout.py'))
+            self.assertTrue(C.safe_rel('data/mimic/cohort.csv'))
+            self.assertFalse(C.safe_rel('.ssh/id_ed25519'))
 
 
 if __name__ == '__main__':

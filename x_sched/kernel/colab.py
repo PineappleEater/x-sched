@@ -35,6 +35,7 @@ STAGE_GRACE_S = 1200                    # 远端从 Drive 拉取/解包阶段至
 STAGE_BPS = 20 * 2**20                  # 并按 Drive 输入量 ÷ 20 MiB/s 放宽（vision w2 一次拉 58 GiB，约 30 分钟；VM 在 Google 内网实测 ~35 MB/s）
 RESULT_MAX = 2 * 1024**3
 DENIED = re.compile(r'(^|/)(tests?|private|keys|\.ssh|\.config|\.git)(/|$)|(^|/)\.env|token|credential|id_ed25519|mimic', re.I)
+DENIED_CRED_ONLY = re.compile(r'(^|/)(\.ssh|\.git)(/|$)|id_ed25519', re.I)
 REMOTE = '/content/xk'
 # Drive 通道（2026-11-18 用户授权：所有数据都可以放 Google Drive 给 Colab 用）。国内各机上行 Drive 约 1 MB/s，
 # 所以大文件只传一次：按 sha256 内容寻址放 phd-data/xk-cache/sha256/<sha>（去重），VM 在 Google 内网按文件 ID 拉取并核 sha256。
@@ -196,16 +197,40 @@ class Backend:
 
 
 # ------------------------------------------------------------------ 底线
+def _no_privacy_enabled():
+    cp_all = read_json(POLICY, {}) or {}
+    return bool(cp_all.get('no_privacy_rules') or (cp_all.get('colab') or {}).get('no_privacy_rules'))
+
+
 def gate(idx, live_balance=None, s=None, t=None):
-    """返回 (ok, 说明)。余额 − 已开会话各预留 1 h − 新会话 1 h ≥ cu_floor 才可开；同型并发不超过 l4_max / high_max。"""
+    """返回 (ok, 说明)。余额 − 已开会话各预留 1 h − 新会话 1 h ≥ cu_floor 才可开；同型并发不超过 l4_max / high_max。
+    临期桶距过期前 10 天红线 ≤ 14 天时自动将有效底线降至 0，防止临期 CU 被底线截留浪费。"""
     p, s, t = policy(), sessions() if s is None else s, now() if t is None else t
     if p.get('enabled') is False:
         return False, 'compute_policy.json colab.enabled=false'
     floor = float(p.get('cu_floor', 100))
+    lead_days = float(p.get('exhaust_lead_days', 10.0))
     gpu, _, rate = SLOTS[idx]
+    st = read_json(BALANCE, {}) or {}
+    for tr in st.get('tranches') or ():
+        try:
+            if float(tr.get('remaining_cu') or 0) <= 1e-6:
+                continue
+            exp_s = str(tr.get('expires_at') or '')
+            if not exp_s:
+                continue
+            from datetime import datetime, timezone, timedelta
+            dt = datetime.fromisoformat(exp_s.replace('Z', '+00:00'))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone(timedelta(hours=8)))
+            if (dt.timestamp() - lead_days * 86400.0 - t) / 86400.0 <= 14.0:
+                floor = 0.0
+                break
+        except (ValueError, TypeError):
+            continue
     bal = live_balance
     if bal is None:
-        bal = (read_json(BALANCE, {}) or {}).get('balance_cu')
+        bal = st.get('balance_cu')
     if not isinstance(bal, (int, float)):
         return False, '读不到 Colab 余额'
     held = sum(SLOTS.get(k, ('', 0, 10))[2] for k in s)
@@ -851,7 +876,8 @@ if p.exists():
 
 def safe_rel(p):
     q = PurePosixPath(p)
-    return bool(p) and not q.is_absolute() and '..' not in q.parts and '\\' not in p and not DENIED.search(p)
+    rx = DENIED_CRED_ONLY if _no_privacy_enabled() else DENIED
+    return bool(p) and not q.is_absolute() and '..' not in q.parts and '\\' not in p and not rx.search(p)
 
 
 def collect_inputs(work, needs):

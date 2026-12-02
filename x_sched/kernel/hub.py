@@ -64,8 +64,9 @@ COLAB_BIG = 16 * 2**20                    # colab.py BIG：≥16 MiB 的文件�
 _CA_VLLM = re.compile(r'vllm', re.I)
 _CA_VLLM_INSTALL = re.compile(r'pip3?\s+install[^\n]*vllm', re.I)
 _CA_ENV = re.compile(r'^\s*#\s*colab_env=\S+', re.M)
-# 全文红线：脚本任何位置出现即不去
+# 全文红线：脚本任何位置出现即不去（no_privacy_rules=True 时仅保留 SSH 私钥安全）
 _CA_RED = re.compile(r'sealed|mimic|physionet|id_ed25519|\.ssh/|credential', re.I)
+_CA_CRED_ONLY = re.compile(r'id_ed25519|\.ssh/', re.I)
 # 路径/标签红线（按段匹配）：test 集、私有目录、密钥
 _CA_SEG = re.compile(r'^(tests?|test[-_.].*|.*[-_]tests?|holdout|held-?out|private|keys?|secrets?|\.env.*|.*token.*)$', re.I)
 # 主机绝对路径：Colab VM 上不存在（作业只能用 $XP_WORK / $XP_DATA / 相对路径）
@@ -81,23 +82,24 @@ def _ca_bad_path(p):
     return next((seg for seg in str(p).replace('\\', '/').split('/') if seg and _CA_SEG.match(seg)), None)
 
 
-def colab_static_block(t):
-    """作业自身（脚本/头/代码）的自动 Colab 资格；'' = 通过，否则返回第一条不满足的原因。结果只依赖作业本身，可按作业缓存。"""
-    if t.privacy_tier != 'normal':
+def colab_static_block(t, no_privacy=False):
+    """作业自身（脚本/头/代码）的自动 Colab 资格；'' = 通过，否则返回第一条不满足的原因。结果只依赖作业本身，可按作业缓存。
+    no_privacy=True 时取消全部数据/作业隐私红线，仅保留基础 SSH 私钥安全；已由 path_aliases 映射的物理路径不触发绝对路径拦截。"""
+    if not no_privacy and t.privacy_tier != 'normal':
         return f'privacy_tier={t.privacy_tier}（只有 normal 自动上 Colab）'
     if t.items:
         return 'TaskArray 暂不上 Colab'
     text = t.script or ''
-    m = _CA_RED.search(text)
+    m = (_CA_CRED_ONLY if no_privacy else _CA_RED).search(text)
     if m:
-        return f'脚本出现红线词 {m.group(0)!r}（sealed/MIMIC/密钥不进 Colab）'
+        return f'脚本出现红线词 {m.group(0)!r}（{"SSH 密钥不进 Colab" if no_privacy else "sealed/MIMIC/密钥不进 Colab"}）'
     try:
         h = header(text)
     except ValueError as e:
         return f'脚本头解析失败：{e}'
     outs = h.get('outputs') or []       # 11-20：不再强制 # outputs=（没写时 VM 自动收集作业目录里 t0 之后新建/改过的文件）
     for o in outs:
-        if o.startswith('/') or '..' in o.split('/') or _ca_bad_path(o):
+        if o.startswith('/') or '..' in o.split('/') or (not no_privacy and _ca_bad_path(o)):
             return f'outputs 路径不合规：{o}'
     hdr = t.hdr or {}
     code = [c.rstrip('/') for c in (hdr.get('code') or []) if c]
@@ -107,17 +109,21 @@ def colab_static_block(t):
     for n in nf:
         if n not in COLAB_HELPERS and not any(n == c or n.startswith(c + '/') for c in code):
             return f'needs_files {n} 不在代码快照（# code=）里：Colab 侧拿不到'
-    for p in list(t.artifacts_in) + code + nf + outs:
-        bad = _ca_bad_path(p) or (_CA_RED.search(p) and p)
-        if bad:
-            return f'needs/代码路径 {p} 命中隐私红线（{bad}）'
-    for tok in _CA_PATH.findall(text):
-        if tok.startswith('#!'):
-            continue
-        bad = _ca_bad_path(tok)
-        if bad:
-            return f'脚本路径 {tok} 命中隐私红线段 {bad!r}'
+    if not no_privacy:
+        for p in list(t.artifacts_in) + code + nf + outs:
+            bad = _ca_bad_path(p) or (_CA_RED.search(p) and p)
+            if bad:
+                return f'needs/代码路径 {p} 命中隐私红线（{bad}）'
+        for tok in _CA_PATH.findall(text):
+            if tok.startswith('#!'):
+                continue
+            bad = _ca_bad_path(tok)
+            if bad:
+                return f'脚本路径 {tok} 命中隐私红线段 {bad!r}'
     body = '\n'.join(x for x in text.splitlines() if not x.lstrip().startswith('#'))
+    for phys in sorted((hdr.get('path_aliases') or {}).keys(), key=len, reverse=True):
+        if phys:
+            body = re.sub(r'(?<![A-Za-z0-9_.\-/])' + re.escape(phys) + r'(?=$|[\s"\'/,:;)\]}])', '$XP_DATA/_aliased', body)
     m = _CA_ABS.search(body)
     if m:
         return f'脚本引用主机绝对路径 {m.group(0)}…（Colab VM 上没有；改用 $XP_WORK/$XP_DATA）'
@@ -239,6 +245,7 @@ class Hub(PortableHub):
         self.hosts, self.cmds, self.wake, self.cmd_lock = {}, {}, {}, threading.Lock()
         self._acquire_locks, self._acquire_mu = {}, threading.Lock()   # 2026-11-23：按 quota_group 串行化外部预约/释放，防并发竞态超订
         self._mirror_sem, self._mirror_inflight, self._mirror_lock, self._mirror_runner = threading.Semaphore(2), set(), threading.Lock(), None
+        self._colab_expiry_cache = (0.0, None)
         self.tele = {}                     # host -> 最近一次遥测（agent 每 2 s 推）
         self.staging, self.seen, self.log_rows, self.actor = {}, collections.OrderedDict(), [], None
         self.fam = {}                      # (family, tier) -> {'vram':[], 'sm':[], 'ram':[]}
@@ -490,7 +497,8 @@ class Hub(PortableHub):
         tasks = [t for t, _ in batch]
         caps = self.slot_caps()
         for t, raw in batch:
-            why = solver.admit(t, known_tasks=self.tasks, batch=tasks, slot_caps=caps, artifacts=self.artifacts, script_bytes=raw)
+            why = solver.admit(t, known_tasks=self.tasks, batch=tasks, slot_caps=caps, artifacts=self.artifacts,
+                               script_bytes=raw, no_privacy_rules=self.no_privacy_rules())
             if why:
                 rejected[t.id] = why
                 self.log('rejected', task=t.id, why=why)
@@ -573,6 +581,97 @@ class Hub(PortableHub):
         bad = PIN.admit(reason, hard=hard, label_bytes=lb)
         return bad if pinned else [b for b in bad if b.startswith('PIN_REASON_RETIRED')]
 
+    def no_privacy_rules(self):
+        """When True, disable all job/data privacy gates so every dataset and job may run on any reachable machine."""
+        return bool(
+            self.cfg.get('no_privacy_rules')
+            or (self.policy or {}).get('no_privacy_rules')
+            or (((self.policy or {}).get('colab') or {}).get('no_privacy_rules'))
+        )
+
+    def colab_expiry_plan(self, now=None):
+        """Compute FIFO expiry-driven urgency and weight: every tranche must be exhausted `lead_days` (default 10d) before expiry."""
+        tnow = time.time() if now is None else float(now)
+        cp = (self.policy or {}).get('colab') or {}
+        lead = max(0.0, float(cp.get('exhaust_lead_days', self.cfg.get('colab_exhaust_lead_days', 10.0))))
+        cap = max(0.1, float(cp.get('max_cu_h', self.cfg.get('colab_max_cu_h', 10.61))))
+        tranches = cp.get('tranches')
+        if tranches is None:
+            cached_ts, cached_plan = getattr(self, '_colab_expiry_cache', (0.0, None))
+            if cached_plan is not None and abs(tnow - cached_ts) < 30.0:
+                return cached_plan
+            tpath = self.cfg.get('colab_tranches_path') or cp.get('tranches_file')
+            if not tpath and self.cfg.get('policy_path'):
+                pp = os.path.expanduser(str(self.cfg['policy_path']))
+                tpath = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(pp))), '_dashboard', 'colab-tranches.json')
+            if tpath:
+                try:
+                    with open(os.path.expanduser(str(tpath))) as f:
+                        tranches = (json.load(f) or {}).get('tranches') or []
+                except (OSError, ValueError):
+                    tranches = []
+            else:
+                tranches = []
+        from datetime import datetime, timezone, timedelta
+        active = []
+        for b in tranches or ():
+            try:
+                rem = float(b.get('remaining_cu') or 0.0)
+                exp_s = str(b.get('expires_at') or '')
+                if rem <= 1e-6 or not exp_s:
+                    continue
+                dt = datetime.fromisoformat(exp_s.replace('Z', '+00:00'))
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone(timedelta(hours=8)))
+                active.append((dt.timestamp(), rem, b))
+            except (ValueError, TypeError):
+                continue
+        active.sort(key=lambda x: x[0])
+        if not active:
+            plan = dict(lead_days=lead, max_cu_h=cap, total_remaining_cu=0.0, required_cu_h=0.0,
+                        pressure=0.0, urgency=0.0, score_mult=1.0, burn=False, open_a100=False,
+                        ignore_cu_floor=False, nearest_tranche=None, nearest_deadline=None, days_to_deadline=None)
+        else:
+            cum_cu, max_req, min_days, nearest_id, nearest_dl = 0.0, 0.0, None, None, None
+            for exp_ts, rem, b in active:
+                cum_cu += rem
+                dl_ts = exp_ts - lead * 86400.0
+                days_dl = (dl_ts - tnow) / 86400.0
+                req_h = cum_cu / max((dl_ts - tnow) / 3600.0, 1.0)
+                if req_h > max_req:
+                    max_req = req_h
+                if min_days is None or days_dl < min_days:
+                    min_days = days_dl
+                    nearest_id = b.get('id')
+                    nearest_dl = datetime.fromtimestamp(dl_ts, timezone(timedelta(hours=8))).date().isoformat()
+            pressure = max_req / cap
+            if min_days <= 0.0:
+                tf = 1.0
+            elif min_days <= 7.0:
+                tf = 0.70 + 0.30 * (1.0 - min_days / 7.0)
+            elif min_days <= 30.0:
+                tf = 0.25 + 0.45 * (1.0 - (min_days - 7.0) / 23.0)
+            else:
+                tf = max(0.05, 0.25 * (30.0 / min_days))
+            urg = round(max(min(pressure, 2.0), tf), 4)
+            if urg >= 0.85:
+                mult = 0.005
+            elif urg >= 0.35:
+                mult = round(min(0.20, 0.05 / urg), 4)
+            elif urg >= 0.12:
+                mult = round(max(0.25, 1.0 - 2.0 * urg), 4)
+            else:
+                mult = 1.0
+            plan = dict(lead_days=lead, max_cu_h=cap, total_remaining_cu=round(cum_cu, 4),
+                        required_cu_h=round(max_req, 3), pressure=round(pressure, 4), urgency=urg,
+                        score_mult=mult, burn=(urg >= 0.35), open_a100=((urg >= 0.50) or (max_req > 3.88)),
+                        ignore_cu_floor=((min_days <= 14.0) or (pressure >= 0.35)),
+                        nearest_tranche=nearest_id, nearest_deadline=nearest_dl,
+                        days_to_deadline=round(min_days, 2))
+        if cp.get('tranches') is None:
+            self._colab_expiry_cache = (tnow, plan)
+        return plan
+
     def _inject_default_env(self, t, h):
         """Auto-inject per-line locked environment (line_default_env) for GPU tasks without explicit # env=."""
         dmap = self.cfg.get('line_default_env') or {}
@@ -581,6 +680,9 @@ class Hub(PortableHub):
         if h.get('env') or str(h.get('no_default_env') or '').lower() in ('1', 'true', 'yes') or re.search(r'(?m)^#\s*no_default_env\s*=\s*(1|true|yes)\b', t.script or '', re.I):
             return
         if any(str(a).startswith('env:') for a in (t.artifacts_in or ())):
+            return
+        if re.search(r'/bin/python[0-9.]*(?![A-Za-z0-9_.\-])|\b(conda|mamba|micromamba)\s+(activate|run)\b|(^|[\s;&|])(source|\.)\s+\S*/bin/activate\b',
+                     t.script or '', re.M):
             return
         tag = str(dmap.get(t.line) or '').strip()
         if not tag:
@@ -602,13 +704,14 @@ class Hub(PortableHub):
         sc = t.script or ''
         if not sc or '/' not in sc:
             return
-        blocked_subs = tuple(str(x).lower() for x in ((apn or {}).get('blocked_substrings') or ()) if x) if isinstance(apn, dict) else ()
+        no_priv = self.no_privacy_rules()
+        blocked_subs = () if no_priv else (tuple(str(x).lower() for x in ((apn or {}).get('blocked_substrings') or ()) if x) if isinstance(apn, dict) else ())
         cands = []
         for aid, rmap in self.replicas.items():
             if not aid or aid.startswith(('work:', 'work-static:', 'work-partial:', 'code:', 'env:', 'gitbundle-')):
                 continue
             art = self.artifacts.get(aid)
-            if art and art.privacy_tier == 'restricted' and art.whitelist and len(art.whitelist) <= 1:
+            if not no_priv and art and art.privacy_tier == 'restricted' and art.whitelist and len(art.whitelist) <= 1:
                 continue
             if blocked_subs and any(b in aid.lower() for b in blocked_subs):
                 continue
@@ -652,9 +755,10 @@ class Hub(PortableHub):
             return
         if COLAB_POOL in (self.replicas.get(aid) or {}):
             return
-        if a.privacy_tier != 'normal':
+        no_priv = self.no_privacy_rules()
+        if not no_priv and a.privacy_tier != 'normal':
             return
-        blocked_subs = tuple(str(x).lower() for x in (adm.get('blocked_substrings') or ()) if x)
+        blocked_subs = () if no_priv else tuple(str(x).lower() for x in (adm.get('blocked_substrings') or ()) if x)
         if blocked_subs and (any(b in aid.lower() for b in blocked_subs) or any(b in str(path or '').lower() for b in blocked_subs)):
             return
         with self._mirror_lock:
@@ -674,8 +778,10 @@ class Hub(PortableHub):
                             ok, detail = False, 'auto_drive_mirror.script not configured'
                         else:
                             dbp = os.path.expanduser(self.cfg.get('db', '~/.xkernel/hub.db'))
-                            r = subprocess.run([sys.executable, script, 'mirror', '--db', dbp, '--only', aid],
-                                               capture_output=True, text=True, timeout=int(adm.get('timeout_s', 7200)))
+                            cmd_m = [sys.executable, script, 'mirror', '--db', dbp, '--only', aid]
+                            if no_priv:
+                                cmd_m.append('--no-privacy-rules')
+                            r = subprocess.run(cmd_m, capture_output=True, text=True, timeout=int(adm.get('timeout_s', 7200)))
                             ok = (r.returncode == 0)
                             detail = (r.stdout or r.stderr)[-240:]
                     self.log('AUTO_DRIVE_MIRROR_DONE' if ok else 'AUTO_DRIVE_MIRROR_ERR',
@@ -693,11 +799,13 @@ class Hub(PortableHub):
         hw_timing_fairness / eval_holdout（私有全池可跑、严禁公网 Colab）把大批作业锁死单机、他机空卡的漏洞。绝不软化 sealed_data /
         checkpoint_resume / vllm_whole_card / huge_data / 非 normal 隐私分级 / exclusive_gpu。"""
         ps = self.cfg.get('pin_soften') or {}
-        if not ps.get('enabled') or t.pools is None or t.exclusive or t.privacy_tier != 'normal':
+        no_priv = self.no_privacy_rules()
+        if not ps.get('enabled') or t.pools is None or t.exclusive or (not no_priv and t.privacy_tier != 'normal'):
             return
         reason = str(h.get('pin_reason') or '').strip()
         toks = set(PIN.parse(reason))
-        if not toks or (toks & {'sealed_data', 'checkpoint_resume', 'vllm_whole_card', 'huge_data'}):
+        hard_keep = {'checkpoint_resume', 'vllm_whole_card', 'huge_data'} if no_priv else {'sealed_data', 'checkpoint_resume', 'vllm_whole_card', 'huge_data'}
+        if not toks or (toks & hard_keep):
             return
         if any(x not in self.artifacts or not self.replicas.get(x) for x in t.artifacts_in):
             return
@@ -707,7 +815,10 @@ class Hub(PortableHub):
                 return
         soften_why = None
         mark_private_only = False
-        if 'eval_holdout' in toks:
+        if no_priv and (toks & {'sealed_data', 'eval_holdout'}):
+            soften_why = 'no_privacy_rules -> all reachable pools (incl. Colab) + soft prefer'
+            t.privacy_tier = 'normal'
+        elif 'eval_holdout' in toks:
             soften_why = 'eval_holdout -> all private non-Colab pools (privacy_tier=restricted) + soft prefer'
             mark_private_only = True
         elif 'debug_single_host' in toks:
@@ -979,7 +1090,7 @@ class Hub(PortableHub):
             raise ValueError(f"artifact '{aid}' 未登记（先执行 xctl stage register {aid} <路径> --pool <池>）")
         reps = self.replicas.get(aid, {})
         a_wl = set(a.whitelist or [])
-        if a.privacy_tier == 'restricted' and (dst == 'pool:drive' or (a_wl and dst not in a_wl)):
+        if not self.no_privacy_rules() and a.privacy_tier == 'restricted' and (dst == 'pool:drive' or (a_wl and dst not in a_wl)):
             raise ValueError(f'artifact {aid} is restricted; {dst} is outside its whitelist')
         src = src or next(iter(sorted(reps)), None)
         if src is None:
@@ -1706,8 +1817,11 @@ class Hub(PortableHub):
             for aid, kind, rr, _pid in self.work_inputs(t):
                 if kind == 'work-static':
                     rels += [r for r in rr if r not in rels]
-        deny = tuple(self.cfg.get('colab_deny_inputs') or ())
-        rels = [r for r in dict.fromkeys(rels) if not colab_denied(r, deny)]
+        if self.no_privacy_rules():
+            rels = list(dict.fromkeys(rels))
+        else:
+            deny = tuple(self.cfg.get('colab_deny_inputs') or ())
+            rels = [r for r in dict.fromkeys(rels) if not colab_denied(r, deny)]
         if existing:
             w = self.colab_work()
             rels = [r for r in rels if os.path.exists(os.path.join(w, r))]
@@ -1725,6 +1839,13 @@ class Hub(PortableHub):
         if tag and h.get('env') != tag:
             add.append(f'# env={tag}')
         hdr = t.hdr or {}
+        aliases = hdr.get('path_aliases') or {}
+        for phys, aid in sorted(aliases.items(), key=lambda kv: -len(kv[0])):
+            rep = (self.replicas.get(aid) or {}).get(COLAB_POOL)
+            if phys and rep and phys in text:
+                mount = rep.partition('@')[2] or aid
+                text = re.sub(r'(?<![A-Za-z0-9_.\-/])' + re.escape(phys) + r'(?=$|[\s"\'/,:;)\]}])',
+                              lambda _, m=mount: f'$XP_DATA/{m}', text)
         if hdr.get('code_sha') and hdr.get('code'):
             add += [f"# xk_code={','.join(c.strip().strip('/') for c in hdr['code'] if c)}", f"# xk_code_sha={hdr['code_sha']}"]
         if not add:
@@ -1807,30 +1928,33 @@ class Hub(PortableHub):
         fam = t.family or t.id
         if self.colab_blocked(fam, now=now):
             return self.colab_block_text(fam, now)
-        if cp.get('require_local_smoke') and not self.fam_has_success(fam):
+        plan = self.colab_expiry_plan(now)
+        if cp.get('require_local_smoke') and plan.get('urgency', 0.0) < 0.50 and not self.fam_has_success(fam):
             return f'同族 {fam} 尚无本地成功样本（colab.require_local_smoke 门禁：先在本地跑通 1 次再自动溢出 Colab）'
         if not (rq.vram > 0 or t.exclusive):
             return 'Colab 只跑 GPU 作业'
         if rq.vram > slot_max + 1e-9:
             return f'显存需求 {rq.vram:g} GiB > Colab 最大卡 {slot_max:g} GiB'
+        no_priv = self.no_privacy_rules()
         for x in t.artifacts_in:
             art = self.artifacts.get(x)
             if art is None:
                 return f'needs 标签 {x} 未登记'
-            if art.privacy_tier != 'normal':
+            if not no_priv and art.privacy_tier != 'normal':
                 return f'needs 标签 {x} 是 {art.privacy_tier}'
             if COLAB_POOL not in self.replicas.get(x, {}) and art.kind not in ('work', 'work-static', 'env'):
                 return f'needs 标签 {x} 没有 pool:drive 副本（在 {",".join(sorted(self.replicas.get(x, {}))) or "无"}）'
-        r = self._colab_static.get(t.id)
+        ckey = (t.id, no_priv)
+        r = self._colab_static.get(ckey)
         if r is None:
-            r = self._colab_static[t.id] = (colab_static_block(t), script_data_mounts(t.script), tuple(colab_work_reads(t)))
+            r = self._colab_static[ckey] = (colab_static_block(t, no_privacy=no_priv), script_data_mounts(t.script), tuple(colab_work_reads(t)))
         if r[0]:
             return r[0]
         mounts = {(self.replicas[x][COLAB_POOL].partition('@')[2] or x) for x in t.artifacts_in if COLAB_POOL in self.replicas.get(x, {})}
         miss = sorted(r[1] - mounts)
         if miss:
             return f'脚本读 $XP_DATA/{miss[0]}，但没有对应的 needs 标签 Drive 副本挂到这个名字'
-        deny = tuple(self.cfg.get('colab_deny_inputs') or ())
+        deny = () if no_priv else tuple(self.cfg.get('colab_deny_inputs') or ())
         ok_rels = []
         for x in extra_in:
             if x.startswith('env:'):
@@ -1838,21 +1962,23 @@ class Hub(PortableHub):
             art = self.artifacts.get(x)
             if art is None:
                 return f'输入 {x} 还没登记（测量中）'
-            if art.privacy_tier != 'normal':
+            if not no_priv and art.privacy_tier != 'normal':
                 return f'输入 {x} 是 {art.privacy_tier}（封存/test 不进 Colab）'
-            for rel in list(art.rels or []) or [x.split(':', 2)[-1]]:
-                d = colab_denied(rel, deny)
-                if d:
-                    return f'输入 {x} 命中{d}'
+            if not no_priv:
+                for rel in list(art.rels or []) or [x.split(':', 2)[-1]]:
+                    d = colab_denied(rel, deny)
+                    if d:
+                        return f'输入 {x} 命中{d}'
             reps = self.replicas.get(x) or {}
             if COLAB_RELAY_POOL not in reps and not (self.stageable(x, art) and any(self.relay.reachable(p) for p in reps)):
                 return f'输入 {x} 不在 hub-host、也没法经中转送过去（副本在 {",".join(sorted(reps)) or "无"}）'
             ok_rels += list(art.rels or [])
         w = self.colab_work()
         for rel in r[2]:
-            d = colab_denied(rel, deny)
-            if d:
-                return f'脚本读 $XP_WORK/{rel}，命中{d}'
+            if not no_priv:
+                d = colab_denied(rel, deny)
+                if d:
+                    return f'脚本读 $XP_WORK/{rel}，命中{d}'
             if not (any(rel == o or rel.startswith(o.rstrip('/') + '/') for o in ok_rels) or os.path.exists(os.path.join(w, rel))):
                 return f'脚本读 $XP_WORK/{rel}：hub-host 上没有，也没有登记的上游产物/静态输入可经中转带过去'
         return self.colab_hard_block(t, cp, now)
@@ -2709,7 +2835,13 @@ class Hub(PortableHub):
         p = dict(self.cfg.get('solver', {}))
         p['colab_min_gain_s'] = float(cp.get('min_gain_s', 600))
         p['colab_upload_s'] = float(cp.get('upload_s', 60))
-        p['colab_burn'] = bool(cp.get('burn_mode', False))
+        plan = self.colab_expiry_plan(now)
+        p['colab_urgency'] = plan['urgency']
+        p['colab_score_mult'] = plan['score_mult']
+        p['colab_open_a100'] = plan['open_a100']
+        p['colab_burn'] = bool(cp.get('burn_mode', False)) or bool(plan['burn'])
+        p['colab_expiry_plan'] = plan
+        p['no_privacy_rules'] = self.no_privacy_rules()
         p['colab_relay_pool'] = self.cfg.get('colab_relay_pool', COLAB_RELAY_POOL)
         p['colab_speed'] = dict(solver.DEFAULTS['colab_speed'], **(cp.get('speed') or {}))
         pmach = self.policy.get('machines') or {}
