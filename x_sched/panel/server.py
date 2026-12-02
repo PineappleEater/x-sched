@@ -739,11 +739,13 @@ def make_handler(st, wr, dash_cfg, origins=()):
         def log_message(self, *a):
             pass
 
-        def send(self, code, data, ctype='application/json; charset=utf-8', cache='no-store'):
+        def send(self, code, data, ctype='application/json; charset=utf-8', cache='no-store', etag=None):
+            if etag and etag in (self.headers.get('If-None-Match') or ''):
+                return self.head(304, {'ETag': etag, 'Cache-Control': cache, 'Vary': 'Accept-Encoding', 'Content-Length': '0'})
             gz = 'gzip' in (self.headers.get('Accept-Encoding') or '') and len(data) > 1400
             data = gzip.compress(data, 5) if gz else data
             self.head(code, {'Content-Type': ctype, 'Content-Length': str(len(data)), 'Cache-Control': cache, 'Vary': 'Accept-Encoding',
-                             **({'Content-Encoding': 'gzip'} if gz else {})})
+                             **({'ETag': etag} if etag else {}), **({'Content-Encoding': 'gzip'} if gz else {})})
             self.wfile.write(data)
 
         def head(self, code, hdr):
@@ -806,10 +808,26 @@ def make_handler(st, wr, dash_cfg, origins=()):
             f = os.path.realpath(os.path.join(STATIC, rel))
             if not f.startswith(os.path.realpath(STATIC) + os.sep) or not os.path.isfile(f):
                 return self.js({'error': '没有这个文件'}, 404)
+            st_ = os.stat(f)
+            qs = parse_qs(urlparse(self.path).query)
+            is_imm = bool(qs.get('v')) or f.endswith('.woff2')
+            cache = 'public, max-age=31536000, immutable' if is_imm else 'no-cache'
             ctype = ctype or {'.js': 'text/javascript', '.css': 'text/css', '.woff2': 'font/woff2'}.get(os.path.splitext(f)[1]) \
                 or mimetypes.guess_type(f)[0] or 'application/octet-stream'
+            full_ct = ctype if ctype.startswith(('font', 'image')) else ctype.split(';')[0] + '; charset=utf-8'
+            if rel == 'index.html':
+                with open(f, 'r', encoding='utf-8') as fh:
+                    html_txt = fh.read()
+                cfg_s = json.dumps(dash_cfg, ensure_ascii=False, separators=(',', ':')).replace('</', '<\\/')
+                html_txt = html_txt.replace('<script src="/api/config.js"></script>', f'<script>window.__DASH_CONFIG={cfg_s};</script>', 1)
+                raw = html_txt.encode('utf-8')
+                etag = '"' + hashlib.sha256(raw).hexdigest()[:16] + '"'
+                return self.send(200, raw, full_ct, cache, etag=etag)
+            etag = '"' + format(st_.st_mtime_ns ^ st_.st_size, 'x')[-12:] + '"'
+            if etag in (self.headers.get('If-None-Match') or ''):
+                return self.head(304, {'ETag': etag, 'Cache-Control': cache, 'Vary': 'Accept-Encoding', 'Content-Length': '0'})
             with open(f, 'rb') as fh:
-                self.send(200, fh.read(), ctype if ctype.startswith(('font', 'image')) else ctype.split(';')[0] + '; charset=utf-8', 'no-cache')
+                self.send(200, fh.read(), full_ct, cache, etag=etag)
 
         def events(self):
             """现网同名 SSE：数据变了就发 event: changed；60 秒后关闭让浏览器重连。"""

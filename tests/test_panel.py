@@ -142,6 +142,38 @@ class PanelDemoTests(unittest.TestCase):
         # Reset back to baseline for order independence
         self._post("/api/demo/action", {"action": "reset"})
 
+    def test_http11_keepalive_etag_and_immutable_assets(self):
+        import http.client
+
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        try:
+            conn.request("GET", "/", headers={"Accept-Encoding": "gzip"})
+            r1 = conn.getresponse()
+            body1 = r1.read()
+            fd1 = conn.sock.fileno()
+            etag = r1.getheader("ETag")
+            self.assertEqual(r1.status, 200)
+            self.assertTrue(etag)
+            self.assertIn(b"window.__DASH_CONFIG=", body1 if r1.getheader("Content-Encoding") != "gzip" else __import__("gzip").decompress(body1))
+
+            # Second GET on the exact same persistent HTTP/1.1 TCP connection returns 304 (0 bytes)
+            conn.request("GET", "/", headers={"If-None-Match": etag})
+            r2 = conn.getresponse()
+            body2 = r2.read()
+            self.assertEqual(r2.status, 304)
+            self.assertEqual(body2, b"")
+            self.assertEqual(conn.sock.fileno(), fd1)
+
+            # Versioned static asset gets immutable Cache-Control + ETag 304
+            conn.request("GET", "/static/polish.css?v=test123")
+            r3 = conn.getresponse()
+            r3.read()
+            self.assertEqual(r3.status, 200)
+            self.assertIn("immutable", r3.getheader("Cache-Control", ""))
+            self.assertEqual(conn.sock.fileno(), fd1)
+        finally:
+            conn.close()
+
 
 if __name__ == "__main__":
     unittest.main()
