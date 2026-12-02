@@ -2,11 +2,13 @@
 (() => {
   "use strict";
   const active = new Map(),
-    states = new WeakMap(),
-    css = document.createElement("link");
-  css.rel = "stylesheet";
-  css.href = "/api/trends?asset=trend-chart.css";
-  document.head.append(css);
+    states = new WeakMap();
+  if (!document.querySelector('link[href*="trend-chart.css"]')) {
+    const css = document.createElement("link");
+    css.rel = "stylesheet";
+    css.href = "/api/trends?asset=trend-chart.css";
+    document.head.append(css);
+  }
   const text = (name, fallback) =>
     getComputedStyle(document.documentElement).getPropertyValue(name).trim() ||
     fallback;

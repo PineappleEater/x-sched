@@ -174,6 +174,35 @@ class PanelDemoTests(unittest.TestCase):
         finally:
             conn.close()
 
+    def test_backlog_batch_machine_history_preloaded_css_and_sse_baseline(self):
+        import socket as _sock
+        self.assertGreaterEqual(P.FastThreadingHTTPServer.request_queue_size, 128)
+        code, hdrs, body = self._get("/")
+        self.assertEqual(code, 200)
+        self.assertIn(b'/api/trends?asset=trend-chart.css&v=', body)
+
+        code, _, raw = self._get("/api/machine-history?host=all&range=1h")
+        self.assertEqual(code, 200)
+        data = json.loads(raw)
+        self.assertEqual(data["host"], "all")
+        self.assertIsInstance(data.get("hosts"), dict)
+
+        with _sock.create_connection(("127.0.0.1", self.port), timeout=5) as s:
+            s.sendall(b"GET /api/dashboard-events HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            s.settimeout(1.4)
+            buf = b""
+            try:
+                while True:
+                    chunk = s.recv(4096)
+                    if not chunk:
+                        break
+                    buf += chunk
+            except _sock.timeout:
+                pass
+        self.assertIn(b"200 OK", buf)
+        self.assertIn(b"retry: 1000", buf)
+        self.assertNotIn(b"event: changed", buf)
+
 
 if __name__ == "__main__":
     unittest.main()

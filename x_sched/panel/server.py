@@ -13,6 +13,12 @@
 import argparse, collections, copy, gzip, hashlib, hmac, ipaddress, json, mimetypes, os, secrets, sqlite3, threading, time
 import urllib.error, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+
+class FastThreadingHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+    request_queue_size = 128
+    daemon_threads = True
 from urllib.parse import parse_qs, urlparse
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -556,9 +562,14 @@ def history_payload(st, rng):
 
 def machine_history(st, host, rng):
     now, span = time.time(), SPANS.get(rng, 3600)
+    def _fmt(rows):
+        return [{'ts': f['ts'], 'gpu': f.get('gpu'), 'own': f.get('own'), 'other': f.get('other'),
+                 'gib': f.get('gib'), 'gpus': f['gpus'], 'resolution_s': f.get('resolution_s', 10)} for f in rows]
+    if host == 'all':
+        by_host = st.hist.frames(span, now)
+        return {'ts': now, 'host': 'all', 'range': rng, 'hosts': {h: _fmt(rows) for h, rows in by_host.items()}}
     rows = st.hist.frames(span, now, host).get(host, [])
-    return {'ts': now, 'host': host, 'range': rng, 'rows': [{'ts': f['ts'], 'gpu': f.get('gpu'), 'own': f.get('own'), 'other': f.get('other'),
-                                                             'gib': f.get('gib'), 'gpus': f['gpus'], 'resolution_s': f.get('resolution_s', 10)} for f in rows]}
+    return {'ts': now, 'host': host, 'range': rng, 'rows': _fmt(rows)}
 
 
 def idle_payload(st, rng):
@@ -820,6 +831,10 @@ def make_handler(st, wr, dash_cfg, origins=()):
                     html_txt = fh.read()
                 cfg_s = json.dumps(dash_cfg, ensure_ascii=False, separators=(',', ':')).replace('</', '<\\/')
                 html_txt = html_txt.replace('<script src="/api/config.js"></script>', f'<script>window.__DASH_CONFIG={cfg_s};</script>', 1)
+                if 'trend-chart.css' not in html_txt and '</head>' in html_txt:
+                    tc_p = os.path.join(STATIC, 'trend-chart.css')
+                    tc_v = format(os.stat(tc_p).st_mtime_ns ^ os.stat(tc_p).st_size, 'x')[-10:] if os.path.exists(tc_p) else '1'
+                    html_txt = html_txt.replace('</head>', f'<link rel="stylesheet" href="/api/trends?asset=trend-chart.css&v={tc_v}"></head>', 1)
                 raw = html_txt.encode('utf-8')
                 etag = '"' + hashlib.sha256(raw).hexdigest()[:16] + '"'
                 return self.send(200, raw, full_ct, cache, etag=etag)
@@ -830,16 +845,18 @@ def make_handler(st, wr, dash_cfg, origins=()):
                 self.send(200, fh.read(), full_ct, cache, etag=etag)
 
         def events(self):
-            """现网同名 SSE：数据变了就发 event: changed；60 秒后关闭让浏览器重连。"""
+            """现网同名 SSE：建连以当前快照版本为基线，只在数据真正变化时推 event: changed；60 秒后关闭让浏览器重连。"""
             self.head(200, {'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', 'Connection': 'close'})
-            self.close_connection, seen = True, None
+            self.close_connection, seen = True, st.snap_ver
             try:
+                self.wfile.write(b'retry: 1000\n\n')
+                self.wfile.flush()
                 for _ in range(60):
+                    time.sleep(1)
                     if st.snap_ver != seen:                      # 只在快照变了时通知（遥测每秒都变，不算）
                         self.wfile.write(b'event: changed\ndata: {}\n\n')
                         self.wfile.flush()
                         seen = st.snap_ver
-                    time.sleep(1)
             except (BrokenPipeError, ConnectionResetError, OSError):
                 pass
 
@@ -925,7 +942,7 @@ def make_server(argv=None):
         threading.Thread(target=st.stream_loop, daemon=True).start()
         threading.Thread(target=st.poll_loop, args=(a.snap_every,), daemon=True).start()
 
-    srv = ThreadingHTTPServer((a.bind, a.port), make_handler(st, Writes(st), dash, tuple(a.public_origin)))
+    srv = FastThreadingHTTPServer((a.bind, a.port), make_handler(st, Writes(st), dash, tuple(a.public_origin)))
     srv.daemon_threads = True
     srv.state = st
     mode = 'DEMO (synthetic 4-node lab)' if a.demo else f'hub={a.hub} db={a.db}'
