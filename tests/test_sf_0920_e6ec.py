@@ -369,6 +369,67 @@ class SF0920RelayTimeoutAndZombieTests(unittest.TestCase):
                 zs_uid0 = ag2.scan_d_zombies({300: ("sm-job", "sm")}, proc=td, uid=0, agent_pid=50)
             self.assertEqual(sorted(z["pid"] for z in zs_uid0), [302, 303])
 
+    def test_async_scan_timeout_single_flight_and_d_sibling_thread_guard(self) -> None:
+        import threading
+
+        # 1) Sibling thread in D state under /proc/<pid>/task/<tid>/stat skips cmdline/environ reads
+        with tempfile.TemporaryDirectory() as td:
+            hz = int(os.sysconf("SC_CLK_TCK") or 100)
+            uptime_s = 5 * 86400.0
+            with open(os.path.join(td, "uptime"), "w", encoding="utf-8") as fh:
+                fh.write(f"{uptime_s} 0.0\n")
+            start_t = int(1 * 86400 * hz)
+            pdir = _write_proc(
+                td, 4001, comm="python3", state="R", ppid=1,
+                utime_ticks=int(4 * 86400 * 0.60 * hz), start_ticks=start_t,
+                cmdline="python3 /opt/tools/scripts/mem_guard.py",
+            )
+            # Add a sibling thread 4002 in state 'D' -> has_d_thread(4001) must skip reading cmdline!
+            tdir = os.path.join(pdir, "task", "4002")
+            os.makedirs(tdir)
+            tfields = ["D", "1", "4001", "4001"] + ["0"] * 15 + [str(start_t), "0", "0"]
+            with open(os.path.join(tdir, "stat"), "w", encoding="utf-8") as fh:
+                fh.write(f"4002 (python3) {' '.join(tfields)}\n")
+
+            ag = A.Agent.__new__(A.Agent)
+            ag.cfg = {"d_zombie_min_age_s": 86400.0}
+            zs = ag.scan_d_zombies({}, proc=td, uid=os.getuid(), agent_pid=999999)
+            self.assertEqual(len(zs), 1)
+            self.assertEqual(zs[0]["cmd"], "", "cmdline must not be opened when a sibling thread is in D state")
+
+        # 2) run_d_zombie_scan enforces timeout, preserves last good result, and stays single-flight
+        ag_t = A.Agent.__new__(A.Agent)
+        ag_t.cfg = {"d_zombie_scan_timeout_s": 0.12}
+        ag_t.d_zombies = [{"pid": 888, "kind": "d_state"}]
+        ag_t.outbox = []
+        events = []
+        ag_t.emit = lambda ev, **kw: events.append((ev, kw))
+
+        release = threading.Event()
+        calls = []
+
+        def _hung_scan(_jmap):
+            calls.append(1)
+            release.wait(5.0)
+            return [{"pid": 999, "kind": "orphan_py"}]
+
+        t0 = time.monotonic()
+        r1 = ag_t.run_d_zombie_scan({}, scan_fn=_hung_scan)
+        self.assertLess(time.monotonic() - t0, 1.0)
+        self.assertEqual(r1, [{"pid": 888, "kind": "d_state"}])
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0][0], "d_zombie_scan_stalled")
+
+        # Second tick while previous thread is still blocked: returns immediately without spawning a 2nd thread or re-alerting
+        r2 = ag_t.run_d_zombie_scan({}, scan_fn=_hung_scan)
+        self.assertEqual(r2, [{"pid": 888, "kind": "d_state"}])
+        self.assertEqual(len(calls), 1, "must not spawn duplicate stuck scan threads")
+        self.assertEqual(len(events), 1, "must edge-trigger stall alert once")
+
+        release.set()
+        ag_t._dz_thread.join(timeout=2.0)
+        self.assertEqual(ag_t.d_zombies, [{"pid": 999, "kind": "orphan_py"}])
+
 
 if __name__ == "__main__":
     unittest.main()

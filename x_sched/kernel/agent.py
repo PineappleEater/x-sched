@@ -1040,12 +1040,37 @@ class Agent:
 
         cmd_cache = {}
         env_cache = {}
+        d_thr_cache = {}
+
+        def has_d_thread(p):
+            if p in d_thr_cache:
+                return d_thr_cache[p]
+            inf = own_procs.get(p)
+            if inf and inf['state'] == 'D':
+                d_thr_cache[p] = True
+                return True
+            tdir = os.path.join(proc, str(p), 'task')
+            res = False
+            if os.path.isdir(tdir):
+                try:
+                    for tid in os.listdir(tdir):
+                        if not tid.isdigit():
+                            continue
+                        with open(os.path.join(tdir, tid, 'stat')) as _tf:
+                            tinf = self._parse_proc_stat(_tf.read())
+                        if tinf and tinf['state'] == 'D':
+                            res = True
+                            break
+                except OSError:
+                    pass
+            d_thr_cache[p] = res
+            return res
 
         def read_non_d_cmdline(p):
             if p in cmd_cache:
                 return cmd_cache[p]
             inf = own_procs.get(p)
-            if not inf or inf['state'] == 'D':
+            if not inf or has_d_thread(p):
                 return ''
             txt = ''
             try:
@@ -1061,7 +1086,7 @@ class Agent:
             if p in env_cache:
                 return env_cache[p]
             inf = own_procs.get(p)
-            if not inf or inf['state'] == 'D':
+            if not inf or has_d_thread(p):
                 return b''
             raw = b''
             try:
@@ -1227,6 +1252,47 @@ class Agent:
         self._proc_cpu_hist = next_hist
         found.sort(key=lambda x: (-int(x.get('age_s') or 0), int(x.get('pid') or 0)))
         return found[:20]
+
+    def run_d_zombie_scan(self, jmap, timeout_s=None, scan_fn=None):
+        """单飞守护线程执行 scan_d_zombies（默认超时 10s）：若目标进程某线程持 mmap_lock 卡死在 NFS 缺页，
+        绝不阻塞 monitor 主循环（采样 / kill 升级 / 心跳），超时沿用上一轮结果并单次告警。"""
+        cfg = getattr(self, 'cfg', None) or {}
+        tmo = float(cfg.get('d_zombie_scan_timeout_s', 10.0) if timeout_s is None else timeout_s)
+        prev_th = getattr(self, '_dz_thread', None)
+        if prev_th is not None and prev_th.is_alive():
+            if not getattr(self, '_dz_stall_warned', False):
+                self._dz_stall_warned = True
+                if hasattr(self, 'emit') and hasattr(self, 'outbox'):
+                    self.emit('d_zombie_scan_stalled', timeout_s=tmo)
+                print(json.dumps(dict(ts=time.time(), event='D_ZOMBIE_SCAN_STALLED', timeout_s=tmo)), flush=True)
+            return getattr(self, 'd_zombies', None) or []
+
+        if getattr(self, '_dz_stall_warned', False):
+            self._dz_stall_warned = False
+            print(json.dumps(dict(ts=time.time(), event='D_ZOMBIE_SCAN_RECOVERED')), flush=True)
+
+        fn = scan_fn or self.scan_d_zombies
+        done = threading.Event()
+
+        def _worker():
+            try:
+                self.d_zombies = fn(jmap)
+            except Exception as exc:  # noqa: BLE001
+                print(json.dumps(dict(ts=time.time(), event='D_ZOMBIE_SCAN_ERR', error=repr(exc)[:200])), flush=True)
+            finally:
+                done.set()
+
+        th = threading.Thread(target=_worker, name='xk-dz-scan', daemon=True)
+        self._dz_thread = th
+        th.start()
+        if done.wait(max(0.05, tmo)):
+            return getattr(self, 'd_zombies', None) or []
+
+        self._dz_stall_warned = True
+        if hasattr(self, 'emit') and hasattr(self, 'outbox'):
+            self.emit('d_zombie_scan_stalled', timeout_s=tmo)
+        print(json.dumps(dict(ts=time.time(), event='D_ZOMBIE_SCAN_STALLED', timeout_s=tmo)), flush=True)
+        return getattr(self, 'd_zombies', None) or []
 
     # ------------------------------------------------------------ 与 hub 同步
     def heartbeat(self):
@@ -2111,7 +2177,7 @@ class Agent:
                     with self.lock:
                         self.reap_strays(None, min_age=float(self.cfg.get('strays_min_age_s', 600)))
                         jmap = {int(j['pid']): (j.get('name', ''), j.get('line', '')) for j in self.jobs.values() if j.get('pid')}
-                    self.d_zombies = self.scan_d_zombies(jmap)
+                    self.run_d_zombie_scan(jmap)
                 if full and now - caps_ts > 3600:
                     caps_ts = now
                     threading.Thread(target=self.detect_capabilities, daemon=True).start()
