@@ -563,11 +563,24 @@ class VerifyOutputsGuards(Base):
         with mock.patch.object(A, '_write_json', side_effect=OSError(errno.EDQUOT, 'Disk quota exceeded')):
             ag.emit('exit', attempt='j~1', rc=0, reason='')
             ag.save_job(dict(attempt='j~1', name='j'))
-            self.assertEqual((ag.heartbeat().get('disk_write_err') or {}).get('errno'), errno.EDQUOT)
+            hb = ag.heartbeat()
+            self.assertEqual((hb.get('disk_write_err') or {}).get('errno'), errno.EDQUOT)
+            self.assertIn('since', hb.get('disk_write_err') or {})
             self.assertTrue(ag.sync(0))
             self.assertEqual(ag.outbox, [])
         self.assertTrue(ag.sync(0))
         self.assertIsNone(ag.heartbeat().get('disk_write_err'))
+
+        # hub 5-min sustained disk_write_err alert
+        alerts = []
+        self.hub.alert_line = lambda line, msg, where='', dedup='': alerts.append((line, msg, where, dedup))
+        self.hub.op_poll(dict(host='a', hb=dict(pool='pool:a', cpu=8, ram_gib=32,
+                                                disk_write_err=dict(since=self.now - 100, ts=self.now, label='outbox', errno=122, err='EDQUOT'))), self.now)
+        self.assertEqual(alerts, [])
+        self.hub.op_poll(dict(host='a', hb=dict(pool='pool:a', cpu=8, ram_gib=32,
+                                                disk_write_err=dict(since=self.now - 100, ts=self.now + 240, label='outbox', errno=122, err='EDQUOT'))), self.now + 240)
+        self.assertEqual(len(alerts), 1)
+        self.assertEqual(alerts[0][0], 'scheduler')
 
 
 if __name__ == '__main__':

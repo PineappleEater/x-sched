@@ -404,7 +404,9 @@ class Agent:
             return True
         except OSError as e:
             now = time.time()
-            self._disk_write_err = dict(ts=round(now, 1), label=label, errno=getattr(e, 'errno', None), err=str(e)[:180])
+            prev = getattr(self, '_disk_write_err', None)
+            since = float(prev.get('since') or now) if isinstance(prev, dict) else now
+            self._disk_write_err = dict(since=round(since, 1), ts=round(now, 1), label=label, errno=getattr(e, 'errno', None), err=str(e)[:180])
             if now - getattr(self, '_disk_err_log_ts', 0.0) >= 60.0:
                 self._disk_err_log_ts = now
                 _safe_log(dict(event='disk_write_error', label=label, errno=getattr(e, 'errno', None), error=str(e)[:200]))
@@ -1718,9 +1720,17 @@ class Agent:
                 time.sleep(0.005)
         else:
             rcf = self.path('running', aid + '.rc')
-            with open(self.path('logs', c['name'] + '.log'), 'ab') as log:
+            try:
+                with open(self.path('logs', c['name'] + '.log'), 'ab') as log:
+                    p = subprocess.Popen(self.nice_prefix(j) + ['bash', '-c', WRAP, sp, rcf], cwd=self.work, env=env, stdin=subprocess.DEVNULL,
+                                         stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+            except OSError as e:
+                now_e = time.time()
+                prev = getattr(self, '_disk_write_err', None)
+                since = float(prev.get('since') or now_e) if isinstance(prev, dict) else now_e
+                self._disk_write_err = dict(since=round(since, 1), ts=round(now_e, 1), label='job_log', errno=getattr(e, 'errno', None), err=str(e)[:180])
                 p = subprocess.Popen(self.nice_prefix(j) + ['bash', '-c', WRAP, sp, rcf], cwd=self.work, env=env, stdin=subprocess.DEVNULL,
-                                     stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
             self.procs[aid], j['pid'], j['rcf'] = p, p.pid, rcf
             self.watch_exit(p)
         self.save_job(j)

@@ -1156,6 +1156,26 @@ class Hub(PortableHub):
                  paused=bool(hb.get('paused')), caps=frozenset(hb.get('caps', [])), agent_sha=hb.get('agent_sha'), shared=hb.get('shared_pools', []),
                  cpu_phys=float(hb.get('cpu_phys') or 0), load1m=hb.get('load1m'))
         self.pool_of.setdefault(host, h['pool'])
+        dwe = hb.get('disk_write_err')
+        alerted = getattr(self, '_disk_err_alerted', None)
+        if alerted is None:
+            alerted = self._disk_err_alerted = {}
+        if isinstance(dwe, dict) and dwe:
+            since = min(float(h.get('disk_err_since') or now), float(dwe.get('since') or dwe.get('ts') or now))
+            h['disk_err_since'] = since
+            dur = now - since
+            if dur >= 300.0 and now - float(alerted.get(host) or 0.0) >= 3600.0:
+                alerted[host] = now
+                self.log('AGENT_DISK_WRITE_ERR', host=host, duration_s=round(dur), label=dwe.get('label'), errno=dwe.get('errno'), err=dwe.get('err'))
+                if hasattr(self, 'alert_line'):
+                    self.alert_line(
+                        'scheduler',
+                        f'[AGENT_DISK_WRITE_ERR · {host}] agent local state write ({dwe.get("label") or "state"}) failing for {dur / 60:.0f} min ({dwe.get("err")})',
+                        where=host, dedup=f'agent_disk_err:{host}',
+                    )
+        else:
+            h.pop('disk_err_since', None)
+            alerted.pop(host, None)
         acks = set(body.get('acks') or [])
         if acks:
             with self.cmd_lock:
@@ -2823,7 +2843,8 @@ class Hub(PortableHub):
         hosts = {h: dict(pool=v['pool'], last=v['last'], stale=now - v['last'] > self.cfg.get('stale_s', 60), paused=v['paused'],
                          caps=sorted(v['caps']), mem=(v['hb'] or {}).get('mem'), agent_sha=v.get('agent_sha'), ram=v.get('ram'),
                          cpu=v.get('cpu'), load1m=v.get('load1m'),
-                         **({'d_zombies': (v['hb'] or {}).get('d_zombies')} if (v['hb'] or {}).get('d_zombies') else {}))
+                         **({'d_zombies': (v['hb'] or {}).get('d_zombies')} if (v['hb'] or {}).get('d_zombies') else {}),
+                         **({'disk_write_err': (v['hb'] or {}).get('disk_write_err')} if (v['hb'] or {}).get('disk_write_err') else {}))
                  for h, v in self.hosts.items()}
         eff = getattr(self, 'eff_state', {})
         slots = {s.id: dict(host=s.host, index=s.index, tier=s.tier, vram=s.vram, state=eff.get(s.id, s.state), idle_since=s.idle_since, quota_group=s.quota_group,
