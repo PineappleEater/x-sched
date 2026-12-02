@@ -141,9 +141,16 @@ def select_best_source_and_route(
 def _default_ssh_run(host: str, script: str, stdin_bytes: bytes | None = None, timeout: int = 300):
     if host in ("", "local"):
         argv = ["bash", "-c", script]
-    else:
-        argv = ["ssh", *DEFAULT_SSH_OPTS, host, "bash -c " + shlex.quote(script)]
-    return subprocess.run(argv, input=stdin_bytes, capture_output=True, timeout=timeout)
+        return subprocess.run(argv, input=stdin_bytes, capture_output=True, timeout=timeout)
+    import relay as _relay
+    tag = "xkr-" + os.urandom(6).hex()
+    rcmd = _relay.remote_wrap_cmd("bash -c " + shlex.quote(script), timeout, tag)
+    argv = ["ssh", *DEFAULT_SSH_OPTS, host, rcmd]
+    try:
+        return subprocess.run(argv, input=stdin_bytes, capture_output=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        _relay.Runner()._reap_remote(host, tag)
+        raise
 
 
 def push_bytes_resumable(

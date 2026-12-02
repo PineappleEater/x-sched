@@ -16,7 +16,7 @@
 本模块不碰 hub 状态：Relay.submit(job) 排队，pump() 按链路并发上限起线程执行，结束时调 deliver(job)（hub 把它排进自己的
 单写线程）。runner 可注入：测试用假的 ssh 执行器。纯标准库。"""
 from __future__ import annotations
-import glob, json, os, re, shlex, signal, socket, subprocess, threading, time
+import glob, json, math, os, re, shlex, signal, socket, subprocess, threading, time
 
 # ------------------------------------------------------------------ 脚本推断（纯函数）
 _REL = r'[\w.*/-]+'
@@ -257,6 +257,52 @@ def aside_script(base, rels, ts):
             f'for r in {q}; do if [ -e "$r" ] || [ -L "$r" ]; then mv "$r" "$r.pre-xk-{ts}"; echo "ASIDE $r"; fi; done\n')
 
 
+def remote_wrap_cmd(cmd: str, timeout: float, tag: str) -> str:
+    """SF-20261202-0920-e6ec：所有发往远端 ssh 的命令一律包进远端 timeout -k 30 独立进程组，并写 /tmp/<tag>.pgid。
+    严格不读 stdin、不写 stdout（保护 bash -s 与 tar/zstd 二进制流），即使 hub/ssh 断连，远端 timeout 仍会按时整组收尾。"""
+    t_sec = max(5, int(math.ceil(float(timeout or 600))) + 5)
+    inner = (
+        'PF="/tmp/$0.pgid"; '
+        'PG=$(ps -o pgid= -p $$ </dev/null 2>/dev/null | tr -d " "); '
+        'SI=$(ps -o sid= -p $$ </dev/null 2>/dev/null | tr -d " "); '
+        'case "$PG" in ""|*[!0-9]*|0|1) ;; *) '
+        'if [ "$PG" = "$PPID" ] || [ "$PG" = "$$" ] || [ "$PG" = "$SI" ]; then printf "%s\\n" "$PG" > "$PF"; fi;; esac; '
+        'trap \'rm -f "$PF"\' EXIT\n'
+        + cmd
+    )
+    q_in = shlex.quote(inner)
+    q_tag = shlex.quote(tag)
+    return (
+        f'XK_RTOK={q_tag}; export XK_RTOK; '
+        f'if command -v timeout >/dev/null 2>&1; then exec timeout -k 30 {t_sec} bash -c {q_in} {q_tag}; '
+        f'elif command -v setsid >/dev/null 2>&1; then exec setsid bash -c {q_in} {q_tag}; '
+        f'else exec bash -c {q_in} {q_tag}; fi'
+    )
+
+
+def remote_reap_script(tag: str) -> str:
+    """本地 ssh 超时或管道断流时，在远端仅对本人账号下该命令所属进程组与 <tag> 进程发 TERM→KILL，绝不触碰他人进程。"""
+    pat = f'[{tag[0]}]{tag[1:]}'
+    q_pf = shlex.quote(f'/tmp/{tag}.pgid')
+    return (
+        f'u=$(id -u); pf={q_pf}; pg=""\n'
+        'if [ -s "$pf" ]; then pg=$(tr -d " \\n\\r" < "$pf" 2>/dev/null || true); fi\n'
+        'case "$pg" in ""|*[!0-9]*|0|1) pg="";; esac\n'
+        'if [ -n "$pg" ]; then pkill -TERM -u "$u" -g "$pg" . 2>/dev/null || kill -TERM -"$pg" 2>/dev/null || true; fi\n'
+        f'pkill -TERM -u "$u" -f "{pat}" 2>/dev/null || true\n'
+        'for _i in 1 2 3 4 5 6; do\n'
+        '  alive=0\n'
+        '  if [ -n "$pg" ] && kill -0 -"$pg" 2>/dev/null; then alive=1; fi\n'
+        f'  if pgrep -u "$u" -f "{pat}" >/dev/null 2>&1; then alive=1; fi\n'
+        '  [ "$alive" = 0 ] && break\n'
+        '  sleep 0.25\n'
+        'done\n'
+        'if [ -n "$pg" ]; then pkill -KILL -u "$u" -g "$pg" . 2>/dev/null || kill -KILL -"$pg" 2>/dev/null || true; fi\n'
+        f'pkill -KILL -u "$u" -f "{pat}" 2>/dev/null || true\n'
+        'rm -f "$pf" 2>/dev/null || true\n'
+    )
+
+
 # ------------------------------------------------------------------ 执行器
 class Runner:
     """真实执行器：ssh BatchMode、不复用连接（hub-host 的 ssh 配置关了复用）。pipe() 在本机泵字节并限速。
@@ -305,13 +351,49 @@ class Runner:
         except (ProcessLookupError, OSError):
             pass
 
+    def _prepare_ssh(self, argv, timeout):
+        if argv and argv[0] == 'ssh' and len(argv) >= 3:
+            tag = 'xkr-' + os.urandom(6).hex()
+            alias = argv[-2]
+            return list(argv[:-1]) + [remote_wrap_cmd(argv[-1], timeout, tag)], alias, tag
+        return argv, '', ''
+
+    @staticmethod
+    def _close_pipes(p):
+        for f in (p.stdin, p.stdout, p.stderr):
+            if f is not None:
+                try:
+                    f.close()
+                except OSError:
+                    pass
+
+    def _reap_remote(self, alias, tag):
+        """本地超时/stall 后尽力 ssh 到远端按进程组收尾（严格本人 uid + 本次 tag，不阻塞超 15s）。"""
+        if not alias or not tag:
+            return
+        cmd = ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=8', '-o', 'ControlMaster=no',
+               '-o', 'ControlPath=none', alias, 'bash -s']
+        try:
+            p = self._spawn(cmd, subprocess.PIPE)
+        except OSError:
+            return
+        try:
+            p.communicate(input=remote_reap_script(tag).encode(), timeout=15)
+        except subprocess.TimeoutExpired:
+            self._killpg(p)
+        except OSError:
+            pass
+        finally:
+            self._close_pipes(p)
+
     def run(self, argv, input=None, timeout=600, env=None):
         is_ssh = bool(argv and argv[0] == 'ssh')
         max_tries = 3 if is_ssh else 1
         for attempt in range(1, max_tries + 1):
             t0 = time.monotonic()
+            w_argv, alias, tag = self._prepare_ssh(argv, timeout)
             try:
-                p = self._spawn(argv, subprocess.PIPE if input is not None else None, env=env)
+                p = self._spawn(w_argv, subprocess.PIPE if input is not None else None, env=env)
             except OSError as e:
                 return -1, '', repr(e)[:300]
             try:
@@ -325,14 +407,18 @@ class Runner:
                 return rc, out.decode(errors='replace'), err_s
             except subprocess.TimeoutExpired:
                 self._killpg(p)
+                self._close_pipes(p)
+                self._reap_remote(alias, tag)
                 return -9, '', f'timeout after {timeout}s'
 
     def pipe(self, src_argv, dst_argv, bps, timeout, src_input=None, dst_input_prefix=None, env=None):
-        """src stdout → (限速) → dst stdin。返回 (rc, 传输字节, 秒, 错误)。中止时整组杀掉两个 ssh，不留孤儿。"""
+        """src stdout → (限速) → dst stdin。返回 (rc, 传输字节, 秒, 错误)。中止时整组杀掉两个 ssh 并收尾远端进程组，不留孤儿。"""
         t0, n = time.time(), 0
+        w_src, s_alias, s_tag = self._prepare_ssh(src_argv, timeout)
+        w_dst, d_alias, d_tag = self._prepare_ssh(dst_argv, timeout)
         try:
-            src = self._spawn(src_argv, subprocess.PIPE if src_input else subprocess.DEVNULL, env=env)
-            dst = self._spawn(dst_argv, subprocess.PIPE)
+            src = self._spawn(w_src, subprocess.PIPE if src_input else subprocess.DEVNULL, env=env)
+            dst = self._spawn(w_dst, subprocess.PIPE)
         except OSError as e:
             return -1, 0, 0.0, repr(e)[:300]
         if src_input:
@@ -372,6 +458,7 @@ class Runner:
                 dst.stdin.close()
             except OSError:
                 pass
+        need_remote_reap = bool(stalled) or ('timeout' in (err or ''))
         if stalled:
             err = f'stall: {stalled[0]:.0f}s 无进度（已传 {n} B），掐断重排'
         if err:
@@ -388,10 +475,14 @@ class Runner:
                 rs = src.wait(timeout=60)
             except subprocess.TimeoutExpired:
                 self._killpg(src); self._killpg(dst)
+                need_remote_reap = True
                 rd = rs = -9
                 err = err or 'timeout waiting for ssh to exit'
             if not err and (rs or rd):
                 err = f'rc src={rs} dst={rd}: {src.stderr.read().decode(errors="replace")[-300:]} | {dst.stderr.read().decode(errors="replace")[-300:]}'
+        if need_remote_reap:
+            self._reap_remote(s_alias, s_tag)
+            self._reap_remote(d_alias, d_tag)
         for f in (src.stdout, src.stderr, dst.stdout, dst.stderr):
             try:
                 f.close()
@@ -402,10 +493,11 @@ class Runner:
     def direct(self, argv, timeout, input=None):
         """直连/共享盘搬运：字节不经本机。跑 argv（ssh 客户端主机 'bash -c 脚本' 或 'bash -s' + input），读它 stderr 里计数器打的
         'XKP <n>' 判断进度：连续 stall_s 秒字节数不增长（XK_RELAY_STALL_S，0=不检测）或总超时就整组杀掉本地 ssh；
-        远端进程由调用方按 tag 清理。返回 dict(rc, bytes, secs, err, stalled, timeout, ps)；ps = 远端 PIPESTATUS。"""
+        远端进程由调用方按 tag 清理，且本层额外包远端 timeout + _reap_remote 兜底。返回 dict(rc, bytes, secs, err, stalled, timeout, ps)。"""
         t0 = time.time()
+        w_argv, alias, rtag = self._prepare_ssh(argv, timeout)
         try:
-            p = self._spawn(argv, subprocess.PIPE if input is not None else subprocess.DEVNULL)
+            p = self._spawn(w_argv, subprocess.PIPE if input is not None else subprocess.DEVNULL)
         except OSError as e:
             return dict(rc=-1, bytes=0, secs=0.0, err=repr(e)[:300], stalled=0.0, timeout=False, ps=None)
         if input is not None:
@@ -461,6 +553,8 @@ class Runner:
             p.wait(timeout=10)
         except subprocess.TimeoutExpired:
             pass
+        if stalled or tmo:
+            self._reap_remote(alias, rtag)
         th.join(timeout=5)
         for f in (p.stdout, p.stderr):
             try:
@@ -1275,6 +1369,9 @@ class Relay:
                 opts = ['BatchMode=yes', 'ConnectTimeout=15'] + [o for o in opts if not o.startswith(('BatchMode', 'ConnectTimeout'))]
             ssh = 'ssh' + (' -n' if mode == 'pull' else '') + f' -i {qpath(cfg["key"])}' + \
                   ''.join(f' -o {q(o)}' for o in opts) + ' ' + ' '.join(q(a) for a in shlex.split(cfg['target']))
+            far_tmo = max(5, int(math.ceil(float(self.timeout_s or 600))) + 5)
+            far_wrap = lambda cmd_s: (f'if command -v timeout >/dev/null 2>&1; then exec timeout -k 30 {far_tmo} {cmd_s}; '
+                                      f'else exec {cmd_s}; fi')
             if mode == 'pull':
                 if tar_setup:
                     # 远端 pull 超长清单：用 bash -s stdin 传入，避免内层 ssh argv 超长
@@ -1283,16 +1380,16 @@ class Relay:
                              f'trap \'rm -f "$PF"; {tar_clean}\' EXIT\n{tar_c} | {enc}\n')
                     ssh_no_n = ssh.replace('ssh -n ', 'ssh ', 1)
                     body = (f'{probe}mkdir -p {q(db)} && cd {q(db)} || exit 3\n'
-                            f'{ssh_no_n} bash -s <<\'{fe}\' | {cnt} | {dec} | tar -xf -{keep}\n{far_s}{fe}\n')
+                            f'{ssh_no_n} {q(far_wrap("bash -s"))} <<\'{fe}\' | {cnt} | {dec} | tar -xf -{keep}\n{far_s}{fe}\n')
                 else:
                     far_s = (pid_head(tag, 'far') + f'set -o pipefail; cd {q(sb)} && {tar_c} | {enc}; r=$?; rm -f "$PF"; exit $r')
                     body = (f'{probe}mkdir -p {q(db)} && cd {q(db)} || exit 3\n'
-                            f'{ssh} {q("bash -c " + q(far_s))} | {cnt} | {dec} | tar -xf -{keep}\n')
+                            f'{ssh} {q(far_wrap("bash -c " + q(far_s)))} | {cnt} | {dec} | tar -xf -{keep}\n')
                 ssh_i = 0
             else:
                 far_s = (pid_head(tag, 'far') + f'set -o pipefail; {probe}mkdir -p {q(db)} && cd {q(db)} && {dec} | tar -xf -{keep}; '
                          f'r=$?; rm -f "$PF"; exit $r')
-                body = f'cd {q(sb)} || exit 3\n{tar_setup}{tar_c} | {enc} | {cnt} | {ssh} {q("bash -c " + q(far_s))}\n'
+                body = f'cd {q(sb)} || exit 3\n{tar_setup}{tar_c} | {enc} | {cnt} | {ssh} {q(far_wrap("bash -c " + q(far_s)))}\n'
                 ssh_i = -1
         script = pid_head(tag, 'client') + f"trap '{trap_clean}' EXIT\n" + body + PS_TAIL
         alias = self.pools[cpool]['ssh']

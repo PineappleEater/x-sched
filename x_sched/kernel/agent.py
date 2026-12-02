@@ -930,8 +930,36 @@ class Agent:
             caps.append('vllm')
         self.caps = caps + [c for c in self.cfg.get('caps') or [] if c not in caps]     # 配置声明的能力（如 Colab 主机的 colab）
 
-    def scan_d_zombies(self, job_by_pgid=None, proc='/proc'):
-        """Non-blocking procfs scan for own-UID processes stuck in D state >= d_zombie_min_age_s (default 86400s)."""
+    _ORPHAN_PY_WHITELIST = (
+        'agent.py', 'mem_guard.py', 'hub.py', 'compute_dashboard.py', 'dashboard_recorder.py',
+        'eth4proxy.py', 'openai_meter.py', 'sm_queue.py', 'qiancpu_idle_keeper.py', 'whu_booking_keeper.py',
+        'colab.py', 'mirasim', 'jupyter', 'ipykernel', 'vscode', 'tensorboard',
+    )
+
+    @staticmethod
+    def _parse_proc_stat(st):
+        lp, rp = st.find('('), st.rfind(')')
+        if lp < 0 or rp <= lp:
+            return None
+        comm = st[lp + 1:rp][:48]
+        fields = st[rp + 2:].split()
+        if len(fields) < 20:
+            return None
+        try:
+            return dict(
+                comm=comm, state=fields[0], ppid=int(fields[1]), pgrp=int(fields[2]), sid=int(fields[3]),
+                utime=int(fields[11]), stime=int(fields[12]), start_ticks=int(fields[19]),
+            )
+        except ValueError:
+            return None
+
+    def scan_d_zombies(self, job_by_pgid=None, proc='/proc', uid=None, agent_pid=None):
+        """12-02（SF-0143-6218 / SF-0920-e6ec）：锁外非阻塞扫描本人账号下的两类 >24h 异常残留进程：
+        1) D 态僵尸（kind='d_state'）：只读 /proc/uptime、stat、wchan，绝不碰 D 态进程的 cmdline/environ/cwd（防挂死 NFS mmap_lock）；
+           过滤沙箱内核 C++ 条件变量修饰名 wchan（_ZN…），且 uid=0 容器只检查 agent/在跑作业后代，消除 supervisord 误报。
+        2) 孤儿高占核 Python（kind='orphan_py'）：本人账号、非 D 态、父进程为 1/systemd 或 sshd 已断、存活 ≥24h、持续 CPU ≥30%、
+           不属在跑作业且非 agent/mem_guard 等常驻守护白名单的 python 进程（抓 R/D 反复跳变的残留测量/脚本）。
+        严格只检查本人 uid 进程，绝不触碰共享机其他用户。"""
         if not os.path.isdir(proc):
             return []
         try:
@@ -940,51 +968,259 @@ class Agent:
             hz = float(os.sysconf('SC_CLK_TCK') or 100)
         except (OSError, ValueError, AttributeError):
             return []
-        min_age_s = float(self.cfg.get('d_zombie_min_age_s', 86400.0))
-        my_uid = os.getuid()
-        jmap = job_by_pgid or {}
-        found = []
+        cfg = getattr(self, 'cfg', None) or {}
+        min_age_s = float(cfg.get('d_zombie_min_age_s', 86400.0))
+        min_cpu = float(cfg.get('orphan_py_min_cpu', 0.30))
+        my_uid = os.getuid() if uid is None else int(uid)
+        me = os.getpid() if agent_pid is None else int(agent_pid)
+        jmap = {int(k): v for k, v in (job_by_pgid or {}).items()}
+        live_attempts = set(getattr(self, 'jobs', None) or {}) | set(getattr(self, 'waiting', None) or {})
         try:
             entries = os.listdir(proc)
         except OSError:
             return []
+
+        own_procs = {}
         for pid_s in entries:
             if not pid_s.isdigit():
                 continue
+            pid = int(pid_s)
             pdir = os.path.join(proc, pid_s)
             try:
                 if os.stat(pdir).st_uid != my_uid:
                     continue
                 with open(os.path.join(pdir, 'stat')) as _sf:
-                    st = _sf.read()
+                    inf = self._parse_proc_stat(_sf.read())
             except OSError:
                 continue
-            lp, rp = st.find('('), st.rfind(')')
-            if lp < 0 or rp <= lp:
-                continue
-            comm = st[lp + 1:rp][:48]
-            fields = st[rp + 2:].split()
-            if len(fields) < 20 or fields[0] != 'D':
-                continue
+            if inf is not None:
+                own_procs[pid] = inf
+
+        ext_procs = {}
+
+        def anc_info(p):
+            if p in own_procs:
+                return own_procs[p]
+            if p in ext_procs:
+                return ext_procs[p]
+            inf = None
+            if p > 0:
+                try:
+                    with open(os.path.join(proc, str(p), 'stat')) as _af:
+                        inf = self._parse_proc_stat(_af.read())
+                except OSError:
+                    inf = None
+            ext_procs[p] = inf
+            return inf
+
+        def job_of(p):
+            cur = p
+            seen = set()
+            for _ in range(32):
+                if cur in seen or cur <= 0:
+                    break
+                seen.add(cur)
+                inf = own_procs.get(cur)
+                if inf is None:
+                    hit = jmap.get(cur)
+                    if hit:
+                        return hit
+                    break
+                hit = jmap.get(cur) or jmap.get(inf['pgrp']) or jmap.get(inf['ppid'])
+                if hit:
+                    return hit
+                cur = inf['ppid']
+            return ('', '')
+
+        cmd_cache = {}
+        env_cache = {}
+
+        def read_non_d_cmdline(p):
+            if p in cmd_cache:
+                return cmd_cache[p]
+            inf = own_procs.get(p)
+            if not inf or inf['state'] == 'D':
+                return ''
+            txt = ''
             try:
-                age_s = uptime_s - (int(fields[19]) / hz)
-                pgrp = int(fields[2])
-                ppid = int(fields[1])
-            except ValueError:
+                with open(os.path.join(proc, str(p), 'cmdline'), 'rb') as _cf:
+                    raw = _cf.read(512)
+                txt = raw.replace(b'\x00', b' ').decode('utf-8', errors='replace').strip()
+            except OSError:
+                txt = ''
+            cmd_cache[p] = txt
+            return txt
+
+        def read_non_d_environ(p):
+            if p in env_cache:
+                return env_cache[p]
+            inf = own_procs.get(p)
+            if not inf or inf['state'] == 'D':
+                return b''
+            raw = b''
+            try:
+                with open(os.path.join(proc, str(p), 'environ'), 'rb') as _ef:
+                    raw = _ef.read(16384)
+            except OSError:
+                raw = b''
+            env_cache[p] = raw
+            return raw
+
+        our_roots = {me} | set(jmap.keys())
+
+        def in_our_container_scope(p, allow_env=False):
+            cur = p
+            seen = set()
+            for _ in range(32):
+                if cur in seen or cur <= 0:
+                    break
+                seen.add(cur)
+                if cur in our_roots:
+                    return True
+                inf = own_procs.get(cur)
+                if inf is None:
+                    break
+                if inf['pgrp'] in our_roots or inf['ppid'] in our_roots:
+                    return True
+                cur = inf['ppid']
+            if allow_env:
+                env_b = b'\x00' + read_non_d_environ(p)
+                if any(k in env_b for k in (b'\x00XK_ATTEMPT=', b'\x00XK_RTOK=', b'\x00XP_WORK=')):
+                    return True
+            return False
+
+        def is_whitelisted_py(p):
+            cur = p
+            seen = set()
+            for _ in range(16):
+                if cur in seen or cur <= 0:
+                    break
+                seen.add(cur)
+                if cur == me:
+                    return True
+                inf = own_procs.get(cur)
+                if inf is None:
+                    break
+                cl = read_non_d_cmdline(cur).lower()
+                if cl and any(w in cl for w in self._ORPHAN_PY_WHITELIST):
+                    return True
+                cur = inf['ppid']
+            return False
+
+        def has_live_attempt_env(p):
+            if not live_attempts:
+                return False
+            env_b = read_non_d_environ(p)
+            idx = env_b.find(b'XK_ATTEMPT=')
+            if idx < 0 or (idx > 0 and env_b[idx - 1] != 0):
+                return False
+            end = env_b.find(b'\x00', idx)
+            aid = env_b[idx + 11:end if end >= 0 else None].decode('utf-8', errors='replace')
+            return aid in live_attempts
+
+        def is_orphan_from_session(p):
+            inf = own_procs.get(p)
+            if not inf:
+                return False
+            parent = inf['ppid']
+            if parent <= 1:
+                return True
+            anc = parent
+            seen = {p}
+            for _ in range(32):
+                if anc in seen or anc <= 0:
+                    break
+                seen.add(anc)
+                if anc == me:
+                    return False
+                ainf = anc_info(anc)
+                if ainf is None:
+                    return anc <= 1
+                ac = ainf['comm'].lower()
+                if ac.startswith(('sshd', 'tmux', 'screen', 'code', 'cursor')):
+                    return False
+                if ac in ('systemd', 'init', 'tini', 'dumb-init', 'docker-init'):
+                    return True
+                if ainf['ppid'] <= 1:
+                    return True
+                anc = ainf['ppid']
+            return False
+
+        def read_wchan(p):
+            try:
+                with open(os.path.join(proc, str(p), 'wchan')) as _wf:
+                    return _wf.read().strip()[:64]
+            except OSError:
+                return ''
+
+        hist = getattr(self, '_proc_cpu_hist', None)
+        if hist is None:
+            hist = self._proc_cpu_hist = {}
+        next_hist = {}
+        found = []
+
+        for pid in sorted(own_procs):
+            if pid == me:
                 continue
+            inf = own_procs[pid]
+            age_s = uptime_s - (inf['start_ticks'] / hz)
+            state = inf['state']
+            comm = inf['comm']
+            is_py = comm == 'python' or comm.startswith(('python3', 'python2'))
+
+            sustained_hot = False
+            eff_cores = 0.0
+            if is_py:
+                cpu_s = (inf['utime'] + inf['stime']) / hz
+                avg_cores = cpu_s / max(1.0, age_s)
+                prev = hist.get(pid)
+                if prev is not None and prev[2] == inf['start_ticks']:
+                    dt = uptime_s - prev[0]
+                    if dt >= 5.0:
+                        recent_cores = max(0.0, (cpu_s - prev[1]) / dt)
+                        hot = (prev[3] + 1) if recent_cores >= min_cpu else 0
+                        next_hist[pid] = (uptime_s, cpu_s, inf['start_ticks'], hot)
+                        sustained_hot = (hot >= 2) or (hot >= 1 and avg_cores >= min_cpu)
+                        eff_cores = recent_cores
+                    else:
+                        next_hist[pid] = prev
+                        sustained_hot = (prev[3] >= 2) or (prev[3] >= 1 and avg_cores >= min_cpu)
+                        eff_cores = avg_cores
+                else:
+                    hot = 1 if avg_cores >= min_cpu else 0
+                    next_hist[pid] = (uptime_s, cpu_s, inf['start_ticks'], hot)
+                    sustained_hot = avg_cores >= min_cpu
+                    eff_cores = avg_cores
+
             if age_s < min_age_s:
                 continue
-            wchan = ''
-            try:
-                with open(os.path.join(pdir, 'wchan')) as _wf:
-                    wchan = _wf.read().strip()[:64]
-            except OSError:
-                pass
-            jname, jline = jmap.get(int(pid_s)) or jmap.get(pgrp) or jmap.get(ppid) or ('', '')
-            found.append(dict(pid=int(pid_s), comm=comm, age_s=round(age_s), wchan=wchan, job=jname, line=jline))
-            if len(found) >= 20:
-                break
-        return found
+
+            if state == 'D':
+                if my_uid == 0 and not in_our_container_scope(pid, allow_env=False):
+                    continue
+                wchan = read_wchan(pid)
+                if wchan.startswith('_ZN'):
+                    continue
+                jname, jline = job_of(pid)
+                found.append(dict(pid=pid, comm=comm, kind='d_state', state='D',
+                                  age_s=round(age_s), wchan=wchan, job=jname, line=jline))
+            elif is_py and sustained_hot:
+                if my_uid == 0 and not in_our_container_scope(pid, allow_env=True):
+                    continue
+                jname, _ = job_of(pid)
+                if jname or has_live_attempt_env(pid):
+                    continue
+                if not is_orphan_from_session(pid) or is_whitelisted_py(pid):
+                    continue
+                wchan = read_wchan(pid)
+                cmd_snip = read_non_d_cmdline(pid)[:120]
+                found.append(dict(pid=pid, comm=comm, kind='orphan_py', state=state,
+                                  age_s=round(age_s), cpu_pct=round(eff_cores * 100.0, 1),
+                                  wchan=wchan, cmd=cmd_snip, job='', line='scheduler'))
+
+        self._proc_cpu_hist = next_hist
+        found.sort(key=lambda x: (-int(x.get('age_s') or 0), int(x.get('pid') or 0)))
+        return found[:20]
 
     # ------------------------------------------------------------ 与 hub 同步
     def heartbeat(self):

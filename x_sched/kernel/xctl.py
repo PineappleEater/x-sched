@@ -954,16 +954,18 @@ def main(argv=None):
                                                       path=a.path.rstrip('/'), whitelist=a.whitelist.split(',') if a.whitelist else None,
                                                       allow_unknown_pool=getattr(a, 'allow_unknown_pool', False)))))
     if a.op == 'stage' and a.scmd == 'register' and a.remote:
-        import inspect, subprocess
+        import inspect, shlex
         import agent as _agent
+        import relay as _relay
         code = ('import hashlib, json, os, sys\n' + inspect.getsource(_agent.tree_sha256) +
                 'p = sys.argv[1]\n'
                 'size = sum(os.path.getsize(os.path.join(d, f)) for d, _, fs in os.walk(p) for f in fs) if os.path.isdir(p) else os.path.getsize(p)\n'
                 'print(json.dumps(dict(sha=tree_sha256(p), size=size, path=os.path.abspath(p))))\n')
-        r = subprocess.run(['ssh', '-o', 'ConnectTimeout=20', a.remote, 'python3', '-', a.path], input=code, capture_output=True, text=True, timeout=3600)
-        if r.returncode:
-            raise SystemExit(f'{a.remote} 上计算失败：{r.stderr[-400:]}')
-        m = json.loads(r.stdout.strip().splitlines()[-1])
+        runner = _relay.Runner()
+        rc, out_s, err_s = runner.run(runner.argv(a.remote, f'python3 - {shlex.quote(a.path)}'), input=code, timeout=3600)
+        if rc:
+            raise SystemExit(f'{a.remote} 上计算失败：{err_s[-400:]}')
+        m = json.loads(out_s.strip().splitlines()[-1])
         reg = dict(id=a.id, sha256=m['sha'], bytes=m['size'], privacy_tier=a.privacy, kind=a.kind, pool=a.pool,
                    path=m['path'], whitelist=a.whitelist.split(',') if a.whitelist else None, force=a.force,
                    allow_unknown_pool=getattr(a, 'allow_unknown_pool', False))
