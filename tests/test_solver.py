@@ -780,6 +780,92 @@ class ElasticVramAndThreeTierPolicyTests(unittest.TestCase):
         self.assertEqual(len(d_b), 6)
         self.assertEqual(max(per_card.values()), 2)
 
+    def test_eval_sm_cap_and_saturated_card_no_pileup(self):
+        from collections import Counter
+
+        hs = [host('gpu-node-a', 'pool:a', cpu=128)]
+        sl = [
+            gpu('gpu-node-a', 0, vram=70.7, tier='80g'),
+            gpu('gpu-node-a', 2, vram=70.4, tier='80g'),
+            gpu('gpu-node-a', 3, vram=30.0, tier='80g'),
+            gpu('gpu-node-a', 5, vram=24.5, tier='80g'),
+        ]
+        params = dict(host_baseline={'gpu-node-a': 2})
+        jobs = [task(f's2-{i}', vram=20.0, sm=0.0, family=f'm{i}', kind='eval', submit=i) for i in range(10)]
+        jobs.append(task('s2-small', vram=4.0, sm=0.0, family='msmall', kind='eval', submit=10))
+        d1 = solver.solve(snap(sl, hs, jobs, params=params), NOW)
+        counts = Counter(x.slot for x in d1)
+        self.assertEqual(set(counts), {'gpu-node-a/0', 'gpu-node-a/2', 'gpu-node-a/3', 'gpu-node-a/5'})
+        self.assertLessEqual(max(counts.values()), 2)
+        self.assertLess(len(d1), len(jobs))
+
+        runs_full = [
+            run('r0a', 'j0a', 'gpu-node-a/0', vram=10.0, sm=0.0, family='m0', kind='eval', started=NOW - 300),
+            run('r0b', 'j0b', 'gpu-node-a/0', vram=10.0, sm=0.0, family='m1', kind='eval', started=NOW - 300),
+            run('r2a', 'j2a', 'gpu-node-a/2', vram=10.0, sm=0.0, family='m2', kind='eval', started=NOW - 300),
+            run('r2b', 'j2b', 'gpu-node-a/2', vram=10.0, sm=0.0, family='m3', kind='eval', started=NOW - 300),
+            run('r3a', 'j3a', 'gpu-node-a/3', vram=20.0, sm=0.0, family='m4', kind='eval', started=NOW - 300),
+            run('r5a', 'j5a', 'gpu-node-a/5', vram=20.0, sm=0.0, family='m5', kind='eval', started=NOW - 300),
+        ]
+        queued = [task(f'q-{i}', vram=20.0, sm=0.0, family=f'qm{i}', kind='eval', submit=i) for i in range(4)]
+        s2 = snap(sl, hs, queued, runs_full, slot_util={'gpu-node-a/0': 0.95, 'gpu-node-a/2': 0.95}, params=params)
+        self.assertEqual(solver.solve(s2, NOW), [])
+        ex = solver.explain(s2, 'q-0', NOW)['hosts'][0]['slots']
+        g0_note = next(n for n in ex if n.startswith('gpu-node-a/0:'))
+        self.assertNotIn('fits now', g0_note)
+        self.assertIn('有效 SM', g0_note)
+
+        s_sat = snap([sl[0]], hs, [queued[0]], [runs_full[0]], slot_util={'gpu-node-a/0': 0.95}, params=params)
+        self.assertEqual(solver.solve(s_sat, NOW), [])
+        ex_sat = solver.explain(s_sat, 'q-0', NOW)['hosts'][0]['slots'][0]
+        self.assertNotIn('fits now', ex_sat)
+        self.assertIn('满载', ex_sat)
+
+        s3 = snap(sl, hs, queued, runs_full[:4], slot_util={'gpu-node-a/0': 0.95, 'gpu-node-a/2': 0.95}, params=params)
+        d3 = solver.solve(s3, NOW)
+        self.assertEqual({x.slot for x in d3}, {'gpu-node-a/3', 'gpu-node-a/5'})
+
+    def test_fill_empty_vram_feasibility_and_infeasible_cache_soundness(self):
+        hs = [host('gpu-node-a', 'pool:a', cpu=128)]
+        sl = [
+            gpu('gpu-node-a', 0, vram=70.0, tier='80g'),
+            gpu('gpu-node-a', 1, vram=70.0, tier='80g'),
+            gpu('gpu-node-a', 2, vram=70.0, tier='80g'),
+            gpu('gpu-node-a', 3, vram=35.0, tier='80g'),
+            gpu('gpu-node-a', 5, vram=25.0, tier='80g'),
+        ]
+        params = dict(host_baseline={'gpu-node-a': 2})
+        rs = [
+            run('r0', 'j0', 'gpu-node-a/0', vram=12.0, sm=0.0, family='tr0', kind='train-small', started=NOW - 300),
+            run('r2', 'j2', 'gpu-node-a/2', vram=12.0, sm=0.0, family='tr2', kind='train-small', started=NOW - 300),
+        ]
+        ts = [
+            task('ev20', vram=20.0, sm=0.0, family='ev20', kind='eval', prio=1, submit=0),
+            task('big-tr', vram=60.0, sm=0.0, family='big', kind='train-large', prio=9, submit=1),
+        ]
+        d1 = {x.task: x.slot for x in solver.solve(snap(sl, hs, ts, rs, slot_util={'gpu-node-a/0': 0.5, 'gpu-node-a/2': 0.5}, params=params), NOW)}
+        self.assertIn(d1['ev20'], ('gpu-node-a/3', 'gpu-node-a/5'))
+        self.assertEqual(d1['big-tr'], 'gpu-node-a/1')
+
+        rs2 = [
+            run('a0', 'ja0', 'gpu-node-a/0', vram=8.0, sm=0.0, family='l0', kind='eval', started=NOW - 300),
+            run('a1', 'ja1', 'gpu-node-a/0', vram=8.0, sm=0.0, family='l1', kind='eval', started=NOW - 300),
+            run('b0', 'jb0', 'gpu-node-a/2', vram=8.0, sm=0.0, family='l2', kind='eval', started=NOW - 300),
+            run('b1', 'jb1', 'gpu-node-a/2', vram=8.0, sm=0.0, family='l3', kind='eval', started=NOW - 300),
+        ]
+        d2 = solver.solve(snap([sl[0], sl[2], sl[3]], hs, [task('ev8', vram=8.0, family='ev8', kind='eval')], rs2,
+                               fam_sm={'ev8': 0.1, 'l0': 0.1, 'l1': 0.1, 'l2': 0.1, 'l3': 0.1},
+                               slot_util={'gpu-node-a/0': 0.3, 'gpu-node-a/2': 0.3}, params=params), NOW)
+        self.assertEqual([x.slot for x in d2], ['gpu-node-a/3'])
+
+        rs_one = rs2[:2]
+        t_pair = [
+            task('unmeas', vram=20.0, sm=0.0, family='u_new', kind='eval', submit=NOW),
+            task('plight', vram=20.0, sm=0.0, family='u_light', kind='eval', submit=NOW + 1),
+        ]
+        d3 = solver.solve(snap([sl[0]], hs, t_pair, rs_one, fam_sm={'u_light': 0.1}, params=params), NOW)
+        self.assertEqual([(x.task, x.slot) for x in d3], [('plight', 'gpu-node-a/0')])
+
 
 if __name__ == '__main__':
     unittest.main()
