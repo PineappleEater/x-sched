@@ -116,6 +116,20 @@ def _load_archive_records(archive_dir: str, cutoff: float, tasks: dict[str, dict
     return added
 
 
+def _lost_cat(reason: str) -> str:
+    """与 runstats.lost_category 口径一致：区分数据/代码/环境未就绪（放置门禁问题）与真实节点失联。"""
+    r = str(reason or "").lower()
+    if "needs_files" in r:
+        return "needs_files"
+    if "code snapshot" in r:
+        return "code_snapshot"
+    if "env " in r and "missing" in r:
+        return "env_missing"
+    if "remote session" in r or "colab" in r:
+        return "remote_session"
+    return "disconnect"
+
+
 def _is_preempt_loss(d: dict[str, Any], t: dict[str, Any]) -> bool:
     """区分抢占中的纯损失（取消 / 未预约强杀 / 不可续跑）与带断点正常让位。"""
     rsn = str(d.get("reason") or "").lower()
@@ -164,10 +178,16 @@ def audit_db(db_path: str, *, days: float = 7.0, now: float | None = None, targe
     by_line: dict[str, dict[str, float]] = collections.defaultdict(lambda: {
         "gpu_h": 0.0, "wasted_gpu_h": 0.0, "preempt_ckpt_gpu_h": 0.0, "eff_gpu_h": 0.0, "measured_gpu_h": 0.0, "cpu_wall_h": 0.0,
     })
+    by_node: dict[str, dict[str, Any]] = collections.defaultdict(lambda: {
+        "attempts": 0, "ended": 0, "done": 0, "failed": 0, "lost": 0, "preempted": 0,
+        "lost_by": collections.Counter(),
+    })
 
     min_ts = 1e18
     scanned = 0
     lost_n = 0
+    lost_not_ready_n = 0
+    lost_disconnect_n = 0
     done_short_n = 0
     done_gpu_n = 0
     all_cpu_ratios: list[float] = []
@@ -189,8 +209,26 @@ def audit_db(db_path: str, *, days: float = 7.0, now: float | None = None, targe
         is_gpu = gpu_gib > 0 or (bool(slot) and not slot.endswith("/cpu"))
         line = str(t.get("line") or d.get("line") or "unknown")
         state = str(d.get("state") or "")
-        if state == "lost":
+        host_name = str(d.get("host") or "unknown")
+        nd = by_node[host_name]
+        nd["attempts"] += 1
+        if state not in ("running", "starting"):
+            nd["ended"] += 1
+        if state == "done":
+            nd["done"] += 1
+        elif state in ("failed", "cancelled", "killed"):
+            nd["failed"] += 1
+        elif state == "preempted":
+            nd["preempted"] += 1
+        elif state == "lost":
             lost_n += 1
+            nd["lost"] += 1
+            lcat = _lost_cat(str(d.get("reason") or ""))
+            nd["lost_by"][lcat] += 1
+            if lcat in ("needs_files", "code_snapshot", "env_missing"):
+                lost_not_ready_n += 1
+            elif lcat == "disconnect":
+                lost_disconnect_n += 1
         preempt_ckpt = state == "preempted" and not _is_preempt_loss(d, t)
         wasted = state in ("failed", "cancelled", "lost", "killed") or (state == "preempted" and not preempt_ckpt)
         r = d.get("receipt") if isinstance(d.get("receipt"), dict) else {}
@@ -339,6 +377,28 @@ def audit_db(db_path: str, *, days: float = 7.0, now: float | None = None, targe
             "cpu_wall_h": round(v["cpu_wall_h"], 2),
         })
 
+    node_rows = []
+    for hn, nv in sorted(by_node.items()):
+        ended = int(nv["ended"])
+        lb = dict(nv["lost_by"])
+        nr_n = lb.get("needs_files", 0) + lb.get("code_snapshot", 0) + lb.get("env_missing", 0)
+        disc_n = lb.get("disconnect", 0)
+        node_rows.append({
+            "host": hn,
+            "attempts": nv["attempts"],
+            "ended": ended,
+            "done": nv["done"],
+            "failed": nv["failed"],
+            "lost": nv["lost"],
+            "preempted": nv["preempted"],
+            "lost_by": lb,
+            "not_ready": nr_n,
+            "not_ready_rate": round(nr_n / ended, 4) if ended else 0.0,
+            "disconnect": disc_n,
+            "disconnect_rate": round(disc_n / ended, 4) if ended else 0.0,
+        })
+
+    tot_ended = sum(r["ended"] for r in node_rows)
     span_d = round((now - min_ts) / 86400.0, 2) if min_ts < 1e17 else 0.0
     return {
         "generated_ts": round(now),
@@ -356,9 +416,14 @@ def audit_db(db_path: str, *, days: float = 7.0, now: float | None = None, targe
         "control_health": {
             "lost_attempts": lost_n,
             "lost_pct": round(100 * lost_n / max(scanned, 1), 1),
+            "lost_not_ready": lost_not_ready_n,
+            "not_ready_rate": round(lost_not_ready_n / max(tot_ended, 1), 4),
+            "lost_disconnect": lost_disconnect_n,
+            "disconnect_rate": round(lost_disconnect_n / max(tot_ended, 1), 4),
             "cpu_used_over_grant_med": _med(all_cpu_ratios),
             "done_short_under_3m_pct": round(100 * done_short_n / max(done_gpu_n, 1), 1),
         },
+        "nodes": node_rows,
         "lines": line_rows,
         "top_gpu": gpu_rows[:15],
         "top_cpu": cpu_rows[:10],
@@ -379,13 +444,28 @@ def render_markdown(rep: dict[str, Any]) -> str:
         f"- **失败/取消/纯损抢占浪费**：`{rep['tot_wasted_gpu_h']} GPU·h`（`{rep['tot_waste_pct']}%`）；带断点让位抢占（单列不计纯损）：`{rep.get('tot_preempt_ckpt_gpu_h', 0.0)} GPU·h`",
         f"- **估算有效 GPU·h**（成功 × 实测忙碌率；盲区按 50% 保守折算）：`{rep['tot_eff_gpu_h']} GPU·h`（**有效效率 `{rep['tot_eff_pct']}%`**）",
         f"- **达到 70% 目标线可追回卡时**：`{rep['tot_recoverable_gpu_h']} GPU·h`",
-        f"- **调度与资源健康**：`lost` 尝试 `{ch.get('lost_attempts', 0)}` 次（`{ch.get('lost_pct', 0)}%`）· GPU 作业用核/分核中位数 `{ch.get('cpu_used_over_grant_med', '—')}` · `<3m` 短作业占比 `{ch.get('done_short_under_3m_pct', 0)}%`",
+        f"- **调度与资源健康**：`lost` 尝试 `{ch.get('lost_attempts', 0)}` 次（`{ch.get('lost_pct', 0)}%`；其中数据/代码未就绪 `{ch.get('lost_not_ready', 0)}` 次 `not_ready_rate={ch.get('not_ready_rate', 0):.3f}`，真实失联 `{ch.get('lost_disconnect', 0)}` 次 `disconnect_rate={ch.get('disconnect_rate', 0):.3f}`）· GPU 作业用核/分核中位数 `{ch.get('cpu_used_over_grant_med', '—')}` · `<3m` 短作业占比 `{ch.get('done_short_under_3m_pct', 0)}%`",
         "",
         "| 线 | 总 GPU·h | 失败浪费 GPU·h (%) | 有效 GPU·h (效率%) | 纯 CPU 墙钟 h |",
         "|---|---:|---:|---:|---:|",
     ]
     for r in rep["lines"]:
         L.append(f"| `{r['line']}` | {r['gpu_h']:.1f} | {r['wasted_gpu_h']:.1f} ({r['waste_pct']}%) | {r['eff_gpu_h']:.1f} ({r['eff_pct']}%) | {r['cpu_wall_h']:.1f} |")
+
+    if rep.get("nodes"):
+        L += [
+            "",
+            "### 节点就绪度与失联率（按节点统计 `not_ready_rate`）",
+            "| 节点 | 结束尝试 | 成功 | 失败 | 未就绪 (needs_files / code / env) | `not_ready_rate` | 真实失联 (`disconnect_rate`) |",
+            "|---|---:|---:|---:|---|---:|---:|",
+        ]
+        for nr in rep["nodes"]:
+            lb = nr.get("lost_by") or {}
+            detail = f"{nr['not_ready']} ({lb.get('needs_files', 0)} / {lb.get('code_snapshot', 0)} / {lb.get('env_missing', 0)})"
+            L.append(
+                f"| `{nr['host']}` | {nr['ended']} | {nr['done']} | {nr['failed']} | "
+                f"{detail} | `{nr['not_ready_rate']:.3f}` | {nr['disconnect']} (`{nr['disconnect_rate']:.3f}`) |"
+            )
 
     L += [
         "",

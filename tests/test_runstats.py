@@ -1,0 +1,178 @@
+"""Unit tests for x_sched.kernel.runstats (key parity with hub, family/link/node stats, archive cache)."""
+import json
+import os
+import sys
+import tempfile
+import time
+import unittest
+
+TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
+ROOT_DIR = os.path.dirname(TESTS_DIR)
+KERNEL_DIR = os.path.join(ROOT_DIR, "x_sched", "kernel")
+for _p in (KERNEL_DIR, ROOT_DIR):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+import hub as H  # noqa: E402
+import runstats as RS  # noqa: E402
+import schema  # noqa: E402
+
+NOW = 1_800_000_000.0
+DAY = 86400.0
+
+
+def task(tid, fam, line="vision", packed=0, vram=10.0):
+    return RS.compact_task(dict(id=tid, family=fam, line=line, hdr=dict(packed=packed, kind="train"), req=dict(vram=vram)))
+
+
+def att(aid, tid, state="done", host="node-a", slot="node-a/0", start=NOW - DAY, dur=3600.0, vram=12.0, busy=0.8, cpu=2.0, ram=None):
+    return RS.compact_attempt(dict(id=aid, task=tid, host=host, slot=slot, state=state, started_ts=start,
+                                   finished_ts=start + dur if dur is not None else None,
+                                   receipt=dict(vram_peak_gib=vram, gpu_busy_ratio=busy, cpu_cores_avg=cpu, host_pss_peak_gib=ram)))
+
+
+class KeyParity(unittest.TestCase):
+    def test_calib_and_pack_key_match_hub(self):
+        for fam in ("vision-sg19-r3-pf", "sm795-raw20-main-q35-9b", "x-m3-f2:pack4", ""):
+            self.assertEqual(RS.calib_key(fam), H.calib_key(fam))
+        for packed in (0, 1, 4):
+            t = schema.Task(id="a-s1", line="l", script="", family="fam-N", hdr={"packed": packed}) if hasattr(schema, "Task") else None
+            if t is None:
+                self.skipTest("schema.Task unavailable")
+            self.assertEqual(RS.fam_key_of(dict(id=t.id, family=t.family, hdr=t.hdr)), H.fam_key(t))
+
+
+class BuildStats(unittest.TestCase):
+    def setUp(self):
+        self.tasks = {t["id"]: t for t in (
+            task("vision-a-s1", "vision-a"), task("vision-a-s2", "vision-a"), task("vision-a-s3", "vision-a"), task("vision-a-s4", "vision-a"),
+            task("old-s1", "old"),
+        )}
+        self.atts = [
+            att("vision-a-s1~1", "vision-a-s1", dur=3600, vram=10, slot="node-a/0"),
+            att("vision-a-s2~1", "vision-a-s2", dur=7200, vram=12, slot="node-a/1"),
+            att("vision-a-s3~1", "vision-a-s3", dur=5400, vram=20, host="node-b-native", slot="node-b-native/0"),
+            att("vision-a-s4~1", "vision-a-s4", state="failed", dur=60, vram=None),
+            att("vision-a-s4~2", "vision-a-s4", state="lost", dur=None, vram=None),
+            att("vision-a-s1~1", "vision-a-s1", dur=3600, vram=10, slot="node-a/0"),           # 热库与归档重复
+            att("old-s1~1", "old-s1", start=NOW - 90 * DAY),                               # 窗口外
+            att("short~1", "vision-a-s1", dur=5),                                            # 秒退，不进时长
+        ]
+        self.tiers = {"node-a/0": "l40s", "node-a/1": "l40s", "node-b-native/0": "a800"}
+
+    def test_family_stats_and_recommendation(self):
+        st = RS.build_stats(self.tasks, self.atts, [], self.tiers, {}, [], [], NOW)
+        self.assertNotIn("old", st["families"])
+        f = st["families"]["vision-a"]
+        self.assertEqual((f["n_done"], f["outcome"].get("failed"), f["outcome"].get("lost")), (3, 1, 1))
+        self.assertEqual(f["dur_s"]["p50"], 5400)
+        self.assertEqual(f["recommend"]["run_h_p50"], 1.5)
+        self.assertEqual(f["recommend"]["gpu_gib"], 24.0)            # P95(10,12,20,12?)=20 ×1.2
+        self.assertEqual(set(f["by_tier"]), {"l40s", "a800"})
+        self.assertEqual(f["fail_rate"], round(2 / 6, 3))
+        self.assertEqual(f["examples"][0]["task"], "vision-a-s2")     # 最近结束的在前
+
+    def test_links_and_nodes(self):
+        ev = [dict(ev="relay_done", ts=NOW - DAY, src="pool:node-a", dst="pool:vol", secs=20, bytes=20e6, route="drive"),
+              dict(ev="relay_done", ts=NOW - DAY, src="pool:node-a", dst="pool:vol", secs=40, route="drive"),
+              dict(ev="relay_failed", ts=NOW - 2 * DAY, src="pool:node-a", dst="pool:vol", err="Broken pipe"),
+              dict(ev="relay_failed", ts=NOW - 60 * DAY, src="pool:node-a", dst="pool:vol", err="old")]
+        tr = [dict(ts=NOW - 100, tool="git_sync:full", src="hub-host", dst="node-a", ok=False, bytes=38e6, secs=71, err="Broken pipe"),
+              dict(ts=NOW - 50, tool="git_sync:incremental", src="mac", dst="node-a", ok=True, bytes=5300, secs=1.7),
+              dict(ts=NOW - 90, tool="git_sync:incremental", src="hub-host", dst="node-b", ok=False, bytes=111226572,
+                   secs=2409.8, err="timeout after 2344s sending 106 MiB bundle"),
+              dict(ts=NOW - 80, tool="git_sync:incremental", src="hub-host", dst="node-c", ok=False, bytes=5300,
+                   secs=300, err="timeout after 300s")]
+        samples = [dict(ts=NOW - 3600, hosts={"node-a": {"stale": False}}), dict(ts=NOW - 1800, hosts={"node-a": {"stale": True}})]
+        st = RS.build_stats(self.tasks, self.atts, ev, self.tiers, {"pool:node-a->pool:vol": 307632.8, "pool:a->pool:b": 1e6}, tr, samples, NOW)
+        L = st["links"]["pool:node-a->pool:vol"]
+        self.assertEqual((L["n_done"], L["n_failed"]), (2, 1))
+        self.assertEqual(L["secs_p50"], 40)
+        self.assertEqual(L["mb_per_s_p50"], 1.0)
+        self.assertEqual(L["relay_ewma_mb_per_s"], 0.308)
+        self.assertEqual(L["last_err"], "Broken pipe")
+        self.assertIn("pool:a->pool:b", st["links"])
+        self.assertEqual(st["links"]["hub-host->node-a"]["n_failed"], 1)
+        self.assertEqual(st["links"]["mac->node-a"]["n_done"], 1)
+        # 12-02：大包超时记带宽上界；小包超时（多半是连不上）不算
+        self.assertEqual(st["links"]["hub-host->node-b"]["timeout_mb_per_s_max"], 0.046)
+        self.assertIsNone(st["links"]["hub-host->node-b"]["mb_per_s_p50"])
+        self.assertIsNone(st["links"]["hub-host->node-c"]["timeout_mb_per_s_max"])
+        self.assertIsNone(st["links"]["mac->node-a"]["mb_per_s_p50"])          # 5.3 KB 增量包不算带宽
+        n = st["nodes"]["node-a"]
+        self.assertEqual((n["lost"], n["online_ratio"], n["online_samples"]), (1, 0.5, 2))
+        self.assertEqual(n["lost_by"], {"disconnect": 1})
+        self.assertEqual(L["fail_artifacts"], 1)
+        self.assertEqual(L["err_kinds"], {"network": 1})
+
+    def test_lost_reasons_and_deterministic_transfer_errors(self):
+        atts = [RS.compact_attempt(dict(id=f"x~{i}", task="vision-a-s1", host="node-a", slot="node-a/0", state="lost", started_ts=NOW - 100,
+                                        finished_ts=NOW, reason=r))
+                for i, r in enumerate(["lost: needs_files missing on host", "lost: code snapshot unsafe path", "lost", "lost: needs_files x"])]
+        ev = [dict(ev="relay_failed", ts=NOW - 10, src="pool:node-a", dst="pool:vol", artifact="work:a",
+                   err="sha 1855 != 4d30（add-only：DST 已有且内容不同的文件）") for _ in range(5)]
+        ev.append(dict(ev="relay_failed", ts=NOW - 5, src="pool:node-a", dst="pool:vol", artifact="work:b", err="OSError(7, 'Argument list too long')"))
+        st = RS.build_stats(self.tasks, atts, ev, {}, {}, [], [], NOW)
+        n = st["nodes"]["node-a"]
+        self.assertEqual(n["lost_by"], {"needs_files": 2, "code_snapshot": 1, "disconnect": 1})
+        self.assertEqual((n["disconnect_rate"], n["not_ready_rate"]), (0.25, 0.75))
+        L = st["links"]["pool:node-a->pool:vol"]
+        self.assertEqual((L["fail_artifacts"], L["max_retries_one_artifact"], L["deterministic_fails"]), (2, 5, 6))
+
+    def test_match_family_by_task_name(self):
+        st = RS.build_stats(self.tasks, self.atts, [], self.tiers, {}, [], [], NOW)
+        self.assertEqual(RS.match_family(st, "vision-a-s9")[0], ("exact", "vision-a"))
+        self.assertEqual(RS.match_family(st, "vision-a")[0], ("exact", "vision-a"))
+        self.assertEqual(RS.match_family(st, "nothing-like-it"), [])
+        self.assertIn("建议申请 24.0 GiB", RS.fmt_family("vision-a", st["families"]["vision-a"]))
+
+    def test_exact_family_keeps_model_sizes_apart_with_coarse_fallback(self):
+        tasks = {t["id"]: t for t in (
+            task("sm795-raw20-main-q35-9b-s0", "sm795-raw20-main-q35-9b", line="sm"),
+            task("sm795-raw20-main-q35-9b-s1", "sm795-raw20-main-q35-9b", line="sm"),
+            task("sm795-raw20-main-q38-27b-s0", "sm795-raw20-main-q38-27b", line="sm"))}
+        atts = [att("a~1", "sm795-raw20-main-q35-9b-s0", dur=1800, vram=30),
+                att("a~2", "sm795-raw20-main-q35-9b-s1", dur=2000, vram=31),
+                att("b~1", "sm795-raw20-main-q38-27b-s0", dur=5000, vram=44)]
+        st = RS.build_stats(tasks, atts, [], {}, {}, [], [], NOW)
+        self.assertEqual(st["families"]["sm795-raw20-main-q35-9b"]["recommend"]["gpu_gib"], 37.2)
+        self.assertEqual(st["coarse"]["sm#-raw#-main-q#-#b"]["n_done"], 3)
+        self.assertEqual(RS.match_family(st, "sm795-raw20-main-q35-9b-s7")[0], ("exact", "sm795-raw20-main-q35-9b"))
+        # 27b 精确族只有 1 次 done：退到样本更多的粗族，同时把精确族留在候选里
+        m = RS.match_family(st, "sm795-raw20-main-q38-27b-s1")
+        self.assertEqual(m[0], ("coarse", "sm#-raw#-main-q#-#b"))
+        self.assertIn(("exact", "sm795-raw20-main-q38-27b"), m)
+        self.assertIn("粗族", RS.fmt_family(m[0][1], RS.family_entry(st, *m[0]), m[0][0]))
+
+
+class ArchiveCache(unittest.TestCase):
+    def test_reparses_only_changed_files(self):
+        td = tempfile.mkdtemp()
+        arc = os.path.join(td, "archive")
+        os.makedirs(arc)
+        day = time.strftime("%Y-%m-%d", time.gmtime(NOW))
+        a_path = os.path.join(arc, f"archive-{day}.jsonl")
+        with open(a_path, "w") as f:
+            f.write(json.dumps(dict(kind="task", id="t-s1", family="t", line="sm", hdr={}, req={"vram": 4})) + "\n")
+            f.write(json.dumps(dict(kind="attempt", id="t-s1~1", task="t-s1", host="node-a", slot="node-a/0", state="done",
+                                    started_ts=NOW - 100, finished_ts=NOW, receipt={"vram_peak_gib": 3})) + "\n")
+        with open(os.path.join(arc, f"events-{day}.jsonl"), "w") as f:
+            f.write(json.dumps(dict(ts=NOW, event="relay_done", src="a", dst="b", secs=3)) + "\n")
+            f.write(json.dumps(dict(ts=NOW, event="dispatch", task="x")) + "\n")
+        cache = os.path.join(td, "cache.json")
+        r1 = RS.load_archive(arc, cache, NOW - DAY)
+        self.assertEqual((r1["files"], r1["reparsed"], len(r1["attempts"]), len(r1["events"])), (2, 2, 1, 1))
+        r2 = RS.load_archive(arc, cache, NOW - DAY)
+        self.assertEqual(r2["reparsed"], 0)
+        self.assertEqual(r2["tasks"]["t-s1"]["fam"], "t")
+        with open(a_path, "a") as f:
+            f.write(json.dumps(dict(kind="attempt", id="t-s1~2", task="t-s1", host="node-a", slot="node-a/0", state="failed",
+                                    started_ts=NOW - 50, finished_ts=NOW, receipt={})) + "\n")
+        os.utime(a_path, (NOW + 10, NOW + 10))
+        r3 = RS.load_archive(arc, cache, NOW - DAY)
+        self.assertEqual((r3["reparsed"], len(r3["attempts"])), (1, 2))
+
+
+
+if __name__ == "__main__":
+    unittest.main()

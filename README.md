@@ -169,7 +169,7 @@ Deep dives: [Architecture](docs/architecture.md) · [Configuration Reference](do
 # 1. Install (pure Python 3.10+ stdlib, zero external dependencies)
 pip install -e .
 
-# 2. Scaffold private config & HMAC keys outside this repository
+# 2. Scaffold private config & HMAC keys outside this repository (add --nodes gpu01,gpu02 for multi-node)
 x-sched init ~/.xkernel --host workstation --work ~/workspace
 
 # 3. Start Hub, Node Agent, and Bilingual Web Panel
@@ -177,12 +177,13 @@ x-sched hub ~/.xkernel/hub.json &
 x-sched agent ~/.xkernel/agent-workstation.json &
 x-sched panel --hub http://127.0.0.1:18800 --key-file ~/.xkernel/keys/panel.key --port 8791 &
 
-# 4. Submit GPU/CPU jobs, explain scheduling, and emit a perf receipt
+# 4. Submit GPU/CPU jobs, explain scheduling, emit receipts, and query empirical runstats
 export XK_HUB=http://127.0.0.1:18800 XK_KEY_FILE=~/.xkernel/keys/admin.key
 xctl submit --name hello-gpu --cmd 'python3 train.py' --gpu-gib 12 --cpu 4 --kind train-large --perf-probe 1
 xctl status
 xctl why hello-gpu
 xctl receipt hello-gpu --out perf_receipt.txt
+x-sched stats build && x-sched stats node
 ```
 
 <details>

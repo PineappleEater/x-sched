@@ -23,6 +23,11 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 WS = os.environ.get('PHD_WS') or os.path.abspath(os.path.join(HERE, '..', '..'))
 IDLE_BUSY, IDLE_CORES, IDLE_GRANTED = 0.15, 2.0, 8.0
 MIN_WINDOW_S, MIN_AGE_S = 180, 240
+VLLM_WARMUP_AGE_S, VLLM_MIN_WINDOW_S = 900, 600   # 12-02（SF-0143-6218）：vLLM/大模型冷启动权重加载期豁免（满 15m 且窗口 ≥10m 或显存/吞吐已就绪才判空转）
+_LLM_COLDSTART_RE = re.compile(
+    r'\b(vllm|sglang|llm[-_]?serve|nemotron|qwen|llama|deepseek|mistral|mixtral|gemma|baichuan|internlm)\b',
+    re.I,
+)
 CLEAR_BUSY = 0.5
 ALERT_COOLDOWN_MIN = 60
 OVER_FRAC, OVER_MIN_EXTRA = 1.2, 2.0
@@ -98,6 +103,38 @@ def _write(p, d):
     os.replace(tmp, p)
 
 
+def _in_model_coldstart(a, t, r, age, win):
+    """12-02（SF-0143-6218）：识别 vLLM / 大模型冷启动加载权重阶段，避免 safetensors 读盘与图编译期被误判为 GPU 空转。
+    满足任一即处于加载宽限期：
+    1) 回执/进度显式标记 health_ready=False 或 stage='loading'（且未超时 15 分钟）；
+    2) 属于 llm-serve / vLLM / SGLang / 30B+ 大模型族，且尚未同时跑满 VLLM_WARMUP_AGE_S(900s) 与采样窗口 VLLM_MIN_WINDOW_S(600s)
+       （除非健康探针 health_ready=True 且已有正吞吐 rate_per_s>0 且窗口已满 MIN_WINDOW_S）；
+    3) 大显存 GPU 作业（gpu_gib ≥ 20G）实测显存峰值尚未达到申报值 35%（权重仍在从共享盘往显存搬运），且 age < VLLM_WARMUP_AGE_S。"""
+    if age >= VLLM_WARMUP_AGE_S and win >= VLLM_MIN_WINDOW_S:
+        return False
+    hv = r.get('halving') if isinstance(r.get('halving'), dict) else {}
+    if r.get('health_ready') is False or hv.get('health_ready') is False or str(hv.get('stage') or '').lower() in ('loading', 'warmup', 'init'):
+        return age < VLLM_WARMUP_AGE_S
+    kind = str((t or {}).get('kind') or '').strip().lower()
+    caps = (t or {}).get('requires_cap') or ()
+    ident = ' '.join([str(a.get('task') or ''), str((t or {}).get('family') or ''), str((t or {}).get('card') or '')])
+    is_llm = (kind == 'llm-serve') or ('vllm' in caps) or bool(_LLM_COLDSTART_RE.search(ident))
+    gpu_gib = float((t or {}).get('gpu_gib') or 0.0)
+    vpeak = r.get('vram_peak_gib')
+    vram_unloaded = gpu_gib >= 20.0 and isinstance(vpeak, (int, float)) and vpeak < max(4.0, 0.35 * gpu_gib)
+    if is_llm:
+        ready_and_serving = (
+            (r.get('health_ready') is True or hv.get('health_ready') is True)
+            and float(r.get('rate_per_s') or 0.0) > 0.0
+            and not vram_unloaded
+        )
+        if not ready_and_serving:
+            return True
+    if vram_unloaded and age < VLLM_WARMUP_AGE_S:
+        return True
+    return False
+
+
 def classify(a, t, now):
     """一个在跑尝试 → 'idle' | 'good' | None（数据不够或不是 GPU 作业）。"""
     if (a.get('state') != 'running') or not float((t or {}).get('gpu_gib') or 0) > 0:
@@ -110,6 +147,8 @@ def classify(a, t, now):
         return 'good'
     cores, granted = r.get('cpu_cores_avg'), float(r.get('cpu_granted') or (a.get('booked') or {}).get('cpu') or 0)
     age = now - float(a.get('started_ts') or now)
+    if _in_model_coldstart(a, t, r, age, win):
+        return None
     if age >= MIN_AGE_S and busy < IDLE_BUSY and cores is not None and cores < IDLE_CORES and granted >= IDLE_GRANTED:
         return 'idle'
     return None
@@ -135,11 +174,14 @@ def cpu_bound_gpu(a, t, now):
     （≥max(4, 0.7×分到核)）→ 判“GPU 在等 CPU”（噪声邻居：既闲 GPU 又挤爆同机 CPU）。返回证据 dict，否则 None。"""
     if (a.get('state') != 'running') or not float((t or {}).get('gpu_gib') or 0) > 0:
         return None
-    if now - float(a.get('started_ts') or now) < MIN_AGE_S:
+    age = now - float(a.get('started_ts') or now)
+    if age < MIN_AGE_S:
         return None
     r = a.get('receipt') or {}
     busy, bwin = r.get('gpu_busy_ratio'), float(r.get('window_s') or 0)
     cutil, cwin = r.get('card_util_avg'), float(r.get('card_util_window_s') or 0)
+    if _in_model_coldstart(a, t, r, age, max(bwin, cwin)):
+        return None
     if busy is not None and bwin >= MIN_WINDOW_S:
         util, uwin, stacked = float(busy), bwin, False
     elif cutil is not None and cwin >= MIN_WINDOW_S:

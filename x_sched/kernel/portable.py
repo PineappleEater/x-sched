@@ -14,24 +14,27 @@ import json, os, re, time
 
 import relay as R
 
-DETERMINISTIC_ERRS = ('dst_conflict', 'arg_too_long', 'src_missing')
-
-
-def err_kind(err: str) -> str:
-    e = (err or '').lower()
-    if 'add-only' in e or '内容不同' in (err or ''):
-        return 'dst_conflict'
-    if 'argument list too long' in e or 'e2big' in e:
-        return 'arg_too_long'
-    if 'missing' in e or 'no such file' in e or 'paths missing' in e or 'cannot stat' in e or 'does not exist' in e:
-        return 'src_missing'
-    if 'sha256 mismatch' in e:
-        return 'checksum'
-    if any(k in e for k in ('timed out', 'timeout', 'broken pipe', 'connection closed', 'connection reset', 'banner')):
-        return 'network'
-    if 'token' in e or 'drive' in e:
-        return 'drive'
-    return 'other' if e else 'unknown'
+try:
+    from runstats import DETERMINISTIC_ERRS, err_kind
+except Exception:  # noqa: BLE001
+    DETERMINISTIC_ERRS = ('dst_conflict', 'arg_too_long', 'src_missing')
+    
+    
+    def err_kind(err: str) -> str:
+        e = (err or '').lower()
+        if 'add-only' in e or '内容不同' in (err or ''):
+            return 'dst_conflict'
+        if 'argument list too long' in e or 'e2big' in e:
+            return 'arg_too_long'
+        if 'missing' in e or 'no such file' in e or 'paths missing' in e or 'cannot stat' in e or 'does not exist' in e:
+            return 'src_missing'
+        if 'sha256 mismatch' in e:
+            return 'checksum'
+        if any(k in e for k in ('timed out', 'timeout', 'broken pipe', 'connection closed', 'connection reset', 'banner')):
+            return 'network'
+        if 'token' in e or 'drive' in e:
+            return 'drive'
+        return 'other' if e else 'unknown'
 
 
 DETERMINISTIC_ACTIONS = {

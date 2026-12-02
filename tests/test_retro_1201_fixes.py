@@ -293,9 +293,18 @@ class RetroFixesTest(unittest.TestCase):
             xctl._resolve_stage_pool(argparse.Namespace(pool='auto', path='/data/x', remote='user@node-alpha-direct', allow_unknown_pool=False), snap_fn=fake_snap),
             'pool:alpha',
         )
-        with self.assertRaises(SystemExit) as cm:
-            xctl._resolve_stage_pool(argparse.Namespace(pool='pool:alph', path='/data/x', remote=None, allow_unknown_pool=False), snap_fn=fake_snap)
-        self.assertIn('pool:alpha', str(cm.exception))
+        # 12-02: client delegates authoritative unknown-pool rejection to hub (which knows shared pools)
+        self.assertEqual(
+            xctl._resolve_stage_pool(argparse.Namespace(pool='pool:alph', path='/data/x', remote=None, allow_unknown_pool=False), snap_fn=fake_snap),
+            'pool:alph',
+        )
+        prod_snap = lambda _p: dict(hosts={'hub-host': {'pool': 'pool:hub'}, 'node-a': {'pool': 'pool:alpha'}},
+                                    slots={'hub-host/0': {'host': 'hub-host'}, 'node-a/0': {'host': 'node-a'}})
+        for pl in ('pool:hub', 'pool:alpha-shared'):
+            self.assertEqual(xctl._resolve_stage_pool(argparse.Namespace(pool=pl, path='/x', remote=None, allow_unknown_pool=False),
+                                                      snap_fn=prod_snap), pl)
+        self.assertEqual(xctl._resolve_stage_pool(argparse.Namespace(pool='auto', path='/x', remote='node-a', allow_unknown_pool=False),
+                                                  snap_fn=prod_snap), 'pool:alpha')
 
         t = self._sub('sots-p2r2-d3', '#!/usr/bin/env bash\necho "$XK_STAGE_SOTS_D3_RESP"\n',
                       line='sm', gpu_gib=4.0, needs=['sots-d3-resp'])

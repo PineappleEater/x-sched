@@ -345,6 +345,10 @@ class Agent:
     def __init__(self, cfg_path: str):
         self.cfg_path = os.path.abspath(cfg_path)
         cfg = self.cfg = json.load(open(cfg_path))
+        for d in cfg.get('extra_path') or []:
+            d = os.path.expanduser(str(d))
+            if d and d not in os.environ.get('PATH', '').split(os.pathsep):
+                os.environ['PATH'] = (os.environ.get('PATH', '') + os.pathsep + d).lstrip(os.pathsep)
         self.host, self.root, self.work = cfg['host'], cfg['root'], cfg['work']
         for d in ('running', 'logs', 'checkpoints', 'progress', 'peaks', 'scripts', 'memory', 'data'):
             os.makedirs(os.path.join(self.root, d), exist_ok=True)
@@ -712,7 +716,9 @@ class Agent:
                 rows = st.get('gpus') or {}
                 self.gs = {str(k): dict(used=float(v.get('mem_used_mib', 0)) / 1024, util=float(v.get('util_pct', 0)),
                                         temp=float(v.get('temp_c', 0)), ext=0.0) for k, v in rows.items() if isinstance(v, dict)}
-        self.mem = group_mem_gib([j['pid'] for j in self.jobs.values() if j.get('pid')])
+        pre = getattr(self, '_mem_pre', None)
+        self._mem_pre = None
+        self.mem = pre if pre is not None else group_mem_gib([j['pid'] for j in self.jobs.values() if j.get('pid')])
         prev_t, prev_ts = getattr(self, '_own_ticks', None), getattr(self, '_own_ts', None)
         cur_t = dict(GROUP_TICKS)
         if prev_t is not None and prev_ts and now > prev_ts:
@@ -931,7 +937,7 @@ class Agent:
         self.caps = caps + [c for c in self.cfg.get('caps') or [] if c not in caps]     # 配置声明的能力（如 Colab 主机的 colab）
 
     _ORPHAN_PY_WHITELIST = (
-        'agent.py', 'mem_guard.py', 'hub.py', 'compute_dashboard.py', 'dashboard_recorder.py',
+        'agent.py', 'mem_guard.py', 'gpu_idle_guard.py', 'hub.py', 'compute_dashboard.py', 'dashboard_recorder.py',
         'eth4proxy.py', 'openai_meter.py', 'sm_queue.py', 'qiancpu_idle_keeper.py', 'whu_booking_keeper.py',
         'colab.py', 'mirasim', 'jupyter', 'ipykernel', 'vscode', 'tensorboard',
     )
@@ -1698,14 +1704,34 @@ class Agent:
                 j['ended'] = True
                 self.finish(j, rc, 'drained' if j.get('draining') else '')
 
-    def gpu_oom_line(self, j, nbytes=65536):
-        """11-20 #3：作业非 0 退出时扫日志末尾，认出 GPU 显存不足（CUDA OOM / vLLM KV 放不下）返回那一行，否则 ''。"""
+    RUN_LOG_RE = re.compile(r'Review (\S+)/run\.json and stdout-stderr\.log')
+
+    def run_log_tail(self, tail, nbytes=65536):
+        """11-27：经 experiments/run.py 包装的作业，真正的 traceback 在 run 目录的 stdout-stderr.log 里，
+        agent 自己的作业日志只剩 "Review <run 目录>/run.json and stdout-stderr.log" 一行（wrapped runner job 在 1.6 GiB
+        校准上限下 CUDA OOM，被记成 rc=1，没触发 gpu_oom_escalate）。这里顺着该行把 run 日志末尾接上；读不到就返回空串。"""
+        for m in reversed(list(self.RUN_LOG_RE.finditer(tail))):
+            try:
+                with open(os.path.join(m.group(1), 'stdout-stderr.log'), 'rb') as f:
+                    f.seek(0, 2); f.seek(max(0, f.tell() - nbytes))
+                    return f.read().decode(errors='replace')
+            except OSError:
+                continue
+        return ''
+
+    def job_log_tail(self, j, nbytes=65536):
         try:
             with open(self.path('logs', j['name'] + '.log'), 'rb') as f:
                 f.seek(0, 2); f.seek(max(0, f.tell() - nbytes))
                 tail = f.read().decode(errors='replace')
         except (OSError, KeyError):
             return ''
+        return tail + '\n' + self.run_log_tail(tail, nbytes)
+
+    def gpu_oom_line(self, j, nbytes=65536):
+        """11-20 #3：作业非 0 退出时扫日志末尾，认出 GPU 显存不足（CUDA OOM / vLLM KV 放不下）返回那一行，否则 ''。
+        11-27：run.py 包装的作业再顺着 "Review <run 目录>" 行读 run 目录的 stdout-stderr.log。"""
+        tail = self.job_log_tail(j, nbytes)
         for ln in reversed(tail.splitlines()):
             if GPU_OOM_RE.search(ln):
                 return ln.strip()[:160]
@@ -1713,12 +1739,7 @@ class Agent:
 
     def import_err_line(self, j, nbytes=65536, last=40):
         """11-20：作业非 0 退出时，日志末尾 last 行内有 ModuleNotFoundError/ImportError 异常行就返回它，否则 ''。"""
-        try:
-            with open(self.path('logs', j['name'] + '.log'), 'rb') as f:
-                f.seek(0, 2); f.seek(max(0, f.tell() - nbytes))
-                tail = f.read().decode(errors='replace')
-        except (OSError, KeyError):
-            return ''
+        tail = self.job_log_tail(j, nbytes)
         for ln in reversed([x for x in tail.splitlines() if x.strip()][-last:]):
             if IMPORT_ERR_RE.search(ln):
                 return ln.strip()[:160]
@@ -2065,6 +2086,14 @@ class Agent:
             now = time.time()
             full = now - last_full >= period
             try:
+                if full:
+                    with self.lock:
+                        pids = [j['pid'] for j in self.jobs.values() if j.get('pid')]
+                    try:
+                        self._mem_pre = group_mem_gib(pids)
+                    except Exception:  # noqa: BLE001
+                        self._mem_pre = None
+                    now = time.time()
                 with self.lock:
                     self.reap()
                     if full:

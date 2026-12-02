@@ -409,6 +409,7 @@ def all_gpu_problems(specs, hs, ds, root, tasks=None, now=None, ws=None, batch_g
     probs, grace, ex = [], [], []
     idle = idle_families(ws)
     cache, probes, missing = {}, {}, []
+    batch_by_name = {sp.get('name'): h for sp, h in zip(specs, hs) if sp.get('name')}
     for sp, h, d in zip(specs, hs, ds):
         name = sp.get('name', '?')
         if float(h.get('gpu_gib') or 0) <= 0:
@@ -565,6 +566,86 @@ _VLLM_INVOKE_RE = re.compile(r'\bvllm\s+serve\b|\bvllm\.entrypoints\b|\bvllm\.LL
 _VLLM_EXPLICIT_KV_RE = re.compile(r'--kv-cache-memory-bytes\b|\bkv_cache_memory_bytes\b|\bnum_gpu_blocks_override\b|\bbuild_vllm_cmd\b')
 
 
+_PYAV_DECODE_RE = re.compile(r'\b(?:import\s+av\b|from\s+av\s+import\b|av\.open\s*\()')
+_NVDEC_ROI_RE = re.compile(r'\b(?:video_roi|iter_nvdec_roi_frames|nvdec)\b', re.I)
+_STAGE_ENV_RE = re.compile(r'\b(?:XK_STAGE_[A-Za-z0-9_]*|XK_STAGE_PATHS|XP_DATA)\b')
+
+
+def _collect_script_sources(script, root):
+    sources = [('job_script', script or '')]
+    if root and script:
+        seen = set()
+        for m in _PY_REF_RE.finditer(script):
+            rel = m.group(1)
+            if rel in seen or rel.startswith('-'):
+                continue
+            seen.add(rel)
+            cand = rel if os.path.isabs(rel) else os.path.join(root, rel)
+            if os.path.isfile(cand):
+                try:
+                    if os.path.getsize(cand) <= 262144:
+                        with open(cand, encoding='utf-8', errors='replace') as fh:
+                            sources.append((rel, fh.read()))
+                except OSError:
+                    pass
+    return sources
+
+
+def submission_lint_warnings(name, script, d, root, h=None, batch_by_name=None, tasks=None):
+    """12-02（SF-0254-cd70, SF-1019-8d70）：非阻断前置 Lint 提示（不拒收，写进 warnings 打印到 stderr）。"""
+    ex = (d.get('perf_lint_exempt') or '').strip()
+    if exempt_ok(ex):
+        return []
+    h = h or {}
+    sources = _collect_script_sources(script, root)
+    code_map = {src: re.sub(r'(?m)^\s*#.*$', '', txt or '') for src, txt in sources if txt}
+    joined = '\n'.join(code_map.values())
+    warns = []
+
+    # 1) SF-0254-cd70 ①：声明了 # needs= 但脚本与引用的 .py 均未读 XK_STAGE_* / XK_STAGE_PATHS / XP_DATA
+    raw_needs = h.get('needs') or ()
+    needs = [x.strip() for x in (raw_needs.split(',') if isinstance(raw_needs, str) else raw_needs) if str(x).strip()]
+    if needs and not _STAGE_ENV_RE.search(joined):
+        warns.append(
+            f"{name} [LINT_NEEDS_STAGE_ENV]：声明了 # needs={','.join(needs)}，但脚本及引用的 .py 未读取 "
+            f"XK_STAGE_<TAG> / XK_STAGE_PATHS / XP_DATA，跨池派发时硬编码路径将缺失（建议优先读 ${{XK_STAGE_<TAG>:-默认路径}}）"
+        )
+
+    # 2) SF-0254-cd70 ②：--after 上游有 outputs 且钉单池，下游未写 # needs= 且未限池
+    raw_after = h.get('after') or ()
+    after_ids = [x.strip() for x in (raw_after.split(',') if isinstance(raw_after, str) else raw_after) if str(x).strip()]
+    has_own_pin = bool(h.get('pools')) or (
+        bool(h.get('machines')) and str(h.get('anywhere') or '').strip().lower() not in ('1', 'true', 'yes')
+    )
+    if after_ids and not needs and not has_own_pin:
+        for pid in after_ids:
+            par = (batch_by_name or {}).get(pid) or (tasks or {}).get(pid) or {}
+            p_outs = par.get('outputs') or ()
+            if isinstance(p_outs, str):
+                p_outs = [x.strip() for x in p_outs.split(',') if x.strip()]
+            p_pins = par.get('pools') or par.get('pins') or par.get('machines') or ()
+            if isinstance(p_pins, str):
+                p_pins = [x.strip() for x in p_pins.split(',') if x.strip()]
+            if p_outs and p_pins:
+                warns.append(
+                    f"{name} [LINT_AFTER_POOL_OR_NEEDS]：上游 {pid} 限池 {list(p_pins)} 且声明了 outputs={list(p_outs)[:2]}，"
+                    f"下游未写 # needs= 且未继承池约束，若未开启 portable 可能被派到无上游产物的异池节点"
+                )
+                break
+
+    # 3) SF-1019-8d70：kind=eval 的 GPU 作业使用 PyAV CPU 软解视频而未接入 NVDEC video_roi
+    kind = str(d.get('kind') or h.get('kind') or '').strip().lower()
+    gpu_gib = float(h.get('gpu_gib') or 0.0)
+    if kind == 'eval' and gpu_gib > 0 and not _NVDEC_ROI_RE.search(joined):
+        pyav_src = next((src for src, c in code_map.items() if _PYAV_DECODE_RE.search(c)), None)
+        if pyav_src is not None:
+            warns.append(
+                f"{name}（{pyav_src}）[LINT_EVAL_PYAV_DECODE]：GPU 评测作业（kind=eval）使用 PyAV CPU 软解视频，易使 GPU 利用率跌至 ~20%；"
+                f"建议接入 x_sched.perf_kit.video_roi（NVDEC 硬解 + ROI 裁剪）或先由纯 CPU 作业预解码为 .npz"
+            )
+    return warns
+
+
 def static_antipattern_problems(name, script, d, root, h=None):
     """<50ms 静态源码反模式拦截（可经 `# perf_lint_exempt=<理由≥4字>` 豁免并留痕）。"""
     ex = (d.get('perf_lint_exempt') or '').strip()
@@ -622,6 +703,7 @@ def static_antipattern_problems(name, script, d, root, h=None):
 def check(specs, header_fn, root, extra=None, prior_gpu_h=0.0, tasks=None, now=None, ws=None, free_cards=None):
     """整份提交的闸门结果 dict(problems, exempts[(规则, 理由)], warnings, grace, kinds{name: kind}, gpu_h)。只读文件，无其他副作用。"""
     hs = merged_headers(specs, header_fn)
+    batch_by_name = {sp.get('name'): h for sp, h in zip(specs, hs) if sp.get('name')}
     ds = [job_directives(sp.get('script'), extra) for sp in specs]
     n_eval = sum((d.get('kind') or '').strip().lower() == 'eval' for d in ds)
     n_train_small = sum((d.get('kind') or '').strip().lower() == 'train-small' for d in ds)
@@ -673,6 +755,11 @@ def check(specs, header_fn, root, extra=None, prior_gpu_h=0.0, tasks=None, now=N
         lp, le = static_antipattern_problems(sp.get('name', '?'), sp.get('script') or '', d, root, h=h)
         out['problems'] += lp
         out['exempts'] += [x for x in le if x not in out['exempts']]
+        out['warnings'] += submission_lint_warnings(
+            sp.get('name', '?'), sp.get('script') or '', d, root,
+            h=dict(h, kind=kind or d.get('kind') or h.get('kind')),
+            batch_by_name=batch_by_name, tasks=tasks,
+        )
     gpu_h = out['gpu_h']
     if gpu_h > 0 and gpu_h + prior_gpu_h >= GATE_GPU_H:
         keys = []

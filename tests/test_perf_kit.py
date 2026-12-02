@@ -2,13 +2,14 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import sys
 import tempfile
 import time
 import unittest
 
-WS = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+WS = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if WS not in sys.path:
     sys.path.insert(0, WS)
 
@@ -48,6 +49,22 @@ from x_sched.perf_kit.torch_fast import batched_fft_bandpass, batched_welch_psd 
 
 
 # Top-level worker functions (picklable under spawn)
+def _top_level_codec_double(key: str, val: int) -> dict:
+    return {"key": key, "val": val * 2}
+
+
+def _top_level_npz_ring_post(key: str, arrays: dict) -> dict:
+    w = arrays["wave"]
+    fps = float(arrays["fps"])
+    return {
+        "key": key,
+        "mean": round(float(w.mean()), 6),
+        "fps": fps,
+        "cuda_vis": os.environ.get("CUDA_VISIBLE_DEVICES"),
+        "omp": os.environ.get("OMP_NUM_THREADS"),
+    }
+
+
 def _handoff_post_worker(key: str, shard_path: str) -> dict:
     payload = load_handoff_payload(shard_path)
     if isinstance(payload, dict) and "vals" in payload:
@@ -183,14 +200,10 @@ class CpuGpuPipelineTests(unittest.TestCase):
 
 class SharedVllmAndSandboxTests(unittest.TestCase):
     def test_build_vllm_cmd_uses_explicit_kv_bytes_and_blocks_greedy_util(self):
-        cmd = build_vllm_cmd("Qwen/Qwen3-8B", port=8012, kv_cache_gib=12.0, max_num_seqs=32, gpu_memory_utilization=0.45)
+        cmd = build_vllm_cmd("Qwen/Qwen3-8B", port=8012, kv_cache_gib=12.0, max_num_seqs=32)
         self.assertIn("--kv-cache-memory-bytes", cmd)
         self.assertIn(str(12 * 1024**3), cmd)
-        self.assertIn("--gpu-memory-utilization", cmd)
-        self.assertIn("0.4500", cmd)
         self.assertIn("--enable-prefix-caching", cmd)
-        with self.assertRaises(ValueError):
-            build_vllm_cmd("Qwen/Qwen3-8B", gpu_memory_utilization=0.95)
         with self.assertRaises(ValueError):
             build_vllm_cmd("Qwen/Qwen3-8B", extra=["--gpu-memory-utilization", "0.9"])
 
@@ -290,6 +303,7 @@ class VideoRoiTests(unittest.TestCase):
             self.assertEqual(r["av_thr"], "NONE")
             self.assertIsNone(r["no_pyc"])
 
+        # workers=0 synchronous fallback + empty input
         res0, _ = run_dynamic_pool(items[:2], _video_pool_worker, weight_fn=lambda x: x[1], workers=0)
         self.assertEqual([r["name"] for r in res0], ["a", "b"])
         empty_res, empty_st = run_dynamic_pool([], _video_pool_worker)
@@ -301,10 +315,12 @@ class VideoRoiTests(unittest.TestCase):
             import numpy as np  # type: ignore
         except ImportError:
             self.skipTest("numpy not installed in this python")
+        # Neutral gray in 10-bit YUV420: Y=512 (>>2 -> 128), U=V=512 (>>2 -> 128)
         y = np.full((64, 80), 512, dtype=np.uint16)
         u = np.full((32, 40), 512, dtype=np.uint16)
         v = np.full((32, 40), 512, dtype=np.uint16)
         roi = yuv420_roi_to_rgb8(y, u, v, (11, 7, 31, 47), bit_depth=10, rot90_k=1)
+        # clamped bbox: (10, 6, 32, 48) -> H=42, W=22 -> rot90_k=1 -> (22, 42, 3)
         self.assertEqual(roi.shape, (22, 42, 3))
         self.assertEqual(roi.dtype, np.uint8)
         self.assertTrue(np.all(roi == 128))
@@ -335,6 +351,7 @@ class GpuHandoffTests(unittest.TestCase):
         self.assertEqual(st1["skipped"], 0)
         self.assertFalse(any(".tmp." in fn for fn in os.listdir(d)))
 
+        # Resume on all 5 items: first 3 MUST be skipped without touching GPU
         st2 = run_gpu_forward_handoff(
             items,
             fake_gpu_batch,
@@ -394,12 +411,14 @@ class ManifestVerifyTests(unittest.TestCase):
         self.assertTrue(ok_rep["ok"], ok_rep)
         assert_complete(ok_rep)
 
+        # Corrupt 1 byte without changing file size -> sha_mismatch caught
         with open(p1, "wb") as fh:
             fh.write(b"fold1-payload-NO")
         bad_sha = verify_manifest(d, mp, check_sha=True)
         self.assertFalse(bad_sha["ok"])
         self.assertEqual(len(bad_sha["sha_mismatch"]), 1)
 
+        # Expected grid catches missing + empty files and assert_complete raises RuntimeError
         p_empty = os.path.join(d, "fold_0", "empty.bin")
         open(p_empty, "wb").close()
         grid = verify_expected_grid(d, ["fold_0/s1.bin", "fold_0/empty.bin", "fold_2/missing.bin"], min_bytes=1)
@@ -427,6 +446,7 @@ class PairedStatsTests(unittest.TestCase):
         self.assertEqual(cv, [1.5])
 
     def test_bootstrap_ci_clustered_direction_and_sign_flip(self):
+        # Lower-is-better metric (e.g. MAE): 10 subjects x 4 windows each, consistent -0.8 improvement
         base, cand, subj = [], [], []
         for s in range(10):
             for w in range(4):
@@ -436,7 +456,7 @@ class PairedStatsTests(unittest.TestCase):
                 subj.append(f"S{s:02d}")
         r1 = paired_bootstrap_ci(base, cand, clusters=subj, n_boot=2000, seed=42, higher_is_better=False)
         r2 = paired_bootstrap_ci(base, cand, clusters=subj, n_boot=2000, seed=42, higher_is_better=False)
-        self.assertEqual(r1, r2)
+        self.assertEqual(r1, r2, "同 seed 必须完全可复现")
         self.assertEqual(r1["n"], 40)
         self.assertEqual(r1["n_clusters"], 10)
         self.assertTrue(r1["significant"])
@@ -447,9 +467,11 @@ class PairedStatsTests(unittest.TestCase):
         self.assertIn("MAE:", summary)
         self.assertIn("10 clusters", summary)
 
+        # Exact sign-flip p-value for 10 all-negative clusters = 2 / 2^10 = 0.001953125
         p_exact = paired_sign_flip_pvalue(base, cand, clusters=subj)
         self.assertAlmostEqual(p_exact, 2.0 / 1024.0, places=9)
 
+        # Custom callable stat + tie case
         tie = paired_bootstrap_ci([1.0, 2.0, 3.0, 4.0], [1.2, 1.8, 3.2, 3.8], n_boot=500, seed=7)
         self.assertFalse(tie["significant"])
         self.assertEqual(tie["direction"], "tie")
@@ -482,6 +504,7 @@ class NvdecAndStackFoldsTests(unittest.TestCase):
         except ImportError:
             self.skipTest("numpy not installed in this python")
 
+        # Fake ffmpeg binary emitting 10 frames of 4x4x3 uint8 RGB24, then sleeping; consumer breaks at frame 2 without deadlock
         fake_ff = os.path.join(tempfile.mkdtemp(), "fake_ffmpeg.py")
         with open(fake_ff, "w", encoding="utf-8") as fh:
             fh.write(
@@ -494,8 +517,7 @@ class NvdecAndStackFoldsTests(unittest.TestCase):
             )
         os.chmod(fake_ff, 0o755)
         fake_vid = os.path.join(os.path.dirname(fake_ff), "dummy.mp4")
-        with open(fake_vid, "wb") as fh:
-            fh.write(b"00")
+        open(fake_vid, "wb").write(b"00")
 
         t0 = time.monotonic()
         got = []
@@ -505,7 +527,7 @@ class NvdecAndStackFoldsTests(unittest.TestCase):
                 break
         elapsed = time.monotonic() - t0
         self.assertEqual(got, [(0, 1, (4, 4, 3)), (1, 2, (4, 4, 3))])
-        self.assertLess(elapsed, 2.0)
+        self.assertLess(elapsed, 2.0, "提前 break 必须立即终止子进程，不得死锁等待 5s sleep")
 
     def test_stack_folds_vmap_numerical_equivalence(self):
         with self.assertRaises(ValueError):
@@ -525,6 +547,426 @@ class NvdecAndStackFoldsTests(unittest.TestCase):
             y_serial = torch.stack([m.eval()(x) for m in folds], dim=0)
         self.assertEqual(tuple(y_vmap.shape), (5, 6, 3))
         self.assertTrue(torch.allclose(y_vmap, y_serial, atol=1e-5))
+
+    def test_packed_dataset_temporal_delta_stream_exact_roundtrip(self):
+        try:
+            import numpy as np  # type: ignore
+        except ImportError:
+            self.skipTest("numpy not installed in this python")
+        import hashlib, io
+        from x_sched.perf_kit.packed_dataset import (
+            PackedShardReader,
+            PackedShardWriter,
+            dump_delta_stream,
+            load_delta_stream,
+        )
+
+        src = tempfile.mkdtemp()
+        dst = tempfile.mkdtemp()
+        rng = np.random.default_rng(7)
+        base_frame = rng.integers(40, 180, size=(32, 32, 1), dtype=np.int16)
+        cube_u8 = np.clip(base_frame + np.cumsum(rng.integers(-1, 2, size=(32, 32, 120)), axis=2), 0, 255).astype(np.uint8)
+        cube_f16 = (cube_u8.astype(np.float16) / np.float16(255.0))
+        with PackedShardWriter(src, shard_max_bytes=512 * 1024) as w:
+            w.add_array("clip-0", cube_u8, meta={"subject": 0})
+            w.add_array("clip-1", cube_f16, meta={"subject": 1})
+        with open(os.path.join(src, "folds.json"), "w", encoding="utf-8") as fh:
+            fh.write('{"folds": 5}\n')
+
+        buf = io.BytesIO()
+        meta = dump_delta_stream(src, buf, compress=True)
+        self.assertGreater(meta["ratio"], 1.3)
+        buf.seek(0)
+        res = load_delta_stream(buf, dst, verify=True)
+        self.assertTrue(res["verified"])
+        for fn in sorted(os.listdir(src)):
+            h_src = hashlib.sha256(open(os.path.join(src, fn), "rb").read()).hexdigest()
+            h_dst = hashlib.sha256(open(os.path.join(dst, fn), "rb").read()).hexdigest()
+            self.assertEqual(h_src, h_dst, f"file {fn} must be bit-identical after delta stream mirror")
+        r = PackedShardReader(dst)
+        self.assertTrue(np.array_equal(r.get_array("clip-0"), cube_u8))
+        self.assertTrue(np.array_equal(r.get_array("clip-1"), cube_f16))
+        r.close()
+
+    def test_batched_causal_recurrence_multi_arm_and_folds(self):
+        try:
+            import torch  # type: ignore
+            import torch.nn as nn  # type: ignore
+        except ImportError:
+            self.skipTest("torch not installed in this python")
+        from x_sched.perf_kit import batched_causal_recurrence
+
+        class _TinySSM(nn.Module):
+            def __init__(self, d_in: int = 4, d_state: int = 6):
+                super().__init__()
+                self.in_proj = nn.Linear(d_in, d_state)
+                self.decay = nn.Parameter(torch.full((d_state,), 0.85))
+                self.out_proj = nn.Linear(d_state, 2)
+
+            def forward(self, x_chunk, state):
+                # x_chunk: (B_arms, C, d_in), state: (B_arms, d_state)
+                ys = []
+                s = state
+                for t in range(x_chunk.shape[1]):
+                    s = s * torch.sigmoid(self.decay) + torch.tanh(self.in_proj(x_chunk[:, t]))
+                    ys.append(self.out_proj(s))
+                return torch.stack(ys, dim=1), s
+
+        torch.manual_seed(42)
+        k_folds, b_arms, total_t = 3, 5, 11
+        folds = [_TinySSM() for _ in range(k_folds)]
+        x_arms = torch.randn(b_arms, total_t, 4)
+        s0 = torch.zeros(k_folds, b_arms, 6)
+        valid_lens = [11, 9, 7, 11, 5]
+
+        ys_fast, sf_fast = batched_causal_recurrence(
+            x_arms,
+            folds,
+            init_state=s0,
+            chunk_steps=3,
+            valid_lengths=valid_lens,
+        )
+        self.assertEqual(tuple(ys_fast.shape), (k_folds, b_arms, total_t, 2))
+
+        # 对照逐折、逐策略、逐帧串行基准验证数值完全一致
+        with torch.no_grad():
+            for ki, m in enumerate(folds):
+                m.eval()
+                for bi in range(b_arms):
+                    vlen = valid_lens[bi]
+                    st = torch.zeros(1, 6)
+                    serial_steps = []
+                    for ti in range(total_t):
+                        if ti < vlen:
+                            yt, st = m(x_arms[bi : bi + 1, ti : ti + 1], st)
+                            serial_steps.append(yt[0, 0])
+                        else:
+                            serial_steps.append(torch.zeros(2))
+                    ref = torch.stack(serial_steps, dim=0)
+                    self.assertTrue(torch.allclose(ys_fast[ki, bi], ref, atol=1e-5))
+
+    def test_three_stage_codec_handoff_and_plan(self):
+        from x_sched.perf_kit import (
+            build_three_stage_plan,
+            codec_worker_env,
+            load_handoff_payload,
+            run_cpu_codec_handoff,
+            x264_single_thread_flags,
+        )
+
+        env = codec_worker_env()
+        self.assertEqual(env["CUDA_VISIBLE_DEVICES"], "")
+        self.assertEqual(env["OMP_NUM_THREADS"], "1")
+        self.assertEqual(env["X264_THREADS"], "1")
+        self.assertIn("threads=1:lookahead_threads=1", x264_single_thread_flags())
+
+        td = tempfile.mkdtemp()
+        res1 = run_cpu_codec_handoff(
+            [10, 20, 30],
+            _top_level_codec_double,
+            td,
+            key_fn=lambda _i, v: f"clip_{v}",
+            workers=0,
+        )
+        self.assertEqual(res1["computed"], 3)
+        self.assertEqual(load_handoff_payload(os.path.join(td, "clip_20.json"))["val"], 40)
+        # 断点重跑自动跳过已生成分片
+        res2 = run_cpu_codec_handoff([10, 20, 30], _top_level_codec_double, td, key_fn=lambda _i, v: f"clip_{v}", workers=0)
+        self.assertEqual(res2["computed"], 0)
+        self.assertEqual(res2["skipped"], 3)
+
+        plan = build_three_stage_plan(
+            "rppg-deg",
+            line="rppg",
+            stage1_cmd="python3 s1.py",
+            stage2_cmd="python3 s2.py",
+            stage3_cmd="python3 s3.py",
+            handoff1_rel="runs/deg/crops",
+            handoff2_rel="runs/deg/preds",
+            final_outputs=["runs/deg/metrics.json"],
+            perf_receipt="experiments/receipts/rppg.txt",
+        )
+        self.assertEqual([p["name"] for p in plan], ["rppg-deg-s1-codec", "rppg-deg-s2-gpu", "rppg-deg-s3-post"])
+        self.assertIn("# kind=cpu", plan[0]["script"])
+        self.assertIn("# after=rppg-deg-s1-codec", plan[1]["script"])
+        self.assertIn("# after=rppg-deg-s2-gpu", plan[2]["script"])
+
+    def test_two_stage_npz_gpu_cpu_decoupled_eval_and_plan(self):
+        try:
+            import numpy as np  # type: ignore
+        except ImportError:
+            self.skipTest("numpy not installed in this python")
+        from x_sched.perf_kit import (
+            build_two_stage_eval_plan,
+            run_cpu_npz_stage2,
+            run_gpu_npz_stage1,
+        )
+
+        has_torch = False
+        try:
+            import torch  # type: ignore
+
+            has_torch = True
+        except ImportError:
+            pass
+
+        td = tempfile.mkdtemp()
+        npz_dir = os.path.join(td, "raw_npz")
+        summary_p = os.path.join(td, "summary.json")
+
+        # 构造不同长度分片验证 LPT 降序调度下仍严格保持原输入顺序
+        items = [("clip_short", 16, 1.5), ("clip_long", 512, 3.5), ("clip_mid", 128, 2.5)]
+
+        def _fake_gpu_fwd(batch):
+            outs = []
+            for _name, length, val in batch:
+                if has_torch:
+                    wave = torch.full((length,), val, dtype=torch.bfloat16)
+                else:
+                    wave = np.full((length,), val, dtype=np.float32)
+                outs.append({"wave": wave, "fps": 30.0})
+            return outs
+
+        s1 = run_gpu_npz_stage1(items, _fake_gpu_fwd, npz_dir, key_fn=lambda _i, it: it[0], batch_size=2)
+        self.assertEqual(s1["computed"], 3)
+        self.assertTrue(os.path.isfile(os.path.join(npz_dir, "clip_long.npz")))
+
+        old_xp_cpu = os.environ.get("XP_CPU")
+        os.environ["XP_CPU"] = "2"
+        try:
+            rows, s2 = run_cpu_npz_stage2(
+                npz_dir,
+                _top_level_npz_ring_post,
+                summary_json_path=summary_p,
+                ordered_keys=[it[0] for it in items],
+                reduce_fn=lambda rs: {"n": len(rs), "keys": [r["key"] for r in rs], "means": [r["mean"] for r in rs]},
+            )
+        finally:
+            if old_xp_cpu is None:
+                os.environ.pop("XP_CPU", None)
+            else:
+                os.environ["XP_CPU"] = old_xp_cpu
+
+        self.assertEqual(s2["workers"], 2)
+        self.assertEqual([r["key"] for r in rows], ["clip_short", "clip_long", "clip_mid"])
+        self.assertEqual([r["mean"] for r in rows], [1.5, 3.5, 2.5])
+        for r in rows:
+            self.assertEqual(r["cuda_vis"], "", "Stage-2 纯 CPU worker 必须屏蔽 GPU")
+            self.assertEqual(r["omp"], "1", "Stage-2 纯 CPU worker 必须锁死 OMP_NUM_THREADS=1")
+        summary_doc = json.loads(open(summary_p, encoding="utf-8").read())
+        self.assertEqual(summary_doc["keys"], ["clip_short", "clip_long", "clip_mid"])
+
+        # 校验 build_two_stage_eval_plan 生成的 DAG 脚本直接通过 perf_gate 规则检查
+        plan2 = build_two_stage_eval_plan(
+            "rppg-fpv2p2-ds-sealed",
+            line="rppg",
+            stage1_gpu_cmd='python3 eval.py --stage gpu --out "$XP_WORK/runs/fpv2/npz"',
+            stage2_cpu_cmd='python3 eval.py --stage cpu --in "$XP_WORK/runs/fpv2/npz" --out "$XP_WORK/runs/fpv2/metrics.json"',
+            handoff_rel="runs/fpv2/npz",
+            final_outputs=["runs/fpv2/metrics.json"],
+            gpu_gib=12.0,
+            cpu_workers=16,
+            privacy="restricted",
+            perf_probe=True,
+        )
+        self.assertEqual([p["name"] for p in plan2], ["rppg-fpv2p2-ds-sealed-s1-gpu", "rppg-fpv2p2-ds-sealed-s2-cpu"])
+        self.assertIn("# kind=eval", plan2[0]["script"])
+        self.assertIn("# privacy=restricted", plan2[0]["script"])
+        self.assertIn("# kind=cpu", plan2[1]["script"])
+        self.assertIn("# gpu_gib=0", plan2[1]["script"])
+        self.assertIn("# workers=$XP_CPU", plan2[1]["script"])
+        self.assertIn("# after=rppg-fpv2p2-ds-sealed-s1-gpu", plan2[1]["script"])
+        self.assertIn("OMP_NUM_THREADS=1", plan2[1]["script"])
+
+        sys.path.insert(0, os.path.join(WS, "tools", "scripts"))
+        sys.path.insert(0, os.path.join(WS, "x_sched", "kernel"))
+        import perf_gate  # type: ignore
+        import schema  # type: ignore
+
+        gate_res = perf_gate.check(plan2, schema.header, WS)
+        self.assertEqual(gate_res["problems"], [], gate_res)
+
+    def test_batched_clustered_partial_spearman_ci_exact_and_fast(self):
+        try:
+            import numpy as np  # type: ignore
+        except ImportError:
+            self.skipTest("numpy not installed in this python")
+        from x_sched.perf_kit import batched_clustered_partial_spearman_ci
+
+        rng = np.random.default_rng(123)
+        n = 600
+        g_cnt = 30
+        clusters = [f"S{i % g_cnt:02d}" for i in range(n)]
+        cov = rng.normal(size=(n, 2))
+        latent = rng.normal(size=n)
+        ref0 = 1.5 * cov[:, 0] - 0.8 * cov[:, 1] + latent + 0.2 * rng.normal(size=n)
+        ref1 = -0.5 * cov[:, 0] + 0.9 * latent + 0.3 * rng.normal(size=n)
+        # arm 0: noise only; arm 1: tracks latent strongly after controlling cov
+        arm0 = 1.4 * cov[:, 0] + rng.normal(size=n)
+        arm1 = 1.4 * cov[:, 0] + 0.95 * latent + 0.2 * rng.normal(size=n)
+        cands = np.stack([arm0, arm1], axis=0)
+        refs = np.stack([ref0, ref1], axis=0)
+
+        t0 = time.perf_counter()
+        reps = batched_clustered_partial_spearman_ci(
+            cands, refs, cov, clusters, baseline_idx=0, n_boot=1000, seed=7, device="cpu"
+        )
+        el = time.perf_counter() - t0
+        self.assertEqual(len(reps), 4)
+        self.assertLess(el, 1.0, f"向量化聚类偏 Spearman 耗时异常: {el:.3f}s")
+        # arm1 vs ref0 controlling cov must be strongly positive and beat baseline arm0 significantly
+        r_a0 = next(r for r in reps if r["arm_idx"] == 0 and r["ref_idx"] == 0)
+        r_a1 = next(r for r in reps if r["arm_idx"] == 1 and r["ref_idx"] == 0)
+        self.assertLess(abs(r_a0["rho"]), 0.2)
+        self.assertGreater(r_a1["rho"], 0.7)
+        self.assertTrue(r_a1["significant"])
+        self.assertTrue(r_a1["delta_significant"])
+        self.assertEqual(r_a1["direction"], "better")
+
+        # Exact numerical check on point estimate against row-wise OLS rank residualization
+        from x_sched.perf_kit.paired_stats import _midranks_2d_np
+        z = np.column_stack([np.ones(n), _midranks_2d_np(cov.T).T])
+        u1 = _midranks_2d_np(arm1[None, :])[0]
+        v0 = _midranks_2d_np(ref0[None, :])[0]
+        ru = u1 - z @ np.linalg.lstsq(z, u1, rcond=None)[0]
+        rv = v0 - z @ np.linalg.lstsq(z, v0, rcond=None)[0]
+        exact_rho = float((ru @ rv) / np.sqrt((ru @ ru) * (rv @ rv)))
+        self.assertAlmostEqual(r_a1["rho"], exact_rho, places=7)
+
+    def test_api_eval_runner_locked_ledger_tapering_and_complete_subject_commit(self):
+        from x_sched.perf_kit import (
+            LockedBudgetLedger,
+            compute_api_eta,
+            run_subject_window_eval,
+            tapered_concurrency_limit,
+        )
+
+        self.assertEqual(tapered_concurrency_limit(20.0, 1.0, 4, safety_factor=1.25), 4)
+        self.assertEqual(tapered_concurrency_limit(2.6, 1.0, 4, safety_factor=1.25), 2)
+        self.assertEqual(tapered_concurrency_limit(1.1, 1.0, 4, safety_factor=1.25), 1)
+        self.assertEqual(tapered_concurrency_limit(0.8, 1.0, 4, safety_factor=1.25), 0)
+
+        eta = compute_api_eta(
+            completed_units=10,
+            elapsed_s=100.0,
+            remaining_units=0,
+            inflight_latencies_s=[30.0, 380.0],
+            historical_call_s=[40.0, 60.0],
+            settled_usd=8.0,
+            reserved_usd=1.5,
+            cap_usd=10.0,
+            current_window=0,
+            max_window=4,
+        )
+        self.assertEqual(eta["mode"], "draining")
+        self.assertEqual(eta["draining_inflight"], 2)
+        self.assertGreaterEqual(eta["eta_s"], 380.0, "排空阶段 ETA 必须受在途 P95 长尾下界约束，不能报 0s")
+
+        td = tempfile.mkdtemp()
+        ledger = LockedBudgetLedger(os.path.join(td, "ledger.json"), cap_usd=2.50)
+        out_jsonl = os.path.join(td, "preds.jsonl")
+        # 4 名受试者，每名 3 条目，每条预估 $0.30（每名受试者预留 $0.90）：$2.50 上限下最多完整跑完 2 名受试者（$1.80），第 3 名整名不启动、绝无半截污染
+        subjects = [(f"S{i}", ["q0", "q1", "q2"]) for i in range(4)]
+
+        def _fake_api(sid: str, idx: int, prompt: str):
+            time.sleep(0.01)
+            return {"prompt": prompt, "ans": f"{sid}-{idx}"}, 0.28
+
+        rep = run_subject_window_eval(
+            subjects,
+            _fake_api,
+            out_jsonl,
+            ledger=ledger,
+            est_item_usd=0.30,
+            max_subject_window=3,
+            max_item_concurrency=6,
+        )
+        self.assertEqual(rep["committed_subjects"], 2)
+        self.assertTrue(rep["budget_stopped"])
+        self.assertEqual(rep["ledger"]["active_reservations"], 0)
+        self.assertLessEqual(rep["ledger"]["settled_usd"], 2.50)
+
+        rows = [json.loads(ln) for ln in open(out_jsonl, encoding="utf-8") if ln.strip()]
+        self.assertEqual(len(rows), 6, "只有完整跑完全部 3 条目的 2 名受试者落盘，0 半截污染")
+        by_subj: dict[str, list[int]] = {}
+        for r in rows:
+            by_subj.setdefault(r["subject_id"], []).append(r["item_index"])
+        for idxs in by_subj.values():
+            self.assertEqual(idxs, [0, 1, 2])
+
+    def test_bwrap_mounts_resolves_multihop_envpack_symlinks(self):
+        from x_sched.perf_kit.shared_vllm import bwrap_mounts, bwrap_ro_bind_args
+
+        td = tempfile.mkdtemp()
+        # Simulate WHU NAS .envpack two-hop symlink chain:
+        # venv/bin/python -> ../../nas/.envpack/python/cpython-3.10-shim/bin/python3.10 -> ../../cpython-3.10.12-real/bin/python3.10
+        real_dir = os.path.join(td, "nas", ".envpack", "python", "cpython-3.10.12-real", "bin")
+        shim_dir = os.path.join(td, "nas", ".envpack", "python", "cpython-3.10-shim", "bin")
+        base_home = os.path.join(td, "nas", ".envpack", "base-stdlib", "bin")
+        venv_dir = os.path.join(td, "envs", "sm-vllm", "bin")
+        for d in (real_dir, shim_dir, base_home, venv_dir):
+            os.makedirs(d, exist_ok=True)
+        real_py = os.path.join(real_dir, "python3.10")
+        with open(real_py, "w", encoding="utf-8") as fh:
+            fh.write("#!/bin/sh\nexit 0\n")
+        os.chmod(real_py, 0o755)
+        shim_py = os.path.join(shim_dir, "python3.10")
+        os.symlink("../../cpython-3.10.12-real/bin/python3.10", shim_py)
+        venv_py = os.path.join(venv_dir, "python")
+        os.symlink(shim_py, venv_py)
+        with open(os.path.join(td, "envs", "sm-vllm", "pyvenv.cfg"), "w", encoding="utf-8") as fh:
+            fh.write(f"home = {base_home}\ninclude-system-site-packages = false\n")
+
+        mounts = bwrap_mounts(venv_py, include_system=False)
+        expected_venv = os.path.normpath(os.path.join(td, "envs", "sm-vllm"))
+        expected_shim = os.path.normpath(os.path.join(td, "nas", ".envpack", "python", "cpython-3.10-shim"))
+        expected_real = os.path.normpath(os.path.join(td, "nas", ".envpack", "python", "cpython-3.10.12-real"))
+        expected_base = os.path.normpath(os.path.join(td, "nas", ".envpack", "base-stdlib"))
+        for exp in (expected_venv, expected_shim, expected_real, expected_base):
+            self.assertTrue(
+                any(exp == m or exp.startswith(m.rstrip("/") + "/") for m in mounts),
+                f"missing hop root {exp} in {mounts}",
+            )
+        bind_args = bwrap_ro_bind_args(venv_py, include_system=False)
+        self.assertEqual(bind_args[:2], ["--ro-bind", mounts[0]])
+        self.assertEqual(len(bind_args), 3 * len(mounts))
+
+    def test_pack_and_stage_bundle_to_local_tmp_idempotent(self):
+        from x_sched.perf_kit.shared_vllm import pack_dir_tar_zst, stage_bundle_to_local_tmp
+
+        td = tempfile.mkdtemp()
+        src_tb = os.path.join(td, "nas", "toolbox")
+        os.makedirs(os.path.join(src_tb, "pkg"), exist_ok=True)
+        os.makedirs(os.path.join(src_tb, "mne"), exist_ok=True)
+        for i in range(12):
+            with open(os.path.join(src_tb, "pkg", f"mod_{i}.py"), "w", encoding="utf-8") as fh:
+                fh.write(f"VAL = {i}\n")
+        stub_src = os.path.join(src_tb, "mne", "__init__.pyi")
+        with open(stub_src, "w", encoding="utf-8") as fh:
+            fh.write("def read_raw() -> None: ...\n")
+        # Backdate stub mtime to 30 days ago to simulate old Nov 20 file inside archive (SF-20261202-0551-9a07)
+        old_ts = time.time() - 30 * 86400
+        os.utime(stub_src, (old_ts, old_ts))
+
+        arc = pack_dir_tar_zst(src_tb)
+        self.assertTrue(os.path.isfile(arc))
+        cache_dir = os.path.join(td, "local_tmp")
+        now_before = time.time()
+        # Passing directory automatically discovers sibling .tar.zst/.tar.gz archive
+        staged1 = stage_bundle_to_local_tmp(src_tb, cache_root=cache_dir)
+        staged2 = stage_bundle_to_local_tmp(arc, cache_root=cache_dir)
+        self.assertEqual(staged1, staged2)
+        staged_stub = os.path.join(staged1, "mne", "__init__.pyi")
+        self.assertTrue(os.path.isfile(staged_stub))
+        # tar -m / _touch_tree must refresh extracted file mtime to current time so tmpwatch (>10d) never deletes it
+        self.assertGreaterEqual(os.path.getmtime(staged_stub), now_before - 5.0)
+
+        # Simulate tmpwatch deleting mne/__init__.pyi while leaving .xk_ready intact -> next stage self-heals!
+        os.remove(staged_stub)
+        self.assertFalse(os.path.exists(staged_stub))
+        staged3 = stage_bundle_to_local_tmp(arc, cache_root=cache_dir)
+        self.assertEqual(staged3, staged1)
+        self.assertTrue(os.path.isfile(staged_stub))
 
 
 if __name__ == "__main__":

@@ -154,6 +154,7 @@ x-sched demo
 
 ```bash
 pip install -e .
+# 支持加 --nodes gpu01,gpu02 一键生成多机密钥、池映射与远端 agent 配置
 x-sched init ~/.xkernel --host workstation --work ~/workspace
 
 # 启动 Hub、本机 Agent 与双语面板
@@ -161,12 +162,13 @@ x-sched hub ~/.xkernel/hub.json &
 x-sched agent ~/.xkernel/agent-workstation.json &
 x-sched panel --hub http://127.0.0.1:18800 --key-file ~/.xkernel/keys/panel.key --port 8791 &
 
-# 提交与观测作业
+# 提交与观测作业、生成性能收据、构建实测统计库
 export XK_HUB=http://127.0.0.1:18800 XK_KEY_FILE=~/.xkernel/keys/admin.key
 xctl submit --name probe-1 --cmd 'python3 train.py' --gpu-gib 12 --cpu 4 --kind train-large --perf-probe 1
 xctl status
 xctl why probe-1
 xctl receipt probe-1 --out perf_receipt.txt
+x-sched stats build && x-sched stats node
 ```
 
 ---

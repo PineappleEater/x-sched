@@ -54,7 +54,9 @@ def _resolve_stage_pool(a, snap_fn=get):
     except Exception:  # noqa: BLE001
         snap = None
     slots = (snap or {}).get('slots') or {}
-    host_pool = {str(s.get('host')): str(s.get('pool')) for s in slots.values() if s.get('host') and s.get('pool')}
+    host_pool = {str(h): str(v.get('pool')) for h, v in ((snap or {}).get('hosts') or {}).items() if v.get('pool')}
+    host_pool.update({str(s.get('host')): str(s.get('pool')) for s in slots.values()
+                      if s.get('host') and s.get('pool') and str(s.get('host')) not in host_pool})
     known = {p for p in host_pool.values() if p} | {'pool:drive'}
     for art in ((snap or {}).get('artifacts') or {}).values():
         known.update((art.get('replicas') or {}).keys())
@@ -70,10 +72,10 @@ def _resolve_stage_pool(a, snap_fn=get):
             raise SystemExit(f"无法自动推断数据池，请显式指定 --pool（已知池：{sorted(known)}）")
     elif raw in host_pool:
         raw = host_pool[raw]
-    if slots and not getattr(a, 'allow_unknown_pool', False) and raw not in known:
+    if host_pool and not getattr(a, 'allow_unknown_pool', False) and raw not in known:
         close = difflib.get_close_matches(raw, sorted(known), n=1, cutoff=0.5)
-        hint = f"（是否想写 {close[0]}？）" if close else ''
-        raise SystemExit(f"未知的数据池 '{raw}'{hint}；已知池：{sorted(known)}")
+        hint = f"（若是笔误，可能想写 {close[0]}）" if close else ''
+        print(f"提示：'{raw}' 不在在线主机的本机池里{hint}；交给 hub 按完整池表校验。", file=sys.stderr)
     return raw
 
 
