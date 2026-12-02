@@ -238,6 +238,7 @@ class Hub(PortableHub):
                 self.done_host[a.task] = a.host
         self.hosts, self.cmds, self.wake, self.cmd_lock = {}, {}, {}, threading.Lock()
         self._acquire_locks, self._acquire_mu = {}, threading.Lock()   # 2026-11-23：按 quota_group 串行化外部预约/释放，防并发竞态超订
+        self._mirror_sem, self._mirror_inflight, self._mirror_lock, self._mirror_runner = threading.Semaphore(2), set(), threading.Lock(), None
         self.tele = {}                     # host -> 最近一次遥测（agent 每 2 s 推）
         self.staging, self.seen, self.log_rows, self.actor = {}, collections.OrderedDict(), [], None
         self.fam = {}                      # (family, tier) -> {'vram':[], 'sm':[], 'ram':[]}
@@ -453,6 +454,8 @@ class Hub(PortableHub):
             except (ValueError, TypeError) as e:
                 rejected[name] = [str(e)]
                 continue
+            self._inject_default_env(t, h)
+            self._auto_path_needs(t, h)
             has_static_pools = bool(self.cfg.get('pools_of_host') or self.cfg.get('pools'))
             if has_static_pools and t.pools:
                 known_p = self.known_pools()
@@ -509,11 +512,13 @@ class Hub(PortableHub):
                     f"（原因：{ps_info.get('why')}），作业可能跨池派发；若确需硬钉请改用受保护枚举"
                 )
             sc = t.script or ''
-            if (t.artifacts_in
+            aliased_aids = set((t.hdr or {}).get('path_aliases', {}).values())
+            unaliased_needs = [a for a in t.artifacts_in if a not in aliased_aids and not a.startswith(('env:', 'code:', 'work:', 'work-static:'))]
+            if (unaliased_needs
                     and not re.search(r'\b(XK_STAGE_|XK_STAGE_PATHS|XP_DATA)\b', sc)
                     and (not re.search(r'\.py\b', sc) or re.search(r'(/storage/|/data/|/mnt/)', sc))):
                 tw.append(
-                    f"LINT_NEEDS_STAGE_ENV: declared # needs={','.join(t.artifacts_in)} without referencing XK_STAGE_<ID>/XK_STAGE_PATHS/XP_DATA"
+                    f"LINT_NEEDS_STAGE_ENV: declared # needs={','.join(unaliased_needs)} without referencing XK_STAGE_<ID>/XK_STAGE_PATHS/XP_DATA"
                 )
             if t.after and not t.artifacts_in and t.pools is None and not (hasattr(self, 'portable_on') and self.portable_on(t)):
                 for pid in t.after:
@@ -568,10 +573,125 @@ class Hub(PortableHub):
         bad = PIN.admit(reason, hard=hard, label_bytes=lb)
         return bad if pinned else [b for b in bad if b.startswith('PIN_REASON_RETIRED')]
 
+    def _inject_default_env(self, t, h):
+        """Auto-inject per-line locked environment (line_default_env) for GPU tasks without explicit # env=."""
+        dmap = self.cfg.get('line_default_env') or {}
+        if not dmap or (t.hdr or {}).get('kind') == 'cpu' or (t.req.vram <= 0 and not t.exclusive):
+            return
+        if h.get('env') or str(h.get('no_default_env') or '').lower() in ('1', 'true', 'yes') or re.search(r'(?m)^#\s*no_default_env\s*=\s*(1|true|yes)\b', t.script or '', re.I):
+            return
+        if any(str(a).startswith('env:') for a in (t.artifacts_in or ())):
+            return
+        tag = str(dmap.get(t.line) or '').strip()
+        if not tag:
+            return
+        reps = self.env_reps(tag) if hasattr(self, 'env_reps') else (self.replicas.get('env:' + tag) or self.replicas.get(tag) or {})
+        if not reps:
+            return
+        t.hdr['env'] = tag
+        t.hdr['env_auto'] = tag
+        self.log('ENV_AUTO_INJECTED', task=t.id, line=t.line, env=tag)
+
+    def _auto_path_needs(self, t, h):
+        """Scan script for registered dataset/weight physical paths, auto-add # needs=<id> and record path_aliases."""
+        apn = self.cfg.get('auto_path_needs')
+        if isinstance(apn, dict) and not apn.get('enabled', True):
+            return
+        if str(h.get('no_auto_needs') or '').lower() in ('1', 'true', 'yes') or re.search(r'(?m)^#\s*no_auto_needs\s*=\s*(1|true|yes)\b', t.script or '', re.I):
+            return
+        sc = t.script or ''
+        if not sc or '/' not in sc:
+            return
+        blocked_subs = tuple(str(x).lower() for x in ((apn or {}).get('blocked_substrings') or ()) if x) if isinstance(apn, dict) else ()
+        cands = []
+        for aid, rmap in self.replicas.items():
+            if not aid or aid.startswith(('work:', 'work-static:', 'work-partial:', 'code:', 'env:', 'gitbundle-')):
+                continue
+            art = self.artifacts.get(aid)
+            if art and art.privacy_tier == 'restricted' and art.whitelist and len(art.whitelist) <= 1:
+                continue
+            if blocked_subs and any(b in aid.lower() for b in blocked_subs):
+                continue
+            for pl, pth in (rmap or {}).items():
+                if pl == COLAB_POOL or not pth:
+                    continue
+                p_clean = str(pth).rstrip('/')
+                if len(p_clean) < 12 or not p_clean.startswith('/') or any(ch.isspace() for ch in p_clean):
+                    continue
+                if blocked_subs and any(b in p_clean.lower() for b in blocked_subs):
+                    continue
+                cands.append((len(p_clean), p_clean, aid))
+        if not cands:
+            return
+        cands.sort(key=lambda x: (-x[0], x[1]))
+        matched_paths, aliases = [], dict((t.hdr or {}).get('path_aliases') or {})
+        auto_added = []
+        for _, p_clean, aid in cands:
+            if p_clean not in sc or any(p_clean in mp for mp in matched_paths):
+                continue
+            if not re.search(r'(?<![A-Za-z0-9_.\-/])' + re.escape(p_clean) + r'(?=$|[\s"\'/,:;)\]}])', sc):
+                continue
+            matched_paths.append(p_clean)
+            aliases[p_clean] = aid
+            if aid not in t.artifacts_in:
+                t.artifacts_in = list(t.artifacts_in) + [aid]
+                auto_added.append(aid)
+        if aliases:
+            t.hdr['path_aliases'] = aliases
+        if auto_added:
+            t.hdr['auto_needs'] = auto_added
+            self.log('AUTO_PATH_NEEDS', task=t.id, added=auto_added, aliases=len(aliases))
+
+    def _maybe_auto_drive_mirror(self, a, pool, path):
+        """Event-driven async mirror of newly registered normal artifacts to pool:drive (restricted artifacts never auto-uploaded)."""
+        adm = self.cfg.get('auto_drive_mirror') or {}
+        if not adm.get('enabled') or not pool or pool == COLAB_POOL:
+            return
+        aid = a.id
+        if aid.startswith(('work:', 'work-static:', 'work-partial:', 'code:', 'env:', 'gitbundle-')):
+            return
+        if COLAB_POOL in (self.replicas.get(aid) or {}):
+            return
+        if a.privacy_tier != 'normal':
+            return
+        blocked_subs = tuple(str(x).lower() for x in (adm.get('blocked_substrings') or ()) if x)
+        if blocked_subs and (any(b in aid.lower() for b in blocked_subs) or any(b in str(path or '').lower() for b in blocked_subs)):
+            return
+        with self._mirror_lock:
+            if aid in self._mirror_inflight:
+                return
+            self._mirror_inflight.add(aid)
+        self.log('AUTO_DRIVE_MIRROR_QUEUED', artifact=aid, src_pool=pool)
+
+        def _worker():
+            try:
+                with self._mirror_sem:
+                    if self._mirror_runner is not None:
+                        ok, detail = self._mirror_runner(aid, pool, path)
+                    else:
+                        script = os.path.expanduser(adm.get('script') or '')
+                        if not script:
+                            ok, detail = False, 'auto_drive_mirror.script not configured'
+                        else:
+                            dbp = os.path.expanduser(self.cfg.get('db', '~/.xkernel/hub.db'))
+                            r = subprocess.run([sys.executable, script, 'mirror', '--db', dbp, '--only', aid],
+                                               capture_output=True, text=True, timeout=int(adm.get('timeout_s', 7200)))
+                            ok = (r.returncode == 0)
+                            detail = (r.stdout or r.stderr)[-240:]
+                    self.log('AUTO_DRIVE_MIRROR_DONE' if ok else 'AUTO_DRIVE_MIRROR_ERR',
+                             artifact=aid, src_pool=pool, detail=str(detail)[:240])
+            except Exception as e:  # noqa: BLE001
+                self.log('AUTO_DRIVE_MIRROR_ERR', artifact=aid, src_pool=pool, detail=repr(e)[:240])
+            finally:
+                with self._mirror_lock:
+                    self._mirror_inflight.discard(aid)
+
+        threading.Thread(target=_worker, name=f'mirror-{aid[:24]}', daemon=True).start()
+
     def soften_pin(self, t, h, batch, now):
         """2026-11-23 智能解钉（cfg.pin_soften.enabled=true 生效）：堵住 debug_single_host / 低显存 vram_physical_min /
-        hw_timing_fairness 被当成全网硬钉把大批作业锁死单机、他机空卡的漏洞。绝不软化 sealed_data / checkpoint_resume /
-        vllm_whole_card / huge_data / 非 normal 隐私分级 / exclusive_gpu。"""
+        hw_timing_fairness / eval_holdout（私有全池可跑、严禁公网 Colab）把大批作业锁死单机、他机空卡的漏洞。绝不软化 sealed_data /
+        checkpoint_resume / vllm_whole_card / huge_data / 非 normal 隐私分级 / exclusive_gpu。"""
         ps = self.cfg.get('pin_soften') or {}
         if not ps.get('enabled') or t.pools is None or t.exclusive or t.privacy_tier != 'normal':
             return
@@ -586,7 +706,11 @@ class Hub(PortableHub):
             if unb and any(f'work-static:{t.line}:{r}' not in self.replicas and not self.producer_of(t, r) for r in unb):
                 return
         soften_why = None
-        if 'debug_single_host' in toks:
+        mark_private_only = False
+        if 'eval_holdout' in toks:
+            soften_why = 'eval_holdout -> all private non-Colab pools (privacy_tier=restricted) + soft prefer'
+            mark_private_only = True
+        elif 'debug_single_host' in toks:
             max_est = float(ps.get('debug_max_est_s', 3600.0))
             max_24h = int(ps.get('debug_max_24h', 2))
             if t.est_s > max_est:
@@ -614,6 +738,8 @@ class Hub(PortableHub):
         orig = sorted(t.pools)
         t.prefer = sorted(set(t.prefer or []) | set(orig))
         t.pools = None
+        if mark_private_only:
+            t.privacy_tier = 'restricted'
         t.hdr['pin_softened'] = dict(orig=orig, tokens=sorted(toks), why=soften_why,
                                      fairness_group=t.fairness_group or None)
         self.log('PIN_SOFTENED', task=t.id, family=t.family, orig=orig, tokens=sorted(toks), why=soften_why,
@@ -797,6 +923,7 @@ class Hub(PortableHub):
                 r['pool'] = eff_pool
                 self.replicas.setdefault(a.id, {})[r['pool']] = r['path']
                 self.db.put_replica(a.id, r['pool'], r['path'], now)
+                self._maybe_auto_drive_mirror(a, r['pool'], r['path'])
             self.dirty = True
             return to_doc(a)
         aid, dst = body['artifact'], body['to_pool']
@@ -1836,8 +1963,10 @@ class Hub(PortableHub):
         sl = self.slots.get(a.slot)
         card = float(sl.vram) if sl else 0.0
         peak = float((a.receipt or {}).get('vram_peak_gib') or 0)
+        m_q = re.search(r'OOM_QUOTA\(\s*([0-9.]+)\s*G\s*/', a.reason or '')
+        quota_need = float(m_q.group(1)) if m_q else 0.0
         old = float(t.req.vram)
-        new = max(old * 1.5, peak * 1.2, old + 4.0)
+        new = max(old * 1.5, peak * 1.2, quota_need * 1.15, old + 4.0)
         full_card = bool(card and old >= 0.85 * card)
         if full_card:
             new = max(new, card + 1.0)
@@ -2673,6 +2802,7 @@ class Hub(PortableHub):
                                    git_commit=t.hdr.get('git_commit') or '', git_diff_sha=t.hdr.get('git_diff_sha') or '',
                                    wait_stage=[] if self.relay.enabled else list(d.deps),
                                    stage_paths=self.task_stage_paths(t, s.host, s.pool),
+                                   path_aliases=dict((t.hdr or {}).get('path_aliases') or {}),
                                    # 11-20 Colab：环境在 VM 上按锁建（agent 不查 hub-host 本机环境）；脚本补 # env= / 代码快照指针；
                                    # needs_files 加上作业读的 $XP_WORK 输入（检查点等，hub-host 上已由中转备好）
                                    env='' if s.pool == COLAB_POOL else self.env_tag(t), env_path='' if s.pool == COLAB_POOL else self.env_path(t, s),

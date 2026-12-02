@@ -358,7 +358,7 @@ class _Round:
         self.leta, self.gain_blocked, self._task_quota_wait = {}, False, set()
         # 11-19 重训练叠放闸门：每卡在跑重训练数 hk、最新一个的启动时刻 hlast、是否有关键路径重训练 hcrit；本轮已加过重训练的卡 hadd
         self.hk, self.hlast, self.hcrit, self.hadd = collections.Counter(), {}, set(), set()
-        self.hwhole, self._hh, self._hh_vram = set(), None, None      # 11-19 按类型：有整卡作业（train-large/llm-serve 大显存）的卡；有待放重训练可去的主机及最小申请显存（懒算）
+        self.hwhole, self._hh, self._hh_vram, self._oh = set(), None, None, None      # 11-19 按类型：有整卡作业的卡；待放重训练主机/最小显存；待放超大显存(>h200_only_gib)作业主机
         fsm, hsm, desc, solo = s.fam_sm, self.P['heavy_sm'], s.desc, self.P['crit_solo']
         for r in s.running:
             if r.draining or r.stopping or r.slot not in self.slots:
@@ -653,6 +653,22 @@ class _Round:
         smu, est1 = P['sm_unknown'], (est or 3600.0)
         a100_gate = (rq.vram <= P['colab_a100_min_gib'] and 'a100' not in t.requires_cap
                      and self.colab_small_gib < P['colab_a100_open_gib'])
+        # 动态超大卡保护：仅当存在可用的中小空卡，或有 >h200_only_gib 超大作业排队时，才对小作业施加 big_card_penalty；
+        # 中小卡全忙且无超大作业排队时惩罚自动降为 1.0，立刻把空闲大卡吃满
+        has_empty_small = (
+            gpu and rq.vram <= P['big_card_small_gib'] + 1e-9 and any(
+                not su[s0][2] and s0 not in reserved and slots[s0].vram < P['big_card_gib']
+                and rv <= slots[s0].vram + 2e-9 and self.slot_usable(slots[s0])
+                and (not lock or slots[s0].tier == lock)
+                for hn0, h0 in hosts
+                if hn0 not in self.drive_hosts
+                and hu[hn0][0] + rq.cpu <= h0.cpu + 1e-9
+                and (h0.ram <= 0 or hu[hn0][1] + rq.ram <= h0.ram + 1e-9)
+                and (not t.artifacts_in or stage_plan(self.s, t, h0, P) is not None)
+                for s0 in gslots.get(hn0, ())
+            )
+        )
+        ov_hosts = self.oversized_hosts() if (gpu and rq.vram <= P['big_card_small_gib'] + 1e-9 and not has_empty_small) else ()
         for hname, h in hosts:
             hc = hu[hname]
             if hc[0] + rq.cpu > h.cpu + 1e-9 or (h.ram > 0 and hc[1] + rq.ram > h.ram + 1e-9):
@@ -754,8 +770,9 @@ class _Round:
                         or ((self.s.slot_util.get(sid) or 0.0) >= P['stack_util_max'])
                     ):
                         score *= htier_over
-                if gpu and not colab and sl.vram >= P['big_card_gib'] and rq.vram <= P['big_card_small_gib'] + 1e-9:
-                    score *= P['big_card_penalty']        # 11-21 Best-Fit 软惩罚：小作业优先放 24/40/80G 卡，别处全满仍可溢出到超大卡
+                if (gpu and not colab and sl.vram >= P['big_card_gib'] and rq.vram <= P['big_card_small_gib'] + 1e-9
+                        and (has_empty_small or hname in ov_hosts)):
+                    score *= P['big_card_penalty']        # 动态 Best-Fit 保护：有中小空卡或超大作业排队时保护大卡；否则零惩罚立即吃满空大卡
                 if colab and burn and COLAB_AUTO not in t.requires_cap:
                     score *= 0.01
                 tie = (u[2], round(load, 4) if gpu else 0.0, u[0] - sl.vram, sid)
@@ -792,6 +809,17 @@ class _Round:
         if self._hh is None:
             self.heavy_min_vram()
         return self._hh
+
+    def oversized_hosts(self):
+        """Hosts reachable by pending oversized GPU tasks (req.vram > h200_only_gib); lazily computed once per round."""
+        if self._oh is None:
+            oh = set()
+            lim = float(self.P['h200_only_gib'])
+            for t in self.s.tasks:
+                if _instances(t) and t.req.vram > lim + 1e-9:
+                    oh.update(n for n, _ in self.elig_hosts(t, t.pools))
+            self._oh = oh
+        return self._oh
 
     def stack_gate(self, t, sl, sid, crit):
         """11-19 重训练叠放闸门（替换 stack_saturated）。'' = 可以再叠一个重训练；否则返回中文原因。

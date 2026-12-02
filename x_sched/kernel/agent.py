@@ -958,7 +958,9 @@ class Agent:
                 return False
         # 11-23（sm：作业在 gpu-node-b/Colab 上 rc=127 缺 bwrap，但它们报告了 sandbox_bwrap——因为 unshare 也算）：
         # 拆开上报，脚本点名要 bwrap 的作业可以 `# requires_cap=bwrap` 精确定位；sandbox_bwrap 保留（有任一种即算）。
-        has_bwrap = bool(shutil.which('bwrap')) and ok(['bwrap', '--ro-bind', '/', '/', '--dev', '/dev', '--unshare-all', '--die-with-parent', 'true'])
+        local_bwrap = os.path.expanduser('~/.local/bin/bwrap')
+        bwrap_bin = shutil.which('bwrap') or (local_bwrap if os.path.isfile(local_bwrap) and os.access(local_bwrap, os.X_OK) else None)
+        has_bwrap = bool(bwrap_bin) and ok([bwrap_bin, '--ro-bind', '/', '/', '--dev', '/dev', '--unshare-all', '--die-with-parent', 'true'])
         has_unshare = bool(shutil.which('unshare')) and ok(['unshare', '-Ur', 'true'])
         if has_bwrap:
             caps.append('bwrap')
@@ -1665,6 +1667,9 @@ class Agent:
             b = os.path.dirname(c['xp_py'])
             env['PATH'] = b + os.pathsep + env.get('PATH', '') if env.get('PATH') else b
             env['VIRTUAL_ENV'] = os.path.dirname(b)
+        local_bin = os.path.expanduser('~/.local/bin')
+        if os.path.isdir(local_bin) and local_bin not in env.get('PATH', '').split(os.pathsep):
+            env['PATH'] = env['PATH'] + os.pathsep + local_bin if env.get('PATH') else local_bin
         xp_data = os.path.expandvars(str(env.get('XP_DATA') or self.path('data')))
         raw_sp = dict(c.get('stage_paths') or {})
         for aid in c.get('wait_stage') or ():
@@ -1692,10 +1697,25 @@ class Agent:
 
     def launch(self, c):
         aid, now = c['attempt'], time.time()
+        env = self.job_environment(c)
+        script_text = c['script']
+        aliases = c.get('path_aliases') or {}
+        if aliases and env.get('XK_STAGE_PATHS') and not self.cfg.get('exec_wrapper'):
+            try:
+                sp_map = json.loads(env['XK_STAGE_PATHS'])
+            except ValueError:
+                sp_map = {}
+            for phys, art_id in sorted(aliases.items(), key=lambda kv: -len(kv[0])):
+                dst = sp_map.get(art_id)
+                if phys and dst and dst != phys and not os.path.exists(phys) and phys in script_text:
+                    script_text = re.sub(
+                        r'(?<![A-Za-z0-9_.\-/])' + re.escape(phys) + r'(?=$|[\s"\'/,:;)\]}])',
+                        lambda _, d=dst: d,
+                        script_text,
+                    )
         sp = self.path('scripts', aid + '.sh')
         with open(sp, 'w') as f:
-            f.write(c['script'])
-        env = self.job_environment(c)
+            f.write(script_text)
         if self.cfg.get('exec_wrapper'):
             # 远程执行主机（Colab）：本机只跑一个驱动进程，由它把脚本和声明的输入送到远端执行并取回产物
             if c.get('array'):
