@@ -44,6 +44,10 @@ SHORT_DONE_BUSY_MAX = 0.25
 SHORT_DONE_WINDOW_S = 3600
 SHORT_DONE_MIN_WIN_S = 30
 AUTO_HOLD_MIN_TASKS = 2
+# 2026-12-03（SF-20261203-1412-8a14）：进程长时间处于内核 D 态（如 NFS/NAS 读取卡死 folio_wait_bit_common）或宿主机 NAS 探活已卡死，
+# 改报【IO 卡死】，绝不记成代码空转，也不给族加 perf_receipt 门槛或触发低效 family hold。
+IO_STALL_D_STREAK_S = 120.0
+IO_STALL_D_FRAC = 0.35
 def _xk_mod(mod_name, ws=None):
     import importlib
     try:
@@ -153,6 +157,49 @@ def _in_model_coldstart(a, t, r, age, win):
     if vram_unloaded and age < VLLM_WARMUP_AGE_S:
         return True
     return False
+
+
+def io_stalled_info(a, t, hosts, now):
+    """判别在跑 GPU 作业是否因内核 D 态 / 共享 NAS 读盘卡死导致 0% GPU，避免误判为代码空转。"""
+    if (a.get('state') != 'running') or not float((t or {}).get('gpu_gib') or 0) > 0:
+        return None
+    r = a.get('receipt') or {}
+    busy = r.get('gpu_busy_ratio')
+    if busy is not None and float(busy) >= CLEAR_BUSY:
+        return None
+    win = float(r.get('window_s') or 0.0)
+    d_s = float(r.get('d_state_s') or 0.0)
+    d_streak = float(r.get('d_state_streak_s') or 0.0)
+    d_wchan = str(r.get('d_state_wchan') or '')
+    host = str(a.get('host') or str(a.get('slot') or '').split('/')[0])
+    hinfo = (hosts or {}).get(host) or {}
+    for dz in (hinfo.get('d_zombies') or ()):
+        if dz.get('kind') == 'd_state' and dz.get('job') == a.get('task'):
+            dz_age = float(dz.get('age_s') or 0.0)
+            if dz_age > d_streak:
+                d_streak = dz_age
+            if dz_age > d_s:
+                d_s = dz_age
+            if not d_wchan and dz.get('wchan'):
+                d_wchan = str(dz.get('wchan'))
+    ih = hinfo.get('io_health') if isinstance(hinfo.get('io_health'), dict) else {}
+    sip = hinfo.get('shared_io_pause') if isinstance(hinfo.get('shared_io_pause'), dict) else {}
+    host_io_stalled = bool(ih.get('stalled') or ih.get('paused') or sip)
+    d_state_hit = (d_streak >= IO_STALL_D_STREAK_S) or (d_s >= IO_STALL_D_STREAK_S and (win <= 0 or d_s >= IO_STALL_D_FRAC * win))
+    cores = r.get('cpu_cores_avg')
+    host_stall_hit = host_io_stalled and busy is not None and float(busy) < IDLE_BUSY and (cores is None or float(cores) < IDLE_CORES)
+    if not (d_state_hit or host_stall_hit):
+        return None
+    return dict(
+        host=host,
+        d_state_s=round(d_s, 1),
+        d_state_streak_s=round(d_streak, 1),
+        wchan=d_wchan,
+        host_io_stalled=host_io_stalled,
+        io_mb_s=ih.get('mb_s') if ih else sip.get('mb_s'),
+        io_path=ih.get('path') or sip.get('path') or '',
+        io_err=ih.get('err') or sip.get('err') or '',
+    )
 
 
 def classify(a, t, now):
@@ -307,6 +354,8 @@ def short_done_idle(atts, tasks, now):
             win = float(r.get('card_util_window_s') or 0)
         if busy is None or win < SHORT_DONE_MIN_WIN_S:
             continue
+        if float(r.get('d_state_streak_s') or 0) >= IO_STALL_D_STREAK_S or float(r.get('d_state_s') or 0) >= max(60.0, IO_STALL_D_FRAC * win):
+            continue
         root = fam_root(tname)
         slot_map = by_root.setdefault(root, {})
         prev = slot_map.get(tname)
@@ -336,16 +385,19 @@ def tick(snap=None, ws=None, now=None, post=None, dump=pyspy_dump, dry=False, ho
     if post is None:
         sys.path.insert(0, os.path.join(ws, 'tools/scripts'))
         from alert_outbox import post
-    tasks, atts = snap.get('tasks') or {}, snap.get('attempts') or {}
+    tasks, atts, hosts = snap.get('tasks') or {}, snap.get('attempts') or {}, snap.get('hosts') or {}
     st = load(ws)
-    out = dict(marked=[], cleared=[], alerted=[], over=[], cpu_bound=[], cuda_bloat=[], short_idle=[], held=[], resumed=[])
+    out = dict(marked=[], cleared=[], alerted=[], over=[], cpu_bound=[], cuda_bloat=[], short_idle=[], held=[], resumed=[], io_stall=[])
     good, severe = {}, {}
     perf_dir = os.path.dirname(state_path(ws))
     over_path = os.path.join(perf_dir, 'cpu_over_alerts.json')
     bound_path = os.path.join(perf_dir, 'cpu_bound_alerts.json')
     bloat_path = os.path.join(perf_dir, 'cuda_bloat_alerts.json')
+    io_path = os.path.join(perf_dir, 'io_stall_alerts.json')
     holds_path = os.path.join(perf_dir, 'perf_auto_holds.json')
-    over_seen, bound_seen, bloat_seen, auto_holds = _read(over_path), _read(bound_path), _read(bloat_path), _read(holds_path)
+    over_seen, bound_seen, bloat_seen, io_seen, auto_holds = (
+        _read(over_path), _read(bound_path), _read(bloat_path), _read(io_path), _read(holds_path)
+    )
 
     def _note_severe(root, tname, why, line):
         sv = severe.setdefault(root, dict(tasks=set(), reasons=set(), line=line or ''))
@@ -408,6 +460,25 @@ def tick(snap=None, ws=None, now=None, post=None, dump=pyspy_dump, dry=False, ho
                     post(line, txt, dedup=f'cuda-bloat:{kroot}', cooldown_min=ALERT_COOLDOWN_MIN, kind='job')
                     bloat_seen[kroot] = round(now)
                 out['cuda_bloat'].append(bl_root)
+        ios = io_stalled_info(a, t, hosts, now)
+        if ios:
+            iroot = fam_root(a.get('task'))
+            out['io_stall'].append(iroot)
+            ikey = f'{ios["host"]}:{iroot}'
+            if line and now - float(io_seen.get(ikey) or 0) >= ALERT_COOLDOWN_MIN * 60:
+                d_desc = (f'进程持续处于内核 D 态 {round(ios["d_state_streak_s"] / 60, 1)} 分钟'
+                          + (f'（wchan={ios["wchan"]}）' if ios['wchan'] else '')) if ios['d_state_streak_s'] >= IO_STALL_D_STREAK_S else ''
+                nas_desc = (f'宿主机 {ios["host"]} NAS 读盘探活异常（{ios["io_path"] or "NAS"}：{ios["io_mb_s"]} MB/s'
+                            f'{("，" + ios["io_err"]) if ios["io_err"] else ""}）') if ios['host_io_stalled'] else ''
+                detail = '；'.join(x for x in (d_desc, nas_desc) if x) or '内核 IO 阻塞'
+                txt = (f'【IO 卡死】{a.get("task")}（{a.get("slot")}，已跑 {round((now - float(a.get("started_ts") or now)) / 60)} 分钟）：'
+                       f'{detail}。这是存储/NAS IO 阻塞导致的 GPU 0%，**未记入代码空转，未给族 {iroot} 加 perf_receipt 门槛，也未暂停排队兄弟**。'
+                       f'节点侧已触发 NAS 探活保护（若持续卡死会自动暂停派发并分流到其他正常机器）；如本作业长时间无进展建议迁移重跑。')
+                if not dry:
+                    post(line, txt, dedup=f'io-stall:{ikey}', cooldown_min=ALERT_COOLDOWN_MIN, kind='job')
+                    io_seen[ikey] = round(now)
+                    _log_op(f'IO 卡死免误判 {iroot}：{a.get("task")} @{a.get("slot")}（{detail}；未记空转）', ws)
+            continue
         c = classify(a, t, now)
         if not c:
             continue
@@ -508,7 +579,7 @@ def tick(snap=None, ws=None, now=None, post=None, dump=pyspy_dump, dry=False, ho
                      f'请修复代码/数据管线后运行 `xpool.py family resume <族名>`，或提交修复后作业实测 GPU 忙碌 ≥{CLEAR_BUSY:.0%} 后将自动解除。',
                      dedup=f'perf-hold:{root}', cooldown_min=ALERT_COOLDOWN_MIN, kind='job')
 
-    for seen in (over_seen, bound_seen, bloat_seen):
+    for seen in (over_seen, bound_seen, bloat_seen, io_seen):
         for k in [k for k, v in seen.items() if now - float(v) > 7 * 86400]:
             seen.pop(k, None)
     for root, (task, busy, win) in good.items():
@@ -531,6 +602,7 @@ def tick(snap=None, ws=None, now=None, post=None, dump=pyspy_dump, dry=False, ho
         _write(over_path, over_seen)
         _write(bound_path, bound_seen)
         _write(bloat_path, bloat_seen)
+        _write(io_path, io_seen)
         _write(holds_path, auto_holds)
     return out
 

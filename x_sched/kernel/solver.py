@@ -520,7 +520,7 @@ class _Round:
 
     def host_filter(self, t, h, pools):
         if h.paused:
-            return 'host paused (PAUSE file / heartbeat stale / low memory or disk)'
+            return 'host paused (PAUSE file / heartbeat stale / low memory or disk / NAS IO stall)'
         lex = (self.P.get('line_exclude_hosts') or {}).get(t.line)
         if lex and h.name in lex:
             return f'host {h.name} excluded for line {t.line} by line_gates'

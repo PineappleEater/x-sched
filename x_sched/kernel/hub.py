@@ -1462,8 +1462,27 @@ class Hub(PortableHub):
         h = self.hosts.setdefault(host, dict(pool=hb.get('pool', self.pool_of.get(host, 'pool:' + host)), cards={}))
         h.update(last=now, hb=hb, pool=hb.get('pool', h['pool']), cpu=float(hb.get('cpu', 1)), ram=float(hb.get('ram_gib', 0)),
                  paused=bool(hb.get('paused')), caps=frozenset(hb.get('caps', [])), agent_sha=hb.get('agent_sha'), shared=hb.get('shared_pools', []),
-                 cpu_phys=float(hb.get('cpu_phys') or 0), load1m=hb.get('load1m'))
+                 cpu_phys=float(hb.get('cpu_phys') or 0), load1m=hb.get('load1m'),
+                 io_health=hb.get('io_health'), pause_reason=str(hb.get('pause_reason') or ''))
         self.pool_of.setdefault(host, h['pool'])
+        ih = hb.get('io_health')
+        io_alerted = getattr(self, '_io_stall_alerted', None)
+        if io_alerted is None:
+            io_alerted = self._io_stall_alerted = {}
+        if isinstance(ih, dict) and ih.get('paused'):
+            if now - float(io_alerted.get(host) or 0.0) >= 3600.0:
+                io_alerted[host] = now
+                self.log('NAS_IO_STALL', host=host, mb_s=ih.get('mb_s'), path=ih.get('path'), err=ih.get('err'), shared=list(h.get('shared') or ()))
+                self.alert_line(
+                    'scheduler',
+                    f'【NAS 读盘卡死 · {host}】共享存储探活异常（{ih.get("path") or "NAS"}：{ih.get("mb_s")} MB/s'
+                    f'{("，" + ih["err"]) if ih.get("err") else ""}）；已自动暂停向 {host}'
+                    f'（及共享同池的未恢复节点）派发新作业，待连续 2 轮 ≥{ih.get("resume_mb_s", 10.0):g} MB/s 自动恢复。',
+                    where=host, dedup=f'nas_io_stall:{host}',
+                )
+        elif isinstance(ih, dict) and not ih.get('paused') and host in io_alerted:
+            io_alerted.pop(host, None)
+            self.log('NAS_IO_RECOVERED', host=host, mb_s=ih.get('mb_s'), path=ih.get('path'))
         dwe = hb.get('disk_write_err')
         alerted = getattr(self, '_disk_err_alerted', None)
         if alerted is None:
@@ -2357,13 +2376,36 @@ class Hub(PortableHub):
         self.machines_refresh()
         self.prune_stale_holds(now)
         access = self.policy.get('gpu_access', {})
+        stalled_shared = {}
+        for src_h, hh in self.hosts.items():
+            if now - hh['last'] > stale:
+                continue
+            ih = hh.get('io_health') or {}
+            if isinstance(ih, dict) and ih.get('paused'):
+                sts = float(ih.get('ts') or hh['last'])
+                for sp in (hh.get('shared') or ()):
+                    if sp and (sp not in stalled_shared or sts > stalled_shared[sp][1]):
+                        stalled_shared[sp] = (src_h, sts, ih)
         hosts = {}
         for name, h in self.hosts.items():
             hb_mem = (h.get('hb') or {}).get('mem') or {}
             low_mem = (h['ram'] > 0 and isinstance(hb_mem.get('avail_gib'), (int, float))
                        and isinstance(hb_mem.get('floor_gib'), (int, float))
                        and float(hb_mem['avail_gib']) < float(hb_mem['floor_gib']))
-            paused = h['paused'] or low_mem or now - h['last'] > stale
+            my_ih = h.get('io_health') if isinstance(h.get('io_health'), dict) else {}
+            my_ok_ts = float(my_ih.get('ts') or 0.0) if (my_ih.get('ok') and not my_ih.get('paused')) else 0.0
+            shared_pause = None
+            for sp in (h.get('shared') or ()):
+                st_ent = stalled_shared.get(sp)
+                if st_ent and st_ent[0] != name and my_ok_ts <= st_ent[1]:
+                    shared_pause = dict(via=st_ent[0], pool=sp, mb_s=st_ent[2].get('mb_s'),
+                                        path=st_ent[2].get('path'), err=st_ent[2].get('err'))
+                    break
+            if shared_pause:
+                h['shared_io_pause'] = shared_pause
+            else:
+                h.pop('shared_io_pause', None)
+            paused = h['paused'] or low_mem or bool(shared_pause) or now - h['last'] > stale
             near = frozenset([h['pool']] + list(h.get('shared', [])) + self.pools_of.get(name, []))
             hosts[name] = HostV(name, h['pool'], h['cpu'], h['ram'], paused, h['caps'], near, h.get('cpu_phys', 0.0), float(h.get('load1m') or 0.0))
         for s in self.slots.values():
@@ -3199,11 +3241,15 @@ class Hub(PortableHub):
                     atts[aid]['cpu_lent'] = dict(self.cpu_lend[aid])
                 if aid in self.ram_over:
                     atts[aid]['ram_over'] = self.ram_over[aid]     # 主机内存实测 P95 / 声明 > 1.5
-        hosts = {h: dict(pool=v['pool'], last=v['last'], stale=now - v['last'] > self.cfg.get('stale_s', 60), paused=v['paused'],
+        hosts = {h: dict(pool=v['pool'], last=v['last'], stale=now - v['last'] > self.cfg.get('stale_s', 60),
+                         paused=bool(v['paused'] or v.get('shared_io_pause')),
                          caps=sorted(v['caps']), mem=(v['hb'] or {}).get('mem'), agent_sha=v.get('agent_sha'), ram=v.get('ram'),
                          cpu=v.get('cpu'), load1m=v.get('load1m'),
                          **({'d_zombies': (v['hb'] or {}).get('d_zombies')} if (v['hb'] or {}).get('d_zombies') else {}),
-                         **({'disk_write_err': (v['hb'] or {}).get('disk_write_err')} if (v['hb'] or {}).get('disk_write_err') else {}))
+                         **({'disk_write_err': (v['hb'] or {}).get('disk_write_err')} if (v['hb'] or {}).get('disk_write_err') else {}),
+                         **({'io_health': v['io_health']} if v.get('io_health') else {}),
+                         **({'pause_reason': v['pause_reason']} if v.get('pause_reason') else {}),
+                         **({'shared_io_pause': v['shared_io_pause']} if v.get('shared_io_pause') else {}))
                  for h, v in self.hosts.items()}
         eff = getattr(self, 'eff_state', {})
         slots = {s.id: dict(host=s.host, index=s.index, tier=s.tier, vram=s.vram, state=eff.get(s.id, s.state), idle_since=s.idle_since, quota_group=s.quota_group,

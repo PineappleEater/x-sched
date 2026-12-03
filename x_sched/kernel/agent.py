@@ -183,6 +183,101 @@ def effective_available_gib():
 
 
 GROUP_TICKS = {}     # 进程组号 -> 最近一次扫描时组内进程 utime+stime 之和（时钟滴答），group_mem_gib 顺手更新
+GROUP_D_STATE = {}   # 进程组号 -> {'pids': [...], 'wchan': str}，记录当前处于内核 D 态（如 NFS IO 卡死）的作业子进程
+NET_FS_TYPES = frozenset({'nfs', 'nfs4', 'lustre', 'gpfs', 'ceph', 'beegfs', 'glusterfs', 'panfs', 'wekafs', 'cifs', 'smb3'})
+
+
+def detect_net_fs_paths(candidates, mounts_path='/proc/mounts'):
+    """返回落在网络/共享文件系统（NFS/Lustre/GPFS/Ceph 等）上的目录；同挂载点以后出现的真实挂载覆盖 autofs。"""
+    by_mp = {}
+    try:
+        with open(mounts_path, encoding='utf-8', errors='replace') as fh:
+            for line in fh:
+                parts = line.split()
+                if len(parts) >= 3:
+                    mp = parts[1].replace('\\040', ' ').rstrip('/') or '/'
+                    fstype = parts[2].lower()
+                    if fstype == 'autofs' and mp in by_mp:
+                        continue
+                    by_mp[mp] = fstype
+    except OSError:
+        return []
+    if not by_mp:
+        return []
+    mounts = sorted(((0 if mp == '/' else len(mp), mp, ft) for mp, ft in by_mp.items()), key=lambda x: -x[0])
+    out = []
+    for p in candidates:
+        if not p:
+            continue
+        rp = os.path.realpath(os.path.expanduser(str(p)))
+        for _, mp, fstype in mounts:
+            if mp == '/' or rp == mp or rp.startswith(mp + '/'):
+                if fstype in NET_FS_TYPES and rp not in out:
+                    out.append(rp)
+                break
+    return out
+
+
+def measure_dir_read_mb_s(directory, host='node', probe_bytes=8 * 1024 * 1024):
+    """在目录上实测绕过页缓存（posix_fadvise DONTNEED）的顺序读吞吐（MB/s），用于检出 stat 正常但真实读盘卡死的共享存储。"""
+    d = os.path.expanduser(str(directory))
+    if not os.path.isdir(d):
+        raise FileNotFoundError(f'probe dir missing: {d}')
+    safe_h = re.sub(r'[^A-Za-z0-9_.-]+', '_', str(host or 'node'))
+    probe_path = os.path.join(d, f'.xk_io_probe.{safe_h}.bin')
+    target = max(1024 * 1024, int(probe_bytes))
+    read_target = probe_path
+    try:
+        need_write = (not os.path.isfile(probe_path)) or os.path.getsize(probe_path) < target
+        if need_write:
+            tmp = f'{probe_path}.tmp.{os.getpid()}'
+            chunk = b'XKIO' * 262144
+            rem = target
+            with open(tmp, 'wb') as f:
+                while rem > 0:
+                    n = min(rem, len(chunk))
+                    f.write(chunk[:n])
+                    rem -= n
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, probe_path)
+    except OSError:
+        read_target = ''
+        try:
+            for e in os.scandir(d):
+                if e.is_file(follow_symlinks=True):
+                    st = e.stat()
+                    if st.st_size >= 1024 * 1024:
+                        read_target = e.path
+                        target = min(target, st.st_size)
+                        break
+        except OSError:
+            pass
+        if not read_target:
+            raise
+    fd = os.open(read_target, os.O_RDONLY)
+    try:
+        if hasattr(os, 'posix_fadvise') and hasattr(os, 'POSIX_FADV_DONTNEED'):
+            try:
+                os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+            except OSError:
+                pass
+        t0 = time.monotonic()
+        total = 0
+        while total < target:
+            buf = os.read(fd, min(1024 * 1024, target - total))
+            if not buf:
+                break
+            total += len(buf)
+        dt = max(time.monotonic() - t0, 1e-4)
+        if hasattr(os, 'posix_fadvise') and hasattr(os, 'POSIX_FADV_DONTNEED'):
+            try:
+                os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+            except OSError:
+                pass
+    finally:
+        os.close(fd)
+    return round((total / float(1024 * 1024)) / dt, 2), read_target
 
 
 MEM_FILE_FRAC = float(os.environ.get('XK_MEM_FILE_FRAC', '0.3'))
@@ -224,17 +319,18 @@ def group_mem_gib(pgids, proc='/proc'):
         return out
     if os.path.isdir(os.path.join(proc, 'self')):
         ticks = {g: 0 for g in want}
+        d_state = {}
         ptbl = {}
         for e in os.scandir(proc):
             if not e.name.isdigit():
                 continue
             try:
                 f_ = open(e.path + '/stat').read().rsplit(')', 1)[1].split()
-                ptbl[int(e.name)] = (int(f_[1]), int(f_[2]), int(f_[3]),
+                ptbl[int(e.name)] = (f_[0], int(f_[1]), int(f_[2]), int(f_[3]),
                                      int(f_[11]) + int(f_[12]) + int(f_[13]) + int(f_[14]), e.path)
             except (OSError, ValueError, IndexError, StopIteration):
                 continue
-        for pid, (ppid, pgid, sid, tk, epath) in ptbl.items():
+        for pid, (st, ppid, pgid, sid, tk, epath) in ptbl.items():
             g = pgid if pgid in want else (sid if sid in want else None)
             if g is None:
                 seen, cur = {pid}, ppid
@@ -246,21 +342,34 @@ def group_mem_gib(pgids, proc='/proc'):
                     pinfo = ptbl.get(cur)
                     if not pinfo:
                         break
-                    if pinfo[1] in want:
-                        g = pinfo[1]
-                        break
                     if pinfo[2] in want:
                         g = pinfo[2]
                         break
-                    cur = pinfo[0]
+                    if pinfo[3] in want:
+                        g = pinfo[3]
+                        break
+                    cur = pinfo[1]
             if g in want:
                 ticks[g] += tk
-                try:
-                    out[g] += _pss_charge_kb(epath + '/smaps_rollup') / 2**20
-                except OSError:
-                    pass
+                if st == 'D':
+                    wchan = ''
+                    try:
+                        wchan = open(epath + '/wchan').read().strip()[:80]
+                    except OSError:
+                        pass
+                    ent = d_state.setdefault(g, dict(pids=[], wchan=''))
+                    ent['pids'].append(pid)
+                    if wchan and wchan != '0' and not ent['wchan']:
+                        ent['wchan'] = wchan
+                else:
+                    try:
+                        out[g] += _pss_charge_kb(epath + '/smaps_rollup') / 2**20
+                    except OSError:
+                        pass
         GROUP_TICKS.clear()
         GROUP_TICKS.update(ticks)
+        GROUP_D_STATE.clear()
+        GROUP_D_STATE.update(d_state)
         return out
     ps = subprocess.run(['ps', '-axo', 'pgid=,sess=,rss='], capture_output=True, text=True).stdout
     for line in ps.splitlines():
@@ -710,26 +819,130 @@ class Agent:
                    for k, v in (_read_json(c['sessions_file'], {}) or {}).items())
         return bal - held - float(rates.get(str(idx), 10)) >= floor
 
-    def paused(self):
+    def pause_reason(self):
         if os.path.exists(self.path('PAUSE')) or any(os.path.exists(os.path.expanduser(p)) for p in self.cfg.get('pause_files', [])):
-            return True
+            return 'pause_file'
         if self.cfg.get('disk_path'):
             try:
                 if shutil.disk_usage(self.cfg['disk_path']).free / 2**30 < self.cfg.get('disk_min_gb', 0):
-                    return True
+                    return 'disk_low'
             except OSError:
-                return True
+                return 'disk_err'
         for dp, dmin in (self.cfg.get('extra_disk_floors') or {}).items():
             try:
                 if shutil.disk_usage(dp).free / 2**30 < float(dmin):
-                    return True
+                    return f'disk_low:{dp}'
             except OSError:
-                return True
+                return f'disk_err:{dp}'
         if self.cfg.get('mem_min_avail_gb') and (getattr(self, 'memrow', None) or {}).get('avail_gib', 1e9) < self.cfg['mem_min_avail_gb']:
-            return True
+            return 'mem_low'
         if self.cfg.get('hot_c') and self.gs:
-            return max(v['temp'] for v in self.gs.values()) >= self.cfg['hot_c']
-        return False
+            if max(v['temp'] for v in self.gs.values()) >= self.cfg['hot_c']:
+                return 'hot'
+        ih = getattr(self, 'io_health', None) or {}
+        if ih.get('paused'):
+            return f"nas_io_stall({ih.get('mb_s')} MB/s @{ih.get('path') or 'nas'})"
+        return ''
+
+    def paused(self):
+        return bool(self.pause_reason())
+
+    def io_probe_paths(self):
+        """需要探活的共享存储/NAS 路径：支持 agent.json `io_probe` 显式配置，否则自动检测位于 NFS/Lustre/GPFS 等网络挂载上的 work/data 目录。"""
+        cfg_io = self.cfg.get('io_probe')
+        if cfg_io is False or (isinstance(cfg_io, dict) and cfg_io.get('enabled') is False):
+            return []
+        paths = []
+        if isinstance(cfg_io, list):
+            paths.extend(str(x) for x in cfg_io if x)
+        elif isinstance(cfg_io, dict):
+            for x in (cfg_io.get('paths') or ()):
+                if x:
+                    paths.append(str(x))
+            if cfg_io.get('path'):
+                paths.append(str(cfg_io['path']))
+        if not paths:
+            cands = [getattr(self, 'work', ''), getattr(self, 'data', '')]
+            paths = detect_net_fs_paths([c for c in cands if c])
+        out = []
+        for p in paths:
+            ep = os.path.expanduser(str(p))
+            if ep not in out:
+                out.append(ep)
+        return out
+
+    def run_io_probe(self, now=None, probe_fn=None):
+        """单飞守护线程探测共享存储/NAS 读吞吐：超时或持续低于阈值自动 pause 派发，恢复后自动解冻。"""
+        paths = self.io_probe_paths()
+        if not paths:
+            return getattr(self, 'io_health', None)
+        tnow = time.time() if now is None else float(now)
+        cfg_io = self.cfg.get('io_probe') if isinstance(self.cfg.get('io_probe'), dict) else {}
+        min_mb_s = float(cfg_io.get('min_mb_s', 5.0))
+        stall_mb_s = float(cfg_io.get('stall_mb_s', min(1.5, min_mb_s)))
+        resume_mb_s = float(cfg_io.get('resume_mb_s', max(min_mb_s * 1.5, 10.0)))
+        pause_rounds = max(1, int(cfg_io.get('pause_rounds', 2)))
+        resume_rounds = max(1, int(cfg_io.get('resume_rounds', 2)))
+        probe_bytes = int(float(cfg_io.get('probe_mb', 8.0)) * 1024 * 1024)
+        timeout_s = float(cfg_io.get('timeout_s', 12.0))
+
+        prev = dict(getattr(self, 'io_health', None) or {})
+        was_paused = bool(prev.get('paused'))
+
+        def _apply(ok, stalled, worst_mb, worst_path, err):
+            bad_s = 0 if ok else int(prev.get('bad_streak') or 0) + 1
+            good_s = (int(prev.get('good_streak') or 0) + 1) if (ok and worst_mb is not None and worst_mb >= resume_mb_s) else 0
+            if stalled or (not ok and bad_s >= pause_rounds):
+                paused = True
+            elif was_paused:
+                paused = not (good_s >= resume_rounds)
+            else:
+                paused = False
+            rec = dict(ok=ok, paused=paused, stalled=bool(stalled), mb_s=worst_mb, path=worst_path,
+                       min_mb_s=min_mb_s, resume_mb_s=resume_mb_s, err=err[:160] if err else '',
+                       bad_streak=bad_s, good_streak=good_s, ts=round(tnow, 1))
+            self.io_health = rec
+            if paused and not was_paused:
+                print(json.dumps(dict(event='NAS_IO_STALL', host=getattr(self, 'host', ''), **rec)), flush=True)
+            elif not paused and was_paused:
+                print(json.dumps(dict(event='NAS_IO_RECOVERED', host=getattr(self, 'host', ''), **rec)), flush=True)
+            return rec
+
+        prev_th = getattr(self, '_io_probe_thread', None)
+        if prev_th is not None and prev_th.is_alive():
+            return _apply(False, True, 0.0, prev.get('path') or paths[0], f'probe thread still hung (> {timeout_s:g}s)')
+
+        fn = probe_fn or (lambda p: measure_dir_read_mb_s(p, host=getattr(self, 'host', 'node'), probe_bytes=probe_bytes))
+        res_box = {}
+        done = threading.Event()
+
+        def _worker():
+            worst_mb, worst_path, err = None, paths[0], ''
+            for p in paths:
+                try:
+                    mb_s, _ = fn(p)
+                    mb_s = round(float(mb_s), 2)
+                    if worst_mb is None or mb_s < worst_mb:
+                        worst_mb, worst_path = mb_s, p
+                except Exception as exc:  # noqa: BLE001
+                    worst_mb, worst_path, err = 0.0, p, f'{type(exc).__name__}: {exc}'
+                    break
+            res_box['out'] = (worst_mb, worst_path, err)
+            done.set()
+
+        th = threading.Thread(target=_worker, name='xk-io-probe', daemon=True)
+        self._io_probe_thread = th
+        th.start()
+        if not done.wait(max(0.05, timeout_s)):
+            return _apply(False, True, 0.0, paths[0], f'timeout after {timeout_s:g}s')
+        worst_mb, worst_path, err = res_box.get('out') or (0.0, paths[0], 'no probe output')
+        if err:
+            return _apply(False, True, 0.0, worst_path, err)
+        if worst_mb is None:
+            return _apply(True, False, None, worst_path, '')
+        stalled = worst_mb < stall_mb_s
+        ok = worst_mb >= min_mb_s
+        return _apply(ok, stalled, worst_mb, worst_path, '' if ok else f'read {worst_mb} MB/s < {min_mb_s} MB/s')
 
     def checkpoint_ts(self, j, now):
         """断点回执 <root>/checkpoints/<name>.json {"checkpoint_ts": …}；或声明的 checkpoint_files 稳定的 mtime。"""
@@ -795,6 +1008,19 @@ class Agent:
         self.mem = pre if pre is not None else group_mem_gib([j['pid'] for j in self.jobs.values() if j.get('pid')])
         prev_t, prev_ts = getattr(self, '_own_ticks', None), getattr(self, '_own_ts', None)
         cur_t = dict(GROUP_TICKS)
+        cur_d = dict(GROUP_D_STATE)
+        dt_d = max(0.0, now - prev_ts) if (prev_ts and now > prev_ts) else 0.0
+        for j in self.jobs.values():
+            ds = cur_d.get(j.get('pid'))
+            if ds:
+                j['d_state_s'] = round(float(j.get('d_state_s') or 0.0) + dt_d, 1)
+                j['d_state_streak_s'] = round(float(j.get('d_state_streak_s') or 0.0) + dt_d, 1)
+                if ds.get('wchan'):
+                    j['d_state_wchan'] = ds['wchan']
+                j['d_state_pids'] = list(ds.get('pids') or ())
+            else:
+                j['d_state_streak_s'] = 0.0
+                j['d_state_pids'] = []
         if prev_t is not None and prev_ts and now > prev_ts:
             hz = os.sysconf('SC_CLK_TCK') if hasattr(os, 'sysconf') else 100
             cap = (getattr(self, 'cpu_view', (None, None)) or (None, None))[1] or os.cpu_count() or 64
@@ -916,6 +1142,11 @@ class Agent:
             out.update(card_util_avg=round(r['card_util_sum'] / cn, 3), card_util_window_s=round(cwin), card_jobs=r.get('card_jobs'))
         if j.get('cuda_procs') is not None:
             out['cuda_procs'] = j['cuda_procs']
+        if j.get('d_state_s'):
+            out['d_state_s'] = round(float(j['d_state_s']), 1)
+            out['d_state_streak_s'] = round(float(j.get('d_state_streak_s') or 0.0), 1)
+            if j.get('d_state_wchan'):
+                out['d_state_wchan'] = j['d_state_wchan']
         if r.get('cuda_procs_peak'):
             out['cuda_procs_peak'] = r['cuda_procs_peak']
         if j.get('card_own_procs') is not None:
@@ -1392,7 +1623,9 @@ class Agent:
                     cpu_phys=(getattr(self, 'cpu_view', (None, None))[1] or os.cpu_count() or 0),
                     load1m=getattr(self, 'host_load1m', None),
                     d_zombies=getattr(self, 'd_zombies', None) or [],
-                    disk_write_err=getattr(self, '_disk_write_err', None))
+                    disk_write_err=getattr(self, '_disk_write_err', None),
+                    io_health=getattr(self, 'io_health', None),
+                    pause_reason=self.pause_reason())
 
     def cpu_cap(self):
         """CPU 记账上限。用户 11-18 02:2x：“CPU 应该都能提到满……CPU 100% 占用也没任何问题”。
@@ -2290,6 +2523,11 @@ class Agent:
                         self.reap_strays(None, min_age=float(self.cfg.get('strays_min_age_s', 600)))
                         jmap = {int(j['pid']): (j.get('name', ''), j.get('line', '')) for j in self.jobs.values() if j.get('pid')}
                     self.run_d_zombie_scan(jmap)
+                if full and now - getattr(self, '_io_probe_ts', 0) > float(
+                    (self.cfg.get('io_probe') or {}).get('interval_s', 60) if isinstance(self.cfg.get('io_probe'), dict) else self.cfg.get('io_probe_interval_s', 60)
+                ):
+                    self._io_probe_ts = now
+                    self.run_io_probe(now)
                 if full and now - caps_ts > 3600:
                     caps_ts = now
                     threading.Thread(target=self.detect_capabilities, daemon=True).start()
