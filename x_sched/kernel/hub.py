@@ -64,9 +64,10 @@ COLAB_BIG = 16 * 2**20                    # colab.py BIG：≥16 MiB 的文件�
 _CA_VLLM = re.compile(r'vllm', re.I)
 _CA_VLLM_INSTALL = re.compile(r'pip3?\s+install[^\n]*vllm', re.I)
 _CA_ENV = re.compile(r'^\s*#\s*colab_env=\S+', re.M)
-# 全文红线：脚本任何位置出现即不去（no_privacy_rules=True 时仅保留 SSH 私钥安全）
+# 全文红线：脚本任何位置出现即不去（no_privacy_rules=True 时仅保留凭据/SSH 私钥安全与 privacy_hard_exclude 永久排除路径）
 _CA_RED = re.compile(r'sealed|mimic|physionet|id_ed25519|\.ssh/|credential', re.I)
-_CA_CRED_ONLY = re.compile(r'id_ed25519|\.ssh/', re.I)
+_CA_CRED_ONLY = re.compile(r'id_ed25519|\.ssh/|\.secrets/|rclone[^/\s]*\.conf', re.I)
+DEFAULT_HARD_EXCLUDE = ()
 # 路径/标签红线（按段匹配）：test 集、私有目录、密钥
 _CA_SEG = re.compile(r'^(tests?|test[-_.].*|.*[-_]tests?|holdout|held-?out|private|keys?|secrets?|\.env.*|.*token.*)$', re.I)
 # 主机绝对路径：Colab VM 上不存在（作业只能用 $XP_WORK / $XP_DATA / 相对路径）
@@ -82,9 +83,10 @@ def _ca_bad_path(p):
     return next((seg for seg in str(p).replace('\\', '/').split('/') if seg and _CA_SEG.match(seg)), None)
 
 
-def colab_static_block(t, no_privacy=False):
+def colab_static_block(t, no_privacy=False, hard_exclude=()):
     """作业自身（脚本/头/代码）的自动 Colab 资格；'' = 通过，否则返回第一条不满足的原因。结果只依赖作业本身，可按作业缓存。
-    no_privacy=True 时取消全部数据/作业隐私红线，仅保留基础 SSH 私钥安全；已由 path_aliases 映射的物理路径不触发绝对路径拦截。"""
+    no_privacy=True 时取消一般数据/作业隐私红线，但永久保留凭据/SSH 私钥安全与 hard_exclude 硬拦截；
+    已由 path_aliases 映射的物理路径不触发绝对路径拦截。"""
     if not no_privacy and t.privacy_tier != 'normal':
         return f'privacy_tier={t.privacy_tier}（只有 normal 自动上 Colab）'
     if t.items:
@@ -92,7 +94,12 @@ def colab_static_block(t, no_privacy=False):
     text = t.script or ''
     m = (_CA_CRED_ONLY if no_privacy else _CA_RED).search(text)
     if m:
-        return f'脚本出现红线词 {m.group(0)!r}（{"SSH 密钥不进 Colab" if no_privacy else "sealed/MIMIC/密钥不进 Colab"}）'
+        return f'脚本出现红线词 {m.group(0)!r}（{"凭据/SSH 密钥不进 Colab" if no_privacy else "sealed/MIMIC/密钥不进 Colab"}）'
+    if hard_exclude:
+        tl = text.lower()
+        for pat in hard_exclude:
+            if pat and pat in tl:
+                return f'脚本命中永久排除路径 {pat!r}（严禁上 Colab/Drive）'
     try:
         h = header(text)
     except ValueError as e:
@@ -109,6 +116,12 @@ def colab_static_block(t, no_privacy=False):
     for n in nf:
         if n not in COLAB_HELPERS and not any(n == c or n.startswith(c + '/') for c in code):
             return f'needs_files {n} 不在代码快照（# code=）里：Colab 侧拿不到'
+    if hard_exclude:
+        for p in list(t.artifacts_in) + code + nf + outs:
+            pl = str(p or '').lower()
+            for pat in hard_exclude:
+                if pat and pat in pl:
+                    return f'路径/标签 {p} 命中永久排除路径 {pat!r}（严禁上 Colab/Drive）'
     if not no_privacy:
         for p in list(t.artifacts_in) + code + nf + outs:
             bad = _ca_bad_path(p) or (_CA_RED.search(p) and p)
@@ -500,7 +513,7 @@ class Hub(PortableHub):
         caps = self.slot_caps()
         for t, raw in batch:
             why = solver.admit(t, known_tasks=self.tasks, batch=tasks, slot_caps=caps, artifacts=self.artifacts,
-                               script_bytes=raw, no_privacy_rules=self.no_privacy_rules())
+                               script_bytes=raw, no_privacy_rules=(self.no_privacy_rules() and not self.is_hard_excluded_task(t)))
             if why:
                 rejected[t.id] = why
                 self.log('rejected', task=t.id, why=why)
@@ -584,12 +597,58 @@ class Hub(PortableHub):
         return bad if pinned else [b for b in bad if b.startswith('PIN_REASON_RETIRED')]
 
     def no_privacy_rules(self):
-        """When True, disable all job/data privacy gates so every dataset and job may run on any reachable machine."""
+        """When True, disable general job/data privacy gates so datasets and jobs may run on any reachable machine,
+        while still honoring immutable privacy_hard_exclude patterns and credential/SSH-key safety."""
         return bool(
             self.cfg.get('no_privacy_rules')
             or (self.policy or {}).get('no_privacy_rules')
             or (((self.policy or {}).get('colab') or {}).get('no_privacy_rules'))
         )
+
+    def privacy_hard_exclude(self):
+        pats = []
+        for src in (
+            DEFAULT_HARD_EXCLUDE,
+            self.cfg.get('privacy_hard_exclude') or (),
+            (self.policy or {}).get('privacy_hard_exclude') or (),
+        ):
+            for x in src:
+                s = str(x or '').strip().lower()
+                if s and s not in pats:
+                    pats.append(s)
+        return tuple(pats)
+
+    def is_hard_excluded_text(self, text):
+        tl = str(text or '').lower()
+        return bool(tl) and any(pat in tl for pat in self.privacy_hard_exclude())
+
+    def is_hard_excluded_artifact(self, aid, art=None, paths=()):
+        if self.is_hard_excluded_text(aid):
+            return True
+        for p in (self.replicas.get(aid) or {}).values():
+            if self.is_hard_excluded_text(p):
+                return True
+        for p in paths or ():
+            if self.is_hard_excluded_text(p):
+                return True
+        if art is not None:
+            for r in (art.rels or ()):
+                if self.is_hard_excluded_text(r):
+                    return True
+        return False
+
+    def is_hard_excluded_task(self, t):
+        if self.is_hard_excluded_text(t.script):
+            return True
+        for x in (t.artifacts_in or ()):
+            if self.is_hard_excluded_artifact(x, self.artifacts.get(x)):
+                return True
+        hdr = t.hdr or {}
+        for k in ('code', 'needs_files', 'outputs'):
+            for v in (hdr.get(k) or ()):
+                if self.is_hard_excluded_text(v):
+                    return True
+        return False
 
     def colab_expiry_plan(self, now=None):
         """Compute FIFO expiry-driven urgency and weight: every tranche must be exhausted `lead_days` (default 10d) before expiry."""
@@ -713,6 +772,8 @@ class Hub(PortableHub):
             if not aid or aid.startswith(('work:', 'work-static:', 'work-partial:', 'code:', 'env:', 'gitbundle-')):
                 continue
             art = self.artifacts.get(aid)
+            if self.is_hard_excluded_artifact(aid, art):
+                continue
             if not no_priv and art and art.privacy_tier == 'restricted' and art.whitelist and len(art.whitelist) <= 1:
                 continue
             if blocked_subs and any(b in aid.lower() for b in blocked_subs):
@@ -722,6 +783,8 @@ class Hub(PortableHub):
                     continue
                 p_clean = str(pth).rstrip('/')
                 if len(p_clean) < 12 or not p_clean.startswith('/') or any(ch.isspace() for ch in p_clean):
+                    continue
+                if self.is_hard_excluded_text(p_clean):
                     continue
                 if blocked_subs and any(b in p_clean.lower() for b in blocked_subs):
                     continue
@@ -756,6 +819,8 @@ class Hub(PortableHub):
         if aid.startswith(('work:', 'work-static:', 'work-partial:', 'code:', 'env:', 'gitbundle-')):
             return
         if COLAB_POOL in (self.replicas.get(aid) or {}):
+            return
+        if self.is_hard_excluded_artifact(aid, a, paths=(path,)):
             return
         no_priv = self.no_privacy_rules()
         if not no_priv and a.privacy_tier != 'normal':
@@ -801,7 +866,7 @@ class Hub(PortableHub):
         hw_timing_fairness / eval_holdout（私有全池可跑、严禁公网 Colab）把大批作业锁死单机、他机空卡的漏洞。绝不软化 sealed_data /
         checkpoint_resume / vllm_whole_card / huge_data / 非 normal 隐私分级 / exclusive_gpu。"""
         ps = self.cfg.get('pin_soften') or {}
-        no_priv = self.no_privacy_rules()
+        no_priv = self.no_privacy_rules() and not self.is_hard_excluded_task(t)
         if not ps.get('enabled') or t.pools is None or t.exclusive or (not no_priv and t.privacy_tier != 'normal'):
             return
         reason = str(h.get('pin_reason') or '').strip()
@@ -1092,6 +1157,9 @@ class Hub(PortableHub):
             raise ValueError(f"artifact '{aid}' 未登记（先执行 xctl stage register {aid} <路径> --pool <池>）")
         reps = self.replicas.get(aid, {})
         a_wl = set(a.whitelist or [])
+        hard_ex = self.is_hard_excluded_artifact(aid, a)
+        if hard_ex and (dst == 'pool:drive' or (a_wl and dst not in a_wl)):
+            raise ValueError(f'artifact {aid} is hard-excluded; {dst} is denied')
         if not self.no_privacy_rules() and a.privacy_tier == 'restricted' and (dst == 'pool:drive' or (a_wl and dst not in a_wl)):
             raise ValueError(f'artifact {aid} is restricted; {dst} is outside its whitelist')
         src = src or next(iter(sorted(reps)), None)
@@ -1820,7 +1888,7 @@ class Hub(PortableHub):
                 if kind == 'work-static':
                     rels += [r for r in rr if r not in rels]
         if self.no_privacy_rules():
-            rels = list(dict.fromkeys(rels))
+            rels = [r for r in dict.fromkeys(rels) if not self.is_hard_excluded_text(r) and not _CA_CRED_ONLY.search(str(r))]
         else:
             deny = tuple(self.cfg.get('colab_deny_inputs') or ())
             rels = [r for r in dict.fromkeys(rels) if not colab_denied(r, deny)]
@@ -1873,6 +1941,8 @@ class Hub(PortableHub):
 
     def colab_hard_block(self, t, cp, now=None):
         """所有上 Colab 的作业（声明 colab 的和自动资格的）都要过的硬条件；'' = 可以。"""
+        if self.is_hard_excluded_task(t):
+            return '命中永久排除红线（严禁上 Colab/Drive）'
         fam = t.family or t.id
         if self.colab_blocked(fam, auto=False, now=now):
             return self.colab_block_text(fam, now)
@@ -1937,19 +2007,24 @@ class Hub(PortableHub):
             return 'Colab 只跑 GPU 作业'
         if rq.vram > slot_max + 1e-9:
             return f'显存需求 {rq.vram:g} GiB > Colab 最大卡 {slot_max:g} GiB'
+        if self.is_hard_excluded_task(t):
+            return '命中永久排除红线（严禁上 Colab/Drive）'
         no_priv = self.no_privacy_rules()
+        hard_ex = self.privacy_hard_exclude()
         for x in t.artifacts_in:
             art = self.artifacts.get(x)
             if art is None:
                 return f'needs 标签 {x} 未登记'
+            if self.is_hard_excluded_artifact(x, art):
+                return f'needs 标签 {x} 命中永久排除红线（严禁上 Colab/Drive）'
             if not no_priv and art.privacy_tier != 'normal':
                 return f'needs 标签 {x} 是 {art.privacy_tier}'
             if COLAB_POOL not in self.replicas.get(x, {}) and art.kind not in ('work', 'work-static', 'env'):
                 return f'needs 标签 {x} 没有 pool:drive 副本（在 {",".join(sorted(self.replicas.get(x, {}))) or "无"}）'
-        ckey = (t.id, no_priv)
+        ckey = (t.id, no_priv, hard_ex)
         r = self._colab_static.get(ckey)
         if r is None:
-            r = self._colab_static[ckey] = (colab_static_block(t, no_privacy=no_priv), script_data_mounts(t.script), tuple(colab_work_reads(t)))
+            r = self._colab_static[ckey] = (colab_static_block(t, no_privacy=no_priv, hard_exclude=hard_ex), script_data_mounts(t.script), tuple(colab_work_reads(t)))
         if r[0]:
             return r[0]
         mounts = {(self.replicas[x][COLAB_POOL].partition('@')[2] or x) for x in t.artifacts_in if COLAB_POOL in self.replicas.get(x, {})}
@@ -1964,6 +2039,8 @@ class Hub(PortableHub):
             art = self.artifacts.get(x)
             if art is None:
                 return f'输入 {x} 还没登记（测量中）'
+            if self.is_hard_excluded_artifact(x, art):
+                return f'输入 {x} 命中永久排除红线（严禁上 Colab/Drive）'
             if not no_priv and art.privacy_tier != 'normal':
                 return f'输入 {x} 是 {art.privacy_tier}（封存/test 不进 Colab）'
             if not no_priv:
@@ -2853,6 +2930,9 @@ class Hub(PortableHub):
         p['colab_burn'] = bool(cp.get('burn_mode', False)) or bool(plan['burn'])
         p['colab_expiry_plan'] = plan
         p['no_privacy_rules'] = self.no_privacy_rules()
+        if p['no_privacy_rules']:
+            p['hard_exclude_artifacts'] = frozenset(aid for aid, a in self.artifacts.items() if self.is_hard_excluded_artifact(aid, a))
+            p['hard_exclude_tasks'] = frozenset(tid for tid, t in self.tasks.items() if t.state not in TERMINAL and self.is_hard_excluded_task(t))
         p['colab_relay_pool'] = self.cfg.get('colab_relay_pool', COLAB_RELAY_POOL)
         p['colab_speed'] = dict(solver.DEFAULTS['colab_speed'], **(cp.get('speed') or {}))
         pmach = self.policy.get('machines') or {}

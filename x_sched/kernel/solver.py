@@ -177,13 +177,18 @@ def _host_fits(hc, h, rq):
 
 
 def effective_pools(s, t):
-    """硬白名单 ∩ 受限 Artifact 白名单；受限数据永不上 pool:drive（Colab）。no_privacy_rules=True 时放行所有可达池。"""
-    if (s.params or {}).get('no_privacy_rules'):
+    """硬白名单 ∩ 受限 Artifact 白名单；受限数据永不上 pool:drive（Colab）。
+    no_privacy_rules=True 时放行所有可达池，但永久排除清单（privacy_hard_exclude 命中的原件/作业）永远受限。"""
+    params = s.params or {}
+    hard_arts = params.get('hard_exclude_artifacts') or ()
+    hard_tasks = params.get('hard_exclude_tasks') or ()
+    is_hard = (t.id in hard_tasks) or any(a in hard_arts for a in t.artifacts_in)
+    if params.get('no_privacy_rules') and not is_hard:
         return t.pools
-    pools, restricted = t.pools, t.privacy_tier == 'restricted'
+    pools, restricted = t.pools, (t.privacy_tier == 'restricted' or is_hard)
     for a in t.artifacts_in:
         info = s.artifacts.get(a)
-        if info and info[1] == 'restricted':
+        if info and (info[1] == 'restricted' or a in hard_arts):
             restricted = True
             if info[2] is not None:
                 pools = info[2] if pools is None else pools & info[2]

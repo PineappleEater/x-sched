@@ -439,8 +439,9 @@ class PortableHub:
         """求解器能否计划搬运它（Snapshot.artifacts 第 4 项）。"""
         if not self.relay.enabled:
             return True                       # 没配 relay：旧行为（allow_stage 决定，目标机 agent 自己拉）
-        no_priv = bool(hasattr(self, 'no_privacy_rules') and self.no_privacy_rules())
-        if not no_priv and a.privacy_tier == 'restricted':        # 封存/test 输入：只在其白名单池内搬，永不上 drive
+        hard_ex = bool(hasattr(self, 'is_hard_excluded_artifact') and self.is_hard_excluded_artifact(aid, a))
+        no_priv = bool(hasattr(self, 'no_privacy_rules') and self.no_privacy_rules()) and not hard_ex
+        if hard_ex or (not no_priv and a.privacy_tier == 'restricted'):        # 硬排除或受限输入：只在其白名单池内搬，永不上 drive
             wl = set(a.whitelist or [])
             return bool(wl) and not (wl <= DRIVE)
         if a.kind in ('work', 'work-static'):
@@ -562,8 +563,14 @@ class PortableHub:
                             self.db.put_task(t)
                         continue
                 old = self.artifacts.get(aid)
-                no_priv = bool(hasattr(self, 'no_privacy_rules') and self.no_privacy_rules())
-                priv = 'normal' if no_priv else ('restricted' if (t and t.privacy_tier != 'normal') or any(_RED.search(x) for x in r['rels']) else 'normal')
+                hard_ex = (
+                    (t is not None and hasattr(self, 'is_hard_excluded_task') and self.is_hard_excluded_task(t))
+                    or (hasattr(self, 'is_hard_excluded_text') and (
+                        self.is_hard_excluded_text(aid) or any(self.is_hard_excluded_text(x) for x in r['rels'])
+                    ))
+                )
+                no_priv = bool(hasattr(self, 'no_privacy_rules') and self.no_privacy_rules()) and not hard_ex
+                priv = 'restricted' if hard_ex else ('normal' if no_priv else ('restricted' if (t and t.privacy_tier != 'normal') or any(_RED.search(x) for x in r['rels']) else 'normal'))
                 art = Artifact(aid, r['sha'], int(r['bytes']), priv, it['kind'], [pool] if priv != 'normal' else None,
                                rels=r['rels'], root='work', ts=now, rep_sha=dict((old.rep_sha if old else {}) or {}))
                 art.rep_sha[pool] = r['sha']
@@ -686,6 +693,12 @@ class PortableHub:
         if not self.relay.enabled or not self.relay.rc.get('drive_auto_archive_runs') or not art.rels:
             return False
         ln = re.sub(r'[^a-z0-9_-]+', '-', (t.line or 'other').lower()).strip('-') or 'other'
+        hard_ex = (
+            (hasattr(self, 'is_hard_excluded_artifact') and self.is_hard_excluded_artifact(art.id, art))
+            or (hasattr(self, 'is_hard_excluded_task') and self.is_hard_excluded_task(t))
+        )
+        if hard_ex:
+            return False
         no_priv = bool(hasattr(self, 'no_privacy_rules') and self.no_privacy_rules())
         excl = {str(x).lower() for x in (self.relay.rc.get('drive_exclude_restricted_lines') or ())}
         if not no_priv and art.privacy_tier == 'restricted' and ln in excl:
@@ -716,8 +729,12 @@ class PortableHub:
                                  **({'work_dir': wdir} if wdir else {}), **({'paths': opaths} if opaths else {}))
             self.db.put_task(t)
             return
-        no_priv = bool(hasattr(self, 'no_privacy_rules') and self.no_privacy_rules())
-        if not no_priv and art.privacy_tier == 'restricted' and art.whitelist and home not in art.whitelist:
+        hard_ex = (
+            (hasattr(self, 'is_hard_excluded_artifact') and self.is_hard_excluded_artifact(art.id, art))
+            or (hasattr(self, 'is_hard_excluded_task') and self.is_hard_excluded_task(t))
+        )
+        no_priv = bool(hasattr(self, 'no_privacy_rules') and self.no_privacy_rules()) and not hard_ex
+        if not no_priv and (hard_ex or art.privacy_tier == 'restricted') and art.whitelist and home not in art.whitelist:
             t.hdr['sync'] = dict(state='restricted', pool=pool)
             self.db.put_task(t)
             return
@@ -809,7 +826,11 @@ class PortableHub:
         if hasattr(self, 'pool_standby_off') and (self.pool_standby_off(src, now) or self.pool_standby_off(dst, now)):
             return False
         wl = set(a.whitelist or [])
-        no_priv = bool(hasattr(self, 'no_privacy_rules') and self.no_privacy_rules())
+        hard_ex = bool(hasattr(self, 'is_hard_excluded_artifact') and self.is_hard_excluded_artifact(aid, a))
+        no_priv = bool(hasattr(self, 'no_privacy_rules') and self.no_privacy_rules()) and not hard_ex
+        if hard_ex and (dst == 'pool:drive' or (wl and dst not in wl)):
+            self.log('relay_refused', artifact=aid, dst=dst, why='hard_excluded')
+            return False
         if not no_priv and (dst == 'pool:drive' or (a.privacy_tier == 'restricted' and wl and dst not in wl)):
             self.log('relay_refused', artifact=aid, dst=dst, why='restricted or drive')
             return False
@@ -870,7 +891,10 @@ class PortableHub:
         h = t.hdr or {}
         reason = str(h.get('pin_reason') or '')
         toks = [x.strip() for x in re.split(r'[,+:]', reason.split(':')[0]) if x.strip()]
-        no_priv = bool(hasattr(self, 'no_privacy_rules') and self.no_privacy_rules())
+        hard_ex = bool(hasattr(self, 'is_hard_excluded_task') and self.is_hard_excluded_task(t))
+        no_priv = bool(hasattr(self, 'no_privacy_rules') and self.no_privacy_rules()) and not hard_ex
+        if hard_ex:
+            return '硬排除原件（privacy_hard_exclude）'
         if not no_priv and (t.privacy_tier != 'normal' or re.search(r'sealed|test', reason, re.I)):
             return '封存/test 数据（privacy）'
         if any(x in HW_TOKENS for x in toks) or 'hw_timing_fairness' in reason:

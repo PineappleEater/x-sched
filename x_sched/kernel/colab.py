@@ -35,7 +35,7 @@ STAGE_GRACE_S = 1200                    # 远端从 Drive 拉取/解包阶段至
 STAGE_BPS = 20 * 2**20                  # 并按 Drive 输入量 ÷ 20 MiB/s 放宽（vision w2 一次拉 58 GiB，约 30 分钟；VM 在 Google 内网实测 ~35 MB/s）
 RESULT_MAX = 2 * 1024**3
 DENIED = re.compile(r'(^|/)(tests?|private|keys|\.ssh|\.config|\.git)(/|$)|(^|/)\.env|token|credential|id_ed25519|mimic', re.I)
-DENIED_CRED_ONLY = re.compile(r'(^|/)(\.ssh|\.git)(/|$)|id_ed25519', re.I)
+DENIED_CRED_ONLY = re.compile(r'(^|/)(\.ssh|\.git|\.secrets)(/|$)|(^|/)\.env(\.|$)|id_ed25519|rclone[^/]*\.conf$', re.I)
 REMOTE = '/content/xk'
 # Drive 通道（2026-11-18 用户授权：所有数据都可以放 Google Drive 给 Colab 用）。国内各机上行 Drive 约 1 MB/s，
 # 所以大文件只传一次：按 sha256 内容寻址放 phd-data/xk-cache/sha256/<sha>（去重），VM 在 Google 内网按文件 ID 拉取并核 sha256。
@@ -200,6 +200,11 @@ class Backend:
 def _no_privacy_enabled():
     cp_all = read_json(POLICY, {}) or {}
     return bool(cp_all.get('no_privacy_rules') or (cp_all.get('colab') or {}).get('no_privacy_rules'))
+
+
+def _hard_exclude_patterns():
+    cp_all = read_json(POLICY, {}) or {}
+    return tuple(str(x).strip().lower() for x in (cp_all.get('privacy_hard_exclude') or ()) if str(x or '').strip())
 
 
 def gate(idx, live_balance=None, s=None, t=None):
@@ -877,7 +882,12 @@ if p.exists():
 def safe_rel(p):
     q = PurePosixPath(p)
     rx = DENIED_CRED_ONLY if _no_privacy_enabled() else DENIED
-    return bool(p) and not q.is_absolute() and '..' not in q.parts and '\\' not in p and not rx.search(p)
+    if not p or q.is_absolute() or '..' in q.parts or '\\' in p or rx.search(p):
+        return False
+    pl = str(p).lower()
+    if any(pat in pl for pat in _hard_exclude_patterns()):
+        return False
+    return True
 
 
 def collect_inputs(work, needs):

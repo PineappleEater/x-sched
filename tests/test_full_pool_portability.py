@@ -489,6 +489,7 @@ class ColabExpiryAndNoPrivacyTests(unittest.TestCase):
 
         # 5. colab.safe_rel allows test/private/mimic when no_privacy_rules=True, still blocks .ssh/id_ed25519
         import colab as C
+        import schema
         pol_f = os.path.join(self._td.name, 'colab_pol.json')
         with open(pol_f, 'w') as f:
             json.dump({'no_privacy_rules': True}, f)
@@ -496,6 +497,66 @@ class ColabExpiryAndNoPrivacyTests(unittest.TestCase):
             self.assertTrue(C.safe_rel('exp/tests/eval_holdout.py'))
             self.assertTrue(C.safe_rel('data/mimic/cohort.csv'))
             self.assertFalse(C.safe_rel('.ssh/id_ed25519'))
+            self.assertFalse(C.safe_rel('.env'))
+            self.assertFalse(C.safe_rel('.secrets/api.env'))
+            self.assertFalse(C.safe_rel('drive/rclone-token.conf'))
+
+    def test_no_privacy_rules_honors_privacy_hard_exclude(self):
+        import colab as C
+        import schema
+        self.hub.cfg['no_privacy_rules'] = True
+        self.hub.cfg['privacy_hard_exclude'] = ['/mnt/clinical_raw', 'private_pii_map']
+        self.hub.policy = {
+            'no_privacy_rules': True,
+            'privacy_hard_exclude': ['/mnt/clinical_raw', 'private_pii_map'],
+            'colab': {'enabled': True, 'require_local_smoke': False},
+        }
+        mirrored = []
+        self.hub._mirror_runner = lambda aid, pl, pth: (mirrored.append(aid), (True, 'ok'))[1]
+        self.hub.op_stage({
+            'register': {
+                'id': 'private_pii_map_v1', 'bytes': 4096, 'privacy_tier': 'restricted',
+                'whitelist': ['pool:a'], 'pool': 'pool:a', 'path': '/mnt/clinical_raw/map.json',
+            }
+        }, self.now)
+        time.sleep(0.1)
+        self.assertEqual(mirrored, [])
+        with self.assertRaises(ValueError):
+            self.hub.send_stage('private_pii_map_v1', 'pool:drive', 'h-colab', self.now)
+        self.assertFalse(self.hub.relay_copy('private_pii_map_v1', 'pool:a', 'pool:drive', self.now))
+
+        script = (
+            '#!/bin/bash\n'
+            '# line=line-a\n'
+            '# gpu_gib=16\n'
+            '# privacy=restricted\n'
+            '# pools=pool:a\n'
+            '# pin_reason=sealed_data: pii clinical raw\n'
+            '# needs=private_pii_map_v1\n'
+            '# code=exp/pii\n'
+            '# code_sha=deadbeef1234\n'
+            'python3 exp/pii/run.py --in=/mnt/clinical_raw/raw\n'
+        )
+        res = self.hub.op_submit([{'name': 'pii-raw-job', 'script': script}], self.now)
+        self.assertEqual(res['accepted'], ['pii-raw-job'])
+        t = self.hub.tasks['pii-raw-job']
+        self.assertEqual(list(t.pools), ['pool:a'])
+        snap = self.hub.build_snapshot(self.now)
+        tv = next(x for x in snap.tasks if x.id == 'pii-raw-job')
+        self.assertEqual(solver.effective_pools(snap, tv), frozenset({'pool:a'}))
+        self.assertNotIn('pii-raw-job', self.hub.colab_auto)
+        self.assertTrue(self.hub.colab_hard_block(t, self.hub.policy['colab'], self.now))
+        self.hub.relay.enabled = True
+        self.hub.relay.rc['drive_auto_archive_runs'] = True
+        fake_art = schema.Artifact('work:pii-raw-job', 'abc', 123, 'restricted', 'work', ['pool:a'], rels=['out.json'])
+        self.assertFalse(self.hub.queue_drive_archive(t, fake_art, 'pool:a', self.now))
+
+        pol_f = os.path.join(self._td.name, 'colab_pol_ex.json')
+        with open(pol_f, 'w') as f:
+            json.dump({'no_privacy_rules': True, 'privacy_hard_exclude': ['private_pii_map']}, f)
+        with mock.patch.object(C, 'POLICY', pol_f):
+            self.assertFalse(C.safe_rel('private_pii_map/table.json'))
+            self.assertTrue(C.safe_rel('exp/tests/eval_holdout.py'))
 
 
 if __name__ == '__main__':
