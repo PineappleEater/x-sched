@@ -66,7 +66,7 @@ _CA_VLLM_INSTALL = re.compile(r'pip3?\s+install[^\n]*vllm', re.I)
 _CA_ENV = re.compile(r'^\s*#\s*colab_env=\S+', re.M)
 # 全文红线：脚本任何位置出现即不去（no_privacy_rules=True 时仅保留凭据/SSH 私钥安全与 privacy_hard_exclude 永久排除路径）
 _CA_RED = re.compile(r'sealed|mimic|physionet|id_ed25519|\.ssh/|credential', re.I)
-_CA_CRED_ONLY = re.compile(r'id_ed25519|\.ssh/|\.secrets/|rclone[^/\s]*\.conf', re.I)
+_CA_CRED_ONLY = re.compile(r'id_ed25519|\.ssh/|\.secrets/|rclone[^/\s]*\.conf|(?:^|[\s"\'/=])\.env(?:\.|$|[\s"\'/])', re.I)
 DEFAULT_HARD_EXCLUDE = ()
 # 路径/标签红线（按段匹配）：test 集、私有目录、密钥
 _CA_SEG = re.compile(r'^(tests?|test[-_.].*|.*[-_]tests?|holdout|held-?out|private|keys?|secrets?|\.env.*|.*token.*)$', re.I)

@@ -558,6 +558,10 @@ class ColabExpiryAndNoPrivacyTests(unittest.TestCase):
             self.assertFalse(C.safe_rel('private_pii_map/table.json'))
             self.assertTrue(C.safe_rel('exp/tests/eval_holdout.py'))
 
+        t_env = schema.Task(id='env-leak', line='line-a', script='#!/bin/bash\nsource .env\npython3 run.py\n',
+                            hdr={'code': ['exp'], 'code_sha': 'abc'})
+        self.assertTrue(H.colab_static_block(t_env, no_privacy=True))
+
 
 if __name__ == '__main__':
     unittest.main()
