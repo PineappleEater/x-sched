@@ -163,6 +163,9 @@ def io_stalled_info(a, t, hosts, now):
     """判别在跑 GPU 作业是否因内核 D 态 / 共享 NAS 读盘卡死导致 0% GPU，避免误判为代码空转。"""
     if (a.get('state') != 'running') or not float((t or {}).get('gpu_gib') or 0) > 0:
         return None
+    # SF-20261203-2036-bae3：代码快照缺模块/缺文件绝不误归因为 NAS IO
+    if str(a.get('reason') or '').startswith(('IMPORT_ERR', 'CODE_MISSING_FILE')):
+        return None
     r = a.get('receipt') or {}
     busy = r.get('gpu_busy_ratio')
     if busy is not None and float(busy) >= CLEAR_BUSY:
@@ -406,6 +409,10 @@ def tick(snap=None, ws=None, now=None, post=None, dump=pyspy_dump, dry=False, ho
         if line and not sv['line']:
             sv['line'] = line
 
+    code_fail_tasks = {
+        a.get('task') for a in atts.values()
+        if a.get('state') == 'failed' and str(a.get('reason') or '').startswith(('IMPORT_ERR', 'CODE_MISSING_FILE'))
+    }
     for aid, a in atts.items():
         t = tasks.get(a.get('task')) or {}
         line = t.get('line') or a.get('line')
@@ -460,7 +467,7 @@ def tick(snap=None, ws=None, now=None, post=None, dump=pyspy_dump, dry=False, ho
                     post(line, txt, dedup=f'cuda-bloat:{kroot}', cooldown_min=ALERT_COOLDOWN_MIN, kind='job')
                     bloat_seen[kroot] = round(now)
                 out['cuda_bloat'].append(bl_root)
-        ios = io_stalled_info(a, t, hosts, now)
+        ios = None if a.get('task') in code_fail_tasks else io_stalled_info(a, t, hosts, now)
         if ios:
             iroot = fam_root(a.get('task'))
             out['io_stall'].append(iroot)

@@ -337,6 +337,10 @@ GPU_OOM_RE = re.compile(r'CUDA out of memory|torch\.OutOfMemoryError|OutOfMemory
                         r'|No available memory for the cache blocks|larger than the available KV cache memory|CUDA error: out of memory', re.I)
 # 11-20 用户批准：缺模块（代码快照漏目录 / 环境缺包）重试多少次都不会好；只认日志末尾 40 行里 traceback 的最终异常行
 IMPORT_ERR_RE = re.compile(r'^\s*(ModuleNotFoundError|ImportError): ')
+# 12-03（SF-20261203-2036-bae3）：日志末尾指向工作区相对路径的 FileNotFoundError（代码快照漏协议/配置/脚本文件），直接标 CODE_MISSING_FILE 防误归因 NAS IO
+FILE_NOT_FOUND_RE = re.compile(r'^\s*(FileNotFoundError|IsADirectoryError|NotADirectoryError): ')
+_FNF_PATH_RE = re.compile(r"No such file or directory:\s*['\"]([^'\"]+)['\"]")
+_CODE_MISSING_BLOB_RE = re.compile(r'\.(pt|pth|ckpt|safetensors|bin|npy|npz|h5|parquet|mp4|mov|avi|mkv|wav|tar|zst|zip|gz|db|sqlite|sqlite3|pkl)$', re.I)
 
 
 def _pss_charge_kb(path):
@@ -2313,6 +2317,40 @@ class Agent:
                 return ln.strip()[:160]
         return ''
 
+    def missing_file_err_line(self, j, nbytes=65536, last=40):
+        """12-03（SF-20261203-2036-bae3）：作业非 0 退出时，日志末尾 last 行内若有指向工作区相对路径的 FileNotFoundError
+        （如协议 .md / 配置文件 / 代码文件漏打进 # code=），返回 '<相对路径> | <异常行>'；外部数据大文件或无关路径返回 ''。"""
+        tail = self.job_log_tail(j, nbytes)
+        work_abs = os.path.abspath(getattr(self, 'work', '') or '')
+        work_real = os.path.realpath(work_abs) if work_abs else ''
+        for ln in reversed([x for x in tail.splitlines() if x.strip()][-last:]):
+            if not FILE_NOT_FOUND_RE.search(ln):
+                continue
+            m = _FNF_PATH_RE.search(ln)
+            if not m:
+                continue
+            raw_p = m.group(1).strip()
+            if not raw_p:
+                continue
+            rel = ''
+            if not os.path.isabs(raw_p):
+                norm = os.path.normpath(raw_p).replace('\\', '/').lstrip('./')
+                if norm and not norm.startswith('../'):
+                    rel = norm
+            else:
+                for base in (work_abs, work_real):
+                    if base and raw_p.startswith(base.rstrip('/') + '/'):
+                        rel = raw_p[len(base.rstrip('/')) + 1:].lstrip('/')
+                        break
+                if not rel:
+                    m_ws = re.search(r'(?:^|/)((?:topics|projects|experiments|src|proposal|configs)/[^\s\'"]+)', raw_p)
+                    if m_ws:
+                        rel = m_ws.group(1)
+            if not rel or _CODE_MISSING_BLOB_RE.search(rel):
+                continue
+            return f'{rel} | {ln.strip()[:120]}'[:180]
+        return ''
+
     OOM_ALLOWED_RE = re.compile(r'([0-9]+(?:\.[0-9]+)?)\s*(GiB|MiB)\s+(?:is\s+)?allowed', re.I)
     OOM_FREE_RE = re.compile(r'of which\s+([0-9]+(?:\.[0-9]+)?)\s*(GiB|MiB)\s+is\s+free', re.I)
     OOM_INUSE_RE = re.compile(r'([0-9]+(?:\.[0-9]+)?)\s*(GiB|MiB)\s+(?:memory\s+in\s+use|allocated\s+by\s+PyTorch)', re.I)
@@ -2368,6 +2406,10 @@ class Agent:
                 ln = self.import_err_line(j)
                 if ln:
                     reason = 'IMPORT_ERR: ' + ln
+                else:
+                    fnf = self.missing_file_err_line(j)
+                    if fnf:
+                        reason = 'CODE_MISSING_FILE: ' + fnf
         if j.get('oom'):
             reason = 'HOST_OOM_PREVENTED'
         elif j.get('term_at'):

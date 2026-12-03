@@ -189,17 +189,528 @@ def pack_code(paths, root):
     return hashlib.sha256(data).hexdigest(), data
 
 
-def auto_code(script, root):
-    """没声明 # code= / # needs_files= 时：脚本里出现的、工作区里真实存在的 .py/.sh 文件，连同同目录的 .py（同目录 import）。"""
+_CODE_STATIC_EXT = ('.md', '.json', '.yaml', '.yml', '.toml', '.cfg', '.ini', '.txt', '.csv')
+_CODE_STATIC_SKIP_DIRS = frozenset({
+    'outputs', 'output', 'runs', 'results', 'logs', '_scratch', 'scratch',
+    'cache', 'checkpoints', 'ckpt', 'tmp', 'data', '__pycache__', '.git',
+})
+_CODE_STATIC_MAX_BYTES = 1024 * 1024
+_STDLIB_NAMES = getattr(sys, 'stdlib_module_names', frozenset({
+    'abc', 'argparse', 'ast', 'asyncio', 'base64', 'bisect', 'builtins', 'collections',
+    'concurrent', 'contextlib', 'copy', 'csv', 'ctypes', 'dataclasses', 'datetime',
+    'decimal', 'difflib', 'enum', 'errno', 'fcntl', 'fnmatch', 'functools', 'gc',
+    'glob', 'gzip', 'hashlib', 'heapq', 'http', 'importlib', 'inspect', 'io',
+    'itertools', 'json', 'logging', 'math', 'mmap', 'multiprocessing', 'numbers',
+    'operator', 'os', 'pathlib', 'pickle', 'platform', 'pprint', 'queue', 'random',
+    're', 'resource', 'shlex', 'shutil', 'signal', 'socket', 'sqlite3', 'ssl', 'stat',
+    'statistics', 'string', 'struct', 'subprocess', 'sys', 'tarfile', 'tempfile',
+    'textwrap', 'threading', 'time', 'traceback', 'types', 'typing', 'unicodedata',
+    'unittest', 'urllib', 'uuid', 'warnings', 'weakref', 'xml', 'zipfile', 'zlib',
+}))
+
+
+def _ast_eval_path(node, env, cur_file_abs):
+    """静态求值常见 Python 路径表达式（Path(__file__).resolve().parents[k] / 'sub'、os.path.join/dirname、列表拼接）。"""
+    import ast
+    if node is None:
+        return None
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if isinstance(node, ast.Name):
+        return env.get(node.id)
+    if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+        items = []
+        for el in node.elts:
+            v = _ast_eval_path(el, env, cur_file_abs)
+            if isinstance(v, str):
+                items.append(v)
+            elif isinstance(v, list):
+                items.extend(x for x in v if isinstance(x, str))
+        return items
+    if isinstance(node, ast.BinOp):
+        lv = _ast_eval_path(node.left, env, cur_file_abs)
+        rv = _ast_eval_path(node.right, env, cur_file_abs)
+        if isinstance(node.op, ast.Div):
+            if isinstance(lv, str) and isinstance(rv, str) and lv and rv:
+                return os.path.normpath(os.path.join(lv, rv))
+            return None
+        if isinstance(node.op, ast.Add):
+            if isinstance(lv, list) or isinstance(rv, list):
+                out = []
+                if isinstance(lv, list):
+                    out.extend(x for x in lv if isinstance(x, str))
+                if isinstance(rv, list):
+                    out.extend(x for x in rv if isinstance(x, str))
+                return out
+            if isinstance(lv, str) and isinstance(rv, str):
+                return lv + rv
+        return None
+    if isinstance(node, ast.Attribute):
+        bv = _ast_eval_path(node.value, env, cur_file_abs)
+        if isinstance(bv, str):
+            if node.attr == 'parent':
+                return os.path.dirname(bv)
+            if node.attr == 'parents':
+                return ('__parents__', bv)
+        return None
+    if isinstance(node, ast.Subscript):
+        bv = _ast_eval_path(node.value, env, cur_file_abs)
+        if isinstance(bv, tuple) and len(bv) == 2 and bv[0] == '__parents__':
+            sl = node.slice
+            if isinstance(sl, ast.Constant) and isinstance(sl.value, int) and 0 <= sl.value <= 16:
+                cur = bv[1]
+                for _ in range(sl.value + 1):
+                    cur = os.path.dirname(cur)
+                return cur
+        return None
+    if isinstance(node, ast.Call):
+        fn = node.func
+        fname = ''
+        if isinstance(fn, ast.Name):
+            fname = fn.id
+        elif isinstance(fn, ast.Attribute):
+            fname = fn.attr
+            if fname == 'resolve' and not node.args:
+                bv = _ast_eval_path(fn.value, env, cur_file_abs)
+                return os.path.abspath(bv) if isinstance(bv, str) else None
+            if fname in ('dirname', 'abspath', 'realpath', 'normpath') and len(node.args) == 1:
+                av = _ast_eval_path(node.args[0], env, cur_file_abs)
+                if not isinstance(av, str):
+                    return None
+                if fname == 'dirname':
+                    return os.path.dirname(av)
+                if fname == 'abspath':
+                    return os.path.abspath(av)
+                if fname == 'realpath':
+                    return os.path.realpath(av)
+                return os.path.normpath(av)
+            if fname == 'join' and node.args:
+                vals = [_ast_eval_path(a, env, cur_file_abs) for a in node.args]
+                if vals and all(isinstance(x, str) and x for x in vals):
+                    return os.path.normpath(os.path.join(*vals))
+                return None
+        if fname in ('Path', 'PosixPath', 'PurePath', 'PurePosixPath', 'str') and len(node.args) == 1:
+            av = _ast_eval_path(node.args[0], env, cur_file_abs)
+            if isinstance(av, str) and av:
+                return os.path.normpath(av) if fname != 'str' else av
+        if fname == 'dirname' and len(node.args) == 1:
+            av = _ast_eval_path(node.args[0], env, cur_file_abs)
+            return os.path.dirname(av) if isinstance(av, str) else None
+        if fname == 'join' and node.args:
+            vals = [_ast_eval_path(a, env, cur_file_abs) for a in node.args]
+            if vals and all(isinstance(x, str) and x for x in vals):
+                return os.path.normpath(os.path.join(*vals))
+    return None
+
+
+def _is_sys_path_call(node):
+    import ast
+    if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+        return None
+    if node.func.attr not in ('insert', 'append', 'extend'):
+        return None
+    v = node.func.value
+    if isinstance(v, ast.Attribute) and v.attr == 'path' and isinstance(v.value, ast.Name) and v.value.id == 'sys':
+        return node.func.attr
+    return None
+
+
+def _in_root_rel(path_abs, root_abs):
+    try:
+        ap = os.path.abspath(path_abs)
+        if ap == root_abs:
+            return ''
+        if not ap.startswith(root_abs + os.sep):
+            return None
+        return _norm_code_rel(os.path.relpath(ap, root_abs))
+    except ValueError:
+        return None
+
+
+def _inspect_py_ast(file_abs, root_abs):
+    """解析单个 .py 的 sys.path 兄弟目录、静态文本/协议文件引用及全部 import 语句。"""
+    import ast
+    try:
+        with open(file_abs, encoding='utf-8', errors='replace') as fh:
+            tree = ast.parse(fh.read(), filename=file_abs)
+    except (OSError, SyntaxError, ValueError):
+        return dict(sys_dirs=[], broken_sys_dirs=[], extra_files=[], imports=[])
+
+    env = {'__file__': file_abs}
+    sys_raw = []
+
+    def _collect_stmts(stmts):
+        for st in stmts:
+            if isinstance(st, ast.Assign):
+                val = _ast_eval_path(st.value, env, file_abs)
+                if val is not None:
+                    for tgt in st.targets:
+                        if isinstance(tgt, ast.Name):
+                            env[tgt.id] = val
+            elif isinstance(st, ast.AnnAssign) and isinstance(st.target, ast.Name) and st.value is not None:
+                val = _ast_eval_path(st.value, env, file_abs)
+                if val is not None:
+                    env[st.target.id] = val
+            elif isinstance(st, ast.Expr):
+                op = _is_sys_path_call(st.value)
+                if op:
+                    arg = st.value.args[1] if (op == 'insert' and len(st.value.args) >= 2) else (st.value.args[0] if st.value.args else None)
+                    val = _ast_eval_path(arg, env, file_abs)
+                    if isinstance(val, str):
+                        sys_raw.append(val)
+                    elif isinstance(val, list):
+                        sys_raw.extend(x for x in val if isinstance(x, str))
+            elif isinstance(st, ast.For) and isinstance(st.target, ast.Name):
+                loop_var = st.target.id
+                uses_sys = False
+                for sub in ast.walk(st):
+                    op = _is_sys_path_call(sub)
+                    if op:
+                        arg = sub.args[1] if (op == 'insert' and len(sub.args) >= 2) else (sub.args[0] if sub.args else None)
+                        if isinstance(arg, ast.Name) and arg.id == loop_var:
+                            uses_sys = True
+                            break
+                        if isinstance(arg, ast.Call) and isinstance(arg.func, ast.Name) and arg.func.id == 'str' and len(arg.args) == 1 and isinstance(arg.args[0], ast.Name) and arg.args[0].id == loop_var:
+                            uses_sys = True
+                            break
+                if uses_sys:
+                    val = _ast_eval_path(st.iter, env, file_abs)
+                    if isinstance(val, list):
+                        sys_raw.extend(x for x in val if isinstance(x, str))
+            elif isinstance(st, ast.If):
+                _collect_stmts(st.body)
+                _collect_stmts(st.orelse)
+
+    _collect_stmts(tree.body)
+
+    sys_dirs, broken_sys_dirs = [], []
+    for sp in sys_raw:
+        if not sp or not os.path.isabs(sp):
+            continue
+        rel = _in_root_rel(sp, root_abs)
+        if rel is None:
+            continue
+        ap = os.path.abspath(sp)
+        if os.path.isdir(ap):
+            if ap not in sys_dirs:
+                sys_dirs.append(ap)
+        elif rel and not CODE_DENY.search(rel):
+            if rel not in broken_sys_dirs:
+                broken_sys_dirs.append(rel)
+
+    extra_files = []
+    imports = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for al in node.names:
+                if al.name:
+                    imports.append((0, al.name, ()))
+        elif isinstance(node, ast.ImportFrom):
+            imports.append((int(node.level or 0), node.module or '', tuple(al.name for al in node.names if al.name and al.name != '*')))
+        elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
+            val = _ast_eval_path(node, env, file_abs)
+            if isinstance(val, str) and os.path.isabs(val) and os.path.isfile(val):
+                rel = _in_root_rel(val, root_abs)
+                if (rel and not rel.startswith('tools/') and not CODE_DENY.search(rel)
+                        and rel.lower().endswith(_CODE_STATIC_EXT)
+                        and not (set(rel.lower().split('/')[:-1]) & _CODE_STATIC_SKIP_DIRS)):
+                    try:
+                        if os.path.getsize(val) <= _CODE_STATIC_MAX_BYTES and rel not in extra_files:
+                            extra_files.append(rel)
+                    except OSError:
+                        pass
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == 'join':
+            val = _ast_eval_path(node, env, file_abs)
+            if isinstance(val, str) and os.path.isabs(val) and os.path.isfile(val):
+                rel = _in_root_rel(val, root_abs)
+                if (rel and not rel.startswith('tools/') and not CODE_DENY.search(rel)
+                        and rel.lower().endswith(_CODE_STATIC_EXT)
+                        and not (set(rel.lower().split('/')[:-1]) & _CODE_STATIC_SKIP_DIRS)):
+                    try:
+                        if os.path.getsize(val) <= _CODE_STATIC_MAX_BYTES and rel not in extra_files:
+                            extra_files.append(rel)
+                    except OSError:
+                        pass
+
+    return dict(sys_dirs=sys_dirs, broken_sys_dirs=broken_sys_dirs, extra_files=extra_files, imports=imports)
+
+
+def _resolve_mod_in_dirs(mod_name, names, search_dirs, root_abs):
+    """按 search_dirs 解析模块路径，返回 (resolved_rels, in_tools_bool)。"""
+    parts = [p for p in str(mod_name or '').split('.') if p]
+    if not parts and not names:
+        return [], False
+    found, in_tools = [], False
+    cands = []
+    if parts:
+        cands.append(parts)
+        for nm in names or ():
+            cands.append(parts + [nm])
+    else:
+        for nm in names or ():
+            cands.append([nm])
+
+    for sd in search_dirs:
+        hit_here = False
+        for cp in cands:
+            py_p = os.path.join(sd, *cp[:-1], cp[-1] + '.py')
+            pkg_p = os.path.join(sd, *cp, '__init__.py')
+            for target in (py_p, pkg_p):
+                if os.path.isfile(target):
+                    rel = _in_root_rel(target, root_abs)
+                    if not rel or CODE_DENY.search(rel):
+                        continue
+                    if rel.startswith('tools/'):
+                        in_tools = True
+                        hit_here = True
+                        continue
+                    if rel not in found:
+                        found.append(rel)
+                    # 若命中包内模块，顺带收集各级 __init__.py
+                    cur_d = os.path.dirname(target)
+                    while cur_d.startswith(sd) and len(cur_d) >= len(sd):
+                        init_f = os.path.join(cur_d, '__init__.py')
+                        if os.path.isfile(init_f):
+                            irel = _in_root_rel(init_f, root_abs)
+                            if irel and not irel.startswith('tools/') and not CODE_DENY.search(irel) and irel not in found:
+                                found.append(irel)
+                        if cur_d == sd:
+                            break
+                        cur_d = os.path.dirname(cur_d)
+                    hit_here = True
+        if hit_here and (found or in_tools):
+            break
+    return found, in_tools
+
+
+def _index_local_modules(seed_rels, root_abs, max_files=2000):
+    """扫描入口所属 topic 子树里的 .py 模块名 -> 相对路径（用于识别解析不了的本地 import，绝不误报第三方包）。"""
+    scan_roots = set()
+    for rel in seed_rels:
+        parts = rel.split('/')
+        if len(parts) >= 2 and parts[0] in ('topics', 'projects', 'experiments'):
+            scan_roots.add(os.path.join(root_abs, parts[0], parts[1]))
+        elif len(parts) >= 2:
+            scan_roots.add(os.path.join(root_abs, parts[0]))
+        else:
+            scan_roots.add(root_abs)
+    mod_map = {}
+    scanned = 0
+    for sr in sorted(scan_roots):
+        if not os.path.isdir(sr):
+            continue
+        for d, ds, fs in os.walk(sr):
+            rel_d = _in_root_rel(d, root_abs) or ''
+            ds[:] = sorted(
+                x for x in ds
+                if x.lower() not in _CODE_STATIC_SKIP_DIRS
+                and not CODE_DENY.search((rel_d + '/' + x + '/').lstrip('/'))
+            )
+            for f in sorted(fs):
+                if not f.endswith('.py'):
+                    continue
+                scanned += 1
+                if scanned > max_files:
+                    return mod_map
+                rf = _in_root_rel(os.path.join(d, f), root_abs)
+                if not rf or rf.startswith('tools/') or CODE_DENY.search(rf):
+                    continue
+                if f == '__init__.py':
+                    mname = os.path.basename(d)
+                else:
+                    mname = f[:-3]
+                if mname and mname not in mod_map:
+                    mod_map[mname] = rf
+    return mod_map
+
+
+def _path_covered_by(rel, declared_code):
+    r = _norm_code_rel(rel)
+    if not r:
+        return True
+    for raw in declared_code or ():
+        c = _norm_code_rel(raw)
+        if not c:
+            continue
+        if r == c or r.startswith(c + '/'):
+            return True
+    return False
+
+
+def analyze_code_imports(script, root, declared_code=None, max_files=256):
+    """SF-20261203-2036-bae3：用 AST 递归解析入口及同目录模块的 import 与 sys.path 兄弟目录模块（含静态协议/配置小文件）；
+    返回 dict(paths=[...], unresolved=[dict(src, module, candidate, hint), ...])。"""
+    root_abs = os.path.abspath(root or os.getcwd())
     out = set()
-    for tok in re.findall(r'[\w./-]+\.(?:py|sh)\b', script):
+    queue = []
+    seen_py = set()
+    seed_rels = []
+
+    def _enqueue_py(rel):
+        nr = _norm_code_rel(rel)
+        if not nr or nr.startswith('tools/') or CODE_DENY.search(nr):
+            return
+        fp = os.path.join(root_abs, nr)
+        if not os.path.isfile(fp):
+            return
+        out.add(nr)
+        if nr.endswith('.py') and nr not in seen_py and len(seen_py) < max_files:
+            seen_py.add(nr)
+            queue.append(nr)
+
+    for tok in re.findall(r'[\w./-]+\.(?:py|sh)\b', script or ''):
         tok = tok.lstrip('./')
-        p = os.path.join(root, tok)
+        p = os.path.join(root_abs, tok)
         if tok and not tok.startswith(('tools/', '/')) and os.path.isfile(p):     # tools/ 由节点同步脚本管，不自动带
-            d = os.path.dirname(tok)
-            out.add(tok)
-            out.update(os.path.join(d, f) for f in os.listdir(os.path.dirname(p)) if f.endswith('.py'))
-    return sorted(out)
+            nr = _norm_code_rel(tok)
+            if not nr or CODE_DENY.search(nr):
+                continue
+            seed_rels.append(nr)
+            out.add(nr)
+            if nr.endswith('.py'):
+                _enqueue_py(nr)
+            d = os.path.dirname(nr)
+            try:
+                for f in sorted(os.listdir(os.path.dirname(p))):
+                    if f.endswith('.py'):
+                        _enqueue_py(os.path.join(d, f) if d else f)
+            except OSError:
+                pass
+
+    if declared_code:
+        for raw in declared_code:
+            nr = _norm_code_rel(raw)
+            if not nr or nr.startswith('tools/') or CODE_DENY.search(nr):
+                continue
+            fp = os.path.join(root_abs, nr)
+            if os.path.isfile(fp) and nr.endswith('.py'):
+                seed_rels.append(nr)
+                _enqueue_py(nr)
+            elif os.path.isdir(fp):
+                for f in sorted(os.listdir(fp)):
+                    if f.endswith('.py'):
+                        seed_rels.append(nr + '/' + f)
+                        _enqueue_py(nr + '/' + f)
+
+    unresolved_raw = []
+    broken_sys = []
+    resolved_edges = []  # (src_rel, mod_name, target_rel)
+    qi = 0
+    while qi < len(queue):
+        cur_rel = queue[qi]
+        qi += 1
+        cur_abs = os.path.join(root_abs, cur_rel)
+        cur_dir = os.path.dirname(cur_abs)
+        info = _inspect_py_ast(cur_abs, root_abs)
+        for bd in info['broken_sys_dirs']:
+            broken_sys.append((cur_rel, bd))
+        for ef in info['extra_files']:
+            out.add(ef)
+            resolved_edges.append((cur_rel, os.path.basename(ef), ef))
+        search_dirs = [cur_dir] + [d for d in info['sys_dirs'] if d != cur_dir]
+        if root_abs not in search_dirs:
+            search_dirs.append(root_abs)
+        for level, mod, names in info['imports']:
+            if level > 0:
+                base = cur_dir
+                for _ in range(level - 1):
+                    base = os.path.dirname(base)
+                if _in_root_rel(base, root_abs) is None:
+                    unresolved_raw.append((cur_rel, '.' * level + mod, 'relative'))
+                    continue
+                rels, in_tools = _resolve_mod_in_dirs(mod, names, [base], root_abs)
+                if rels:
+                    for r in rels:
+                        _enqueue_py(r)
+                        resolved_edges.append((cur_rel, '.' * level + (mod or (names[0] if names else '')), r))
+                elif not in_tools:
+                    unresolved_raw.append((cur_rel, '.' * level + (mod or (names[0] if names else '')), 'relative'))
+            else:
+                top = (mod or '').split('.')[0]
+                if not top or top in _STDLIB_NAMES:
+                    continue
+                rels, in_tools = _resolve_mod_in_dirs(mod, names, search_dirs, root_abs)
+                if rels:
+                    for r in rels:
+                        _enqueue_py(r)
+                        resolved_edges.append((cur_rel, mod, r))
+                elif not in_tools:
+                    unresolved_raw.append((cur_rel, mod, 'abs'))
+
+    warnings = []
+    seen_warn = set()
+    # 1) 显式 # code= 漏了 AST 解析出的本地依赖模块/协议文件
+    if declared_code:
+        for src_rel, mod_name, tgt_rel in resolved_edges:
+            if not _path_covered_by(tgt_rel, declared_code):
+                key = ('missing_in_code', tgt_rel)
+                if key not in seen_warn:
+                    seen_warn.add(key)
+                    warnings.append(dict(
+                        src=src_rel, module=mod_name, candidate=tgt_rel,
+                        hint=f"LINT_CODE_IMPORT_UNRESOLVED: {src_rel} 引用了本地文件 {tgt_rel}（{mod_name}），但未包含在 # code= 中，请补 # code={tgt_rel}",
+                    ))
+
+    # 2) sys.path.insert 指向工作区内不存在的目录（多半路径拼写错误）
+    for src_rel, bd in broken_sys:
+        key = ('broken_sys', bd)
+        if key not in seen_warn:
+            seen_warn.add(key)
+            warnings.append(dict(
+                src=src_rel, module=bd, candidate=bd,
+                hint=f"LINT_CODE_IMPORT_UNRESOLVED: {src_rel} 的 sys.path 指向工作区内不存在的目录 {bd}，请核对路径或补 # code=",
+            ))
+
+    # 3) 相对导入解析失败，或未解析的绝对导入命中本地 topic 目录中的工作区模块（不误报第三方 pip 包）
+    local_mod_index = None
+    for src_rel, mod_name, kind in unresolved_raw:
+        if kind == 'relative':
+            key = ('rel', src_rel, mod_name)
+            if key not in seen_warn:
+                seen_warn.add(key)
+                warnings.append(dict(
+                    src=src_rel, module=mod_name, candidate='',
+                    hint=f"LINT_CODE_IMPORT_UNRESOLVED: {src_rel} 的相对导入 '{mod_name}' 在工作区无法解析，跨机可能报 IMPORT_ERR，请核对或补 # code=",
+                ))
+            continue
+        if local_mod_index is None:
+            local_mod_index = _index_local_modules(seed_rels or list(out), root_abs)
+        top = mod_name.split('.')[0]
+        cand = local_mod_index.get(top)
+        if cand and cand not in out and not (declared_code and _path_covered_by(cand, declared_code)):
+            key = ('local_cand', top, cand)
+            if key not in seen_warn:
+                seen_warn.add(key)
+                warnings.append(dict(
+                    src=src_rel, module=mod_name, candidate=cand,
+                    hint=f"LINT_CODE_IMPORT_UNRESOLVED: {src_rel} 导入 '{mod_name}' 未能经静态 sys.path 自动打包（工作区发现 {cand}），请补 # code={cand}",
+                ))
+
+    return dict(paths=sorted(out), unresolved=warnings)
+
+
+def auto_code(script, root):
+    """没声明 # code= / # needs_files= 时：AST 递归解析入口及同目录 .py 的 import、sys.path 兄弟目录模块与静态协议/配置小文件。"""
+    return analyze_code_imports(script, root)['paths']
+
+
+def check_code_imports(specs, root=None):
+    """提交/plan 校验前检查每个作业是否有未能自动解析或漏在 # code= 外的本地 import，返回结构化警告列表。"""
+    from schema import header
+    root_abs = os.path.abspath(root or os.environ.get('XK_CODE_ROOT') or os.getcwd())
+    warns = []
+    for sp in specs:
+        name = sp.get('name') or '?'
+        script = sp.get('script') or ''
+        h = header(script)
+        h.update({k: v for k, v in (sp.get('header') or {}).items() if v is not None})
+        decl = h.get('code') or h.get('needs_files') or None
+        if isinstance(decl, str):
+            decl = [x.strip() for x in decl.split(',') if x.strip()]
+        res = analyze_code_imports(script, root_abs, declared_code=decl)
+        for u in res['unresolved']:
+            warns.append(dict(u, job=name, hint=f"{name}: {u['hint']}"))
+    return warns
 
 
 def _uses_perf_kit(script, paths, root):
@@ -1011,6 +1522,8 @@ def main(argv=None):
         prov_actor = stamp_provenance(specs, explicit_issuer=getattr(a, 'issuer', None))
         pin_check(specs)
         perf_check(specs, {g: getattr(a, g, None) for g in GATE_FLAGS})
+        for cw in check_code_imports(specs)[:8]:
+            sys.stderr.write('[xctl code-lint] ' + cw['hint'] + '\n')
         res = post('/v1/submit', dict(tasks=ship_code(specs)), actor or prov_actor)
         if getattr(a, 'watch_eta', None) and res.get('accepted'):
             _auto_watch_eta(specs, a.watch_eta, getattr(a, 'on_timeout', None))
@@ -1030,10 +1543,15 @@ def main(argv=None):
         pin_check(specs)
         gate = perf_check(specs, {k: raw.get(k) for k in GATE_FLAGS}, dry=act == 'validate')
         eta_warn = check_plan_eta_scale(specs, raw)
+        code_warn = check_code_imports(specs)
         if act == 'validate':
             out_v = dict(ok=True, action='validate', jobs=[sp['name'] for sp in specs], perf_gate=gate)
             if eta_warn:
                 out_v['eta_scale_warnings'] = eta_warn
+            if code_warn:
+                out_v['code_import_warnings'] = code_warn
+                for cw in code_warn[:8]:
+                    sys.stderr.write('[xctl code-lint] ' + cw['hint'] + '\n')
             return print(json.dumps(out_v, ensure_ascii=False))
         if eta_warn:
             emitted = 0
@@ -1044,6 +1562,8 @@ def main(argv=None):
                 emitted += 1
                 if emitted >= 5:
                     break
+        for cw in code_warn[:8]:
+            sys.stderr.write('[xctl code-lint] ' + cw['hint'] + '\n')
         res = post('/v1/submit', dict(tasks=ship_code(specs)), actor or prov_actor)
         w_eta = getattr(a, 'watch_eta', None) or raw.get('watch_eta')
         if w_eta and res.get('accepted'):

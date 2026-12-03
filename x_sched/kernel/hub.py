@@ -538,7 +538,7 @@ class Hub(PortableHub):
             aliased_aids = set((t.hdr or {}).get('path_aliases', {}).values())
             unaliased_needs = [a for a in t.artifacts_in if a not in aliased_aids and not a.startswith(('env:', 'code:', 'work:', 'work-static:'))]
             if (unaliased_needs
-                    and not re.search(r'\b(XK_STAGE_|XK_STAGE_PATHS|XP_DATA)\b', sc)
+                    and not re.search(r'\b(?:XK_STAGE_[A-Za-z0-9_]*|XK_STAGE_PATHS|XP_DATA)\b', sc)
                     and (not re.search(r'\.py\b', sc) or re.search(r'(/storage/|/data/|/mnt/)', sc))):
                 tw.append(
                     f"LINT_NEEDS_STAGE_ENV: declared # needs={','.join(unaliased_needs)} without referencing XK_STAGE_<ID>/XK_STAGE_PATHS/XP_DATA"
@@ -1630,13 +1630,15 @@ class Hub(PortableHub):
     def family_breaker(self, t, a, now):
         if not t or not t.family or t.family in self.fam_hold:
             return
-        imp = (a.reason or '').startswith('IMPORT_ERR')
+        raw_reason = a.reason or ''
+        imp = raw_reason.startswith('IMPORT_ERR')
+        cmf = raw_reason.startswith('CODE_MISSING_FILE')
         dur = (a.finished_ts or now) - a.started_ts if a.started_ts else 1e9
-        quick = (not imp and 'HOST_OOM' not in (a.reason or '')
+        quick = (not imp and not cmf and 'HOST_OOM' not in raw_reason
                  and 0 <= dur < float(self.cfg.get('quick_fail_s', 120)))
-        reason = (a.reason or '')[:120] if imp else re.sub(r'\d+', '#', a.reason or '')[:80]
+        reason = raw_reason[:160] if (imp or cmf) else re.sub(r'\d+', '#', raw_reason)[:80]
         k = (t.family, reason)
-        if imp:
+        if imp or cmf:
             win, need = 86400, int(self.cfg.get('import_breaker_n', 2))
         elif quick:
             win, need = 3600, min(int(self.cfg.get('breaker_n', 20)), int(self.cfg.get('quick_breaker_n', 3)))
@@ -1646,25 +1648,35 @@ class Hub(PortableHub):
         self.fam_fail[k] = ts
         if len(ts) < need:
             return
-        kind_kw = {'kind': 'import'} if imp else ({'kind': 'quick'} if quick else {})
+        kind_kw = {'kind': 'import'} if imp else ({'kind': 'code_missing'} if cmf else ({'kind': 'quick'} if quick else {}))
         self.fam_hold[t.family] = dict(since=now, reason=reason, n=len(ts), line=t.line, card=t.hdr.get('card', ''), example=a.id,
                                        **kind_kw)
         self.save_hold()
         self.log('FAMILY_BREAKER', family=t.family, reason=reason, n=len(ts), line=t.line, card=t.hdr.get('card', ''),
                  kind=kind_kw.get('kind', 'repeat'))
-        if imp:
-            self.alert(f"作业族 {t.family}（{t.line}，卡 {t.hdr.get('card', '') or '?'}）连续 {len(ts)} 次缺模块失败：{reason.split(': ', 1)[-1]}（例 {a.id}）。"
-                       f"多半是 # code= 代码快照漏了目录或 env 缺包，重试不会好；整族已暂停。修好后 xpool.py family resume {t.family}", 'all')
+        if cmf:
+            detail = reason.split(': ', 1)[-1]
+            missing_rel = detail.split(' | ', 1)[0].strip()
+            self.alert(f"作业族 {t.family}（{t.line}，卡 {t.hdr.get('card', '') or '?'}）连续 {len(ts)} 次失败（例 {a.id}）："
+                       f"代码快照缺文件 {missing_rel}，请补 # code={missing_rel}（非 NAS IO 故障，重试/迁移不会好）；"
+                       f"整族已暂停。修好后 xctl family resume {t.family}", 'all')
+        elif imp:
+            detail = reason.split(': ', 1)[-1]
+            m_mod = re.search(r"No module named ['\"]([^'\"]+)['\"]", detail)
+            mod_hint = f"模块 {m_mod.group(1)}" if m_mod else detail
+            self.alert(f"作业族 {t.family}（{t.line}，卡 {t.hdr.get('card', '') or '?'}）连续 {len(ts)} 次缺模块失败：{detail}（例 {a.id}）。"
+                       f"代码快照缺文件/{mod_hint}，请补 # code=（或核对 # env=；非 NAS IO 故障，重试/迁移不会好）；"
+                       f"整族已暂停。修好后 xpool.py family resume {t.family}", 'all')
         elif quick:
             self.alert(f"作业族 {t.family}（{t.line}，卡 {t.hdr.get('card', '') or '?'}）连续 {len(ts)} 次秒退（<120s，原因 {reason}，例 {a.id}），"
                        f"整族已自动熔断止血。请核查 CLI 参数/路径/环境后执行 xctl family resume {t.family}", 'all')
 
     def family_autoresume(self, t, a, now):
         """11-21 用户批准：熔断期间同族有作业成功（rc=0，结束时间晚于熔断时刻）= 失败是暂时的，自动解除。
-        不自动解：缺模块熔断（kind=import，旧快照上的成功不代表修好了）、手动 hold（reason=manual）。
+        不自动解：缺模块/缺文件熔断（kind=import/code_missing，旧快照上的成功不代表修好了）、手动 hold（reason=manual）。
         防抖：同族 24 h 内自动解除满 2 次就不再自动解（再熔断说明不是暂时性的，留给卡主 xctl family resume）。"""
         h = self.fam_hold.get(t.family) if t and t.family else None
-        if not h or h.get('kind') in ('import', 'perf') or h.get('reason') == 'manual' or now <= h.get('since', now):
+        if not h or h.get('kind') in ('import', 'code_missing', 'perf') or h.get('reason') == 'manual' or now <= h.get('since', now):
             return
         hist = [x for x in self.fam_auto.get(t.family, []) if now - x < 86400]
         if len(hist) >= 2:
