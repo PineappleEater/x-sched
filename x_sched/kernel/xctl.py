@@ -277,7 +277,7 @@ def ship_code(specs, root=None):
 
 GATE_FLAGS = ('kind', 'kind_exempt', 'packed', 'pack_rng', 'pack_exempt', 'ckpts', 'parent_ckpts', 'ckpt_exempt', 'workers',
               'concurrency', 'concurrency_exempt', 'perf_receipt', 'perf_exempt', 'perf_probe', 'vram_exempt', 'probe_exempt',
-              'perf_lint_exempt')       # 与 perf_gate.GATE_KEYS 一致（测试核对）
+              'perf_lint_exempt', 'stream_predictions')       # 与 perf_gate.GATE_KEYS 一致（测试核对）
 
 
 def _gate_mod(name):
@@ -825,26 +825,37 @@ def _auto_watch_eta(specs, eta, on_timeout=None):
     return None
 
 
-def check_plan_eta_scale(specs, raw=None):
-    """SF-20261203-0202-bd7b / SF-20261203-0624-b403: detect under-scaled est_h vs manifest clips / packed / epochs."""
+def check_plan_eta_scale(specs, raw=None, root=None):
+    """SF-20261203-0202-bd7b / SF-20261203-0624-b403 / SF-20261203-1420-af31:
+    detect under-scaled est_h vs manifest clips / packed / epochs AND >2x discrepancy vs perf_receipt step_s."""
     raw = raw if isinstance(raw, dict) else {}
     raw_jobs = {j.get('name'): j for j in (raw.get('jobs') or []) if isinstance(j, dict) and j.get('name')}
+    root = root or os.environ.get('XK_CODE_ROOT') or os.getcwd()
+    try:
+        pg = _gate_mod('perf_gate')
+    except Exception:  # noqa: BLE001
+        pg = None
     warnings = []
     _CLIP_RE = re.compile(r'(?:clips|n_clips|samples|n_samples)\s*[:=]\s*(\d+)', re.I)
     for sp in specs:
         name = sp.get('name') or ''
         hdr = sp.get('header') or {}
         rj = raw_jobs.get(name) or {}
+        script = sp.get('script') or ''
+        d = pg.job_directives(script, {k: raw.get(k) for k in GATE_FLAGS}) if pg else {}
         est_h = float(hdr.get('est_h') or (float(hdr.get('est_s') or 0) / 3600.0) or rj.get('est_h') or 0.0)
         if est_h <= 0:
             continue
-        cur_clips = rj.get('manifest_clips') or raw.get('manifest_clips') or hdr.get('manifest_clips')
+        cur_clips = rj.get('manifest_clips') or raw.get('manifest_clips') or hdr.get('manifest_clips') or rj.get('clips') or hdr.get('clips')
         base_clips = rj.get('receipt_clips') or raw.get('receipt_clips') or hdr.get('receipt_clips')
-        # If perf_receipt file exists and base_clips not explicitly given, extract clips=<N> from receipt text
-        rec_p = hdr.get('perf_receipt') or rj.get('perf_receipt') or raw.get('perf_receipt')
-        if base_clips is None and rec_p:
+        rec_p = hdr.get('perf_receipt') or d.get('perf_receipt') or rj.get('perf_receipt') or raw.get('perf_receipt')
+        if rec_p:
+            rec_p = str(rec_p).split()[0]
+        rec_abs = (rec_p if os.path.isabs(rec_p) else os.path.join(root, rec_p)) if rec_p else ''
+        if base_clips is None and rec_abs:
             try:
-                txt = open(os.path.expanduser(str(rec_p)), encoding='utf-8', errors='ignore').read(8192)
+                with open(os.path.expanduser(rec_abs), encoding='utf-8', errors='ignore') as _rf:
+                    txt = _rf.read(8192)
                 m = _CLIP_RE.search(txt)
                 if m:
                     base_clips = int(m.group(1))
@@ -852,9 +863,10 @@ def check_plan_eta_scale(specs, raw=None):
                 pass
         ratios = []
         factor = 1.0
+        job_packed = pg.extract_job_packed(script, h=hdr, raw_job=rj, d=d) if pg else (rj.get('packed') or hdr.get('packed'))
         for label, cv, bv in (
             ('clips', cur_clips, base_clips),
-            ('packed', rj.get('packed') or hdr.get('packed'), rj.get('base_packed') or raw.get('base_packed')),
+            ('packed', job_packed, rj.get('base_packed') or raw.get('base_packed')),
             ('epochs', rj.get('epochs') or hdr.get('epochs'), rj.get('base_epochs') or raw.get('base_epochs')),
         ):
             try:
@@ -871,6 +883,20 @@ def check_plan_eta_scale(specs, raw=None):
                 scale_factor=round(factor, 2), basis=' × '.join(ratios),
                 hint=f'{name}: est_h={est_h:g}h 未按 {" × ".join(ratios)} 放大，建议调至 {rec_h}h（或先跑 compute_eta.py --family {name} 折算）',
             ))
+        if pg and rec_p and not pg.is_probe(name, d):
+            eta_mm = pg.receipt_eta_mismatch(
+                name,
+                est_h,
+                rec_p,
+                root,
+                packed=job_packed,
+                steps=pg.extract_job_steps(script, h=hdr, raw_job=rj),
+                epochs=rj.get('epochs') or hdr.get('epochs') or raw.get('epochs'),
+                clips=cur_clips,
+                base_packed=rj.get('base_packed') or raw.get('base_packed'),
+            )
+            if eta_mm:
+                warnings.append(eta_mm)
     return warnings
 
 
@@ -1010,8 +1036,14 @@ def main(argv=None):
                 out_v['eta_scale_warnings'] = eta_warn
             return print(json.dumps(out_v, ensure_ascii=False))
         if eta_warn:
-            for ew in eta_warn[:5]:
+            emitted = 0
+            for ew in eta_warn:
+                if gate != 'off' and ew.get('kind') == 'receipt_eta_mismatch':
+                    continue
                 sys.stderr.write('[xctl plan eta-scale] ' + ew['hint'] + '\n')
+                emitted += 1
+                if emitted >= 5:
+                    break
         res = post('/v1/submit', dict(tasks=ship_code(specs)), actor or prov_actor)
         w_eta = getattr(a, 'watch_eta', None) or raw.get('watch_eta')
         if w_eta and res.get('accepted'):

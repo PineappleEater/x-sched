@@ -236,6 +236,276 @@ def receipt_vram_peak(path, root):
     return _vram_peak_gib(raw) if raw and not PLACEHOLDER.search(raw) else None
 
 
+_UNIT_ALIASES = {
+    'step': 'step', 'steps': 'step', 'it': 'step', 'iter': 'step', 'iters': 'step', '步': 'step',
+    'clip': 'clip', 'clips': 'clip', 'sample': 'clip', 'samples': 'clip', 'item': 'clip', 'items': 'clip',
+    'video': 'clip', 'videos': 'clip', 'q': 'clip', '题': 'clip', '段': 'clip', '样本': 'clip',
+    'epoch': 'epoch', 'epochs': 'epoch', '轮': 'epoch',
+    'run': 'run', 'runs': 'run',
+    'trial': 'trial', 'trials': 'trial',
+}
+_TIME_SEC = {
+    'ms': 1e-3, 'msec': 1e-3,
+    's': 1.0, 'sec': 1.0, 'secs': 1.0, 'second': 1.0, 'seconds': 1.0,
+    'm': 60.0, 'min': 60.0, 'mins': 60.0, 'minute': 60.0, 'minutes': 60.0,
+    'h': 3600.0, 'hr': 3600.0, 'hrs': 3600.0, 'hour': 3600.0, 'hours': 3600.0,
+}
+_RATE_RE = re.compile(
+    r'(\d+(?:\.\d+)?)\s*(steps?|its?|iters?|clips?|samples?|items?|epochs?|runs?|trials?)\s*/\s*'
+    r'(ms|msec|s|sec|secs|seconds?|min|mins|m|h|hr|hrs|hours?)\b',
+    re.I,
+)
+_DUR_PER_RE = re.compile(
+    r'(\d+(?:\.\d+)?)\s*(ms|msec|s|sec|secs|seconds?|min|mins|m|h|hr|hrs|hours?)\s*/\s*'
+    r'(?:(steps?|its?|iters?|clips?|samples?|items?|epochs?|runs?|trials?|videos?|q)\b|(步|轮|段|样本|题))',
+    re.I,
+)
+_PLAIN_DUR_RE = re.compile(
+    r'^\s*(\d+(?:\.\d+)?)\s*(?:(ms|msec|s|sec|secs|seconds?|min|mins|m|h|hr|hrs|hours?)\b)?'
+    r'(?=\s*(?:$|[@（(;,，]))',
+    re.I,
+)
+_REC_PACKED_RE = re.compile(
+    r'(?:(?<![A-Za-z0-9_])(?:packed|k)\s*[:=]\s*(\d+)\b|(\d+)\s*(?:模型单进程|臂单进程|模型融合|臂打包|个?独立\s*run))',
+    re.I,
+)
+_STEP_KEYS = ('steps', 'max_steps', 'total_steps', 'train_steps', 'num_steps', 'n_steps')
+_HDR_STEPS_RE = re.compile(r'^\s*#\s*(?:max_|total_|train_|num_|n_)?steps\s*=\s*(\d+)\b', re.M | re.I)
+_CLI_STEPS_RE = re.compile(
+    r'(?<![A-Za-z0-9_-])--(?:(?:max|total|train|num|n)[-_])?(?:steps|iters)(?:=|\s+)(\d+)\b',
+    re.I,
+)
+_WHY_STEPS_RE = re.compile(
+    r'(?<!\w)(\d{2,8})\s*(?:steps?\b|步)(?!\s*/\s*(?:epoch|epochs|s|sec|min|m|h|hr|轮)\b)',
+    re.I,
+)
+_WHY_STEPS_IGNORE_PREFIX = re.compile(
+    r'(?:every|eval|val|save|log|warmup|warm-up|ckpt|checkpoint|interval|per|每|前)\s*$',
+    re.I,
+)
+_WHY_PACKED_RE = re.compile(r'(?:(?<![A-Za-z0-9_])k\s*=\s*(\d+)\s*packed\b|(?<![A-Za-z0-9_])packed\s*[:=]\s*(\d+)\b)', re.I)
+
+
+def _as_pos_float(v):
+    try:
+        x = float(str(v).strip())
+        return x if math.isfinite(x) and x > 0 else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _parse_timing_line(raw, default_rate=False):
+    if not raw or PLACEHOLDER.search(raw):
+        return None
+    m_dur = _DUR_PER_RE.search(raw)
+    m_rate = _RATE_RE.search(raw)
+    pick = None
+    if m_dur and (not m_rate or m_dur.start() <= m_rate.start()):
+        val = float(m_dur.group(1))
+        t_sec = _TIME_SEC.get(m_dur.group(2).lower())
+        unit = _UNIT_ALIASES.get((m_dur.group(3) or m_dur.group(4) or '').lower())
+        if val > 0 and t_sec and unit:
+            pick = (val * t_sec, unit)
+    elif m_rate:
+        val = float(m_rate.group(1))
+        unit = _UNIT_ALIASES.get(m_rate.group(2).lower())
+        t_sec = _TIME_SEC.get(m_rate.group(3).lower())
+        if val > 0 and t_sec and unit:
+            pick = (t_sec / val, unit)
+    if pick is None:
+        m_plain = _PLAIN_DUR_RE.match(raw)
+        if m_plain:
+            val = float(m_plain.group(1))
+            u = (m_plain.group(2) or '').lower()
+            if val > 0:
+                if u:
+                    pick = (val * _TIME_SEC[u], 'step')
+                elif default_rate:
+                    pick = (1.0 / val, 'step')
+                else:
+                    pick = (val, 'step')
+    if pick is None:
+        return None
+    pk = None
+    m_pk = _REC_PACKED_RE.search(raw)
+    if m_pk:
+        g = m_pk.group(1) or m_pk.group(2)
+        if g and int(g) > 0:
+            pk = int(g)
+    return dict(sec_per_unit=pick[0], unit=pick[1], receipt_packed=pk, raw=raw)
+
+
+def parse_receipt_timing(text):
+    """解析性能收据里的实测步/样本/轮耗时及收据打包数 K（优先 step_s，缺省回退 n1_step_s）。"""
+    r = parse_receipt(text or '')
+    pk_top = as_int(r.get('packed'))
+    t = _parse_timing_line(r.get('step_s', ''), default_rate=False)
+    if t:
+        if t['receipt_packed'] is None and pk_top and pk_top > 0:
+            t['receipt_packed'] = pk_top
+        t['source'] = 'step_s'
+        return t
+    t = _parse_timing_line(r.get('n1_step_s', ''), default_rate=True)
+    if t:
+        if t['receipt_packed'] is None:
+            t['receipt_packed'] = pk_top if (pk_top and pk_top > 0) else 1
+        t['source'] = 'n1_step_s'
+        return t
+    return None
+
+
+def extract_job_steps(script, h=None, raw_job=None):
+    """提取作业计划总步数：显式字段 > 脚本头 # steps= > CLI --steps/--max-steps > why 文本。"""
+    for src in (raw_job, h):
+        if isinstance(src, dict):
+            for k in _STEP_KEYS:
+                v = as_int(src.get(k))
+                if v and v > 0:
+                    return v
+    if script:
+        m = _HDR_STEPS_RE.search(script)
+        if m and int(m.group(1)) > 0:
+            return int(m.group(1))
+        code_only = re.sub(r'(?m)^\s*#.*$', '', script)
+        m = _CLI_STEPS_RE.search(code_only)
+        if m and int(m.group(1)) > 0:
+            return int(m.group(1))
+    why = ((raw_job or {}).get('why') if isinstance(raw_job, dict) else None) or ((h or {}).get('why') if isinstance(h, dict) else None) or ''
+    if why:
+        for m in _WHY_STEPS_RE.finditer(str(why)):
+            prefix = str(why)[max(0, m.start() - 24):m.start()]
+            if _WHY_STEPS_IGNORE_PREFIX.search(prefix):
+                continue
+            v = int(m.group(1))
+            if v > 0:
+                return v
+    return None
+
+
+def extract_job_packed(script, h=None, raw_job=None, d=None):
+    """提取作业打包模型数 K：显式字段 > 闸门指令 # packed= > why 文本中的 K=N packed。"""
+    for src in (raw_job, h, d):
+        if isinstance(src, dict):
+            v = as_int(src.get('packed'))
+            if v and v > 0:
+                return v
+    if script:
+        dd = job_directives(script)
+        v = as_int(dd.get('packed'))
+        if v and v > 0:
+            return v
+    why = ((raw_job or {}).get('why') if isinstance(raw_job, dict) else None) or ((h or {}).get('why') if isinstance(h, dict) else None) or ''
+    if why:
+        m = _WHY_PACKED_RE.search(str(why))
+        if m:
+            g = m.group(1) or m.group(2)
+            if g and int(g) > 0:
+                return int(g)
+    return None
+
+
+def estimate_receipt_eta_h(rec_path, root, *, packed=None, steps=None, epochs=None, clips=None, base_packed=None):
+    """用收据 step_s × 总步数/片段/轮数（按 packed 折算）推算单作业预计小时数；信息不足返回 None。"""
+    if not rec_path:
+        return None
+    p = _resolve(str(rec_path), root) if root else os.path.expanduser(str(rec_path))
+    try:
+        with open(p, encoding='utf-8', errors='replace') as f:
+            timing = parse_receipt_timing(f.read(16384))
+    except OSError:
+        return None
+    if not timing:
+        return None
+    unit = timing['unit']
+    sec_u = float(timing['sec_per_unit'])
+    rec_pk = _as_pos_float(timing.get('receipt_packed')) or _as_pos_float(base_packed)
+    job_pk = _as_pos_float(packed)
+    pack_factor = 1.0
+    pack_note = ''
+    if job_pk and rec_pk and abs(job_pk - rec_pk) > 1e-6:
+        pack_factor = job_pk / rec_pk
+        pack_note = f' × packed {job_pk:g}/{rec_pk:g}'
+    if unit == 'step':
+        cnt = _as_pos_float(steps)
+        if not cnt:
+            return None
+        expected_h = (sec_u * pack_factor * cnt) / 3600.0
+        basis = f"收据 {timing['source']}={sec_u:g} s/step{pack_note} × {cnt:g} steps = {expected_h:.2f}h"
+    elif unit == 'clip':
+        cnt = _as_pos_float(clips)
+        if not cnt:
+            return None
+        expected_h = (sec_u * pack_factor * cnt) / 3600.0
+        basis = f"收据 {timing['source']}={sec_u:g} s/clip{pack_note} × {cnt:g} clips = {expected_h:.2f}h"
+    elif unit == 'epoch':
+        cnt = _as_pos_float(epochs)
+        if not cnt:
+            return None
+        expected_h = (sec_u * pack_factor * cnt) / 3600.0
+        basis = f"收据 {timing['source']}={sec_u:g} s/epoch{pack_note} × {cnt:g} epochs = {expected_h:.2f}h"
+    elif unit == 'run':
+        expected_h = (sec_u * pack_factor) / 3600.0
+        basis = f"收据 {timing['source']}={sec_u:g} s/run{pack_note} = {expected_h:.2f}h"
+    else:
+        return None
+    if expected_h <= 0:
+        return None
+    return dict(
+        expected_h=expected_h,
+        unit=unit,
+        sec_per_unit=sec_u,
+        receipt_packed=rec_pk,
+        job_packed=job_pk,
+        pack_factor=pack_factor,
+        source=timing['source'],
+        basis=basis,
+    )
+
+
+def receipt_eta_mismatch(name, est_h, rec_path, root, *, packed=None, steps=None, epochs=None, clips=None,
+                         base_packed=None, ratio_thresh=2.0, allow_run_both_sides=False):
+    """核对申报 est_h 与收据推算时长是否相差 > ratio_thresh（默认 2×）；一致或信息不足返回 None。"""
+    est_f = _as_pos_float(est_h)
+    if not est_f or not rec_path:
+        return None
+    est = estimate_receipt_eta_h(
+        rec_path, root, packed=packed, steps=steps, epochs=epochs, clips=clips, base_packed=base_packed,
+    )
+    if not est:
+        return None
+    expected_h = est['expected_h']
+    up_ratio = expected_h / est_f
+    dn_ratio = est_f / expected_h
+    if expected_h > est_f:
+        if expected_h < 0.10 or up_ratio <= ratio_thresh:
+            return None
+        direction = '低估'
+        ratio = up_ratio
+    else:
+        if est['unit'] == 'run' and not allow_run_both_sides:
+            return None
+        if est_f <= 0.25 or dn_ratio <= ratio_thresh:
+            return None
+        direction = '高估'
+        ratio = dn_ratio
+    return dict(
+        job=name,
+        kind='receipt_eta_mismatch',
+        direction=direction,
+        declared_est_h=round(est_f, 3),
+        receipt_est_h=round(expected_h, 3),
+        recommended_est_h=round(expected_h, 2),
+        ratio=round(ratio, 2),
+        scale_factor=round(expected_h / est_f, 2),
+        receipt=str(rec_path),
+        basis=est['basis'],
+        hint=(
+            f"{name} [ETA_RECEIPT_MISMATCH]：申报 est_h={est_f:g}h 与收据 {rec_path} 推算 {expected_h:.2f}h "
+            f"相差 {ratio:.1f}×（{direction}；{est['basis']}）；请核对并修正 est_h 或先跑 compute_eta.py"
+        ),
+    )
+
+
 def _vram_tier(gib):
     for t in VRAM_TIERS:
         if gib <= t + 1e-9:
@@ -778,6 +1048,22 @@ def check(specs, header_fn, root, extra=None, prior_gpu_h=0.0, tasks=None, now=N
             h=dict(h, kind=kind or d.get('kind') or h.get('kind')),
             batch_by_name=batch_by_name, tasks=tasks,
         )
+        # 2026-12-03（SF-20261203-1420-af31 / measured-estimates）：带 perf_receipt 且声明了 est_h 时，核对 step_s×总步数（按 packed 折算）
+        rec_p = (d.get('perf_receipt') or '').split()[0] if (d.get('perf_receipt') or '').strip() else ''
+        decl_h = _as_pos_float(h.get('est_h')) or ((_as_pos_float(h.get('est_s')) or 0.0) / 3600.0)
+        if rec_p and decl_h > 0 and not is_probe(sp.get('name', '?'), d):
+            eta_mm = receipt_eta_mismatch(
+                sp.get('name', '?'),
+                decl_h,
+                rec_p,
+                root,
+                packed=extract_job_packed(sp.get('script'), h=h, d=d),
+                steps=extract_job_steps(sp.get('script'), h=h),
+                epochs=h.get('epochs'),
+                clips=h.get('manifest_clips') or h.get('clips'),
+            )
+            if eta_mm:
+                out['warnings'].append(eta_mm['hint'])
     gpu_h = out['gpu_h']
     if gpu_h > 0 and gpu_h + prior_gpu_h >= GATE_GPU_H:
         keys = []
