@@ -1475,11 +1475,17 @@ class Hub(PortableHub):
                 self.log('NAS_IO_STALL', host=host, status=ih.get('status') or 'IO_DEGRADED', mb_s=ih.get('mb_s'),
                          meta_ms=ih.get('meta_ms'), path=ih.get('path'), err=ih.get('err'), shared=list(h.get('shared') or ()))
                 meta_s = f'、meta={ih["meta_ms"]}ms' if ih.get('meta_ms') is not None else ''
+                r_rounds = int(ih.get('resume_rounds') or 2)
+                r_mb = float(ih.get('min_mb_s') if ih.get('min_mb_s') is not None else 12.0)
+                r_meta = ih.get('meta_resume_ms')
+                if r_meta is None and (ih.get('meta_ms') is not None or ih.get('meta_max_ms') is not None):
+                    r_meta = 400.0
+                meta_cond = f' 且元数据 ≤{float(r_meta):g}ms' if r_meta is not None else ''
                 self.alert_line(
                     'scheduler',
                     f'【IO_DEGRADED · {host}】共享存储探活异常（{ih.get("path") or "NAS"}：{ih.get("mb_s")} MB/s{meta_s}'
                     f'{("，" + ih["err"]) if ih.get("err") else ""}）；已自动暂停向 {host}'
-                    f'（及共享同池的未恢复节点）派发新作业，待连续 2 轮 ≥{ih.get("resume_mb_s", 20.0):g} MB/s 自动解封。',
+                    f'（及共享同池的未恢复节点）派发新作业，待连续 {r_rounds} 轮 ≥{r_mb:g} MB/s{meta_cond} 自动解封。',
                     where=host, dedup=f'nas_io_stall:{host}',
                 )
         elif isinstance(ih, dict) and not ih.get('paused') and host in io_alerted:

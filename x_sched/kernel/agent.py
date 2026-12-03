@@ -940,7 +940,7 @@ class Agent:
         - 默认 4 MB 微探针 + 16 小文件 stat/open/read；
         - 超时、读 4 MB 超 2s（< stall_mb_s=2.0 MB/s）或元数据 ≥ meta_stall_ms(2000ms) 立即标 IO_DEGRADED 暂停接新单；
         - 读吞吐 < min_mb_s(12 MB/s) 或元数据 > meta_max_ms(800ms) 累计 pause_rounds(2) 轮标 paused，中间波动不重置 bad_streak；
-        - 连续 resume_rounds(2) 轮同时满足 ≥ resume_mb_s(20 MB/s) 且元数据 ≤ meta_resume_ms(400ms) 自动解封；绝不阻塞心跳。"""
+        - 连续 resume_rounds(2) 轮同时满足 ≥ min_mb_s(12 MB/s) 且元数据 ≤ meta_resume_ms(400ms) 自动解封（bad_streak 仅在 ≥ resume_mb_s(20 MB/s) 且元数据 ≤ 400ms 时清零）；绝不阻塞心跳。"""
         paths = self.io_probe_paths()
         if not paths:
             return getattr(self, 'io_health', None)
@@ -990,7 +990,8 @@ class Agent:
                 status='IO_DEGRADED' if paused else ('degraded' if not ok else 'ok'),
                 mb_s=worst_mb, read_s=read_s, meta_ms=worst_meta, path=worst_path,
                 min_mb_s=min_mb_s, stall_mb_s=stall_mb_s, resume_mb_s=resume_mb_s,
-                meta_max_ms=meta_max_ms, meta_stall_ms=meta_stall_ms,
+                meta_max_ms=meta_max_ms, meta_stall_ms=meta_stall_ms, meta_resume_ms=meta_resume_ms,
+                resume_rounds=resume_rounds,
                 err=err[:160] if err else '',
                 bad_streak=bad_s, good_streak=good_s, ts=round(tnow, 1),
             )

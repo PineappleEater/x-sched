@@ -114,10 +114,16 @@ class NasIoStallGuardTests(unittest.TestCase):
         hub.op_poll({'host': 'node-a', 'hb': dict(pool='pool:a', shared_pools=['pool:shared-nas'], cpu=16, ram_gib=128, paused=False, cards=card_a)}, self.now)
         hub.op_poll({'host': 'node-b', 'hb': dict(pool='pool:b', shared_pools=['pool:shared-nas'], cpu=16, ram_gib=128, paused=False, cards=card_b)}, self.now)
         hub.op_poll({'host': 'node-c', 'hb': dict(pool='pool:c', shared_pools=[], cpu=16, ram_gib=128, paused=False, cards=card_c)}, self.now)
+        alerts = []
+        hub.alert_line = lambda line, msg, **kw: alerts.append((line, msg, kw))
         hub.op_poll({'host': 'node-a', 'hb': dict(
             pool='pool:a', shared_pools=['pool:shared-nas'], cpu=16, ram_gib=128, paused=True, cards=card_a,
-            io_health=dict(ok=False, paused=True, stalled=True, mb_s=0.3, path='/storage/shared', err='timeout', ts=self.now + 10),
+            io_health=dict(ok=False, paused=True, stalled=True, mb_s=0.3, meta_ms=2965.0, min_mb_s=12.0,
+                           resume_mb_s=20.0, meta_resume_ms=400.0, resume_rounds=2, path='/storage/shared', err='timeout', ts=self.now + 10),
         )}, self.now + 10)
+        self.assertEqual(len(alerts), 1)
+        self.assertIn('连续 2 轮 ≥12 MB/s 且元数据 ≤400ms 自动解封', alerts[0][1])
+        self.assertNotIn('≥20 MB/s', alerts[0][1])
         snap = hub.build_snapshot(self.now + 10)
         self.assertTrue(snap.hosts['node-a'].paused)
         self.assertTrue(snap.hosts['node-b'].paused)
