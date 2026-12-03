@@ -144,6 +144,56 @@ class NasIoStallGuardTests(unittest.TestCase):
         self.assertEqual(G.load(self.td), {})
         self.assertIn('【IO 卡死】', posts[0][1])
 
+    def test_meta_probe_immediate_stall_oscillation_and_local_nvme_env(self):
+        ms = A.measure_dir_meta_ms(self.td, host='node-a', n_files=8)
+        self.assertGreaterEqual(ms, 0.0)
+        self.assertTrue(os.path.isdir(os.path.join(self.td, '.xk_io_meta.node-a')))
+
+        ag = _make_agent(self.td, {'io_probe': {'paths': [self.td]}})
+        r_meta = ag.run_io_probe(self.now, probe_fn=lambda p: (50.0, p, 2400.0))
+        self.assertTrue(r_meta['paused'])
+        self.assertTrue(r_meta['stalled'])
+        self.assertEqual(r_meta['status'], 'IO_DEGRADED')
+        self.assertIn('IO_DEGRADED', ag.pause_reason())
+
+        r_rec1 = ag.run_io_probe(self.now + 30, probe_fn=lambda p: (60.0, p, 120.0))
+        self.assertTrue(r_rec1['paused'])
+        r_rec2 = ag.run_io_probe(self.now + 60, probe_fn=lambda p: (60.0, p, 90.0))
+        self.assertFalse(r_rec2['paused'])
+
+        r_4mb = ag.run_io_probe(self.now + 90, probe_fn=lambda p: (1.8, p, 50.0))
+        self.assertTrue(r_4mb['paused'])
+        ag.run_io_probe(self.now + 120, probe_fn=lambda p: (60.0, p, 50.0))
+        ag.run_io_probe(self.now + 150, probe_fn=lambda p: (60.0, p, 50.0))
+
+        r_b1 = ag.run_io_probe(self.now + 180, probe_fn=lambda p: (6.8, p, 100.0))
+        self.assertEqual(r_b1['bad_streak'], 1)
+        r_mid = ag.run_io_probe(self.now + 210, probe_fn=lambda p: (14.0, p, 100.0))
+        self.assertEqual(r_mid['bad_streak'], 1)
+        r_b2 = ag.run_io_probe(self.now + 240, probe_fn=lambda p: (6.5, p, 100.0))
+        self.assertTrue(r_b2['paused'])
+        self.assertEqual(r_b2['status'], 'IO_DEGRADED')
+
+        # Verified local NVMe mirror takes priority over NAS env_path
+        nas_env = os.path.join(self.td, 'nas_env', 'demo-env')
+        os.makedirs(os.path.join(nas_env, 'bin'), exist_ok=True)
+        nas_py = os.path.join(nas_env, 'bin', 'python')
+        with open(nas_py, 'w') as f:
+            f.write('#!/bin/sh\necho nas\n')
+        os.chmod(nas_py, 0o755)
+        loc_env = os.path.join(ag.path('local_envs'), 'demo-env')
+        os.makedirs(os.path.join(loc_env, 'bin'), exist_ok=True)
+        loc_py = os.path.join(loc_env, 'bin', 'python')
+        with open(loc_py, 'w') as f:
+            f.write('#!/bin/sh\necho local\n')
+        os.chmod(loc_py, 0o755)
+        self.assertEqual(ag.env_python({'env': 'demo-env', 'env_path': nas_env}), nas_py)
+        with open(os.path.join(loc_env, '.env_ok'), 'w') as f:
+            f.write('lock_sha256=abc123\ntag=demo-env\n')
+        self.assertEqual(ag.env_python({'env': 'demo-env', 'env_path': nas_env}), loc_py)
+        self.assertEqual(ag.env_python({'env': 'demo-env', 'env_path': nas_env, 'env_sha': 'abc123'}), loc_py)
+        self.assertEqual(ag.env_python({'env': 'demo-env', 'env_path': nas_env, 'env_sha': 'zzz999'}), nas_py)
+
 
 if __name__ == '__main__':
     unittest.main()

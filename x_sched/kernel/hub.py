@@ -1472,12 +1472,14 @@ class Hub(PortableHub):
         if isinstance(ih, dict) and ih.get('paused'):
             if now - float(io_alerted.get(host) or 0.0) >= 3600.0:
                 io_alerted[host] = now
-                self.log('NAS_IO_STALL', host=host, mb_s=ih.get('mb_s'), path=ih.get('path'), err=ih.get('err'), shared=list(h.get('shared') or ()))
+                self.log('NAS_IO_STALL', host=host, status=ih.get('status') or 'IO_DEGRADED', mb_s=ih.get('mb_s'),
+                         meta_ms=ih.get('meta_ms'), path=ih.get('path'), err=ih.get('err'), shared=list(h.get('shared') or ()))
+                meta_s = f'、meta={ih["meta_ms"]}ms' if ih.get('meta_ms') is not None else ''
                 self.alert_line(
                     'scheduler',
-                    f'【NAS 读盘卡死 · {host}】共享存储探活异常（{ih.get("path") or "NAS"}：{ih.get("mb_s")} MB/s'
+                    f'【IO_DEGRADED · {host}】共享存储探活异常（{ih.get("path") or "NAS"}：{ih.get("mb_s")} MB/s{meta_s}'
                     f'{("，" + ih["err"]) if ih.get("err") else ""}）；已自动暂停向 {host}'
-                    f'（及共享同池的未恢复节点）派发新作业，待连续 2 轮 ≥{ih.get("resume_mb_s", 10.0):g} MB/s 自动恢复。',
+                    f'（及共享同池的未恢复节点）派发新作业，待连续 2 轮 ≥{ih.get("resume_mb_s", 20.0):g} MB/s 自动解封。',
                     where=host, dedup=f'nas_io_stall:{host}',
                 )
         elif isinstance(ih, dict) and not ih.get('paused') and host in io_alerted:
@@ -2398,8 +2400,8 @@ class Hub(PortableHub):
             for sp in (h.get('shared') or ()):
                 st_ent = stalled_shared.get(sp)
                 if st_ent and st_ent[0] != name and my_ok_ts <= st_ent[1]:
-                    shared_pause = dict(via=st_ent[0], pool=sp, mb_s=st_ent[2].get('mb_s'),
-                                        path=st_ent[2].get('path'), err=st_ent[2].get('err'))
+                    shared_pause = dict(status='IO_DEGRADED', via=st_ent[0], pool=sp, mb_s=st_ent[2].get('mb_s'),
+                                        meta_ms=st_ent[2].get('meta_ms'), path=st_ent[2].get('path'), err=st_ent[2].get('err'))
                     break
             if shared_pause:
                 h['shared_io_pause'] = shared_pause
