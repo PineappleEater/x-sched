@@ -115,6 +115,59 @@ def exempt_ok(v):
     return len((v or '').strip()) >= 4
 
 
+EVAL_HINT_MAX_EST_H = 0.5
+EVAL_HINT_CKPTS = 10
+EVAL_HINT_RATIO = 3.0
+_CKPT_TOKEN = re.compile(r'[\w./${}\-]+\.(?:pt|pth|ckpt|safetensors|bin)\b')
+
+
+def _family_run_h(name, stats=None):
+    """同族实测时长 P50（小时）：只读本机 runstats.json（不 ssh）；取不到返回 None。"""
+    try:
+        if stats is None:
+            xk = os.path.join(WS, 'tools', 'xkernel')
+            if xk not in sys.path:
+                sys.path.insert(0, xk)
+            import runstats
+            stats = runstats.load_stats(remote='none')
+        import runstats
+        for lv, key in runstats.match_family(stats, name)[:1]:
+            rec = (runstats.family_entry(stats, lv, key).get('recommend') or {})
+            if rec.get('run_h_p50'):
+                return float(rec['run_h_p50'])
+    except Exception:  # noqa: BLE001  提示是软信息，统计库不可用不影响提交
+        return None
+    return None
+
+
+def eval_exempt_hint(name, script, h=None, d=None, est_h=None, stats=None):
+    """SF-20261203-0703-b476：perf_exempt 的 eval 作业 est_h<0.5 时的**非阻断**复核提示（只返回文本，不拒收）。
+    条件：kind=eval 且带 perf_exempt 且 est_h<0.5，并且（同族实测 P50 ≥ 3×est_h，或 ckpt 数 ≥10）。无需提示返回 None。"""
+    d = d or job_directives(script)
+    h = h or {}
+    kind = str(h.get('kind') or d.get('kind') or '').strip()
+    if kind != 'eval' or not exempt_ok(h.get('perf_exempt') or d.get('perf_exempt')):
+        return None
+    try:
+        est = float(est_h if est_h is not None else (h.get('est_h') or (float(h.get('est_s') or 0) / 3600.0)))
+    except (TypeError, ValueError):
+        return None
+    if not 0 < est < EVAL_HINT_MAX_EST_H:
+        return None
+    n_ck = as_int(h.get('ckpts') or d.get('ckpts')) or 0
+    n_ck = max(n_ck, len(set(_CKPT_TOKEN.findall(script or ''))))
+    fam_h = _family_run_h(name, stats)
+    reasons = []
+    if fam_h and fam_h >= EVAL_HINT_RATIO * est:
+        reasons.append(f'同族实测 P50 {fam_h:.2f} h')
+    if n_ck >= EVAL_HINT_CKPTS:
+        reasons.append(f'ckpt 数 {n_ck}')
+    if not reasons:
+        return None
+    return (f'eval 作业 {name} est_h={est:g} 可能低估：{"、".join(reasons)}'
+            f'（带 perf_exempt 免过性能闸门，est_h 不会被收据交叉核对），请复核 est_h')
+
+
 def as_int(v):
     try:
         return int(float(str(v).strip()))

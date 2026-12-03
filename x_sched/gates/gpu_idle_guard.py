@@ -48,6 +48,9 @@ AUTO_HOLD_MIN_TASKS = 2
 # 改报【IO 卡死】，绝不记成代码空转，也不给族加 perf_receipt 门槛或触发低效 family hold。
 IO_STALL_D_STREAK_S = 120.0
 IO_STALL_D_FRAC = 0.35
+# SF-20261203-1717：IO 卡死告警前，(a) 日志/进度/检查点 N 分钟内有推进则不报；(b) 需连续两次巡检样本都命中才报。
+IO_STALL_PROGRESS_MIN = float(os.environ.get('XK_IO_STALL_PROGRESS_MIN', '10'))
+IO_STALL_CONSECUTIVE = 2
 def _xk_mod(mod_name, ws=None):
     import importlib
     try:
@@ -203,6 +206,20 @@ def io_stalled_info(a, t, hosts, now):
         io_path=ih.get('path') or sip.get('path') or '',
         io_err=ih.get('err') or sip.get('err') or '',
     )
+
+
+def io_progress_recent(a, now, win_min=None):
+    """作业日志 mtime / 进度文件 / 检查点 / 进度速率在最近 win_min 分钟内有推进 → True（此时 D 态/NAS 探活命中也属误报）。"""
+    lim = float(IO_STALL_PROGRESS_MIN if win_min is None else win_min) * 60.0
+    r = a.get('receipt') or {}
+    for k in ('log_age_s', 'progress_age_s'):
+        v = r.get(k)
+        if isinstance(v, (int, float)) and v < lim:
+            return True
+    ck = a.get('ckpt_ts')
+    if isinstance(ck, (int, float)) and ck > 0 and now - float(ck) < lim:
+        return True
+    return False
 
 
 def classify(a, t, now):
@@ -398,6 +415,8 @@ def tick(snap=None, ws=None, now=None, post=None, dump=pyspy_dump, dry=False, ho
     bloat_path = os.path.join(perf_dir, 'cuda_bloat_alerts.json')
     io_path = os.path.join(perf_dir, 'io_stall_alerts.json')
     holds_path = os.path.join(perf_dir, 'perf_auto_holds.json')
+    iop_path = os.path.join(perf_dir, 'io_prev_samples.json')
+    io_prev, io_cur = _read(iop_path), {}      # 上一轮各作业的 IO 卡死连续命中数；本轮未命中的自然清零
     over_seen, bound_seen, bloat_seen, io_seen, auto_holds = (
         _read(over_path), _read(bound_path), _read(bloat_path), _read(io_path), _read(holds_path)
     )
@@ -468,6 +487,14 @@ def tick(snap=None, ws=None, now=None, post=None, dump=pyspy_dump, dry=False, ho
                     bloat_seen[kroot] = round(now)
                 out['cuda_bloat'].append(bl_root)
         ios = None if a.get('task') in code_fail_tasks else io_stalled_info(a, t, hosts, now)
+        if ios and io_progress_recent(a, now):
+            continue                          # 日志/进度仍在推进：健康作业，不报 IO 卡死（也不记空转），连续计数随之清零
+        # 连续命中计数（按作业，持久化在 io_prev_samples.json）：未命中的作业清零
+        _ipk = str(a.get('task'))
+        if ios:
+            io_cur[_ipk] = int(io_prev.get(_ipk) or 0) + 1
+        if ios and io_cur[_ipk] < IO_STALL_CONSECUTIVE:
+            continue                          # 首次命中只记样本，下一轮仍命中才告警（非 GPU 空转，不落入 classify）
         if ios:
             iroot = fam_root(a.get('task'))
             out['io_stall'].append(iroot)
@@ -480,7 +507,7 @@ def tick(snap=None, ws=None, now=None, post=None, dump=pyspy_dump, dry=False, ho
                 detail = '；'.join(x for x in (d_desc, nas_desc) if x) or '内核 IO 阻塞'
                 txt = (f'【IO 卡死】{a.get("task")}（{a.get("slot")}，已跑 {round((now - float(a.get("started_ts") or now)) / 60)} 分钟）：'
                        f'{detail}。这是存储/NAS IO 阻塞导致的 GPU 0%，**未记入代码空转，未给族 {iroot} 加 perf_receipt 门槛，也未暂停排队兄弟**。'
-                       f'节点侧已触发 NAS 探活保护（若持续卡死会自动暂停派发并分流到其他正常机器）；如本作业长时间无进展建议迁移重跑。')
+                       f'节点侧已触发 NAS 探活保护（若持续卡死会自动暂停派发并分流到其他正常机器）；已确认最近 10 分钟日志/进度无推进；请先看日志是否仍在走再决定是否迁移，勿直接迁移重跑。')
                 if not dry:
                     post(line, txt, dedup=f'io-stall:{ikey}', cooldown_min=ALERT_COOLDOWN_MIN, kind='job')
                     io_seen[ikey] = round(now)
@@ -610,6 +637,7 @@ def tick(snap=None, ws=None, now=None, post=None, dump=pyspy_dump, dry=False, ho
         _write(bound_path, bound_seen)
         _write(bloat_path, bloat_seen)
         _write(io_path, io_seen)
+        _write(iop_path, io_cur)
         _write(holds_path, auto_holds)
     return out
 

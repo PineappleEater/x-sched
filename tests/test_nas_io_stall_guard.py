@@ -130,6 +130,22 @@ class NasIoStallGuardTests(unittest.TestCase):
         self.assertFalse(snap.hosts['node-c'].paused)
 
         posts = []
+        # SF-20261203-1717-3e19：IO 卡死要连续两次采样阻塞才报；第一次只记数
+        r0 = G.tick(
+            dict(
+                tasks={'exp-phase': dict(gpu_gib=16, line='line-a', family='exp-phase')},
+                attempts={'exp-phase~1': dict(
+                    task='exp-phase', host='node-a', slot='node-a/0', state='running', started_ts=self.now - 1800,
+                    receipt=dict(gpu_busy_ratio=0.0, cpu_cores_avg=0.0, cpu_granted=16.0, window_s=1200,
+                                 d_state_s=1100.0, d_state_streak_s=1100.0, d_state_wchan='folio_wait_bit_common'),
+                )},
+                hosts={'node-a': dict(io_health=dict(paused=True, stalled=True, mb_s=0.3, path='/storage/shared', err='timeout'))},
+            ),
+            ws=self.td, now=self.now,
+            post=lambda line, text, **k: posts.append((line, text, k)),
+            dump=lambda *a: '',
+        )
+        self.assertEqual(r0['io_stall'], [])
         r = G.tick(
             dict(
                 tasks={'exp-phase': dict(gpu_gib=16, line='line-a', family='exp-phase')},

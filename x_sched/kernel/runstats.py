@@ -238,9 +238,18 @@ def read_jsonl(path: str, since_ts: float = 0.0) -> list[dict]:
 
 
 # ---------------------------------------------------------------- 汇总
+def attempt_counts_for_duration(a: dict) -> bool:
+    """该尝试能否进时长统计：state==done、rc 为 0（或缺失）、started/finished 齐全且 dur ≥ MIN_DUR_S。"""
+    if a.get("state") != "done" or a.get("rc") not in (0, None):
+        return False
+    return bool(a.get("started") and a.get("finished")) and (a.get("dur") or 0) >= MIN_DUR_S
+
+
 def _family_stats(rows, tiers, windows):
 
-    done = [a for a, _ in rows if a["state"] == "done" and (a.get("dur") or 0) >= MIN_DUR_S]
+    # SF-20261203-0703-b476 / SF-20261203-1835-a7e7：时长统计只认成功完成（rc==0，缺 rc 的旧归档按 done 算）的尝试，
+    # 取该次尝试自己的 started->finished；rc=-1（掉线/卡死，如 195 分钟挂死后 13–22 分钟重试成功）和其他失败不进 P50/P90。
+    done = [a for a, _ in rows if attempt_counts_for_duration(a)]
     outcome = collections.Counter(a["state"] for a, _ in rows)
     vr = [a["vram"] for a, _ in rows if isinstance(a.get("vram"), (int, float)) and a["vram"] > 0.1]
     busy = [a["busy"] for a, _ in rows if isinstance(a.get("busy"), (int, float))]

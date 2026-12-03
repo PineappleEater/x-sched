@@ -786,6 +786,7 @@ def ship_code(specs, root=None):
         hdr_out['code'] = paths
     return specs
 
+PLAN_META_KEYS = ('issuer', 'watch_eta', 'on_timeout')
 GATE_FLAGS = ('kind', 'kind_exempt', 'packed', 'pack_rng', 'pack_exempt', 'ckpts', 'parent_ckpts', 'ckpt_exempt', 'workers',
               'concurrency', 'concurrency_exempt', 'perf_receipt', 'perf_exempt', 'perf_probe', 'vram_exempt', 'probe_exempt',
               'perf_lint_exempt', 'stream_predictions')       # 与 perf_gate.GATE_KEYS 一致（测试核对）
@@ -1042,7 +1043,8 @@ def v3_plan_specs(path):
     scripts = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'scripts')
     sys.path.insert(0, scripts)
     from xpool_pkg.plans import normalize
-    raw = {k: v for k, v in json.load(open(path)).items() if k not in GATE_FLAGS}   # 性能闸门字段（plan 顶层）由 perf_check 读
+    # 性能闸门字段（plan 顶层）由 perf_check 读；issuer/watch_eta/on_timeout 由 cmd_plan 读原始文件（SF-20261203-1942-36ef），不进 normalize
+    raw = {k: v for k, v in json.load(open(path)).items() if k not in GATE_FLAGS and k not in PLAN_META_KEYS}
     hv = plan_halving(raw)
     plan = normalize(raw, os.path.dirname(os.path.abspath(path)))
     if len(hv) != len(plan['jobs']):
@@ -1336,6 +1338,27 @@ def _auto_watch_eta(specs, eta, on_timeout=None):
     return None
 
 
+def check_perf_exempt_eval_hints(specs, raw=None):
+    """SF-20261203-0703-b476：perf_exempt 的 eval 作业 est_h 疑似低估 → 非阻断复核提示列表（永不拒收）。"""
+    try:
+        pg = _gate_mod('perf_gate')
+        from schema import header as _hdr
+        hs = pg.merged_headers(specs, _hdr)
+    except Exception:  # noqa: BLE001
+        return []
+    extra = {k: (raw or {}).get(k) for k in GATE_FLAGS}
+    out = []
+    for sp, h in zip(specs, hs):
+        try:
+            d = pg.job_directives(sp.get('script') or '', extra)
+            msg = pg.eval_exempt_hint(sp.get('name') or '', sp.get('script') or '', h=h, d=d)
+        except Exception:  # noqa: BLE001
+            msg = None
+        if msg:
+            out.append(dict(job=sp.get('name'), kind='eval_perf_exempt_est_h', hint=msg))
+    return out
+
+
 def check_plan_eta_scale(specs, raw=None, root=None):
     """SF-20261203-0202-bd7b / SF-20261203-0624-b403 / SF-20261203-1420-af31:
     detect under-scaled est_h vs manifest clips / packed / epochs AND >2x discrepancy vs perf_receipt step_s."""
@@ -1544,8 +1567,13 @@ def main(argv=None):
         gate = perf_check(specs, {k: raw.get(k) for k in GATE_FLAGS}, dry=act == 'validate')
         eta_warn = check_plan_eta_scale(specs, raw)
         code_warn = check_code_imports(specs)
+        exempt_hints = check_perf_exempt_eval_hints(specs, raw)
+        for eh in exempt_hints[:8]:
+            sys.stderr.write('[xctl perf-hint] ' + eh['hint'] + '\n')
         if act == 'validate':
             out_v = dict(ok=True, action='validate', jobs=[sp['name'] for sp in specs], perf_gate=gate)
+            if exempt_hints:
+                out_v['perf_exempt_hints'] = exempt_hints
             if eta_warn:
                 out_v['eta_scale_warnings'] = eta_warn
             if code_warn:

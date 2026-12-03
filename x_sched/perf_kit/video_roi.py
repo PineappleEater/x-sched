@@ -12,6 +12,7 @@ import concurrent.futures
 import multiprocessing as mp
 import os
 import time
+from dataclasses import dataclass, field
 from typing import Any, Callable, Iterable, Sequence, TypeVar
 
 T = TypeVar("T")
@@ -216,6 +217,98 @@ def iter_nvdec_roi_frames(
                     proc.stderr.close()
             except Exception:
                 pass
+
+
+@dataclass
+class DecodeStats:
+    """Counters filled in by `iter_frames_tolerant` (readable while/after iterating)."""
+
+    frames: int = 0
+    bad_packets: int = 0
+    demux_error: str = ""
+    errors: list = field(default_factory=list)  # first few error strings, for logs
+
+
+def _av_error_types(av: Any) -> tuple:
+    types: list = []
+    err_mod = getattr(av, "error", None)
+    for owner, name in ((err_mod, "FFmpegError"), (err_mod, "InvalidDataError"), (av, "AVError")):
+        t = getattr(owner, name, None) if owner is not None else None
+        if isinstance(t, type) and t not in types:
+            types.append(t)
+    types.append(ValueError)
+    return tuple(types)
+
+
+def iter_frames_tolerant(
+    path: str,
+    *,
+    pix_fmt: str = "rgb24",
+    max_frames: int | None = None,
+    stats: DecodeStats | None = None,
+    on_bad_packet: Callable[[int, BaseException], None] | None = None,
+    thread_type: str | None = None,
+):
+    """Streaming, fault-tolerant PyAV decoder: yields `(frame_uint8, t_seconds)` one frame at a time.
+
+    Demuxes packet by packet and skips (and counts) packets whose decode raises, instead of crashing the
+    whole video; never materialises the clip (a 640x480x4300-frame avi as a float32 list is ~16 GB/worker).
+    Frames are `to_ndarray(format=pix_fmt)` (default RGB, HxWx3 uint8, same channel order as the NVDEC path).
+    Timestamp = `pts*time_base`, falling back to `index/fps`. Pass `stats=DecodeStats()` to read the
+    bad-packet count; `on_bad_packet(packet_index, exc)` is an optional callback. PyAV is imported lazily.
+    """
+    import av  # lazy: the module imports without PyAV
+
+    st = stats if stats is not None else DecodeStats()
+    bad_types = _av_error_types(av)
+    container = av.open(path)
+    try:
+        stream = container.streams.video[0]
+        if thread_type:  # default: leave PyAV single-threaded (AUTO/FRAME steal cores / can deadlock)
+            stream.thread_type = thread_type
+        tb = getattr(stream, "time_base", None)
+        tb_f = float(tb) if tb is not None else 0.0
+        rate = getattr(stream, "average_rate", None)
+        fps = float(rate) if rate else 0.0
+        idx = 0
+        pkt_i = -1
+        it = iter(container.demux(stream))
+        while True:
+            try:
+                packet = next(it)
+            except StopIteration:
+                break
+            except bad_types as exc:  # demux generator is dead after raising; record and stop
+                st.bad_packets += 1
+                st.demux_error = f"{type(exc).__name__}: {exc}"[:240]
+                break
+            pkt_i += 1
+            try:
+                frames = packet.decode()
+            except bad_types as exc:
+                st.bad_packets += 1
+                if len(st.errors) < 5:
+                    st.errors.append(f"pkt{pkt_i}: {type(exc).__name__}: {exc}"[:240])
+                if on_bad_packet is not None:
+                    on_bad_packet(pkt_i, exc)
+                continue
+            for frame in frames:
+                pts = getattr(frame, "pts", None)
+                if pts is not None and tb_f:
+                    ts = float(pts) * tb_f
+                else:
+                    ts = idx / fps if fps else float(idx)
+                arr = frame.to_ndarray(format=pix_fmt)
+                idx += 1
+                st.frames = idx
+                yield arr, ts
+                if max_frames is not None and idx >= max_frames:
+                    return
+    finally:
+        try:
+            container.close()
+        except Exception:
+            pass
 
 
 def _video_worker_init(extra_env: dict[str, str] | None = None) -> None:

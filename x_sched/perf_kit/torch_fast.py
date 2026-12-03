@@ -297,6 +297,74 @@ def batched_causal_recurrence(
     return torch.cat(ys_chunks, dim=1), state
 
 
+def causal_ema_scan(
+    x: Any,
+    alpha: Any,
+    *,
+    init: Any = None,
+    chunk: int = 128,
+    return_state: bool = False,
+    max_matrix_elems: int = 32_000_000,
+) -> Any:
+    """Vectorised causal EMA / first-order linear scan `y[t] = a*y[t-1] + (1-a)*x[t]` (time on last axis).
+
+    No Python per-timestep loop: inside each chunk of `L` steps the scan is one matmul with the lower-triangular
+    Toeplitz matrix `W[t,s]=a^(t-s)` (all powers <= 1, so stable for alpha near 1 and thousands of steps); the
+    chunk-to-chunk carry is a short loop over `T/L` chunks. `x`: (..., T); `alpha`: scalar or broadcastable to
+    `x.shape[:-1]` (per-channel); `init`: optional initial state y[-1], broadcastable to `x.shape[:-1]`
+    (default 0, i.e. y[0]=(1-a)x[0]). Returns y (and final state with `return_state=True`).
+    """
+    import torch
+
+    x = torch.as_tensor(x)
+    if not x.is_floating_point():
+        x = x.float()
+    bshape = tuple(x.shape[:-1])
+    T = int(x.shape[-1])
+    a = torch.as_tensor(alpha, dtype=x.dtype, device=x.device)
+    shared = a.numel() == 1
+    xf = x.reshape(-1, T)
+    N = xf.shape[0]
+    if shared:
+        a_n = a.reshape(1)
+    else:
+        a_n = torch.broadcast_to(a, bshape).reshape(N)
+    if init is None:
+        s = torch.zeros(N, dtype=x.dtype, device=x.device)
+    else:
+        s = torch.broadcast_to(torch.as_tensor(init, dtype=x.dtype, device=x.device), bshape).reshape(N).clone()
+    if T == 0:
+        y0 = x
+        return (y0, s.reshape(bshape)) if return_state else y0
+    rows = 1 if shared else N
+    L = max(8, min(int(chunk), int((max_matrix_elems / max(rows, 1)) ** 0.5)))
+    L = min(L, T)
+    K = -(-T // L)
+    pad = K * L - T
+    if pad:
+        xf = torch.nn.functional.pad(xf, (0, pad))
+    xr = xf.reshape(N, K, L)
+    ar = torch.arange(L, device=x.device, dtype=x.dtype)
+    diff = ar[:, None] - ar[None, :]  # t - s
+    mask = diff >= 0
+    # W[n,t,s] = a_n^(t-s) for t>=s else 0 (clamp exponent so masked entries never produce inf*0)
+    W = torch.where(mask, a_n.reshape(-1, 1, 1) ** diff.clamp(min=0), torch.zeros((), dtype=x.dtype, device=x.device))
+    W = W * (1.0 - a_n).reshape(-1, 1, 1)
+    local = torch.matmul(xr, W.transpose(-1, -2))  # zero-state response per chunk (N,K,L)
+    p = a_n.reshape(-1, 1) ** (ar[None, :] + 1.0)  # a^(t+1): decay of the carried state
+    outs = []
+    for k in range(K):
+        o = local[:, k] + p * s[:, None]
+        outs.append(o)
+        s = o[:, -1]
+    y = torch.stack(outs, dim=1).reshape(N, K * L)[:, :T]
+    if pad:
+        # state must be y[T-1], not the padded tail
+        s = y[:, -1]
+    y = y.reshape(*bshape, T)
+    return (y, s.reshape(bshape)) if return_state else y
+
+
 def _flatten_floats(obj: Any) -> list[float]:
     if isinstance(obj, (int, float)):
         return [float(obj)]
