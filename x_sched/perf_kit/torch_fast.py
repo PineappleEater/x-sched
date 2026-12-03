@@ -446,7 +446,7 @@ def fused_multi_arm_step(
     for g0 in range(0, n, chunk):
         g1 = min(n, g0 + chunk)
         chunk_losses = []
-        with autocast_ctx(device_type=dev_type, dtype=autocast_dtype, enabled=(dev_type == "cuda")):
+        with autocast_ctx(device=dev_type, dtype=autocast_dtype, enabled=(dev_type == "cuda")):
             for idx in range(g0, g1):
                 ls = forward_loss_fn(idx, models[idx])
                 if ls is not None and not torch.isnan(ls).any():

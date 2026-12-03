@@ -119,6 +119,41 @@ class Retro1203ClosureTests(unittest.TestCase):
         out = clustered_auroc_ci({'g': sg, 'b': sb}, y, subj, pair_against={'g': 'b'}, n_boot=150, seed=42)
         self.assertTrue(out['g']['delta_auroc_sig'])
 
+        import contextlib, math, types
+        from unittest import mock
+        from x_sched.perf_kit.torch_fast import fused_multi_arm_step, probe_fused_step_vram_gib
+        bwd_chunks = []
+        class _T:
+            def __init__(self, v, c=1):
+                self.v, self.c, self.device = float(v), c, types.SimpleNamespace(type='cuda')
+            def detach(self): return self
+            def item(self): return self.v
+            def any(self): return math.isnan(self.v)
+            def sum(self): return self
+            def backward(self): bwd_chunks.append(self.c)
+        class _M:
+            def __init__(self): self._p = _T(1.0)
+            def parameters(self): return iter([self._p])
+        class _O:
+            def zero_grad(self, set_to_none=True): pass
+            def step(self): pass
+        ft = types.ModuleType('torch')
+        ft.bfloat16, ft.float16 = 'bf16', 'fp16'
+        ft.cuda = types.SimpleNamespace(
+            is_available=lambda: True, is_bf16_supported=lambda: True,
+            reset_peak_memory_stats=lambda: None,
+            max_memory_allocated=lambda: int(2 * 1024**3), max_memory_reserved=lambda: int(2.5 * 1024**3),
+        )
+        ft.amp = types.SimpleNamespace(autocast=lambda device_type, dtype: contextlib.nullcontext())
+        ft.isnan = lambda t: _T(float('nan') if math.isnan(t.v) else 0.0)
+        ft.stack = lambda xs: _T(sum(x.v for x in xs), c=len(xs))
+        ft.nn = types.SimpleNamespace(utils=types.SimpleNamespace(clip_grad_norm_=lambda p, n: None))
+        with mock.patch.dict(sys.modules, {'torch': ft}):
+            r = fused_multi_arm_step([_M() for _ in range(3)], lambda i, _m: _T(i + 1), _O(), backward_chunk=2)
+            self.assertEqual((r['n_models'], bwd_chunks), (3, [2, 1]))
+            pr = probe_fused_step_vram_gib([_M() for _ in range(2)], lambda i, _m: _T(i + 1), _O(), backward_chunk=2)
+            self.assertEqual(pr['recommended_gpu_gib'], 3.5)
+
 
 if __name__ == '__main__':
     unittest.main()
