@@ -174,6 +174,11 @@ class NasIoStallGuardTests(unittest.TestCase):
         self.assertTrue(r_b2['paused'])
         self.assertEqual(r_b2['status'], 'IO_DEGRADED')
 
+        # Normal-baseline NAS (>= min_mb_s 12, < resume_mb_s 20) with healthy meta unpauses after 2 consecutive rounds
+        ag.run_io_probe(self.now + 270, probe_fn=lambda p: (15.0, p, 100.0))
+        r_rec_base = ag.run_io_probe(self.now + 300, probe_fn=lambda p: (14.6, p, 100.0))
+        self.assertFalse(r_rec_base['paused'])
+
         # Verified local NVMe mirror takes priority over NAS env_path
         nas_env = os.path.join(self.td, 'nas_env', 'demo-env')
         os.makedirs(os.path.join(nas_env, 'bin'), exist_ok=True)
@@ -193,6 +198,23 @@ class NasIoStallGuardTests(unittest.TestCase):
         self.assertEqual(ag.env_python({'env': 'demo-env', 'env_path': nas_env}), loc_py)
         self.assertEqual(ag.env_python({'env': 'demo-env', 'env_path': nas_env, 'env_sha': 'abc123'}), loc_py)
         self.assertEqual(ag.env_python({'env': 'demo-env', 'env_path': nas_env, 'env_sha': 'zzz999'}), nas_py)
+
+    def test_hub_env_lock_sha_and_dispatch(self):
+        import hashlib
+        envs_dir = os.path.join(self.td, 'envs')
+        os.makedirs(os.path.join(envs_dir, 'demo-env'), exist_ok=True)
+        lock_bytes = b'torch==2.8.0\nnumpy==2.1.0\n'
+        with open(os.path.join(envs_dir, 'demo-env', 'lock.txt'), 'wb') as f:
+            f.write(lock_bytes)
+        want = hashlib.sha256(lock_bytes).hexdigest()
+        h = H.Hub.__new__(H.Hub)
+        h.cfg = {'envs_dir': envs_dir}
+        self.assertEqual(h.env_lock_sha('demo-env'), want)
+        self.assertEqual(h.env_lock_sha('missing-env'), '')
+        self.assertEqual(h.env_lock_sha(''), '')
+        with open(H.__file__, encoding='utf-8') as f:
+            src = f.read()
+        self.assertIn('env_sha=', src.split('def env_lock_sha', 1)[1])
 
 
 if __name__ == '__main__':

@@ -974,7 +974,10 @@ class Agent:
             else:
                 # 临界波动区间（min_mb_s <= mb_s < resume_mb_s）保留已有 bad_streak，防抖动绕过暂停
                 bad_s = prev_bad
-            good_s = (int(prev.get('good_streak') or 0) + 1) if fully_healthy else 0
+            # 解封只要求回到暂停线以上（≥min_mb_s 且元数据 ≤meta_resume_ms）连续 resume_rounds 轮；
+            # 若要求 ≥resume_mb_s(20)，常态 14–16 MB/s 的共享 NAS 一旦暂停将永不恢复。防抖仍由 bad_streak 只在 ≥resume_mb_s 清零保证。
+            recovered = bool(ok and ((worst_mb is None) or (worst_mb >= min_mb_s)) and meta_healthy)
+            good_s = (int(prev.get('good_streak') or 0) + 1) if recovered else 0
             if stalled or (not ok and bad_s >= pause_rounds):
                 paused = True
             elif was_paused:

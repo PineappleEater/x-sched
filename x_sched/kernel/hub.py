@@ -1945,6 +1945,33 @@ class Hub(PortableHub):
         at = 1 if lines and lines[0].startswith('#!') else 0
         return '\n'.join(lines[:at] + add + lines[at:])
 
+    def env_lock_sha(self, tag):
+        """envs/<tag>/lock.txt 的 sha256（与 build_env.sh 的 LOCK_SHA 同算法），随派发下发为 env_sha，
+        agent 只认 .env_ok 里 lock_sha256 一致的本机镜像，锁文件一改旧镜像自动失效、回落 hub 副本。读不到锁返回 ''。"""
+        if not tag:
+            return ''
+        envs_root = (getattr(self, 'cfg', None) or {}).get('envs_dir') or os.path.join(
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'envs'
+        )
+        p = os.path.join(envs_root, tag, 'lock.txt')
+        try:
+            st = os.stat(p)
+        except OSError:
+            return ''
+        cache = self.__dict__.setdefault('_env_lock_sha_cache', {})
+        hit = cache.get(tag)
+        if hit and hit[0] == (st.st_mtime, st.st_size):
+            return hit[1]
+        h = hashlib.sha256()
+        try:
+            with open(p, 'rb') as f:
+                for b in iter(lambda: f.read(1 << 20), b''):
+                    h.update(b)
+        except OSError:
+            return ''
+        cache[tag] = ((st.st_mtime, st.st_size), h.hexdigest())
+        return cache[tag][1]
+
     def colab_env_block(self, tag):
         """# env=<tag> 在 Colab 上能否建：tools/envs/<tag>/ 有 lock.txt/python_version/probe.py、有 build_env.sh、hosts.json 没把 colab 标 unsupported。"""
         d = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'envs')
@@ -3072,7 +3099,7 @@ class Hub(PortableHub):
                                    path_aliases=dict((t.hdr or {}).get('path_aliases') or {}),
                                    # 11-20 Colab：环境在 VM 上按锁建（agent 不查 hub-host 本机环境）；脚本补 # env= / 代码快照指针；
                                    # needs_files 加上作业读的 $XP_WORK 输入（检查点等，hub-host 上已由中转备好）
-                                   env='' if s.pool == COLAB_POOL else self.env_tag(t), env_path='' if s.pool == COLAB_POOL else self.env_path(t, s),
+                                   env='' if s.pool == COLAB_POOL else self.env_tag(t), env_sha='' if s.pool == COLAB_POOL else self.env_lock_sha(self.env_tag(t)), env_path='' if s.pool == COLAB_POOL else self.env_path(t, s),
                                    # 2026-11-18 Colab：作业 --needs 的标签在 pool:drive 有副本（xctl stage register <标签> phd-data/... --pool pool:drive）
                                    # 时，交给 colab.py 在 VM 上挂到 $XP_DATA/<标签>，脚本不用手写 drive_inputs
                                    # 登记路径可写成 phd-data/...@<挂载名>：挂到 $XP_DATA/<挂载名>（作业代码读的目录名与标签名不同时用）
