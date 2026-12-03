@@ -67,6 +67,7 @@ class TaskV:
     max_workers: int = 0                 # 0 = 不限
     family: str = ''                     # 作业族（Colab 扇出护栏：同族首个在 Colab 稳定 60 s 前不开第二个）
     kind: str = ''                       # 11-19 作业类型（# kind=，见 solver.KINDS）；'' = 未声明，按旧规则
+    hosts: frozenset | None = None       # 可选机器级白名单（None = 池内任意主机；migrate --to <机器> --replace 设置）
 
 
 @dataclass(frozen=True, slots=True)

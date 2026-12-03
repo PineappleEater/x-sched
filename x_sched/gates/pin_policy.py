@@ -20,6 +20,7 @@ PIN_REASONS = {
     'huge_data': '输入数据合计 ≥300 GB，搬运不划算（按 needs 标签登记的大小核对）',
     'sealed_data': '封存/冻结 test 或临床原件，必须留在所在主机，永不搬运',
     'eval_holdout': '封存评测集（防泄漏到训练/公网 Colab，允许在全校内私有池间自由调度）',
+    'shared_fs_pool': '作业读写同存储池共享文件系统路径（须留在所在共享存储池内，允许池内多节点自由调度，不软化到池外或 Colab）',
 }
 # 11-20：已退役的枚举——新提交（xctl submit / plan validate / hub 准入）一律拒收；已在队列里的作业不受影响。
 RETIRED = {

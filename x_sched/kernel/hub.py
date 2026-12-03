@@ -77,6 +77,31 @@ _CA_PATH = re.compile(r'[\w.$/{}~-]*/[\w.$/{}~-]*')
 _CA_WORK = re.compile(r'\$\{?XP_WORK\}?/([\w./-]+)')
 _CA_DATA = re.compile(r'\$\{?XP_DATA\}?/([\w.-]+)')
 _CA_BLOB = re.compile(r'\.(pt|pth|ckpt|safetensors|bin|npy|npz|h5|parquet|tar|zst|zip|gz|pkl|joblib|onnx)$', re.I)
+# Detect scripts directly invoking rclone / Google Drive remotes or configs
+_DRIVE_SCRIPT_RE = re.compile(r'\brclone\b|gdrive[-_a-z0-9]*:|--rclone[-_]conf|rclone[^/\s]*\.conf|googleapis\.com/drive', re.I)
+# Portable env fallback expressions (${XK_STAGE_...:-/storage/...}) are not hardcoded host paths
+_ENV_FALLBACK_RE = re.compile(r'\$\{(?:XK_STAGE_[A-Za-z0-9_]+|XP_STAGE_[A-Za-z0-9_]+|XP_DATA|XP_WORK|XP_PY):-[^}]+\}')
+
+
+def script_unaliased_abs_paths(script, path_aliases=None):
+    """Return unaliased host/shared-FS absolute path prefixes in executable script lines."""
+    body = '\n'.join(x for x in (script or '').splitlines() if not x.lstrip().startswith('#'))
+    body = _ENV_FALLBACK_RE.sub('$XP_DATA/_env_fallback', body)
+    for phys in sorted((path_aliases or {}).keys(), key=len, reverse=True):
+        if phys:
+            body = re.sub(r'(?<![A-Za-z0-9_.\-/])' + re.escape(phys) + r'(?=$|[\s"\'/,:;)\]}])', '$XP_DATA/_aliased', body)
+    seen = []
+    for m in _CA_ABS.finditer(body):
+        tok = m.group(0)
+        if tok not in seen:
+            seen.append(tok)
+    return seen
+
+
+def script_needs_drive(script):
+    """Return True if executable script lines invoke rclone or Google Drive remotes/configs."""
+    body = '\n'.join(x for x in (script or '').splitlines() if not x.lstrip().startswith('#'))
+    return bool(_DRIVE_SCRIPT_RE.search(body))
 
 
 def _ca_bad_path(p):
@@ -133,13 +158,9 @@ def colab_static_block(t, no_privacy=False, hard_exclude=()):
             bad = _ca_bad_path(tok)
             if bad:
                 return f'脚本路径 {tok} 命中隐私红线段 {bad!r}'
-    body = '\n'.join(x for x in text.splitlines() if not x.lstrip().startswith('#'))
-    for phys in sorted((hdr.get('path_aliases') or {}).keys(), key=len, reverse=True):
-        if phys:
-            body = re.sub(r'(?<![A-Za-z0-9_.\-/])' + re.escape(phys) + r'(?=$|[\s"\'/,:;)\]}])', '$XP_DATA/_aliased', body)
-    m = _CA_ABS.search(body)
-    if m:
-        return f'脚本引用主机绝对路径 {m.group(0)}…（Colab VM 上没有；改用 $XP_WORK/$XP_DATA）'
+    unaliased_abs = script_unaliased_abs_paths(text, hdr.get('path_aliases'))
+    if unaliased_abs:
+        return f'脚本引用主机绝对路径 {unaliased_abs[0]}…（Colab VM 上没有；改用 $XP_WORK/$XP_DATA）'
     # 11-20：脚本读的 $XP_WORK 路径（检查点、source/、readout…）不再静态拒绝：colab_auto_check 按 hub-host 副本/可中转判定，
     # colab.py 从 hub-host 的 XP_WORK 随包带上（≥16 MiB 的走 Drive 内容寻址缓存）
     return ''
@@ -871,8 +892,13 @@ class Hub(PortableHub):
             return
         reason = str(h.get('pin_reason') or '').strip()
         toks = set(PIN.parse(reason))
-        hard_keep = {'checkpoint_resume', 'vllm_whole_card', 'huge_data'} if no_priv else {'sealed_data', 'checkpoint_resume', 'vllm_whole_card', 'huge_data'}
-        if not toks or (toks & hard_keep):
+        hard_keep = {'shared_fs_pool', 'checkpoint_resume', 'vllm_whole_card', 'huge_data'} if no_priv else {'shared_fs_pool', 'sealed_data', 'checkpoint_resume', 'vllm_whole_card', 'huge_data'}
+        if not toks or (toks & hard_keep) or (t.hdr or {}).get('target_hosts'):
+            return
+        # Never soften pool pins when executable script lines hardcode unaliased shared-FS/host paths
+        unaliased_abs = script_unaliased_abs_paths(t.script, (t.hdr or {}).get('path_aliases'))
+        if unaliased_abs:
+            t.hdr['pin_kept_why'] = f'脚本包含未映射的主机/共享盘绝对路径 {unaliased_abs[0]}…（保留硬钉，不软化到池外或 Colab）'
             return
         if any(x not in self.artifacts or not self.replicas.get(x) for x in t.artifacts_in):
             return
@@ -1021,6 +1047,55 @@ class Hub(PortableHub):
             return dict(family=family, held=True, **({'kind': rec['kind']} if kind else {}))
         return dict(holds=self.fam_hold)
 
+    def _resolve_migrate_targets(self, raw_vals):
+        """Resolve migrate targets distinguishing host names (host:<name> or known host) from pool names (pool:<id>)."""
+        from schema import norm_pool_token
+        seq = raw_vals.split(',') if isinstance(raw_vals, str) else list(raw_vals or ())
+        tokens = []
+        for item in seq:
+            for part in (str(item).split(',') if isinstance(item, str) else [str(item)]):
+                p = part.strip()
+                if p:
+                    tokens.append(p)
+        known_hosts = set(self.hosts) | set(self.pool_of)
+        known_pools = self.known_pools() | set(self.pool_of.values())
+        host_pool = {h: self.pool_of.get(h) or self.hosts[h]['pool'] for h in known_hosts}
+        host_of_pool = {}
+        for h, p in host_pool.items():
+            host_of_pool.setdefault(p, set()).add(h)
+        all_pools, pure_pools, host_targets = set(), set(), set()
+        bad_hosts, bad_pools = [], []
+        for tok in tokens:
+            if tok.startswith('host:'):
+                hn = tok[5:].strip()
+                if hn not in known_hosts:
+                    bad_hosts.append(hn or tok)
+                else:
+                    host_targets.add(hn)
+                    all_pools.add(host_pool[hn])
+            elif tok.startswith('pool:'):
+                pn = norm_pool_token(tok, self.pool_of)
+                if pn not in known_pools:
+                    bad_pools.append(pn or tok)
+                else:
+                    pure_pools.add(pn)
+                    all_pools.add(pn)
+            elif tok in known_hosts:
+                host_targets.add(tok)
+                all_pools.add(host_pool[tok])
+            else:
+                pn = norm_pool_token(tok, self.pool_of)
+                if pn not in known_pools:
+                    bad_pools.append(pn or tok)
+                else:
+                    pure_pools.add(pn)
+                    all_pools.add(pn)
+        if bad_hosts:
+            raise ValueError(f'unknown host(s): {bad_hosts}; known hosts: {sorted(known_hosts)}')
+        if bad_pools:
+            raise ValueError(f'unknown pool(s): {bad_pools}; known: {sorted(known_pools)}, hosts: {sorted(known_hosts)}')
+        return all_pools, pure_pools, host_targets, host_of_pool
+
     def op_update(self, name, fields):
         t = self.tasks[name]
         if t.state in TERMINAL:                            # 11-20：对已结束作业的 update（compute_watch 对 failed 作业的 migrate 等）返回良性 ack，不抛
@@ -1035,19 +1110,60 @@ class Hub(PortableHub):
                 if not 0 < v <= 2000:
                     raise ValueError(f'{k} must be in (0, 2000] GiB')
                 t.req = dataclasses.replace(t.req, **{k: v})
-            elif k in ('pools_add', 'pools_set'):        # 11-19 migrate：作业名不变改可去的池（--after 链不断）
-                from schema import norm_pools
-                want = norm_pools(v, self.pool_of)
-                known_u = self.known_pools() | set(self.pool_of.values())
-                bad = [x for x in want if x not in known_u]
-                if bad:
-                    raise ValueError(f'unknown pool(s): {bad}; known: {sorted(known_u)}')
+            elif k in ('pools_add', 'pools_set'):        # 11-19 migrate：作业名不变改可去的池或机器（--after 链不断）
+                all_pools, pure_pools, host_targets, host_of_pool = self._resolve_migrate_targets(v)
                 if k == 'pools_set':
-                    t.pools = want
+                    t.pools = sorted(all_pools)
                     t.hdr.pop('excluded', None)
-                elif t.pools is not None:
-                    t.pools = sorted(set(t.pools) | set(want))
-                self.log('migrate', task=name, pools=t.pools, op=k)
+                    if host_targets:
+                        th = set(host_targets)
+                        for p in pure_pools:
+                            th |= host_of_pool.get(p, set())
+                        t.hdr['target_hosts'] = sorted(th)
+                    else:
+                        t.hdr.pop('target_hosts', None)
+                else:
+                    prev_pools = list(t.pools) if t.pools is not None else None
+                    if t.pools is not None:
+                        t.pools = sorted(set(t.pools) | all_pools)
+                    cur_hosts = set(t.hdr.get('target_hosts') or ())
+                    if cur_hosts:
+                        add_h = set(host_targets)
+                        for p in pure_pools:
+                            add_h |= host_of_pool.get(p, set())
+                        merged = cur_hosts | add_h
+                        if pure_pools and not host_targets and t.pools and all(host_of_pool.get(p) and host_of_pool[p] <= merged for p in t.pools):
+                            t.hdr.pop('target_hosts', None)
+                        else:
+                            t.hdr['target_hosts'] = sorted(merged)
+                    elif host_targets and prev_pools is not None:
+                        multi_new = any(
+                            len(host_of_pool.get(self.pool_of.get(h) or self.hosts[h]['pool'], ())) > 1
+                            and (self.pool_of.get(h) or self.hosts[h]['pool']) not in prev_pools
+                            for h in host_targets
+                        )
+                        if multi_new and all(host_of_pool.get(p) for p in prev_pools):
+                            th = set(host_targets)
+                            for p in prev_pools:
+                                th |= host_of_pool.get(p, set())
+                            for p in pure_pools:
+                                th |= host_of_pool.get(p, set())
+                            t.hdr['target_hosts'] = sorted(th)
+                self.log('migrate', task=name, pools=t.pools, op=k,
+                         **({'hosts': t.hdr['target_hosts']} if t.hdr.get('target_hosts') else {}))
+            elif k in ('hosts_set', 'hosts_add'):
+                raw = [x.strip() for x in (v.split(',') if isinstance(v, str) else (v or ())) if str(x).strip()]
+                prefixed = [x if x.startswith('host:') else f'host:{x}' for x in raw]
+                all_pools, _, host_targets, _ = self._resolve_migrate_targets(prefixed)
+                if k == 'hosts_set':
+                    t.pools = sorted(all_pools)
+                    t.hdr['target_hosts'] = sorted(host_targets)
+                    t.hdr.pop('excluded', None)
+                else:
+                    if t.pools is not None:
+                        t.pools = sorted(set(t.pools) | all_pools)
+                    t.hdr['target_hosts'] = sorted(set(t.hdr.get('target_hosts') or ()) | host_targets)
+                self.log('migrate', task=name, pools=t.pools, hosts=t.hdr.get('target_hosts'), op=k)
         self.db.put_task(t)
         self.dirty = True
         return to_doc(t) | {'script': None}
@@ -2454,7 +2570,10 @@ class Hub(PortableHub):
                 h.pop('shared_io_pause', None)
             paused = h['paused'] or low_mem or bool(shared_pause) or now - h['last'] > stale
             near = frozenset([h['pool']] + list(h.get('shared', [])) + self.pools_of.get(name, []))
-            hosts[name] = HostV(name, h['pool'], h['cpu'], h['ram'], paused, h['caps'], near, h.get('cpu_phys', 0.0), float(h.get('load1m') or 0.0))
+            hcaps = h['caps']
+            if h['pool'] == COLAB_POOL and 'no_drive' not in hcaps:
+                hcaps = hcaps | {'drive'}
+            hosts[name] = HostV(name, h['pool'], h['cpu'], h['ram'], paused, hcaps, near, h.get('cpu_phys', 0.0), float(h.get('load1m') or 0.0))
         for s in self.slots.values():
             if s.virtual and s.host not in hosts:
                 hosts[s.host] = HostV(s.host, s.pool, float(self.cfg.get('virtual_cpu', 8)), 0.0, False, frozenset())
@@ -2527,6 +2646,7 @@ class Hub(PortableHub):
         ready = []
         cp = self.policy.get('colab') or {}
         cmax = max((s.vram for s in self.slots.values() if s.pool == COLAB_POOL and s.index is not None), default=0.0)
+        any_drive_probed = any(('drive' in h.caps or 'no_drive' in h.caps) for h in hosts.values() if not h.paused and h.pool != COLAB_POOL)
         c_auto, c_why = set(), {}
         for t in self.tasks.values():
             if t.state in TERMINAL or (t.state == 'running' and not t.items):
@@ -2645,6 +2765,8 @@ class Hub(PortableHub):
             if rq is not t.req:
                 self.calib[t.id] = rq
             caps = frozenset(t.requires_cap)
+            if any_drive_probed and (script_needs_drive(t.script) or COLAB_POOL in (t.artifacts_in or ())):
+                caps = caps | {'drive'}
             c_why[t.id] = why_c = self.colab_auto_check(t, pools, rq, cp, cmax, extra_in, now)     # 11-19 自动 Colab 资格（预计算，不进求解器热循环）
             if not why_c:
                 c_auto.add(t.id)
@@ -2658,10 +2780,11 @@ class Hub(PortableHub):
             csha = t.hdr.get('code_sha')
             if csha and self.code_bytes(csha) > 0:          # 11-20 23:1x：代码快照当作“只计代价”的输入（solver.stage_plan code:）
                 extra_in = extra_in + ('code:' + csha,)
+            thosts = frozenset(t.hdr['target_hosts']) if (t.hdr or {}).get('target_hosts') else None
             ready.append(TaskV(t.id, t.line, t.priority, rq, t.submit_ts, t.filler, t.exclusive, t.resumable, t.fairness_group,
                                pools, prefer, caps,
                                tuple(t.artifacts_in) + extra_in, t.est_s, t.privacy_tier, bool(rows), todo, leased, workers[t.id], t.max_workers,
-                               family=fam_key(t), kind=task_kind(t)))
+                               family=fam_key(t), kind=task_kind(t), hosts=thosts))
         self.colab_auto, self.colab_why = frozenset(c_auto), c_why
         self._colab_static = {k: v for k, v in self._colab_static.items() if k in c_why}
         # 11-20：第 4 项 = 能否经中转搬运（work/work-static/env；数据集要登记了大小且 relay.stage_datasets 打开）
@@ -2990,8 +3113,10 @@ class Hub(PortableHub):
         starts only from ready_ts = max(submit_ts, max(parent.finished_ts)) after all parents are done."""
         for t in self.tasks.values():
             if (t.state != 'pending' or not t.pools or (t.hdr or {}).get('pin_reason') or (t.hdr or {}).get('excluded')
+                    or (t.hdr or {}).get('target_hosts')
                     or (t.hdr or {}).get('sync_wait') or not all(x in self.artifacts for x in t.artifacts_in)
-                    or not self.legacy_machines_pin(t)):
+                    or not self.legacy_machines_pin(t)
+                    or script_unaliased_abs_paths(t.script, (t.hdr or {}).get('path_aliases'))):
                 continue
             ps = [self.tasks.get(p) for p in t.after]
             if any(p is not None and p.state != 'done' for p in ps):
@@ -3592,6 +3717,10 @@ def why(hub, name, unpin=False):
         out['waiting_for'] = {p: hub.view['tasks'][p]['state'] for p in waiting}
     if ht is not None and ht.hdr.get('sync_wait'):
         out['waiting_for_sync'] = {p: ((hub.tasks[p].hdr or {}).get('sync') or {}).get('state') for p in ht.hdr['sync_wait'] if p in hub.tasks}
+    if ht is not None and ht.hdr.get('target_hosts'):
+        out['target_hosts'] = list(ht.hdr['target_hosts'])
+    if ht is not None and ht.hdr.get('pin_kept_why'):
+        out['pin_kept_why'] = ht.hdr['pin_kept_why']
     if ht is not None:
         v_src = []
         if ht.hdr.get('gpu_oom_sibling_from'):
@@ -3613,11 +3742,13 @@ def why(hub, name, unpin=False):
                 if r.get('host') in exc and str(r.get('reason', '')).startswith('pool '):
                     r['reason'] = f"启动即失败已自动排除（{exc[r['host']][:120]}）；修好后 xctl retry 恢复"
         tv = next((x for x in hub.snap.tasks if x.id == name), None)
-        if unpin and tv is not None and tv.pools is not None:
-            # 11-19 PIN 告警：同一套 explain，去掉池限制再判一次；钉住池以外“现在就放得下且数据已在本地”的主机
-            s2 = dataclasses.replace(hub.snap, tasks=tuple(dataclasses.replace(x, pools=None) if x.id == name else x for x in hub.snap.tasks))
+        if unpin and tv is not None and (tv.pools is not None or tv.hosts is not None):
+            # 11-19 PIN 告警：同一套 explain，去掉池/机器限制再判一次；钉住范围以外“现在就放得下且数据已在本地”的主机
+            s2 = dataclasses.replace(hub.snap, tasks=tuple(dataclasses.replace(x, pools=None, hosts=None) if x.id == name else x for x in hub.snap.tasks))
             ex = solver.explain(s2, name, time.time())
-            out['unpinned_fits'] = [r['host'] for r in ex.get('hosts', []) if r.get('pool') not in tv.pools and not r.get('reason')
+            out['unpinned_fits'] = [r['host'] for r in ex.get('hosts', [])
+                                    if ((tv.pools is not None and r.get('pool') not in tv.pools) or (tv.hosts is not None and r.get('host') not in tv.hosts))
+                                    and not r.get('reason')
                                     and r.get('stage_s') == 0 and any(n.endswith('fits now') for n in r.get('slots') or [])]
     if ht is not None:
         try:

@@ -524,10 +524,14 @@ class _Round:
         lex = (self.P.get('line_exclude_hosts') or {}).get(t.line)
         if lex and h.name in lex:
             return f'host {h.name} excluded for line {t.line} by line_gates'
+        if t.hosts is not None and h.name not in t.hosts:
+            return f'host {h.name} not in target hosts {sorted(t.hosts)}'
         if pools is not None and h.pool not in pools:
             return f'pool {h.pool} not in allowed {sorted(pools)}'
         miss = t.requires_cap - h.caps - _SOFT_CAPS   # 2026-11-18：colab = “Colab 兼容”，本地机器照样能放；burn 模式下 Colab 优先；a100 = 允许用 Colab A100
         if miss:
+            if 'drive' in miss and 'no_drive' in h.caps:
+                return f'missing capability {sorted(miss)} (host marked no_drive: Drive/proxy unreachable)'
             return f'missing capability {sorted(miss)}'
         if h.pool in DRIVE and COLAB_CAP not in t.requires_cap:
             return 'Colab 只接收声明 requires_cap=colab（带 Colab 侧输入清单）的作业'
@@ -570,7 +574,7 @@ class _Round:
     def best_fast(self, t, pools, vec, gpu):
         """无数据、无偏好、候选 Slot 全是现成自有卡时走懒惰堆快速路径；
         2026-11-23：纯 CPU 作业按 cpu_host_cost（剩余核/RAM/load1m/保护控制面与低内存机）动态排序，不再盲按作业个数平分。"""
-        hk = (pools, t.requires_cap, vec)
+        hk = (pools, t.hosts, t.requires_cap, vec)
         heap = self.fast.get(hk)
         if heap is None:
             heap, speeds = [], set()
@@ -619,7 +623,7 @@ class _Round:
 
     def elig_hosts(self, t, pools):
         lex = bool((self.P.get('line_exclude_hosts') or {}).get(t.line))
-        ek = (pools, t.requires_cap, t.line if lex else '')
+        ek = (pools, t.hosts, t.requires_cap, t.line if lex else '')
         hosts = self.elig.get(ek)
         if hosts is None:
             hosts = self.elig[ek] = [(n, h) for n, h in self.hosts_sorted if not self.host_filter(t, h, pools)]
@@ -1058,7 +1062,7 @@ def solve(s, now: float) -> list:
         hv_t = gpu_t and R.heavy(t)
         light_t = R._eval_proven_light(t) if gpu_t else False
         eff_sm_t = max(rq.sm, R._job_eff_sm(t.kind, rq.sm, t.family or t.id)) if gpu_t else 0.0
-        key = (pools, t.requires_cap, t.artifacts_in, R.group_tier.get(t.fairness_group) if t.fairness_group else None,
+        key = (pools, t.hosts, t.requires_cap, t.artifacts_in, R.group_tier.get(t.fairness_group) if t.fairness_group else None,
                hv_t, (t.family or t.id) if (hv_t and s.thru) else '',
                t.kind in WHOLE_KINDS if hv_t else False,
                (s.desc.get(t.id, 0) >= P['crit_solo']) if hv_t else False)

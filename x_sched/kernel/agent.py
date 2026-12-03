@@ -1344,6 +1344,24 @@ class Agent:
             self.emit('oom', attempt=j['attempt'], job=j['name'], **j['oom'])
             print(json.dumps(dict(ts=now, event='HOST_OOM_PREVENTED', job=j['name'], **j['oom'])), flush=True)
 
+    def _probe_drive_access(self):
+        """Short-timeout reachability probe for Google Drive API using current/configured proxy environment."""
+        env = {**os.environ, **{k: str(v) for k, v in (self.cfg.get('env') or {}).items() if v is not None}}
+        url = str(self.cfg.get('drive_probe_url') or 'https://www.googleapis.com/generate_204')
+        timeout = float(self.cfg.get('drive_probe_timeout_s', 3.0))
+        proxies = {}
+        for sch in ('https', 'http'):
+            pv = env.get(f'{sch}_proxy') or env.get(f'{sch.upper()}_PROXY')
+            if pv:
+                proxies[sch] = pv
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler(proxies)) if proxies else urllib.request.build_opener()
+        req = urllib.request.Request(url, method='HEAD', headers={'User-Agent': 'xkernel-probe'})
+        try:
+            with opener.open(req, timeout=timeout) as resp:
+                return 200 <= int(getattr(resp, 'status', 200)) < 400
+        except Exception:  # noqa: BLE001 — unreachable / bad proxy route / timeout
+            return False
+
     def detect_capabilities(self):
         caps = []
         def ok(cmd, timeout=10):
@@ -1366,7 +1384,12 @@ class Agent:
         py = (self.cfg.get('env') or {}).get('XP_PY')
         if py and os.access(py, os.X_OK) and ok([py, '-c', 'import importlib.util,sys;sys.exit(0 if importlib.util.find_spec("vllm") else 1)'], 30):
             caps.append('vllm')
-        self.caps = caps + [c for c in self.cfg.get('caps') or [] if c not in caps]     # 配置声明的能力（如 Colab 主机的 colab）
+        cfg_caps = list(self.cfg.get('caps') or [])
+        if (self.cfg.get('drive_probe', True) is not False
+                and os.environ.get('XK_SKIP_DRIVE_PROBE') != '1'
+                and 'drive' not in cfg_caps and 'no_drive' not in cfg_caps):
+            caps.append('drive' if self._probe_drive_access() else 'no_drive')
+        self.caps = caps + [c for c in cfg_caps if c not in caps]     # 配置声明的能力（如 Colab 主机的 colab）
 
     _ORPHAN_PY_WHITELIST = (
         'agent.py', 'mem_guard.py', 'gpu_idle_guard.py', 'hub.py', 'compute_dashboard.py', 'dashboard_recorder.py',
@@ -2731,7 +2754,7 @@ class Agent:
                 ):
                     self._io_probe_ts = now
                     self.run_io_probe(now)
-                if full and now - caps_ts > 3600:
+                if full and now - caps_ts > float(self.cfg.get('caps_interval_s', 600)):
                     caps_ts = now
                     threading.Thread(target=self.detect_capabilities, daemon=True).start()
                 if self.outbox:

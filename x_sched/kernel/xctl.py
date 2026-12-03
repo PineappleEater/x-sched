@@ -1436,8 +1436,8 @@ def main(argv=None):
     rt.add_argument('--cascade', action='store_true')
     mg = sub.add_parser('migrate')                 # 作业名不变，给 pending 作业加/设可去的机器或池
     mg.add_argument('names', nargs='+')
-    mg.add_argument('--to', required=True, help='逗号分隔的机器名或 pool:xxx')
-    mg.add_argument('--replace', action='store_true', help='替换原池（默认在原池上追加）')
+    mg.add_argument('--to', required=True, help='逗号分隔的池名（pool:xxx）或机器名（如 host-a / host:host-a）')
+    mg.add_argument('--replace', action='store_true', help='替换原池/机器白名单（默认在原配置上追加）')
     fm = sub.add_parser('family')
     fm.add_argument('action', choices=['list', 'hold', 'resume', 'colab-reset'])   # colab-reset：清掉该族“自动派 Colab 失败过”的记忆
     fm.add_argument('family', nargs='?', default='')
@@ -1619,7 +1619,9 @@ def main(argv=None):
         out = {}
         for n in a.names:
             try:
-                out[n] = post('/v1/update', dict(task=n, fields={k: [x.strip() for x in a.to.split(',') if x.strip()]})).get('pools')
+                res = post('/v1/update', dict(task=n, fields={k: [x.strip() for x in a.to.split(',') if x.strip()]}))
+                hosts = (res.get('hdr') or {}).get('target_hosts')
+                out[n] = dict(pools=res.get('pools'), hosts=hosts) if hosts else res.get('pools')
             except Exception as e:                 # noqa: BLE001  逐个报错，不中断整批
                 out[n] = f'error: {e}'
         return j(out)
