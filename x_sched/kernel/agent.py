@@ -2376,6 +2376,9 @@ class Agent:
 
     OOM_ALLOWED_RE = re.compile(r'([0-9]+(?:\.[0-9]+)?)\s*(GiB|MiB)\s+(?:is\s+)?allowed', re.I)
     OOM_FREE_RE = re.compile(r'of which\s+([0-9]+(?:\.[0-9]+)?)\s*(GiB|MiB)\s+is\s+free', re.I)
+    OOM_TOTAL_RE = re.compile(r'total capacity of\s+([0-9]+(?:\.[0-9]+)?)\s*(GiB|MiB)', re.I)
+    OOM_SELF_INUSE_RE = re.compile(r'(?:this process has\s+([0-9]+(?:\.[0-9]+)?)\s*(GiB|MiB)|([0-9]+(?:\.[0-9]+)?)\s*(GiB|MiB)\s+allocated\s+by\s+PyTorch)', re.I)
+    OOM_OTHER_PROC_RE = re.compile(r'Process\s+(\d+)\s+has\s+([0-9]+(?:\.[0-9]+)?)\s*(GiB|MiB)\s+memory\s+in\s+use', re.I)
     OOM_INUSE_RE = re.compile(r'([0-9]+(?:\.[0-9]+)?)\s*(GiB|MiB)\s+(?:memory\s+in\s+use|allocated\s+by\s+PyTorch)', re.I)
 
     @staticmethod
@@ -2384,24 +2387,49 @@ class Agent:
         return v / 1024.0 if str(unit).lower() == 'mib' else v
 
     def classify_gpu_oom(self, j, ln, peak_gib=0.0):
-        """11-27：区分 memory_fraction 配额硬限 OOM（OOM_QUOTA）与物理显存耗尽 OOM（OOM_PHYSICAL），便于一眼定档。"""
+        """Distinguish CO_LOCATION_OOM (shared card contention), OOM_QUOTA (memory fraction cap), and OOM_PHYSICAL."""
         cap = float(j.get('gpu_gib') or 0.0)
         gpus = getattr(self, 'gpus', None) or {}
         total = float((gpus.get(str(j.get('gpu'))) or {}).get('total_gib') or 0.0)
         m_allow = self.OOM_ALLOWED_RE.search(ln or '')
         m_free = self.OOM_FREE_RE.search(ln or '')
-        m_inuse = self.OOM_INUSE_RE.search(ln or '')
+        m_total = self.OOM_TOTAL_RE.search(ln or '')
+        m_self = self.OOM_SELF_INUSE_RE.search(ln or '')
         allowed_gib = self._to_gib(*m_allow.groups()) if m_allow else 0.0
         free_gib = self._to_gib(*m_free.groups()) if m_free else 0.0
+        parsed_total = self._to_gib(*m_total.groups()) if m_total else 0.0
+        card_total = total or parsed_total
+        my_pid = int(j.get('pid') or -1)
+        other_proc_gib = 0.0
+        for m_op in self.OOM_OTHER_PROC_RE.finditer(ln or ''):
+            if int(m_op.group(1)) != my_pid:
+                other_proc_gib += self._to_gib(m_op.group(2), m_op.group(3))
         used_gib = float(peak_gib or 0.0)
-        if used_gib <= 0 and m_inuse:
-            used_gib = self._to_gib(*m_inuse.groups())
-        # 判定配额硬限：日志含 allowed（来自 set_per_process_memory_fraction）且显著低于物理卡显存；
-        # 或预约 cap < 0.95 * total 且物理卡仍有明显空闲（free > 1 GiB）或峰值明显低于物理卡总显存
+        if used_gib <= 0 and m_self:
+            used_gib = self._to_gib(m_self.group(1) or m_self.group(3), m_self.group(2) or m_self.group(4))
+        elif used_gib <= 0 and other_proc_gib <= 0:
+            m_inuse = self.OOM_INUSE_RE.search(ln or '')
+            if m_inuse:
+                used_gib = self._to_gib(*m_inuse.groups())
+        if not m_allow and cap > 0 and used_gib < 0.85 * cap:
+            gpu_id = str(j.get('gpu'))
+            aid = j.get('attempt')
+            peer_jobs = [
+                oid for oid, oj in (getattr(self, 'jobs', None) or {}).items()
+                if oid != aid and str(oj.get('gpu')) == gpu_id and not oj.get('term_at')
+            ]
+            other_gib = max(other_proc_gib, max(0.0, card_total - used_gib - free_gib) if (card_total > 0 and m_free) else 0.0)
+            card_crammed = bool(m_free) and free_gib < 4.0 and (
+                (card_total > 0 and other_gib >= max(4.0, 0.20 * card_total)) or other_proc_gib >= 4.0
+            )
+            if peer_jobs or card_crammed:
+                if other_gib >= 1.0:
+                    return f'CO_LOCATION_OOM({used_gib:.1f}G/{cap:g}G,other={other_gib:.1f}G)'
+                return f'CO_LOCATION_OOM({used_gib:.1f}G/{cap:g}G)'
         is_quota = False
-        if m_allow and (total <= 0 or allowed_gib < 0.95 * total):
+        if m_allow and (card_total <= 0 or allowed_gib < 0.95 * card_total):
             is_quota = True
-        elif 0 < cap < 0.95 * total and (free_gib >= 1.0 or (0 < used_gib < 0.90 * total)):
+        elif 0 < cap < 0.95 * card_total and (free_gib >= 1.0 or (0 < used_gib < 0.90 * card_total)):
             is_quota = True
         if is_quota:
             lim = allowed_gib or cap
@@ -2410,7 +2438,7 @@ class Agent:
             if lim > 0:
                 return f'OOM_QUOTA(cap={lim:g}G)'
             return 'OOM_QUOTA'
-        phys = total or cap
+        phys = card_total or cap
         if used_gib > 0 and phys > 0:
             return f'OOM_PHYSICAL({used_gib:.1f}G/{phys:g}G)'
         if phys > 0:

@@ -68,6 +68,7 @@ class TaskV:
     family: str = ''                     # 作业族（Colab 扇出护栏：同族首个在 Colab 稳定 60 s 前不开第二个）
     kind: str = ''                       # 11-19 作业类型（# kind=，见 solver.KINDS）；'' = 未声明，按旧规则
     hosts: frozenset | None = None       # 可选机器级白名单（None = 池内任意主机；migrate --to <机器> --replace 设置）
+    avoid_slots: frozenset = frozenset() # 软避让卡槽（同卡撞车 CO_LOCATION_OOM 后优先换他卡，不饿死单卡池）
 
 
 @dataclass(frozen=True, slots=True)

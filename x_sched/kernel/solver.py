@@ -135,13 +135,21 @@ def excluded_seg(tok):
 
 
 def demand(req: Req, age_s: float, samples: dict | None, P=DEFAULTS) -> Req:
-    """D(family, tier)：前 3 分钟按申请值记账，之后按实测 P95 × 1.15（sm 为 0..1 比例，单作业封顶 1.0；缺的维度仍用申请值）。"""
+    """D(family, tier)：前 3 分钟按申请值记账，之后按实测 P95 × 1.15（sm 为 0..1 比例，单作业封顶 1.0；缺的维度仍用申请值）。
+    作业仍在主机 RAM 预热/仅建 CUDA 上下文（实测峰值 <1.5 GiB 或 sm 始终 <5%）时，绝不把显存记账压低到声明值以下。"""
     if age_s < P['measure_after_s'] or not samples:
         return req
     def p95(xs):
         xs = sorted(xs)
         return xs[min(len(xs) - 1, int(0.95 * len(xs)))] * P['margin']
     vals = [p95(samples[k]) if samples.get(k) else getattr(req, k) for k in ('vram', 'sm', 'cpu', 'ram')]
+    if req.vram > 0 and samples.get('vram') and vals[0] < req.vram:
+        v_max = max(float(x) for x in samples['vram'])
+        sm_s = samples.get('sm') or ()
+        cold_cuda = req.vram >= 4.0 and v_max < 1.5
+        no_gpu_compute = bool(sm_s) and max(float(x) for x in sm_s) < 0.05
+        if cold_cuda or no_gpu_compute:
+            vals[0] = req.vram
     if samples.get('sm'):
         vals[1] = min(1.0, vals[1])
     return Req(*vals)
@@ -798,6 +806,8 @@ class _Round:
                         score *= colab_mult
                     elif burn and COLAB_AUTO not in t.requires_cap:
                         score *= 0.01
+                if t.avoid_slots and sid in t.avoid_slots:
+                    score *= 100.0
                 tie = (u[2], round(load, 4) if gpu else 0.0, u[0] - sl.vram, sid)
                 if best is None or score < best[0] or (score == best[0] and tie < best[1]):
                     best = (score, tie, sid, sp[1])

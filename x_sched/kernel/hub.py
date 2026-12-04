@@ -20,6 +20,7 @@ except ImportError:
 DOOM_AFTER_S = 3600.0     # 11-20 #4：就绪满 60 分钟仍被纯配置原因挡住 → 判失败
 DOOM_STATIC = ('pool ', 'missing capability', 'Colab 只接收', 'needed artifact has no replica anywhere')
 GPU_OOM_MAX = 2           # 11-20 #3：GPU 显存不足自动加量换卡的最多次数
+CO_LOC_OOM_MAX = 3        # Co-location GPU OOM free re-schedule cap (keeps original VRAM quota, avoids congested slot)
 FAM_MIN_RUN_S = 600.0     # 未结束/失败尝试的同族样本门槛（10 分钟，避开秒退 0 峰值）
 FAM_MIN_DONE_S = 45.0     # 2026-11-23：正常 done 的短评测作业（中位 73s）满 45s 且有有效峰值即入样本库，打通校准与叠放闭环
 FAM_RAM_MARGIN = 1.2      # 11-19：同族主机内存估计 = 各作业 PSS 峰值的 P95 × 1.2
@@ -2339,20 +2340,78 @@ class Hub(PortableHub):
             self.alert(f"[{t.line}] {t.id} 就绪 {(now - ready_ts) / 60:.0f} 分钟，所有机器都因配置原因放不了，已判失败："
                        + '；'.join(rs)[:300] + "。改好作业头（池/能力/数据登记）后 xctl retry。", self.cfg.get('control_host', 'hub'))
 
+    def _detect_co_location_oom(self, t, a, now, card, peak, quota_need):
+        """Detect shared-card co-location OOM (peer job or foreign process) to prevent false 1.5x VRAM escalation."""
+        rsn = a.reason or ''
+        if 'CO_LOCATION_OOM' in rsn:
+            return True, 'agent_co_location'
+        if re.search(r'(?:[0-9.]+\s*(?:GiB|MiB)\s+(?:is\s+)?allowed)', rsn, re.I):
+            return False, ''
+        old = float(t.req.vram)
+        obs = max(float(peak or 0.0), float(quota_need or 0.0))
+        if old <= 0 or obs >= 0.85 * old:
+            return False, ''
+        a0 = a.started_ts or a.dispatched_ts or 0.0
+        a1 = a.finished_ts or now
+        peers = [
+            o.task for o in self.attempts.values()
+            if o.id != a.id and o.slot == a.slot
+            and (o.started_ts or o.dispatched_ts or 0.0) <= a1
+            and (o.finished_ts is None or o.finished_ts >= a0)
+        ]
+        if peers:
+            return True, f'peer_on_slot={peers[0]}'
+        m_free = re.search(r'of which\s+([0-9]+(?:\.[0-9]+)?)\s*(GiB|MiB)\s+is\s+free', rsn, re.I)
+        if m_free:
+            free_gib = float(m_free.group(1)) / (1024.0 if m_free.group(2).lower() == 'mib' else 1.0)
+            m_tot = re.search(r'total capacity of\s+([0-9]+(?:\.[0-9]+)?)\s*(GiB|MiB)', rsn, re.I)
+            ctot = (float(m_tot.group(1)) / (1024.0 if m_tot.group(2).lower() == 'mib' else 1.0)) if m_tot else float(card or 0.0)
+            other_gib = max(0.0, ctot - obs - free_gib) if ctot > 0 else 0.0
+            if free_gib < 4.0 and ctot > 0 and other_gib >= max(4.0, 0.20 * ctot):
+                return True, f'other_vram={other_gib:.1f}G,free={free_gib:.1f}G'
+        return False, ''
+
     def gpu_oom_escalate(self, t, a, now):
-        """Auto-escalate VRAM on GPU OOM (up to GPU_OOM_MAX times, without consuming retries).
-        Respects the task's allowed pools (and excluded hosts): if the escalated VRAM exceeds the
-        largest single-GPU slot in allowed pools (or physical OOM occurs on the pool's largest card),
-        fail immediately with OOM_EXCEEDS_POOL_MAX instead of leaving the task deadlocked in pending."""
-        n = int(t.hdr.get('gpu_oom_n', 0))
-        if n >= GPU_OOM_MAX or t.req.vram <= 0:
+        """Auto-escalate VRAM on genuine GPU OOM (up to GPU_OOM_MAX times, without consuming retries).
+        Co-location OOM (peer job or external process exhausting card memory well below declared VRAM)
+        is re-queued at the original VRAM request on another slot without 1.5x inflation."""
+        if t.req.vram <= 0:
             return False
         sl = self.slots.get(a.slot)
         card = float(sl.vram) if sl else 0.0
         peak = float((a.receipt or {}).get('vram_peak_gib') or 0)
-        m_q = re.search(r'OOM_QUOTA\(\s*([0-9.]+)\s*G\s*/', a.reason or '')
+        m_q = re.search(r'(?:OOM_QUOTA|CO_LOCATION_OOM)\(\s*([0-9.]+)\s*G\s*/', a.reason or '')
         quota_need = float(m_q.group(1)) if m_q else 0.0
         old = float(t.req.vram)
+        is_coloc, coloc_why = self._detect_co_location_oom(t, a, now, card, peak, quota_need)
+        if is_coloc:
+            cn = int(t.hdr.get('co_loc_oom_n', 0))
+            if cn >= CO_LOC_OOM_MAX:
+                return False
+            obs = max(peak, quota_need)
+            prev_reason = a.reason or ''
+            if 'CO_LOCATION_OOM' not in prev_reason:
+                a.reason = f'CO_LOCATION_OOM (used {obs:g}G/{old:g}G, {coloc_why}; {prev_reason})'
+                self.db.put_attempt(a)
+            t.hdr['co_loc_oom_n'] = cn + 1
+            t.hdr.setdefault('co_loc_oom', []).append(dict(host=a.host, slot=a.slot, card=card, req=old, peak=obs, why=coloc_why, ts=round(now)))
+            av = dict(t.hdr.get('co_loc_avoid_slots') or {})
+            av[a.slot] = round(now + 600.0)
+            t.hdr['co_loc_avoid_slots'] = av
+            t.state = 'pending'
+            self.db.put_task(t)
+            self.dirty = True
+            self.log('GPU_CO_LOCATION_OOM', task=t.id, host=a.host, slot=a.slot, card=card, req=old, peak=obs,
+                     why=coloc_why, n=cn + 1)
+            self.alert(
+                f"[{t.line}] {t.id} CO_LOCATION_OOM on {a.slot} (used {obs:g}G/{old:g}G, {coloc_why}); "
+                f"re-queued at original {old:g} GiB onto another slot ({cn + 1}/{CO_LOC_OOM_MAX}, no inflation)",
+                self.cfg.get('control_host', 'hub'),
+            )
+            return True
+        n = int(t.hdr.get('gpu_oom_n', 0))
+        if n >= GPU_OOM_MAX:
+            return False
         new = max(old * 1.5, peak * 1.2, quota_need * 1.15, old + 4.0)
         full_card = bool(card and old >= 0.85 * card)
         if full_card:
@@ -2452,7 +2511,7 @@ class Hub(PortableHub):
         self.log('exit', attempt=a.id, host=a.host, rc=rc, state=a.state, reason=a.reason)
         stage_fail = self.colab_stage_result(t, a, now)
         self.colab_auto_failed(t, a, now)
-        if a.state == 'failed' and not stage_fail and not is_host_oom and not a.reason.startswith('GPU_OOM'):
+        if a.state == 'failed' and not stage_fail and not is_host_oom and not a.reason.startswith(('GPU_OOM', 'CO_LOCATION_OOM')):
             self.family_breaker(t, a, now)
         elif a.state == 'done':
             self.family_autoresume(t, a, now)
@@ -2499,7 +2558,7 @@ class Hub(PortableHub):
                 self.db.put_task(t)
                 self.dirty = True
                 return
-            if a.state == 'failed' and a.reason.startswith('GPU_OOM') and self.gpu_oom_escalate(t, a, now):
+            if a.state == 'failed' and a.reason.startswith(('GPU_OOM', 'CO_LOCATION_OOM')) and self.gpu_oom_escalate(t, a, now):
                 return
             # 2026-11-23：全局硬熔断上限（持久化在 t.hdr['bad_attempts']，op_retry 清零），终结 lost / quick fail 不消耗 tries 导致的数百次风暴（绝不计入 preempted）
             if a.state in ('failed', 'lost') and not self.oom_free(a):
@@ -2622,8 +2681,16 @@ class Hub(PortableHub):
             ck = calib_key(fam_key(t))
             cal_rq = self.calibrated(t, fam_vram.get(ck), fam_ram.get(ck), fam_cpu.get(ck))
             D = solver.demand(cal_rq, age, a.samples)
+            vram_strict = str((t.hdr or {}).get('vram_strict') or '').strip().lower() in ('1', 'true', 'yes')
+            packed_k = int((t.hdr or {}).get('packed') or 0)
+            tkind = task_kind(t)
+            has_gpu_compute = any(float(x) >= 0.05 for x in ((a.samples or {}).get('sm') or ()))
             if t.exclusive:
-                D = Req(t.req.vram, 1.0, D.cpu, D.ram)
+                D = Req(max(t.req.vram, D.vram), 1.0, D.cpu, D.ram)
+            elif cal_rq.vram > 0 and (vram_strict or packed_k > 1 or tkind in solver.HEAVY_KINDS or not has_gpu_compute):
+                floor_v = t.req.vram if vram_strict else cal_rq.vram
+                if D.vram < floor_v:
+                    D = Req(floor_v, D.sm, D.cpu, D.ram)
             D = self.cpu_upward_adjust(a, t, D, age, cpu_cal=cal_rq.cpu < t.req.cpu)
             D = self.cpu_lend_adjust(a, t, D, now)
             self.booked[a.id] = D
@@ -2781,10 +2848,12 @@ class Hub(PortableHub):
             if csha and self.code_bytes(csha) > 0:          # 11-20 23:1x：代码快照当作“只计代价”的输入（solver.stage_plan code:）
                 extra_in = extra_in + ('code:' + csha,)
             thosts = frozenset(t.hdr['target_hosts']) if (t.hdr or {}).get('target_hosts') else None
+            av_map = (t.hdr or {}).get('co_loc_avoid_slots') or {}
+            av_slots = frozenset(k for k, exp in av_map.items() if float(exp or 0) > now)
             ready.append(TaskV(t.id, t.line, t.priority, rq, t.submit_ts, t.filler, t.exclusive, t.resumable, t.fairness_group,
                                pools, prefer, caps,
                                tuple(t.artifacts_in) + extra_in, t.est_s, t.privacy_tier, bool(rows), todo, leased, workers[t.id], t.max_workers,
-                               family=fam_key(t), kind=task_kind(t), hosts=thosts))
+                               family=fam_key(t), kind=task_kind(t), hosts=thosts, avoid_slots=av_slots))
         self.colab_auto, self.colab_why = frozenset(c_auto), c_why
         self._colab_static = {k: v for k, v in self._colab_static.items() if k in c_why}
         # 11-20：第 4 项 = 能否经中转搬运（work/work-static/env；数据集要登记了大小且 relay.stage_datasets 打开）
