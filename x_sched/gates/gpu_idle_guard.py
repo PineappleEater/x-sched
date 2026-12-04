@@ -24,6 +24,8 @@ WS = os.environ.get('PHD_WS') or os.path.abspath(os.path.join(HERE, '..', '..'))
 IDLE_BUSY, IDLE_CORES, IDLE_GRANTED = 0.15, 2.0, 8.0
 MIN_WINDOW_S, MIN_AGE_S = 180, 240
 VLLM_WARMUP_AGE_S, VLLM_MIN_WINDOW_S = 900, 600   # 12-02（SF-0143-6218）：vLLM/大模型冷启动权重加载期豁免（满 15m 且窗口 ≥10m 或显存/吞吐已就绪才判空转）
+COLD_CUDA_VRAM_GIB = 1.5
+PREHEAT_MAX_AGE_S = VLLM_WARMUP_AGE_S
 _LLM_COLDSTART_RE = re.compile(
     r'\b(vllm|sglang|llm[-_]?serve|nemotron|qwen|llama|deepseek|mistral|mixtral|gemma|baichuan|internlm)\b',
     re.I,
@@ -222,21 +224,56 @@ def io_progress_recent(a, now, win_min=None):
     return False
 
 
+def _recent_half_p50(a, r, key='recent_gpu_busy_p50', fallback_sm=True):
+    """返回最近半程/稳态窗口的 GPU 忙碌率中位数（若回执未提供则回退读 a['samples']['sm'] 后半段）。"""
+    v = r.get(key)
+    if isinstance(v, (int, float)):
+        return float(v)
+    if fallback_sm:
+        sm = (a.get('samples') or {}).get('sm') or ()
+        vals = [float(x) for x in sm if isinstance(x, (int, float)) and x >= 0]
+        if len(vals) >= 4:
+            half = sorted(vals[len(vals) // 2:])
+            return half[len(half) // 2]
+    return None
+
+
+def _in_ram_preheat(a, t, r, age, now):
+    """2026-12-05 (SF-20261204-2014-ac6b)：对齐 44887576 的 cold CUDA 判定（<1.5 GiB）——
+    一次性 CPU/RAM 预热阶段（尚未实质分配 CUDA 显存，或首次实质分配显存后稳态窗口未满 MIN_WINDOW_S）不判空转。"""
+    gpu_gib = float((t or {}).get('gpu_gib') or 0.0)
+    vpeak = r.get('vram_peak_gib')
+    if gpu_gib >= 4.0 and isinstance(vpeak, (int, float)) and vpeak < COLD_CUDA_VRAM_GIB and age < PREHEAT_MAX_AGE_S:
+        return True
+    act_ts = r.get('cuda_active_ts')
+    if isinstance(act_ts, (int, float)) and act_ts > 0 and now - float(act_ts) < MIN_WINDOW_S:
+        return True
+    return False
+
+
 def classify(a, t, now):
     """一个在跑尝试 → 'idle' | 'good' | None（数据不够或不是 GPU 作业）。"""
     if (a.get('state') != 'running') or not float((t or {}).get('gpu_gib') or 0) > 0:
         return None
     r = a.get('receipt') or {}
     win, busy = float(r.get('window_s') or 0), r.get('gpu_busy_ratio')
-    if win < MIN_WINDOW_S or busy is None:
-        return None
-    if busy >= CLEAR_BUSY:
+    ss_win, ss_busy = float(r.get('steady_window_s') or 0), r.get('steady_gpu_busy_ratio')
+    if ss_busy is not None and ss_win >= MIN_WINDOW_S:
+        eff_busy, eff_win = float(ss_busy), ss_win
+    else:
+        if win < MIN_WINDOW_S or busy is None:
+            return None
+        eff_busy, eff_win = float(busy), win
+    rec_p50 = _recent_half_p50(a, r)
+    if eff_busy >= CLEAR_BUSY or (rec_p50 is not None and rec_p50 >= CLEAR_BUSY and eff_win >= MIN_WINDOW_S):
         return 'good'
     cores, granted = r.get('cpu_cores_avg'), float(r.get('cpu_granted') or (a.get('booked') or {}).get('cpu') or 0)
     age = now - float(a.get('started_ts') or now)
-    if _in_model_coldstart(a, t, r, age, win):
+    if _in_model_coldstart(a, t, r, age, eff_win) or _in_ram_preheat(a, t, r, age, now):
         return None
-    if age >= MIN_AGE_S and busy < IDLE_BUSY and cores is not None and cores < IDLE_CORES and granted >= IDLE_GRANTED:
+    if rec_p50 is not None and rec_p50 >= IDLE_BUSY:
+        return None
+    if age >= MIN_AGE_S and eff_busy < IDLE_BUSY and cores is not None and cores < IDLE_CORES and granted >= IDLE_GRANTED:
         return 'idle'
     return None
 
@@ -266,16 +303,21 @@ def cpu_bound_gpu(a, t, now):
         return None
     r = a.get('receipt') or {}
     busy, bwin = r.get('gpu_busy_ratio'), float(r.get('window_s') or 0)
+    ss_busy, sswin = r.get('steady_gpu_busy_ratio'), float(r.get('steady_window_s') or 0)
     cutil, cwin = r.get('card_util_avg'), float(r.get('card_util_window_s') or 0)
-    if _in_model_coldstart(a, t, r, age, max(bwin, cwin)):
+    if _in_model_coldstart(a, t, r, age, max(bwin, cwin, sswin)) or _in_ram_preheat(a, t, r, age, now):
         return None
-    if busy is not None and bwin >= MIN_WINDOW_S:
+    if ss_busy is not None and sswin >= MIN_WINDOW_S:
+        util, uwin, stacked = float(ss_busy), sswin, False
+    elif busy is not None and bwin >= MIN_WINDOW_S:
         util, uwin, stacked = float(busy), bwin, False
     elif cutil is not None and cwin >= MIN_WINDOW_S:
         util, uwin, stacked = float(cutil), cwin, (int(r.get('card_jobs') or 1) > 1)
     else:
         return None
-    if util >= CPU_BOUND_GPU_MAX:
+    rec_p50 = _recent_half_p50(a, r)
+    rec_cp50 = _recent_half_p50(a, r, key='recent_card_util_p50', fallback_sm=False)
+    if util >= CPU_BOUND_GPU_MAX or (rec_p50 is not None and rec_p50 >= CPU_BOUND_GPU_MAX) or (rec_cp50 is not None and rec_cp50 >= CPU_BOUND_GPU_MAX):
         return None
     cores = r.get('cpu_cores_avg')
     granted = float(r.get('cpu_granted') or (a.get('booked') or {}).get('cpu') or 0)

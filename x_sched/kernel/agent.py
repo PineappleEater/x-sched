@@ -1194,23 +1194,40 @@ class Agent:
             if vals:
                 j['vram_gib'] = round(max(vals), 3)
                 r['vram_peak'] = round(max(r.get('vram_peak', 0), *vals), 3)
+                if r.get('cuda_active_ts') is None and r['vram_peak'] >= 1.5:
+                    r['cuda_active_ts'] = now
             # 11-21 用户批准：破除 alone 盲区 + 抓多进程 CUDA 上下文泄漏。
             # 即使同卡叠放（not alone），整卡利用率也是同卡每个作业 GPU 忙碌率的严格上界，始终记入 card_util_avg/card_jobs；
             # 独占窗口语义（gpu_busy_ratio）保持不变以兼容现有收据与自动解除逻辑。
             card_jobs = len(on_card.get(str(j['gpu']), []))
             if now - j['t0'] >= warm and isinstance(g.get('util'), (int, float)):
                 cu = min(max(g['util'], 0.0), 100.0) / 100
+                if r.get('cuda_active_ts') is None and cu >= 0.05:
+                    r['cuda_active_ts'] = now
                 r['card_n'] = r.get('card_n', 0) + 1
                 r['card_util_sum'] = r.get('card_util_sum', 0.0) + cu
                 r.setdefault('card_first', now)
                 r['card_last'] = now
                 r['card_jobs'] = card_jobs
+                ct = r.setdefault('card_tail', [])
+                ct.append(round(cu, 3))
+                if len(ct) > 60:
+                    del ct[:-60]
                 if alone:
                     j['busy'] = cu
                     r['n'] = r.get('n', 0) + 1
                     r['busy_sum'] = r.get('busy_sum', 0.0) + cu
                     r.setdefault('first', now)
                     r['last'] = now
+                    bt = r.setdefault('busy_tail', [])
+                    bt.append(round(cu, 3))
+                    if len(bt) > 60:
+                        del bt[:-60]
+                    if r.get('cuda_active_ts') is not None:
+                        r['ss_n'] = r.get('ss_n', 0) + 1
+                        r['ss_busy_sum'] = r.get('ss_busy_sum', 0.0) + cu
+                        r.setdefault('ss_first', now)
+                        r['ss_last'] = now
             own_p = (g.get('own_procs') or {}).get(j['pid'])
             if own_p is None:
                 own_p = self._torch_cuda_procs(j['name'], now)
@@ -1256,6 +1273,20 @@ class Agent:
             out['halving'] = j['halving']
         if n >= mins and window >= (min(30, minw) if final else minw):
             out.update(gpu_busy_ratio=round(r['busy_sum'] / n, 3), samples=n, window_s=round(window), source='node-host', final=final)
+        if r.get('cuda_active_ts') is not None:
+            out['cuda_active_ts'] = round(float(r['cuda_active_ts']), 1)
+        sn = r.get('ss_n', 0)
+        swin = r.get('ss_last', 0) - r.get('ss_first', 0) if sn else 0
+        if sn >= mins and swin >= (min(30, minw) if final else minw):
+            out.update(steady_gpu_busy_ratio=round(r['ss_busy_sum'] / sn, 3), steady_window_s=round(swin))
+        bt = r.get('busy_tail') or ()
+        if len(bt) >= mins:
+            half = sorted(bt[len(bt) // 2:])
+            out['recent_gpu_busy_p50'] = round(float(half[len(half) // 2]), 3)
+        ct = r.get('card_tail') or ()
+        if len(ct) >= mins:
+            chalf = sorted(ct[len(ct) // 2:])
+            out['recent_card_util_p50'] = round(float(chalf[len(chalf) // 2]), 3)
         cn = r.get('card_n', 0)
         cwin = r.get('card_last', 0) - r.get('card_first', 0) if cn else 0
         if cn >= mins and cwin >= (min(30, minw) if final else minw):
