@@ -110,6 +110,7 @@ class Base(unittest.TestCase):
         self.hub.end_attempt(a, 0, self.now + 1, '')
         self.hub.relay.pump()
         self.hub.relay.pump()
+        self.hub.relay.pump()
 
     TRAIN = '#!/bin/bash\n# line=rl\n# outputs=ng/ck/m3-f0/train-v1/last_model.pth,ng/ck/m3-f0/train-v1/complete.json\ntrue\n'
     EVAL = ('#!/bin/bash\n# line=rl\n# code=ng\ncd "$XP_WORK"\nexec "$XP_PY" ng/export.py --output-dir "$XP_WORK/ng/exports/m3/mcd/f0" '
@@ -369,6 +370,8 @@ class RegisterAndBackfill(Base):
 
     def test_backfill_syncs_historical_done_to_home(self):
         t = self.submit('rl-train-m3-f0', self.TRAIN)
+        # A historical DB entry predates the output verification flag.
+        t.hdr.pop('_verify_outputs', None)
         Bw = self.dirs['pool:b']['work']
         write(os.path.join(Bw, 'ng/ck/m3-f0/train-v1/last_model.pth'), 'w')
         write(os.path.join(Bw, 'ng/ck/m3-f0/train-v1/complete.json'), '{}')
@@ -534,6 +537,79 @@ class VerifyOutputsGuards(Base):
         self.hub.attempts[a1.id] = a1
         self.finish_on(t, 'b')
         self.assertEqual(t.hdr['sync']['state'], 'synced', t.hdr['sync'])
+
+    def test_explicit_exemption_preserves_legacy_mixed_directory(self):
+        script = '#!/bin/bash\n# line=rl\n# outputs=ng/runs/rl-resume-s0\ntrue\n'
+        t = self.submit('rl-resume-s0', script, outputs_verify_exempt='third-party fixed checkpoint')
+        Bw = self.dirs['pool:b']['work']
+        old_ckpt = os.path.join(Bw, 'ng/runs/rl-resume-s0/ckpt.pt')
+        fresh_pred = os.path.join(Bw, 'ng/runs/rl-resume-s0/predictions.jsonl')
+        write(old_ckpt, 'old-ckpt')
+        old_ts = self.now - 600
+        os.utime(old_ckpt, (old_ts, old_ts))
+        write(fresh_pred, '{"ok":1}\n')
+        self.finish_on(t, 'b')
+        self.assertEqual(t.hdr['sync']['state'], 'synced', t.hdr['sync'])
+        self.assertIn('work:rl-resume-s0', self.hub.artifacts)
+        # 正常 done+synced 仍不可 retry
+        with self.assertRaises(ValueError):
+            self.hub.op_retry('rl-resume-s0', self.now + 10)
+
+    def test_array_verifies_outputs_from_workers_with_successful_items(self):
+        parent = self.submit('array-parent', '# line=rl\n# outputs=results\n# expect_files=2\ntrue', items=2)
+        child = self.submit('array-child', '# line=rl\n# after=array-parent\ntrue')
+        # The worker on b successfully reported both items before losing its terminal heartbeat.
+        for host, state in (('a', 'done'), ('b', 'lost')):
+            a = Attempt(f'array-parent-{host}', parent.id, host, f'{host}/cpu', None,
+                        parent.req, state, self.now, self.now)
+            self.hub.attempts[a.id] = a
+        for row in self.hub.items[parent.id]:
+            row.update(state='done', worker='array-parent-b', rc=0)
+        b_work = self.dirs['pool:b']['work']
+        write(os.path.join(b_work, 'results/one'), '1')
+        self.hub.check_array(parent, self.now + 1)
+        self.hub.relay.pump()
+        self.assertEqual(parent.state, 'outputs_missing')
+        self.assertEqual(parent.hdr['sync']['pool'], 'pool:b')
+        self.assertNotIn(child.id, {t.id for t in self.hub.build_snapshot(self.now + 2).tasks})
+
+        write(os.path.join(b_work, 'results/two'), '2')
+        self.hub.op_portable({'sync': parent.id}, self.now + 2)
+        for _ in range(3):
+            self.hub.relay.pump()
+        self.assertEqual(parent.state, 'done')
+        self.assertEqual(parent.hdr['sync']['pool'], 'pool:a')
+        self.assertTrue(os.path.exists(os.path.join(self.dirs['pool:a']['work'], 'results/two')))
+        self.assertIn(child.id, {t.id for t in self.hub.build_snapshot(self.now + 3).tasks})
+
+    def test_gate_checks_count_and_keeps_child_held_after_archival(self):
+        parent = self.submit('count-parent', '# line=rl\n# outputs=results\n# expect_files=2\ntrue')
+        child = self.submit('count-child', '# line=rl\n# after=count-parent\ntrue')
+        write(os.path.join(self.dirs['pool:a']['work'], 'results/one'), '1')
+        self.finish_on(parent, 'a')
+        self.assertEqual(parent.state, 'outputs_missing')
+        self.assertIn('expected 2', parent.hdr['sync']['detail'])
+        self.assertNotIn(parent.id, self.hub.db.archive(self.now + 100000))
+        self.assertNotIn(child.id, {t.id for t in self.hub.build_snapshot(self.now + 3).tasks})
+        self.assertEqual(child.hdr.get('sync_wait'), [parent.id])
+        write(os.path.join(self.dirs['pool:a']['work'], 'results/two'), '2')
+        self.hub.op_portable({'sync': parent.id}, self.now + 4)
+        self.hub.relay.pump()
+        self.assertEqual(parent.state, 'done')
+        self.assertIn(child.id, {t.id for t in self.hub.build_snapshot(self.now + 5).tasks})
+
+    def test_cross_pool_unchanged_content_with_stale_home_mtime_is_held(self):
+        parent = self.submit('stale-home', '# line=rl\n# outputs=results/one\n# expect_files=1\ntrue')
+        child = self.submit('stale-child', '# line=rl\n# after=stale-home\ntrue')
+        for pool in ('pool:a', 'pool:b'):
+            write(os.path.join(self.dirs[pool]['work'], 'results/one'), 'identical')
+        old = self.now - 1
+        home_file = os.path.join(self.dirs['pool:a']['work'], 'results/one')
+        os.utime(home_file, (old, old))
+        self.finish_on(parent, 'b')
+        self.assertEqual(parent.hdr['sync']['pool'], 'pool:a')
+        self.assertEqual(parent.state, 'outputs_missing')
+        self.assertNotIn(child.id, {t.id for t in self.hub.build_snapshot(self.now + 3).tasks})
 
     def test_submit_lint_and_xp_job_base(self):
         s_bad = '#!/bin/bash\n# line=rl\n# outputs=ng/runs/rl-eval-s0\nmkdir -p "$XP_WORK/ng/runs/$XP_JOB"\n'

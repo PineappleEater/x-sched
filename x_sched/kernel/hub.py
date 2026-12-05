@@ -497,6 +497,17 @@ class Hub(PortableHub):
                         h[k] = str(sp[k]).strip()
                 t = task_from_header(name, sp.get('script') or '', h, now, self.pool_of)
                 t.hdr['_measured_vram'] = True
+                expected = str(h.get('expect_files', 0))
+                if not re.fullmatch(r'[0-9]+', expected):
+                    raise ValueError('expect_files must be a nonnegative integer')
+                t.hdr['expect_files'] = int(expected)
+                if h.get('outputs') and h['outputs'] != ['none'] and not h.get('outputs_verify_exempt'):
+                    if self.relay.enabled:
+                        t.hdr['_verify_outputs'] = True
+                    else:
+                        self.log('output_verification_unavailable', task=name, action='configure a reachable relay pool')
+                elif int(expected) and not h.get('outputs_verify_exempt'):
+                    raise ValueError('expect_files requires # outputs=...')
             except (ValueError, TypeError) as e:
                 rejected[name] = [str(e)]
                 continue
@@ -1004,8 +1015,9 @@ class Hub(PortableHub):
     def op_retry(self, name, now):
         t = self.tasks[name]
         sync_missing = t.state == 'done' and ((t.hdr or {}).get('sync') or {}).get('state') == 'outputs_missing'
-        if t.state not in ('failed', 'cancelled') and not sync_missing:
-            raise ValueError(f'task {name} is {t.state}; only failed/cancelled (or done with outputs_missing) tasks can be retried')
+        verify_failed = t.state == 'outputs_missing'
+        if t.state not in ('failed', 'cancelled') and not (verify_failed or sync_missing):
+            raise ValueError(f'task {name} is {t.state}; retry requires failed, cancelled or outputs_missing')
         t.state, t.tries, t.finished_ts = 'pending', 0, None
         t.hdr.pop('bad_attempts', None)
         t.hdr.pop('sync', None)
@@ -1017,7 +1029,7 @@ class Hub(PortableHub):
             t.pools = t.hdr.pop('pools0')
             t.hdr.pop('excluded', None)
         for i, it in enumerate(self.items.get(name, [])):
-            if it['state'] in ('failed', 'cancelled', 'leased'):
+            if verify_failed or it['state'] in ('failed', 'cancelled', 'leased'):
                 it.update(state='todo', worker=None, tries=0)
                 self.db.put_item(name, i, it)
         self.db.put_task(t)
@@ -1442,9 +1454,17 @@ class Hub(PortableHub):
 
     def check_array(self, t, now):
         rows = self.items.get(t.id) or []
-        if t.state in TERMINAL or not rows or any(r['state'] in ('todo', 'leased') for r in rows):
+        if t.state in (*TERMINAL, 'verifying_outputs') or not rows or any(r['state'] in ('todo', 'leased') for r in rows):
             return
-        self.finish_task(t, 'failed' if any(r['state'] == 'failed' for r in rows) else 'done', now)
+        if any(r['state'] == 'failed' for r in rows):
+            self.finish_task(t, 'failed', now)
+        elif t.hdr.get('_verify_outputs'):
+            attempts = [a for a in self.attempts.values() if a.task == t.id]
+            if any(a.state in ALIVE for a in attempts):
+                return
+            self.finish_successful_task(t, self.array_output_host(t), now)
+        else:
+            self.finish_task(t, 'done', now)
 
     def pool_viable(self, t, pool):
         """该池里是否有主机能跑 t：所需的已登记数据都在它可读的池里（allow_stage 关闭时缺数据就去不了）；Colab 只接 requires_cap=colab。"""
@@ -1563,6 +1583,21 @@ class Hub(PortableHub):
         self.__dict__.setdefault('_code_bytes', {})[sha] = len(data)
         self.__dict__.setdefault('_code_members', {})[sha] = members
         return dict(sha=sha, bytes=len(data))
+
+    def finish_successful_task(self, t, host, now, started_ts=None):
+        self.done_host[t.id] = host
+        if t.hdr.get('_verify_outputs'):
+            t.state = 'verifying_outputs'
+            self.dirty = True
+        else:
+            self.finish_task(t, 'done', now)
+        try:
+            self.on_task_done(t, host, now, started_ts=started_ts)
+        except Exception as exc:
+            if t.state == 'verifying_outputs':
+                self.fail_output_verification(t, now, self.out_pool(host), str(exc))
+            else:
+                traceback.print_exc()
 
     def finish_task(self, t, state, now):
         t.state, t.finished_ts = state, now
@@ -2548,12 +2583,7 @@ class Hub(PortableHub):
                     self.db.put_item(t.id, i, it)
             self.check_array(t, now)
         elif a.state == 'done':
-            self.done_host[a.task] = a.host
-            self.finish_task(t, 'done', now)
-            try:
-                self.on_task_done(t, a.host, now, started_ts=a.started_ts)       # 11-20：登记 work:<task>，不在 home 跑的回 home
-            except Exception:  # noqa: BLE001 — 登记失败不影响作业结束
-                traceback.print_exc()
+            self.finish_successful_task(t, a.host, now, started_ts=a.started_ts)
         else:
             # 2026-11-18：启动后 120 s 内就非 0 退出，多半是这台机器的环境不兼容（缺代码、软链接越界、解释器不对），
             # 排除该机器的池改派别处，不耗重试；所有池都排除完才真正判失败（上线时 gpu-cluster 环境问题曾级联拖垮数百作业）。
@@ -2780,6 +2810,10 @@ class Hub(PortableHub):
                 t.tries = t.max_retries + 1
                 self.finish_task(t, 'failed', now)
                 continue
+            output_wait = [p.id for p in parents if p is not None and p.state in ('verifying_outputs', 'outputs_missing')]
+            if output_wait and t.hdr.get('sync_wait') != output_wait[:5]:
+                t.hdr['sync_wait'] = output_wait[:5]
+                self.log('SYNC_GATE_WAIT', task=t.id, parents=output_wait[:5])
             if not all(p is None or p.state == 'done' for p in parents) or any(x != 'DONE' for x in ext):
                 continue
             pend = sync_gate(parents, now)            # 11-20 07:5x：上游 done 但产出还没回 home（measuring/syncing）→ 下游不算就绪

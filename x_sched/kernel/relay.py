@@ -102,10 +102,20 @@ def manifest_script(items):
         key, base, rels = row[0], row[1], row[2]
         allow_partial = bool(row[3]) if len(row) > 3 else False
         min_mtime = int(row[4]) if len(row) > 4 and row[4] else 0
-        pats = ' '.join(rels)
+        strict_after = float(row[5] or 0) if len(row) > 5 else 0
+        pats = ' '.join(rels)             # rels 已过 SAFE 校验：只含 [\w.*/-]，不加引号以便通配展开
         miss_cond = '[ -z "$L" ]' if allow_partial else '[ -n "$MISS" ] || [ -z "$L" ]'
         stale_check = ''
-        if min_mtime > 0:
+        if strict_after:
+            checker = shlex.quote(
+                "import os, sys; paths = set(sys.stdin.buffer.read().rstrip(bytes([0])).split(bytes([0]))); "
+                "sys.exit(6 if any(p and os.stat(p).st_mtime <= float(sys.argv[1]) for p in paths) else 0)"
+            )
+            stale_check = (
+                f'find -L $L $F -print0 | python3 -c {checker} {strict_after!r}; CK=$?\n'
+                f'if [ "$CK" -ne 0 ]; then echo "ITEM {key} $CK - 0 0 $(echo $L | tr \' \' \'|\')"; exit 0; fi\n'
+            )
+        elif min_mtime > 0:
             t_stamp = _time.strftime('%Y%m%d%H%M.%S', _time.gmtime(max(1, min_mtime - 1)))
             stale_cond = '[ -z "$FRESH" ]' if allow_partial else '[ -n "$STALE" ]'
             narrow_l = 'L="$FRESH"' if allow_partial else ':'
@@ -131,7 +141,7 @@ if {miss_cond}; then echo "ITEM {key} 3 - 0 0 $(echo $MISS | tr ' ' '|')"; exit 
 set -f; F="-type f -not -path */__pycache__/* -not -name *.pyc"
 {stale_check}S=$(find -L $L $F -print0 | sort -z | xargs -0 -r sha256sum | sha256sum | cut -c1-64)
 B=$(find -L $L $F -print0 | xargs -0 cat | wc -c | tr -d ' ')
-N=$(find -L $L $F | wc -l | tr -d ' ')
+N=$(find -L $L $F -print0 | sort -zu | tr -cd '\\000' | wc -c | tr -d ' ')
 echo "ITEM {key} 0 $S $B $N $(echo $L | tr ' ' '|')"
 )""")
     return '\n'.join(out) + '\n'
@@ -170,7 +180,7 @@ def _needs_tar_list(rels):
 def _tar_c_parts(rels):
     """返回 (setup_sh, tar_cmd, cleanup_sh, uses_list)。短列表保持原单行 tar 语义；长列表改用临时清单 + tar -T。"""
     if not _needs_tar_list(rels):
-        return '', f'tar -chf - --exclude=__pycache__ --exclude=*.pyc -- {qrels(rels)}', '', False
+        return '', f'tar --format=pax -chf - --exclude=__pycache__ --exclude=*.pyc -- {qrels(rels)}', '', False
     eof = '__XK_TAR_' + os.urandom(6).hex() + '__'
     body = '\n'.join(str(r).replace('\n', '') for r in rels) + '\n'
     has_glob = any(any(c in str(r) for c in '*?[') for r in rels)
@@ -181,7 +191,7 @@ def _tar_c_parts(rels):
                  f'rm -f "$XK_FR"\n')
     else:
         setup = f'XK_FL=$(mktemp /tmp/xk-tar-XXXXXX)\ncat <<\'{eof}\' > "$XK_FL"\n{body}{eof}\n'
-    return setup, 'tar -chf - --exclude=__pycache__ --exclude=*.pyc -T "$XK_FL"', 'rm -f "$XK_FL"', True
+    return setup, 'tar --format=pax -chf - --exclude=__pycache__ --exclude=*.pyc -T "$XK_FL"', 'rm -f "$XK_FL"', True
 
 
 def qpath(p):
@@ -1086,7 +1096,7 @@ class Relay:
         script = manifest_script([
             (r[0], self.base(pool, r[1]) or '/nonexistent', r[2],
              bool(r[3]) if len(r) > 3 else False,
-             int(r[4]) if len(r) > 4 and r[4] else 0)
+             int(r[4]) if len(r) > 4 and r[4] else 0, r[5] if len(r) > 5 else 0)
             for r in items
         ])
         rc, out, err = self.runner.run(self.runner.argv(alias), input=script, timeout=timeout)
@@ -1098,7 +1108,7 @@ class Relay:
     def do_measure(self, job):
         items = list(job['items'].values())
         res = self.measure(job['pool'], [
-            (str(i), it.get('root', 'work'), it['rels'], bool(it.get('allow_partial')), int(it.get('min_mtime') or 0))
+            (str(i), it.get('root', 'work'), it['rels'], bool(it.get('allow_partial')), int(it.get('min_mtime') or 0), it.get('strict_after', 0))
             for i, it in enumerate(items)
         ])
         out = {}
@@ -1616,7 +1626,7 @@ class Relay:
         rem_mani = f"{self.drive['remote']}:{drive_dir}/MANIFEST.json"
         tar_setup, tar_c, tar_clean, uses_tar_list = _tar_c_parts(rels)
         sec_excl = "--exclude='*.env' --exclude='*.env.*' --exclude='*secret*' --exclude='*token*' --exclude='*.key' --exclude='*.pem'"
-        tar_c = tar_c.replace('tar -chf - ', f'tar -chf - {sec_excl} ', 1)
+        tar_c = tar_c.replace('tar --format=pax -chf - ', f'tar --format=pax -chf - {sec_excl} ', 1)
         rcl_local = f"{q(self.drive['rclone'])} --config {q(self.drive['conf'])}"
         on_fn = lambda c: ''.join(f'{k}={q(v)} ' for k, v in (c.get('env') or {}).items()) + f"{c.get('rclone', 'rclone')} --config {q(c['conf'])}"
         ld_env = self._local_drive_env()

@@ -243,9 +243,9 @@ def family(name: str) -> str:
 
 _LISTS = ('after', 'ext_after', 'v3_parents', 'machines', 'needs', 'needs_files', 'checkpoint_files', 'pools', 'requires_cap', 'outputs', 'code')
 _FLOATS = ('gpu_gib', 'est_h', 'est_s', 'host_mem_gib', 'sm')
-_INTS = ('cpu', 'priority', 'filler', 'items', 'max_retries', 'max_workers', 'packed')
+_INTS = ('cpu', 'priority', 'filler', 'items', 'max_retries', 'max_workers', 'packed', 'expect_files')
 _TEXT = ('why', 'pin_reason', 'output_key', 'anywhere', 'dep_local', 'code_sha', 'git_commit', 'git_diff_sha',
-         'measured_estimates_exempt', 'vram_strict', 'ram_strict', 'cpu_strict', 'issuer_session', 'issuer_label', 'submitted_via', 'stream_predictions')
+         'outputs_verify_exempt', 'measured_estimates_exempt', 'vram_strict', 'ram_strict', 'cpu_strict', 'issuer_session', 'issuer_label', 'submitted_via', 'stream_predictions')
 HEADER_DEFAULTS = dict(gpu_gib=0.0, cpu=1, after=[], ext_after=[], priority=5, line='', card='', machines=[], needs=[],
                        needs_files=[], resumable='0', filler=0, est_h=0.0, est_s=0.0, exclusive_gpu='0',
                        host_mem_gib=0.0, checkpoint_files=[], sm=0.0, items=0, item_proto='env',
@@ -254,7 +254,7 @@ HEADER_DEFAULTS = dict(gpu_gib=0.0, cpu=1, after=[], ext_after=[], priority=5, l
                        code=[], code_sha='', git_commit='', git_diff_sha='',
                        vram_strict='', ram_strict='', cpu_strict='', packed=0, halving='',
                        kind='', perf_receipt='', pin='', env='', home='', stream_predictions='',
-                       issuer_session='', issuer_label='', submitted_via='', measured_estimates_exempt='')
+                       issuer_session='', issuer_label='', submitted_via='', measured_estimates_exempt='', expect_files=0, outputs_verify_exempt='')
 
 
 def header(text: str) -> dict:
@@ -385,7 +385,8 @@ CREATE INDEX IF NOT EXISTS attempts_task ON attempts(task);
 CREATE TABLE IF NOT EXISTS samples(kind TEXT, key TEXT, ts REAL, doc TEXT, PRIMARY KEY(kind, key));
 CREATE INDEX IF NOT EXISTS samples_ts ON samples(ts);
 """
-TERMINAL = ('done', 'failed', 'cancelled')
+ARCHIVABLE = ('done', 'failed', 'cancelled')
+TERMINAL = (*ARCHIVABLE, 'outputs_missing')
 
 
 class DB:
@@ -460,7 +461,7 @@ class DB:
     def archive(self, now: float, age_s: float = 86400.0) -> list:
         """完成超过 age_s 的任务连同片和尝试移到 JSONL，从热库删除。返回被移走的任务 id。"""
         q = self.con.execute
-        ids = [r[0] for r in q('SELECT id FROM tasks WHERE state IN (?,?,?) AND finished_ts < ?', (*TERMINAL, now - age_s))]
+        ids = [r[0] for r in q('SELECT id FROM tasks WHERE state IN (?,?,?) AND finished_ts < ?', (*ARCHIVABLE, now - age_s))]
         rows = []
         for tid in ids:
             rows.append(dict(kind='task', **json.loads(q('SELECT doc FROM tasks WHERE id=?', (tid,)).fetchone()[0])))

@@ -427,12 +427,14 @@ class PortableHub:
             if pool not in cur:
                 cur[pool] = path                      # 数据标签镜像（只在内存，与 import_machines 一样每次重建）
 
-    def request_measure(self, aid, pool, rels, kind, now, task=None, allow_partial=False, min_mtime=0):
+    def request_measure(self, aid, pool, rels, kind, now, task=None, allow_partial=False, min_mtime=0, strict_after=0):
         if now < self.port_cool.get(aid, 0) or not self.relay.reachable(pool) or (hasattr(self, 'pool_standby_off') and self.pool_standby_off(pool, now)):
             return False
         item = dict(aid=aid, rels=list(rels), root='work', kind=kind, task=task, allow_partial=bool(allow_partial))
         if min_mtime and int(min_mtime) > 0:
             item['min_mtime'] = int(min_mtime)
+        if strict_after:
+            item['strict_after'] = strict_after
         return self.relay.submit(dict(kind='measure', pool=pool, items=[item]))
 
     def stageable(self, aid, a):
@@ -470,6 +472,15 @@ class PortableHub:
             return []
         return [r for r in (R.norm(x) for x in outs) if r]
 
+    def array_output_host(self, t):
+        # A worker can report a successful item and then disconnect before reporting its own exit.
+        workers = {row.get('worker') for row in self.items.get(t.id, ()) if row['state'] == 'done'}
+        attempts = [self.attempts.get(worker) for worker in workers]
+        if not attempts or any(a is None for a in attempts):
+            return None
+        hosts = {a.host for a in attempts}
+        return min(hosts) if len({self.out_pool(host) for host in hosts}) == 1 else None
+
     def on_task_done(self, t, host, now, started_ts=None):
         outs = self.task_outputs(t)
         if not outs and self.pool_of.get(host) in DRIVE:      # 11-20：Colab 自动收集的产物
@@ -478,9 +489,13 @@ class PortableHub:
                 t.hdr['outputs'] = outs
                 self._outs = {k: v for k, v in self._outs.items() if k[0] != t.id}
                 self.db.put_task(t)
-        if not outs or not (self.is_portable(t) or self.task_home(t)):
+        gated = t.state == 'verifying_outputs'
+        if not gated and (not outs or not (self.is_portable(t) or self.task_home(t))):
             return
-        pool = self.out_pool(host)
+        pool = self.out_pool(host) if host else self.task_home(t)
+        if gated and (not outs or not pool or not self.relay.reachable(pool)):
+            self.fail_output_verification(t, now, pool, 'missing paths or no reachable output pool')
+            return
         if not pool or not self.relay.reachable(pool):
             t.hdr['sync'] = dict(state='unreachable', pool=pool)
             self.db.put_task(t)
@@ -491,9 +506,43 @@ class PortableHub:
         started_ts = min(starts) if starts else 0
         min_mtime = max(0, int(started_ts) - 5) if (started_ts and started_ts > 0 and self.pool_of.get(host) not in DRIVE) else 0
         t.hdr['sync'] = dict(state='measuring', pool=pool, ts=round(now))
-        self.db.put_task(t)                            # 11-20 08:3x：先落盘，hub 重启后 sync_tick 才能把丢掉的测量补排
-        kw = dict(min_mtime=min_mtime) if min_mtime else {}
+        if gated:
+            if not started_ts:
+                self.fail_output_verification(t, now, pool, 'missing first attempt start time')
+                return
+            t.hdr['sync']['strict_after'] = started_ts
+        self.db.put_task(t)
+        kw = dict(strict_after=started_ts) if gated else (dict(min_mtime=min_mtime) if min_mtime else {})
         self.request_measure('work:' + t.id, pool, outs, kind='work', task=t.id, now=now, **kw)
+
+    def fail_output_verification(self, t, now, pool, detail, missing=None, stale=None):
+        stale, missing = stale or [], missing or []
+        reason = 'outputs_stale_only' if stale else 'outputs_missing'
+        t.hdr['sync'] = dict(state='outputs_missing', reason=reason, pool=pool, detail=detail,
+                             missing=missing, stale=stale, ts=round(now))
+        self.finish_task(t, 'outputs_missing', now)
+        self.log('outputs_missing', task=t.id, line=t.line, pool=pool, reason=reason, detail=detail)
+        base = re.sub(r'-r\d+$', '', t.id)
+        hint = f'（核对旧基名 {base}）' if base != t.id and any(base in p for p in self.task_outputs(t)) else ''
+        self.alert_line(t.line, f'【产出核验失败 · {t.id}】{detail}{hint}。'
+                        f'补齐后执行 xctl portable sync {t.id}，或执行 xctl retry {t.id} 重跑。',
+                        where=pool or '', dedup=f'outputs_missing:{t.id}')
+
+    def output_measure_passed(self, t, r, pool, now, expected_sha=None):
+        expected = t.hdr.get('expect_files', 0)
+        files = r.get('files', 0)
+        if r.get('rc', 5) not in (0, 3, 4, 6) and not r.get('ok'):
+            self.log('output_verification_retry', task=t.id, pool=pool, rc=r.get('rc'), err=r.get('err'))
+            return False
+        if r.get('ok') and files and (not expected or files == expected) and (not expected_sha or r['sha'] == expected_sha):
+            return True
+        stale = list(r.get('stale') or r.get('rels') or []) if r.get('rc') == 6 else []
+        missing = list(r.get('rels') or []) if r.get('rc') in (3, 4) else []
+        detail = f'{pool}: measured {files} files, expected {expected or "at least one"}, rc={r.get("rc")}'
+        if expected_sha and r.get('ok') and r['sha'] != expected_sha:
+            detail += '; home content fingerprint differs'
+        self.fail_output_verification(t, now, pool, detail, missing=missing, stale=stale)
+        return False
 
     def on_task_failed_partial(self, t, host, now):
         """Salvage partial thin outputs from non-home pool on terminal failure via add-only copy without registering work:<task>."""
@@ -524,6 +573,19 @@ class PortableHub:
                 r = (res.get('items') or {}).get(it['aid']) or dict(ok=False, err=res.get('err', 'no result'))
                 aid, pool = it['aid'], job['pool']
                 t = self.tasks.get(it.get('task') or '')
+                if it['kind'] == 'work-home-verify':
+                    sync = t.hdr.get('sync') or {} if t is not None else {}
+                    if (t is not None and t.state == 'verifying_outputs' and sync.get('state') == 'verifying_home'
+                            and sync.get('pool') == pool and sync.get('strict_after') == it.get('strict_after')
+                            and self.output_measure_passed(t, r, pool, now, expected_sha=sync.get('sha'))):
+                        self.complete_output_sync(t, pool, r['sha'], now, src=sync.get('src'))
+                    continue
+                if t is not None and it['kind'] == 'work' and it.get('strict_after'):
+                    sync = t.hdr.get('sync') or {}
+                    if (t.state != 'verifying_outputs' or sync.get('state') != 'measuring'
+                            or sync.get('pool') != pool or sync.get('strict_after') != it['strict_after']
+                            or not self.output_measure_passed(t, r, pool, now)):
+                        continue
                 if not r.get('ok'):
                     self.port_cool[aid] = now + RETRY_S
                     self.log('relay_measure_failed', artifact=aid, pool=pool, rc=r.get('rc'), missing=r.get('rels'), err=res.get('err'))
@@ -628,10 +690,17 @@ class PortableHub:
                          sha=(res.get('sha') or '')[:16], skipped=res.get('skipped', False), secs=round(res.get('secs') or 0, 1),
                          route=res.get('route') or 'hub', fallback=(job.get('direct_fallback') or '')[:160])
                 if t is not None and job.get('purpose') == 'sync':
-                    wdir, opaths = self.output_paths_on(dst, (art.rels if art else None) or self.task_outputs(t))
-                    t.hdr['sync'] = dict(state='synced', pool=dst, src=job['src'], sha=res.get('sha'), ts=round(now),
-                                         **({'work_dir': wdir} if wdir else {}), **({'paths': opaths} if opaths else {}))
-                    self.db.put_task(t)
+                    if not t.hdr.get('_verify_outputs') or t.state != 'verifying_outputs':
+                        if t.state == 'done':
+                            self.complete_output_sync(t, dst, res.get('sha'), now, src=job['src'])
+                    else:
+                        sync = t.hdr.get('sync') or {}
+                        if sync.get('state') == 'syncing' and sync.get('pool') == dst and sync.get('src') == job['src']:
+                            t.hdr['sync'] = dict(sync, state='verifying_home', sha=res.get('sha'), ts=round(now))
+                            self.db.put_task(t)
+                            self.request_measure('verify-work:' + t.id, dst, self.task_outputs(t),
+                                                 kind='work-home-verify', task=t.id, now=now,
+                                                 strict_after=sync['strict_after'])
                 elif t is not None and job.get('purpose') == 'partial_sync':
                     t.hdr['partial_sync'] = dict(state='salvaged', pool=dst, src=job['src'], sha=res.get('sha'), ts=round(now))
                     self.db.put_task(t)
@@ -655,9 +724,12 @@ class PortableHub:
                     self.alert(f"中转 {aid} {job.get('src')}→{dst} 确定性失败[{ek}]，已停止重试：{act}；原错误：{err_s[:120]}",
                                self.cfg.get('control_host', 'hub'))
                     if t is not None and job.get('purpose') == 'sync':
-                        t.hdr['sync'] = dict(state='sync_failed', deterministic=True, err_kind=ek, action=act,
-                                             pool=dst, src=job.get('src'), err=err_s[:200], n=1, ts=round(now))
-                        self.db.put_task(t)
+                        if t.state == 'verifying_outputs':
+                            self.fail_output_verification(t, now, dst, f'{ek}: {act}')
+                        else:
+                            t.hdr['sync'] = dict(state='sync_failed', deterministic=True, err_kind=ek, action=act,
+                                                 pool=dst, src=job.get('src'), err=err_s[:200], n=1, ts=round(now))
+                            self.db.put_task(t)
                     elif t is not None and job.get('purpose') == 'partial_sync':
                         t.hdr['partial_sync'] = dict(state='salvage_failed', deterministic=True, err_kind=ek, action=act,
                                                      pool=dst, src=job.get('src'), err=err_s[:200], n=1, ts=round(now))
@@ -674,7 +746,7 @@ class PortableHub:
                     self.log('relay_failed', artifact=aid, src=job.get('src'), dst=dst, purpose=job.get('purpose'),
                              err=err_s[:300], err_kind=ek, deterministic=False, n=n)
                     if t is not None and job.get('purpose') == 'sync':
-                        t.hdr['sync'] = dict(state='sync_failed', deterministic=False, err_kind=ek,
+                        t.hdr['sync'] = dict(t.hdr.get('sync') or {}, state='sync_failed', deterministic=False, err_kind=ek,
                                              pool=dst, err=err_s[:200], n=n, ts=round(now))
                         self.db.put_task(t)
                     elif t is not None and job.get('purpose') == 'partial_sync':
@@ -720,14 +792,34 @@ class PortableHub:
             return True
         return False
 
+    def complete_output_sync(self, t, pool, sha, now, src=None):
+        art = self.artifacts.get('work:' + t.id)
+        wdir, opaths = self.output_paths_on(pool, (art.rels if art else None) or self.task_outputs(t))
+        sync = dict(state='synced' if src else 'home', pool=pool, sha=sha, ts=round(now))
+        if src:
+            sync['src'] = src
+        if wdir:
+            sync['work_dir'] = wdir
+        if opaths:
+            sync['paths'] = opaths
+        t.hdr['sync'] = sync
+        if t.state == 'verifying_outputs':
+            self.finish_task(t, 'done', now)
+            if art:
+                self.queue_drive_archive(t, art, pool, now)
+        else:
+            self.db.put_task(t)
+
     def after_register(self, t, art, pool, now):
-        self.queue_drive_archive(t, art, pool, now)
+        gated = t.state == 'verifying_outputs'
+        if not gated:
+            self.queue_drive_archive(t, art, pool, now)
         home = self.task_home(t)
         if not home or home == pool:
-            wdir, opaths = self.output_paths_on(pool, art.rels or self.task_outputs(t))
-            t.hdr['sync'] = dict(state='home', pool=pool, sha=art.sha256, ts=round(now),
-                                 **({'work_dir': wdir} if wdir else {}), **({'paths': opaths} if opaths else {}))
-            self.db.put_task(t)
+            self.complete_output_sync(t, pool, art.sha256, now)
+            return
+        if gated and not self.relay.reachable(home):
+            self.fail_output_verification(t, now, home, 'home output pool is unreachable')
             return
         hard_ex = (
             (hasattr(self, 'is_hard_excluded_artifact') and self.is_hard_excluded_artifact(art.id, art))
@@ -735,16 +827,25 @@ class PortableHub:
         )
         no_priv = bool(hasattr(self, 'no_privacy_rules') and self.no_privacy_rules()) and not hard_ex
         if not no_priv and (hard_ex or art.privacy_tier == 'restricted') and art.whitelist and home not in art.whitelist:
+            if gated:
+                self.fail_output_verification(t, now, home, 'output privacy policy prohibits transfer to home')
+                return
             t.hdr['sync'] = dict(state='restricted', pool=pool)
             self.db.put_task(t)
             return
         sync_cap = float(self.relay.rc.get('max_sync_bytes', 5e9))
         if sync_cap > 0 and art.bytes > sync_cap:      # 0 or negative = uncapped
+            if gated:
+                self.fail_output_verification(t, now, home, f'output {art.bytes} bytes exceeds sync limit {sync_cap:g}')
+                return
             t.hdr['sync'] = dict(state='too_big', pool=pool, bytes=art.bytes, ts=round(now))
             self.db.put_task(t)
             self.log('sync_too_big', task=t.id, bytes=art.bytes, pool=pool)
             return
+        strict_after = (t.hdr.get('sync') or {}).get('strict_after') if gated else None
         t.hdr['sync'] = dict(state='syncing', pool=home, src=pool, sha=art.sha256, ts=round(now))
+        if strict_after:
+            t.hdr['sync']['strict_after'] = strict_after
         self.db.put_task(t)
         self.relay_copy(art.id, pool, home, now, purpose='sync', task=t.id)
 
@@ -765,7 +866,7 @@ class PortableHub:
         for t in order:
             s = (t.hdr or {}).get('sync') or {}
             st, aid = s.get('state'), 'work:' + t.id
-            if st not in ('measuring', 'syncing') or now - float(s.get('ts') or 0) < stale_s:
+            if st not in ('measuring', 'syncing', 'verifying_home') or now - float(s.get('ts') or 0) < stale_s:
                 continue
             if st == 'syncing':
                 if self.relay.busy(('copy', aid, s.get('pool'))):
@@ -777,10 +878,14 @@ class PortableHub:
                 t.hdr['sync'] = dict(s, ts=round(now))
                 self.relay_copy(aid, src, s['pool'], now, purpose='sync', task=t.id)
             else:
+                kind = 'work'
+                if st == 'verifying_home':
+                    aid, kind = 'verify-work:' + t.id, 'work-home-verify'
                 if self._measure_in_flight(aid, s.get('pool')):
                     continue
                 outs = self.task_outputs(t)
-                if not outs or not self.request_measure(aid, s.get('pool'), outs, kind='work', task=t.id, now=now):
+                kw = dict(strict_after=s['strict_after']) if s.get('strict_after') else {}
+                if not outs or not self.request_measure(aid, s.get('pool'), outs, kind=kind, task=t.id, now=now, **kw):
                     continue
                 t.hdr['sync'] = dict(s, ts=round(now))
             self.db.put_task(t)
@@ -1027,12 +1132,16 @@ class PortableHub:
             return dict(queued=ok)
         if body.get('sync'):                           # 手动补回 home：xctl portable sync <作业>
             t = self.tasks[body['sync']]
-            a = next((x for x in self.attempts.values() if x.task == t.id and x.state == 'done'), None)
-            if t.state != 'done' or a is None:
+            gated_array = bool(t.hdr.get('_verify_outputs') and self.items.get(t.id))
+            a = max((x for x in self.attempts.values() if x.task == t.id and x.state == 'done'),
+                    key=lambda x: x.finished_ts or 0, default=None)
+            if t.state not in ('done', 'outputs_missing') or (not gated_array and a is None):
                 raise ValueError(f'{t.id} is {t.state}')
+            if t.state == 'outputs_missing':
+                t.state, t.finished_ts = 'verifying_outputs', None
             for k_df in [k for k in list(self.port_det_fail) if k[0] == 'work:' + t.id]:
                 self.port_det_fail.pop(k_df, None)
-            self.on_task_done(t, a.host, now)
+            self.on_task_done(t, self.array_output_host(t) if gated_array else a.host, now)
             return dict(task=t.id, sync=t.hdr.get('sync'))
         return self.portable_status()
 
