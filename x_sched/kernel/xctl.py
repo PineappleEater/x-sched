@@ -1545,6 +1545,8 @@ def main(argv=None):
         prov_actor = stamp_provenance(specs, explicit_issuer=getattr(a, 'issuer', None))
         pin_check(specs)
         perf_check(specs, {g: getattr(a, g, None) for g in GATE_FLAGS})
+        for hint in check_perf_exempt_eval_hints(specs, {g: getattr(a, g, None) for g in GATE_FLAGS}):
+            sys.stderr.write('[xctl perf-hint] ' + hint['hint'] + '\n')
         for cw in check_code_imports(specs)[:8]:
             sys.stderr.write('[xctl code-lint] ' + cw['hint'] + '\n')
         res = post('/v1/submit', dict(tasks=ship_code(specs)), actor or prov_actor)

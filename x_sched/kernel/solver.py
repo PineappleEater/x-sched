@@ -313,7 +313,9 @@ class _Round:
         self.hu = {h: [0.0, 0.0] for h in s.hosts}
         self.hf = {h: [0.0, 0.0] for h in s.hosts}
         self.by_slot, self.by_host, self.group_tier, self.lv = {}, {}, {}, {}
+        self.slot_families = collections.defaultdict(list)
         for r in s.running:
+            self.slot_families[r.slot].append(r.family or r.task)
             for u, live in ((self.su.get(r.slot), True), (self.fu.get(r.slot), not (r.draining or r.stopping))):
                 if u is not None and live:
                     u[0] += r.D.vram; u[1] += r.D.sm; u[2] += 1; u[3] = u[3] or r.exclusive
@@ -774,7 +776,7 @@ class _Round:
                         load += ut * P['foreign_util_penalty']
                     elif ut is not None and u[2] and ut >= P['stack_util_max']:
                         load = max(load, ut)
-                    score = (sp[0] + boot + est1 * speed.get(sl.tier, 1.0) * (1.0 + load)) * (1 + sl.acquire_cost) * pref
+                    score = (sp[0] + boot + est1 * speed.get(sl.tier, 1.0) * self._sharing_factor(t, sl, load)) * (1 + sl.acquire_cost) * pref
                 else:
                     load = 0.0
                     # 2026-11-23：纯 CPU 作业按主机综合余量与负载打分，不再把 20 核/39G 控制面与 128 核/1880G 算力机一视同仁
@@ -890,6 +892,14 @@ class _Round:
                     f'等满 {probe_s / 60:.0f} 分钟测速后再叠' + (f'（卡 util {ut:.0%}）' if ut is not None else ''))
         return f'该卡重训练已 {k} 个，有叠 {k + 1} 个的样本但缺叠 {k} 个的样本，无法确认增益 ≥{g:.0%}，不再叠'
 
+    def _sharing_factor(self, t, sl, load):
+        peers = self.slot_families.get(sl.id, ())
+        if self.su[sl.id][2] == len(peers) == 1:
+            factors = self.s.paired_slowdown.get(sl.tier, {}).get(t.family or t.id, {})
+            if peers[0] in factors:
+                return factors[peers[0]]
+        return 1.0 + load  # 未有配对观测，沿用按同卡负载估计的减速
+
     def commit_run(self, t, sid, plan):
         sl, h = self.slots[sid], self.slots[sid].host
         if sl.index is not None and h not in self.drive_hosts and self.heavy(t):
@@ -923,6 +933,7 @@ class _Round:
             return
         self.out.append(Decision('run', t.id, sid, '', '', '', '', '', deps))
         rq, u = t.req, self.su[sid]
+        self.slot_families[sid].append(t.family or t.id)
         was = sl.vram if u[2] == 0 else -1.0 if u[3] else self.P['pack'] * sl.vram - u[0]
         if u[2] == 0 and sl.index is not None:
             self.occ[h] += 1

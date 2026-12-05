@@ -5,6 +5,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
 ROOT_DIR = os.path.dirname(TESTS_DIR)
@@ -59,6 +60,39 @@ class BuildStats(unittest.TestCase):
             att("short~1", "vision-a-s1", dur=5),                                            # 秒退，不进时长
         ]
         self.tiers = {"node-a/0": "l40s", "node-a/1": "l40s", "node-b-native/0": "a800"}
+
+    def test_measured_estimates_and_override_events(self):
+        stats = RS.build_stats(self.tasks, self.atts, [], self.tiers, {}, [], [], NOW)
+        h = H.Hub.__new__(H.Hub)
+        h.log = mock.Mock()
+        t = schema.Task(id="vision-a-s8", line="vision", script="", family="vision-a",
+                        est_s=1200, req=schema.Req(8), hdr={"_measured_vram": True})
+        entry = stats["families"][H.fam_key(t)]
+        self.assertEqual(h._measured_estimates(t, t.req, {}, adjust_vram=True), (1200, t.req))
+        duration, req = h._measured_estimates(t, t.req, entry, adjust_vram=True)
+        self.assertEqual((duration, req.vram), (5400, 24))
+        h._measured_estimates(t, t.req, entry, adjust_vram=True)
+        self.assertEqual([(c.args, c.kwargs["metric"], c.kwargs["declared"], c.kwargs["measured"])
+                          for c in h.log.call_args_list],
+                         [(("MEASURED_ESTIMATE_OVERRIDE",), "est_s", 1200, 5400),
+                          (("MEASURED_ESTIMATE_OVERRIDE",), "vram_gib", 8, 24)])
+        t.hdr.pop("_measured_vram")
+        self.assertEqual(h._measured_estimates(t, t.req, entry, adjust_vram=True), (5400, t.req))
+        t.hdr["measured_estimates_exempt"] = "different input size"
+        self.assertEqual(h._measured_estimates(t, t.req, entry, adjust_vram=True), (1200, t.req))
+
+    def test_paired_slowdown_uses_same_card_and_requires_repeats(self):
+        tasks = {t["id"]: t for t in (task("a1", "a"), task("b1", "b"))}
+        start = NOW - DAY
+        runs = [att("solo1", "a1", start=start, dur=100),
+                att("solo2", "a1", start=start + 300, dur=100),
+                att("pair1", "a1", start=start + 600, dur=200),
+                att("peer1", "b1", start=start + 600, dur=200),
+                att("pair2", "a1", start=start + 900, dur=240),
+                att("peer2", "b1", start=start + 900, dur=240)]
+        self.assertEqual(RS.build_stats(tasks, runs, [], self.tiers, {}, [], [], NOW)["paired_slowdown"],
+                         {"l40s": {"a": {"b": 2.4}}})
+        self.assertEqual(RS.build_stats(tasks, runs[:-1], [], self.tiers, {}, [], [], NOW)["paired_slowdown"], {})
 
     def test_family_stats_and_recommendation(self):
         st = RS.build_stats(self.tasks, self.atts, [], self.tiers, {}, [], [], NOW)

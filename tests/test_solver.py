@@ -200,6 +200,18 @@ class SolverTests(unittest.TestCase):
         s = snap(sl, hs, [task('new', vram=12, est_s=3600)], [], tier_speed={'80g': 0.7, '24g': 1.0})
         self.assertEqual(kinds(solver.solve(s, NOW)), [('run', 'new', 'vol/0')], '都空时仍选快卡')
 
+    def test_pair_slowdown_changes_finish_estimate_with_single_matching_peer(self):
+        hs = [host('a', 'pool:a', cpu=64)]
+        slot = gpu('a', 0, 80, '80g')
+        peer = run('r', 'peer', slot.id, family='peer-family')
+        new = task('new', family='new-family', est_s=3600)
+        old = snap([slot], hs, [new], [peer])
+        observed = dataclasses.replace(old, paired_slowdown={'80g': {'new-family': {'peer-family': 3}}})
+        without = solver._Round(old, NOW)
+        with_measurement = solver._Round(observed, NOW)
+        self.assertEqual(without._sharing_factor(new, slot, 0.5), 1.5)
+        self.assertEqual(with_measurement._sharing_factor(new, slot, 0.5), 3)
+
     def test_stops_stacking_when_throughput_saturates(self):
         """11-18 用户“每张卡的吞吐要压榨到最高”：同族实测叠 3 个时整卡吞吐比叠 2 个只高 5%（<15%），不再往这张卡叠；
         增幅够大或没有 k+1 样本（且最近一个已跑满 10 分钟）时照常叠；11-19 起卡上混了别的族也照样拦。"""

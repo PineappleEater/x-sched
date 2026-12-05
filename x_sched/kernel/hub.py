@@ -9,6 +9,7 @@ from urllib.parse import urlparse, parse_qs, unquote
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from schema import (GPU_CPU_MIN, Req, SlotV, HostV, TaskV, RunV, Snapshot, Task, Attempt, Slot, Artifact, DB, TERMINAL,
                     header, task_from_header, to_doc)
+import runstats
 import solver
 from portable import PortableHub     # 11-20 可移植作业：产物登记、回 home、输入解析、解钉迁移、经 hub-host 中转（relay.py）
 try:
@@ -495,6 +496,7 @@ class Hub(PortableHub):
                     if sp.get(k) and not h.get(k):
                         h[k] = str(sp[k]).strip()
                 t = task_from_header(name, sp.get('script') or '', h, now, self.pool_of)
+                t.hdr['_measured_vram'] = True
             except (ValueError, TypeError) as e:
                 rejected[name] = [str(e)]
                 continue
@@ -2296,9 +2298,14 @@ class Hub(PortableHub):
             pend = [t for t in ts if t.state == 'pending']
             runs = [a for a in self.attempts.values() if a.state in ALIVE and self.tasks.get(a.task) in ts]
             d = sorted(durs.get(f, []))[-20:]
-            measured = len(d) >= 1
-            run_s = statistics.median(d) if measured else statistics.median([t.est_s or 3600.0 for t in ts])
-            vram = max((t.req.vram for t in pend), default=0.0)
+            historical = self._runstats(now).get('families') or {}
+            family_keys = {fam_key(t) for t in ts if not (t.hdr or {}).get('measured_estimates_exempt')}
+            entry = historical.get(next(iter(family_keys)), {}) if len(family_keys) == 1 and all(
+                not (t.hdr or {}).get('measured_estimates_exempt') for t in ts) else {}
+            p50 = (entry.get('dur_s') or {}).get('p50')
+            measured = bool(p50 or d)
+            run_s = p50 or (statistics.median(d) if d else statistics.median([t.est_s or 3600.0 for t in ts]))
+            vram = max((self.calib.get(t.id, t.req).vram for t in pend), default=0.0)
             fit = sum(1 for s in free if vram <= 0 or s.vram >= vram) if pend else 0
             par = max(1, len(runs) + fit) if pend else max(1, len(runs))
             left = max([max(0.0, run_s - (now - (a.started_ts or now))) for a in runs] or [0.0])
@@ -2307,7 +2314,7 @@ class Hub(PortableHub):
             up_hi = max([done_eta[d]['eta_hi'] - now for d in deps if d in done_eta] or [0.0])
             lo = max(left, up_lo + waves * run_s)
             hi = max(left * (1.25 if measured else 1.6), up_hi + waves * run_s * (1.25 if measured else 1.6))
-            return dict(line=ts[0].line, pending=len(pend), running=len(runs), run_h=round(run_s / 3600, 2), measured=measured, n_samples=len(d),
+            return dict(line=ts[0].line, pending=len(pend), running=len(runs), run_h=round(run_s / 3600, 2), measured=measured, n_samples=entry.get('n_done', 0) if p50 else len(d),
                         par=par, waves=waves, after=sorted(deps)[:5], eta_lo=round(now + lo), eta_hi=round(now + max(hi, lo)))
 
     def doom_tick(self, now):
@@ -2592,11 +2599,50 @@ class Hub(PortableHub):
         self.dirty = True
 
     # ------------------------------------------------------------ 每轮求解
+    def _runstats(self, now):
+        checked, stats = getattr(self, '_runstats_cache', (float('-inf'), {}))
+        if now - checked >= 60:
+            try:
+                path = self.cfg.get('runstats_path', runstats.OUT_DEFAULT)
+                stats = runstats.load_stats(os.path.join(self.base, os.path.expanduser(path)), remote='local')
+            except (OSError, ValueError):
+                stats = {}
+            self._runstats_cache = now, stats
+        return stats
+
+    def _measured_estimates(self, t, rq, entry, *, adjust_vram=False):
+        hdr = t.hdr or {}
+        if hdr.get('measured_estimates_exempt'):
+            return t.est_s, rq
+        est_s = (entry.get('dur_s') or {}).get('p50') or t.est_s
+        p95 = (entry.get('vram_gib') or {}).get('p95') or 0
+        vram = round(p95 * 1.2, 3)
+        strict = str(hdr.get('vram_strict') or '').strip().lower() in ('1', 'true', 'yes')
+        use_vram = (adjust_vram and hdr.get('_measured_vram') and vram > 0 and t.req.vram > 0 and not strict
+                    and not t.exclusive and not hdr.get('gpu_oom_n') and not hdr.get('gpu_oom_sibling_from')
+                    and max(vram, t.req.vram) > 2 * min(vram, t.req.vram))
+        if use_vram:
+            rq = dataclasses.replace(rq, vram=vram)
+        for metric, declared, measured in (('est_s', t.est_s, est_s), ('vram_gib', t.req.vram, rq.vram)):
+            if metric == 'vram_gib' and not use_vram:
+                continue
+            if declared > 0 and measured > 0 and max(declared, measured) > 2 * min(declared, measured):
+                seen = self.__dict__.setdefault('_runstats_warned', {})
+                key = (t.id, metric)
+                if seen.get(key) != (declared, measured):
+                    seen[key] = declared, measured
+                    self.log('MEASURED_ESTIMATE_OVERRIDE', task=t.id, family=fam_key(t), metric=metric,
+                             declared=declared, measured=measured,
+                             hint='核对工作量与同族样本，确需固定申报值时设置 # measured_estimates_exempt=<原因>')
+        return est_s, rq
+
     def build_snapshot(self, now):
         stale = self.cfg.get('stale_s', 60)
         self.policy_refresh()
         self.machines_refresh()
         self.prune_stale_holds(now)
+        stats = self._runstats(now)
+        historical = stats.get('families') or {}
         access = self.policy.get('gpu_access', {})
         stalled_shared = {}
         for src_h, hh in self.hosts.items():
@@ -2699,9 +2745,10 @@ class Hub(PortableHub):
                 x = sorted(rs)[min(len(rs) - 1, int(0.95 * len(rs)))] / t.req.ram
                 if x > RAM_OVER_X:
                     self.ram_over[a.id] = round(x, 2)
-            runs.append(RunV(a.id, a.task, a.slot, a.host, t.line, t.priority, D, a.started_ts or a.dispatched_ts, t.est_s,
+            est_s, _ = self._measured_estimates(t, t.req, historical.get(fam_key(t), {}))
+            runs.append(RunV(a.id, a.task, a.slot, a.host, t.line, t.priority, D, a.started_ts or a.dispatched_ts, est_s,
                              t.filler, t.exclusive, t.resumable, a.ckpt_ts, a.array, a.draining, a.stopping, t.fairness_group,
-                             family=fam_key(t), est_known=bool((t.hdr or {}).get('est_s') or (t.hdr or {}).get('est_h')),
+                             family=fam_key(t), est_known=bool(est_s != t.est_s or (t.hdr or {}).get('est_s') or (t.hdr or {}).get('est_h')),
                              kind=task_kind(t)))
         alive = {a.id for a in running}
         for aid in [x for x in self.cpu_lend if x not in alive]:      # 作业结束：借出记录随之释放
@@ -2829,6 +2876,7 @@ class Hub(PortableHub):
             leased = sum(r['state'] == 'leased' for r in rows) if rows else 0
             ck = calib_key(fam_key(t))
             rq = self.calibrated(t, fam_vram.get(ck), fam_ram.get(ck), fam_cpu.get(ck))     # 同族实测校准（显存/内存/CPU，治理 16 核虚报）
+            est_s, rq = self._measured_estimates(t, rq, historical.get(fam_key(t), {}), adjust_vram=True)
             if rq is not t.req:
                 self.calib[t.id] = rq
             caps = frozenset(t.requires_cap)
@@ -2852,7 +2900,7 @@ class Hub(PortableHub):
             av_slots = frozenset(k for k, exp in av_map.items() if float(exp or 0) > now)
             ready.append(TaskV(t.id, t.line, t.priority, rq, t.submit_ts, t.filler, t.exclusive, t.resumable, t.fairness_group,
                                pools, prefer, caps,
-                               tuple(t.artifacts_in) + extra_in, t.est_s, t.privacy_tier, bool(rows), todo, leased, workers[t.id], t.max_workers,
+                               tuple(t.artifacts_in) + extra_in, est_s, t.privacy_tier, bool(rows), todo, leased, workers[t.id], t.max_workers,
                                family=fam_key(t), kind=task_kind(t), hosts=thosts, avoid_slots=av_slots))
         self.colab_auto, self.colab_why = frozenset(c_auto), c_why
         self._colab_static = {k: v for k, v in self._colab_static.items() if k in c_why}
@@ -2880,7 +2928,8 @@ class Hub(PortableHub):
                         dict(self.policy.get('line_weights', {})), arts, reps,
                         frozenset(self.staging), bw, dict(self.cfg.get('tier_speed', {})),
                         self.solver_params(now), self.thru_stats(now),
-                        fam_sm=self.family_sm(running), slot_util=self.slot_util(now), desc=self.descendants())
+                        fam_sm=self.family_sm(running), slot_util=self.slot_util(now), desc=self.descendants(),
+                        paired_slowdown=stats.get('paired_slowdown') or {})
 
     def code_bytes(self, sha):
         """代码快照大小（字节，缓存）；hub 没存这份快照返回 0。"""

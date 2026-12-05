@@ -114,6 +114,7 @@ class Snapshot:
     fam_sm: dict = field(default_factory=dict)         # family -> 实测平均 GPU 忙碌率 0..1（独占卡窗口；没有 = 未测，按重训练）
     slot_util: dict = field(default_factory=dict)      # slot id -> 卡实测 util 0..1（近 2 分钟心跳均值；没有 = 未知）
     desc: dict = field(default_factory=dict)           # task id -> 未结束的传递后代数（经 after）；只列 >0 的
+    paired_slowdown: dict = field(default_factory=dict)  # tier -> job family -> co-tenant family -> measured factor
 
 
 class Decision(NamedTuple):
@@ -244,7 +245,7 @@ _LISTS = ('after', 'ext_after', 'v3_parents', 'machines', 'needs', 'needs_files'
 _FLOATS = ('gpu_gib', 'est_h', 'est_s', 'host_mem_gib', 'sm')
 _INTS = ('cpu', 'priority', 'filler', 'items', 'max_retries', 'max_workers', 'packed')
 _TEXT = ('why', 'pin_reason', 'output_key', 'anywhere', 'dep_local', 'code_sha', 'git_commit', 'git_diff_sha',
-         'vram_strict', 'ram_strict', 'cpu_strict', 'issuer_session', 'issuer_label', 'submitted_via', 'stream_predictions')
+         'measured_estimates_exempt', 'vram_strict', 'ram_strict', 'cpu_strict', 'issuer_session', 'issuer_label', 'submitted_via', 'stream_predictions')
 HEADER_DEFAULTS = dict(gpu_gib=0.0, cpu=1, after=[], ext_after=[], priority=5, line='', card='', machines=[], needs=[],
                        needs_files=[], resumable='0', filler=0, est_h=0.0, est_s=0.0, exclusive_gpu='0',
                        host_mem_gib=0.0, checkpoint_files=[], sm=0.0, items=0, item_proto='env',
@@ -253,7 +254,7 @@ HEADER_DEFAULTS = dict(gpu_gib=0.0, cpu=1, after=[], ext_after=[], priority=5, l
                        code=[], code_sha='', git_commit='', git_diff_sha='',
                        vram_strict='', ram_strict='', cpu_strict='', packed=0, halving='',
                        kind='', perf_receipt='', pin='', env='', home='', stream_predictions='',
-                       issuer_session='', issuer_label='', submitted_via='')
+                       issuer_session='', issuer_label='', submitted_via='', measured_estimates_exempt='')
 
 
 def header(text: str) -> dict:

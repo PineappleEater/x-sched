@@ -285,6 +285,47 @@ def _family_stats(rows, tiers, windows):
     )
 
 
+def _paired_slowdowns(attempts, tasks, tiers, cutoff):
+    """Compare solo and overlapping runs of the same family on the same card."""
+    cards = collections.defaultdict(list)
+    for a in attempts:
+        if a.get('slot') in tiers and a.get('started') and (a.get('finished') or 0) >= cutoff:
+            cards[a['slot']].append(a)
+    samples = collections.defaultdict(list)
+    for slot, rows in cards.items():
+        active, overlaps = [], collections.defaultdict(list)
+        for a in sorted(rows, key=lambda r: r['started']):
+            active = [b for b in active if b['finished'] > a['started']]
+            for b in active:
+                overlaps[a['id']].append(b)
+                overlaps[b['id']].append(a)
+            active.append(a)
+        solo, paired = collections.defaultdict(list), collections.defaultdict(list)
+        for a in rows:
+            t = tasks.get(a['task']) or {}
+            family = t.get('fkey') or t.get('family')
+            if not family or not t.get('gpu_gib') or not attempt_counts_for_duration(a):
+                continue
+            peers = overlaps[a['id']]
+            if not peers:
+                solo[family].append(a['dur'])
+            elif len(peers) == 1:
+                b = peers[0]
+                bt = tasks.get(b['task']) or {}
+                peer = bt.get('fkey') or bt.get('family')
+                overlap = min(a['finished'], b['finished']) - max(a['started'], b['started'])
+                if peer and bt.get('gpu_gib') and overlap >= 0.8 * a['dur']:
+                    paired[family, peer].append(a['dur'])
+        for (family, peer), durations in paired.items():
+            if len(solo[family]) >= 2:
+                baseline = pctl(solo[family], 0.5)
+                samples[tiers[slot], family, peer].extend(d / baseline for d in durations)
+    result = {}
+    for (tier, family, peer), ratios in sorted(samples.items()):
+        if len(ratios) >= 2:
+            result.setdefault(tier, {}).setdefault(family, {})[peer] = max(1.0, _r(pctl(ratios, 0.5), 3))
+    return result
+
 
 def build_stats(tasks: dict, attempts: list, events: list, tiers: dict, relay_bw: dict, transfers: list,
                 node_samples: list, now: float, windows: dict = WINDOWS) -> dict:
@@ -408,6 +449,7 @@ def build_stats(tasks: dict, attempts: list, events: list, tiers: dict, relay_bw
     return dict(
         version=1, ts=round(now), generated_at=time.strftime("%Y-%m-%d %H:%M", time.localtime(now)),
         windows=windows, families=families, coarse=coarse_out, links=link_out, nodes=node_out,
+        paired_slowdown=_paired_slowdowns(atts, tasks, tiers, fam_cut),
         counts=dict(tasks=len(tasks), attempts=len(atts), families=len(families), coarse=len(coarse_out), links=len(link_out), nodes=len(node_out)),
     )
 
