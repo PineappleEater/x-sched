@@ -968,6 +968,12 @@ class PortableHub:
             if delta:
                 job['delta'] = True
         job['bytes'] = int(a.bytes or 0)               # 11-20 08:2x：给中转排序用（小件、急用的先走）
+        if job['kind'] == 'copy':
+            job['no_drive'] = hard_ex or (not no_priv and a.privacy_tier == 'restricted')
+            if purpose == 'sync':
+                sync_task = self.tasks.get(task or '')
+                if sync_task:
+                    job['generation'] = (sync_task.hdr.get('sync') or {}).get('strict_after')
         if self.relay.submit(job):
             self.staging[(aid, dst)] = now
             self.log('relay_queued', artifact=aid, src=job.get('src'), dst=dst, purpose=purpose, kind=job['kind'])

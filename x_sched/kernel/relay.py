@@ -16,7 +16,9 @@
 本模块不碰 hub 状态：Relay.submit(job) 排队，pump() 按链路并发上限起线程执行，结束时调 deliver(job)（hub 把它排进自己的
 单写线程）。runner 可注入：测试用假的 ssh 执行器。纯标准库。"""
 from __future__ import annotations
-import glob, json, math, os, re, shlex, signal, socket, subprocess, threading, time
+import glob, hashlib, json, math, os, re, shlex, signal, socket, subprocess, threading, time
+
+import resumable_transfer as _transfer
 
 # ------------------------------------------------------------------ 脚本推断（纯函数）
 _REL = r'[\w.*/-]+'
@@ -26,6 +28,7 @@ OUT_ARG = re.compile(r'--out[\w-]*(?:=|\s+)["\']?\$\{?XP_WORK\}?/(' + _REL + ')'
 WRITE = re.compile(r'>\s*["\']?([^\s<>]+)["\']?')   # 脚本自己写的文件（cat > rel、>$XP_WORK/rel）：算产物不算输入
 BLOB = re.compile(r'\.(pt|pth|ckpt|safetensors|bin|npy|npz|h5|parquet|tar|zst|zip|gz|pkl|joblib|onnx)$', re.I)
 SAFE = re.compile(r'^[\w.*/-]+$')
+DRIVE_SEGMENT_BYTES = 32 * 2**20
 
 
 def body(text):
@@ -308,14 +311,10 @@ def remote_wrap_cmd(cmd: str, timeout: float, tag: str) -> str:
         'trap \'rm -f "$PF"\' EXIT\n'
         + cmd
     )
-    q_in = shlex.quote(inner)
-    q_tag = shlex.quote(tag)
-    return (
-        f'XK_RTOK={q_tag}; export XK_RTOK; '
-        f'if command -v timeout >/dev/null 2>&1; then exec timeout -k 30 {t_sec} bash -c {q_in} {q_tag}; '
-        f'elif command -v setsid >/dev/null 2>&1; then exec setsid bash -c {q_in} {q_tag}; '
-        f'else exec bash -c {q_in} {q_tag}; fi'
-    )
+    from remote_exec import bounded_command
+    return bounded_command(f'export XK_RTOK={shlex.quote(tag)}\n' + inner, t_sec,
+                           tag=tag, kill_after=30)
+
 
 
 def remote_reap_script(tag: str) -> str:
@@ -409,8 +408,9 @@ class Runner:
         """本地超时/stall 后尽力 ssh 到远端按进程组收尾（严格本人 uid + 本次 tag，不阻塞超 15s）。"""
         if not alias or not tag:
             return
-        cmd = ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=8', '-o', 'ControlMaster=no',
-               '-o', 'ControlPath=none', alias, 'bash -s']
+        from remote_exec import bounded_command
+        cmd = ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5', '-o', 'ControlMaster=no',
+               '-o', 'ControlPath=none', alias, bounded_command('bash -s', 12)]
         try:
             p = self._spawn(cmd, subprocess.PIPE)
         except OSError:
@@ -637,6 +637,7 @@ class Relay:
         self.enabled = bool(cfg.get('relay')) and bool(rc.get('enabled', True))     # hub.json 没有 relay 段 = 关（旧的目标机 stage 指令）
         self.inline = bool(rc.get('inline', False))          # 测试：pump() 同步执行
         self.hub_host = rc.get('hub_host')
+        self._link_stats_cache = (float('-inf'), {})
         self.block_reason = ''
         # 11-20 红线（调度总指挥）：中转的字节流 ssh SRC | ssh DST 必须落在 hub 主机（hub-host）本机；
         # 若 relay 被放到别的机器（比如笔记本）跑，字节就会穿越调用方。hub_host 对不上就整段禁用（fail closed）。
@@ -771,7 +772,22 @@ class Relay:
                 or not job.get('src') or not job.get('dst'):
             return None
         sb, db = self._bases(job)
-        return self.route_for(job['src'], job['dst'], sb, db)
+        route = self.route_for(job['src'], job['dst'], sb, db)
+        if route and route[0] == 'direct' and self.hub_drive_job(job):
+            link = self._measured_link(job['src'], job['dst'])
+            if link['matched'] and link['slow'] and int(job.get('bytes') or 0) >= 2**20:
+                return None
+        return route
+
+    def _measured_link(self, src, dst):
+        now = self.clock()
+        read_at, stats = getattr(self, '_link_stats_cache', (float('-inf'), {}))
+        if now - read_at >= 60:
+            stats = _transfer.load_link_stats(self.rc.get('runstats_file'))
+            self._link_stats_cache = (now, stats)
+        aliases = [self.pools[p].get('ssh') or self.hub_host or p for p in (src, dst)]
+        return _transfer.estimate_link(*aliases, stats, hub_cfg=self.cfg,
+                                       fallback_pools=dict(zip(aliases, (src, dst))))
 
     def direct_status(self):
         """面板/巡检：每条旁路的配置、在跑数、降级状态与实测速率。"""
@@ -972,7 +988,7 @@ class Relay:
 
     def hub_drive_job(self, job):
         """Drive 中转站：两端都能连 Drive 的 copy（旁路优先，pump 里已先判过）。"""
-        return (self.drive_hub and job.get('kind') == 'copy' and job.get('src') != job.get('dst')
+        return (self.drive_hub and not job.get('no_drive') and job.get('kind') == 'copy' and job.get('src') != job.get('dst')
                 and self.drive_cfg(job.get('src')) is not None and self.drive_cfg(job.get('dst')) is not None)
 
     def dst_pulls(self, job):
@@ -987,7 +1003,8 @@ class Relay:
         """并发限额按哪条链路算。11-21：经 Drive 进站的件（dst 配了 drive_ephemeral，或源就是 pool:drive）字节不走飞连，
         不占 dst（vol）的飞连名额，只按 源→Drive 那段算；否则同 link_of。"""
         src, dst = self.link_of(job)
-        if dst in self.eph and (src == 'pool:drive' or (dst in self.via_drive and job.get('kind') == 'copy')):
+        if dst in self.eph and (src == 'pool:drive' or (
+                dst in self.via_drive and job.get('kind') == 'copy' and not job.get('no_drive'))):
             return src, 'pool:drive'
         return src, dst
 
@@ -1154,6 +1171,9 @@ class Relay:
             r = self.route_for(src, dst, sb, db, active=False)
             route = r if r and r[1] == job['_route'] else None
         rkind = route[0] if route else None
+        via_drive = not route and not job.get('no_drive') and (
+            self.hub_drive_job(job) or (dst in self.via_drive and dst in self.eph)
+        )
         exp = job.get('sha') or ''
         pre = self._measure_at(dst, db, rels)
         if exp and pre.get('rc') == 0 and pre.get('sha') == exp:
@@ -1178,7 +1198,7 @@ class Relay:
             cz, enc, dec = 'none', '', ''
         else:
             cz = 'zstd' if self.codec_of(src) == 'zstd' and self.codec_of(dst) == 'zstd' else 'gzip'
-            enc, dec = ('zstd -1 -q -c -T2', 'zstd -d -q -c') if cz == 'zstd' else ('gzip -1 -c', 'gzip -d -c')
+            enc, dec = ('zstd -1 -q -c -T2', 'zstd -d -q -c') if cz == 'zstd' else ('gzip -n -1 -c', 'gzip -d -c')
             if job.get('delta'):
                 pys, pyd = self.py_np_of(src), self.py_np_of(dst)
                 if pys and pyd:
@@ -1191,7 +1211,17 @@ class Relay:
         keep = ' $K' if add_only else ''
         probe = ('K=$(tar --skip-old-files -cf /dev/null /dev/null 2>/dev/null && echo --skip-old-files || echo -k); '
                  if add_only else '')                     # GNU tar 用 --skip-old-files；bsdtar（本机测试）的 -k 同义
-        if route:
+        resumed = None
+        if rkind != 'shared' and exp and 2**20 <= int(job.get('bytes') or 0) <= int(self.rc.get('resume_max_bytes', 512 * 2**20)):
+            resumed = self._resumable_copy(job, route, via_drive, sa, da, sb, db, tar_setup, tar_c, tar_clean, enc, dec, probe, keep, cz)
+        if resumed is not None:
+            rc, n, secs, err, fb = resumed
+            if fb:
+                self.degrade(route[1], err)
+                return dict(ok=False, fallback=True, err=f'{rkind} {src}->{dst}: {err}'[:400])
+            if rc:
+                return dict(ok=False, err=f'transfer {src}->{dst}: {err}', bytes=n, secs=secs, route=rkind or ('drive' if via_drive else 'hub'))
+        elif route:
             rc, n, secs, err, fb = self._bypass(route, src, dst, sb, db, tar_c, enc, dec, probe, keep,
                                                 tar_setup=tar_setup, tar_clean=tar_clean)
             if fb:
@@ -1199,7 +1229,7 @@ class Relay:
                 return dict(ok=False, fallback=True, err=f'{rkind} {src}->{dst} 连接失败，改走 hub-host 中转: {err}'[:400])
             if rc:
                 return dict(ok=False, err=f'transfer {src}->{dst} ({rkind}): {err}', bytes=n, secs=secs, route=rkind)
-        elif self.hub_drive_job(job) or (dst in self.via_drive and dst in self.eph):
+        elif via_drive:
             rc, n, secs, err = self._copy_via_drive(src, dst, sa, da, sb, db, tar_c, enc, dec, probe, keep, cz,
                                                     tar_setup=tar_setup, tar_clean=tar_clean)
             if rc:
@@ -1219,9 +1249,141 @@ class Relay:
         res = self._verify(job, src, dst, sb, db, rels, exp, add_only, n, secs, cz)
         if route:
             res['route'] = rkind
-        elif self.hub_drive_job(job) or (dst in self.via_drive and dst in self.eph):
+        elif via_drive:
             res['route'] = 'drive'
         return res
+
+    def _resumable_copy(self, job, route, via_drive, sa, da, sb, db, tar_setup, tar_c, tar_clean, enc, dec, probe, keep, cz):
+        """Freeze the transport representation separately from the content manifest."""
+        q = shlex.quote
+        src, dst = job['src'], job['dst']
+        identity = (src, dst, sb, db, sorted(job['rels']), job['sha'], job.get('generation'), cz)
+        key = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+        stage = '/tmp/xkernel-relay-$(id -u)'
+        packed = f'"{stage}/{key}.packed"'
+        part = f'"{stage}/{key}.part"'
+        # Use separate source/destination files even when both aliases resolve to one host.
+        # A small free-space guard keeps the streamed path available on low-disk nodes.
+        min_kb = 1 + (int(job['bytes']) * 2) // 1024
+        prep = (f'umask 077; S="{stage}"; mkdir -p "$S" || exit 74; '
+                f'[ -d "$S" ] && [ ! -L "$S" ] && [ -O "$S" ] || exit 74; '
+                f'[ "$(df -Pk "$S" | awk \'END {{print $4}}\')" -ge {min_kb} ] || exit 74\n')
+        rc, _, _ = self.runner.run(self.runner.argv(da, 'bash -s'), input=prep, timeout=120)
+        if rc:
+            return None
+        cleanup = q('rm -f "$TMP"; ' + (tar_clean or ':'))
+        freeze = (
+            f'set -euo pipefail\n{prep}if [ ! -f {packed} ]; then\n'
+            f'TMP=$(mktemp "$S/bundle.XXXXXXXX"); trap {cleanup} EXIT\n'
+            f'cd {q(sb)}\n{tar_setup}{tar_c} | {enc} > "$TMP"\n'
+            f'mv -f "$TMP" {packed}\nfi\n'
+            f'wc -c < {packed}\n{_transfer.stream_sha(packed)}\n'
+        )
+        rc, out, err = self.runner.run(self.runner.argv(sa, 'bash -s'), input=freeze, timeout=self.timeout_s)
+        if rc == 74:
+            return None
+        fields = out.split()
+        if rc or len(fields) != 2 or not fields[0].isdigit() or not re.fullmatch('[0-9a-f]{64}', fields[1]):
+            return rc or 1, 0, 0, f'prepare resumable archive: {err[-250:]}', False
+        size, sha = int(fields[0]), fields[1]
+        source_at = lambda offset: self.runner.argv(sa, f'tail -c +{offset + 1} {packed}')
+        fallback = False
+        if via_drive:
+            rc, n, secs, err = self._resume_via_drive(src, dst, sa, da, packed, part, sha, size)
+        else:
+            direct_transfer = None
+            if route:
+                def direct_transfer(offset, sink):
+                    nonlocal fallback
+                    rc, n, secs, err, fallback = self._bypass(
+                        route, src, dst, sb, db, f'tail -c +{offset + 1} {packed}', 'cat', '', '', '', sink=sink,
+                    )
+                    return rc, n, secs, err
+            rc, n, secs, err = _transfer.resume_stream(
+                self.runner, source_at, da, part, size=size, sha=sha, bps=self.hub_bps_cap(src, dst),
+                timeout=self.timeout_s, transfer=direct_transfer,
+            )
+        if rc:
+            return rc, n, secs, err, fallback
+        extract = (f'set -o pipefail; {probe}mkdir -p {q(db)} && cd {q(db)} '
+                   f'&& {dec} < {part} | tar -xf -{keep}')
+        rc, _, err = self.runner.run(self.runner.argv(da, 'bash -c ' + q(extract)), timeout=self.timeout_s)
+        if not rc:
+            for alias, path in ((sa, packed), (da, part)):
+                self.runner.run(self.runner.argv(alias, f'rm -f {path}'), timeout=60)
+        return rc, n, secs, err, False
+
+    def _resume_via_drive(self, src, dst, sa, da, packed, part, sha, size):
+        """Use content-addressed 32 MiB segments so either leg can resume."""
+        q = shlex.quote
+        scfg, dcfg = self.drive_cfg(src) or {}, self.drive_cfg(dst) or {}
+        tdir = dcfg.get('tmp') or self.rc.get('drive_tmp') or 'phd-data/_system/xk-relay-tmp'
+        route_id = hashlib.sha256(f'{src}->{dst}:{part}'.encode()).hexdigest()[:16]
+        remote = f"{self.drive['remote']}:{tdir}/segments-{route_id}-{sha}"
+        local = f"{q(self.drive['rclone'])} --config {q(self.drive['conf'])}"
+        env = self._local_drive_env()
+        chunk = DRIVE_SEGMENT_BYTES
+        n_chunks = (size + chunk - 1) // chunk
+        start = time.monotonic()
+
+        def rclone_on(cfg):
+            return (''.join(f'{k}={q(v)} ' for k, v in (cfg.get('env') or {}).items())
+                    + f"{q(cfg.get('rclone', 'rclone'))} --config {q(cfg['conf'])}")
+
+        rc, out, _ = self.runner.run(self.runner.argv('', f'{local} lsf --files-only --format ps --separator " " {q(remote)}'),
+                                     timeout=120, env=env)
+        existing = dict(line.split() for line in out.splitlines() if len(line.split()) == 2) if rc == 0 else {}
+        from_source = self.drive_hub and scfg and not scfg.get('local') and self._eph_push(src)
+        for index in range(n_chunks):
+            length = min(chunk, size - index * chunk)
+            name = f'{index:06d}'
+            if existing.get(name) == str(length):
+                continue
+            block = f'dd if={packed} bs={chunk} skip={index} count=1 2>/dev/null'
+            obj = q(f'{remote}/{name}')
+            if from_source:
+                command = f'set -o pipefail; {block} | {rclone_on(scfg)} rcat --size {length} {obj}'
+                rc, _, err = self.runner.run(self.runner.argv(sa, 'bash -c ' + q(command)), timeout=self.timeout_s)
+                if rc and not self._note_remote_drive_err(src, err):
+                    return rc, 0, time.monotonic() - start, f'Drive upload segment {name}: {err[-250:]}'
+                if rc:
+                    from_source = False
+            if not from_source:
+                rc, _, _, err = self.runner.pipe(
+                    self.runner.argv(sa, block), self.runner.argv('', f'{local} rcat --size {length} {obj}'),
+                    self.hub_bps_cap(src, 'pool:drive'), self.timeout_s, env=env,
+                )
+                if rc:
+                    return rc, 0, time.monotonic() - start, f'Drive upload segment {name}: {err[-250:]}'
+
+        def download_command(rclone, offset):
+            first, skip = divmod(offset, chunk)
+            commands = []
+            for index in range(first, n_chunks):
+                obj = q(f'{remote}/{index:06d}')
+                commands.append(f'{rclone} cat --offset {skip if index == first else 0} {obj} || exit $?')
+            return '\n'.join(commands)
+
+        remote_download = None
+        retry_through_hub = False
+        if dcfg and not dcfg.get('local') and self._eph_push(dst):
+            def remote_download(offset, sink):
+                nonlocal retry_through_hub
+                cmd = f'set -o pipefail; (\n{download_command(rclone_on(dcfg), offset)}\n) | {sink}'
+                rc, _, err = self.runner.run(self.runner.argv(da, 'bash -c ' + q(cmd)), timeout=self.timeout_s)
+                if rc:
+                    retry_through_hub = self._note_remote_drive_err(dst, err)
+                return rc, size - offset if not rc else 0, 0, err
+
+        download = lambda offset: self.runner.argv('', download_command(local, offset))
+        options = dict(size=size, sha=sha, bps=self.link_bps_cap('pool:drive', dst), timeout=self.timeout_s, env=env)
+        rc, n, _, err = _transfer.resume_stream(self.runner, download, da, part, transfer=remote_download, **options)
+        if rc and retry_through_hub:
+            rc, resumed, _, err = _transfer.resume_stream(self.runner, download, da, part, **options)
+            n += resumed
+        if not rc or (rc == 5 and err.startswith('partial verification')):
+            self.runner.run(self.runner.argv('', f'{local} purge {q(remote)}'), timeout=120, env=env)
+        return rc, n, time.monotonic() - start, err
 
     # -------------------------------------------------------------- 11-21 经 Drive 进站（vol）
     @staticmethod
@@ -1392,7 +1554,7 @@ class Relay:
         finally:
             self.runner.run(self.runner.argv('', f'{rcl} deletefile {q(tmp)}'), timeout=120, env=ld_env)
 
-    def _bypass(self, route, src, dst, sb, db, tar_c, enc, dec, probe, keep, tar_setup='', tar_clean=''):
+    def _bypass(self, route, src, dst, sb, db, tar_c, enc, dec, probe, keep, tar_setup='', tar_clean='', sink=None):
         """旁路搬运（直连 pull/push 或共享盘本地管道）。返回 (rc, 字节, 秒, 错误, 是否改走中转)。"""
         kind, rkey, cfg = route
         tag = 'xkd-' + os.urandom(6).hex()
@@ -1415,9 +1577,17 @@ class Relay:
             ssh = 'ssh' + (' -n' if mode == 'pull' else '') + f' -i {qpath(cfg["key"])}' + \
                   ''.join(f' -o {q(o)}' for o in opts) + ' ' + ' '.join(q(a) for a in shlex.split(cfg['target']))
             far_tmo = max(5, int(math.ceil(float(self.timeout_s or 600))) + 5)
-            far_wrap = lambda cmd_s: (f'if command -v timeout >/dev/null 2>&1; then exec timeout -k 30 {far_tmo} {cmd_s}; '
-                                      f'else exec {cmd_s}; fi')
-            if mode == 'pull':
+            from remote_exec import bounded_command
+
+            def far_wrap(command):
+                return bounded_command(command, far_tmo, kill_after=30)
+            if sink is not None:
+                far_cmd = tar_c if mode == 'pull' else sink
+                far_s = pid_head(tag, 'far') + f'trap \'rm -f "$PF"\' EXIT\n{far_cmd}\n'
+                peer = f'{ssh} {q(far_wrap("bash -c " + q(far_s)))}'
+                body = f'{peer} | {cnt} | {sink}\n' if mode == 'pull' else f'{tar_c} | {cnt} | {peer}\n'
+                ssh_i = 0 if mode == 'pull' else -1
+            elif mode == 'pull':
                 if tar_setup:
                     # 远端 pull 超长清单：用 bash -s stdin 传入，避免内层 ssh argv 超长
                     fe = '__XK_FAR_' + os.urandom(5).hex() + '__'
@@ -1620,7 +1790,7 @@ class Relay:
         scfg = self.drive_cfg(src)
         q = shlex.quote
         cz = 'zstd' if self.codec_of(src) == 'zstd' else 'gzip'
-        ext, enc = ('zst', 'zstd -1 -q -c -T2') if cz == 'zstd' else ('gz', 'gzip -1 -c')
+        ext, enc = ('zst', 'zstd -1 -q -c -T2') if cz == 'zstd' else ('gz', 'gzip -n -1 -c')
         arc_rel = f'{drive_dir}/outputs.tar.{ext}'
         rem_arc = f"{self.drive['remote']}:{arc_rel}"
         rem_mani = f"{self.drive['remote']}:{drive_dir}/MANIFEST.json"
@@ -1631,6 +1801,28 @@ class Relay:
         on_fn = lambda c: ''.join(f'{k}={q(v)} ' for k, v in (c.get('env') or {}).items()) + f"{c.get('rclone', 'rclone')} --config {q(c['conf'])}"
         ld_env = self._local_drive_env()
         t0 = self.clock()
+        expected = job.get('sha')
+        if expected:
+            rc, existing, _ = self.runner.run(self.runner.argv('', f'{rcl_local} cat {q(rem_mani)}'),
+                                               timeout=60, env=ld_env)
+            try:
+                meta = json.loads(existing) if rc == 0 else None
+            except ValueError:
+                meta = None
+            if isinstance(meta, dict) and meta.get('sha256') == expected:
+                previous = meta.get('archive')
+                if previous in (f'{drive_dir}/outputs.tar.gz', f'{drive_dir}/outputs.tar.zst'):
+                    target = self.drive['remote'] + ':' + previous
+                    rc, info, _ = self.runner.run(self.runner.argv('', f'{rcl_local} lsjson --stat {q(target)}'),
+                                                  timeout=60, env=ld_env)
+                    try:
+                        obj = json.loads(info) if rc == 0 else None
+                    except ValueError:
+                        obj = None
+                    if isinstance(obj, dict) and not obj.get('IsDir') and (obj.get('Size') or 0) > 0:
+                        return dict(ok=True, sha=expected, path=previous, route='drive-push', skipped=True,
+                                    secs=self.clock() - t0, data_bytes=int(job.get('bytes') or 0))
+
         def _pipe_push():
             if uses_tar_list:
                 s_script = f'set -o pipefail\ncd {q(sb)} || exit 3\n{tar_setup}trap {q(tar_clean)} EXIT\n{tar_c} | {enc}\n'
@@ -1663,7 +1855,11 @@ class Relay:
             if used_pipe:
                 self.runner.run(self.runner.argv('', f'{rcl_local} deletefile {q(rem_arc)}'), timeout=60, env=ld_env)
             return dict(ok=False, err=f'drive_push {src}->{arc_rel}: {err[-300:]}')
-        meta_json = json.dumps(dict(job.get('meta') or {}, archive=arc_rel), ensure_ascii=False, indent=2) + '\n'
-        self.runner.run(self.runner.argv('', f'{rcl_local} rcat {q(rem_mani)}'), input=meta_json, timeout=120, env=ld_env)
+        meta_json = json.dumps(dict(job.get('meta') or {}, archive=arc_rel, sha256=expected),
+                               ensure_ascii=False, indent=2) + '\n'
+        rc, _, err = self.runner.run(self.runner.argv('', f'{rcl_local} rcat {q(rem_mani)}'),
+                                     input=meta_json, timeout=120, env=ld_env)
+        if rc:
+            return dict(ok=False, err=f'drive_push manifest {src}->{arc_rel}: {err[-300:]}')
         return dict(ok=True, sha=job.get('sha', ''), path=arc_rel, route='drive-push',
                     secs=self.clock() - t0, data_bytes=int(job.get('bytes') or 0))

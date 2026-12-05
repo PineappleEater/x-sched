@@ -31,6 +31,65 @@ DEFAULT_SSH_OPTS = (
     "-o", "ControlMaster=no",
     "-o", "ControlPath=none",
 )
+RSYNC_RESUME_ARGS = ("--partial", "--partial-dir=.xk-rsync-partial")
+
+
+def load_link_stats(path: str | None = None) -> dict:
+    import json
+
+    try:
+        with open(os.path.expanduser(path or "~/.xkernel/runstats.json")) as f:
+            value = json.load(f)
+            return value if isinstance(value, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def stream_sha(path: str) -> str:
+    """Shell command producing only the SHA-256 on Linux and macOS."""
+    return (
+        f'(if command -v sha256sum >/dev/null 2>&1; then sha256sum < {path}; '
+        f'else shasum -a 256 < {path}; fi) | cut -d " " -f 1'
+    )
+
+
+def resume_stream(runner, source_at, destination, part, *, size, sha, bps, timeout, env=None, transfer=None):
+    """Resume a fixed byte stream into a private partial file and verify it before use.
+
+    `part` is a shell path expression. `source_at` builds the source command
+    for a zero-based byte offset. Callers must keep its representation stable
+    across attempts, even if the original input is mutable.
+    """
+    t0 = time.monotonic()
+    prepare = (
+        f'umask 077; mkdir -p "$(dirname {part})" && '
+        f'touch {part} && wc -c < {part}'
+    )
+    rc, out, err = runner.run(runner.argv(destination, prepare), timeout=120)
+    if rc or not out.strip().isdigit():
+        return rc or 1, 0, time.monotonic() - t0, f'partial size: {err}'
+    offset = int(out.strip())
+    if offset > size:
+        rc, _, err = runner.run(runner.argv(destination, f': > {part}'), timeout=120)
+        if rc:
+            return rc, 0, time.monotonic() - t0, f'partial reset: {err}'
+        offset = 0
+    sent = 0
+    if offset < size:
+        sink = f'cat >> {part}'
+        if transfer is not None:
+            rc, sent, _, err = transfer(offset, sink)
+        else:
+            rc, sent, _, err = runner.pipe(source_at(offset), runner.argv(destination, sink),
+                                           bps, timeout, env=env)
+        if rc:
+            return rc, sent, time.monotonic() - t0, err
+    verify = (
+        f'if [ "$(wc -c < {part} | tr -d " ")" != {size} ]; then exit 4; fi; '
+        f'if [ "$({stream_sha(part)})" != {shlex.quote(sha)} ]; then rm -f {part}; exit 5; fi'
+    )
+    rc, _, err = runner.run(runner.argv(destination, verify), timeout=timeout)
+    return rc, sent, time.monotonic() - t0, f'partial verification rc={rc}: {err}' if rc else ''
 
 
 def pool_for_host(host: str, hub_cfg: dict | None = None, fallback_map: dict | None = None) -> str:
