@@ -580,11 +580,27 @@ class PortableHub:
         kw = dict(strict_after=started_ts) if gated else (dict(min_mtime=min_mtime) if min_mtime else {})
         self.request_measure('work:' + t.id, pool, outs, kind='work', task=t.id, now=now, **kw)
 
+    def _annotate_done_attempt_reason(self, task_id, note, resolve_only=False):
+        """Record pre-work_registered / post-rc0 verification failures onto the latest done attempt.reason."""
+        a = max((x for x in self.attempts.values() if x.task == task_id and x.state == 'done'),
+                key=lambda x: x.finished_ts or 0, default=None)
+        if a is None:
+            return
+        if resolve_only:
+            cur = str(a.reason or '')
+            if cur.startswith(('pre_register_measure_retry(', 'post_register_sync_failed(')) and not cur.endswith(' -> ok'):
+                a.reason = (cur + ' -> ok')[:240]
+                self.db.put_attempt(a)
+            return
+        a.reason = str(note or '')[:240]
+        self.db.put_attempt(a)
+
     def fail_output_verification(self, t, now, pool, detail, missing=None, stale=None):
         stale, missing = stale or [], missing or []
         reason = 'outputs_stale_only' if stale else 'outputs_missing'
         t.hdr['sync'] = dict(state='outputs_missing', reason=reason, pool=pool, detail=detail,
                              missing=missing, stale=stale, ts=round(now))
+        self._annotate_done_attempt_reason(t.id, f'pre_register_failed({reason}): {detail}')
         self.finish_task(t, 'outputs_missing', now)
         self.log('outputs_missing', task=t.id, line=t.line, pool=pool, reason=reason, detail=detail)
         base = re.sub(r'-r\d+$', '', t.id)
@@ -597,6 +613,7 @@ class PortableHub:
         expected = t.hdr.get('expect_files', 0)
         files = r.get('files', 0)
         if r.get('rc', 5) not in (0, 3, 4, 6) and not r.get('ok'):
+            self._annotate_done_attempt_reason(t.id, f'pre_register_measure_retry(rc={r.get("rc")}): {r.get("err") or pool}')
             self.log('output_verification_retry', task=t.id, pool=pool, rc=r.get('rc'), err=r.get('err'))
             return False
         if r.get('ok') and files and (not expected or files == expected) and (not expected_sha or r['sha'] == expected_sha):
@@ -665,6 +682,10 @@ class PortableHub:
                         t.hdr['sync'] = dict(state='outputs_missing', reason=reason, pool=pool,
                                              missing=miss_rels, stale=stale_rels, ts=round(now))
                         self.db.put_task(t)
+                        self._annotate_done_attempt_reason(
+                            t.id,
+                            f'pre_register_failed({reason}): {pool} {(stale_rels if is_stale else miss_rels)[:4]}',
+                        )
                         self.log('outputs_missing', task=t.id, line=t.line, pool=pool, reason=reason, missing=miss_rels, stale=stale_rels)
                         if hasattr(self, 'alert_line'):
                             base_id = re.sub(r'-r\d+$', '', t.id)
@@ -797,6 +818,7 @@ class PortableHub:
                         else:
                             t.hdr['sync'] = dict(state='sync_failed', deterministic=True, err_kind=ek, action=act,
                                                  pool=dst, src=job.get('src'), err=err_s[:200], n=1, ts=round(now))
+                            self._annotate_done_attempt_reason(t.id, f'post_register_sync_failed({ek}): {err_s[:140]}')
                             self.db.put_task(t)
                     elif t is not None and job.get('purpose') == 'partial_sync':
                         t.hdr['partial_sync'] = dict(state='salvage_failed', deterministic=True, err_kind=ek, action=act,
@@ -816,6 +838,7 @@ class PortableHub:
                     if t is not None and job.get('purpose') == 'sync':
                         t.hdr['sync'] = dict(t.hdr.get('sync') or {}, state='sync_failed', deterministic=False, err_kind=ek,
                                              pool=dst, err=err_s[:200], n=n, ts=round(now))
+                        self._annotate_done_attempt_reason(t.id, f'post_register_sync_failed({ek}): {err_s[:140]}')
                         self.db.put_task(t)
                     elif t is not None and job.get('purpose') == 'partial_sync':
                         t.hdr['partial_sync'] = dict(state='salvage_failed', deterministic=False, err_kind=ek,
@@ -871,6 +894,7 @@ class PortableHub:
         if opaths:
             sync['paths'] = opaths
         t.hdr['sync'] = sync
+        self._annotate_done_attempt_reason(t.id, '', resolve_only=True)
         if t.state == 'verifying_outputs':
             self.finish_task(t, 'done', now)
             if art:
