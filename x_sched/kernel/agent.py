@@ -1445,6 +1445,22 @@ class Agent:
         except Exception:  # noqa: BLE001 — unreachable / bad proxy route / timeout
             return False
 
+    @staticmethod
+    def _is_wsl(proc_version='/proc/version'):
+        """Detect WSL2 kernel (where concurrent CLONE_NEWNET under mirrored networking deadlocks rtnl_lock)."""
+        try:
+            with open(proc_version, encoding='utf-8', errors='replace') as fh:
+                v = fh.read().lower()
+            return ('microsoft' in v) or ('wsl' in v)
+        except OSError:
+            return False
+
+    def _forbid_bwrap_netns(self, proc_version='/proc/version'):
+        """True on WSL2 (or when cfg['forbid_bwrap_netns'] is explicitly set); disables netns caps & wraps bwrap."""
+        if 'forbid_bwrap_netns' in (self.cfg or {}):
+            return bool(self.cfg['forbid_bwrap_netns'])
+        return self._is_wsl(proc_version)
+
     def detect_capabilities(self):
         caps = []
         def ok(cmd, timeout=10):
@@ -1452,14 +1468,17 @@ class Agent:
                 return subprocess.run(cmd, capture_output=True, timeout=timeout, cwd='/').returncode == 0
             except (OSError, subprocess.TimeoutExpired):
                 return False
-        # 11-23（sm：作业在 qiancpu/Colab 上 rc=127 缺 bwrap，但它们报告了 sandbox_bwrap——因为 unshare 也算）：
-        # 拆开上报，脚本点名要 bwrap 的作业可以 `# requires_cap=bwrap` 精确定位；sandbox_bwrap 保留（有任一种即算）。
+        # Avoid CLONE_NEWNET probes and netns/bwrap advertisement on WSL2 (prevents mirrored-network rtnl_lock deadlock).
+        forbid_netns = self._forbid_bwrap_netns()
         local_bwrap = os.path.expanduser('~/.local/bin/bwrap')
         bwrap_bin = shutil.which('bwrap') or (local_bwrap if os.path.isfile(local_bwrap) and os.access(local_bwrap, os.X_OK) else None)
-        has_bwrap = bool(bwrap_bin) and ok([bwrap_bin, '--ro-bind', '/', '/', '--dev', '/dev', '--unshare-all', '--die-with-parent', 'true'])
+        has_bwrap = (not forbid_netns) and bool(bwrap_bin) and ok([bwrap_bin, '--ro-bind', '/', '/', '--dev', '/dev', '--unshare-all', '--die-with-parent', 'true'])
         has_unshare = bool(shutil.which('unshare')) and ok(['unshare', '-Ur', 'true'])
+        has_netns = has_bwrap or ((not forbid_netns) and bool(shutil.which('unshare')) and ok(['unshare', '-Ur', '-n', 'true']))
         if has_bwrap:
             caps.append('bwrap')
+        if has_netns:
+            caps.append('netns')
         if has_unshare:
             caps.append('unshare')
         if has_bwrap or has_unshare:
@@ -2043,6 +2062,79 @@ class Agent:
             self.stages[aid] = 'failed' if err else 'ok'
         self.emit('staged', artifact=aid, ok=not err, path=dst, error=err)
 
+    def _ensure_bwrap_netns_guard(self):
+        """Defense-in-depth bwrap PATH wrapper on WSL2 / forbid_bwrap_netns hosts.
+        Rewrites --unshare-all -> --unshare-all --share-net and strips --unshare-net so CLONE_NEWNET is never invoked."""
+        bdir = os.path.join(self.path('runtime'), 'bin')
+        os.makedirs(bdir, exist_ok=True)
+        wp = os.path.join(bdir, 'bwrap')
+        script = (
+            '#!/bin/sh\n'
+            '# xkernel WSL netns guard: prevents CLONE_NEWNET rtnl_lock deadlock.\n'
+            'SELF_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)\n'
+            'REAL_BWRAP=""\n'
+            'OLD_IFS=$IFS\n'
+            'IFS=:\n'
+            'for d in $PATH; do\n'
+            '  [ -z "$d" ] && continue\n'
+            '  cand="$d/bwrap"\n'
+            '  if [ -x "$cand" ]; then\n'
+            '    cdir=$(CDPATH= cd -- "$d" 2>/dev/null && pwd || printf "%s" "$d")\n'
+            '    if [ "$cdir" != "$SELF_DIR" ]; then\n'
+            '      REAL_BWRAP="$cand"\n'
+            '      break\n'
+            '    fi\n'
+            '  fi\n'
+            'done\n'
+            'IFS=$OLD_IFS\n'
+            'if [ -z "$REAL_BWRAP" ] && [ -x /usr/bin/bwrap ]; then REAL_BWRAP=/usr/bin/bwrap; fi\n'
+            'if [ -z "$REAL_BWRAP" ]; then echo "[xkernel] WSL netns guard: real bwrap not found" >&2; exit 127; fi\n'
+            'has_share_net=0; saw_sep=0\n'
+            'for arg in "$@"; do\n'
+            '  if [ "$saw_sep" = "0" ]; then\n'
+            '    if [ "$arg" = "--" ]; then saw_sep=1\n'
+            '    elif [ "$arg" = "--share-net" ]; then has_share_net=1\n'
+            '    fi\n'
+            '  fi\n'
+            'done\n'
+            'need_strip=0; saw_sep=0\n'
+            'set -- "$@" "__XK_BWRAP_END__"\n'
+            'while :; do\n'
+            '  arg=$1; shift\n'
+            '  [ "$arg" = "__XK_BWRAP_END__" ] && break\n'
+            '  if [ "$saw_sep" = "0" ]; then\n'
+            '    if [ "$arg" = "--" ]; then\n'
+            '      saw_sep=1; set -- "$@" "$arg"\n'
+            '    elif [ "$arg" = "--unshare-net" ]; then\n'
+            '      need_strip=1\n'
+            '    elif [ "$arg" = "--unshare-all" ]; then\n'
+            '      set -- "$@" "$arg"\n'
+            '      if [ "$has_share_net" = "0" ]; then\n'
+            '        set -- "$@" "--share-net"; has_share_net=1; need_strip=1\n'
+            '      fi\n'
+            '    else\n'
+            '      set -- "$@" "$arg"\n'
+            '    fi\n'
+            '  else\n'
+            '    set -- "$@" "$arg"\n'
+            '  fi\n'
+            'done\n'
+            'if [ "$need_strip" = "1" ]; then\n'
+            '  echo "[xkernel] WSL netns guard: neutralized --unshare-net/--unshare-all -> --share-net (prevents rtnl_lock deadlock)" >&2\n'
+            'fi\n'
+            'exec "$REAL_BWRAP" "$@"\n'
+        )
+        try:
+            cur = open(wp, encoding='utf-8').read() if os.path.exists(wp) else None
+        except OSError:
+            cur = None
+        if cur != script:
+            with open(wp + '.tmp', 'w', encoding='utf-8') as f:
+                f.write(script)
+            os.chmod(wp + '.tmp', 0o755)
+            os.replace(wp + '.tmp', wp)
+        return bdir
+
     def runtime_dir(self):
         # 2026-11-18：移植 v3 的 torch 启动钩子（按申请量 set_per_process_memory_fraction、限线程、采显存），拼卡时防互相挤爆
         d = self.path('runtime')
@@ -2213,6 +2305,13 @@ class Agent:
         local_bin = os.path.expanduser('~/.local/bin')
         if os.path.isdir(local_bin) and local_bin not in env.get('PATH', '').split(os.pathsep):
             env['PATH'] = env['PATH'] + os.pathsep + local_bin if env.get('PATH') else local_bin
+        if self._forbid_bwrap_netns() and not cfg.get('exec_wrapper'):
+            try:
+                gb = self._ensure_bwrap_netns_guard()
+                if gb and gb not in env.get('PATH', '').split(os.pathsep):
+                    env['PATH'] = gb + os.pathsep + env.get('PATH', '') if env.get('PATH') else gb
+            except OSError:
+                pass
         xp_data = os.path.expandvars(str(env.get('XP_DATA') or self.path('data')))
         raw_sp = dict(c.get('stage_paths') or {})
         for aid in c.get('wait_stage') or ():

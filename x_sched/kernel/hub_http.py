@@ -38,16 +38,24 @@ def make_handler(hub):
             self.route('POST')
 
         def route(self, method):
-            # Principle B (functional-health): loopback-only /v1/health verifying hub main-loop liveness.
+            # Principle B (functional-health): loopback-only /v1/health verifying hub main-loop liveness
+            # and exposing read-only per-host running attempt counts for Windows watchdog safety checks.
             if method == 'GET' and self.path.split('?', 1)[0] == '/v1/health':
                 peer_ip = (self.client_address[0] if self.client_address else '')
                 if peer_ip in ('127.0.0.1', '::1'):
                     age = round(max(0.0, time.time() - float(getattr(hub, 'last_loop_ts', 0.0))), 2)
                     max_age = max(30.0, 5.0 * float(hub.cfg.get('round_s', 2.0)))
                     ok = age <= max_age
+                    running_by_host = {}
+                    for a in list(getattr(hub, 'attempts', {}).values()):
+                        if getattr(a, 'state', None) in ALIVE:
+                            h = getattr(a, 'host', '') or ''
+                            running_by_host[h] = running_by_host.get(h, 0) + 1
                     return self.reply(200 if ok else 503, dict(
                         ok=ok, loop_age_s=age, max_age_s=max_age,
                         pid=os.getpid(), agent_sha=hub.agent_sha, hosts=len(hub.hosts),
+                        running_total=sum(running_by_host.values()),
+                        running_by_host=running_by_host,
                     ))
             n = int(self.headers.get('Content-Length') or 0)
             body = self.rfile.read(n) if n else b''

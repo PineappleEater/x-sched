@@ -161,6 +161,39 @@ class CoarseSlowdownAndCpuCalibrationTests(PortableBase):
             self.assertEqual(sent, len(payload) - 20000)
             self.assertEqual(open(part_file, "rb").read(), payload)
 
+    def test_agent_wsl_forbids_bwrap_netns_and_wraps_bwrap_path(self):
+        import subprocess
+        from unittest import mock
+        import agent as A
+
+        with tempfile.TemporaryDirectory() as td:
+            real_bin = os.path.join(td, "realbin")
+            os.makedirs(real_bin)
+            fake_bwrap = os.path.join(real_bin, "bwrap")
+            Path(fake_bwrap).write_text("#!/bin/sh\nfor a in \"$@\"; do printf '<%s>\\n' \"$a\"; done\n", encoding="utf-8")
+            os.chmod(fake_bwrap, 0o755)
+
+            ag = A.Agent.__new__(A.Agent)
+            ag.host = "wsl-host"
+            ag.work = td
+            ag.gpus = {"0": {"total_gib": 24.0, "tier": "24g"}}
+            ag.cfg = {"forbid_bwrap_netns": True, "drive_probe": False, "caps": [], "gpu_total_gib": 24.0}
+            ag.path = lambda *parts: os.path.join(td, *parts)
+            ag.cpu_grant = lambda c: 2.0
+            ag.vram_grant = lambda c: 4.0
+
+            with mock.patch("agent.shutil.which", side_effect=lambda x: f"/usr/bin/{x}" if x in ("bwrap", "unshare") else None), \
+                 mock.patch("agent.subprocess.run", return_value=mock.Mock(returncode=0)):
+                ag.detect_capabilities()
+            self.assertNotIn("bwrap", ag.caps)
+            self.assertNotIn("netns", ag.caps)
+
+            env = ag.job_environment({"name": "j1", "task": "j1", "gpu": "0", "gpu_gib": 4.0, "cpu": 2, "line": "rl"})
+            gdir = os.path.join(td, "runtime", "bin")
+            run_env = dict(env, PATH=gdir + os.pathsep + real_bin + os.pathsep + os.environ.get("PATH", ""))
+            r = subprocess.run(["bwrap", "--unshare-all", "--unshare-net", "--", "true"], env=run_env, capture_output=True, text=True, check=True)
+            self.assertEqual([ln[1:-1] for ln in r.stdout.splitlines()], ["--unshare-all", "--share-net", "--", "true"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
