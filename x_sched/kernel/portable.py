@@ -427,7 +427,8 @@ class PortableHub:
             if pool not in cur:
                 cur[pool] = path                      # 数据标签镜像（只在内存，与 import_machines 一样每次重建）
 
-    def request_measure(self, aid, pool, rels, kind, now, task=None, allow_partial=False, min_mtime=0, strict_after=0):
+    def request_measure(self, aid, pool, rels, kind, now, task=None, allow_partial=False, min_mtime=0,
+                        strict_after=0, verify_mtime=True):
         if now < self.port_cool.get(aid, 0) or not self.relay.reachable(pool) or (hasattr(self, 'pool_standby_off') and self.pool_standby_off(pool, now)):
             return False
         item = dict(aid=aid, rels=list(rels), root='work', kind=kind, task=task, allow_partial=bool(allow_partial))
@@ -435,6 +436,7 @@ class PortableHub:
             item['min_mtime'] = int(min_mtime)
         if strict_after:
             item['strict_after'] = strict_after
+            item['verify_mtime'] = verify_mtime
         return self.relay.submit(dict(kind='measure', pool=pool, items=[item]))
 
     def stageable(self, aid, a):
@@ -696,11 +698,14 @@ class PortableHub:
                     else:
                         sync = t.hdr.get('sync') or {}
                         if sync.get('state') == 'syncing' and sync.get('pool') == dst and sync.get('src') == job['src']:
-                            t.hdr['sync'] = dict(sync, state='verifying_home', sha=res.get('sha'), ts=round(now))
+                            # A copy matching the original source manifest inherits its freshness check.
+                            verify_mtime = bool(res.get('skipped') or res.get('shared_same_dir') or res.get('resealed'))
+                            t.hdr['sync'] = dict(sync, state='verifying_home', sha=res.get('sha'),
+                                                 verify_mtime=verify_mtime, ts=round(now))
                             self.db.put_task(t)
                             self.request_measure('verify-work:' + t.id, dst, self.task_outputs(t),
                                                  kind='work-home-verify', task=t.id, now=now,
-                                                 strict_after=sync['strict_after'])
+                                                 strict_after=sync['strict_after'], verify_mtime=verify_mtime)
                 elif t is not None and job.get('purpose') == 'partial_sync':
                     t.hdr['partial_sync'] = dict(state='salvaged', pool=dst, src=job['src'], sha=res.get('sha'), ts=round(now))
                     self.db.put_task(t)
@@ -884,7 +889,7 @@ class PortableHub:
                 if self._measure_in_flight(aid, s.get('pool')):
                     continue
                 outs = self.task_outputs(t)
-                kw = dict(strict_after=s['strict_after']) if s.get('strict_after') else {}
+                kw = dict(strict_after=s['strict_after'], verify_mtime=s.get('verify_mtime', True)) if s.get('strict_after') else {}
                 if not outs or not self.request_measure(aid, s.get('pool'), outs, kind=kind, task=t.id, now=now, **kw):
                     continue
                 t.hdr['sync'] = dict(s, ts=round(now))

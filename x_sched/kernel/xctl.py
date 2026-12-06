@@ -1480,6 +1480,9 @@ def main(argv=None):
     mc = sub.add_parser('max-cards')
     mc.add_argument('host')
     mc.add_argument('n')
+    mc.add_argument('--owner', help='restriction owner')
+    mc.add_argument('--reason', help='reason for limiting cards')
+    mc.add_argument('--expires', help='future ISO 8601 expiry with timezone')
     bl = sub.add_parser('backlog').add_subparsers(dest='bcmd', required=True)
     submit_args(bl.add_parser('add'))
     bl.add_parser('list')
@@ -1667,7 +1670,12 @@ def main(argv=None):
             setting.update(evict=a.evict, confirmed=a.confirmed)
         return j(post('/v1/policy', dict(gpu_access={a.host: {a.index: setting}})))
     if a.op == 'max-cards':
-        return j(post('/v1/policy', dict(max_cards={a.host: None if a.n.lower() in ('none', 'null', '-', '') else int(a.n)})))
+        limit = None if a.n.lower() in ('none', 'null', '-', '') else int(a.n)
+        payload = dict(max_cards={a.host: limit})
+        meta = {key: getattr(a, key) for key in ('owner', 'reason', 'expires') if getattr(a, key) is not None}
+        if meta:
+            payload['max_cards_meta'] = {a.host: meta}
+        return j(post('/v1/policy', payload))
     if a.op == 'stage' and a.scmd == 'unregister':
         return j(post('/v1/stage', dict(unregister=dict(id=a.id, pool=a.pool))))
     if a.op == 'stage' and a.scmd == 'register':

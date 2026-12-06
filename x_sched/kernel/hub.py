@@ -2,7 +2,7 @@
 """xkernel hub：单进程。内存热状态 + SQLite + JSONL 归档；每轮 收心跳 → 快照 → solver.solve → 应用决策 → 推给 agent。
 所有写操作只在 hub 线程执行（HTTP 线程把操作排队等结果）；只读接口读最近一次快照副本。用法：python3 hub.py hub.json"""
 from __future__ import annotations
-import collections, dataclasses, hashlib, hmac, json, math, os, queue, re, statistics, subprocess, sys, threading, time, traceback
+import collections, copy, dataclasses, hashlib, hmac, json, math, os, queue, re, statistics, subprocess, sys, threading, time, traceback
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse, parse_qs, unquote
 
@@ -11,6 +11,7 @@ from schema import (GPU_CPU_MIN, Req, SlotV, HostV, TaskV, RunV, Snapshot, Task,
                     header, task_from_header, to_doc)
 import runstats
 import solver
+import policy_limits
 from portable import PortableHub     # 11-20 可移植作业：产物登记、回 home、输入解析、解钉迁移、经 hub-host 中转（relay.py）
 try:
     from x_sched.gates import halving, goodput as GP, pin_policy as PIN
@@ -1352,16 +1353,32 @@ class Hub(PortableHub):
                 out['gpu_cap_gib'] = min(vals)
         return out
 
+    def effective_policy(self, now=None):
+        if not hasattr(self, '_limit_notices'):
+            self._limit_notices = set()
+
+        def notice(event, scope, meta):
+            key = (event, scope, policy_limits.timestamp(meta.get('since')), policy_limits.timestamp(meta.get('expires')))
+            if key in self._limit_notices:
+                return
+            self._limit_notices.add(key)
+            self.log(event, scope=scope, owner=meta.get('owner'), expires=meta.get('expires'),
+                     action='fill owner/reason/expires' if event == 'limit_legacy' else 'release restriction')
+
+        return policy_limits.effective_policy(self.policy, now, notice)
+
+
     def op_policy(self, body):
         self.policy_refresh()
+        policy = copy.deepcopy(self.policy)
+        aliases = self.cfg.get('host_aliases') or POLICY_HOST
         patch = body.get('patch') if isinstance(body.get('patch'), dict) else None
         if patch:
             if isinstance(patch.get('lines'), dict):
                 lw = {k: float(v['weight']) for k, v in patch['lines'].items() if isinstance(v, dict) and 'weight' in v}
                 if lw:
-                    self.policy.setdefault('line_weights', {}).update(lw)
+                    policy.setdefault('line_weights', {}).update(lw)
             if isinstance(patch.get('cards'), dict):
-                aliases = self.cfg.get('host_aliases') or POLICY_HOST
                 for slot_id, c in patch['cards'].items():
                     if '/' not in slot_id or not isinstance(c, dict):
                         continue
@@ -1371,43 +1388,35 @@ class Hub(PortableHub):
                                    by=str(body.get('actor') or 'panel'))
                     if c.get('evict') == 'now' and c.get('confirmed'):
                         setting.update(evict='now', confirmed=True)
-                    self.policy.setdefault('gpu_access', {}).setdefault(aliases.get(h, h), {}).setdefault(str(idx), {}).update(setting)
+                    policy.setdefault('gpu_access', {}).setdefault(aliases.get(h, h), {}).setdefault(str(idx), {}).update(setting)
         if isinstance(body.get('line_weights'), dict):
-            self.policy.setdefault('line_weights', {}).update(body['line_weights'])
-        now_ts = round(time.time(), 3)
+            policy.setdefault('line_weights', {}).update(body['line_weights'])
         meta_map = body.get('max_cards_meta') if isinstance(body.get('max_cards_meta'), dict) else {}
-        aliases = self.cfg.get('host_aliases') or POLICY_HOST
-        for host, n in (body.get('max_cards') or {}).items():      # 写到面板认的位置：machines.<物理机名>.max_cards
+        for host, limit in (body.get('max_cards') or {}).items():
             pk = aliases.get(host, host)
-            md = self.policy.setdefault('machines', {}).setdefault(pk, {})
-            prev = md.get('max_cards')
-            md['max_cards'] = n
-            if n is None:
-                md.pop('max_cards_since', None)
-                md.pop('max_cards_meta', None)
-            else:
-                if prev != n or 'max_cards_since' not in md:
-                    md['max_cards_since'] = now_ts
-                hm = meta_map.get(host) or meta_map.get(pk)
-                if isinstance(hm, dict):
-                    clean = {k: v for k, v in hm.items() if k in ('owner', 'reason', 'expires', 'drain', 'since')}
-                    clean.setdefault('drain', True)
-                    clean.setdefault('since', md['max_cards_since'])
-                    md['max_cards_meta'] = clean
-                else:
-                    md.setdefault('max_cards_meta', {'drain': True, 'since': md['max_cards_since']})
-        self.policy.pop('max_cards', None)
+            row = policy.setdefault('machines', {}).setdefault(pk, {})
+            meta = meta_map.get(host) or meta_map.get(pk)
+            if limit is not None and (type(limit) is not int or limit < 0):
+                raise ValueError('max_cards must be a nonnegative integer or none')
+            if limit is not None and limit != row.get('max_cards') and not isinstance(meta, dict):
+                raise ValueError('Set max-cards with --owner, --reason and --expires (a future ISO timestamp)')
+            row['max_cards'] = limit
+            if isinstance(meta, dict):
+                row.setdefault('limits_meta', {})['max_cards'] = meta
+        policy.pop('max_cards', None)
         for host, cards in (body.get('gpu_access') or {}).items():
             for idx, setting in cards.items():
-                self.policy.setdefault('gpu_access', {}).setdefault(host, {}).setdefault(str(idx), {}).update(setting)
-        self.policy['updated'] = time.strftime('%Y-%m-%d %H:%M:%S%z')
-        self.policy['revision'] = int(self.policy.get('revision', 0)) + 1
+                policy.setdefault('gpu_access', {}).setdefault(host, {}).setdefault(str(idx), {}).update(setting)
+        policy_limits.prepare_limit_updates(self.policy, policy, round(time.time(), 3))
+        policy['updated'] = time.strftime('%Y-%m-%d %H:%M:%S%z')
+        policy['revision'] = int(policy.get('revision', 0)) + 1
         if self.policy_path:
             tmp = self.policy_path + '.tmp'
             with open(tmp, 'w') as f:
-                json.dump(self.policy, f, ensure_ascii=False, indent=1)
+                json.dump(policy, f, ensure_ascii=False, indent=1)
             os.replace(tmp, self.policy_path)
             self._policy_m = os.stat(self.policy_path).st_mtime_ns
+        self.policy = policy
         self.dirty = True
         return dict(revision=self.policy['revision'])
 
@@ -1846,7 +1855,8 @@ class Hub(PortableHub):
                    f"（原因：{h.get('reason', '')[:60]}，熔断时 {h.get('n', 0)} 次）。24 h 内自动解除满 2 次后不再自动，需 xctl family resume", 'all')
 
     def prune_stale_holds(self, now):
-        """Auto-prune orphan non-manual family holds once 0 non-terminal tasks remain in the family."""
+        """12-02（SF-0114-aacc）：族内已无非终态（pending/running）作业时自动回收残留熔断记录：
+        优先核对熔断后的成功回执。全数取消立即回收，全数终态或热库已淘汰满 hold_orphan_ttl_s（默认 1800s）回收，不碰手动 hold。"""
         if not self.fam_hold:
             return 0
         ttl_s = float(self.cfg.get('hold_orphan_ttl_s', 1800.0))
@@ -1854,6 +1864,17 @@ class Hub(PortableHub):
         for t in self.tasks.values():
             if t.family:
                 by_fam[t.family].append(t)
+        newer_success = {}
+        for a in getattr(self, 'attempts', {}).values():
+            t = self.tasks.get(a.task)
+            h = self.fam_hold.get(t.family) if t else None
+            if (h and a.state == 'done' and a.rc == 0
+                    and float(a.finished_ts or 0) > float(h.get('since') or now)):
+                prior = newer_success.get(t.family)
+                if prior is None or a.finished_ts > prior[1].finished_ts:
+                    newer_success[t.family] = t, a
+        for t, a in newer_success.values():
+            self.family_autoresume(t, a, now)
         pruned = []
         for fam, h in list(self.fam_hold.items()):
             if (h or {}).get('reason') == 'manual':
@@ -2671,6 +2692,7 @@ class Hub(PortableHub):
         self.policy_refresh()
         self.machines_refresh()
         self.prune_stale_holds(now)
+        active_policy = self.effective_policy(now)
         stats = self._runstats(now)
         historical = stats.get('families') or {}
         access = self.policy.get('gpu_access', {})
@@ -2736,7 +2758,7 @@ class Hub(PortableHub):
             setting = access.get(pk, {}).get(str(s.index), {}) if s.index is not None else {}
             if setting.get('state', 'use') != 'use':
                 state = 'reclaim' if setting.get('evict') == 'now' and setting.get('confirmed') is True else 'down'
-            mc = ((self.policy.get('machines') or {}).get(pk) or {}).get('max_cards')
+            mc = ((active_policy.get('machines') or {}).get(pk) or {}).get('max_cards')
             if mc is not None and s.index is not None and not busy[s.id] and len({a.slot for a in running if a.host == s.host and a.gpu is not None}) >= int(mc):
                 state = 'down'
             ov = (self.cfg.get('slot_overrides') or {}).get(s.id) or {}      # 11-19 用户：gpu-node-b GPU4/5 只接可续跑、每卡 8 GiB
@@ -2961,7 +2983,7 @@ class Hub(PortableHub):
         return Snapshot(tuple(slots), hosts, tuple(ready), tuple(runs), quotas,
                         dict(self.policy.get('line_weights', {})), arts, reps,
                         frozenset(self.staging), bw, dict(self.cfg.get('tier_speed', {})),
-                        self.solver_params(now), self.thru_stats(now),
+                        self.solver_params(now, active_policy), self.thru_stats(now),
                         fam_sm=self.family_sm(running), slot_util=self.slot_util(now), desc=self.descendants(),
                         paired_slowdown=stats.get('paired_slowdown') or {})
 
@@ -3283,7 +3305,7 @@ class Hub(PortableHub):
             self.log('auto_unpin', task=t.id, family=t.family, pools=t.hdr['pools0_pin'], waited_s=round(now - ready_ts))
             self.dirty = True
 
-    def solver_params(self, now=None):
+    def solver_params(self, now=None, active_policy=None):
         """hub.json solver section + live 3-tier mode_parameters, host_baseline, line_gates, and colab policy."""
         cp = self.policy.get('colab') or {}
         p = dict(self.cfg.get('solver', {}))
@@ -3315,19 +3337,21 @@ class Hub(PortableHub):
                 hmodes[hname] = dict(pack=tp['pack'], stack_heavy=tp['stack_heavy'],
                                      stack_probe_s=tp['stack_probe_s'], tier_over=tp['tier_over'])
             p['host_mode_params'] = hmodes
-        lg = self.policy.get('line_gates') or {}
-        if isinstance(lg, dict) and lg:
-            twins_cfg = self.cfg.get('policy_twins') or POLICY_TWINS
-            lex = {}
-            for ln, row in lg.items():
-                if isinstance(row, dict) and row.get('exclude_hosts'):
-                    ex = set()
-                    for h in row['exclude_hosts']:
-                        ex.add(h)
-                        ex.update(twins_cfg.get(h, ()))
-                    lex[ln] = sorted(ex)
-            if lex:
-                p['line_exclude_hosts'] = lex
+        active_policy = self.effective_policy(now) if active_policy is None else active_policy
+        aliases = self.cfg.get('host_aliases') or POLICY_HOST
+        twins = self.cfg.get('policy_twins') or POLICY_TWINS
+        hosts = set(self.hosts) | set(aliases) | {slot.host for slot in self.slots.values()}
+        for gate in (active_policy.get('line_gates') or {}).values():
+            for host in gate.get('exclude_hosts') or ():
+                hosts.add(host)
+                hosts.update(twins.get(host, ()))
+        lex = {}
+        for line, gate in (active_policy.get('line_gates') or {}).items():
+            excluded = [host for host in hosts if any(policy_limits.line_blocks(gate, host, aliases))]
+            if excluded:
+                lex[line] = sorted(excluded)
+        if lex:
+            p['line_exclude_hosts'] = lex
         dlv = self.policy.get('delivery') or {}
         if isinstance(dlv.get('starve_wait_s'), (int, float)) and dlv['starve_wait_s'] >= 0:
             p['reserve_after_s'] = float(dlv['starve_wait_s']) if dlv['starve_wait_s'] > 0 else 1e12

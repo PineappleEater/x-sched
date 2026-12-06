@@ -16,6 +16,7 @@ xkernel 还加上同卡 11-20 后已在池的）时，作业头要 `# perf_recei
     fusion: no — cuBLAS/cuDNN 78%、CPU 空隙 6%（C 停止线）
     equiv_test: tests/test_scan_equiv.py max_diff=3e-5 PASS
 """
+import ast
 import json
 import math
 import time
@@ -74,6 +75,7 @@ KINDS = tuple(KIND_RULES)
 GATE_KEYS = ('kind', 'kind_exempt', 'packed', 'pack_rng', 'pack_exempt', 'ckpts', 'parent_ckpts', 'ckpt_exempt', 'workers',
              'concurrency', 'concurrency_exempt', 'perf_receipt', 'perf_exempt', 'perf_probe', 'vram_exempt', 'probe_exempt',
              'perf_lint_exempt', 'stream_predictions')
+_SCRIPT_GATE_KEYS = GATE_KEYS + ('cpu_phase_ok', 'serial_ok')
 # 2026-11-21 用户批准：收据 vram_peak 反虚报/反跨档硬门禁（配合 hub.gpu_oom_escalate 自动升档，消除“怕 OOM 多报 50%”）
 VRAM_TIERS = (22.0, 40.0, 78.0, 130.0)
 VRAM_OVER_X = 1.35
@@ -89,7 +91,7 @@ HOWTO = ('按 tools/skills/task-cards/executor-rules.md §1.9 做 n=1 独占冒�
          '  再在作业脚本头加一行 `# perf_receipt=<收据路径>`（plan 可写在顶层 "perf_receipt"，submit 可用 --perf-receipt）。\n'
          '  确属无需优化的一次性作业：`# perf_exempt=<理由，≥4 字>`，会记调度日志并告警“跳过性能闸门”。')
 PLACEHOLDER = re.compile(r'<[^>]*>|\bTODO\b|\bTBD\b|待填|待测|\?\?|^[-–—.…?]*$', re.I)
-DIRECTIVE = re.compile(r'^\s*#\s*(' + '|'.join(GATE_KEYS) + r')\s*=\s*(.*?)\s*$', re.M)
+DIRECTIVE = re.compile(r'^\s*#\s*(' + '|'.join(_SCRIPT_GATE_KEYS) + r')\s*=\s*(.*?)\s*$', re.M)
 
 
 def job_directives(script, extra=None):
@@ -121,23 +123,32 @@ EVAL_HINT_RATIO = 3.0
 _CKPT_TOKEN = re.compile(r'[\w./${}\-]+\.(?:pt|pth|ckpt|safetensors|bin)\b')
 
 
-def _family_run_h(name, stats=None):
-    """同族实测时长 P50（小时）：只读本机 runstats.json（不 ssh）；取不到返回 None。"""
+def _family_measurements(name, stats=None, *, exact=False):
+    """Read the closest available family measurements from the local runstats cache."""
     try:
-        if stats is None:
+        try:
+            from x_sched.kernel import runstats
+        except ImportError:
             xk = os.path.join(WS, 'tools', 'xkernel')
             if xk not in sys.path:
                 sys.path.insert(0, xk)
             import runstats
+        if stats is None:
             stats = runstats.load_stats(remote='none')
-        import runstats
+        if exact:
+            families = stats.get('families') or {}
+            return families.get(name) or families.get(runstats.task_family(name)) or {}
         for lv, key in runstats.match_family(stats, name)[:1]:
-            rec = (runstats.family_entry(stats, lv, key).get('recommend') or {})
-            if rec.get('run_h_p50'):
-                return float(rec['run_h_p50'])
+            return runstats.family_entry(stats, lv, key)
     except Exception:  # noqa: BLE001  提示是软信息，统计库不可用不影响提交
-        return None
-    return None
+        pass
+    return {}
+
+
+def _family_run_h(name, stats=None):
+    """同族实测时长 P50（小时）：只读本机 runstats.json（不 ssh）；取不到返回 None。"""
+    rec = _family_measurements(name, stats).get('recommend') or {}
+    return _as_pos_float(rec.get('run_h_p50')) or None
 
 
 def eval_exempt_hint(name, script, h=None, d=None, est_h=None, stats=None):
@@ -944,6 +955,88 @@ def _collect_script_sources(script, root):
     return sources
 
 
+_CPU_PHASE_RE = re.compile(
+    r'\b(?:av\.open|cv2\.VideoCapture|ProcessPoolExecutor|'
+    r'(?:\w+\.)?(?:cluster_)?(?:bootstrap|permutation_test)\w*)\s*\('
+    r'|\bfor\s+[^\n]+\s+in\s+(?:tqdm\()?range\([^\n]*(?:boot|resampl|permut)'
+    r'|\b(?:libx264|libx265)\b', re.I)
+
+
+def _cpu_phase_submission(name, code_map, d, h):
+    if float(h.get('gpu_gib') or 0) <= 0:
+        return [], [], []
+    src = next((src for src, code in code_map.items() if _CPU_PHASE_RE.search(code)), None)
+    if src is None:
+        return [], [], []
+    waiver = (d.get('cpu_phase_ok') or d.get('perf_lint_exempt') or '').strip()
+    if exempt_ok(waiver):
+        return [], [], [('cpu_phase_ok', waiver)]
+    busy = (_family_measurements(name, exact=True).get('gpu_busy') or {}).get('p50')
+    if isinstance(busy, (int, float)) and busy >= BUSY_MIN:
+        return [], [], []
+    evidence = f'同族实测 GPU 忙率 P50 {busy:.0%}。' if isinstance(busy, (int, float)) else '没有同族 GPU 忙率实测。'
+    message = (f'{name}（{src}）[LINT_GPU_CPU_PHASE]：发现可能长时间占卡的 CPU 解码、编码或统计阶段。'
+               f'{evidence}把 CPU 阶段拆成 `--gpu-gib 0` 作业并用 `--after` 串联，'
+               '可用 tools/perf_kit/gpu_handoff.py。必须保留时加 `# cpu_phase_ok=<理由>`。')
+    return ([message], [], []) if isinstance(busy, (int, float)) and busy < BUSY_MIN else ([], [message], [])
+
+
+def _loop_antipatterns(node, in_loop=False):
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)):
+        in_loop = False
+    if in_loop and isinstance(node, ast.Call):
+        fn = ast.unparse(node.func)
+        if fn.rsplit('.', 1)[-1] in ('argsort', 'roc_auc_score', 'spearmanr'):
+            yield node.lineno, fn, 'tools/perf_kit/paired_stats.py'
+        elif fn.startswith(('requests.', 'httpx.')) or fn.endswith(('.completions.create', '.responses.create')):
+            yield node.lineno, fn, 'api_eval_runner（有界并发）'
+        elif re.search(r'(?:^|\.)(?:model|net|predict|forward)\w*$', fn) and any(
+            (isinstance(arg, ast.Subscript) and isinstance(arg.slice, ast.Constant) and arg.slice.value is None)
+            or (isinstance(arg, ast.Call) and isinstance(arg.func, ast.Attribute) and arg.func.attr == 'unsqueeze'
+                and arg.args and isinstance(arg.args[0], ast.Constant) and arg.args[0].value == 0)
+            for arg in node.args
+        ):
+            yield node.lineno, fn, 'tools/perf_kit/torch_fast.py（按批推理）'
+    if isinstance(node, (ast.For, ast.AsyncFor, ast.While)):
+        for statement in node.body:
+            yield from _loop_antipatterns(statement, True)
+        for statement in node.orelse:
+            yield from _loop_antipatterns(statement, in_loop)
+        return
+    if isinstance(node, ast.Await):
+        return  # Concurrent async workers are checked separately by the API concurrency gate.
+    for child in ast.iter_child_nodes(node):
+        yield from _loop_antipatterns(child, in_loop)
+
+
+def _serial_batch_submission(name, sources, d, h):
+    if not (float(h.get('gpu_gib') or 0) > 0 or (d.get('kind') or h.get('kind')) in ('eval', 'cpu', 'api')):
+        return [], [], []
+    warnings = []
+    for src, code in sources:
+        if not re.search(r'argsort|roc_auc_score|spearmanr|requests\.|httpx\.|\.create|\[None\]|\.unsqueeze\(', code):
+            continue
+        try:
+            tree = ast.parse(code)
+        except SyntaxError:  # Shell entry points are scanned through their referenced Python files.
+            continue
+        for line, fn, fix in _loop_antipatterns(tree):
+            warnings.append(f'{name}（{src}:{line}）[LINT_SERIAL_BATCH]：循环内串行调用 {fn}；'
+                            f'可用 {fix}。确需保留请加 `# serial_ok=<理由>`。')
+            if len(warnings) == 4:
+                break
+        if len(warnings) == 4:
+            break
+    waiver = (d.get('serial_ok') or d.get('perf_lint_exempt') or '').strip()
+    if warnings and exempt_ok(waiver):
+        return [], [], [('serial_ok', waiver)]
+    if warnings and float(h.get('gpu_gib') or 0) > 0:
+        tail = (_family_measurements(name, exact=True).get('gpu_zero_tail_s') or {}).get('p50')
+        if isinstance(tail, (int, float)) and tail > 300:
+            return [f'{message} 同族 GPU 尾段连续 0% 的实测中位数为 {tail:g} 秒。' for message in warnings], [], []
+    return [], warnings, []
+
+
 def submission_lint_warnings(name, script, d, root, h=None, batch_by_name=None, tasks=None):
     """12-02（SF-0254-cd70, SF-1019-8d70）：非阻断前置 Lint 提示（不拒收，写进 warnings 打印到 stderr）。"""
     ex = (d.get('perf_lint_exempt') or '').strip()
@@ -1101,6 +1194,16 @@ def check(specs, header_fn, root, extra=None, prior_gpu_h=0.0, tasks=None, now=N
             h=dict(h, kind=kind or d.get('kind') or h.get('kind')),
             batch_by_name=batch_by_name, tasks=tasks,
         )
+        sources = _collect_script_sources(sp.get('script') or '', root)
+        code_map = {src: re.sub(r'(?m)^\s*#.*$', '', code) for src, code in sources}
+        p, w, e = _cpu_phase_submission(sp.get('name', '?'), code_map, d, h)
+        out['problems'] += p
+        out['warnings'] += w
+        out['exempts'] += e
+        p, w, e = _serial_batch_submission(sp.get('name', '?'), sources, d, h)
+        out['problems'] += p
+        out['warnings'] += w
+        out['exempts'] += e
         # 2026-12-03（SF-20261203-1420-af31 / measured-estimates）：带 perf_receipt 且声明了 est_h 时，核对 step_s×总步数（按 packed 折算）
         rec_p = (d.get('perf_receipt') or '').split()[0] if (d.get('perf_receipt') or '').strip() else ''
         decl_h = _as_pos_float(h.get('est_h')) or ((_as_pos_float(h.get('est_s')) or 0.0) / 3600.0)

@@ -96,9 +96,12 @@ def inputs_of(script, outputs, code=()):
 
 
 # ------------------------------------------------------------------ 远端命令（bash -s 从 stdin 读，避免多层转义）
+OUTPUT_MTIME_SLOP_S = 5
+
+
 def manifest_script(items):
     """items: [(key, base, [rel…]) | (key, base, [rel…], allow_partial) | (key, base, [rel…], allow_partial, min_mtime)]。
-    rc=0 ok, 3=missing, 4=base missing, 6=stale leftovers only (no file newer than min_mtime)."""
+    rc=0 ok, 3=missing, 4=base missing, 6=failed the output freshness check."""
     import time as _time
     out = ['set -u', 'export LC_ALL=C']
     for row in items:
@@ -110,12 +113,14 @@ def manifest_script(items):
         miss_cond = '[ -z "$L" ]' if allow_partial else '[ -n "$MISS" ] || [ -z "$L" ]'
         stale_check = ''
         if strict_after:
+            # The hub and filesystem clocks can differ, and tar can truncate fractional seconds.
+            oldest = strict_after - OUTPUT_MTIME_SLOP_S
             checker = shlex.quote(
                 "import os, sys; paths = set(sys.stdin.buffer.read().rstrip(bytes([0])).split(bytes([0]))); "
-                "sys.exit(6 if any(p and os.stat(p).st_mtime <= float(sys.argv[1]) for p in paths) else 0)"
+                "sys.exit(6 if any(p and os.stat(p).st_mtime < float(sys.argv[1]) for p in paths) else 0)"
             )
             stale_check = (
-                f'find -L $L $F -print0 | python3 -c {checker} {strict_after!r}; CK=$?\n'
+                f'find -L $L $F -print0 | python3 -c {checker} {oldest!r}; CK=$?\n'
                 f'if [ "$CK" -ne 0 ]; then echo "ITEM {key} $CK - 0 0 $(echo $L | tr \' \' \'|\')"; exit 0; fi\n'
             )
         elif min_mtime > 0:
@@ -1125,7 +1130,8 @@ class Relay:
     def do_measure(self, job):
         items = list(job['items'].values())
         res = self.measure(job['pool'], [
-            (str(i), it.get('root', 'work'), it['rels'], bool(it.get('allow_partial')), int(it.get('min_mtime') or 0), it.get('strict_after', 0))
+            (str(i), it.get('root', 'work'), it['rels'], bool(it.get('allow_partial')), int(it.get('min_mtime') or 0),
+             it.get('strict_after', 0) if it.get('verify_mtime', True) else 0)
             for i, it in enumerate(items)
         ])
         out = {}

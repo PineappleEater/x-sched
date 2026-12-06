@@ -1166,7 +1166,13 @@ class Agent:
                 j['progress_age_s'] = round(now - os.stat(self.path('progress', j['name'] + '.json')).st_mtime)
             except OSError:
                 j['progress_age_s'] = None
+            try:
+                j['log_age_s'] = round(now - os.stat(self.path('logs', j['name'] + '.log')).st_mtime)
+            except OSError:
+                j['log_age_s'] = None
             self.sample_rate(j, now)
+            if j.get('gpu') is not None and not r.get('first_gpu_busy_ts'):
+                self._sample_startup_activity(j, now)
             # 11-21 16:5x：CPU 用核采样移到 GPU 判断之前。原来在 `if not g: continue` 之后，纯 CPU 作业（sm657-cmp-d1f、
             # rppg-handover-accept-k）回执 cpu_cores_avg 永远为空，超核/低核都看不见。cpu_first/cpu_last 给出 CPU 采样窗口。
             if now - j['t0'] >= warm and j.get('cpu_cores') is not None:
@@ -1215,6 +1221,14 @@ class Agent:
                     del ct[:-60]
                 if alone:
                     j['busy'] = cu
+                    if cu >= 0.05:
+                        r.setdefault('first_gpu_busy_ts', now)
+                    if cu == 0 and r.get('first_gpu_busy_ts') and now - r.get('last', 0) <= max(30, 3 * (r.get('sample_gap_s') or 0)):
+                        r.setdefault('gpu_zero_since', now)
+                    else:
+                        r.pop('gpu_zero_since', None)
+                    if r.get('last'):
+                        r['sample_gap_s'] = now - r['last']
                     r['n'] = r.get('n', 0) + 1
                     r['busy_sum'] = r.get('busy_sum', 0.0) + cu
                     r.setdefault('first', now)
@@ -1228,6 +1242,8 @@ class Agent:
                         r['ss_busy_sum'] = r.get('ss_busy_sum', 0.0) + cu
                         r.setdefault('ss_first', now)
                         r['ss_last'] = now
+                else:
+                    r.pop('gpu_zero_since', None)
             own_p = (g.get('own_procs') or {}).get(j['pid'])
             if own_p is None:
                 own_p = self._torch_cuda_procs(j['name'], now)
@@ -1237,12 +1253,39 @@ class Agent:
                 r['cuda_procs_peak'] = max(r.get('cuda_procs_peak', 0), own_p)
             r['min'] = (mins, minw)
 
+    def _sample_startup_activity(self, j, now):
+        # Read only a short tail of this user's job log and send a boolean, never the text.
+        log_age = j.get('log_age_s')
+        if log_age is None or log_age > 90:
+            j.pop('startup_activity', None)
+            return
+        log_ts = now - log_age
+        if abs(log_ts - j.get('startup_log_ts', -1)) < 2:
+            return
+        j['startup_log_ts'] = log_ts
+        try:
+            with open(self.path('logs', j['name'] + '.log'), 'rb') as fh:
+                fh.seek(max(0, os.fstat(fh.fileno()).st_size - 2048))
+                lines = fh.read(2048).splitlines()[-3:]
+        except OSError:
+            return
+        j['startup_activity'] = any(
+            re.search(rb'loading (?:model|weight|checkpoint|safetensor)|(?:extract|unpack|decompress|decod)(?:ing|ed).*?(?:[0-9]|shard)', line, re.I)
+            for line in lines
+        )
+
+
     def sample_rate(self, j, now):
         """吞吐（11-18 用户：每张卡的吞吐要压榨到最高）：按作业自己写的进度文件（done/ts）算最近 10 分钟的速率，单位=作业自己的条/步。"""
         pr = _read_json(self.path('progress', j['name'] + '.json'))
         if isinstance(pr, dict):        # 11-20 逐轮淘汰：作业在进度文件里报 {"frac","metric","split"}（旧版 job_progress 会放进 metrics），随回执上报
             hv = pr.get('halving') or (pr.get('metrics') or {}).get('halving')
             j['halving'] = hv if isinstance(hv, dict) else None
+            stage = pr.get('stage')
+            j['startup_progress'] = isinstance(stage, str) and bool(re.search(
+                r'(^|[_ -])(?:load(?:ing)?|(?:decompress|unpack|decod|preprocess)(?:ing|e)?)(?=$|[_ -])',
+                stage, re.I,
+            ))
         if not isinstance(pr, dict) or not isinstance(pr.get('done'), (int, float)) or not pr.get('ts'):
             return
         h = j.setdefault('prog_hist', [])
@@ -1293,6 +1336,15 @@ class Agent:
             out.update(card_util_avg=round(r['card_util_sum'] / cn, 3), card_util_window_s=round(cwin), card_jobs=r.get('card_jobs'))
         if j.get('cuda_procs') is not None:
             out['cuda_procs'] = j['cuda_procs']
+        if j.get('log_age_s') is not None:
+            out['log_age_s'] = j['log_age_s']
+        if r.get('first_gpu_busy_ts') is not None:
+            out['first_gpu_busy_ts'] = round(r['first_gpu_busy_ts'], 1)
+            if r.get('last') and time.time() - r['last'] <= max(30, 3 * (r.get('sample_gap_s') or 0)):
+                out['gpu_zero_tail_s'] = round(r['last'] - r.get('gpu_zero_since', r['last']))
+        elif ((j.get('startup_activity') and j.get('log_age_s') is not None and j['log_age_s'] <= 90)
+              or (j.get('startup_progress') and j.get('progress_age_s') is not None and j['progress_age_s'] <= 90)):
+            out['startup_activity'] = True
         if j.get('d_state_s'):
             out['d_state_s'] = round(float(j['d_state_s']), 1)
             out['d_state_streak_s'] = round(float(j.get('d_state_streak_s') or 0.0), 1)

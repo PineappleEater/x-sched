@@ -15,6 +15,7 @@
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 import time
@@ -23,6 +24,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 WS = os.environ.get('PHD_WS') or os.path.abspath(os.path.join(HERE, '..', '..'))
 IDLE_BUSY, IDLE_CORES, IDLE_GRANTED = 0.15, 2.0, 8.0
 MIN_WINDOW_S, MIN_AGE_S = 180, 240
+DEFAULT_GPU_STARTUP_S = 600
 VLLM_WARMUP_AGE_S, VLLM_MIN_WINDOW_S = 900, 600   # 12-02（SF-0143-6218）：vLLM/大模型冷启动权重加载期豁免（满 15m 且窗口 ≥10m 或显存/吞吐已就绪才判空转）
 COLD_CUDA_VRAM_GIB = 1.5
 PREHEAT_MAX_AGE_S = VLLM_WARMUP_AGE_S
@@ -251,7 +253,21 @@ def _in_ram_preheat(a, t, r, age, now):
     return False
 
 
-def classify(a, t, now):
+def _in_gpu_startup(a, now, startup_s):
+    age = now - float(a.get('started_ts') or now)
+    receipt = a.get('receipt') or {}
+    return not receipt.get('first_gpu_busy_ts') and (
+        age < startup_s or receipt.get('startup_activity') is True
+    )
+
+
+def _startup_window(task, stats):
+    family = (stats.get('families') or {}).get(_xk_mod('runstats').fam_key_of(task)) or {}
+    p90 = (family.get('gpu_startup_s') or {}).get('p90')
+    return max(MIN_AGE_S, p90) if isinstance(p90, (int, float)) and p90 >= 0 else DEFAULT_GPU_STARTUP_S
+
+
+def classify(a, t, now, startup_s=0):
     """一个在跑尝试 → 'idle' | 'good' | None（数据不够或不是 GPU 作业）。"""
     if (a.get('state') != 'running') or not float((t or {}).get('gpu_gib') or 0) > 0:
         return None
@@ -269,7 +285,8 @@ def classify(a, t, now):
         return 'good'
     cores, granted = r.get('cpu_cores_avg'), float(r.get('cpu_granted') or (a.get('booked') or {}).get('cpu') or 0)
     age = now - float(a.get('started_ts') or now)
-    if _in_model_coldstart(a, t, r, age, eff_win) or _in_ram_preheat(a, t, r, age, now):
+    if (_in_gpu_startup(a, now, startup_s) or _in_model_coldstart(a, t, r, age, eff_win)
+            or _in_ram_preheat(a, t, r, age, now)):
         return None
     if rec_p50 is not None and rec_p50 >= IDLE_BUSY:
         return None
@@ -358,12 +375,15 @@ def pyspy_dump(slot, attempt_task, timeout=40):
     """尽力而为：到作业所在机器按 XK_ATTEMPT 找 CPU 最高的进程，py-spy dump 前 25 行。拿不到返回 ''。"""
     alias = _ssh_alias(slot)
     pys = ' '.join(PYSPY_CANDIDATES)
+    marker = shlex.quote(f'XK_ATTEMPT={attempt_task}')
     remote = (f'P=""; best=-1; for p in $(ls /proc | grep -E "^[0-9]+$"); do '
-              f'grep -qa "XK_ATTEMPT={attempt_task}" /proc/$p/environ 2>/dev/null || continue; '
+              f'grep -Fqxz -- {marker} /proc/$p/environ 2>/dev/null || continue; '
               f'c=$(ps -o pcpu= -p $p 2>/dev/null | tr -d " " | cut -d. -f1); [ -n "$c" ] && [ "$c" -gt "$best" ] && best=$c && P=$p; done; '
               f'[ -z "$P" ] && exit 0; for s in {pys}; do s=$(eval echo $s); x=$(command -v $s 2>/dev/null || ([ -x "$s" ] && echo $s)); '
               f'[ -n "$x" ] && {{ timeout 20 $x dump --pid $P 2>&1 | head -25; exit 0; }}; done')
-    cmd = ['bash', '-c', remote] if alias is None else ['ssh', '-o', 'ConnectTimeout=15', '-o', 'BatchMode=yes', '-n', alias, remote]
+    runner = _xk_mod('remote_exec')
+    cmd = (['bash', '-c', remote] if alias is None else
+           runner.ssh_argv(alias, remote, max(1, timeout - 8), options=('-n',)))
     try:
         out = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout).stdout.strip()
     except Exception:                            # noqa: BLE001
@@ -409,6 +429,8 @@ def short_done_idle(atts, tasks, now):
         if fin <= 0 or now - fin > SHORT_DONE_WINDOW_S:
             continue
         r = a.get('receipt') or {}
+        if r.get('startup_activity') is True and not r.get('first_gpu_busy_ts'):
+            continue
         busy = r.get('gpu_busy_ratio')
         win = float(r.get('window_s') or 0)
         if busy is None and r.get('card_util_avg') is not None:
@@ -438,7 +460,7 @@ def short_done_idle(atts, tasks, now):
     return out
 
 
-def tick(snap=None, ws=None, now=None, post=None, dump=pyspy_dump, dry=False, hold_fn=None):
+def tick(snap=None, ws=None, now=None, post=None, dump=pyspy_dump, dry=False, hold_fn=None, startup_stats=None):
     """一轮：标记新空转族、短作业批次检出、严重低效自动暂停排队兄弟（绝不杀在跑）、发告警、自动解除。"""
     ws, now = ws or WS, now or time.time()
     if snap is None:
@@ -448,6 +470,11 @@ def tick(snap=None, ws=None, now=None, post=None, dump=pyspy_dump, dry=False, ho
         sys.path.insert(0, os.path.join(ws, 'tools/scripts'))
         from alert_outbox import post
     tasks, atts, hosts = snap.get('tasks') or {}, snap.get('attempts') or {}, snap.get('hosts') or {}
+    if startup_stats is None:
+        try:
+            startup_stats = _xk_mod('runstats', ws).load_stats(remote='local')
+        except (ImportError, OSError, ValueError):
+            startup_stats = {}
     st = load(ws)
     out = dict(marked=[], cleared=[], alerted=[], over=[], cpu_bound=[], cuda_bloat=[], short_idle=[], held=[], resumed=[], io_stall=[])
     good, severe = {}, {}
@@ -492,7 +519,8 @@ def tick(snap=None, ws=None, now=None, post=None, dump=pyspy_dump, dry=False, ho
                     post(line, txt, dedup=f'cpu-over:{oroot}', cooldown_min=ALERT_COOLDOWN_MIN, kind='job')
                     over_seen[oroot] = round(now)
                 out['over'].append(oroot)
-        cb = cpu_bound_gpu(a, t, now)
+        startup_s = _startup_window(dict(t, id=t.get('id') or a.get('task')), startup_stats) if a.get('state') == 'running' and t.get('gpu_gib') else 0
+        cb = None if _in_gpu_startup(a, now, startup_s) else cpu_bound_gpu(a, t, now)
         if cb and line:
             broot = fam_root(a.get('task'))
             _note_severe(broot, a.get('task'), f'cpu_bound({cb["util"]:.0%})', line)
@@ -555,7 +583,7 @@ def tick(snap=None, ws=None, now=None, post=None, dump=pyspy_dump, dry=False, ho
                     io_seen[ikey] = round(now)
                     _log_op(f'IO 卡死免误判 {iroot}：{a.get("task")} @{a.get("slot")}（{detail}；未记空转）', ws)
             continue
-        c = classify(a, t, now)
+        c = classify(a, t, now, startup_s)
         if not c:
             continue
         root = fam_root(a.get('task'))

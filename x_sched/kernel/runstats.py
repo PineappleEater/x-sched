@@ -120,10 +120,13 @@ def compact_attempt(a: dict) -> dict:
     sm = a.get("samples") or {}
     rams = [v for v in list(sm.get("ram") or []) + [rc.get("host_pss_peak_gib")] if isinstance(v, (int, float))]
     st, fi = float(a.get("started_ts") or 0), a.get("finished_ts")
+    first_busy = rc.get("first_gpu_busy_ts")
+    startup = first_busy - st if st and isinstance(first_busy, (int, float)) and fi and st <= first_busy <= fi else None
     return dict(id=a.get("id"), task=a.get("task"), host=a.get("host") or "", slot=a.get("slot") or "",
                 state=a.get("state") or "", rc=a.get("rc"), reason=(a.get("reason") or "")[:100],
                 started=st or None, finished=float(fi) if fi else None,
-                dur=(float(fi) - st) if (fi and st) else None,
+                dur=(float(fi) - st) if (fi and st) else None, gpu_startup_s=startup,
+                gpu_zero_tail_s=rc.get("gpu_zero_tail_s"),
                 vram=rc.get("vram_peak_gib"), busy=rc.get("gpu_busy_ratio"), cpu=rc.get("cpu_cores_avg"),
                 ram=max(rams) if rams and max(rams) > 0.05 else None)
 
@@ -258,6 +261,8 @@ def _family_stats(rows, tiers, windows):
         by_tier[tiers.get(a["slot"], "") or a["slot"].split("/")[0]].append(a)
     vram_p95 = pctl(vr, 0.95)
     dur_p50, dur_p90 = pctl([a["dur"] for a in done], 0.5), pctl([a["dur"] for a in done], 0.9)
+    startup = [a["gpu_startup_s"] for a in done if isinstance(a.get("gpu_startup_s"), (int, float))]
+    zero_tail = [a["gpu_zero_tail_s"] for a in done if isinstance(a.get("gpu_zero_tail_s"), (int, float))]
     recent = sorted(done, key=lambda a: -(a.get("finished") or 0))[:3]
     ended = sum(outcome[s] for s in ("done", "failed", "lost", "preempted"))
     return dict(
@@ -268,6 +273,8 @@ def _family_stats(rows, tiers, windows):
         dur_s=dict(p50=_r(dur_p50, 0), p90=_r(dur_p90, 0), max=_r(max([a["dur"] for a in done], default=None), 0)),
         vram_gib=dict(p50=_r(pctl(vr, 0.5)), p95=_r(vram_p95), max=_r(max(vr, default=None)), n=len(vr)),
         gpu_busy=dict(p50=_r(pctl(busy, 0.5), 3), p25=_r(pctl(busy, 0.25), 3), n=len(busy)),
+        gpu_startup_s=dict(p90=_r(pctl(startup, 0.9), 0), n=len(startup)),
+        gpu_zero_tail_s=dict(p50=_r(pctl(zero_tail, 0.5), 0), n=len(zero_tail)),
         cpu_avg_p50=_r(pctl([a["cpu"] for a, _ in rows if isinstance(a.get("cpu"), (int, float))], 0.5)),
         ram_gib_p95=_r(pctl([a["ram"] for a, _ in rows if isinstance(a.get("ram"), (int, float))], 0.95)),
         by_tier={k: dict(n=len(v), dur_p50=_r(pctl([a["dur"] for a in v], 0.5), 0),
@@ -487,8 +494,10 @@ def load_stats(path: str = OUT_DEFAULT, remote: str | None = None) -> dict:
         remote = _default_stats_remote()
     if remote in ("", "local", "none"):
         raise FileNotFoundError(path)
-    r = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "-o", "ControlPath=none", remote,
-                        "cat ~/.xkernel/runstats.json"], capture_output=True, text=True, timeout=90)
+    from remote_exec import ssh_argv
+    r = subprocess.run(ssh_argv(remote, "cat ~/.xkernel/runstats.json", 80,
+                                options=("-o", "ControlPath=none")),
+                       capture_output=True, text=True, timeout=90)
     if r.returncode != 0 or not r.stdout.strip():
         raise FileNotFoundError(f"{remote}:~/.xkernel/runstats.json ({r.stderr.strip()[-120:]})")
     return json.loads(r.stdout)
