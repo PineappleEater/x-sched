@@ -180,8 +180,21 @@ class HubArrayMixin:
 
     def finish_successful_task(self, t, host, now, started_ts=None):
         self.done_host[t.id] = host
+        if not t.items:
+            rc0_n = int((t.hdr or {}).get('rc0_attempts') or 0) + 1
+            t.hdr['rc0_attempts'] = rc0_n
+            if rc0_n >= 2:
+                t.hdr['repeat_rc0_stopped'] = dict(count=rc0_n, host=host, ts=round(now))
+                self.log('REPEAT_RC0_GUARD', task=t.id, rc0_attempts=rc0_n, host=host, state=t.state)
+                msg = (f'【紧急·连续 rc=0 熔断 · {t.id}】同一任务已出现 {rc0_n} 次 rc=0 成功尝试，'
+                       f'已停止继续派发以防重复计费/覆盖产物（当前状态 {t.state}）；请核查产出核验与归档状态。')
+                if hasattr(self, 'alert'):
+                    self.alert(msg, host)
+                if hasattr(self, 'alert_line') and t.line and t.line != 'scheduler':
+                    self.alert_line(t.line, msg, where=host, dedup=f'repeat-rc0:{t.id}')
         if t.hdr.get('_verify_outputs'):
             t.state = 'verifying_outputs'
+            self.db.put_task(t)
             self.dirty = True
         else:
             self.finish_task(t, 'done', now)

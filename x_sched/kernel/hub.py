@@ -1026,6 +1026,9 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
             raise ValueError(f'task {name} is {t.state}; retry requires failed, cancelled or outputs_missing')
         t.state, t.tries, t.finished_ts = 'pending', 0, None
         t.hdr.pop('bad_attempts', None)
+        t.hdr.pop('rc0_attempts', None)
+        t.hdr.pop('api_dispatches', None)
+        t.hdr.pop('repeat_rc0_stopped', None)
         t.hdr.pop('sync', None)
         t.hdr.pop('partial_sync', None)
         if t.hdr.pop('halving_elim', None):          # 11-20：手动重试被逐轮淘汰的作业 = 人工推翻淘汰，之后的 rung 照常参加
@@ -2404,6 +2407,10 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
         self.fam_add(a, now)
         if not t or t.state in TERMINAL:
             return
+        if t.state == 'verifying_outputs' and a.state != 'done':
+            # SF-20261206-2000-6269：已进入产出核验态的任务，绝不被残留尝试的非 0/失联退出打回 pending
+            self.log('STALE_ATTEMPT_IGNORED_VERIFYING', task=t.id, attempt=a.id, state=a.state, reason=a.reason)
+            return
         if a.array:
             for i, it in enumerate(self.items.get(t.id, [])):
                 if it['state'] == 'leased' and it['worker'] == a.id:
@@ -2415,6 +2422,21 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
         elif a.state == 'done':
             self.finish_successful_task(t, a.host, now, started_ts=a.started_ts)
         else:
+            # 2026-12-06（SF-20261206-2000-6269）：kind=api 作业为计费外调，任何非抢占重派（含 quick fail / lost / stage_fail）
+            # 均须计入 tries / max_retries，禁止绕过 max_retries 反复重派造成倍增扣费。
+            is_api = task_kind(t) == 'api' and not a.array
+            if is_api and not preempted:
+                t.tries += 1
+                if t.tries > t.max_retries:
+                    self.log('API_RETRY_CAP_EXCEEDED', task=t.id, tries=t.tries, max_retries=t.max_retries,
+                             state=a.state, reason=(a.reason or '')[:160])
+                    self.finish_task(t, 'failed', now)
+                    try:
+                        self.on_task_failed_partial(t, a.host, now)
+                    except Exception:  # noqa: BLE001
+                        traceback.print_exc()
+                    self.dirty = True
+                    return
             # 2026-11-18：启动后 120 s 内就非 0 退出，多半是这台机器的环境不兼容（缺代码、软链接越界、解释器不对），
             # 排除该机器的池改派别处，不耗重试；所有池都排除完才真正判失败（上线时 gpu-cluster 环境问题曾级联拖垮数百作业）。
             quick = a.state == 'failed' and 'HOST_OOM' not in a.reason and a.started_ts and (a.finished_ts or now) - a.started_ts < self.cfg.get('quick_fail_s', 120)   # 11-19：内存熔断让出不是环境不兼容，不排除机器
@@ -2445,7 +2467,7 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
                     t.state = 'pending'
                     self.db.put_task(t)
                     return
-            if a.state == 'failed' and not self.oom_free(a):            # 11-19：内存熔断结束的前 3 次不耗重试
+            if a.state == 'failed' and not self.oom_free(a) and not is_api:            # 11-19：内存熔断结束的前 3 次不耗重试
                 t.tries += 1
             if t.tries > t.max_retries:
                 self.finish_task(t, 'failed', now)
@@ -2648,7 +2670,8 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
         any_drive_probed = any(('drive' in h.caps or 'no_drive' in h.caps) for h in hosts.values() if not h.paused and h.pool != COLAB_POOL)
         c_auto, c_why = set(), {}
         for t in self.tasks.values():
-            if t.state in TERMINAL or (t.state == 'running' and not t.items):
+            # SF-20261206-2000-6269：仅允许 pending（或阵列作业 running）进求解器；verifying_outputs 等后置态绝不重复派发
+            if t.state != 'pending' and not (t.state == 'running' and t.items):
                 continue
             if t.family in self.fam_hold:
                 continue                                   # family 熔断中：不派发、不重试，等卡主修好后 xctl family-resume
@@ -3162,8 +3185,36 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
         s = self.slots.get(d.slot)
         if d.kind == 'run':
             t = self.tasks[d.task]
+            # SF-20261206-2000-6269：派发前硬门禁——阻断 verifying_outputs/终态误派、连续 rc=0 重复派发与 kind=api 超限重派
+            if t.state != 'pending' and not (t.state == 'running' and t.items):
+                self.log('DISPATCH_BLOCKED_STATE', task=t.id, state=t.state, slot=s.id)
+                return
+            if not t.items and int((t.hdr or {}).get('rc0_attempts') or 0) >= 1:
+                rc0_n = int((t.hdr or {}).get('rc0_attempts') or 0)
+                self.log('DUPLICATE_RC0_DISPATCH_BLOCKED', task=t.id, state=t.state, rc0_attempts=rc0_n, slot=s.id)
+                msg = (f'【紧急·阻断重复派发 · {t.id}】任务本轮已有 {rc0_n} 次 rc=0 成功尝试，'
+                       f'已拦截再次派发（状态 {t.state}）；请核查产出核验/归档状态，确需重跑请显式 xctl retry {t.id}。')
+                self.alert(msg, s.host)
+                if hasattr(self, 'alert_line') and t.line and t.line != 'scheduler':
+                    self.alert_line(t.line, msg, where=s.host, dedup=f'dup-rc0:{t.id}')
+                return
+            if task_kind(t) == 'api' and not t.items:
+                api_n = int((t.hdr or {}).get('api_dispatches') or 0)
+                max_d = max(1, int(t.max_retries) + 1)
+                if api_n >= max_d:
+                    self.log('API_DISPATCH_CAP_BLOCKED', task=t.id, api_dispatches=api_n, max_retries=t.max_retries, slot=s.id)
+                    self.finish_task(t, 'failed', now)
+                    msg = (f'【紧急·API 作业重派熔断 · {t.id}】kind=api 作业本轮已派发 {api_n} 次'
+                           f'（达 max_retries={t.max_retries} 上限 {max_d} 次），已自动停派防重复扣费；'
+                           f'核对账本后如需重跑请显式 xctl retry {t.id}。')
+                    self.alert(msg, s.host)
+                    if hasattr(self, 'alert_line') and t.line and t.line != 'scheduler':
+                        self.alert_line(t.line, msg, where=s.host, dedup=f'api-cap:{t.id}')
+                    return
             if d.deps and self.relay.enabled and not self.deps_ready(d.deps, s.pool, s.host):
                 return                          # 11-20：输入还在中转（hub-host relay），副本登记后下一轮再派
+            if task_kind(t) == 'api' and not t.items:
+                t.hdr['api_dispatches'] = int((t.hdr or {}).get('api_dispatches') or 0) + 1
             n = sum(1 for a in self.attempts if a.startswith(t.id + '~')) + 1
             # 2026-11-23：把 build_snapshot 同族校准后的 Req 贯通到 Attempt 与 agent 下发（显存给 torch 硬上限留 25% 缓冲防 OOM，CPU 严格下发并关掉回弹）
             rq = self.calib.get(t.id, t.req)
