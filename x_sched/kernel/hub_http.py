@@ -228,6 +228,77 @@ class _ReusableHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
 
 
+class _InheritedLockFD:
+    """Keep an inherited flock'd fd open for hub's lifetime without altering its open mode."""
+    def __init__(self, fd: int):
+        self._fd = int(fd)
+
+    def fileno(self) -> int:
+        return self._fd
+
+    def close(self):
+        if self._fd >= 0:
+            try:
+                os.close(self._fd)
+            except OSError:
+                pass
+            self._fd = -1
+
+
+def _same_inode(fd: int, path_stat) -> bool:
+    try:
+        fst = os.fstat(fd)
+        return fst.st_dev == path_stat.st_dev and fst.st_ino == path_stat.st_ino
+    except OSError:
+        return False
+
+
+def acquire_hub_lock(lock_path: str, inherited_fd_env=None):
+    """Acquire singleton flock on lock_path, safely adopting an already-locked fd inherited from hub.service.sh.
+
+    Linux/macOS flock(2) is per open-file-description (OFD): when hub.service.sh acquires `flock -n 9`
+    on hub.lock and launches hub.py, opening hub.lock a second time inside hub.py creates a new OFD
+    and fails with BlockingIOError against its own inherited fd 9. Adopting the matching inherited fd
+    (via XK_LOCK_FD or fallback scan of inherited fds 3..64 on BlockingIOError) preserves strict
+    singleton exclusion across processes while letting hub.service.sh launch hub cleanly.
+    """
+    import fcntl
+    os.makedirs(os.path.dirname(os.path.abspath(lock_path)), exist_ok=True)
+    env_raw = os.environ.get('XK_LOCK_FD', '') if inherited_fd_env is None else str(inherited_fd_env)
+    if str(env_raw).strip().isdigit():
+        cand = int(str(env_raw).strip())
+        if cand >= 3 and os.path.exists(lock_path):
+            try:
+                pst = os.stat(lock_path)
+                if _same_inode(cand, pst):
+                    fcntl.flock(cand, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    return _InheritedLockFD(cand)
+            except BlockingIOError:
+                raise
+            except OSError:
+                pass
+
+    lock_fh = open(lock_path, 'a+')
+    try:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return lock_fh
+    except BlockingIOError:
+        lock_fh.close()
+        # Backward compatibility: older hub.service.sh inherits flock'd fd 9 without setting XK_LOCK_FD.
+        try:
+            pst = os.stat(lock_path)
+        except OSError:
+            raise BlockingIOError('hub.lock busy')
+        for cand in range(3, 65):
+            if _same_inode(cand, pst):
+                try:
+                    fcntl.flock(cand, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    return _InheritedLockFD(cand)
+                except (BlockingIOError, OSError):
+                    continue
+        raise
+
+
 def run_hub_main(argv, hub_cls):
     cfg_path = argv[1]
     with open(cfg_path) as fh:
@@ -235,11 +306,8 @@ def run_hub_main(argv, hub_cls):
     lock_fh = None
     if not cfg.get('no_lock'):
         try:
-            import fcntl
             lock_path = cfg.get('lock_file') or os.path.join(os.path.dirname(os.path.abspath(cfg_path)), 'hub.lock')
-            os.makedirs(os.path.dirname(os.path.abspath(lock_path)), exist_ok=True)
-            lock_fh = open(lock_path, 'a+')
-            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            lock_fh = acquire_hub_lock(lock_path)
         except BlockingIOError:
             print(json.dumps(dict(event='hub_already_running', cfg=cfg_path)), flush=True)
             return
