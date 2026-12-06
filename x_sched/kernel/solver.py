@@ -2,6 +2,7 @@
 from __future__ import annotations
 import collections, heapq, math, re
 from schema import Req, Decision
+_COARSE_RE = re.compile(r'((?:^|(?<=-))(?:p\d+r\d+|v\d+(?:\.\d+)?|r\d+)(?=-|$))|\d+', re.I)
 
 DEFAULTS = dict(pack=0.92, pack_sm=2.0, preempt_tries=4, w_cap=4.0, min_rem_s=60.0, bw=10e6, measure_after_s=180.0, margin=1.15,
                 kill_nonresumable=False, allow_stage=False,
@@ -314,8 +315,12 @@ class _Round:
         self.hf = {h: [0.0, 0.0] for h in s.hosts}
         self.by_slot, self.by_host, self.group_tier, self.lv = {}, {}, {}, {}
         self.slot_families = collections.defaultdict(list)
+        self.slot_kinds = collections.defaultdict(list)
+        self._coarse_cache = {}
+        self._has_paired = bool(s.paired_slowdown)
         for r in s.running:
             self.slot_families[r.slot].append(r.family or r.task)
+            self.slot_kinds[r.slot].append(r.kind or '')
             for u, live in ((self.su.get(r.slot), True), (self.fu.get(r.slot), not (r.draining or r.stopping))):
                 if u is not None and live:
                     u[0] += r.D.vram; u[1] += r.D.sm; u[2] += 1; u[3] = u[3] or r.exclusive
@@ -892,13 +897,63 @@ class _Round:
                     f'等满 {probe_s / 60:.0f} 分钟测速后再叠' + (f'（卡 util {ut:.0%}）' if ut is not None else ''))
         return f'该卡重训练已 {k} 个，有叠 {k + 1} 个的样本但缺叠 {k} 个的样本，无法确认增益 ≥{g:.0%}，不再叠'
 
+    def _coarse_fam(self, fam: str) -> str:
+        c = self._coarse_cache.get(fam)
+        if c is not None:
+            return c
+        base, sep, k = (fam or '').partition(':pack')
+        c = _COARSE_RE.sub(lambda m: m.group(1) if m.group(1) else '#', base) + sep + k
+        self._coarse_cache[fam] = c
+        return c
+
+    def _lookup_pair_factor(self, tier_map, fam, kind, peer_fam, peer_kind):
+        """3-tier measured slowdown lookup: exact family -> coarse calib_key -> kind+tier."""
+        ex = (tier_map.get(fam) or {}).get(peer_fam)
+        if isinstance(ex, (int, float)):
+            return float(ex)
+        coarse_map = tier_map.get('_coarse')
+        if coarse_map:
+            cf = self._coarse_fam(fam)
+            cp = self._coarse_fam(peer_fam)
+            cv = (coarse_map.get(cf) or {}).get(cp)
+            if isinstance(cv, (int, float)):
+                return float(cv)
+        if kind and peer_kind:
+            kmap = tier_map.get('_kind')
+            if kmap:
+                kv = (kmap.get(kind) or {}).get(peer_kind)
+                if isinstance(kv, (int, float)):
+                    return float(kv)
+        return None
+
     def _sharing_factor(self, t, sl, load):
-        peers = self.slot_families.get(sl.id, ())
-        if self.su[sl.id][2] == len(peers) == 1:
-            factors = self.s.paired_slowdown.get(sl.tier, {}).get(t.family or t.id, {})
-            if peers[0] in factors:
-                return factors[peers[0]]
-        return 1.0 + load  # 未有配对观测，沿用按同卡负载估计的减速
+        if not self._has_paired:
+            return 1.0 + load
+        tier_map = self.s.paired_slowdown.get(sl.tier)
+        if not tier_map:
+            return 1.0 + load
+        peers = self.slot_families.get(sl.id)
+        if not peers:
+            return 1.0 + load
+        n = len(peers)
+        if self.su[sl.id][2] != n:
+            return 1.0 + load
+        pkinds = self.slot_kinds.get(sl.id, ())
+        fam = t.family or t.id
+        if n == 1:
+            f = self._lookup_pair_factor(tier_map, fam, t.kind, peers[0], pkinds[0] if pkinds else '')
+            return f if f is not None else 1.0 + load
+        found_any = False
+        excess = 0.0
+        for idx, pf in enumerate(peers):
+            pk = pkinds[idx] if idx < len(pkinds) else ''
+            f = self._lookup_pair_factor(tier_map, fam, t.kind, pf, pk)
+            if f is not None:
+                found_any = True
+                excess += max(0.0, f - 1.0)
+            else:
+                excess += load / n
+        return (1.0 + excess) if found_any else 1.0 + load
 
     def commit_run(self, t, sid, plan):
         sl, h = self.slots[sid], self.slots[sid].host
@@ -933,7 +988,9 @@ class _Round:
             return
         self.out.append(Decision('run', t.id, sid, '', '', '', '', '', deps))
         rq, u = t.req, self.su[sid]
-        self.slot_families[sid].append(t.family or t.id)
+        if self._has_paired:
+            self.slot_families[sid].append(t.family or t.id)
+            self.slot_kinds[sid].append(t.kind or '')
         was = sl.vram if u[2] == 0 else -1.0 if u[3] else self.P['pack'] * sl.vram - u[0]
         if u[2] == 0 and sl.index is not None:
             self.occ[h] += 1

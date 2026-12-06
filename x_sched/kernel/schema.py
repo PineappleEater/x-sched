@@ -245,7 +245,8 @@ _LISTS = ('after', 'ext_after', 'v3_parents', 'machines', 'needs', 'needs_files'
 _FLOATS = ('gpu_gib', 'est_h', 'est_s', 'host_mem_gib', 'sm')
 _INTS = ('cpu', 'priority', 'filler', 'items', 'max_retries', 'max_workers', 'packed', 'expect_files')
 _TEXT = ('why', 'pin_reason', 'output_key', 'anywhere', 'dep_local', 'code_sha', 'git_commit', 'git_diff_sha',
-         'outputs_verify_exempt', 'measured_estimates_exempt', 'vram_strict', 'ram_strict', 'cpu_strict', 'issuer_session', 'issuer_label', 'submitted_via', 'stream_predictions')
+         'outputs_verify_exempt', 'measured_estimates_exempt', 'inherit_after_outputs', 'after_outputs_exempt',
+         'vram_strict', 'ram_strict', 'cpu_strict', 'issuer_session', 'issuer_label', 'submitted_via', 'stream_predictions')
 HEADER_DEFAULTS = dict(gpu_gib=0.0, cpu=1, after=[], ext_after=[], priority=5, line='', card='', machines=[], needs=[],
                        needs_files=[], resumable='0', filler=0, est_h=0.0, est_s=0.0, exclusive_gpu='0',
                        host_mem_gib=0.0, checkpoint_files=[], sm=0.0, items=0, item_proto='env',
@@ -254,7 +255,8 @@ HEADER_DEFAULTS = dict(gpu_gib=0.0, cpu=1, after=[], ext_after=[], priority=5, l
                        code=[], code_sha='', git_commit='', git_diff_sha='',
                        vram_strict='', ram_strict='', cpu_strict='', packed=0, halving='',
                        kind='', perf_receipt='', pin='', env='', home='', stream_predictions='',
-                       issuer_session='', issuer_label='', submitted_via='', measured_estimates_exempt='', expect_files=0, outputs_verify_exempt='')
+                       issuer_session='', issuer_label='', submitted_via='', measured_estimates_exempt='',
+                       inherit_after_outputs='', after_outputs_exempt='', expect_files=0, outputs_verify_exempt='')
 
 
 def header(text: str) -> dict:
@@ -364,6 +366,8 @@ def task_from_header(name: str, script: str, h: dict, now: float, pools_of_host=
                                        'issuer_session', 'issuer_label', 'submitted_via')},
                          outputs=clean_outs,             # 11-20：$XP_WORK 下的产物相对路径（# outputs=），完成后登记 work:<task>
                          **({'outputs_none': True} if outs_none else {}),
+                         **({'inherit_after_outputs': h['inherit_after_outputs']} if str(h.get('inherit_after_outputs') or '').strip() else {}),
+                         **({'after_outputs_exempt': h['after_outputs_exempt']} if str(h.get('after_outputs_exempt') or '').strip() else {}),
                          **({'perf_probe': 1} if str(h.get('perf_probe') or '').strip().lower() in ('1', 'yes', 'true', 'on') else {}),   # 11-21 性能探针（闸门按同卡同族根计数）
                          # 2026-11-18：v3 dependency_locality=local（默认：有前置且未 --anywhere）→ 跟前置作业在同一存储池跑
                          dep_local=h['dep_local'] if h['dep_local'] in ('0', '1') else

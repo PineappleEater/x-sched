@@ -90,9 +90,10 @@ def _write_proc(
 
 
 class SF0920RelayTimeoutAndZombieTests(unittest.TestCase):
+    @unittest.skipUnless(sys.platform.startswith("linux"), "remote wrapper requires Linux ulimit -v")
     def test_remote_wrap_cmd_and_runner_timeout_reaps_detached_child(self) -> None:
         wrapped = R.remote_wrap_cmd("bash -s", 120, "xkr-abc123")
-        self.assertIn("timeout -k 30 125", wrapped)
+        self.assertIn("timeout --kill-after=30 125", wrapped)
         self.assertIn("xkr-abc123", wrapped)
 
         with tempfile.TemporaryDirectory() as td:
@@ -153,6 +154,7 @@ class SF0920RelayTimeoutAndZombieTests(unittest.TestCase):
                 else:
                     os.environ["FAKE_SSH_CALLS"] = old_calls
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "remote wrapper requires Linux ulimit -v")
     def test_runner_pipe_binary_stream_uncorrupted_with_remote_wrap(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             bindir = os.path.join(td, "bin")

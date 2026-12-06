@@ -1711,6 +1711,48 @@ class Relay:
             return dict(ok=False, err=f'build_env.sh rc={rc}: {(out or "")[-200:]} {err[-200:]}')
         return dict(ok=True, sha=m.group(2), path=os.path.join(data, tag), secs=self.clock() - job.get('t_start', self.clock()))
 
+    def _try_resumable_drive_pull(self, dst, da, remote, on, dec, extract_cmd):
+        """Unify Drive packed downloads onto resumable_transfer.resume_drive_download."""
+        q = shlex.quote
+        local_rcl = f"{q(self.drive['rclone'])} --config {q(self.drive['conf'])}"
+        ld_env = self._local_drive_env()
+        rc_st, info, _ = self.runner.run(self.runner.argv('', f'{local_rcl} lsjson --stat {q(remote)}'),
+                                         timeout=45, env=ld_env)
+        try:
+            obj = json.loads(info) if rc_st == 0 else None
+        except ValueError:
+            obj = None
+        if not isinstance(obj, dict) or obj.get('IsDir'):
+            return None
+        size = int(obj.get('Size') or 0)
+        max_b = int(self.rc.get('resume_max_bytes', 512 * 2**20))
+        if not (2**20 <= size <= max_b):
+            return None
+        key = hashlib.sha256(f'drive-pull:{dst}:{remote}:{size}'.encode()).hexdigest()[:24]
+        stage = '/tmp/xkernel-relay-$(id -u)'
+        part = f'"{stage}/drive-{key}.part"'
+        min_kb = 1 + (size * 2) // 1024
+        prep = (f'umask 077; S="{stage}"; mkdir -p "$S" || exit 74; '
+                f'[ -d "$S" ] && [ ! -L "$S" ] && [ -O "$S" ] || exit 74; '
+                f'[ "$(df -Pk "$S" | awk \'END {{print $4}}\')" -ge {min_kb} ] || exit 74\n')
+        rc_p, _, _ = self.runner.run(self.runner.argv(da, 'bash -s'), input=prep, timeout=60)
+        if rc_p != 0:
+            return None
+        rem_rcl = _transfer.rclone_cmd_prefix(on) if on else None
+        rc, _, _, err = _transfer.resume_drive_download(
+            self.runner, local_rclone=local_rcl, remote=remote, dst_alias=da, part=part,
+            size=size, bps=self.link_bps_cap('pool:drive', dst), timeout=self.timeout_s,
+            env=ld_env, remote_rclone=rem_rcl,
+            on_remote_err=lambda e: self._note_remote_drive_err(dst, e),
+        )
+        if rc:
+            return rc, err
+        ext = f'set -o pipefail; {dec} < {part} | {extract_cmd}' if dec else f'set -o pipefail; {extract_cmd} < {part}'
+        rc, _, err = self.runner.run(self.runner.argv(da, 'bash -c ' + q(ext)), timeout=self.timeout_s)
+        if not rc:
+            self.runner.run(self.runner.argv(da, f'rm -f {part}'), timeout=60)
+        return rc, err
+
     # -------------------------------------------------------------- pool:drive 源（rclone）
     def do_drive(self, job):
         """job: path（可带 @挂载名）、name（落到 $XP_DATA/<name>；root=='work' 时直接解回 $XP_WORK）、dst。"""
@@ -1724,6 +1766,7 @@ class Relay:
         target = base_dir if is_work else os.path.join(base_dir, name)
         packed = path.endswith(('.tar.zst', '.tar.gz', '.tgz', '.tar'))
         dec = 'zstd -d -q -c |' if path.endswith('.zst') else ('gzip -dc |' if path.endswith(('.tar.gz', '.tgz')) else '')
+        dec_stream = 'zstd -d -q -c' if path.endswith('.zst') else ('gzip -dc' if path.endswith(('.tar.gz', '.tgz')) else '')
         on = self.drive['dst'].get(dst) if self._remote_drive_healthy(dst) else None
         if not on and dst in self.eph and self._remote_drive_healthy(dst):
             if self._eph_push(dst):
@@ -1734,22 +1777,27 @@ class Relay:
         if is_work:
             if not packed:
                 return dict(ok=False, err='work replica on Drive must be packed .tar/.tar.zst/.tar.gz')
-            rc, err = 1, ''
-            if on:
-                envs = ''.join(f'{k}={q(v)} ' for k, v in (on.get('env') or {}).items())
-                rcl = f"{envs}{on.get('rclone', 'rclone')} --config {q(on['conf'])}"
-                cmd = f'set -o pipefail; mkdir -p {q(base_dir)} && {rcl} cat {q(remote)} | {dec} tar -xf - -C {q(base_dir)}'
-                rc, out, err = self.runner.run(self.runner.argv(da, 'bash -c ' + q(cmd)), timeout=self.timeout_s)
-                if rc and not self._note_remote_drive_err(dst, err):
-                    return dict(ok=False, err=f'rclone work on {dst}: {err[-300:]}')
-            if rc:
-                env = self._local_drive_env()
-                d_cmd = f'set -o pipefail; mkdir -p {q(base_dir)} && {dec} tar -xf - -C {q(base_dir)}'
-                rc, n, secs, err = self.runner.pipe([self.drive['rclone'], '--config', self.drive['conf'], 'cat', remote],
-                                                    self.runner.argv(da, 'bash -c ' + q(d_cmd)), self.link_bps_cap('pool:drive', dst),
-                                                    self.timeout_s, env=env)
+            resumed = self._try_resumable_drive_pull(dst, da, remote, on, dec_stream, f'mkdir -p {q(base_dir)} && tar -xf - -C {q(base_dir)}')
+            if resumed is not None:
+                rc, err = resumed
                 if rc:
-                    return dict(ok=False, err=f'drive work relay -> {dst}: {err}')
+                    return dict(ok=False, err=f'resumable drive work -> {dst}: {err[-300:]}')
+            else:
+                rc, err = 1, ''
+                if on:
+                    rcl = _transfer.rclone_cmd_prefix(on)
+                    cmd = f'set -o pipefail; mkdir -p {q(base_dir)} && {rcl} cat {q(remote)} | {dec} tar -xf - -C {q(base_dir)}'
+                    rc, out, err = self.runner.run(self.runner.argv(da, 'bash -c ' + q(cmd)), timeout=self.timeout_s)
+                    if rc and not self._note_remote_drive_err(dst, err):
+                        return dict(ok=False, err=f'rclone work on {dst}: {err[-300:]}')
+                if rc:
+                    env = self._local_drive_env()
+                    d_cmd = f'set -o pipefail; mkdir -p {q(base_dir)} && {dec} tar -xf - -C {q(base_dir)}'
+                    rc, n, secs, err = self.runner.pipe([self.drive['rclone'], '--config', self.drive['conf'], 'cat', remote],
+                                                        self.runner.argv(da, 'bash -c ' + q(d_cmd)), self.link_bps_cap('pool:drive', dst),
+                                                        self.timeout_s, env=env)
+                    if rc:
+                        return dict(ok=False, err=f'drive work relay -> {dst}: {err}')
             rels = list(job.get('rels') or [])
             post = self._measure_at(dst, base_dir, rels) if rels else dict(rc=0, sha='', bytes=0)
             if post.get('rc') != 0:
@@ -1761,27 +1809,35 @@ class Relay:
         fin = (f'set -e; n=$(ls -A {q(tmp)} | wc -l | tr -d " "); if [ "$n" = 1 ] && [ -d {q(tmp + "/" + name)} ]; then src={q(tmp + "/" + name)}; '
                f'else src={q(tmp)}; fi; if [ -e {q(target)} ]; then mv {q(target)} {q(target + ".pre-xk-" + ts)}; fi; '
                f'mv "$src" {q(target)}; rmdir {q(tmp)} 2>/dev/null || true')
-        rc, err = 1, ''
-        if on:
-            envs = ''.join(f'{k}={shlex.quote(v)} ' for k, v in (on.get('env') or {}).items())
-            rcl = f"{envs}{on.get('rclone', 'rclone')} --config {shlex.quote(on['conf'])}"
-            cmd = (f'set -o pipefail; mkdir -p {q(tmp)} && ' +
-                   (f'{rcl} cat {q(remote)} | {dec} tar -xf - -C {q(tmp)}'
-                    if packed else f'{rcl} copy {q(remote)} {q(tmp)} --transfers 4 -q') +
-                   f' && ( {fin} ) || {{ r=$?; rm -rf {q(tmp)}; exit $r; }}')
-            rc, out, err = self.runner.run(self.runner.argv(da, 'bash -c ' + q(cmd)), timeout=self.timeout_s)
-            if rc and not (packed and self._note_remote_drive_err(dst, err)):
-                return dict(ok=False, err=f'rclone on {dst}: {err[-300:]}')
-        if rc:
-            if not packed:
-                return dict(ok=False, err=f'Drive 目录副本经 hub-host 中转需先落盘；{dst} 没配 rclone，改登记打包副本（.tar.zst）')
-            env = self._local_drive_env()
-            d_cmd = f'set -o pipefail; mkdir -p {q(tmp)} && {dec} tar -xf - -C {q(tmp)} && ( {fin} ) || {{ r=$?; rm -rf {q(tmp)}; exit $r; }}'
-            rc, n, secs, err = self.runner.pipe([self.drive['rclone'], '--config', self.drive['conf'], 'cat', remote],
-                                                self.runner.argv(da, 'bash -c ' + q(d_cmd)), self.link_bps_cap('pool:drive', dst),
-                                                self.timeout_s, env=env)
+        resumed = (self._try_resumable_drive_pull(
+            dst, da, remote, on, dec_stream,
+            f'(mkdir -p {q(tmp)} && tar -xf - -C {q(tmp)} && ( {fin} )) || {{ r=$?; rm -rf {q(tmp)}; exit $r; }}',
+        ) if packed else None)
+        if resumed is not None:
+            rc, err = resumed
             if rc:
-                return dict(ok=False, err=f'drive relay -> {dst}: {err}')
+                return dict(ok=False, err=f'resumable drive -> {dst}: {err[-300:]}')
+        else:
+            rc, err = 1, ''
+            if on:
+                rcl = _transfer.rclone_cmd_prefix(on)
+                cmd = (f'set -o pipefail; mkdir -p {q(tmp)} && ' +
+                       (f'{rcl} cat {q(remote)} | {dec} tar -xf - -C {q(tmp)}'
+                        if packed else f'{rcl} copy {q(remote)} {q(tmp)} --transfers 4 -q') +
+                       f' && ( {fin} ) || {{ r=$?; rm -rf {q(tmp)}; exit $r; }}')
+                rc, out, err = self.runner.run(self.runner.argv(da, 'bash -c ' + q(cmd)), timeout=self.timeout_s)
+                if rc and not (packed and self._note_remote_drive_err(dst, err)):
+                    return dict(ok=False, err=f'rclone on {dst}: {err[-300:]}')
+            if rc:
+                if not packed:
+                    return dict(ok=False, err=f'Drive 目录副本经 hub-host 中转需先落盘；{dst} 没配 rclone，改登记打包副本（.tar.zst）')
+                env = self._local_drive_env()
+                d_cmd = f'set -o pipefail; mkdir -p {q(tmp)} && {dec} tar -xf - -C {q(tmp)} && ( {fin} ) || {{ r=$?; rm -rf {q(tmp)}; exit $r; }}'
+                rc, n, secs, err = self.runner.pipe([self.drive['rclone'], '--config', self.drive['conf'], 'cat', remote],
+                                                    self.runner.argv(da, 'bash -c ' + q(d_cmd)), self.link_bps_cap('pool:drive', dst),
+                                                    self.timeout_s, env=env)
+                if rc:
+                    return dict(ok=False, err=f'drive relay -> {dst}: {err}')
         post = self._measure_at(dst, base_dir, [name])
         if post.get('rc') != 0:
             return dict(ok=False, err=f'{target} missing after rclone')
@@ -1804,7 +1860,7 @@ class Relay:
         sec_excl = "--exclude='*.env' --exclude='*.env.*' --exclude='*secret*' --exclude='*token*' --exclude='*.key' --exclude='*.pem'"
         tar_c = tar_c.replace('tar --format=pax -chf - ', f'tar --format=pax -chf - {sec_excl} ', 1)
         rcl_local = f"{q(self.drive['rclone'])} --config {q(self.drive['conf'])}"
-        on_fn = lambda c: ''.join(f'{k}={q(v)} ' for k, v in (c.get('env') or {}).items()) + f"{c.get('rclone', 'rclone')} --config {q(c['conf'])}"
+        on_fn = _transfer.rclone_cmd_prefix
         ld_env = self._local_drive_env()
         t0 = self.clock()
         expected = job.get('sha')

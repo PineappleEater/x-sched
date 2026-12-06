@@ -358,3 +358,76 @@ def push_file_resumable(local_path: str, dst_host: str, remote_path: str, **kwar
     with open(local_path, "rb") as fh:
         data = fh.read()
     return push_bytes_resumable(data, dst_host, remote_path, **kwargs)
+
+
+def rclone_cmd_prefix(cfg: dict) -> str:
+    """Build a shell-escaped rclone command prefix (env + binary + --config) from a drive config dict."""
+    q = shlex.quote
+    envs = "".join(f"{k}={q(v)} " for k, v in (cfg.get("env") or {}).items())
+    return f"{envs}{q(cfg.get('rclone', 'rclone'))} --config {q(cfg['conf'])}"
+
+
+def resume_drive_download(
+    runner,
+    *,
+    local_rclone: str,
+    remote: str,
+    dst_alias: str,
+    part: str,
+    size: int,
+    bps: float,
+    timeout: float,
+    sha: str = "",
+    env: dict | None = None,
+    remote_rclone: str | None = None,
+    on_remote_err: Callable[[str], bool] | None = None,
+):
+    """Resume a Drive object download into a private partial file on dst_alias via rclone cat --offset.
+
+    Tries destination-side direct rclone first when `remote_rclone` is provided; on remote error where
+    `on_remote_err(err)` authorizes fallback, retries seamlessly through the hub's `local_rclone` stream.
+    """
+    q = shlex.quote
+    t0 = time.monotonic()
+    prepare = f'umask 077; mkdir -p "$(dirname {part})" && touch {part} && wc -c < {part}'
+    rc, out, err = runner.run(runner.argv(dst_alias, prepare), timeout=120)
+    if rc or not out.strip().isdigit():
+        return rc or 1, 0, time.monotonic() - t0, f"partial size: {err}"
+    offset = int(out.strip())
+    if offset > size:
+        rc, _, err = runner.run(runner.argv(dst_alias, f": > {part}"), timeout=120)
+        if rc:
+            return rc, 0, time.monotonic() - t0, f"partial reset: {err}"
+        offset = 0
+
+    sent = 0
+    retry_hub = False
+    if offset < size:
+        sink = f"cat >> {part}"
+        if remote_rclone:
+            cmd = f"set -o pipefail; {remote_rclone} cat --offset {offset} {q(remote)} | {sink}"
+            rc, _, err = runner.run(runner.argv(dst_alias, "bash -c " + q(cmd)), timeout=timeout)
+            if not rc:
+                sent = size - offset
+            elif on_remote_err and on_remote_err(err):
+                retry_hub = True
+            else:
+                return rc, 0, time.monotonic() - t0, err
+        if (not remote_rclone) or retry_hub:
+            if retry_hub:
+                rc_p, out_p, _ = runner.run(runner.argv(dst_alias, f"wc -c < {part}"), timeout=60)
+                if rc_p == 0 and out_p.strip().isdigit():
+                    offset = min(size, int(out_p.strip()))
+            if offset < size:
+                src_argv = runner.argv("", f"{local_rclone} cat --offset {offset} {q(remote)}")
+                rc, sent_hub, _, err = runner.pipe(src_argv, runner.argv(dst_alias, sink), bps, timeout, env=env)
+                sent += sent_hub
+                if rc:
+                    return rc, sent, time.monotonic() - t0, err
+
+    verify = f'if [ "$(wc -c < {part} | tr -d " ")" != {int(size)} ]; then exit 4; fi'
+    if sha:
+        verify += f'; if [ "$({stream_sha(part)})" != {q(sha)} ]; then rm -f {part}; exit 5; fi'
+    rc, _, err = runner.run(runner.argv(dst_alias, verify), timeout=timeout)
+    return rc, sent, time.monotonic() - t0, f"partial verification rc={rc}: {err}" if rc else ""
+

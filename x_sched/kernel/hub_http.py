@@ -1,0 +1,254 @@
+"""HTTP API server, health probe, and task inspection endpoints (`show` / `why`) extracted from `hub.py`."""
+from __future__ import annotations
+
+import dataclasses
+import json
+import os
+import re
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, unquote, urlparse
+
+import solver
+from schema import to_doc
+
+ALIVE = ('starting', 'running')
+
+
+def make_handler(hub):
+    class H(BaseHTTPRequestHandler):
+        protocol_version = 'HTTP/1.1'
+
+        def log_message(self, *a):
+            pass
+
+        def reply(self, code, obj, raw=None):
+            data = raw if raw is not None else json.dumps(obj, ensure_ascii=False, default=str).encode()
+            self.send_response(code)
+            self.send_header('Content-Type', 'application/json' if raw is None else 'text/x-python')
+            self.send_header('Content-Length', str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def do_GET(self):
+            self.route('GET')
+
+        def do_POST(self):
+            self.route('POST')
+
+        def route(self, method):
+            # Principle B (functional-health): loopback-only /v1/health verifying hub main-loop liveness.
+            if method == 'GET' and self.path.split('?', 1)[0] == '/v1/health':
+                peer_ip = (self.client_address[0] if self.client_address else '')
+                if peer_ip in ('127.0.0.1', '::1'):
+                    age = round(max(0.0, time.time() - float(getattr(hub, 'last_loop_ts', 0.0))), 2)
+                    max_age = max(30.0, 5.0 * float(hub.cfg.get('round_s', 2.0)))
+                    ok = age <= max_age
+                    return self.reply(200 if ok else 503, dict(
+                        ok=ok, loop_age_s=age, max_age_s=max_age,
+                        pid=os.getpid(), agent_sha=hub.agent_sha, hosts=len(hub.hosts),
+                    ))
+            n = int(self.headers.get('Content-Length') or 0)
+            body = self.rfile.read(n) if n else b''
+            who = hub.auth(method, self.path, body, self.headers)
+            if not who:
+                return self.reply(401, dict(error='authentication failed'))
+            u = urlparse(self.path)
+            parts, qs = [unquote(x) for x in u.path.strip('/').split('/')], parse_qs(u.query)
+            try:
+                data = json.loads(body) if body else {}
+                now = time.time()
+                if method == 'POST' and parts == ['v1', 'poll']:
+                    host = data['host']
+                    if who != host and who not in hub.admins:
+                        return self.reply(403, dict(error=f'{who} may not poll as {host}'))
+                    ev = hub.wake.setdefault(host, threading.Event())
+                    ev.clear()
+                    cmds = hub.call(hub.op_poll, data, now)
+                    wait = min(float(data.get('wait', 0)), 25.0)
+                    if not cmds and wait > 0 and ev.wait(wait):
+                        cmds = hub.pending_cmds(host)
+                    return self.reply(200, dict(cmds=cmds, agent_sha=hub.agent_sha, policy_overrides=hub.agent_policy_overrides(host), now=time.time()))
+                if parts[:2] == ['v1', 'items'] and len(parts) == 3 and method == 'GET':
+                    return self.reply(200, hub.call(hub.op_lease, parts[2], qs.get('worker', [''])[0], now))
+                if parts[:2] == ['v1', 'items'] and len(parts) == 4 and method == 'POST':
+                    return self.reply(200, hub.call(hub.op_item, parts[2], int(parts[3]), data['worker'], data.get('rc'), now, data.get('elapsed')))
+                if method == 'POST' and parts == ['v1', 'telemetry']:
+                    host = data.get('host')
+                    if who != host and who not in hub.admins:
+                        return self.reply(403, dict(error=f'{who} may not report telemetry as {host}'))
+                    data['recv'] = now
+                    hub.tele[host] = data
+                    return self.reply(200, dict(ok=True))
+                if method == 'GET' and parts == ['v1', 'attempts']:
+                    since = float((qs.get('since') or ['0'])[0])
+                    rows = [dict(id=a.id, task=a.task, host=a.host, slot=a.slot, state=a.state, started_ts=a.started_ts,
+                                 dispatched_ts=a.dispatched_ts, finished_ts=a.finished_ts, rc=a.rc, reason=a.reason)
+                            for a in list(hub.attempts.values()) if a.state in ALIVE or (a.finished_ts or 0) >= since]
+                    return self.reply(200, dict(now=now, attempts=rows))
+                if method == 'GET' and parts == ['v1', 'telemetry']:
+                    return self.reply(200, dict(now=now, hosts=hub.tele))
+                if method == 'GET' and parts == ['v1', 'agent']:
+                    return self.reply(200, None, raw=hub.agent_code)
+                if method == 'GET' and parts[:2] == ['v1', 'code'] and len(parts) == 3:
+                    if not re.fullmatch(r'[0-9a-f]{64}', parts[2]) or not os.path.exists(hub.code_path(parts[2])):
+                        return self.reply(404, dict(error='no such code snapshot'))
+                    with open(hub.code_path(parts[2]), 'rb') as fh:
+                        return self.reply(200, None, raw=fh.read())
+                if method == 'POST' and parts == ['v1', 'code']:
+                    if who not in hub.admins:
+                        return self.reply(403, dict(error=f'{who} is not an admin principal'))
+                    return self.reply(200, hub.put_code(data['sha'], data['data']))
+                if method == 'GET' and parts == ['v1', 'snapshot']:
+                    return self.reply(200, hub.view)
+                if method == 'GET' and parts == ['v1', 'policy']:
+                    return self.reply(200, hub.call(hub.get_policy))
+                if method == 'GET' and parts[:2] == ['v1', 'why'] and len(parts) == 3:
+                    return self.reply(200, why(hub, parts[2], unpin=(qs.get('unpin') or [''])[0] == '1'))
+                if method == 'GET' and parts == ['v1', 'eta']:
+                    fe = hub.view.get('fam_eta') or {}
+                    want = (qs.get('family') or [''])[0]
+                    return self.reply(200, {k: v for k, v in fe.items() if not want or k.startswith(want)})
+                if method == 'GET' and parts == ['v1', 'advice']:
+                    return self.reply(200, hub.call(hub.advice))
+                if method == 'GET' and parts[:2] == ['v1', 'task'] and len(parts) == 3:
+                    if parts[2] not in hub.tasks:
+                        return self.reply(404, dict(error='no such task: ' + parts[2]))
+                    return self.reply(200, hub.call(lambda: show(hub, parts[2])))
+                if who not in hub.admins:
+                    return self.reply(403, dict(error=f'{who} is not an admin principal'))
+                ops = {'submit': lambda: hub.op_submit(data['tasks'], now), 'cancel': lambda: hub.op_cancel(data['task'], now),
+                       'retry': lambda: hub.op_retry(data['task'], now), 'update': lambda: hub.op_update(data['task'], data['fields']),
+                       'family': lambda: hub.op_family(data.get('family', ''), data.get('action', 'list'), data.get('reason'), data.get('kind')),
+                       'stage': lambda: hub.op_stage(data, now), 'policy': lambda: hub.op_policy(data),
+                       'portable': lambda: hub.op_portable(data, now)}
+                if method == 'POST' and len(parts) == 2 and parts[1] in ops:
+                    return self.reply(200, hub.call(hub.as_actor, f"{who}:{data.get('actor') or '-'}", parts[1], ops[parts[1]]))
+                return self.reply(404, dict(error='no such endpoint'))
+            except (KeyError, ValueError, TypeError) as e:
+                return self.reply(400, dict(error=f'{type(e).__name__}: {e}'))
+    return H
+
+
+def show(hub, name):
+    t = hub.tasks[name]
+    out = dict(task=to_doc(t), items=hub.items.get(name), attempts=[to_doc(a) for a in hub.attempts.values() if a.task == name])
+    if hasattr(hub, 'output_locations'):
+        out['output_locations'] = hub.output_locations(t)
+    return out
+
+
+def why(hub, name, unpin=False):
+    import runstats
+    t = hub.view.get('tasks', {}).get(name)
+    if t is None:
+        return dict(task=name, error='unknown task (or archived)')
+    out = dict(task=name, state=t['state'])
+    cw = hub.colab_why.get(name)
+    if cw is not None:
+        out['colab_auto'] = '可自动派 Colab（pool:drive 是候选池）' if not cw else '不自动派 Colab：' + cw
+    if t.get('pin_no_reason'):
+        out['pin_warning'] = (f"未写钉住理由：钉在 {','.join(t['pins'])}。需要钉就在作业头补 # pin_reason=<为什么只能在这里>；"
+                              f"不需要就去掉 --machines 或加 --anywhere（needs 标签都已登记的，等满 30 分钟 hub 会自动降为软偏好）")
+    if t.get('auto_unpinned'):
+        out['auto_unpinned'] = f"原钉在 {','.join(t['auto_unpinned'])}，未写钉住理由、等满 30 分钟，已自动降为软偏好"
+    if t.get('pin_softened'):
+        ps = t['pin_softened']
+        out['pin_softened'] = f"原硬钉 {','.join(ps.get('orig') or [])} 已软化为软偏好（{ps.get('why', '')}）"
+    ht = hub.tasks.get(name)
+    try:
+        hv = hub.hv.why(ht) if ht is not None else None
+    except RuntimeError:
+        hv = None
+    if hv or t.get('halving_elim'):
+        out['halving'] = hv or dict(eliminated=t['halving_elim'])
+    waiting = [p for p in t['after'] if hub.view['tasks'].get(p, {}).get('state') not in (None, 'done')
+               and not hub.view['tasks'][p].get('halving_elim')]
+    if waiting:
+        out['waiting_for'] = {p: hub.view['tasks'][p]['state'] for p in waiting}
+    if ht is not None and ht.hdr.get('sync_wait'):
+        out['waiting_for_sync'] = {p: ((hub.tasks[p].hdr or {}).get('sync') or {}).get('state') for p in ht.hdr['sync_wait'] if p in hub.tasks}
+    if ht is not None and ht.hdr.get('target_hosts'):
+        out['target_hosts'] = list(ht.hdr['target_hosts'])
+    if ht is not None and ht.hdr.get('pin_kept_why'):
+        out['pin_kept_why'] = ht.hdr['pin_kept_why']
+    if ht is not None:
+        v_src = []
+        if ht.hdr.get('gpu_oom_sibling_from'):
+            sf = ht.hdr['gpu_oom_sibling_from']
+            v_src.append(f"同族 OOM 联动抬升 {sf.get('old')}G→{sf.get('new')}G（来源作业 {sf.get('task')}）")
+        if ht.hdr.get('gpu_oom'):
+            last_o = ht.hdr['gpu_oom'][-1]
+            v_src.append(f"自身 GPU_OOM 自动升档 {last_o.get('old')}G→{last_o.get('new')}G（峰值 {last_o.get('peak')}G @ {last_o.get('slot')}）")
+        if t.get('calib') and t['calib'].get('vram') != t.get('gpu_gib'):
+            k = int((ht.hdr or {}).get('packed') or 0)
+            fk = f'{ht.family}:pack{k}' if k > 1 else ht.family
+            v_src.append(f"同族校准 {t.get('gpu_gib')}G→{t['calib'].get('vram')}G（calib_key={runstats.calib_key(fk)}）")
+        if v_src:
+            out['vram_adjusted'] = '；'.join(v_src)
+    if hub.snap is not None:
+        out.update(solver.explain(hub.snap, name, time.time()))
+        exc = (ht.hdr.get('excluded') or {}) if ht is not None else {}
+        if exc:
+            out['auto_excluded'] = {h: f'启动即失败已自动排除：{r}（修好后 xctl retry 恢复原白名单 {ht.hdr.get("pools0") or "（不限机器）"}）' for h, r in exc.items()}
+            for r in out.get('hosts') or []:
+                if r.get('host') in exc and str(r.get('reason', '')).startswith('pool '):
+                    r['reason'] = f"启动即失败已自动排除（{exc[r['host']][:120]}）；修好后 xctl retry 恢复"
+        tv = next((x for x in hub.snap.tasks if x.id == name), None)
+        if unpin and tv is not None and (tv.pools is not None or tv.hosts is not None):
+            s2 = dataclasses.replace(hub.snap, tasks=tuple(dataclasses.replace(x, pools=None, hosts=None) if x.id == name else x for x in hub.snap.tasks))
+            ex = solver.explain(s2, name, time.time())
+            out['unpinned_fits'] = [r['host'] for r in ex.get('hosts', [])
+                                    if ((tv.pools is not None and r.get('pool') not in tv.pools) or (tv.hosts is not None and r.get('host') not in tv.hosts))
+                                    and not r.get('reason')
+                                    and r.get('stage_s') == 0 and any(n.endswith('fits now') for n in r.get('slots') or [])]
+    if ht is not None:
+        try:
+            out.update(hub.portable_why(ht))
+        except RuntimeError:
+            pass
+        if name in hub.port_wait:
+            out['portable_wait'] = hub.port_wait[name]
+    rs = [k for k, v in solver.LAST_STARVE.items() if v == name]
+    if rs:
+        out['reserved_slot'] = rs[0] + '（防饿死预留：不再往上叠新作业，腾出后由本作业接手）'
+    return out
+
+
+class _ReusableHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+
+
+def run_hub_main(argv, hub_cls):
+    cfg_path = argv[1]
+    with open(cfg_path) as fh:
+        cfg = json.load(fh)
+    lock_fh = None
+    if not cfg.get('no_lock'):
+        try:
+            import fcntl
+            lock_path = cfg.get('lock_file') or os.path.join(os.path.dirname(os.path.abspath(cfg_path)), 'hub.lock')
+            os.makedirs(os.path.dirname(os.path.abspath(lock_path)), exist_ok=True)
+            lock_fh = open(lock_path, 'a+')
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print(json.dumps(dict(event='hub_already_running', cfg=cfg_path)), flush=True)
+            return
+        except Exception:  # noqa: BLE001
+            lock_fh = None
+    hub = hub_cls(cfg, os.path.dirname(os.path.abspath(cfg_path)))
+    hub._lock_fh = lock_fh
+    listen = cfg.get('listen', '127.0.0.1:18800')
+    for addr in [listen] if isinstance(listen, str) else listen:
+        host, _, port = addr.rpartition(':')
+        srv = _ReusableHTTPServer((host, int(port)), make_handler(hub))
+        srv.daemon_threads = True
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        print(json.dumps(dict(event='hub_listening', addr=f'{host}:{srv.server_address[1]}', agent_sha=hub.agent_sha)), flush=True)
+        if cfg.get('port_file'):
+            with open(cfg['port_file'] + '.tmp', 'w') as f:
+                f.write(str(srv.server_address[1]))
+            os.replace(cfg['port_file'] + '.tmp', cfg['port_file'])
+            cfg.pop('port_file')
+    hub.loop()

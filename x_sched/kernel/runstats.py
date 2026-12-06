@@ -265,6 +265,7 @@ def _family_stats(rows, tiers, windows):
     zero_tail = [a["gpu_zero_tail_s"] for a in done if isinstance(a.get("gpu_zero_tail_s"), (int, float))]
     recent = sorted(done, key=lambda a: -(a.get("finished") or 0))[:3]
     ended = sum(outcome[s] for s in ("done", "failed", "lost", "preempted"))
+    cpus = [a["cpu"] for a, _ in rows if isinstance(a.get("cpu"), (int, float)) and a["cpu"] > 0]
     return dict(
         lines=sorted({t["line"] for _, t in rows if t.get("line")}),
         families=sorted({t["family"] for _, t in rows})[:8],
@@ -275,7 +276,9 @@ def _family_stats(rows, tiers, windows):
         gpu_busy=dict(p50=_r(pctl(busy, 0.5), 3), p25=_r(pctl(busy, 0.25), 3), n=len(busy)),
         gpu_startup_s=dict(p90=_r(pctl(startup, 0.9), 0), n=len(startup)),
         gpu_zero_tail_s=dict(p50=_r(pctl(zero_tail, 0.5), 0), n=len(zero_tail)),
-        cpu_avg_p50=_r(pctl([a["cpu"] for a, _ in rows if isinstance(a.get("cpu"), (int, float))], 0.5)),
+        cpu_avg_p50=_r(pctl(cpus, 0.5)),
+        cpu_avg_p95=_r(pctl(cpus, 0.95)),
+        cpu_n=len(cpus),
         ram_gib_p95=_r(pctl([a["ram"] for a, _ in rows if isinstance(a.get("ram"), (int, float))], 0.95)),
         by_tier={k: dict(n=len(v), dur_p50=_r(pctl([a["dur"] for a in v], 0.5), 0),
                          vram_p95=_r(pctl([a["vram"] for a in v if isinstance(a.get("vram"), (int, float))], 0.95)))
@@ -292,13 +295,17 @@ def _family_stats(rows, tiers, windows):
     )
 
 
-def _paired_slowdowns(attempts, tasks, tiers, cutoff):
-    """Compare solo and overlapping runs of the same family on the same card."""
+def _paired_slowdowns(attempts, tasks, tiers, cutoff, *, include_fallback: bool = False):
+    """Compare solo and overlapping runs of the same family on the same card.
+    Returns exact pairs `result[tier][family][peer]`; when `include_fallback=True`,
+    returns `(exact, fallback)` where `fallback[tier]` holds `_coarse` (calib_key) and `_kind` tables."""
     cards = collections.defaultdict(list)
     for a in attempts:
         if a.get('slot') in tiers and a.get('started') and (a.get('finished') or 0) >= cutoff:
             cards[a['slot']].append(a)
     samples = collections.defaultdict(list)
+    coarse_samples = collections.defaultdict(list)
+    kind_samples = collections.defaultdict(list)
     for slot, rows in cards.items():
         active, overlaps = [], collections.defaultdict(list)
         for a in sorted(rows, key=lambda r: r['started']):
@@ -308,30 +315,61 @@ def _paired_slowdowns(attempts, tasks, tiers, cutoff):
                 overlaps[b['id']].append(a)
             active.append(a)
         solo, paired = collections.defaultdict(list), collections.defaultdict(list)
+        c_solo, c_paired = collections.defaultdict(list), collections.defaultdict(list)
+        k_solo, k_paired = collections.defaultdict(list), collections.defaultdict(list)
         for a in rows:
             t = tasks.get(a['task']) or {}
             family = t.get('fkey') or t.get('family')
             if not family or not t.get('gpu_gib') or not attempt_counts_for_duration(a):
                 continue
+            cfam = t.get('fam') or calib_key(family)
+            tkind = str(t.get('kind') or '').strip()
             peers = overlaps[a['id']]
             if not peers:
                 solo[family].append(a['dur'])
+                c_solo[cfam].append(a['dur'])
+                if tkind:
+                    k_solo[tkind].append(a['dur'])
             elif len(peers) == 1:
                 b = peers[0]
                 bt = tasks.get(b['task']) or {}
                 peer = bt.get('fkey') or bt.get('family')
+                cpeer = bt.get('fam') or (calib_key(peer) if peer else '')
+                pkind = str(bt.get('kind') or '').strip()
                 overlap = min(a['finished'], b['finished']) - max(a['started'], b['started'])
                 if peer and bt.get('gpu_gib') and overlap >= 0.8 * a['dur']:
                     paired[family, peer].append(a['dur'])
+                    if cfam and cpeer:
+                        c_paired[cfam, cpeer].append(a['dur'])
+                    if tkind and pkind:
+                        k_paired[tkind, pkind].append(a['dur'])
         for (family, peer), durations in paired.items():
             if len(solo[family]) >= 2:
                 baseline = pctl(solo[family], 0.5)
-                samples[tiers[slot], family, peer].extend(d / baseline for d in durations)
+                if baseline and baseline > 0:
+                    samples[tiers[slot], family, peer].extend(d / baseline for d in durations)
+        for (cfam, cpeer), durations in c_paired.items():
+            if len(c_solo[cfam]) >= 2:
+                baseline = pctl(c_solo[cfam], 0.5)
+                if baseline and baseline > 0:
+                    coarse_samples[tiers[slot], cfam, cpeer].extend(d / baseline for d in durations)
+        for (tkind, pkind), durations in k_paired.items():
+            if len(k_solo[tkind]) >= 2:
+                baseline = pctl(k_solo[tkind], 0.5)
+                if baseline and baseline > 0:
+                    kind_samples[tiers[slot], tkind, pkind].extend(d / baseline for d in durations)
     result = {}
+    fallback = {}
     for (tier, family, peer), ratios in sorted(samples.items()):
         if len(ratios) >= 2:
             result.setdefault(tier, {}).setdefault(family, {})[peer] = max(1.0, _r(pctl(ratios, 0.5), 3))
-    return result
+    for (tier, cfam, cpeer), ratios in sorted(coarse_samples.items()):
+        if len(ratios) >= 2:
+            fallback.setdefault(tier, {}).setdefault('_coarse', {}).setdefault(cfam, {})[cpeer] = max(1.0, _r(pctl(ratios, 0.5), 3))
+    for (tier, tkind, pkind), ratios in sorted(kind_samples.items()):
+        if len(ratios) >= 2:
+            fallback.setdefault(tier, {}).setdefault('_kind', {}).setdefault(tkind, {})[pkind] = max(1.0, _r(pctl(ratios, 0.5), 3))
+    return (result, fallback) if include_fallback else result
 
 
 def build_stats(tasks: dict, attempts: list, events: list, tiers: dict, relay_bw: dict, transfers: list,
@@ -453,10 +491,12 @@ def build_stats(tasks: dict, attempts: list, events: list, tiers: dict, relay_bw
                            not_ready_rate=_r(not_ready_n / ended, 3) if ended else None,
                            online_ratio=_r(ok / tot, 3) if tot else None, online_samples=tot)
 
+    paired_exact, paired_fb = _paired_slowdowns(atts, tasks, tiers, fam_cut, include_fallback=True)
     return dict(
         version=1, ts=round(now), generated_at=time.strftime("%Y-%m-%d %H:%M", time.localtime(now)),
         windows=windows, families=families, coarse=coarse_out, links=link_out, nodes=node_out,
-        paired_slowdown=_paired_slowdowns(atts, tasks, tiers, fam_cut),
+        paired_slowdown=paired_exact,
+        paired_slowdown_fallback=paired_fb,
         counts=dict(tasks=len(tasks), attempts=len(atts), families=len(families), coarse=len(coarse_out), links=len(link_out), nodes=len(node_out)),
     )
 

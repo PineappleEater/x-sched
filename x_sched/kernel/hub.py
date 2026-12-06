@@ -13,6 +13,9 @@ import runstats
 import solver
 import policy_limits
 from portable import PortableHub     # 11-20 可移植作业：产物登记、回 home、输入解析、解钉迁移、经 hub-host 中转（relay.py）
+from hub_array import HubArrayMixin
+from hub_metrics import HubMetricsMixin
+from hub_http import _ReusableHTTPServer, make_handler, run_hub_main, show, why
 try:
     from x_sched.gates import halving, goodput as GP, pin_policy as PIN
 except ImportError:
@@ -250,7 +253,7 @@ def sync_gate(parents, now, limit_s=SYNC_WAIT_MAX_S):
     return out
 
 
-class Hub(PortableHub):
+class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
     def __init__(self, cfg: dict, base: str = '.'):
         self.cfg, self.base = cfg, base
         p = lambda x: os.path.join(base, os.path.expanduser(x))
@@ -331,6 +334,7 @@ class Hub(PortableHub):
         self.samples_ts, self.samples_pruned = time.time(), 0.0     # 启动后第一次落库就剪一次 14 天前的
         self.load_samples(time.time())    # 11-19：重启后接上吞吐 k→k+1 样本、同族 vram/sm/ram（含 :packK）、卡 util
         self.q, self.dirty, self.seq = queue.Queue(), True, int(time.time() * 1000)
+        self.last_loop_ts = time.time()
         self.portable_init(p)
         self.policy_path = p(cfg['policy_path']) if cfg.get('policy_path') else None
         self.policy = json.load(open(self.policy_path)) if self.policy_path and os.path.exists(self.policy_path) else {}
@@ -375,6 +379,7 @@ class Hub(PortableHub):
                     traceback.print_exc()
                 ev.set()
             now = time.time()
+            self.last_loop_ts = now
             if self.dirty or now - self.last_round >= self.cfg.get('round_s', 2.0):
                 try:
                     self.round(now)
@@ -1420,203 +1425,7 @@ class Hub(PortableHub):
         self.dirty = True
         return dict(revision=self.policy['revision'])
 
-    # ------------------------------------------------------------ 片（TaskArray）
-    def op_lease(self, task, worker, now):
-        a, t = self.attempts.get(worker), self.tasks.get(task)
-        if not a or not t or a.task != task or a.state not in ALIVE or a.draining or a.stopping or t.state in TERMINAL:
-            return dict(item=None, drain=True)
-        rows = self.items.get(task, [])
-        for i, it in enumerate(rows):
-            if it['state'] == 'todo':
-                it.update(state='leased', worker=worker)
-                self.db.put_item(task, i, it)
-                if a.state == 'starting':
-                    a.state, a.started_ts = 'running', a.started_ts or now
-                    self.db.put_attempt(a)
-                self.dirty = True
-                return dict(item=i)
-        return dict(item=None, drain=False)
-
-    def op_item(self, task, i, worker, rc, now, elapsed=None):
-        rows, t = self.items.get(task), self.tasks.get(task)
-        if rows is None or not 0 <= i < len(rows):
-            raise KeyError(f'no item {task}/{i}')
-        it = rows[i]
-        if it['state'] not in ('leased', 'todo') or (it['state'] == 'leased' and it['worker'] != worker):
-            return dict(item=i, state=it['state'], ignored=True)     # 重连补报的重复回执
-        if rc == 0:
-            it.update(state='done', rc=0, worker=worker)
-        else:
-            it['tries'] += 1
-            it.update(rc=rc, worker=None, state='failed' if it['tries'] > t.max_retries else 'todo')
-        self.db.put_item(task, i, it)
-        a = self.attempts.get(worker)
-        if a:
-            a.items_done += 1
-            if elapsed:
-                a.samples.setdefault('item_s', []).append(float(elapsed))
-                a.samples['item_s'] = a.samples['item_s'][-50:]
-            self.db.put_attempt(a)
-        self.check_array(t, now)
-        self.dirty = True
-        return dict(item=i, state=it['state'])
-
-    def check_array(self, t, now):
-        rows = self.items.get(t.id) or []
-        if t.state in (*TERMINAL, 'verifying_outputs') or not rows or any(r['state'] in ('todo', 'leased') for r in rows):
-            return
-        if any(r['state'] == 'failed' for r in rows):
-            self.finish_task(t, 'failed', now)
-        elif t.hdr.get('_verify_outputs'):
-            attempts = [a for a in self.attempts.values() if a.task == t.id]
-            if any(a.state in ALIVE for a in attempts):
-                return
-            self.finish_successful_task(t, self.array_output_host(t), now)
-        else:
-            self.finish_task(t, 'done', now)
-
-    def pool_viable(self, t, pool):
-        """该池里是否有主机能跑 t：所需的已登记数据都在它可读的池里（allow_stage 关闭时缺数据就去不了）；Colab 只接 requires_cap=colab。"""
-        for h, p in self.pool_of.items():
-            if p != pool or (h == 'colab' and 'colab' not in (t.requires_cap or []) and t.id not in self.colab_auto):
-                continue
-            near = set(self.pools_of.get(h, [p]))
-            if all(a not in self.artifacts or near & set(self.replicas.get(a, {})) for a in t.artifacts_in):
-                return True
-        return False
-
-    def exclude_host(self, t, host, reason, now, fail_if_none=True):
-        """作业在某机器环境不兼容（缺代码、启动即退出）时排除该机器的池。剩下的池都跑不了就直接判失败并写明各机原因，
-        不再无限挂在“就绪”里（11-18 vision-nextgen 冒烟：vol 上脚本自身报错后逐台排除，剩 drive/qian 却永远派不出去）。
-        返回 True 表示还有可去的池。原始池记在 hdr['pools0']，retry 时恢复。"""
-        bad = self.pool_of.get(host, 'pool:' + host)
-        left = sorted(set(t.pools if t.pools is not None else self.pool_of.values()) - {bad})
-        if not fail_if_none and not any(self.pool_viable(t, p) for p in left):
-            return False                            # 别处也去不了：不排除，按普通失败计重试
-        t.hdr.setdefault('pools0', t.pools)
-        t.hdr.setdefault('excluded', {})[host] = reason[:200]
-        t.pools = left
-        self.db.put_task(t)
-        self.log('exclude_host', task=t.id, host=host, pool=bad, reason=reason[:200], left=left)
-        if not any(self.pool_viable(t, p) for p in left):
-            self.log('no_viable_pool', task=t.id, excluded=t.hdr['excluded'])
-            self.finish_task(t, 'failed', now)
-            return False
-        self.dirty = True
-        return True
-
-    def code_path(self, sha):
-        return os.path.join(os.path.expanduser(self.cfg.get('code_dir', '~/.xkernel/code')), sha + '.tgz')
-
-    def gc_code_snapshots(self, now):
-        """2026-11-23：定期清理超过 code_gc_keep_s（默认 3 天）且不被热库任何任务引用的代码快照，防止 ~/.xkernel/code 无限膨胀。"""
-        keep_s = float(self.cfg.get('code_gc_keep_s', CODE_GC_KEEP_S))
-        if keep_s <= 0:
-            return 0
-        cdir = os.path.expanduser(self.cfg.get('code_dir', '~/.xkernel/code'))
-        if not os.path.isdir(cdir):
-            return 0
-        # 保护整个热库（含 pending/running 及 24h 内可能手动 xctl retry 的失败/取消任务）引用的快照
-        active = set()
-        for t in self.tasks.values():
-            th = t.hdr or {}
-            if th.get('code_sha'):
-                active.add(th['code_sha'])
-            if th.get('git_diff_sha'):
-                active.add(th['git_diff_sha'])
-        removed, freed = 0, 0
-        for name in os.listdir(cdir):
-            if not name.endswith('.tgz'):
-                continue
-            sha = name[:-4]
-            if sha in active:
-                continue
-            fp = os.path.join(cdir, name)
-            try:
-                st = os.stat(fp)
-                if now - st.st_mtime > keep_s:
-                    os.unlink(fp)
-                    removed += 1
-                    freed += st.st_size
-                    c = self.__dict__.get('_code_bytes')
-                    if isinstance(c, dict):
-                        c.pop(sha, None)
-                    cm = self.__dict__.get('_code_members')
-                    if isinstance(cm, dict):
-                        cm.pop(sha, None)
-            except OSError:
-                continue
-        if removed:
-            self.log('code_gc', removed=removed, freed_mb=round(freed / 1e6, 2))
-        return removed
-
-    @staticmethod
-    def validate_code_archive(data: bytes) -> frozenset[str]:
-        import io, tarfile
-        members = set()
-        with tarfile.open(fileobj=io.BytesIO(data), mode='r:gz') as tf:
-            for m in tf:
-                raw = str(m.name or '')
-                s = raw.replace('\\', '/')
-                while s.startswith('./'):
-                    s = s[2:]
-                s_clean = s.rstrip('/')
-                if not s_clean or s_clean == '.':
-                    if m.isdir():
-                        continue
-                    raise ValueError('code snapshot unsafe path ' + raw)
-                if s.startswith('/') or (len(s) >= 2 and s[1] == ':'):
-                    raise ValueError('code snapshot unsafe path ' + raw)
-                parts = [p for p in s_clean.split('/') if p and p != '.']
-                if not parts or any(p == '..' for p in parts):
-                    raise ValueError('code snapshot unsafe path ' + raw)
-                if not (m.isfile() or m.isdir()):
-                    raise ValueError('code snapshot unsafe path ' + raw)
-                for i in range(1, len(parts) + 1):
-                    members.add('/'.join(parts[:i]))
-        return frozenset(members)
-
-    def put_code(self, sha, b64):
-        """作业代码快照（xctl 提交时打包）：按 sha256 存一份，各机 agent 开跑前拉取对齐。"""
-        import base64
-        data = base64.b64decode(b64)
-        if hashlib.sha256(data).hexdigest() != sha:
-            raise ValueError('code snapshot sha256 mismatch')
-        members = self.validate_code_archive(data)
-        p = self.code_path(sha)
-        os.makedirs(os.path.dirname(p), exist_ok=True)
-        if not os.path.exists(p):
-            with open(p + '.tmp', 'wb') as f:
-                f.write(data)
-            os.replace(p + '.tmp', p)
-        self.__dict__.setdefault('_code_bytes', {})[sha] = len(data)
-        self.__dict__.setdefault('_code_members', {})[sha] = members
-        return dict(sha=sha, bytes=len(data))
-
-    def finish_successful_task(self, t, host, now, started_ts=None):
-        self.done_host[t.id] = host
-        if t.hdr.get('_verify_outputs'):
-            t.state = 'verifying_outputs'
-            self.dirty = True
-        else:
-            self.finish_task(t, 'done', now)
-        try:
-            self.on_task_done(t, host, now, started_ts=started_ts)
-        except Exception as exc:
-            if t.state == 'verifying_outputs':
-                self.fail_output_verification(t, now, self.out_pool(host), str(exc))
-            else:
-                traceback.print_exc()
-
-    def finish_task(self, t, state, now):
-        t.state, t.finished_ts = state, now
-        for i, it in enumerate(self.items.get(t.id, [])):
-            if state == 'cancelled' and it['state'] in ('todo', 'leased'):
-                it['state'] = 'cancelled'
-                self.db.put_item(t.id, i, it)
-        self.db.put_task(t)
-        self.log('task_' + state, task=t.id)
-        self.dirty = True
+    # ------------------------------------------------------------ 片（TaskArray）/ 代码快照 / 终态收尾 见 hub_array.py (HubArrayMixin)
 
     # ------------------------------------------------------------ agent 上行
     def op_poll(self, body, now):
@@ -2354,9 +2163,9 @@ class Hub(PortableHub):
             pend = [t for t in ts if t.state == 'pending']
             runs = [a for a in self.attempts.values() if a.state in ALIVE and self.tasks.get(a.task) in ts]
             d = sorted(durs.get(f, []))[-20:]
-            historical = self._runstats(now).get('families') or {}
+            stats = self._runstats(now)
             family_keys = {fam_key(t) for t in ts if not (t.hdr or {}).get('measured_estimates_exempt')}
-            entry = historical.get(next(iter(family_keys)), {}) if len(family_keys) == 1 and all(
+            entry = self._runstats_entry(stats, ts[0]) if len(family_keys) == 1 and all(
                 not (t.hdr or {}).get('measured_estimates_exempt') for t in ts) else {}
             p50 = (entry.get('dur_s') or {}).get('p50')
             measured = bool(p50 or d)
@@ -2661,6 +2470,20 @@ class Hub(PortableHub):
             self._runstats_cache = now, stats
         return stats
 
+    @staticmethod
+    def _runstats_entry(stats, t):
+        """Exact family stats if >=2 samples, else coarse calib_key fallback."""
+        if not stats:
+            return {}
+        fk = fam_key(t)
+        exact = (stats.get('families') or {}).get(fk) or {}
+        if (exact.get('n_done') or 0) >= 2 or ((exact.get('vram_gib') or {}).get('n') or 0) >= 2:
+            return exact
+        coarse = (stats.get('coarse') or {}).get(calib_key(fk)) or {}
+        if coarse and ((coarse.get('n_done') or 0) >= 2 or ((coarse.get('vram_gib') or {}).get('n') or 0) >= 2 or (coarse.get('cpu_n') or 0) >= 3):
+            return coarse
+        return exact or coarse
+
     def _measured_estimates(self, t, rq, entry, *, adjust_vram=False):
         hdr = t.hdr or {}
         if hdr.get('measured_estimates_exempt'):
@@ -2674,6 +2497,16 @@ class Hub(PortableHub):
                     and max(vram, t.req.vram) > 2 * min(vram, t.req.vram))
         if use_vram:
             rq = dataclasses.replace(rq, vram=vram)
+        # GPU job historical CPU soft-calibration (floor 2 cores, opt-out via # cpu_strict=1)
+        cpu_strict = str(hdr.get('cpu_strict') or '').strip().lower() in ('1', 'true', 'yes')
+        cpu_p95 = entry.get('cpu_avg_p95') or 0
+        cpu_n = int(entry.get('cpu_n') or 0)
+        if (adjust_vram and rq.vram > 0 and not t.exclusive and not cpu_strict
+                and cpu_n >= 3 and cpu_p95 > 0 and rq.cpu >= 6.0):
+            cpu_floor = float(self.cfg.get('gpu_cpu_measured_min', 2.0))
+            cal_cpu = max(cpu_floor, float(math.ceil(float(cpu_p95) * FAM_CPU_MARGIN)))
+            if cal_cpu < rq.cpu and rq.cpu >= 2.0 * float(cpu_p95):
+                rq = dataclasses.replace(rq, cpu=round(cal_cpu, 2))
         for metric, declared, measured in (('est_s', t.est_s, est_s), ('vram_gib', t.req.vram, rq.vram)):
             if metric == 'vram_gib' and not use_vram:
                 continue
@@ -2797,7 +2630,7 @@ class Hub(PortableHub):
                 x = sorted(rs)[min(len(rs) - 1, int(0.95 * len(rs)))] / t.req.ram
                 if x > RAM_OVER_X:
                     self.ram_over[a.id] = round(x, 2)
-            est_s, _ = self._measured_estimates(t, t.req, historical.get(fam_key(t), {}))
+            est_s, _ = self._measured_estimates(t, t.req, self._runstats_entry(stats, t))
             runs.append(RunV(a.id, a.task, a.slot, a.host, t.line, t.priority, D, a.started_ts or a.dispatched_ts, est_s,
                              t.filler, t.exclusive, t.resumable, a.ckpt_ts, a.array, a.draining, a.stopping, t.fairness_group,
                              family=fam_key(t), est_known=bool(est_s != t.est_s or (t.hdr or {}).get('est_s') or (t.hdr or {}).get('est_h')),
@@ -2927,12 +2760,31 @@ class Hub(PortableHub):
                         if COLAB_POOL in allp:
                             reach = reach | {COLAB_POOL}
                         pools = (pools if pools is not None else allp) & reach
+            if not port and t.after:                      # Principle A (artifact-locality): inherit parent declared # outputs=
+                inh_ids, inh_pools, inh_pref = self.inherit_after_outputs(t, parents, now)
+                if inh_pref:
+                    prefer = prefer | inh_pref
+                if inh_ids:
+                    merged_extra = tuple(x for x in list(extra_in) + list(inh_ids) if x not in t.artifacts_in)
+                    extra_in = tuple(dict.fromkeys(merged_extra))
+                    if extra_in and self.relay.enabled:
+                        allp = frozenset(self.pool_of.values())
+                        have = frozenset.intersection(*[frozenset(self.replicas.get(x) or {}) for x in extra_in])
+                        reach = frozenset(p for p in allp if self.relay.reachable(p)) | have
+                        if COLAB_POOL in allp:
+                            reach = reach | {COLAB_POOL}
+                        pools = (pools if pools is not None else allp) & reach
+                if inh_pools:
+                    if pools is None:
+                        pools = inh_pools
+                    elif pools & inh_pools:
+                        pools = frozenset(pools & inh_pools)
             rows = self.items.get(t.id)
             todo = sum(r['state'] == 'todo' for r in rows) if rows else 1
             leased = sum(r['state'] == 'leased' for r in rows) if rows else 0
             ck = calib_key(fam_key(t))
             rq = self.calibrated(t, fam_vram.get(ck), fam_ram.get(ck), fam_cpu.get(ck))     # 同族实测校准（显存/内存/CPU，治理 16 核虚报）
-            est_s, rq = self._measured_estimates(t, rq, historical.get(fam_key(t), {}), adjust_vram=True)
+            est_s, rq = self._measured_estimates(t, rq, self._runstats_entry(stats, t), adjust_vram=True)
             if rq is not t.req:
                 self.calib[t.id] = rq
             caps = frozenset(t.requires_cap)
@@ -2980,12 +2832,17 @@ class Hub(PortableHub):
         b_cards = (self.policy.get('booking') or {}).get('account_cards')
         if bqg and isinstance(b_cards, int) and b_cards >= 0:
             quotas[bqg] = b_cards
+        ps_merged = {tier: dict(fmap) for tier, fmap in (stats.get('paired_slowdown') or {}).items()}
+        for tier, fbmap in (stats.get('paired_slowdown_fallback') or {}).items():
+            dst = ps_merged.setdefault(tier, {})
+            for k, v in (fbmap or {}).items():
+                dst.setdefault(k, v)
         return Snapshot(tuple(slots), hosts, tuple(ready), tuple(runs), quotas,
                         dict(self.policy.get('line_weights', {})), arts, reps,
                         frozenset(self.staging), bw, dict(self.cfg.get('tier_speed', {})),
                         self.solver_params(now, active_policy), self.thru_stats(now),
                         fam_sm=self.family_sm(running), slot_util=self.slot_util(now), desc=self.descendants(),
-                        paired_slowdown=stats.get('paired_slowdown') or {})
+                        paired_slowdown=ps_merged)
 
     def code_bytes(self, sha):
         """代码快照大小（字节，缓存）；hub 没存这份快照返回 0。"""
@@ -3187,89 +3044,7 @@ class Hub(PortableHub):
                 f.setdefault(k, []).append(v)
                 del f[k][:-500]
 
-    # ------------------------------------------------------------ 11-19 测量样本跨重启保留（samples 表）
-    def load_samples(self, now):
-        """启动时读回近 14 天样本：吞吐（rate_obs，thru_stats 仍只用近 thru_keep_s）、卡 util（只留近 CARD_UTIL_S）、
-        同族样本（热库里还在的尝试已由 fam_add 重建，只补已归档的）。"""
-        for kind, key, ts, doc in self.db.load_samples(now - self.cfg.get('samples_keep_s', SAMPLES_KEEP_S)):
-            if kind == 'thru' and key not in self.rate_obs:
-                self.rate_obs[key] = (doc[0], doc[1], int(doc[2]), float(doc[3]), ts)
-            elif kind == 'util':
-                xs = [(float(x), float(u)) for x, u in doc if now - float(x) <= CARD_UTIL_S]
-                if xs:
-                    self.card_util[key] = xs
-            elif kind == 'fam' and key not in self.attempts:
-                self.fam_merge(doc)
-
-    def flush_samples(self, now, force=False):
-        """有界写：最多每 samples_flush_s 一次，把在跑吞吐样本、卡 util、新结束尝试的同族样本写进 samples 表；每小时剪掉 14 天前的。"""
-        if not force and now - self.samples_ts < self.cfg.get('samples_flush_s', SAMPLES_FLUSH_S):
-            return
-        self.samples_ts = now
-        rows = [('thru', aid, v[4], list(v[:4])) for aid, v in self.rate_obs.items()]
-        rows += [('util', sid, cu[-1][0], [list(x) for x in cu]) for sid, cu in self.card_util.items() if cu]
-        rows += [('fam', aid, ts, doc) for aid, (ts, doc) in self.fam_new.items()]
-        self.fam_new = {}
-        if rows:
-            self.db.put_samples(rows)
-        if force or now - self.samples_pruned > 3600:
-            self.samples_pruned = now
-            self.db.prune_samples(now - self.cfg.get('samples_keep_s', SAMPLES_KEEP_S))
-
-    def family_ram(self, running, now):
-        """作业族 -> 主机内存估计（GiB）= 同族各作业 PSS 峰值的 P95 × 1.2；样本门槛同显存（≥3 个、跑满 10 分钟，在跑的也算）。"""
-        peaks = collections.defaultdict(list)
-        for a in running:
-            t = self.tasks.get(a.task)
-            if t and now - (a.started_ts or now) >= FAM_MIN_RUN_S:
-                v = self.ram_peak(a)
-                if v:
-                    peaks[calib_key(fam_key(t))].append(v)
-        for (f, _tier), st in self.fam.items():
-            peaks[calib_key(f)].extend(st.get('ram') or [])
-        out = {}
-        for f, v in peaks.items():
-            if len(v) >= 3:
-                v = sorted(v)
-                out[f] = v[min(len(v) - 1, int(0.95 * len(v)))] * FAM_RAM_MARGIN
-        return out
-
-    def family_cpu(self, running, now):
-        """2026-11-23：作业族 -> 实测 CPU 核需求估计 = max(GPU_CPU_MIN, ceil(P95(cpu_cores_avg) × FAM_CPU_MARGIN))；≥3 个样本生效。"""
-        vals = collections.defaultdict(list)
-        for a in running:
-            t = self.tasks.get(a.task)
-            c = (a.receipt or {}).get('cpu_cores_avg')
-            if t and isinstance(c, (int, float)) and c > 0 and now - (a.started_ts or now) >= FAM_MIN_RUN_S:
-                vals[calib_key(fam_key(t))].append(float(c))
-        for (f, _tier), st in self.fam.items():
-            vals[calib_key(f)].extend(st.get('cpu') or [])
-        out = {}
-        for f, v in vals.items():
-            if len(v) >= 3:
-                v = sorted(v)
-                p95 = v[min(len(v) - 1, int(0.95 * len(v)))]
-                out[f] = max(GPU_CPU_MIN, float(math.ceil(p95 * FAM_CPU_MARGIN)))
-        return out
-
-    @staticmethod
-    def calibrated(t, fv, fr, fc=None):
-        """按同族实测校准的资源需求（显存、主机内存、GPU 作业 CPU 核；不变时原样返回 t.req）。
-        显存：只往下调、不超过申报；exclusive 与头里 # vram_strict=1 不动。
-        主机内存：实测高于申报就往上调（防挤爆机器，不可退出）；低于申报往下调，exclusive 与 # ram_strict=1 不动。
-        CPU（2026-11-23）：GPU 作业实测低于申报时往下校准（下限 GPU_CPU_MIN=4 核），exclusive 与 # cpu_strict=1 不动；超用由 cpu_upward_adjust 兜底。"""
-        rq = t.req
-        v, r, c = rq.vram, rq.ram, rq.cpu
-        on = lambda k: str((t.hdr or {}).get(k) or '').strip().lower() in ('1', 'true', 'yes')
-        if fv and 0 < fv < v and not t.exclusive and not on('vram_strict'):
-            v = fv
-        if fr and fr > r:
-            r = fr
-        elif fr and fr < r and not t.exclusive and not on('ram_strict'):
-            r = fr
-        if fc and rq.vram > 0 and GPU_CPU_MIN <= fc < c and not t.exclusive and not on('cpu_strict'):
-            c = fc
-        return rq if (v, r, c) == (rq.vram, rq.ram, rq.cpu) else Req(round(v, 3), rq.sm, round(c, 2), round(r, 3))
+    # ------------------------------------------------------------ 测量样本 / 同族校准 见 hub_metrics.py (HubMetricsMixin)
 
     def legacy_machines_pin(self, t):
         """池限定是否由 --machines 换算而来（不是显式 --pools）。11-19 前提交的作业没有 pin_src：脚本头没写 pools= 就按 machines 算。"""
@@ -3613,86 +3388,7 @@ class Hub(PortableHub):
             traceback.print_exc()
         self.goodput_publish(now, atts)
 
-    # ------------------------------------------------------------ 11-20 效率：goodput / MFU / 浪费卡时（口径见 tools/scripts/goodput.py）
-    def gp_rows(self):
-        names = {(h, str(g.get('i'))): (g.get('name'), (g.get('total') or 0) / 1024) for h, T in self.tele.items() for g in (T or {}).get('gpus') or []}
-        rows = []
-        for a in self.attempts.values():
-            sl, t = self.slots.get(a.slot), self.tasks.get(a.task)
-            if not sl or sl.index is None or not a.started_ts:
-                continue
-            nm, tot = names.get((sl.host, str(sl.index)), (None, sl.vram))
-            rows.append(dict(id=a.id, slot=a.slot, start=a.started_ts, end=a.finished_ts if a.state not in ALIVE else None, state=a.state,
-                             reason=a.reason, task_reason=GP.task_reason(t), family=t.family if t else a.task,
-                             line=t.line if t else '', tier=sl.tier, rate=(a.receipt or {}).get('rate_per_s'), gpu_name=nm, total_gib=tot,
-                             flops=GP.flops_per_step(t.script if t else '', a.receipt)))
-        return rows
-
-    def gp_refresh(self, now):
-        keep = 7 * 86400
-        for (f, tr), st in self.thru_stats(now).items():
-            if st.get(1):
-                k = f'{f}|{tr}'
-                if st[1] >= (self.n1.get(k) or [0])[0] or now - (self.n1.get(k) or [0, 0])[1] > 3600:
-                    self.n1[k] = [st[1], now]
-        rows = GP.share(self.gp_rows(), GP.midnight(now), now)
-        ref = GP.refs(rows, {tuple(k.split('|', 1)): v[0] for k, v in self.n1.items() if now - v[1] < keep})
-        for (f, tr), v in ref.items():
-            k = f'{f}|{tr}'
-            if v > (self.n1.get(k) or [0])[0] or now - (self.n1.get(k) or [0, 0])[1] > 86400:
-                self.n1[k] = [v, now]
-        self.n1 = {k: v for k, v in self.n1.items() if now - v[1] < keep}
-        if now - self.n1_saved > 300:
-            self.n1_saved = now
-            tmp = self.n1_path + '.tmp'
-            with open(tmp, 'w') as f:
-                json.dump(self.n1, f)
-            os.replace(tmp, self.n1_path)
-        bst = GP.best(ref)
-        self.gp = dict(ref=ref, best=bst, rows={r['id']: r for r in rows}, waste=GP.waste(rows, ref, GP.midnight(now), now))
-
-    def gp_stamp(self, a):
-        """结束时把效率写进收据（落库、随归档保留，周报直接用）。"""
-        try:
-            r = (self.gp.get('rows') or {}).get(a.id)
-            if GP is None or r is None or not self.gp.get('ref'):
-                return
-            m = GP.metrics(dict(r, rate=(a.receipt or {}).get('rate_per_s')), self.gp['ref'], self.gp['best'])
-            a.receipt = dict(a.receipt or {}, goodput_eff=m['eff'], goodput_ref_tier=m['ref_tier'], stack_eff=m['stack_eff'], mfu=m['mfu'], n_avg=r.get('n_avg'))
-        except Exception:  # noqa: BLE001
-            traceback.print_exc()
-
-    def goodput_publish(self, now, atts):
-        if GP is None:
-            return
-        try:
-            if now - self.gp_ts > 60 or not self.gp:
-                self.gp_ts = now
-                self.gp_refresh(now)
-            GP.live_metrics(atts, self.gp['rows'], self.gp['ref'], self.gp['best'])
-            self.view['waste'] = self.gp['waste']
-            self.view['n1_ref'] = [dict(family=f, tier=tr, rate=round(r, 6)) for (f, tr), r in sorted(self.gp['ref'].items())]
-        except Exception:  # noqa: BLE001 — 效率字段是附加信息，出错不影响快照
-            traceback.print_exc()
-
-    def advice(self):
-        out = []
-        for a in self.attempts.values():
-            t = self.tasks.get(a.task)
-            r = a.receipt or {}
-            if not t or a.state not in ALIVE:
-                continue
-            if isinstance(r.get('gpu_busy_ratio'), (int, float)) and r['gpu_busy_ratio'] < 0.3:
-                out.append(dict(attempt=a.id, kind='low_busy', gpu_busy_ratio=r['gpu_busy_ratio']))
-            if isinstance(r.get('vram_peak_gib'), (int, float)) and t.req.vram > 4 and r['vram_peak_gib'] < 0.5 * t.req.vram:
-                out.append(dict(attempt=a.id, kind='vram_overdeclared', requested=t.req.vram, peak=r['vram_peak_gib']))
-            if (r.get('progress_age_s') or 0) > 1800:
-                out.append(dict(attempt=a.id, kind='no_progress', seconds=r['progress_age_s']))
-        for t in self.tasks.values():
-            unknown = [x for x in t.artifacts_in if x not in self.artifacts]
-            if unknown and t.state not in TERMINAL:
-                out.append(dict(task=t.id, kind='unregistered_artifact', labels=unknown))
-        return out + self.portable_advice()
+    # ------------------------------------------------------------ goodput / MFU / advice 见 hub_metrics.py (HubMetricsMixin)
 
     def poll_v3(self):
         """导入自 v3 的任务若有仍在 v3 跑的父作业：只读查 v3 库，父作业 DONE 解锁，FAILED/CANCELLED 级联失败。"""
@@ -3753,209 +3449,8 @@ class Hub(PortableHub):
                 self.log('revive', host=host, next_in_s=st['wait'])
 
 
-def make_handler(hub: Hub):
-    class H(BaseHTTPRequestHandler):
-        protocol_version = 'HTTP/1.1'
-
-        def log_message(self, *a):
-            pass
-
-        def reply(self, code, obj, raw=None):
-            data = raw if raw is not None else json.dumps(obj, ensure_ascii=False, default=str).encode()
-            self.send_response(code)
-            self.send_header('Content-Type', 'application/json' if raw is None else 'text/x-python')
-            self.send_header('Content-Length', str(len(data)))
-            self.end_headers()
-            self.wfile.write(data)
-
-        def do_GET(self):
-            self.route('GET')
-
-        def do_POST(self):
-            self.route('POST')
-
-        def route(self, method):
-            n = int(self.headers.get('Content-Length') or 0)
-            body = self.rfile.read(n) if n else b''
-            who = hub.auth(method, self.path, body, self.headers)
-            if not who:
-                return self.reply(401, dict(error='authentication failed'))
-            u = urlparse(self.path)
-            parts, qs = [unquote(x) for x in u.path.strip('/').split('/')], parse_qs(u.query)
-            try:
-                data = json.loads(body) if body else {}
-                now = time.time()
-                if method == 'POST' and parts == ['v1', 'poll']:
-                    host = data['host']
-                    if who != host and who not in hub.admins:
-                        return self.reply(403, dict(error=f'{who} may not poll as {host}'))
-                    ev = hub.wake.setdefault(host, threading.Event())
-                    ev.clear()
-                    cmds = hub.call(hub.op_poll, data, now)
-                    wait = min(float(data.get('wait', 0)), 25.0)
-                    if not cmds and wait > 0 and ev.wait(wait):
-                        cmds = hub.pending_cmds(host)
-                    return self.reply(200, dict(cmds=cmds, agent_sha=hub.agent_sha, policy_overrides=hub.agent_policy_overrides(host), now=time.time()))
-                if parts[:2] == ['v1', 'items'] and len(parts) == 3 and method == 'GET':
-                    return self.reply(200, hub.call(hub.op_lease, parts[2], qs.get('worker', [''])[0], now))
-                if parts[:2] == ['v1', 'items'] and len(parts) == 4 and method == 'POST':
-                    return self.reply(200, hub.call(hub.op_item, parts[2], int(parts[3]), data['worker'], data.get('rc'), now, data.get('elapsed')))
-                if method == 'POST' and parts == ['v1', 'telemetry']:
-                    host = data.get('host')
-                    if who != host and who not in hub.admins:
-                        return self.reply(403, dict(error=f'{who} may not report telemetry as {host}'))
-                    data['recv'] = now
-                    hub.tele[host] = data          # 只在内存：面板唯一的实时读数来源（历史由面板记录器落盘）
-                    return self.reply(200, dict(ok=True))
-                if method == 'GET' and parts == ['v1', 'attempts']:      # 面板时间线：since 之后结束或仍在跑的尝试
-                    since = float((qs.get('since') or ['0'])[0])
-                    rows = [dict(id=a.id, task=a.task, host=a.host, slot=a.slot, state=a.state, started_ts=a.started_ts,
-                                 dispatched_ts=a.dispatched_ts, finished_ts=a.finished_ts, rc=a.rc, reason=a.reason)
-                            for a in list(hub.attempts.values()) if a.state in ALIVE or (a.finished_ts or 0) >= since]
-                    return self.reply(200, dict(now=now, attempts=rows))
-                if method == 'GET' and parts == ['v1', 'telemetry']:
-                    return self.reply(200, dict(now=now, hosts=hub.tele))
-                if method == 'GET' and parts == ['v1', 'agent']:
-                    return self.reply(200, None, raw=hub.agent_code)
-                if method == 'GET' and parts[:2] == ['v1', 'code'] and len(parts) == 3:      # 代码快照（2026-11-18）
-                    if not re.fullmatch(r'[0-9a-f]{64}', parts[2]) or not os.path.exists(hub.code_path(parts[2])):
-                        return self.reply(404, dict(error='no such code snapshot'))
-                    return self.reply(200, None, raw=open(hub.code_path(parts[2]), 'rb').read())
-                if method == 'POST' and parts == ['v1', 'code']:
-                    if who not in hub.admins:
-                        return self.reply(403, dict(error=f'{who} is not an admin principal'))
-                    return self.reply(200, hub.put_code(data['sha'], data['data']))
-                if method == 'GET' and parts == ['v1', 'snapshot']:
-                    return self.reply(200, hub.view)
-                if method == 'GET' and parts == ['v1', 'policy']:
-                    return self.reply(200, hub.call(hub.get_policy))
-                if method == 'GET' and parts[:2] == ['v1', 'why'] and len(parts) == 3:
-                    return self.reply(200, why(hub, parts[2], unpin=(qs.get('unpin') or [''])[0] == '1'))
-                if method == 'GET' and parts == ['v1', 'eta']:                    # 11-20 #2：作业族预计完成时间
-                    fe = hub.view.get('fam_eta') or {}
-                    want = (qs.get('family') or [''])[0]
-                    return self.reply(200, {k: v for k, v in fe.items() if not want or k.startswith(want)})
-                if method == 'GET' and parts == ['v1', 'advice']:
-                    return self.reply(200, hub.call(hub.advice))
-                if method == 'GET' and parts[:2] == ['v1', 'task'] and len(parts) == 3:
-                    if parts[2] not in hub.tasks:
-                        return self.reply(404, dict(error='no such task: ' + parts[2]))
-                    return self.reply(200, hub.call(lambda: show(hub, parts[2])))
-                if who not in hub.admins:
-                    return self.reply(403, dict(error=f'{who} is not an admin principal'))
-                ops = {'submit': lambda: hub.op_submit(data['tasks'], now), 'cancel': lambda: hub.op_cancel(data['task'], now),
-                       'retry': lambda: hub.op_retry(data['task'], now), 'update': lambda: hub.op_update(data['task'], data['fields']),
-                       'family': lambda: hub.op_family(data.get('family', ''), data.get('action', 'list'), data.get('reason'), data.get('kind')),
-                       'stage': lambda: hub.op_stage(data, now), 'policy': lambda: hub.op_policy(data),
-                       'portable': lambda: hub.op_portable(data, now)}
-                if method == 'POST' and len(parts) == 2 and parts[1] in ops:
-                    return self.reply(200, hub.call(hub.as_actor, f"{who}:{data.get('actor') or '-'}", parts[1], ops[parts[1]]))
-                return self.reply(404, dict(error='no such endpoint'))
-            except (KeyError, ValueError, TypeError) as e:
-                return self.reply(400, dict(error=f'{type(e).__name__}: {e}'))
-    return H
-
-
-def show(hub, name):
-    t = hub.tasks[name]
-    out = dict(task=to_doc(t), items=hub.items.get(name), attempts=[to_doc(a) for a in hub.attempts.values() if a.task == name])
-    if hasattr(hub, 'output_locations'):
-        out['output_locations'] = hub.output_locations(t)
-    return out
-
-
-def why(hub, name, unpin=False):
-    t = hub.view.get('tasks', {}).get(name)
-    if t is None:
-        return dict(task=name, error='unknown task (or archived)')
-    out = dict(task=name, state=t['state'])
-    cw = hub.colab_why.get(name)
-    if cw is not None:          # 11-19 自动 Colab 资格：'' = 可去 Colab（pool:drive），否则写明差哪一条
-        out['colab_auto'] = '可自动派 Colab（pool:drive 是候选池）' if not cw else '不自动派 Colab：' + cw
-    if t.get('pin_no_reason'):
-        out['pin_warning'] = (f"未写钉住理由：钉在 {','.join(t['pins'])}。需要钉就在作业头补 # pin_reason=<为什么只能在这里>；"
-                              f"不需要就去掉 --machines 或加 --anywhere（needs 标签都已登记的，等满 30 分钟 hub 会自动降为软偏好）")
-    if t.get('auto_unpinned'):
-        out['auto_unpinned'] = f"原钉在 {','.join(t['auto_unpinned'])}，未写钉住理由、等满 30 分钟，已自动降为软偏好"
-    if t.get('pin_softened'):
-        ps = t['pin_softened']
-        out['pin_softened'] = f"原硬钉 {','.join(ps.get('orig') or [])} 已软化为软偏好（{ps.get('why', '')}）"
-    ht = hub.tasks.get(name)
-    try:
-        hv = hub.hv.why(ht) if ht is not None else None
-    except RuntimeError:                                # HTTP 线程读、hub 线程正在改组状态：这次不给
-        hv = None
-    if hv or t.get('halving_elim'):                     # 11-20 逐轮淘汰：组、各 rung 保留线、本作业上报与结论
-        out['halving'] = hv or dict(eliminated=t['halving_elim'])
-    waiting = [p for p in t['after'] if hub.view['tasks'].get(p, {}).get('state') not in (None, 'done')
-               and not hub.view['tasks'][p].get('halving_elim')]
-    if waiting:
-        out['waiting_for'] = {p: hub.view['tasks'][p]['state'] for p in waiting}
-    if ht is not None and ht.hdr.get('sync_wait'):
-        out['waiting_for_sync'] = {p: ((hub.tasks[p].hdr or {}).get('sync') or {}).get('state') for p in ht.hdr['sync_wait'] if p in hub.tasks}
-    if ht is not None and ht.hdr.get('target_hosts'):
-        out['target_hosts'] = list(ht.hdr['target_hosts'])
-    if ht is not None and ht.hdr.get('pin_kept_why'):
-        out['pin_kept_why'] = ht.hdr['pin_kept_why']
-    if ht is not None:
-        v_src = []
-        if ht.hdr.get('gpu_oom_sibling_from'):
-            sf = ht.hdr['gpu_oom_sibling_from']
-            v_src.append(f"同族 OOM 联动抬升 {sf.get('old')}G→{sf.get('new')}G（来源作业 {sf.get('task')}）")
-        if ht.hdr.get('gpu_oom'):
-            last_o = ht.hdr['gpu_oom'][-1]
-            v_src.append(f"自身 GPU_OOM 自动升档 {last_o.get('old')}G→{last_o.get('new')}G（峰值 {last_o.get('peak')}G @ {last_o.get('slot')}）")
-        if t.get('calib') and t['calib'].get('vram') != t.get('gpu_gib'):
-            v_src.append(f"同族校准 {t.get('gpu_gib')}G→{t['calib'].get('vram')}G（calib_key={calib_key(fam_key(ht))}）")
-        if v_src:
-            out['vram_adjusted'] = '；'.join(v_src)
-    if hub.snap is not None:
-        out.update(solver.explain(hub.snap, name, time.time()))
-        exc = (ht.hdr.get('excluded') or {}) if ht is not None else {}
-        if exc:                                         # 11-20 21:1x 用户“改”：被启动即失败自动排除的机器写明原因（sm 误以为是缓存）
-            out['auto_excluded'] = {h: f'启动即失败已自动排除：{r}（修好后 xctl retry 恢复原白名单 {ht.hdr.get("pools0") or "（不限机器）"}）' for h, r in exc.items()}
-            for r in out.get('hosts') or []:
-                if r.get('host') in exc and str(r.get('reason', '')).startswith('pool '):
-                    r['reason'] = f"启动即失败已自动排除（{exc[r['host']][:120]}）；修好后 xctl retry 恢复"
-        tv = next((x for x in hub.snap.tasks if x.id == name), None)
-        if unpin and tv is not None and (tv.pools is not None or tv.hosts is not None):
-            # 11-19 PIN 告警：同一套 explain，去掉池/机器限制再判一次；钉住范围以外“现在就放得下且数据已在本地”的主机
-            s2 = dataclasses.replace(hub.snap, tasks=tuple(dataclasses.replace(x, pools=None, hosts=None) if x.id == name else x for x in hub.snap.tasks))
-            ex = solver.explain(s2, name, time.time())
-            out['unpinned_fits'] = [r['host'] for r in ex.get('hosts', [])
-                                    if ((tv.pools is not None and r.get('pool') not in tv.pools) or (tv.hosts is not None and r.get('host') not in tv.hosts))
-                                    and not r.get('reason')
-                                    and r.get('stage_s') == 0 and any(n.endswith('fits now') for n in r.get('slots') or [])]
-    if ht is not None:
-        try:
-            out.update(hub.portable_why(ht))            # 11-20 可移植作业：解钉、输入副本、环境、回 home
-        except RuntimeError:
-            pass
-        if name in hub.port_wait:
-            out['portable_wait'] = hub.port_wait[name]
-    rs = [k for k, v in solver.LAST_STARVE.items() if v == name]
-    if rs:
-        out['reserved_slot'] = rs[0] + '（防饿死预留：不再往上叠新作业，腾出后由本作业接手）'
-    return out
-
-
 def main(argv):
-    cfg_path = argv[1]
-    cfg = json.load(open(cfg_path))
-    hub = Hub(cfg, os.path.dirname(os.path.abspath(cfg_path)))
-    listen = cfg.get('listen', '127.0.0.1:18800')
-    for addr in [listen] if isinstance(listen, str) else listen:      # 回环（ssh -R）+ 可选 tailnet 地址（Colab）
-        host, _, port = addr.rpartition(':')
-        srv = ThreadingHTTPServer((host, int(port)), make_handler(hub))
-        srv.daemon_threads = True
-        threading.Thread(target=srv.serve_forever, daemon=True).start()
-        print(json.dumps(dict(event='hub_listening', addr=f'{host}:{srv.server_address[1]}', agent_sha=hub.agent_sha)), flush=True)
-        if cfg.get('port_file'):
-            with open(cfg['port_file'] + '.tmp', 'w') as f:
-                f.write(str(srv.server_address[1]))
-            os.replace(cfg['port_file'] + '.tmp', cfg['port_file'])
-            cfg.pop('port_file')
-    hub.loop()
+    return run_hub_main(argv, Hub)
 
 
 if __name__ == '__main__':

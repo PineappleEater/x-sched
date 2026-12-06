@@ -89,7 +89,17 @@ class KernelRetroClosureTests(unittest.TestCase):
             }
             hub = H.Hub(cfg, td)
             self.addCleanup(hub.db.con.close)
-            hub.op_policy({"max_cards": {"host-a": 4}, "max_cards_meta": {"host-a": {"owner": "alpha", "drain": True}}})
+            hub.op_policy({
+                "max_cards": {"host-a": 4},
+                "max_cards_meta": {
+                    "host-a": {
+                        "owner": "alpha",
+                        "drain": True,
+                        "reason": "maintenance drain window",
+                        "expires": "2099-01-01T00:00:00+08:00",
+                    }
+                },
+            })
             md = hub.policy["machines"]["host-a"]
             self.assertEqual(md["max_cards"], 4)
             self.assertIn("max_cards_since", md)

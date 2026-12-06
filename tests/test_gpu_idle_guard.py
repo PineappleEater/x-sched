@@ -175,7 +175,9 @@ class CpuBoundAndCudaBloat(Guard):
 class Round3FastGuardAndAutoHold(Guard):
     """2026-11-23：4 分钟快检 + 短作业批次低效检测 + 自动暂停排队兄弟（不杀在跑）与恢复。"""
     def test_four_minute_fast_detection(self):
-        r = self.tick({'a1': att('vision-fast-f0', 0.04, 1.0, granted=8.0, window=190, age=250)})
+        a = att('vision-fast-f0', 0.04, 1.0, granted=8.0, window=190, age=250)
+        a['receipt']['first_gpu_busy_ts'] = self.now - 240
+        r = self.tick({'a1': a})
         self.assertEqual(r['marked'], [g.fam_root('vision-fast-f0')])
         self.assertEqual(len(self.posts), 1)
 

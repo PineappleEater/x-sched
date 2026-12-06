@@ -603,7 +603,7 @@ class VerifyOutputsGuards(Base):
         child = self.submit('stale-child', '# line=rl\n# after=stale-home\ntrue')
         for pool in ('pool:a', 'pool:b'):
             write(os.path.join(self.dirs[pool]['work'], 'results/one'), 'identical')
-        old = self.now - 1
+        old = self.now - 600
         home_file = os.path.join(self.dirs['pool:a']['work'], 'results/one')
         os.utime(home_file, (old, old))
         self.finish_on(parent, 'b')

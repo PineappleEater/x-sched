@@ -1563,7 +1563,14 @@ def main(argv=None):
         files = [x for x in a.args if x not in ('validate', 'apply')]
         if not files:
             return cmd_list(argparse.Namespace(state='pending', line=None, json=a.json))
-        specs = v3_plan_specs(files[0])
+        want_json = bool(a.json or getattr(a, 'plan_json', False))
+        try:
+            specs = v3_plan_specs(files[0])
+        except Exception as e:  # noqa: BLE001
+            if want_json:
+                print(json.dumps(dict(ok=False, error=str(e)), ensure_ascii=False))
+                raise SystemExit(1)
+            raise SystemExit(f'plan: {e}')
         if a.line and any((sp['header'].get('line') or a.line) != a.line for sp in specs):
             raise SystemExit('plan: --line does not match the plan line')
         raw = json.load(open(files[0]))

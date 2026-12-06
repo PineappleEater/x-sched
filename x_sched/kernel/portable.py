@@ -264,6 +264,13 @@ class PortableHub:
                 if p and self.task_outputs(p) and ('work:' + pid) not in seen:
                     seen.add('work:' + pid)
                     out.append(('work:' + pid, 'work', self.task_outputs(p), pid))
+        if self._inherits_after_outputs(t):           # Principle A (artifact-locality): auto-inherit declared parent # outputs=
+            for pid in t.after:
+                p = self.tasks.get(pid)
+                pouts = self.declared_parent_outputs(p)
+                if pouts and ('work:' + pid) not in seen:
+                    seen.add('work:' + pid)
+                    out.append(('work:' + pid, 'work', pouts, pid))
         skip_static = str(h.get('pin_reason') or '').strip().lower().startswith('checkpoint_resume')
         for r in refs:
             pid = self.producer_of(t, r)
@@ -373,6 +380,62 @@ class PortableHub:
             h.pop('code_gate_since', None)
             h.pop('code_gate_alerted', None)
             self.db.put_task(t)
+
+    def _inherits_after_outputs(self, t):
+        h = t.hdr or {}
+        if h.get('after_outputs_exempt'):
+            return False
+        v = str(h.get('inherit_after_outputs') or '').strip().lower()
+        return v not in ('0', 'false', 'no', 'off')
+
+    def declared_parent_outputs(self, p):
+        """Return explicitly declared `# outputs=` or registered `work:<id>` artifact rels for a finished parent."""
+        if p is None or (p.hdr or {}).get('outputs_none'):
+            return []
+        decl = (p.hdr or {}).get('outputs')
+        if decl:
+            rels = [r for r in (R.norm(x) for x in decl) if r]
+            if rels:
+                return rels
+        aid = 'work:' + p.id
+        art = self.artifacts.get(aid)
+        if art is not None and art.rels and self.replicas.get(aid):
+            return list(art.rels)
+        return []
+
+    def inherit_after_outputs(self, t, parents, now):
+        """Principle A (artifact-locality): when `--after` parents declare `# outputs=`,
+        automatically inherit their output artifacts (relay-stageable `work:<p>`) or output pool locality."""
+        if not parents or not self._inherits_after_outputs(t):
+            return (), None, set()
+        extra_ids, local_pools, prefer_pools, seen = [], set(), set(), set()
+        for p in parents:
+            if p is None or p.state != 'done':
+                continue
+            outs = self.declared_parent_outputs(p)
+            if not outs:
+                continue
+            aid = 'work:' + p.id
+            if aid in seen:
+                continue
+            seen.add(aid)
+            if self.relay.enabled:
+                reps = self.replicas.get(aid) or {}
+                if aid in self.artifacts and reps:
+                    extra_ids.append(aid)
+                    prefer_pools.update(pl for pl in reps if pl not in DRIVE)
+                    continue
+                pool = self.out_pool(self.done_host.get(p.id)) or self.task_home(p)
+                if pool:
+                    self.request_measure(aid, pool, outs, kind='work', task=p.id, now=now)
+                    local_pools.add(pool)
+                    prefer_pools.add(pool)
+            else:
+                pool = self.out_pool(self.done_host.get(p.id)) or self.task_home(p)
+                if pool:
+                    local_pools.add(pool)
+                    prefer_pools.add(pool)
+        return tuple(extra_ids), (frozenset(local_pools) if local_pools else None), prefer_pools
 
     def resolve_needs_files(self, t, now):
         """非 portable 作业在放置前校验未随包分发的 needs_files / checkpoint_files 在 hub.replicas 已就绪。"""
