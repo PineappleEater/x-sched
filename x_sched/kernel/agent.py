@@ -1468,13 +1468,18 @@ class Agent:
                 return subprocess.run(cmd, capture_output=True, timeout=timeout, cwd='/').returncode == 0
             except (OSError, subprocess.TimeoutExpired):
                 return False
-        # Avoid CLONE_NEWNET probes and netns/bwrap advertisement on WSL2 (prevents mirrored-network rtnl_lock deadlock).
+        # On WSL2 / forbid_bwrap_netns hosts: probe bwrap with --share-net (no CLONE_NEWNET / rtnl_lock)
+        # so bwrap stays advertised for seccomp+--share-net sandboxes, while netns is only advertised on native Linux.
         forbid_netns = self._forbid_bwrap_netns()
         local_bwrap = os.path.expanduser('~/.local/bin/bwrap')
         bwrap_bin = shutil.which('bwrap') or (local_bwrap if os.path.isfile(local_bwrap) and os.access(local_bwrap, os.X_OK) else None)
-        has_bwrap = (not forbid_netns) and bool(bwrap_bin) and ok([bwrap_bin, '--ro-bind', '/', '/', '--dev', '/dev', '--unshare-all', '--die-with-parent', 'true'])
+        bwrap_probe = [bwrap_bin, '--ro-bind', '/', '/', '--dev', '/dev', '--unshare-all']
+        if forbid_netns:
+            bwrap_probe.append('--share-net')
+        bwrap_probe.extend(['--die-with-parent', 'true'])
+        has_bwrap = bool(bwrap_bin) and ok(bwrap_probe)
         has_unshare = bool(shutil.which('unshare')) and ok(['unshare', '-Ur', 'true'])
-        has_netns = has_bwrap or ((not forbid_netns) and bool(shutil.which('unshare')) and ok(['unshare', '-Ur', '-n', 'true']))
+        has_netns = (not forbid_netns) and (has_bwrap or (bool(shutil.which('unshare')) and ok(['unshare', '-Ur', '-n', 'true'])))
         if has_bwrap:
             caps.append('bwrap')
         if has_netns:
