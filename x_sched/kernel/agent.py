@@ -2062,65 +2062,92 @@ class Agent:
             self.stages[aid] = 'failed' if err else 'ok'
         self.emit('staged', artifact=aid, ok=not err, path=dst, error=err)
 
-    def _ensure_bwrap_netns_guard(self):
-        """Defense-in-depth bwrap PATH wrapper on WSL2 / forbid_bwrap_netns hosts.
-        Rewrites --unshare-all -> --unshare-all --share-net and strips --unshare-net so CLONE_NEWNET is never invoked."""
+    @staticmethod
+    def _is_elf_executable(path: str) -> bool:
+        try:
+            if not (os.path.isfile(path) and os.access(path, os.X_OK)):
+                return False
+            with open(path, 'rb') as fh:
+                return fh.read(4) == b'\x7fELF'
+        except OSError:
+            return False
+
+    @classmethod
+    def _find_real_bwrap(cls, exclude_dir: str, search_path: str | None = None) -> str:
+        """Resolve canonical real ELF bwrap binary in Python (never matches shell wrappers or exclude_dir)."""
+        excl = os.path.realpath(exclude_dir) if exclude_dir else ''
+        raw_path = os.environ.get('PATH', '') if search_path is None else search_path
+        dirs = [d for d in raw_path.split(os.pathsep) if d]
+        for fallback in ('/usr/bin', '/bin', '/usr/local/bin', os.path.expanduser('~/.local/bin')):
+            if fallback not in dirs:
+                dirs.append(fallback)
+        seen = set()
+        for d in dirs:
+            rd = os.path.realpath(d)
+            if not rd or rd == excl or rd in seen:
+                continue
+            seen.add(rd)
+            cand = os.path.join(d, 'bwrap')
+            if cls._is_elf_executable(cand):
+                rcand = os.path.realpath(cand)
+                if os.path.dirname(rcand) != excl:
+                    return rcand
+        return ''
+
+    def _ensure_bwrap_netns_guard(self, real_bwrap: str | None = None):
+        """Defense-in-depth bwrap PATH guard on WSL2 / forbid_bwrap_netns hosts.
+        - Hardcodes real ELF bwrap path resolved in Python (no runtime PATH search -> zero mutual recursion).
+        - Guards re-entrancy via _XK_BWRAP_GUARD_ACTIVE=1.
+        - Parses bwrap options with full arity table and stops at -- or first positional COMMAND.
+        - Refuses (exit 125) --unshare-net or --unshare-all without --share-net."""
         bdir = os.path.join(self.path('runtime'), 'bin')
         os.makedirs(bdir, exist_ok=True)
         wp = os.path.join(bdir, 'bwrap')
+        resolved = real_bwrap if real_bwrap is not None else ((self.cfg or {}).get('bwrap_real_bin') or self._find_real_bwrap(bdir))
         script = (
             '#!/bin/sh\n'
-            '# xkernel WSL netns guard: prevents CLONE_NEWNET rtnl_lock deadlock.\n'
-            'SELF_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)\n'
-            'REAL_BWRAP=""\n'
-            'OLD_IFS=$IFS\n'
-            'IFS=:\n'
-            'for d in $PATH; do\n'
-            '  [ -z "$d" ] && continue\n'
-            '  cand="$d/bwrap"\n'
-            '  if [ -x "$cand" ]; then\n'
-            '    cdir=$(CDPATH= cd -- "$d" 2>/dev/null && pwd || printf "%s" "$d")\n'
-            '    if [ "$cdir" != "$SELF_DIR" ]; then\n'
-            '      REAL_BWRAP="$cand"\n'
-            '      break\n'
-            '    fi\n'
-            '  fi\n'
-            'done\n'
-            'IFS=$OLD_IFS\n'
-            'if [ -z "$REAL_BWRAP" ] && [ -x /usr/bin/bwrap ]; then REAL_BWRAP=/usr/bin/bwrap; fi\n'
-            'if [ -z "$REAL_BWRAP" ]; then echo "[xkernel] WSL netns guard: real bwrap not found" >&2; exit 127; fi\n'
-            'has_share_net=0; saw_sep=0\n'
-            'for arg in "$@"; do\n'
-            '  if [ "$saw_sep" = "0" ]; then\n'
-            '    if [ "$arg" = "--" ]; then saw_sep=1\n'
-            '    elif [ "$arg" = "--share-net" ]; then has_share_net=1\n'
-            '    fi\n'
-            '  fi\n'
-            'done\n'
-            'need_strip=0; saw_sep=0\n'
-            'set -- "$@" "__XK_BWRAP_END__"\n'
-            'while :; do\n'
-            '  arg=$1; shift\n'
-            '  [ "$arg" = "__XK_BWRAP_END__" ] && break\n'
-            '  if [ "$saw_sep" = "0" ]; then\n'
-            '    if [ "$arg" = "--" ]; then\n'
-            '      saw_sep=1; set -- "$@" "$arg"\n'
-            '    elif [ "$arg" = "--unshare-net" ]; then\n'
-            '      need_strip=1\n'
-            '    elif [ "$arg" = "--unshare-all" ]; then\n'
-            '      set -- "$@" "$arg"\n'
-            '      if [ "$has_share_net" = "0" ]; then\n'
-            '        set -- "$@" "--share-net"; has_share_net=1; need_strip=1\n'
-            '      fi\n'
-            '    else\n'
-            '      set -- "$@" "$arg"\n'
-            '    fi\n'
-            '  else\n'
-            '    set -- "$@" "$arg"\n'
-            '  fi\n'
-            'done\n'
-            'if [ "$need_strip" = "1" ]; then\n'
-            '  echo "[xkernel] WSL netns guard: neutralized --unshare-net/--unshare-all -> --share-net (prevents rtnl_lock deadlock)" >&2\n'
+            '# xkernel WSL netns guard: refuses CLONE_NEWNET (rtnl_lock deadlock)\n'
+            '# without silently weakening network-isolation experiment contracts.\n'
+            f'REAL_BWRAP={shlex.quote(str(resolved or ""))}\n'
+            'if [ -z "$REAL_BWRAP" ] || [ ! -x "$REAL_BWRAP" ]; then\n'
+            '  echo "[xkernel] WSL netns guard: real ELF bwrap not found ($REAL_BWRAP)" >&2\n'
+            '  exit 127\n'
+            'fi\n'
+            'if [ "${_XK_BWRAP_GUARD_ACTIVE:-0}" = "1" ]; then\n'
+            '  exec "$REAL_BWRAP" "$@"\n'
+            'fi\n'
+            'export _XK_BWRAP_GUARD_ACTIVE=1\n'
+            'has_unshare_net=0\n'
+            'has_unshare_all=0\n'
+            'has_share_net=0\n'
+            'check_bwrap_args() {\n'
+            '  while [ $# -gt 0 ]; do\n'
+            '    case "$1" in\n'
+            '      --) break ;;\n'
+            '      --unshare-net) has_unshare_net=1; shift ;;\n'
+            '      --unshare-all) has_unshare_all=1; shift ;;\n'
+            '      --share-net) has_share_net=1; shift ;;\n'
+            '      --help|--version|--unshare-user|--unshare-user-try|--unshare-ipc|--unshare-pid|\\\n'
+            '      --unshare-uts|--unshare-cgroup|--unshare-cgroup-try|--disable-userns|\\\n'
+            '      --assert-userns-disabled|--clearenv|--new-session|--die-with-parent|--as-pid-1)\n'
+            '        shift ;;\n'
+            '      --args|--argv0|--userns|--userns2|--pidns|--uid|--gid|--hostname|--chdir|\\\n'
+            '      --unsetenv|--lock-file|--sync-fd|--remount-ro|--exec-label|--file-label|\\\n'
+            '      --proc|--dev|--tmpfs|--mqueue|--dir|--seccomp|--add-seccomp-fd|--block-fd|\\\n'
+            '      --userns-block-fd|--info-fd|--json-status-fd|--cap-add|--cap-drop|--perms|--size)\n'
+            '        shift; [ $# -gt 0 ] && shift ;;\n'
+            '      --setenv|--bind|--bind-try|--dev-bind|--dev-bind-try|--ro-bind|--ro-bind-try|\\\n'
+            '      --bind-fd|--ro-bind-fd|--file|--bind-data|--ro-bind-data|--symlink|--chmod)\n'
+            '        shift; [ $# -gt 0 ] && shift; [ $# -gt 0 ] && shift ;;\n'
+            '      -*) shift ;;\n'
+            '      *) break ;;\n'
+            '    esac\n'
+            '  done\n'
+            '}\n'
+            'check_bwrap_args "$@"\n'
+            'if [ "$has_unshare_net" = "1" ] || { [ "$has_unshare_all" = "1" ] && [ "$has_share_net" = "0" ]; }; then\n'
+            '  echo "[xkernel] WSL netns guard: network namespace creation is forbidden on this host; add # requires_cap=netns to run on native Linux, or enforce offline isolation via seccomp with explicit --share-net." >&2\n'
+            '  exit 125\n'
             'fi\n'
             'exec "$REAL_BWRAP" "$@"\n'
         )
