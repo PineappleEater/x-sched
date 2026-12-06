@@ -878,6 +878,19 @@ class ElasticVramAndThreeTierPolicyTests(unittest.TestCase):
         d3 = solver.solve(snap([sl[0]], hs, t_pair, rs_one, fam_sm={'u_light': 0.1}, params=params), NOW)
         self.assertEqual([(x.task, x.slot) for x in d3], [('plight', 'gpu-node-a/0')])
 
+    def test_foreign_vram_occupied_card_deprioritized_below_clean_empty_card(self):
+        hs = [host('gpu-node-a', 'pool:a', cpu=96, ram=512)]
+        sl = [
+            gpu('gpu-node-a', 0, vram=44.3, tier='80g'),
+            gpu('gpu-node-a', 2, vram=78.0, tier='80g'),
+            gpu('gpu-node-a', 3, vram=78.0, tier='80g'),
+        ]
+        t_rgb = task('vision-rgb', vram=19.0, cpu=8.0, kind='train-small', family='vision-rgb')
+        d = solver.solve(snap(sl, hs, [t_rgb], [], slot_util={'gpu-node-a/0': 0.0, 'gpu-node-a/2': 0.02, 'gpu-node-a/3': 0.02}), NOW)
+        self.assertIn(d[0].slot, ('gpu-node-a/2', 'gpu-node-a/3'))
+        d_only = solver.solve(snap([sl[0]], hs, [t_rgb], [], slot_util={'gpu-node-a/0': 0.0}), NOW)
+        self.assertEqual([x.slot for x in d_only], ['gpu-node-a/0'])
+
 
 if __name__ == '__main__':
     unittest.main()

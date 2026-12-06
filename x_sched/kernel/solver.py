@@ -43,6 +43,7 @@ DEFAULTS = dict(pack=0.92, pack_sm=2.0, preempt_tries=4, w_cap=4.0, min_rem_s=60
                 # 11-22（vision 报告 gpu-cluster GPU5）：卡上只有不走作业池的外部进程时，本池账上 u 全为 0、像空卡，
                 # 但实测 util 全是别人的。按实测 util 放大预计时长，别把作业塞进正被外部重载的卡（实测慢到 1/8）。
                 foreign_util_penalty=3.0,
+                foreign_vram_gib=5.0,      # External VRAM shortfall threshold on same-host same-tier GPUs; prefer clean empty cards over foreign-occupied cards
                 fill_empty=10.0,           # 11-19：eval/api 在有重训练排队的机器上，空卡（及 util 已满的在用卡）得分 ×10 → 先填有余量的在用卡
                 eval_spread_gib=10.0,      # spread medium/large GPU evals to idle cards when no heavy training is queued
                 colab_a100_min_gib=22.0,   # 11-18：A100（6.73 CU/h，L4 的 3.5 倍）开机条件：单个作业 >22 GiB（L4 放不下），
@@ -301,12 +302,15 @@ class _Round:
     def __init__(self, s, now):
         self.s, self.now, self.P = s, now, {**DEFAULTS, **s.params}
         self.slots = {x.id: x for x in s.slots}
-        self.gpu_slots, self.cpu_slot = {}, {}
+        self.gpu_slots, self.cpu_slot, self.host_tier_max_vram = {}, {}, {}
         for x in sorted(s.slots, key=lambda x: (x.host, x.index is None, str(x.index))):
             if x.index is None:
                 self.cpu_slot[x.host] = x.id
             else:
                 self.gpu_slots.setdefault(x.host, []).append(x.id)
+                tk = (x.host, x.tier)
+                if x.vram > self.host_tier_max_vram.get(tk, 0.0):
+                    self.host_tier_max_vram[tk] = x.vram
         self.su = {k: [0.0, 0.0, 0, False] for k in self.slots}
         self.fu = {k: [0.0, 0.0, 0, False] for k in self.slots}
         self.su_cpu = {k: 0.0 for k in self.slots}
@@ -781,6 +785,11 @@ class _Round:
                         load += ut * P['foreign_util_penalty']
                     elif ut is not None and u[2] and ut >= P['stack_util_max']:
                         load = max(load, ut)
+                    if not colab and not u[2]:
+                        ht_max = self.host_tier_max_vram.get((hname, sl.tier), sl.vram)
+                        ext_vram = ht_max - sl.vram
+                        if ext_vram >= P['foreign_vram_gib']:
+                            load += min(0.65, 0.25 + 0.40 * (ext_vram / max(ht_max, 1.0)))
                     score = (sp[0] + boot + est1 * speed.get(sl.tier, 1.0) * self._sharing_factor(t, sl, load)) * (1 + sl.acquire_cost) * pref
                 else:
                     load = 0.0
