@@ -698,6 +698,8 @@ class Relay:
         self.direct, self.direct_pairs, self.shared, self.route_errors = {}, {}, {}, []
         self.direct_bad = {}                                 # 路由 key -> (降级到期时刻, 原因)
         self._proxy_cache = {}                               # proxy_url -> (ts, usable)
+        self.drive_gate = None                               # () -> (allowed, max_slots, ext_used)
+        self.on_drive_rate_limit = None                      # (src, err, now) -> None
         self._load_routes(rc)
 
     # -------------------------------------------------------------- 直连 / 共享盘路由（11-20）
@@ -1051,7 +1053,18 @@ class Relay:
                     rk = 'drive-push:' + str(job.get('src') or '')
                     n_src = sum(1 for j in self.running.values() if j.get('_route') == rk)
                     n_all = sum(1 for j in self.running.values() if str(j.get('_route') or '').startswith('drive-push:'))
-                    if n_src >= int(self.rc.get('drive_push_max', 2)) or n_all >= int(self.rc.get('drive_push_total_max', 4)):
+                    max_src = int(self.rc.get('drive_push_max', 1))
+                    max_all = int(self.rc.get('drive_push_total_max', 2))
+                    ext_used = 0
+                    if self.drive_gate is not None:
+                        try:
+                            allowed, gate_max, ext_used = self.drive_gate(self.clock())
+                            if not allowed:
+                                continue
+                            max_all = min(max_all, max(1, int(gate_max)))
+                        except Exception:
+                            ext_used = 0
+                    if n_src >= max_src or (n_all + ext_used) >= max_all:
                         continue
                     job['_route'], job['_route_kind'], job['_express'] = rk, 'drive-push', False
                     self.running[key] = job
@@ -1885,43 +1898,61 @@ class Relay:
                         return dict(ok=True, sha=expected, path=previous, route='drive-push', skipped=True,
                                     secs=self.clock() - t0, data_bytes=int(job.get('bytes') or 0))
 
+        tps = float(self.rc.get('drive_tpslimit', 4))
+        tps_burst = int(self.rc.get('drive_tpslimit_burst', 8))
+        tps_sfx = f' --tpslimit={tps:g} --tpslimit-burst={tps_burst}' if tps > 0 else ''
+
+        def _is_rate_err(e_txt):
+            low = str(e_txt or '').lower()
+            return any(p in low for p in ('userratelimitexceeded', 'ratelimitexceeded', 'quotaexceeded', 'rate limit exceeded')) or ('403' in low and 'rate' in low)
+
         def _pipe_push():
             if uses_tar_list:
                 s_script = f'set -o pipefail\ncd {q(sb)} || exit 3\n{tar_setup}trap {q(tar_clean)} EXIT\n{tar_c} | {enc}\n'
                 return self.runner.pipe(self.runner.argv(sa, 'bash -s'),
-                                        self.runner.argv('', f'{rcl_local} rcat {q(rem_arc)}'),
+                                        self.runner.argv('', f'{rcl_local} rcat {q(rem_arc)}{tps_sfx}'),
                                         0, self.timeout_s, src_input=s_script, env=ld_env)
             s_cmd = f'cd {q(sb)} && {tar_c} | {enc}'
             return self.runner.pipe(self.runner.argv(sa, s_cmd),
-                                    self.runner.argv('', f'{rcl_local} rcat {q(rem_arc)}'),
+                                    self.runner.argv('', f'{rcl_local} rcat {q(rem_arc)}{tps_sfx}'),
                                     0, self.timeout_s, env=ld_env)
 
         used_pipe = False
         if scfg and not scfg.get('local') and self._eph_push(src):
             if uses_tar_list:
-                up = f'set -o pipefail\ncd {q(sb)} || exit 3\n{tar_setup}trap {q(tar_clean)} EXIT\n{tar_c} | {enc} | {on_fn(scfg)} rcat {q(rem_arc)}\n'
+                up = f'set -o pipefail\ncd {q(sb)} || exit 3\n{tar_setup}trap {q(tar_clean)} EXIT\n{tar_c} | {enc} | {on_fn(scfg)} rcat {q(rem_arc)}{tps_sfx}\n'
                 rc, _, err = self.runner.run(self.runner.argv(sa, 'bash -s'), input=up, timeout=self.timeout_s)
             else:
-                up = f'set -o pipefail; cd {q(sb)} && {tar_c} | {enc} | {on_fn(scfg)} rcat {q(rem_arc)}'
+                up = f'set -o pipefail; cd {q(sb)} && {tar_c} | {enc} | {on_fn(scfg)} rcat {q(rem_arc)}{tps_sfx}'
                 rc, _, err = self.runner.run(self.runner.argv(sa, 'bash -c ' + q(up)), timeout=self.timeout_s)
             if rc and self._note_remote_drive_err(src, err):
                 used_pipe = True
                 rc, _, _, err = _pipe_push()
         elif scfg and scfg.get('local'):
-            up = f'set -o pipefail; cd {q(sb)} && {tar_setup}{tar_c} | {enc} | {rcl_local} rcat {q(rem_arc)}'
+            up = f'set -o pipefail; cd {q(sb)} && {tar_setup}{tar_c} | {enc} | {rcl_local} rcat {q(rem_arc)}{tps_sfx}'
             rc, _, err = self.runner.run(self.runner.argv('', 'bash -c ' + q(up)), timeout=self.timeout_s, env=ld_env)
         else:
             used_pipe = True
             rc, _, _, err = _pipe_push()
         if rc:
+            if _is_rate_err(err) and self.on_drive_rate_limit is not None:
+                try:
+                    self.on_drive_rate_limit(src, err[-240:], self.clock())
+                except Exception:
+                    pass
             if used_pipe:
                 self.runner.run(self.runner.argv('', f'{rcl_local} deletefile {q(rem_arc)}'), timeout=60, env=ld_env)
             return dict(ok=False, err=f'drive_push {src}->{arc_rel}: {err[-300:]}')
         meta_json = json.dumps(dict(job.get('meta') or {}, archive=arc_rel, sha256=expected),
                                ensure_ascii=False, indent=2) + '\n'
-        rc, _, err = self.runner.run(self.runner.argv('', f'{rcl_local} rcat {q(rem_mani)}'),
+        rc, _, err = self.runner.run(self.runner.argv('', f'{rcl_local} rcat {q(rem_mani)}{tps_sfx}'),
                                      input=meta_json, timeout=120, env=ld_env)
         if rc:
+            if _is_rate_err(err) and self.on_drive_rate_limit is not None:
+                try:
+                    self.on_drive_rate_limit(src, err[-240:], self.clock())
+                except Exception:
+                    pass
             return dict(ok=False, err=f'drive_push manifest {src}->{arc_rel}: {err[-300:]}')
         return dict(ok=True, sha=job.get('sha', ''), path=arc_rel, route='drive-push',
                     secs=self.clock() - t0, data_bytes=int(job.get('bytes') or 0))

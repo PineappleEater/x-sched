@@ -87,6 +87,23 @@ _CA_BLOB = re.compile(r'\.(pt|pth|ckpt|safetensors|bin|npy|npz|h5|parquet|tar|zs
 _DRIVE_SCRIPT_RE = re.compile(r'\brclone\b|gdrive[-_a-z0-9]*:|--rclone[-_]conf|rclone[^/\s]*\.conf|googleapis\.com/drive', re.I)
 # Portable env fallback expressions (${XK_STAGE_...:-/storage/...}) are not hardcoded host paths
 _ENV_FALLBACK_RE = re.compile(r'\$\{(?:XK_STAGE_[A-Za-z0-9_]+|XP_STAGE_[A-Za-z0-9_]+|XP_DATA|XP_WORK|XP_PY):-[^}]+\}')
+# 2026-12-07 (SF-20261206-2000-1528): Keep hard pin when script references host-local API credentials/secrets.
+_LOCAL_CRED_SCRIPT_RE = re.compile(
+    r'(?:\$HOME|\$\{HOME\}|~|/home/[^/\s]+)/[^\s"\']*(?:\.secrets/|credentials?|\.env\b)'
+    r'|(?:^|[\s"\'/=])\.secrets/'
+    r'|(?:^|[\s"\'/=])(?:openai|deepseek|deepseek-personal|anthropic|gemini)\.env\b',
+    re.I,
+)
+_CRED_FAIL_RE = re.compile(
+    r'\.secrets|secret|credential|api[_ -]?key|deepseek\.env|openai\.env|missing.*key|no such file.*\.env|key not found',
+    re.I,
+)
+
+
+def script_local_cred_refs(script):
+    """Return host-local credential/secret path snippets referenced in executable script lines."""
+    body = '\n'.join(x for x in (script or '').splitlines() if not x.lstrip().startswith('#'))
+    return [m.group(0).strip() for m in _LOCAL_CRED_SCRIPT_RE.finditer(body)]
 
 
 def script_unaliased_abs_paths(script, path_aliases=None):
@@ -335,7 +352,12 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
         self.load_samples(time.time())    # 11-19：重启后接上吞吐 k→k+1 样本、同族 vram/sm/ram（含 :packK）、卡 util
         self.q, self.dirty, self.seq = queue.Queue(), True, int(time.time() * 1000)
         self.last_loop_ts = time.time()
+        self._drive_leases = {}
+        self._drive_backoff = {'until': 0.0, 'level': 0, 'last_hit': 0.0, 'hits': 0, 'reason': '', 'by': ''}
         self.portable_init(p)
+        if hasattr(self, 'relay') and self.relay is not None:
+            self.relay.drive_gate = self._relay_drive_gate
+            self.relay.on_drive_rate_limit = self._relay_drive_rate_limit
         self.policy_path = p(cfg['policy_path']) if cfg.get('policy_path') else None
         self.policy = json.load(open(self.policy_path)) if self.policy_path and os.path.exists(self.policy_path) else {}
         agent_path = p(cfg.get('agent_path', os.path.join(os.path.dirname(os.path.abspath(__file__)), 'agent.py')))
@@ -912,8 +934,16 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
             return
         reason = str(h.get('pin_reason') or '').strip()
         toks = set(PIN.parse(reason))
-        hard_keep = {'shared_fs_pool', 'checkpoint_resume', 'vllm_whole_card', 'huge_data'} if no_priv else {'shared_fs_pool', 'sealed_data', 'checkpoint_resume', 'vllm_whole_card', 'huge_data'}
+        hard_keep = (
+            {'host_credentials', 'shared_fs_pool', 'checkpoint_resume', 'vllm_whole_card', 'huge_data'}
+            if no_priv
+            else {'host_credentials', 'shared_fs_pool', 'sealed_data', 'checkpoint_resume', 'vllm_whole_card', 'huge_data'}
+        )
         if not toks or (toks & hard_keep) or (t.hdr or {}).get('target_hosts'):
+            return
+        cred_refs = script_local_cred_refs(t.script)
+        if cred_refs:
+            t.hdr['pin_kept_why'] = f'脚本引用本机凭据/密钥路径 {cred_refs[0]}（保留硬钉，不因 no_privacy_rules 软化）'
             return
         # Never soften pool pins when executable script lines hardcode unaliased shared-FS/host paths
         unaliased_abs = script_unaliased_abs_paths(t.script, (t.hdr or {}).get('path_aliases'))
@@ -2462,6 +2492,22 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
                     except Exception:  # noqa: BLE001
                         traceback.print_exc()
                     return
+            ps_info = (t.hdr or {}).get('pin_softened')
+            if (a.state == 'failed' and t.pools is None and isinstance(ps_info, dict)
+                    and ps_info.get('orig') and self.pool_of.get(a.host) not in ps_info['orig']
+                    and (_CRED_FAIL_RE.search(a.reason or '')
+                         or (quick and (is_api or 'sealed_data' in (ps_info.get('tokens') or []))))):
+                orig_pools = list(ps_info['orig'])
+                t.pools = orig_pools
+                t.hdr['pin_restored'] = dict(orig=orig_pools, failed_host=a.host,
+                                             reason=(a.reason or '')[:160], ts=round(now))
+                t.hdr.pop('pin_softened', None)
+                self.log('PIN_SOFTEN_RESTORED', task=t.id, orig=orig_pools,
+                         failed_host=a.host, reason=(a.reason or '')[:160])
+                t.state = 'pending'
+                self.db.put_task(t)
+                self.dirty = True
+                return
             if quick:
                 if self.exclude_host(t, a.host, 'quick fail ' + a.reason, now, fail_if_none=False):
                     t.state = 'pending'
@@ -3430,7 +3476,8 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
                             reserved_for=solver.LAST_STARVE.get(s.id))
                  for s in self.slots.values()}
         self.view = dict(ts=now, solve_ms=round(solve_ms, 3), decisions=n_dec, tasks=tasks, attempts=atts, hosts=hosts,
-                         slots=slots, staging=[list(k) for k in self.staging], relay=self.relay_view(), agent_sha=self.agent_sha, policy_revision=self.policy.get('revision'),
+                         slots=slots, staging=[list(k) for k in self.staging], relay=self.relay_view(),
+                         drive_leases=self.drive_lease_snapshot(now), agent_sha=self.agent_sha, policy_revision=self.policy.get('revision'),
                          replicas={k: sorted(v) for k, v in self.replicas.items()}, quotas=dict(self.cfg.get('quotas', {})),
                          throughput=[dict(family=f, tier=tr, by_n={str(n): r for n, r in sorted(st.items())}) for (f, tr), st in sorted(self.thru_stats(now).items())])
         try:
@@ -3438,6 +3485,134 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
         except Exception:  # noqa: BLE001 — 预计算错不能拖垮发布
             traceback.print_exc()
         self.goodput_publish(now, atts)
+
+    # ------------------------------------------------------------ Global cloud-storage write lease & backoff coordinator
+    def drive_write_max(self) -> int:
+        rc = self.cfg.get('relay') or {}
+        return max(1, int(self.cfg.get('drive_write_max', rc.get('drive_write_max', 2))))
+
+    def _prune_drive_leases(self, now: float) -> None:
+        dead = [lid for lid, row in self._drive_leases.items() if float(row.get('expires_ts') or 0) <= now]
+        for lid in dead:
+            self._drive_leases.pop(lid, None)
+        bo = self._drive_backoff
+        if bo['last_hit'] and (now - bo['last_hit']) > 3600:
+            bo['level'] = 0
+
+    def drive_lease_snapshot(self, now: float | None = None) -> dict:
+        now = time.time() if now is None else float(now)
+        self._prune_drive_leases(now)
+        bo = self._drive_backoff
+        rem = max(0.0, float(bo['until']) - now)
+        holders = [
+            dict(
+                id=lid,
+                holder=row['holder'],
+                line=row['line'],
+                host=row['host'],
+                what=row['what'],
+                since=round(row['since'], 1),
+                age_s=round(max(0.0, now - row['since']), 1),
+                ttl_s=round(max(0.0, row['expires_ts'] - now), 1),
+            )
+            for lid, row in sorted(self._drive_leases.items(), key=lambda kv: kv[1]['since'])
+        ]
+        return dict(
+            ok=True,
+            max_slots=self.drive_write_max(),
+            used=len(holders),
+            holders=holders,
+            backoff_until=round(float(bo['until']), 1) if rem > 0 else 0.0,
+            backoff_remaining_s=round(rem, 1),
+            backoff_reason=bo['reason'] if rem > 0 else '',
+            backoff_by=bo['by'] if rem > 0 else '',
+            backoff_hits=int(bo['hits']),
+        )
+
+    def _relay_drive_gate(self, now: float | None = None) -> tuple[bool, int, int]:
+        now = time.time() if now is None else float(now)
+        self._prune_drive_leases(now)
+        bo_until = float(self._drive_backoff['until'])
+        return (now >= bo_until, self.drive_write_max(), len(self._drive_leases))
+
+    def _relay_drive_rate_limit(self, src: str, err: str, now: float | None = None) -> dict:
+        now = time.time() if now is None else float(now)
+        return self.op_drive_lease({'action': 'backoff', 'by': f'relay:{src}', 'reason': str(err or '')[:180]}, now)
+
+    def op_drive_lease(self, data: dict, now: float) -> dict:
+        self._prune_drive_leases(now)
+        act = str((data or {}).get('action') or 'status').strip().lower()
+        bo = self._drive_backoff
+        if act == 'status':
+            return self.drive_lease_snapshot(now)
+        if act == 'backoff':
+            if bo['last_hit'] and (now - bo['last_hit']) > 3600:
+                bo['level'] = 0
+            bo['hits'] = int(bo['hits']) + 1
+            bo['last_hit'] = now
+            base_s = float(data.get('wait_s') or min(1800.0, 180.0 * (2 ** min(bo['level'], 6))))
+            bo['level'] = min(int(bo['level']) + 1, 6)
+            explicit_until = float(data.get('until_ts') or 0.0)
+            target_until = max(now + max(10.0, base_s), explicit_until)
+            bo['until'] = max(float(bo['until']), target_until)
+            bo['reason'] = str(data.get('reason') or '403 userRateLimitExceeded')[:200]
+            bo['by'] = str(data.get('by') or data.get('holder') or '-')[:80]
+            self.log('DRIVE_RATE_BACKOFF', by=bo['by'], wait_s=round(bo['until'] - now, 1), hits=bo['hits'], reason=bo['reason'])
+            self.dirty = True
+            return self.drive_lease_snapshot(now)
+        if act == 'release':
+            lid = str(data.get('lease_id') or data.get('id') or '').strip()
+            existed = self._drive_leases.pop(lid, None) is not None
+            if existed:
+                self.log('DRIVE_LEASE_RELEASED', lease_id=lid)
+                self.dirty = True
+            snap = self.drive_lease_snapshot(now)
+            snap['released'] = existed
+            return snap
+        if act == 'renew':
+            lid = str(data.get('lease_id') or data.get('id') or '').strip()
+            ttl_s = max(30.0, min(1800.0, float(data.get('ttl_s') or 300.0)))
+            row = self._drive_leases.get(lid)
+            if row is None:
+                snap = self.drive_lease_snapshot(now)
+                snap.update(ok=False, granted=False, reason='unknown_or_expired')
+                return snap
+            row['expires_ts'] = now + ttl_s
+            snap = self.drive_lease_snapshot(now)
+            snap.update(granted=True, lease_id=lid, expires_ts=round(row['expires_ts'], 1))
+            return snap
+        if act == 'acquire':
+            ttl_s = max(30.0, min(1800.0, float(data.get('ttl_s') or 300.0)))
+            lid = str(data.get('lease_id') or data.get('id') or '').strip() or f"dl-{int(now * 1000)}-{len(self._drive_leases)}"
+            if now < float(bo['until']) and not data.get('force'):
+                snap = self.drive_lease_snapshot(now)
+                snap.update(ok=False, granted=False, reason='rate_limit_backoff', wait_s=round(float(bo['until']) - now, 1))
+                return snap
+            if lid in self._drive_leases:
+                self._drive_leases[lid]['expires_ts'] = now + ttl_s
+                snap = self.drive_lease_snapshot(now)
+                snap.update(granted=True, lease_id=lid, expires_ts=round(self._drive_leases[lid]['expires_ts'], 1))
+                return snap
+            max_slots = self.drive_write_max()
+            if len(self._drive_leases) >= max_slots:
+                snap = self.drive_lease_snapshot(now)
+                snap.update(ok=False, granted=False, reason='slots_full', wait_s=15.0)
+                return snap
+            row = dict(
+                holder=str(data.get('holder') or 'unknown')[:80],
+                line=str(data.get('line') or 'other')[:40],
+                host=str(data.get('host') or 'unknown')[:64],
+                what=str(data.get('what') or '')[:160],
+                since=now,
+                expires_ts=now + ttl_s,
+            )
+            self._drive_leases[lid] = row
+            self.log('DRIVE_LEASE_ACQUIRED', lease_id=lid, holder=row['holder'], line=row['line'], host=row['host'], what=row['what'])
+            self.dirty = True
+            snap = self.drive_lease_snapshot(now)
+            snap.update(granted=True, lease_id=lid, expires_ts=round(row['expires_ts'], 1))
+            return snap
+        raise ValueError(f'unknown drive lease action: {act}')
 
     # ------------------------------------------------------------ goodput / MFU / advice 见 hub_metrics.py (HubMetricsMixin)
 

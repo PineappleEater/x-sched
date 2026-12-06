@@ -57,6 +57,10 @@ def make_handler(hub):
                         running_total=sum(running_by_host.values()),
                         running_by_host=running_by_host,
                     ))
+            if method == 'GET' and self.path.split('?', 1)[0].rstrip('/') == '/v1/drive/leases':
+                peer_ip = (self.client_address[0] if self.client_address else '')
+                if peer_ip in ('127.0.0.1', '::1'):
+                    return self.reply(200, hub.call(hub.drive_lease_snapshot, time.time()))
             n = int(self.headers.get('Content-Length') or 0)
             body = self.rfile.read(n) if n else b''
             who = hub.auth(method, self.path, body, self.headers)
@@ -120,6 +124,12 @@ def make_handler(hub):
                     return self.reply(200, {k: v for k, v in fe.items() if not want or k.startswith(want)})
                 if method == 'GET' and parts == ['v1', 'advice']:
                     return self.reply(200, hub.call(hub.advice))
+                if method == 'GET' and parts == ['v1', 'drive', 'leases']:
+                    return self.reply(200, hub.call(hub.drive_lease_snapshot, now))
+                if method == 'POST' and parts == ['v1', 'drive', 'lease']:
+                    if not data.get('host'):
+                        data['host'] = who
+                    return self.reply(200, hub.call(hub.op_drive_lease, data, now))
                 if method == 'GET' and parts[:2] == ['v1', 'task'] and len(parts) == 3:
                     if parts[2] not in hub.tasks:
                         return self.reply(404, dict(error='no such task: ' + parts[2]))

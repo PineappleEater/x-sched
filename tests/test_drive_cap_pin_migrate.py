@@ -192,6 +192,64 @@ class DriveCapPinMigrateTests(unittest.TestCase):
         self.assertIsNone(t3.pools, 'portable ${XK_STAGE_*:-...} fallback must still allow pin softening')
         self.assertIn('pin_softened', t3.hdr)
 
+    def test_host_credentials_pin_and_secret_script_never_soften_under_no_privacy_rules(self):
+        """SF-20261206-2000-1528: host_credentials enum + local secret refs stay hard-pinned; softened API/sealed job restores pin on first off-pool failure."""
+        self.hub.cfg['no_privacy_rules'] = True
+        self.hub.policy = {'no_privacy_rules': True, 'colab': {'enabled': True}}
+        add_host(self.hub, 'node-1', 'pool:shared', self.now, cards={'0': 80.0})
+        add_host(self.hub, 'other-1', 'pool:other', self.now, cards={'0': 80.0})
+
+        hc_script = (
+            '#!/usr/bin/env bash\n'
+            '# line=line-a\n# kind=api\n# gpu_gib=0\n# pools=pool:shared\n'
+            '# pin_reason=host_credentials: API secrets only on orchestrator\n'
+            'python3 run_api.py\n'
+        )
+        r1 = self.hub.op_submit([{'name': 'api-hc', 'script': hc_script}], self.now)
+        self.assertEqual(r1['accepted'], ['api-hc'])
+        t1 = self.hub.tasks['api-hc']
+        self.assertEqual(t1.pools, ['pool:shared'])
+        self.assertNotIn('pin_softened', t1.hdr)
+
+        sec_script = (
+            '#!/usr/bin/env bash\n'
+            '# line=line-a\n# kind=api\n# gpu_gib=0\n# pools=pool:shared\n'
+            '# pin_reason=sealed_data: local deepseek env\n'
+            'source "$HOME/orch/.secrets/deepseek.env"\n'
+            'python3 run_api.py\n'
+        )
+        r2 = self.hub.op_submit([{'name': 'api-sec-ref', 'script': sec_script}], self.now)
+        self.assertEqual(r2['accepted'], ['api-sec-ref'])
+        t2 = self.hub.tasks['api-sec-ref']
+        self.assertEqual(t2.pools, ['pool:shared'])
+        self.assertNotIn('pin_softened', t2.hdr)
+        self.assertIn('本机凭据', t2.hdr.get('pin_kept_why', ''))
+
+        soft_script = (
+            '#!/usr/bin/env bash\n'
+            '# line=line-a\n# kind=api\n# gpu_gib=0\n# max_retries=3\n# pools=pool:shared\n'
+            '# pin_reason=sealed_data: credentials loaded inside python helper\n'
+            'python3 launch_wrapper.py\n'
+        )
+        r3 = self.hub.op_submit([{'name': 'api-soft-restore', 'script': soft_script}], self.now)
+        self.assertEqual(r3['accepted'], ['api-soft-restore'])
+        t3 = self.hub.tasks['api-soft-restore']
+        self.assertIsNone(t3.pools)
+        self.assertIn('pin_softened', t3.hdr)
+
+        att = H.Attempt(
+            id='api-soft-restore~1', task='api-soft-restore', host='other-1', slot='other-1/cpu',
+            state='running', dispatched_ts=self.now, started_ts=self.now + 1,
+        )
+        self.hub.attempts[att.id] = att
+        t3.state = 'running'
+        self.hub.end_attempt(att, 1, self.now + 12, 'exit=1: FileNotFoundError deepseek.env')
+        self.assertEqual(t3.pools, ['pool:shared'])
+        self.assertEqual(t3.state, 'pending')
+        self.assertNotIn('pin_softened', t3.hdr)
+        self.assertEqual(t3.hdr['pin_restored']['orig'], ['pool:shared'])
+        self.assertEqual(t3.hdr['pin_restored']['failed_host'], 'other-1')
+
     # ------------------------------------------------------------------ Fix 3: host-level migrate
     def test_migrate_machine_level_target_cpu_and_gpu_without_cache_collision(self):
         # Multi-host pool:shared with 3 nodes: node-2 is completely idle/huge, node-1 is slightly busier
