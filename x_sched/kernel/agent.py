@@ -1521,6 +1521,9 @@ class Agent:
         except ValueError:
             return None
 
+    _TRANSIENT_D_WCHANS = frozenset(('folio_wait_bit_common', 'wait_on_page_bit_common', 'wait_on_page_bit', 'io_schedule', 'blk_mq_get_tag'))
+    _NON_JOB_DAEMON_COMMS = frozenset(('hermes', 'node', 'sshd', 'tailscaled', 'dockerd', 'containerd', 'rclone', 'code', 'cursor', 'syncthing'))
+
     def scan_d_zombies(self, job_by_pgid=None, proc='/proc', uid=None, agent_pid=None):
         """12-02（SF-0143-6218 / SF-0920-e6ec）：锁外非阻塞扫描本人账号下的两类 >24h 异常残留进程：
         1) D 态僵尸（kind='d_state'）：只读 /proc/uptime、stat、wchan，绝不碰 D 态进程的 cmdline/environ/cwd（防挂死 NFS mmap_lock）；
@@ -1750,6 +1753,13 @@ class Agent:
         if hist is None:
             hist = self._proc_cpu_hist = {}
         next_hist = {}
+        d_min_samples = max(1, int(cfg.get('d_zombie_min_samples', 3)))
+        d_min_span_s = float(cfg.get('d_zombie_min_span_s', 60.0))
+        d_daemon_min_span_s = float(cfg.get('d_zombie_daemon_min_span_s', 1800.0))
+        d_hist = getattr(self, '_d_state_hist', None)
+        if d_hist is None:
+            d_hist = self._d_state_hist = {}
+        next_d_hist = {}
         found = []
 
         for pid in sorted(own_procs):
@@ -1794,9 +1804,23 @@ class Agent:
                 wchan = read_wchan(pid)
                 if wchan.startswith('_ZN'):
                     continue
+                prev_d = d_hist.get(pid)
+                if prev_d is not None and prev_d[0] == inf['start_ticks']:
+                    first_d, streak = prev_d[1], prev_d[3] + 1
+                else:
+                    first_d, streak = uptime_s, 1
+                d_span = max(0.0, uptime_s - first_d)
+                next_d_hist[pid] = (inf['start_ticks'], first_d, uptime_s, streak)
                 jname, jline = job_of(pid)
+                is_slow_daemon = (not jname) and (
+                    comm.lower() in self._NON_JOB_DAEMON_COMMS or wchan in self._TRANSIENT_D_WCHANS
+                )
+                req_span = max(d_min_span_s, d_daemon_min_span_s) if is_slow_daemon else d_min_span_s
+                if streak < d_min_samples or d_span < req_span:
+                    continue
                 found.append(dict(pid=pid, comm=comm, kind='d_state', state='D',
-                                  age_s=round(age_s), wchan=wchan, job=jname, line=jline))
+                                  age_s=round(age_s), d_duration_s=round(d_span), d_samples=streak,
+                                  wchan=wchan, job=jname, line=jline))
             elif is_py and sustained_hot:
                 if my_uid == 0 and not in_our_container_scope(pid, allow_env=True):
                     continue
@@ -1812,6 +1836,7 @@ class Agent:
                                   wchan=wchan, cmd=cmd_snip, job='', line='scheduler'))
 
         self._proc_cpu_hist = next_hist
+        self._d_state_hist = next_d_hist
         found.sort(key=lambda x: (-int(x.get('age_s') or 0), int(x.get('pid') or 0)))
         return found[:20]
 
@@ -2645,19 +2670,83 @@ class Agent:
             is_quota = True
         elif 0 < cap < 0.95 * card_total and (free_gib >= 1.0 or (0 < used_gib < 0.90 * card_total)):
             is_quota = True
-        if is_quota:
+        is_weights_cap = bool(re.search(r'No available memory for the cache blocks|larger than the available KV cache memory', ln or '', re.I))
+        w_sfx = ',weights_exceed_cap' if is_weights_cap else ''
+        if is_quota or (is_weights_cap and cap > 0 and (card_total <= 0 or cap < 0.95 * card_total)):
             lim = allowed_gib or cap
             if used_gib > 0 and lim > 0:
-                return f'OOM_QUOTA({used_gib:.1f}G/{lim:g}G)'
+                return f'OOM_QUOTA({used_gib:.1f}G/{lim:g}G{w_sfx})'
             if lim > 0:
-                return f'OOM_QUOTA(cap={lim:g}G)'
-            return 'OOM_QUOTA'
+                return f'OOM_QUOTA(cap={lim:g}G{w_sfx})'
+            return f'OOM_QUOTA({w_sfx.lstrip(",")})' if w_sfx else 'OOM_QUOTA'
         phys = card_total or cap
         if used_gib > 0 and phys > 0:
-            return f'OOM_PHYSICAL({used_gib:.1f}G/{phys:g}G)'
+            return f'OOM_PHYSICAL({used_gib:.1f}G/{phys:g}G{w_sfx})'
         if phys > 0:
-            return f'OOM_PHYSICAL(phys={phys:g}G)'
-        return 'OOM_PHYSICAL'
+            return f'OOM_PHYSICAL(phys={phys:g}G{w_sfx})'
+        return f'OOM_PHYSICAL({w_sfx.lstrip(",")})' if w_sfx else 'OOM_PHYSICAL'
+
+    @staticmethod
+    def _signal_label(rc):
+        if not isinstance(rc, int) or rc <= 128 or rc > 192:
+            return ''
+        sig_num = rc - 128
+        try:
+            return f' ({signal.Signals(sig_num).name})'
+        except ValueError:
+            return f' (SIG{sig_num})'
+
+    def retain_failure_log(self, j, rc, reason=''):
+        """Persist a compact failure summary (rc, signal, last 50 log lines) on every non-zero exit."""
+        aid = str(j.get('attempt') or 'unknown')
+        name = str(j.get('name') or aid)
+        sig_s = self._signal_label(rc)
+        tail = ''
+        try:
+            tail = self.job_log_tail(j, nbytes=16384)
+        except Exception:  # noqa: BLE001
+            tail = ''
+        non_empty = [ln.rstrip() for ln in tail.splitlines() if ln.strip()]
+        last_50 = non_empty[-50:]
+        last_line = last_50[-1].strip() if last_50 else ''
+        tail_excerpt = '\n'.join(last_50[-12:])[-500:]
+        elapsed = round(max(0.0, time.time() - float(j.get('t0') or time.time())), 1)
+        src_log = ''
+        try:
+            src_log = self.path('logs', name + '.log')
+        except Exception:  # noqa: BLE001
+            src_log = ''
+        body = (
+            f"attempt: {aid}\n"
+            f"task: {name}\n"
+            f"host: {getattr(self, 'host', '')}\n"
+            f"rc: {rc}{sig_s}\n"
+            f"elapsed_s: {elapsed}\n"
+            f"reason: {reason}\n"
+            f"source_log: {src_log}\n"
+            f"--- last {len(last_50)} lines ---\n"
+            + '\n'.join(last_50) + '\n'
+        )
+        safe_aid = re.sub(r'[^A-Za-z0-9._~-]+', '_', aid)
+        saved_path = ''
+        targets = []
+        try:
+            targets.append(self.path('failed_logs', safe_aid + '.txt'))
+        except Exception:  # noqa: BLE001
+            pass
+        work = getattr(self, 'work', '') or ''
+        if work and os.path.isdir(work):
+            targets.append(os.path.join(work, '.xk_failed_logs', safe_aid + '.txt'))
+        for tp in targets:
+            try:
+                os.makedirs(os.path.dirname(tp), exist_ok=True)
+                with open(tp, 'w', encoding='utf-8') as fh:
+                    fh.write(body[:4096])
+                if not saved_path:
+                    saved_path = tp
+            except OSError:
+                continue
+        return saved_path, tail_excerpt, last_line, sig_s
 
     def finish(self, j, rc, reason=''):
         aid = j['attempt']
@@ -2682,6 +2771,20 @@ class Agent:
         elif rc == 75 and self.cfg.get('exec_wrapper'):
             # 远端执行主机（Colab）约定：75 = 远端会话不可用（VM 死了/连不上），不是作业失败：报 lost，不扣重试、不排除该主机（11-19）
             rc, reason = None, 'lost: remote session unavailable'
+        if rc not in (0, None):
+            saved_log, tail_ex, last_ln, sig_s = self.retain_failure_log(j, rc, reason)
+            if isinstance(rcpt, dict):
+                if saved_log:
+                    rcpt['fail_log'] = saved_log
+                if tail_ex:
+                    rcpt['stderr_tail'] = tail_ex
+            if not reason:
+                if last_ln:
+                    reason = f'rc={rc}{sig_s}: {last_ln[:140]}'
+                elif saved_log:
+                    reason = f'rc={rc}{sig_s} [log: {saved_log}]'
+                elif sig_s:
+                    reason = f'rc={rc}{sig_s}'
         self.emit('exit', attempt=aid, rc=rc, reason=reason, receipt=rcpt, **({'oom': j['oom']} if j.get('oom') else {}))
         self.reap_strays({aid})
         self.jobs.pop(aid, None)

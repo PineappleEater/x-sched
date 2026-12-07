@@ -366,7 +366,7 @@ class SF0920RelayTimeoutAndZombieTests(unittest.TestCase):
                 return st
 
             ag2 = A.Agent.__new__(A.Agent)
-            ag2.cfg = {"d_zombie_min_age_s": 86400.0}
+            ag2.cfg = {"d_zombie_min_age_s": 86400.0, "d_zombie_min_samples": 1, "d_zombie_min_span_s": 0.0}
             with mock.patch("agent.os.stat", side_effect=_fake_stat):
                 zs_uid0 = ag2.scan_d_zombies({300: ("sm-job", "sm")}, proc=td, uid=0, agent_pid=50)
             self.assertEqual(sorted(z["pid"] for z in zs_uid0), [302, 303])

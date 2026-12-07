@@ -363,7 +363,9 @@ def push_file_resumable(local_path: str, dst_host: str, remote_path: str, **kwar
 def rclone_cmd_prefix(cfg: dict) -> str:
     """Build a shell-escaped rclone command prefix (env + binary + --config) from a drive config dict."""
     q = shlex.quote
-    envs = "".join(f"{k}={q(v)} " for k, v in (cfg.get("env") or {}).items())
+    env = dict(cfg.get("env") or {})
+    env.setdefault("GOMAXPROCS", "4")
+    envs = "".join(f"{k}={q(v)} " for k, v in env.items())
     return f"{envs}{q(cfg.get('rclone', 'rclone'))} --config {q(cfg['conf'])}"
 
 

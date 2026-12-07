@@ -941,9 +941,46 @@ class Relay:
 
     _REMOTE_DRIVE_BAD_RE = re.compile(
         r'198\.18\.|proxyconnect|Connection refused|Connection closed by|Connection reset by|'
-        r'TLS handshake|dial tcp 127\.0\.0\.1:|oauth2|token expired|invalid_grant',
+        r'TLS handshake|dial tcp 127\.0\.0\.1:|oauth2|token expired|invalid_grant|'
+        r'fatal error:|SIGSEGV|SIGABRT|runtime:\s+failed|\brdx\s+0x|\brsp\s+0x|'
+        r'automated queries|429\s+too\s+many|http\s+error\s+429|too\s+many\s+requests|unusual\s+traffic',
         re.I,
     )
+    _GO_CRASH_RE = re.compile(
+        r'fatal error:|panic:|SIGSEGV|SIGABRT|runtime:\s+(?:failed|out of memory|throw)|'
+        r'^\s*(?:r(?:ax|bx|cx|dx|di|si|bp|sp|8|9|1[0-5])|rip|eflags)\s+0x[0-9a-f]+',
+        re.I | re.M,
+    )
+    _REG_LINE_RE = re.compile(
+        r'^\s*(?:(?:r(?:ax|bx|cx|dx|di|si|bp|sp|8|9|1[0-5])|rip|eflags|cs|fs|gs)\s+0x[0-9a-f]+|0x[0-9a-f]{6,})\s*$',
+        re.I,
+    )
+    _EGRESS_429_RE = re.compile(
+        r'automated\s+queries|we.?re\s+sorry.*automated|unusual\s+traffic|'
+        r'(?:429|too\s+many\s+requests).*(?:sorry|automated|google|captcha|abuse)|'
+        r'http\s+error\s+429|429\s+too\s+many\s+requests',
+        re.I | re.S,
+    )
+
+    @classmethod
+    def summarize_rclone_err(cls, err, max_len=240):
+        """Convert raw Go/rclone register dumps into a readable node_fault headline instead of hex registers."""
+        txt = str(err or '').strip()
+        if not txt:
+            return ''
+        if cls._GO_CRASH_RE.search(txt):
+            lines = [ln.strip() for ln in txt.splitlines() if ln.strip()]
+            head = [ln for ln in lines if re.search(r'fatal error:|panic:|SIGSEGV|SIGABRT|runtime:|cannot allocate|cannot create|killed', ln, re.I)]
+            if not head:
+                head = [ln for ln in lines if not cls._REG_LINE_RE.match(ln)]
+            summary = ' | '.join(head[:2]) if head else 'Go runtime crash (register dump stripped)'
+            return f'rclone_crash(node_fault): {summary}'[:max_len]
+        return txt[-max_len:]
+
+    @classmethod
+    def is_egress_429_err(cls, err):
+        """Return True for Google anti-abuse HTTP 429 ('Sorry... automated queries') tied to a proxy egress IP."""
+        return bool(cls._EGRESS_429_RE.search(str(err or '')))
 
     def _remote_drive_healthy(self, pool):
         bad = getattr(self, '_bad_remote_drive', None) or {}
@@ -1664,9 +1701,54 @@ class Relay:
                 return dict(ok=True, sha=post['sha'], bytes=n, secs=secs, data_bytes=post.get('bytes', 0), base=db, codec=cz,
                             resealed=dict(old=exp, bytes=int(now_src.get('bytes') or post.get('bytes') or 0)))
         if exp and post['sha'] != exp:
-            kept = f'（add-only：DST 已有且内容不同的文件被保留）' if add_only else ''
+            extra = ''
+            if add_only and rels:
+                extra = self._conflict_detail(src, sb, dst, db, rels)
+            kept = (f'（add-only：DST 已有且内容不同的文件被保留{extra}）') if add_only else ''
             return dict(ok=False, err=f'sha256 mismatch on {dst}: {post["sha"][:12]} != {exp[:12]}{kept}', bytes=n, secs=secs)
         return dict(ok=True, sha=post['sha'], bytes=n, secs=secs, data_bytes=post.get('bytes', 0), base=db, codec=cz)
+
+    def _file_stats_at(self, pool, base, rels):
+        """Best-effort per-file sha256 + mtime lookup for dst_conflict diagnostics (never raises)."""
+        alias = (self.pools.get(pool) or {}).get('ssh')
+        if not alias or not base or not rels:
+            return {}
+        script = (
+            "python3 -c 'import hashlib,json,os,sys\n"
+            "base=sys.argv[1]; out={}\n"
+            "for r in sys.argv[2:]:\n"
+            " p=os.path.join(base,r)\n"
+            " if os.path.isfile(p):\n"
+            "  st=os.stat(p); h=hashlib.sha256()\n"
+            "  with open(p,\"rb\") as f:\n"
+            "   for b in iter(lambda: f.read(65536), b\"\"): h.update(b)\n"
+            "  out[r]=[h.hexdigest()[:12], int(st.st_mtime), int(st.st_size)]\n"
+            "print(json.dumps(out))' "
+            + shlex.quote(base) + ' ' + ' '.join(shlex.quote(r) for r in list(rels)[:16])
+        )
+        try:
+            rc, out, _ = self.runner.run(self.runner.argv(alias, script), timeout=30)
+            if rc == 0 and out:
+                doc = json.loads(out.strip().splitlines()[-1])
+                return doc if isinstance(doc, dict) else {}
+        except Exception:
+            pass
+        return {}
+
+    def _conflict_detail(self, src, sb, dst, db, rels, max_items=4):
+        s_map = self._file_stats_at(src, sb, rels)
+        d_map = self._file_stats_at(dst, db, rels)
+        if not s_map or not d_map:
+            return ''
+        diffs = []
+        fmt = lambda ts: time.strftime('%m-%d %H:%M', time.localtime(ts)) if ts else '?'
+        for r in rels:
+            sv, dv = s_map.get(r), d_map.get(r)
+            if sv and dv and sv[0] != dv[0]:
+                diffs.append(f'{r} [src={fmt(sv[1])}({sv[0]}) vs dst={fmt(dv[1])}({dv[0]}) @ {os.path.join(db, r)}]')
+                if len(diffs) >= max_items:
+                    break
+        return ('；冲突：' + ', '.join(diffs)) if diffs else ''
 
     def _measure_at(self, pool, base, rels):
         alias = (self.pools.get(pool) or {}).get('ssh')
@@ -1802,7 +1884,7 @@ class Relay:
                     cmd = f'set -o pipefail; mkdir -p {q(base_dir)} && {rcl} cat {q(remote)} | {dec} tar -xf - -C {q(base_dir)}'
                     rc, out, err = self.runner.run(self.runner.argv(da, 'bash -c ' + q(cmd)), timeout=self.timeout_s)
                     if rc and not self._note_remote_drive_err(dst, err):
-                        return dict(ok=False, err=f'rclone work on {dst}: {err[-300:]}')
+                        return dict(ok=False, err=f'rclone work on {dst}: {self.summarize_rclone_err(err)}')
                 if rc:
                     env = self._local_drive_env()
                     d_cmd = f'set -o pipefail; mkdir -p {q(base_dir)} && {dec} tar -xf - -C {q(base_dir)}'
@@ -1829,7 +1911,7 @@ class Relay:
         if resumed is not None:
             rc, err = resumed
             if rc:
-                return dict(ok=False, err=f'resumable drive -> {dst}: {err[-300:]}')
+                return dict(ok=False, err=f'resumable drive -> {dst}: {self.summarize_rclone_err(err)}')
         else:
             rc, err = 1, ''
             if on:
@@ -1840,7 +1922,8 @@ class Relay:
                        f' && ( {fin} ) || {{ r=$?; rm -rf {q(tmp)}; exit $r; }}')
                 rc, out, err = self.runner.run(self.runner.argv(da, 'bash -c ' + q(cmd)), timeout=self.timeout_s)
                 if rc and not (packed and self._note_remote_drive_err(dst, err)):
-                    return dict(ok=False, err=f'rclone on {dst}: {err[-300:]}')
+                    self._note_remote_drive_err(dst, err)
+                    return dict(ok=False, err=f'rclone on {dst}: {self.summarize_rclone_err(err)}')
             if rc:
                 if not packed:
                     return dict(ok=False, err=f'Drive 目录副本经 hub-host 中转需先落盘；{dst} 没配 rclone，改登记打包副本（.tar.zst）')
@@ -1935,14 +2018,22 @@ class Relay:
             used_pipe = True
             rc, _, _, err = _pipe_push()
         if rc:
-            if _is_rate_err(err) and self.on_drive_rate_limit is not None:
-                try:
-                    self.on_drive_rate_limit(src, err[-240:], self.clock())
-                except Exception:
-                    pass
+            if self.on_drive_rate_limit is not None:
+                if self.is_egress_429_err(err):
+                    try:
+                        self.on_drive_rate_limit(src, self.summarize_rclone_err(err, 220), self.clock(), scope='host')
+                    except TypeError:
+                        self.on_drive_rate_limit(src, self.summarize_rclone_err(err, 220), self.clock())
+                    except Exception:
+                        pass
+                elif _is_rate_err(err):
+                    try:
+                        self.on_drive_rate_limit(src, self.summarize_rclone_err(err, 220), self.clock())
+                    except Exception:
+                        pass
             if used_pipe:
                 self.runner.run(self.runner.argv('', f'{rcl_local} deletefile {q(rem_arc)}'), timeout=60, env=ld_env)
-            return dict(ok=False, err=f'drive_push {src}->{arc_rel}: {err[-300:]}')
+            return dict(ok=False, err=f'drive_push {src}->{arc_rel}: {self.summarize_rclone_err(err)}')
         meta_json = json.dumps(dict(job.get('meta') or {}, archive=arc_rel, sha256=expected),
                                ensure_ascii=False, indent=2) + '\n'
         rc, _, err = self.runner.run(self.runner.argv('', f'{rcl_local} rcat {q(rem_mani)}{tps_sfx}'),

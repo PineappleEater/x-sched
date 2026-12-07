@@ -582,6 +582,7 @@ class PortableHub:
                 self.fail_output_verification(t, now, pool, 'missing first attempt start time')
                 return
             t.hdr['sync']['strict_after'] = started_ts
+            t.hdr['sync']['verify_since'] = round(now)
         self.db.put_task(t)
         kw = dict(strict_after=started_ts) if gated else (dict(min_mtime=min_mtime) if min_mtime else {})
         self.request_measure('work:' + t.id, pool, outs, kind='work', task=t.id, now=now, **kw)
@@ -610,7 +611,14 @@ class PortableHub:
         self.finish_task(t, 'outputs_missing', now)
         self.log('outputs_missing', task=t.id, line=t.line, pool=pool, reason=reason, detail=detail)
         base = re.sub(r'-r\d+$', '', t.id)
-        hint = f'（核对旧基名 {base}）' if base != t.id and any(base in p for p in self.task_outputs(t)) else ''
+        hint = (
+            f'（核对旧基名 {base}）'
+            if base != t.id and any(
+                t.id not in p and re.search(r'(?:^|/)' + re.escape(base) + r'(?:/|$)', p)
+                for p in self.task_outputs(t)
+            )
+            else ''
+        )
         self.alert_line(t.line, f'【产出核验失败 · {t.id}】{detail}{hint}。'
                         f'补齐后执行 xctl portable sync {t.id}，或执行 xctl retry {t.id} 重跑。',
                         where=pool or '', dedup=f'outputs_missing:{t.id}')
@@ -828,7 +836,7 @@ class PortableHub:
                                self.cfg.get('control_host', 'hub'))
                     if t is not None and job.get('purpose') == 'sync':
                         if t.state == 'verifying_outputs':
-                            self.fail_output_verification(t, now, dst, f'{ek}: {act}')
+                            self.fail_output_verification(t, now, dst, f'{ek}: {err_s[:220]}；{act}')
                         else:
                             t.hdr['sync'] = dict(state='sync_failed', deterministic=True, err_kind=ek, action=act,
                                                  pool=dst, src=job.get('src'), err=err_s[:200], n=1, ts=round(now))
@@ -948,10 +956,14 @@ class PortableHub:
             self.db.put_task(t)
             self.log('sync_too_big', task=t.id, bytes=art.bytes, pool=pool)
             return
-        strict_after = (t.hdr.get('sync') or {}).get('strict_after') if gated else None
+        prev_sync = t.hdr.get('sync') or {}
+        strict_after = prev_sync.get('strict_after') if gated else None
+        verify_since = prev_sync.get('verify_since') if gated else None
         t.hdr['sync'] = dict(state='syncing', pool=home, src=pool, sha=art.sha256, ts=round(now))
         if strict_after:
             t.hdr['sync']['strict_after'] = strict_after
+        if verify_since:
+            t.hdr['sync']['verify_since'] = verify_since
         self.db.put_task(t)
         self.relay_copy(art.id, pool, home, now, purpose='sync', task=t.id)
 
@@ -1010,8 +1022,24 @@ class PortableHub:
                 self.sync_recover(now)
             except Exception:  # noqa: BLE001 — 补排出错不能拖垮派发
                 import traceback; traceback.print_exc()
+        v_tmo = float(self.relay.rc.get('verify_timeout_s', 1200.0)) if getattr(self, 'relay', None) else 1200.0
         for t in self.tasks.values():
             s = (t.hdr or {}).get('sync') or {}
+            if t.state == 'verifying_outputs' and v_tmo > 0:
+                since = float(s.get('verify_since') or s.get('ts') or 0)
+                if since > 0 and now - since >= v_tmo:
+                    aid = 'work:' + t.id
+                    in_flight = (
+                        self.relay.busy(('copy', aid, s.get('pool')))
+                        or self._measure_in_flight(aid, s.get('pool'))
+                        or self._measure_in_flight('verify-work:' + t.id, s.get('pool'))
+                    ) if getattr(self, 'relay', None) else False
+                    if not in_flight or (now - since >= v_tmo * 2):
+                        self.fail_output_verification(
+                            t, now, s.get('pool') or self.task_home(t),
+                            f"verifying_outputs timed out after {int(now - since)}s (last_state={s.get('state')}, err={str(s.get('err') or '')[:160]})",
+                        )
+                        continue
             if s.get('state') == 'sync_failed':
                 if s.get('deterministic') or err_kind(s.get('err') or '') in DETERMINISTIC_ERRS:
                     if not s.get('deterministic'):

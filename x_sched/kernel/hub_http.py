@@ -191,6 +191,14 @@ def why(hub, name, unpin=False):
         out['target_hosts'] = list(ht.hdr['target_hosts'])
     if ht is not None and ht.hdr.get('pin_kept_why'):
         out['pin_kept_why'] = ht.hdr['pin_kept_why']
+    if ht is not None and ht.artifacts_in:
+        apools = {
+            a: dict(sorted((hub.replicas.get(a) or {}).items()))
+            for a in ht.artifacts_in
+            if not str(a).startswith(('code:', 'env:', 'work:', 'work-static:'))
+        }
+        if apools:
+            out['artifact_pools'] = apools
     if ht is not None:
         v_src = []
         if ht.hdr.get('gpu_oom_sibling_from'):

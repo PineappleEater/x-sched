@@ -132,6 +132,12 @@ class KernelRetroClosureTests(unittest.TestCase):
                 fh.write("rpc_wait_bit_killable\n")
             ag = A.Agent.__new__(A.Agent)
             ag.cfg = {"d_zombie_min_age_s": 86400.0}
+            self.assertEqual(ag.scan_d_zombies({}, proc=td), [])
+            with open(os.path.join(td, "uptime"), "w", encoding="utf-8") as fh:
+                fh.write(f"{uptime_s + 30.0} 0.0\n")
+            self.assertEqual(ag.scan_d_zombies({}, proc=td), [])
+            with open(os.path.join(td, "uptime"), "w", encoding="utf-8") as fh:
+                fh.write(f"{uptime_s + 65.0} 0.0\n")
             zs = ag.scan_d_zombies({}, proc=td)
             self.assertEqual(len(zs), 1)
             self.assertEqual(zs[0]["pid"], 12345)

@@ -355,6 +355,7 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
         self._drive_leases = {}
         self.dispatch_hold = {}           # task -> {host, pool, slot, missing, detail, ts}：apply() 阻断派发原因（why 用）
         self._drive_backoff = {'until': 0.0, 'level': 0, 'last_hit': 0.0, 'hits': 0, 'reason': '', 'by': ''}
+        self._drive_host_backoff = {}     # host -> {until, level, last_hit, hits, reason, by}（per-host 429 egress backoff）
         self.portable_init(p)
         if hasattr(self, 'relay') and self.relay is not None:
             self.relay.drive_gate = self._relay_drive_gate
@@ -3536,6 +3537,12 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
         bo = self._drive_backoff
         if bo['last_hit'] and (now - bo['last_hit']) > 3600:
             bo['level'] = 0
+        hbo = getattr(self, '_drive_host_backoff', None)
+        if isinstance(hbo, dict):
+            for hk in list(hbo):
+                row = hbo[hk]
+                if float(row.get('until') or 0) <= now and row.get('last_hit') and (now - float(row['last_hit'])) > 3600:
+                    hbo.pop(hk, None)
 
     def drive_lease_snapshot(self, now: float | None = None) -> dict:
         now = time.time() if now is None else float(now)
@@ -3555,6 +3562,17 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
             )
             for lid, row in sorted(self._drive_leases.items(), key=lambda kv: kv[1]['since'])
         ]
+        hbo_view = {}
+        for hk, row in sorted((getattr(self, '_drive_host_backoff', None) or {}).items()):
+            hrem = max(0.0, float(row.get('until') or 0) - now)
+            if hrem > 0:
+                hbo_view[hk] = dict(
+                    until=round(float(row['until']), 1),
+                    remaining_s=round(hrem, 1),
+                    reason=row.get('reason') or '',
+                    by=row.get('by') or '',
+                    hits=int(row.get('hits') or 0),
+                )
         return dict(
             ok=True,
             max_slots=self.drive_write_max(),
@@ -3565,6 +3583,7 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
             backoff_reason=bo['reason'] if rem > 0 else '',
             backoff_by=bo['by'] if rem > 0 else '',
             backoff_hits=int(bo['hits']),
+            host_backoffs=hbo_view,
         )
 
     def _relay_drive_gate(self, now: float | None = None) -> tuple[bool, int, int]:
@@ -3573,9 +3592,13 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
         bo_until = float(self._drive_backoff['until'])
         return (now >= bo_until, self.drive_write_max(), len(self._drive_leases))
 
-    def _relay_drive_rate_limit(self, src: str, err: str, now: float | None = None) -> dict:
+    def _relay_drive_rate_limit(self, src: str, err: str, now: float | None = None, scope: str = 'global') -> dict:
         now = time.time() if now is None else float(now)
-        return self.op_drive_lease({'action': 'backoff', 'by': f'relay:{src}', 'reason': str(err or '')[:180]}, now)
+        payload = {'action': 'backoff', 'by': f'relay:{src}', 'reason': str(err or '')[:180], 'scope': scope}
+        if scope == 'host':
+            host_alias = ((self.cfg.get('pools') or {}).get(src) or {}).get('ssh') or str(src).removeprefix('pool:')
+            payload['host'] = host_alias
+        return self.op_drive_lease(payload, now)
 
     def op_drive_lease(self, data: dict, now: float) -> dict:
         self._prune_drive_leases(now)
@@ -3584,6 +3607,25 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
         if act == 'status':
             return self.drive_lease_snapshot(now)
         if act == 'backoff':
+            scope = str(data.get('scope') or 'global').strip().lower()
+            if scope == 'host':
+                host = str(data.get('host') or data.get('by') or 'unknown').strip()[:64]
+                hbo = self.__dict__.setdefault('_drive_host_backoff', {})
+                row = hbo.setdefault(host, {'until': 0.0, 'level': 0, 'last_hit': 0.0, 'hits': 0, 'reason': '', 'by': ''})
+                if row['last_hit'] and (now - row['last_hit']) > 3600:
+                    row['level'] = 0
+                row['hits'] = int(row['hits']) + 1
+                row['last_hit'] = now
+                base_s = float(data.get('wait_s') or min(3600.0, 600.0 * (2 ** min(row['level'], 4))))
+                row['level'] = min(int(row['level']) + 1, 4)
+                explicit_until = float(data.get('until_ts') or 0.0)
+                target_until = max(now + max(10.0, base_s), explicit_until)
+                row['until'] = max(float(row['until']), target_until)
+                row['reason'] = str(data.get('reason') or '429 automated queries (proxy egress)')[:200]
+                row['by'] = str(data.get('by') or data.get('holder') or host)[:80]
+                self.log('DRIVE_EGRESS_BACKOFF', host=host, by=row['by'], wait_s=round(row['until'] - now, 1), hits=row['hits'], reason=row['reason'])
+                self.dirty = True
+                return self.drive_lease_snapshot(now)
             if bo['last_hit'] and (now - bo['last_hit']) > 3600:
                 bo['level'] = 0
             bo['hits'] = int(bo['hits']) + 1
@@ -3625,6 +3667,17 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
             if now < float(bo['until']) and not data.get('force'):
                 snap = self.drive_lease_snapshot(now)
                 snap.update(ok=False, granted=False, reason='rate_limit_backoff', wait_s=round(float(bo['until']) - now, 1))
+                return snap
+            req_host = str(data.get('host') or '').strip()[:64]
+            hrow = (getattr(self, '_drive_host_backoff', None) or {}).get(req_host) if req_host else None
+            if hrow and now < float(hrow.get('until') or 0) and not data.get('force'):
+                snap = self.drive_lease_snapshot(now)
+                snap.update(
+                    ok=False, granted=False, reason='host_egress_backoff', host=req_host,
+                    wait_s=round(float(hrow['until']) - now, 1),
+                    egress_reason=hrow.get('reason') or '',
+                    hint='egress IP hit Google 429 automated-queries; switch proxy egress or relay via another host',
+                )
                 return snap
             if lid in self._drive_leases:
                 self._drive_leases[lid]['expires_ts'] = now + ttl_s

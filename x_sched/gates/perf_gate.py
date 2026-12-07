@@ -300,6 +300,86 @@ def receipt_vram_peak(path, root):
     return _vram_peak_gib(raw) if raw and not PLACEHOLDER.search(raw) else None
 
 
+_DTYPE_GROUPS = (
+    ('bf16', re.compile(r'\b(?:bf16|bfloat16)\b', re.I)),
+    ('fp16', re.compile(r'\b(?:fp16|float16)\b', re.I)),
+    ('fp8', re.compile(r'\b(?:fp8|float8)\b', re.I)),
+    ('quant', re.compile(r'\b(?:awq|gptq|int4|int8|nf4|bnb|4bit|8bit|gguf|marlin)\b', re.I)),
+)
+_PROFILE_KEY_RE = re.compile(r'^(vram_peak|weights_gib|vram_weights)\[([^\]]+)\]$')
+_HOST_ABS_JSON_RE = re.compile(r'/(?:storage|mnt/nas|data|home|opt|srv|scratch)/[^\s"\'`,;)]+')
+
+
+def _detect_dtype_group(text):
+    for grp, rx in _DTYPE_GROUPS:
+        if rx.search(text or ''):
+            return grp
+    return ''
+
+
+def receipt_vram_profile_for(path, root, *, name='', script='', h=None):
+    """Resolve (peak_gib, weights_gib, matched_profile, mismatch_note) for a job against a receipt.
+
+    Supports multi-config receipts keyed by (model x max_len x dtype), e.g.:
+      vram_peak[phi4/bf16/8192]: 33.1/80 GiB
+      weights_gib[phi4/bf16/8192]: 27.31 GiB
+    and detects precision/model mismatches when a shared scalar receipt does not match the job.
+    """
+    try:
+        with open(_resolve(path, root), encoding='utf-8', errors='replace') as f:
+            parsed = parse_receipt(f.read())
+    except OSError:
+        return None, None, '', ''
+
+    h = h or {}
+    needs_s = ' '.join(h.get('needs') or ()) if isinstance(h.get('needs'), (list, tuple)) else str(h.get('needs') or '')
+    ctx = f'{name}\n{needs_s}\n{script or ""}'.lower()
+    ctx_norm = re.sub(r'[^a-z0-9]+', ' ', ctx)
+    ctx_toks = set(ctx_norm.split())
+
+    def _match_profile(prefix_set):
+        best = None
+        for k, v in parsed.items():
+            m = _PROFILE_KEY_RE.match(k)
+            if not m or m.group(1) not in prefix_set or not v or PLACEHOLDER.search(v):
+                continue
+            gib = _vram_peak_gib(v)
+            if gib is None:
+                continue
+            prof = m.group(2).strip()
+            toks = [t for t in re.split(r'[^a-z0-9]+', prof.lower()) if t]
+            if not toks:
+                continue
+            if all((t in ctx_toks or t in ctx) for t in toks):
+                cand = (len(toks), len(prof), gib, prof)
+                if best is None or cand > best:
+                    best = cand
+        return (best[2], best[3]) if best else (None, '')
+
+    pk, matched_prof = _match_profile({'vram_peak'})
+    wt, _ = _match_profile({'weights_gib', 'vram_weights'})
+    if wt is None:
+        raw_wt = parsed.get('weights_gib') or parsed.get('vram_weights') or ''
+        if raw_wt and not PLACEHOLDER.search(raw_wt):
+            wt = _vram_peak_gib(raw_wt)
+    if pk is not None:
+        return pk, wt, matched_prof, ''
+
+    raw_pk = parsed.get('vram_peak') or ''
+    pk = _vram_peak_gib(raw_pk) if raw_pk and not PLACEHOLDER.search(raw_pk) else None
+    notes = []
+    rec_dtype = _detect_dtype_group(parsed.get('dtype') or parsed.get('precision') or parsed.get('quant') or '')
+    job_dtype = _detect_dtype_group(f'{name}\n{needs_s}\n{h.get("vram_exempt") or ""}\n{script or ""}')
+    if rec_dtype and job_dtype and rec_dtype != job_dtype:
+        notes.append(f'精度不符（收据 {rec_dtype} vs 作业 {job_dtype}）')
+    rec_model = (parsed.get('model') or '').strip().lower()
+    if rec_model:
+        mtoks = [t for t in re.split(r'[^a-z0-9]+', rec_model) if len(t) >= 2]
+        if mtoks and not any(t in ctx_toks or t in ctx for t in mtoks):
+            notes.append(f'模型不符（收据 model={parsed.get("model")}）')
+    return pk, wt, '', '；'.join(notes)
+
+
 _UNIT_ALIASES = {
     'step': 'step', 'steps': 'step', 'it': 'step', 'iter': 'step', 'iters': 'step', '步': 'step',
     'clip': 'clip', 'clips': 'clip', 'sample': 'clip', 'samples': 'clip', 'item': 'clip', 'items': 'clip',
@@ -849,21 +929,45 @@ def all_gpu_problems(specs, hs, ds, root, tasks=None, now=None, ws=None, batch_g
             vram_bad = []
             if not bad:
                 req_gib = float(h.get('gpu_gib') or 0)
-                pk = receipt_vram_peak(rec, root)
-                if pk is not None and req_gib > 0:
+                pk, wt_gib, matched_prof, mismatch_note = receipt_vram_profile_for(
+                    rec, root, name=name, script=sp.get('script', ''), h=h,
+                )
+                if wt_gib is not None and req_gib > 0 and req_gib <= wt_gib + 1e-6:
+                    min_req = max(recommend_vram_gib(pk) if pk is not None else 0.0, float(math.ceil(wt_gib * 1.15)))
+                    if exempt_ok(d.get('vram_exempt')):
+                        if ('vram_exempt', d['vram_exempt']) not in ex:
+                            ex.append(('vram_exempt', d['vram_exempt']))
+                    else:
+                        vram_bad = [
+                            f'{name}：权重本身超限——申请 --gpu-gib {req_gib:g} ≤ 收据 {rec} 记录的模型权重实测 {wt_gib:g} GiB，'
+                            f'加载权重即耗尽显存无 KV 余量；请提高 --gpu-gib 至 ≥{min_req:g} GiB（不要压到更低档位）'
+                        ]
+                elif pk is not None and req_gib > 0:
                     sug = recommend_vram_gib(pk)
+                    if wt_gib is not None and sug <= wt_gib + 1e-6:
+                        sug = float(math.ceil(wt_gib * 1.15))
                     big_over = (req_gib > max(pk * VRAM_OVER_X, pk + VRAM_OVER_DIFF)) and (req_gib - sug >= VRAM_OVER_DIFF)
                     cross_tier = (_vram_tier(sug) < _vram_tier(req_gib)) and (req_gib > pk * VRAM_CROSS_X)
                     if big_over or cross_tier:
                         if exempt_ok(d.get('vram_exempt')):
                             if ('vram_exempt', d['vram_exempt']) not in ex:
                                 ex.append(('vram_exempt', d['vram_exempt']))
+                        elif mismatch_note:
+                            warn_m = (
+                                f'{name} [VRAM_RECEIPT_MISMATCH]：收据 {rec}（vram_peak={pk:g} GiB）与本作业配置不符'
+                                f'（{mismatch_note}），已跳过按旧标量压档到 {sug:g} GiB；'
+                                f'请按 (模型×最大长度×精度) 在收据中分列 `vram_peak[<配置>]: ...` 或重测本配置收据'
+                            )
+                            if warn_m not in grace:
+                                grace.append(warn_m)
                         else:
                             why_tag = '跨卡档虚报' if cross_tier else '显著虚报'
+                            prof_s = f'（匹配配置 {matched_prof}）' if matched_prof else ''
                             vram_bad = [
                                 f'{name}：显存{why_tag}——申请 --gpu-gib {req_gib:g}（{_tier_label(req_gib)} 档），'
-                                f'但收据 {rec} 实测 vram_peak={pk:g} GiB，建议改用 {sug:g} GiB（留在 {_tier_label(sug)} 档）。'
+                                f'但收据 {rec}{prof_s} 实测 vram_peak={pk:g} GiB，建议改用 {sug:g} GiB（留在 {_tier_label(sug)} 档）。'
                                 f'调度器已内置 GPU OOM 自动升档重试（hub.gpu_oom_escalate，不耗重试次数），无需提前多报保险量；'
+                                f'若多模型/精度共用收据请在收据分列 `vram_peak[<模型>/<精度>/<max_len>]: ...`，'
                                 f'确因全量 batch/seq 高于探针请写 `# vram_exempt=<理由>`（≥4 字）'
                             ]
                     elif req_gib + 1e-6 < pk and not exempt_ok(d.get('vram_exempt')):
@@ -1056,6 +1160,32 @@ def submission_lint_warnings(name, script, d, root, h=None, batch_by_name=None, 
             f"{name} [LINT_NEEDS_STAGE_ENV]：声明了 # needs={','.join(needs)}，但脚本及引用的 .py 未读取 "
             f"XK_STAGE_<TAG> / XK_STAGE_PATHS / XP_DATA，跨池派发时硬编码路径将缺失（建议优先读 ${{XK_STAGE_<TAG>:-默认路径}}）"
         )
+        if root:
+            raw_code = h.get('code') or ()
+            code_items = [x.strip() for x in (raw_code.split(',') if isinstance(raw_code, str) else raw_code) if str(x).strip()]
+            json_refs = [c for c in code_items if c.endswith(('.json', '.yaml', '.yml'))]
+            json_refs += [m.group(1) for m in re.finditer(r'(?:^|[\s"\'=])([A-Za-z0-9_./-]+\.(?:json|ya?ml))\b', script or '')]
+            seen_j = set()
+            for jf in json_refs:
+                if jf in seen_j:
+                    continue
+                seen_j.add(jf)
+                cand = jf if os.path.isabs(jf) else os.path.join(root, jf)
+                if not os.path.isfile(cand):
+                    continue
+                try:
+                    if os.path.getsize(cand) > 65536:
+                        continue
+                    jtxt = open(cand, encoding='utf-8', errors='replace').read()
+                except OSError:
+                    continue
+                m_abs = _HOST_ABS_JSON_RE.search(jtxt)
+                if m_abs:
+                    warns.append(
+                        f"{name} [LINT_NEEDS_HARDCODED_PATH]：随包配置 {jf} 含宿主机绝对路径 {m_abs.group(0)}，"
+                        f"跨池派发到其他拥有 # needs={','.join(needs)} 的节点时将找不到该路径；请改读 XK_STAGE_<TAG> 或按池路径解析"
+                    )
+                    break
 
     # 2) SF-0254-cd70 ②：--after 上游有 outputs 且钉单池，下游未写 # needs= 且未限池
     raw_after = h.get('after') or ()
