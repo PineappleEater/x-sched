@@ -353,6 +353,7 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
         self.q, self.dirty, self.seq = queue.Queue(), True, int(time.time() * 1000)
         self.last_loop_ts = time.time()
         self._drive_leases = {}
+        self.dispatch_hold = {}           # task -> {host, pool, slot, missing, detail, ts}：apply() 阻断派发原因（why 用）
         self._drive_backoff = {'until': 0.0, 'level': 0, 'last_hit': 0.0, 'hits': 0, 'reason': '', 'by': ''}
         self.portable_init(p)
         if hasattr(self, 'relay') and self.relay is not None:
@@ -1040,6 +1041,8 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
             self._maybe_clear_orphan_hold_on_cancel(t.family)
             return dict(task=name, state=t.state)
         self.finish_task(t, 'cancelled', now)
+        self.port_wait.pop(name, None)
+        self.dispatch_hold.pop(name, None)
         for a in self.attempts.values():
             if a.task == name and a.state in ALIVE and not a.stopping:
                 a.stopping = True
@@ -1055,6 +1058,8 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
         if t.state not in ('failed', 'cancelled') and not (verify_failed or sync_missing):
             raise ValueError(f'task {name} is {t.state}; retry requires failed, cancelled or outputs_missing')
         t.state, t.tries, t.finished_ts = 'pending', 0, None
+        self.port_wait.pop(name, None)
+        self.dispatch_hold.pop(name, None)
         t.hdr.pop('bad_attempts', None)
         t.hdr.pop('rc0_attempts', None)
         t.hdr.pop('api_dispatches', None)
@@ -1854,6 +1859,8 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
             return
         t.hdr['cancel_reason'] = '已淘汰：' + reason[:200]
         self.finish_task(t, 'cancelled', now)       # finish_task 落库（含 hdr['halving_elim']）
+        self.port_wait.pop(t.id, None)
+        self.dispatch_hold.pop(t.id, None)
         for a in self.attempts.values():
             if a.task == t.id and a.state in ALIVE and not a.stopping:
                 a.stopping = True                   # stopping → 退出记 preempted，不计重试与熔断
@@ -2718,6 +2725,7 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
         for t in self.tasks.values():
             # SF-20261206-2000-6269：仅允许 pending（或阵列作业 running）进求解器；verifying_outputs 等后置态绝不重复派发
             if t.state != 'pending' and not (t.state == 'running' and t.items):
+                self.port_wait.pop(t.id, None)
                 continue
             if t.family in self.fam_hold:
                 continue                                   # family 熔断中：不派发、不重试，等卡主修好后 xctl family-resume
@@ -3206,6 +3214,12 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
                 cool[k] = (round(ts - tnow), (getattr(self, 'port_err', None) or {}).get(k, ''))
         if cool:
             p['stage_cool'] = cool
+        det = {}
+        for k, v in (getattr(self, 'port_det_fail', None) or {}).items():
+            if isinstance(k, tuple) and len(k) == 2 and isinstance(v, dict):
+                det[k] = (str(v.get('err_kind') or 'deterministic'), str(v.get('err') or '')[:140])
+        if det:
+            p['stage_det_fail'] = det
         return p
 
     def round(self, now):
@@ -3222,6 +3236,7 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
         t0 = time.perf_counter()
         decisions = solver.solve(snap, now)
         solve_ms = (time.perf_counter() - t0) * 1e3
+        self.dispatch_hold = {}
         for d in decisions:
             self.apply(d, now)
         self.snap = snap
@@ -3237,6 +3252,10 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
                 return
             if not t.items and int((t.hdr or {}).get('rc0_attempts') or 0) >= 1:
                 rc0_n = int((t.hdr or {}).get('rc0_attempts') or 0)
+                self.dispatch_hold[t.id] = dict(
+                    host=s.host, pool=s.pool, slot=s.id, missing=[],
+                    detail=f'duplicate rc=0 blocked (rc0_attempts={rc0_n})', ts=round(now),
+                )
                 self.log('DUPLICATE_RC0_DISPATCH_BLOCKED', task=t.id, state=t.state, rc0_attempts=rc0_n, slot=s.id)
                 msg = (f'【紧急·阻断重复派发 · {t.id}】任务本轮已有 {rc0_n} 次 rc=0 成功尝试，'
                        f'已拦截再次派发（状态 {t.state}）；请核查产出核验/归档状态，确需重跑请显式 xctl retry {t.id}。')
@@ -3258,7 +3277,26 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
                         self.alert_line(t.line, msg, where=s.host, dedup=f'api-cap:{t.id}')
                     return
             if d.deps and self.relay.enabled and not self.deps_ready(d.deps, s.pool, s.host):
+                missing = [aid for aid in d.deps if not self.deps_ready([aid], s.pool, s.host)]
+                parts = []
+                for aid in missing[:3]:
+                    df = (getattr(self, 'port_det_fail', None) or {}).get((aid, s.pool))
+                    pe = (getattr(self, 'port_err', None) or {}).get((aid, s.pool))
+                    me = (getattr(self, 'port_measure_err', None) or {}).get(aid)
+                    if isinstance(df, dict):
+                        parts.append(f"{aid}: [{df.get('err_kind')}] {str(df.get('err') or '')[:100]}")
+                    elif pe:
+                        parts.append(f"{aid}: {str(pe)[:100]}")
+                    elif isinstance(me, dict):
+                        parts.append(f"{aid}: measure rc={me.get('rc')} {str(me.get('err') or '')[:80]}")
+                    elif (aid, s.pool) in self.staging:
+                        parts.append(f"{aid}: staging to {s.pool} in flight")
+                self.dispatch_hold[t.id] = dict(
+                    host=s.host, pool=s.pool, slot=s.id,
+                    missing=missing, detail='; '.join(parts), ts=round(now),
+                )
                 return                          # 11-20：输入还在中转（hub-host relay），副本登记后下一轮再派
+            self.dispatch_hold.pop(t.id, None)
             if task_kind(t) == 'api' and not t.items:
                 t.hdr['api_dispatches'] = int((t.hdr or {}).get('api_dispatches') or 0) + 1
             n = sum(1 for a in self.attempts if a.startswith(t.id + '~')) + 1

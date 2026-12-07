@@ -68,6 +68,7 @@ class PortableHub:
             self.port = {}
         self.port.setdefault('rollout', self.cfg.get('portable_rollout', []))
         self.port_ts, self.port_block, self.port_cool, self.port_err, self.port_det_fail, self._outs = 0.0, {}, {}, {}, {}, {}
+        self.port_measure_err = {}            # artifact -> {pool, rc, missing, err, ts}
         self.port_inputs = {}                 # task -> 本轮解析出的输入（why 用）
         self.port_wait = {}                   # task -> 不能派的原因（环境没建、输入分散）：why / advice 用
 
@@ -210,14 +211,11 @@ class PortableHub:
         return reps
 
     def unbundled_needs_files(self, t):
-        """筛出未随代码快照（code_sha / git_commit）分发的 needs_files / checkpoint_files。"""
+        """筛出未随代码快照（code_sha / git_commit）分发的 needs_files（不含作业运行期写出的 checkpoint_files）。"""
         h = t.hdr or {}
         if h.get('nf_gate_expired'):
             return []
         raw_list = list(h.get('needs_files') or [])
-        skip_ckpt = str(h.get('pin_reason') or '').strip().lower().startswith('checkpoint_resume')
-        if not skip_ckpt:
-            raw_list += list(h.get('checkpoint_files') or [])
         if not raw_list:
             return []
         outs = self.task_outputs(t)
@@ -321,6 +319,10 @@ class PortableHub:
             if not pool:
                 return ids, None, f'输入 {aid} 无法定位（线 {t.line} 没配 line_home）'
             if from_nf and self.relay.enabled:
+                me = self.port_measure_err.get(aid)
+                if me:
+                    miss = ', '.join((me.get('missing') or rels)[:4])
+                    return ids, None, f"needs_files missing on {me.get('pool') or pool}: {miss} (measure rc={me.get('rc')}; {me.get('err') or 'file not found'})"
                 return ids, None, f'needs_files 输入 {aid} 未在 hub replicas 登记，已在 {pool} 触发测量预热'
             notes.append(f'{aid} 登记中 → 先限定 {pool}')
             restrict = {pool} if restrict is None else restrict & {pool}
@@ -438,7 +440,7 @@ class PortableHub:
         return tuple(extra_ids), (frozenset(local_pools) if local_pools else None), prefer_pools
 
     def resolve_needs_files(self, t, now):
-        """非 portable 作业在放置前校验未随包分发的 needs_files / checkpoint_files 在 hub.replicas 已就绪。"""
+        """非 portable 作业在放置前校验未随包分发的 needs_files 在 hub.replicas 已就绪。"""
         unb = self.unbundled_needs_files(t)
         if not unb or not self.relay.enabled:
             return (), None, ''
@@ -467,6 +469,10 @@ class PortableHub:
                     self.request_measure(aid, pool, rels, kind='work-static', now=now)
             if not pool:
                 return tuple(ids), None, f'needs_files {r} 未登记副本且无法定位源池'
+            me = self.port_measure_err.get(aid)
+            if me:
+                miss = ', '.join((me.get('missing') or rels)[:4])
+                return tuple(ids), None, f"needs_files missing on {me.get('pool') or pool}: {miss} (measure rc={me.get('rc')}; {me.get('err') or 'file not found'})"
             return tuple(ids), None, f'needs_files {r} 未登记副本，已在 {pool} 触发测量预热'
         return tuple(ids), None, ''
 
@@ -670,6 +676,13 @@ class PortableHub:
                         continue
                 if not r.get('ok'):
                     self.port_cool[aid] = now + RETRY_S
+                    self.port_measure_err[aid] = dict(
+                        pool=pool,
+                        rc=r.get('rc'),
+                        missing=list(r.get('rels') or []),
+                        err=str(r.get('err') or res.get('err') or '')[:200],
+                        ts=round(now),
+                    )
                     self.log('relay_measure_failed', artifact=aid, pool=pool, rc=r.get('rc'), missing=r.get('rels'), err=res.get('err'))
                     if t is not None and it.get('kind') == 'work-partial':
                         t.hdr['partial_sync'] = dict(state='none', pool=pool, ts=round(now))
@@ -733,6 +746,7 @@ class PortableHub:
                     self.port_det_fail.pop(k_df, None)
                 reps[pool] = '$XP_WORK'
                 self.db.put_replica(aid, pool, '$XP_WORK', now)
+                self.port_measure_err.pop(aid, None)
                 self.log('work_registered', artifact=aid, pool=pool, sha=r['sha'][:16], bytes=r['bytes'], files=r['files'])
                 if t is not None and it['kind'] == 'work':
                     self.after_register(t, art, pool, now)
@@ -1343,19 +1357,35 @@ class PortableHub:
             out['unpinned'] = f"原钉在 {','.join(h['pin_auto_dropped']['pools'])}（{(h['pin_auto_dropped'].get('pin_reason') or '')[:60]}），已转为软偏好"
         if t.id in self.port_block:
             out['unpin_blocked'] = self.port_block[t.id]
+        aids = set(t.artifacts_in or ())
         if self.is_portable(t):
             out['env'] = self.env_tag(t) or '(主机默认 XP_PY)'
             wis = self.work_inputs(t)
             out['inputs'] = {aid: sorted(self.replicas.get(aid) or {}) for aid, *_ in wis}
             if t.id in self.port_inputs and self.port_inputs[t.id].get('pending'):
                 out['inputs_pending'] = self.port_inputs[t.id]['pending']
-            now_ = time.time()
-            aids = {aid for aid, *_ in wis} | set(t.artifacts_in or ())
-            cool = {f'{k[0]}->{k[1]}': dict(rem_s=round(ts - now_), err=self.port_err.get(k, ''))
-                    for k, ts in self.port_cool.items()
-                    if isinstance(k, tuple) and len(k) == 2 and k[0] in aids and ts > now_}
-            if cool:
-                out['stage_cooling'] = cool
+            aids |= {aid for aid, *_ in wis}
+        else:
+            for r in self.unbundled_needs_files(t):
+                pid = self.producer_of(t, r)
+                aids.add('work:' + pid if pid else f'work-static:{t.line}:{r}')
+        dh = getattr(self, 'dispatch_hold', {}).get(t.id)
+        if dh and dh.get('missing'):
+            aids |= set(dh['missing'])
+        now_ = time.time()
+        cool = {f'{k[0]}->{k[1]}': dict(rem_s=round(ts - now_), err=self.port_err.get(k, ''))
+                for k, ts in self.port_cool.items()
+                if isinstance(k, tuple) and len(k) == 2 and k[0] in aids and ts > now_}
+        if cool:
+            out['stage_cooling'] = cool
+        det = {f'{k[0]}->{k[1]}': dict(v)
+               for k, v in self.port_det_fail.items()
+               if isinstance(k, tuple) and len(k) == 2 and k[0] in aids}
+        if det:
+            out['stage_det_fail'] = det
+        merr = {aid: dict(self.port_measure_err[aid]) for aid in sorted(aids) if aid in self.port_measure_err}
+        if merr:
+            out['measure_failed'] = merr
         if h.get('sync'):
             out['sync'] = h['sync']
         return out

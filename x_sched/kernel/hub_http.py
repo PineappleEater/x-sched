@@ -227,7 +227,34 @@ def why(hub, name, unpin=False):
         except RuntimeError:
             pass
         if name in hub.port_wait:
-            out['portable_wait'] = hub.port_wait[name]
+            pw = hub.port_wait[name]
+            out['portable_wait'] = pw
+            out['blocked_reason'] = pw
+            out['ready'] = False
+            if hub.snap is not None and not out.get('hosts'):
+                out['hosts'] = [
+                    dict(host=hname, pool=h.pool,
+                         reason=(pw if (not ht.pools or h.pool in ht.pools) else f'pool {h.pool} not in allowed {sorted(ht.pools)}'))
+                    for hname, h in sorted(hub.snap.hosts.items())
+                ]
+        dh = (getattr(hub, 'dispatch_hold', None) or {}).get(name)
+        if dh:
+            out['dispatch_blocked'] = dict(dh)
+            miss_s = ', '.join((dh.get('missing') or ())[:4])
+            det_s = dh.get('detail') or ''
+            msg = (f"deps not ready on {dh.get('pool')}: {miss_s}" + (f" ({det_s})" if det_s else '')) if miss_s else (det_s or 'dispatch blocked')
+            out['blocked_reason'] = msg
+            out['ready'] = False
+            for r in out.get('hosts') or []:
+                if r.get('host') == dh.get('host') or r.get('pool') == dh.get('pool'):
+                    r['reason'] = msg
+                    r.pop('slots', None)
+        if not out.get('blocked_reason') and out.get('stage_det_fail'):
+            hosts = out.get('hosts') or []
+            if hosts and not any(not r.get('reason') for r in hosts):
+                first_k, first_v = next(iter(out['stage_det_fail'].items()))
+                out['blocked_reason'] = f"stage failed [{first_v.get('err_kind')}]: {first_k} ({str(first_v.get('err') or '')[:120]})"
+                out['ready'] = False
     rs = [k for k, v in solver.LAST_STARVE.items() if v == name]
     if rs:
         out['reserved_slot'] = rs[0] + '（防饿死预留：不再往上叠新作业，腾出后由本作业接手）'

@@ -213,6 +213,7 @@ def stage_plan(s, t, h, P):
     secs, plan, pool, near = 0.0, [], h.pool, h.pools or (h.pool,)
     drive = pool in DRIVE
     scool = P.get('stage_cool') or {}
+    sdet = P.get('stage_det_fail') or {}
     for a in t.artifacts_in:
         info = s.artifacts.get(a)
         if info is None:
@@ -236,7 +237,7 @@ def stage_plan(s, t, h, P):
                 if (a, relay) in s.staging:
                     plan.append((a, None))
                     continue
-                if (a, relay) in scool or not reps or not P['allow_stage'] or (len(info) > 3 and not info[3]):
+                if (a, relay) in scool or (a, relay) in sdet or not reps or not P['allow_stage'] or (len(info) > 3 and not info[3]):
                     return None
                 bw = lambda p: s.bw.get(f'{p}->{relay}', P['bw'])
                 src = max(sorted(reps), key=bw)
@@ -250,7 +251,7 @@ def stage_plan(s, t, h, P):
         if (a, pool) in s.staging:
             plan.append((a, None))
             continue
-        if (a, pool) in scool or not reps or not P['allow_stage'] or (len(info) > 3 and not info[3]):
+        if (a, pool) in scool or (a, pool) in sdet or not reps or not P['allow_stage'] or (len(info) > 3 and not info[3]):
             return None                   # 2026-11-18：主机之间互不能 ssh；11-20 起 hub 主机中转（relay.py），只搬 info[3]=可搬的 Artifact；2026-11-23：中转冷却中也不可选
         bw = lambda p: s.bw.get(f'{p}->{pool}', P['bw'])
         src = max(sorted(reps), key=bw)
@@ -264,6 +265,7 @@ def _stage_block_reason(s, t, h, P):
     pool, near = h.pool, h.pools or (h.pool,)
     drive = pool in DRIVE
     scool = P.get('stage_cool') or {}
+    sdet = P.get('stage_det_fail') or {}
     for a in t.artifacts_in:
         info = s.artifacts.get(a)
         if info is None or a.startswith('code:'):
@@ -276,6 +278,9 @@ def _stage_block_reason(s, t, h, P):
                 relay = P.get('colab_relay_pool') or 'pool:hub'
                 if relay in reps or (a, relay) in s.staging:
                     continue
+                if (a, relay) in sdet:
+                    ek, err = sdet[(a, relay)]
+                    return f'artifact {a} staging to {relay} failed [{ek}]' + (f': {err}' if err else '')
                 if (a, relay) in scool:
                     rem, err = scool[(a, relay)]
                     return f'artifact {a} staging to {relay} cooling ({rem}s left' + (f': {err}' if err else '') + ')'
@@ -287,6 +292,9 @@ def _stage_block_reason(s, t, h, P):
             return f'needed artifact {a} has no pool:drive replica'
         if any(p in reps for p in near) or (a, pool) in s.staging:
             continue
+        if (a, pool) in sdet:
+            ek, err = sdet[(a, pool)]
+            return f'artifact {a} staging to {pool} failed [{ek}]' + (f': {err}' if err else '')
         if (a, pool) in scool:
             rem, err = scool[(a, pool)]
             return f'artifact {a} staging to {pool} cooling ({rem}s left' + (f': {err}' if err else '') + ')'
@@ -1288,6 +1296,18 @@ def admit(task, *, known_tasks, batch=(), slot_caps=None, artifacts=None, script
         text = task.script
     if not text.strip():
         why.append('script is empty')
+    hdr = getattr(task, 'hdr', None) or {}
+    for field in ('checkpoint_files', 'needs_files'):
+        vals = hdr.get(field) or ()
+        if isinstance(vals, str):
+            vals = [x.strip() for x in vals.split(',') if x.strip()]
+        for raw in vals:
+            s_raw = str(raw).strip()
+            norm = s_raw.replace('\\', '/')
+            if (not s_raw or s_raw.startswith(('/', '~')) or '\\' in s_raw
+                    or any(c in s_raw for c in '\r\n\x00')
+                    or '..' in norm.split('/')):
+                why.append(f'{field} must be relative to XP_WORK without "..": {raw!r}')
     if not no_privacy_rules:
         for tok in re.findall(r'[\w.$/{}-]*/[\w./-]*', text):
             bad = excluded_seg(tok)
