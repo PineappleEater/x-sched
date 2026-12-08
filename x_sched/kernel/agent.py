@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# GENERATED FROM x_sched/agent_src/ — run scripts/build_agent.py
+# Do not edit x_sched/kernel/agent.py directly; edit modules under x_sched/agent_src/ and rebuild.
 """Standalone xkernel node agent (single-file deployment, Python 3.10+ stdlib only).
 Long-polls the hub outbound, launches job process groups with setsid + oom_score_adj=1000,
 collects GPU/memory/host receipts, enforces host OOM protection, and operates autonomously while offline.
@@ -114,14 +116,17 @@ def sign(key: bytes, method: str, path: str, body: bytes, ts: str) -> str:
     return hmac.new(key, msg, hashlib.sha256).hexdigest()
 
 
+def fsha(path: str) -> str:
+    """Return hex SHA-256 digest of a single file."""
+    h = hashlib.sha256()
+    with open(path, 'rb') as f:
+        for b in iter(lambda: f.read(1 << 20), b''):
+            h.update(b)
+    return h.hexdigest()
+
+
 def tree_sha256(path: str) -> str:
     """File: content sha256; directory: sha256 of sorted (relpath, file sha256) manifest."""
-    def fsha(p):
-        h = hashlib.sha256()
-        with open(p, 'rb') as f:
-            for b in iter(lambda: f.read(1 << 20), b''):
-                h.update(b)
-        return h.hexdigest()
     if os.path.isfile(path):
         return fsha(path)
     h = hashlib.sha256()
@@ -181,178 +186,16 @@ def _write_json(path, obj):
         raise
 
 
-def effective_available_gib():
-    """Return (available, total) GiB: min of MemAvailable and cgroup headroom (limit - (current - inactive_file)); uses vm_stat on macOS."""
-    if os.path.exists('/proc/meminfo'):
-        mi = {l.split(':')[0]: int(l.split()[1]) for l in open('/proc/meminfo')}
-        avail, total = mi.get('MemAvailable', 0) * 1024, mi.get('MemTotal', 0) * 1024
-        try:
-            mx = open('/sys/fs/cgroup/memory.max').read().strip()
-            if mx.isdigit():
-                cur = int(open('/sys/fs/cgroup/memory.current').read().strip() or 0)
-                inactive = next((int(l.split()[1]) for l in open('/sys/fs/cgroup/memory.stat') if l.startswith('inactive_file ')), 0)
-                avail, total = min(avail, max(0, int(mx) - (cur - inactive))), min(total, int(mx))
-        except (OSError, ValueError):
-            pass
-        return avail / 2**30, total / 2**30
-    total = int(subprocess.run(['sysctl', '-n', 'hw.memsize'], capture_output=True, text=True).stdout.strip())
-    vm = subprocess.run(['vm_stat'], capture_output=True, text=True).stdout
-    page = int(vm.split('page size of')[1].split()[0]) if 'page size of' in vm else 4096
-    pages = {l.split(':')[0].strip(): int(l.split(':')[1].strip().rstrip('.')) for l in vm.splitlines()[1:] if ':' in l}
-    free = sum(pages.get(k, 0) for k in ('Pages free', 'Pages inactive', 'Pages speculative', 'Pages purgeable'))
-    return free * page / 2**30, total / 2**30
+def _read_proc(path: str, default: str = '') -> str:
+    """Best-effort text read for /proc or /sys pseudo-files."""
+    try:
+        with open(path, encoding='utf-8', errors='replace') as fh:
+            return fh.read()
+    except OSError:
+        return default
 
 
-GROUP_TICKS = {}     # pgid -> cumulative utime+stime (+ cutime+cstime) ticks from latest scan; updated by group_mem_gib
-GROUP_D_STATE = {}   # pgid -> {'pids': [...], 'wchan': str} for child processes currently in kernel D state
 NET_FS_TYPES = frozenset({'nfs', 'nfs4', 'lustre', 'gpfs', 'ceph', 'beegfs', 'glusterfs', 'panfs', 'wekafs', 'cifs', 'smb3'})
-
-
-def detect_net_fs_paths(candidates, mounts_path='/proc/mounts', dedup_mount=False):
-    """Return directories residing on network/shared filesystems (NFS/Lustre/GPFS/Ceph, etc.); real mounts override autofs."""
-    by_mp = {}
-    try:
-        with open(mounts_path, encoding='utf-8', errors='replace') as fh:
-            for line in fh:
-                parts = line.split()
-                if len(parts) >= 3:
-                    mp = parts[1].replace('\\040', ' ').rstrip('/') or '/'
-                    fstype = parts[2].lower()
-                    if fstype == 'autofs' and mp in by_mp:
-                        continue
-                    by_mp[mp] = fstype
-    except OSError:
-        return []
-    if not by_mp:
-        return []
-    mounts = sorted(((0 if mp == '/' else len(mp), mp, ft) for mp, ft in by_mp.items()), key=lambda x: -x[0])
-    out, seen_mp = [], set()
-    for p in candidates:
-        if not p:
-            continue
-        rp = os.path.realpath(os.path.expanduser(str(p)))
-        for _, mp, fstype in mounts:
-            if mp == '/' or rp == mp or rp.startswith(mp + '/'):
-                if fstype in NET_FS_TYPES and rp not in out and (not dedup_mount or mp not in seen_mp):
-                    out.append(rp)
-                    seen_mp.add(mp)
-                break
-    return out
-
-
-def measure_dir_read_mb_s(directory, host='node', probe_bytes=4 * 1024 * 1024):
-    """Measure sequential read throughput (MB/s) bypassing page cache (posix_fadvise DONTNEED), default 4 MB, to detect stalled NAS mounts."""
-    d = os.path.expanduser(str(directory))
-    if not os.path.isdir(d):
-        raise FileNotFoundError(f'probe dir missing: {d}')
-    safe_h = re.sub(r'[^A-Za-z0-9_.-]+', '_', str(host or 'node'))
-    probe_path = os.path.join(d, f'.xk_io_probe.{safe_h}.bin')
-    target = max(1024 * 1024, int(probe_bytes))
-    read_target = probe_path
-    try:
-        need_write = (not os.path.isfile(probe_path)) or os.path.getsize(probe_path) < target
-        if need_write:
-            tmp = f'{probe_path}.tmp.{os.getpid()}'
-            chunk = b'XKIO' * 262144
-            rem = target
-            with open(tmp, 'wb') as f:
-                while rem > 0:
-                    n = min(rem, len(chunk))
-                    f.write(chunk[:n])
-                    rem -= n
-                f.flush()
-                os.fsync(f.fileno())
-            os.replace(tmp, probe_path)
-    except OSError:
-        read_target = ''
-        try:
-            for e in os.scandir(d):
-                if e.is_file(follow_symlinks=True):
-                    st = e.stat()
-                    if st.st_size >= 1024 * 1024:
-                        read_target = e.path
-                        target = min(target, st.st_size)
-                        break
-        except OSError:
-            pass
-        if not read_target:
-            raise
-    fd = os.open(read_target, os.O_RDONLY)
-    try:
-        if hasattr(os, 'posix_fadvise') and hasattr(os, 'POSIX_FADV_DONTNEED'):
-            try:
-                os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
-            except OSError:
-                pass
-        t0 = time.monotonic()
-        total = 0
-        while total < target:
-            buf = os.read(fd, min(1024 * 1024, target - total))
-            if not buf:
-                break
-            total += len(buf)
-        dt = max(time.monotonic() - t0, 1e-4)
-        if hasattr(os, 'posix_fadvise') and hasattr(os, 'POSIX_FADV_DONTNEED'):
-            try:
-                os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
-            except OSError:
-                pass
-    finally:
-        os.close(fd)
-    return round((total / float(1024 * 1024)) / dt, 2), read_target
-
-
-def measure_dir_meta_ms(directory, host='node', n_files=16):
-    """Measure small-file metadata + cold-read latency (ms) via stat+open+DONTNEED+read(4KB)*n_files to detect degraded shared storage."""
-    d = os.path.expanduser(str(directory))
-    if not os.path.isdir(d):
-        raise FileNotFoundError(f'meta probe dir missing: {d}')
-    cnt = max(4, int(n_files))
-    safe_h = re.sub(r'[^A-Za-z0-9_.-]+', '_', str(host or 'node'))
-    mdir = os.path.join(d, f'.xk_io_meta.{safe_h}')
-    targets = []
-    try:
-        os.makedirs(mdir, exist_ok=True)
-        payload = b'XKM0' * 1024
-        for i in range(cnt):
-            fp = os.path.join(mdir, f'f{i:02d}.bin')
-            if not os.path.isfile(fp) or os.path.getsize(fp) < 4096:
-                with open(fp, 'wb') as f:
-                    f.write(payload)
-            targets.append(fp)
-    except OSError:
-        targets = []
-        try:
-            for e in os.scandir(d):
-                if e.is_file(follow_symlinks=True):
-                    targets.append(e.path)
-                    if len(targets) >= cnt:
-                        break
-        except OSError:
-            pass
-    if not targets:
-        return 0.0
-    t0 = time.monotonic()
-    for fp in targets:
-        os.stat(fp)
-        fd = os.open(fp, os.O_RDONLY)
-        try:
-            if hasattr(os, 'posix_fadvise') and hasattr(os, 'POSIX_FADV_DONTNEED'):
-                try:
-                    os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
-                except OSError:
-                    pass
-            os.read(fd, 4096)
-            if hasattr(os, 'posix_fadvise') and hasattr(os, 'POSIX_FADV_DONTNEED'):
-                try:
-                    os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
-                except OSError:
-                    pass
-        finally:
-            os.close(fd)
-    return round((time.monotonic() - t0) * 1000.0, 1)
-
-
 MEM_FILE_FRAC = float(os.environ.get('XK_MEM_FILE_FRAC', '0.3'))
 GPU_OOM_RE = re.compile(r'CUDA out of memory|torch\.OutOfMemoryError|OutOfMemoryError: CUDA|CUBLAS_STATUS_ALLOC_FAILED|cudaErrorMemoryAllocation'
                         r'|No available memory for the cache blocks|larger than the available KV cache memory|CUDA error: out of memory', re.I)
@@ -362,116 +205,7 @@ IMPORT_ERR_RE = re.compile(r'^\s*(ModuleNotFoundError|ImportError): ')
 FILE_NOT_FOUND_RE = re.compile(r'^\s*(FileNotFoundError|IsADirectoryError|NotADirectoryError): ')
 _FNF_PATH_RE = re.compile(r"No such file or directory:\s*['\"]([^'\"]+)['\"]")
 _CODE_MISSING_BLOB_RE = re.compile(r'\.(pt|pth|ckpt|safetensors|bin|npy|npz|h5|parquet|mp4|mov|avi|mkv|wav|tar|zst|zip|gz|db|sqlite|sqlite3|pkl)$', re.I)
-
-
-def _pss_charge_kb(path):
-    """Host memory charge (KiB) for one process: Pss_Anon + Pss_Shmem + MEM_FILE_FRAC * Pss_File (default 0.3).
-    Discounting reclaimable file-backed page cache avoids overcharging mmap-heavy workloads; real memory pressure is guarded by MemAvailable (mem_floor_gib).
-    Falls back to full Pss when the kernel does not report Pss_Anon."""
-    v = {}
-    with open(path) as f:
-        for l in f:
-            k = l.split(':', 1)[0]
-            if k in ('Pss', 'Pss_Anon', 'Pss_File', 'Pss_Shmem'):
-                v[k] = int(l.split()[1])
-    if 'Pss_Anon' not in v:
-        return v.get('Pss', 0)
-    return v['Pss_Anon'] + v.get('Pss_Shmem', 0) + MEM_FILE_FRAC * v.get('Pss_File', 0)
-
-
-def group_mem_gib(pgids, proc='/proc'):
-    """Return {pgid: GiB} for the given groups via /proc/<pid>/smaps_rollup on Linux (see _pss_charge_kb) or ps RSS elsewhere.
-    On Linux, also accumulates utime+stime+cutime+cstime into GROUP_TICKS (including reaped short-lived children)
-    and falls back to session ID and PPID ancestry so wrappers like `timeout` or setsid children stay attributed."""
-    want, out = set(pgids), {g: 0.0 for g in pgids}
-    if not want:
-        return out
-    if os.path.isdir(os.path.join(proc, 'self')):
-        ticks = {g: 0 for g in want}
-        d_state = {}
-        # Build a full (pid -> state, ppid, pgid, sid, ticks, path) table, attribute whole trees via pgid/sid/PPID,
-        # and record D-state processes and wchan (skipping smaps_rollup on D-state processes to avoid NFS mmap_lock stalls).
-        ptbl = {}
-        for e in os.scandir(proc):
-            if not e.name.isdigit():
-                continue
-            try:
-                f_ = open(e.path + '/stat').read().rsplit(')', 1)[1].split()
-                ptbl[int(e.name)] = (f_[0], int(f_[1]), int(f_[2]), int(f_[3]),
-                                     int(f_[11]) + int(f_[12]) + int(f_[13]) + int(f_[14]), e.path)
-            except (OSError, ValueError, IndexError, StopIteration):
-                continue
-        for pid, (st, ppid, pgid, sid, tk, epath) in ptbl.items():
-            g = pgid if pgid in want else (sid if sid in want else None)
-            if g is None:
-                seen, cur = {pid}, ppid
-                while cur > 1 and cur not in seen:
-                    if cur in want:
-                        g = cur
-                        break
-                    seen.add(cur)
-                    pinfo = ptbl.get(cur)
-                    if not pinfo:
-                        break
-                    if pinfo[2] in want:
-                        g = pinfo[2]
-                        break
-                    if pinfo[3] in want:
-                        g = pinfo[3]
-                        break
-                    cur = pinfo[1]
-            if g in want:
-                ticks[g] += tk
-                if st == 'D':
-                    wchan = ''
-                    try:
-                        wchan = open(epath + '/wchan').read().strip()[:80]
-                    except OSError:
-                        pass
-                    ent = d_state.setdefault(g, dict(pids=[], wchan=''))
-                    ent['pids'].append(pid)
-                    if wchan and wchan != '0' and not ent['wchan']:
-                        ent['wchan'] = wchan
-                else:
-                    try:
-                        out[g] += _pss_charge_kb(epath + '/smaps_rollup') / 2**20
-                    except OSError:
-                        pass
-        GROUP_TICKS.clear()
-        GROUP_TICKS.update(ticks)
-        GROUP_D_STATE.clear()
-        GROUP_D_STATE.update(d_state)
-        return out
-    ps = subprocess.run(['ps', '-axo', 'pgid=,sess=,rss='], capture_output=True, text=True).stdout
-    for line in ps.splitlines():
-        f_ = line.split()
-        try:
-            g, rss = int(f_[0]), int(f_[-1])
-        except (ValueError, IndexError):
-            continue
-        if g not in want and len(f_) == 3 and f_[1].isdigit():   # macOS sess is a kernel pointer, not a numeric SID
-            g = int(f_[1])
-        if g in want:
-            out[g] += rss / 2**20
-    return out
-
-
 CPU_RCPT_V = 2      # CPU receipt algorithm version; discard older cpu_* accumulators on adoption (see tick_cores)
-
-
-def tick_cores(prev_t, cur_t, debt, dt_s, hz, cap):
-    """Compute per-group CPU cores for this interval plus updated tick debt.
-    Because /proc scans are non-atomic, child reaping between reads can cause temporary negative deltas or spikes;
-    negative deltas carry forward as one-interval debt and per-interval cores are capped at host core count."""
-    per, new_debt = {}, {}
-    for g, c in cur_t.items():
-        if g not in prev_t:
-            continue
-        raw = c - prev_t[g]
-        val = raw + debt.get(g, 0)
-        new_debt[g] = min(0, raw)
-        per[g] = min(float(cap), max(0.0, val / (dt_s * hz)))
-    return per, new_debt
 
 
 def job_group(pid, own):
@@ -558,91 +292,142 @@ def _alive(p):
         return True
 
 
-class Agent:
-    def __init__(self, cfg_path: str):
-        self.cfg_path = os.path.abspath(cfg_path)
-        cfg = self.cfg = json.load(open(cfg_path))
-        self.host, self.root, self.work = cfg['host'], cfg['root'], cfg['work']
-        # Append configured extra_path entries to PATH so non-login shells find user-installed tools (e.g., ~/.local/bin/bwrap).
-        for d in cfg.get('extra_path') or []:
-            d = os.path.expanduser(str(d))
-            if d and d not in os.environ.get('PATH', '').split(os.pathsep):
-                os.environ['PATH'] = (os.environ.get('PATH', '') + os.pathsep + d).lstrip(os.pathsep)
-        for d in ('running', 'logs', 'checkpoints', 'progress', 'peaks', 'scripts', 'memory', 'data'):
-            os.makedirs(os.path.join(self.root, d), exist_ok=True)
-        key = open(os.path.expanduser(cfg['key_file']), 'rb').read().strip()
-        self.client = Client(cfg['hub'], cfg.get('id', self.host), key)
-        total = float(cfg.get('gpu_total_gib', 24.0))
-        self.gpus = {}
-        for idx, v in (cfg.get('gpus') or {}).items():
-            v = v if isinstance(v, dict) else dict(limit_gib=float(v))
-            self.gpus[str(idx)] = dict(limit_gib=float(v['limit_gib']), tier=v.get('tier', cfg.get('tier', f'{round(total)}g')),
-                                       total_gib=float(v.get('total_gib', total)))
-            if 'acquire_cost' in v:      # per-GPU acquisition cost for on-demand tiers
-                self.gpus[str(idx)]['acquire_cost'] = float(v['acquire_cost'])
-        self.lock = threading.RLock()
-        self.jobs, self.procs, self.waiting, self.stages, self.handled = {}, {}, {}, {}, set()
-        self.outbox = _read_json(os.path.join(self.root, 'outbox.json'), []) or []
-        self.acks, self.gs, self.mem, self.caps, self.seq = set(), None, {}, [], 0
-        self.connected, self.oom_last = False, 0.0
-        # Wake monitor immediately on job events or process exit instead of waiting for the next sample_s tick.
-        self.wake = threading.Event()
-        self.sha = hashlib.sha256(open(os.path.abspath(__file__), 'rb').read()).hexdigest()
-        self.adopt()
+# ==============================================================================
+# Section: telemetry.py (from x_sched/agent_src/telemetry.py)
+# ==============================================================================
 
-    # ------------------------------------------------------------ State persistence
-    def path(self, *p):
-        return os.path.join(self.root, *p)
-
-    def _persist_json(self, path, obj, label='state'):
-        """Persist JSON without crashing on EDQUOT/ENOSPC; keep in-memory state, report disk_write_err in heartbeat, and clear once writes recover."""
+def effective_available_gib():
+    """Return (available, total) GiB: min of MemAvailable and cgroup headroom (limit - (current - inactive_file)); uses vm_stat on macOS."""
+    if os.path.exists('/proc/meminfo'):
+        mi = {l.split(':')[0]: int(l.split()[1]) for l in open('/proc/meminfo')}
+        avail, total = mi.get('MemAvailable', 0) * 1024, mi.get('MemTotal', 0) * 1024
         try:
-            _write_json(path, obj)
-            cur = getattr(self, '_disk_write_err', None)
-            if cur and (label == 'outbox' or cur.get('label') == label):
-                self._disk_write_err = None
-            return True
-        except OSError as e:
-            now = time.time()
-            prev = getattr(self, '_disk_write_err', None)
-            since = float(prev.get('since') or now) if isinstance(prev, dict) else now
-            self._disk_write_err = dict(since=round(since, 1), ts=round(now, 1), label=label, errno=getattr(e, 'errno', None), err=str(e)[:180])
-            if now - getattr(self, '_disk_err_log_ts', 0.0) >= 60.0:
-                self._disk_err_log_ts = now
-                _safe_log(dict(event='disk_write_error', label=label, errno=getattr(e, 'errno', None), error=str(e)[:200]))
-            return False
+            mx = open('/sys/fs/cgroup/memory.max').read().strip()
+            if mx.isdigit():
+                cur = int(open('/sys/fs/cgroup/memory.current').read().strip() or 0)
+                inactive = next((int(l.split()[1]) for l in open('/sys/fs/cgroup/memory.stat') if l.startswith('inactive_file ')), 0)
+                avail, total = min(avail, max(0, int(mx) - (cur - inactive))), min(total, int(mx))
+        except (OSError, ValueError):
+            pass
+        return avail / 2**30, total / 2**30
+    total = int(subprocess.run(['sysctl', '-n', 'hw.memsize'], capture_output=True, text=True).stdout.strip())
+    vm = subprocess.run(['vm_stat'], capture_output=True, text=True).stdout
+    page = int(vm.split('page size of')[1].split()[0]) if 'page size of' in vm else 4096
+    pages = {l.split(':')[0].strip(): int(l.split(':')[1].strip().rstrip('.')) for l in vm.splitlines()[1:] if ':' in l}
+    free = sum(pages.get(k, 0) for k in ('Pages free', 'Pages inactive', 'Pages speculative', 'Pages purgeable'))
+    return free * page / 2**30, total / 2**30
 
-    def save_job(self, j):
-        self._persist_json(self.path('running', j['attempt'] + '.json'), {k: v for k, v in j.items() if not k.startswith('_')}, label='job')
 
-    def emit(self, ev, **kw):
-        with self.lock:
-            self.outbox.append(dict(kw, ev=ev, eid=uuid.uuid4().hex, ts=time.time()))
-            self._persist_json(self.path('outbox.json'), self.outbox, label='outbox')
-        self.wake.set()          # wake monitor immediately to flush outbox to hub
+GROUP_TICKS = {}     # pgid -> cumulative utime+stime (+ cutime+cstime) ticks from latest scan; updated by group_mem_gib
+GROUP_D_STATE = {}   # pgid -> {'pids': [...], 'wchan': str} for child processes currently in kernel D state
 
-    def adopt(self):
-        """Adopt surviving jobs after restart: single jobs keep running in their own session; array workers exit since their pipes closed."""
-        for f in sorted(os.listdir(self.path('running'))):
-            if not f.endswith('.json'):         # ignore sidecar files such as <attempt>.rc
+
+def _pss_charge_kb(path):
+    """Host memory charge (KiB) for one process: Pss_Anon + Pss_Shmem + MEM_FILE_FRAC * Pss_File (default 0.3).
+    Discounting reclaimable file-backed page cache avoids overcharging mmap-heavy workloads; real memory pressure is guarded by MemAvailable (mem_floor_gib).
+    Falls back to full Pss when the kernel does not report Pss_Anon."""
+    v = {}
+    with open(path) as f:
+        for l in f:
+            k = l.split(':', 1)[0]
+            if k in ('Pss', 'Pss_Anon', 'Pss_File', 'Pss_Shmem'):
+                v[k] = int(l.split()[1])
+    if 'Pss_Anon' not in v:
+        return v.get('Pss', 0)
+    return v['Pss_Anon'] + v.get('Pss_Shmem', 0) + MEM_FILE_FRAC * v.get('Pss_File', 0)
+
+
+def group_mem_gib(pgids, proc='/proc'):
+    """Return {pgid: GiB} for the given groups via /proc/<pid>/smaps_rollup on Linux (see _pss_charge_kb) or ps RSS elsewhere.
+    On Linux, also accumulates utime+stime+cutime+cstime into GROUP_TICKS (including reaped short-lived children)
+    and falls back to session ID and PPID ancestry so wrappers like `timeout` or setsid children stay attributed."""
+    want, out = set(pgids), {g: 0.0 for g in pgids}
+    if not want:
+        return out
+    if os.path.isdir(os.path.join(proc, 'self')):
+        ticks = {g: 0 for g in want}
+        d_state = {}
+        # Build a full (pid -> state, ppid, pgid, sid, ticks, path) table, attribute whole trees via pgid/sid/PPID,
+        # and record D-state processes and wchan (skipping smaps_rollup on D-state processes to avoid NFS mmap_lock stalls).
+        ptbl = {}
+        for e in os.scandir(proc):
+            if not e.name.isdigit():
                 continue
-            j = _read_json(self.path('running', f))
-            if not isinstance(j, dict) or not j.get('attempt'):
+            try:
+                f_ = open(e.path + '/stat').read().rsplit(')', 1)[1].split()
+                ptbl[int(e.name)] = (f_[0], int(f_[1]), int(f_[2]), int(f_[3]),
+                                     int(f_[11]) + int(f_[12]) + int(f_[13]) + int(f_[14]), e.path)
+            except (OSError, ValueError, IndexError, StopIteration):
                 continue
-            if j.get('array') or not j.get('pid'):
-                self.emit('exit', attempt=j['attempt'], rc=-1, reason='agent restarted: array worker pipe closed')
-                if j.get('pid') and group_alive(j['pid']):
-                    os.killpg(j['pid'], signal.SIGTERM)
-                os.remove(self.path('running', f))
-                continue
-            r = j.get('rcpt')
-            if isinstance(r, dict) and r.get('cpu_v') != CPU_RCPT_V:     # reset legacy CPU accumulators
-                for k in ('cpu_n', 'cpu_sum', 'cpu_first', 'cpu_last'):
-                    r.pop(k, None)
-                r['cpu_v'] = CPU_RCPT_V
-            self.jobs[j['attempt']] = j
+        for pid, (st, ppid, pgid, sid, tk, epath) in ptbl.items():
+            g = pgid if pgid in want else (sid if sid in want else None)
+            if g is None:
+                seen, cur = {pid}, ppid
+                while cur > 1 and cur not in seen:
+                    if cur in want:
+                        g = cur
+                        break
+                    seen.add(cur)
+                    pinfo = ptbl.get(cur)
+                    if not pinfo:
+                        break
+                    if pinfo[2] in want:
+                        g = pinfo[2]
+                        break
+                    if pinfo[3] in want:
+                        g = pinfo[3]
+                        break
+                    cur = pinfo[1]
+            if g in want:
+                ticks[g] += tk
+                if st == 'D':
+                    wchan = _read_proc(epath + '/wchan').strip()[:80]
+                    ent = d_state.setdefault(g, dict(pids=[], wchan=''))
+                    ent['pids'].append(pid)
+                    if wchan and wchan != '0' and not ent['wchan']:
+                        ent['wchan'] = wchan
+                else:
+                    try:
+                        out[g] += _pss_charge_kb(epath + '/smaps_rollup') / 2**20
+                    except OSError:
+                        pass
+        GROUP_TICKS.clear()
+        GROUP_TICKS.update(ticks)
+        GROUP_D_STATE.clear()
+        GROUP_D_STATE.update(d_state)
+        return out
+    ps = subprocess.run(['ps', '-axo', 'pgid=,sess=,rss='], capture_output=True, text=True).stdout
+    for line in ps.splitlines():
+        f_ = line.split()
+        try:
+            g, rss = int(f_[0]), int(f_[-1])
+        except (ValueError, IndexError):
+            continue
+        if g not in want and len(f_) == 3 and f_[1].isdigit():   # macOS sess is a kernel pointer, not a numeric SID
+            g = int(f_[1])
+        if g in want:
+            out[g] += rss / 2**20
+    return out
 
-    # ------------------------------------------------------------ Metrics & sampling
+
+def tick_cores(prev_t, cur_t, debt, dt_s, hz, cap):
+    """Compute per-group CPU cores for this interval plus updated tick debt.
+    Because /proc scans are non-atomic, child reaping between reads can cause temporary negative deltas or spikes;
+    negative deltas carry forward as one-interval debt and per-interval cores are capped at host core count."""
+    per, new_debt = {}, {}
+    for g, c in cur_t.items():
+        if g not in prev_t:
+            continue
+        raw = c - prev_t[g]
+        val = raw + debt.get(g, 0)
+        new_debt[g] = min(0, raw)
+        per[g] = min(float(cap), max(0.0, val / (dt_s * hz)))
+    return per, new_debt
+
+
+class TelemetryMixin:
+    """Sampling, GPU/CPU telemetry, progress rates, and resource receipts."""
+
     def gpu_state(self):
         """Return {index: {used, util, temp, ext}}, or None if unreadable (blocks new GPU jobs). ext is external VRAM (None if unknown)."""
         src = self.cfg.get('gpu_source', '')
@@ -719,11 +504,6 @@ class Agent:
             return r
         except (OSError, ValueError, KeyError, subprocess.TimeoutExpired):
             return None
-
-    def nice_prefix(self, j):
-        """Run CPU-only jobs at lower priority so GPU training and data loaders get CPU first. Set cfg cpu_job_nice=0 to disable."""
-        n = int(self.cfg.get('cpu_job_nice', 15))
-        return ['nice', '-n', str(n)] if n and j.get('gpu') in (None, '') else []
 
     def _pid_seen(self):
         if getattr(self, '_seen', None) is None:       # persisted so restarts still know which PIDs predated our jobs
@@ -851,217 +631,6 @@ class Agent:
                 row['state'] = 'absent'      # sliding-window GPU utilization exceeds threshold
             out[idx] = row
         return out
-
-    def cu_gate(self, idx):
-        """Credit-balance floor for on-demand cloud GPUs (e.g. Colab): report acquirable only when
-        balance - active session reserves - 1h for the new session >= floor; never acquire if balance is unreadable.
-        Drops floor to 0 when an expiring credit tranche is within 14 days of its exhaust_lead_days cutoff."""
-        c = self.cfg.get('cu_gate')
-        if not c:
-            return True
-        st = _read_json(c['balance_file'], {}) or {}
-        bal = st.get('balance_cu')
-        if not isinstance(bal, (int, float)):
-            return False
-        cp = ((_read_json(c.get('policy_file', ''), {}) or {}).get('colab') or {})
-        floor = float(cp.get('cu_floor', c.get('floor', 100)))
-        lead_days = float(cp.get('exhaust_lead_days', 10.0))
-        rates, now, seen = c.get('rates') or {}, time.time(), float(st.get('observed_ts') or 0)
-        for tr in st.get('tranches') or ():
-            try:
-                if float(tr.get('remaining_cu') or 0) <= 1e-6:
-                    continue
-                exp_s = str(tr.get('expires_at') or '')
-                if not exp_s:
-                    continue
-                from datetime import datetime, timezone, timedelta
-                dt = datetime.fromisoformat(exp_s.replace('Z', '+00:00'))
-                if dt.tzinfo is None:
-                    dt = dt.replace(tzinfo=timezone(timedelta(hours=8)))
-                if (dt.timestamp() - lead_days * 86400.0 - now) / 86400.0 <= 14.0:
-                    floor = 0.0
-                    break
-            except (ValueError, TypeError):
-                continue
-        held = sum(float(rates.get(str(k), 10)) * ((now - max(float(v.get('started') or now), seen)) / 3600 + 1)
-                   for k, v in (_read_json(c['sessions_file'], {}) or {}).items())
-        return bal - held - float(rates.get(str(idx), 10)) >= floor
-
-    def pause_reason(self):
-        if os.path.exists(self.path('PAUSE')) or any(os.path.exists(os.path.expanduser(p)) for p in self.cfg.get('pause_files', [])):
-            return 'pause_file'
-        if self.cfg.get('disk_path'):
-            try:
-                if shutil.disk_usage(self.cfg['disk_path']).free / 2**30 < self.cfg.get('disk_min_gb', 0):
-                    return 'disk_low'
-            except OSError:
-                return 'disk_err'
-        for dp, dmin in (self.cfg.get('extra_disk_floors') or {}).items():
-            try:
-                if shutil.disk_usage(dp).free / 2**30 < float(dmin):
-                    return f'disk_low:{dp}'
-            except OSError:
-                return f'disk_err:{dp}'
-        if self.cfg.get('mem_min_avail_gb') and (getattr(self, 'memrow', None) or {}).get('avail_gib', 1e9) < self.cfg['mem_min_avail_gb']:
-            return 'mem_low'
-        if self.cfg.get('hot_c') and self.gs:
-            if max(v['temp'] for v in self.gs.values()) >= self.cfg['hot_c']:
-                return 'hot'
-        ih = getattr(self, 'io_health', None) or {}
-        if ih.get('paused'):
-            meta_s = f", meta={ih['meta_ms']}ms" if ih.get('meta_ms') is not None else ''
-            return f"IO_DEGRADED:nas_io_stall({ih.get('mb_s')} MB/s{meta_s} @{ih.get('path') or 'nas'})"
-        return ''
-
-    def paused(self):
-        return bool(self.pause_reason())
-
-    def io_probe_paths(self):
-        """Shared/network storage paths to probe: use explicit io_probe config if set, else auto-detect network mounts under work/data/XP_DATA."""
-        cfg_io = self.cfg.get('io_probe')
-        if cfg_io is False or (isinstance(cfg_io, dict) and cfg_io.get('enabled') is False):
-            return []
-        paths = []
-        if isinstance(cfg_io, list):
-            paths.extend(str(x) for x in cfg_io if x)
-        elif isinstance(cfg_io, dict):
-            for x in (cfg_io.get('paths') or ()):
-                if x:
-                    paths.append(str(x))
-            if cfg_io.get('path'):
-                paths.append(str(cfg_io['path']))
-        if not paths:
-            xp_data = (self.cfg.get('env') or {}).get('XP_DATA') or ''
-            cands = [getattr(self, 'work', ''), getattr(self, 'data', ''), xp_data]
-            paths = detect_net_fs_paths([c for c in cands if c], dedup_mount=True)
-        out = []
-        for p in paths:
-            ep = os.path.expanduser(str(p))
-            if ep not in out:
-                out.append(ep)
-        return out
-
-    def run_io_probe(self, now=None, probe_fn=None, meta_fn=None):
-        """Single-flight background probe for shared-storage read throughput and small-file metadata latency.
-        Marks IO_DEGRADED immediately on timeout, read < stall_mb_s, or metadata >= meta_stall_ms, or after pause_rounds degraded probes;
-        auto-resumes after resume_rounds healthy probes without blocking heartbeats."""
-        paths = self.io_probe_paths()
-        if not paths:
-            return getattr(self, 'io_health', None)
-        tnow = time.time() if now is None else float(now)
-        cfg_io = self.cfg.get('io_probe') if isinstance(self.cfg.get('io_probe'), dict) else {}
-        min_mb_s = float(cfg_io.get('min_mb_s', 12.0))
-        stall_mb_s = float(cfg_io.get('stall_mb_s', min(2.0, min_mb_s)))
-        resume_mb_s = float(cfg_io.get('resume_mb_s', max(min_mb_s * 1.5, 20.0)))
-        pause_rounds = max(1, int(cfg_io.get('pause_rounds', 2)))
-        resume_rounds = max(1, int(cfg_io.get('resume_rounds', 2)))
-        probe_mb = float(cfg_io.get('probe_mb', 4.0))
-        probe_bytes = int(probe_mb * 1024 * 1024)
-        timeout_s = float(cfg_io.get('timeout_s', 6.0))
-        meta_files = int(cfg_io.get('meta_files', 16))
-        meta_max_ms = float(cfg_io.get('meta_max_ms', 800.0))
-        meta_stall_ms = float(cfg_io.get('meta_stall_ms', max(2000.0, meta_max_ms * 2.0)))
-        meta_resume_ms = float(cfg_io.get('meta_resume_ms', min(400.0, meta_max_ms * 0.6)))
-
-        prev = dict(getattr(self, 'io_health', None) or {})
-        was_paused = bool(prev.get('paused'))
-
-        def _apply(ok, stalled, worst_mb, worst_path, err, worst_meta=None):
-            meta_healthy = (worst_meta is None) or (worst_meta <= meta_resume_ms)
-            mb_healthy = (worst_mb is None) or (worst_mb >= resume_mb_s)
-            fully_healthy = bool(ok and mb_healthy and meta_healthy)
-            prev_bad = int(prev.get('bad_streak') or 0)
-            if not ok:
-                bad_s = prev_bad + 1
-            elif fully_healthy:
-                bad_s = 0
-            else:
-                # Keep bad_streak in the hysteresis band (min_mb_s <= mb_s < resume_mb_s) so jitter does not bypass pausing.
-                bad_s = prev_bad
-            # Resume once throughput is back >= min_mb_s and metadata <= meta_resume_ms for resume_rounds; bad_streak resets only at >= resume_mb_s.
-            recovered = bool(ok and ((worst_mb is None) or (worst_mb >= min_mb_s)) and meta_healthy)
-            good_s = (int(prev.get('good_streak') or 0) + 1) if recovered else 0
-            if stalled or (not ok and bad_s >= pause_rounds):
-                paused = True
-            elif was_paused:
-                paused = not (good_s >= resume_rounds)
-            else:
-                paused = False
-            read_s = round(probe_mb / worst_mb, 2) if (worst_mb is not None and worst_mb > 0) else None
-            rec = dict(
-                ok=ok, paused=paused, stalled=bool(stalled),
-                status='IO_DEGRADED' if paused else ('degraded' if not ok else 'ok'),
-                mb_s=worst_mb, read_s=read_s, meta_ms=worst_meta, path=worst_path,
-                min_mb_s=min_mb_s, stall_mb_s=stall_mb_s, resume_mb_s=resume_mb_s,
-                meta_max_ms=meta_max_ms, meta_stall_ms=meta_stall_ms, meta_resume_ms=meta_resume_ms,
-                resume_rounds=resume_rounds,
-                err=err[:160] if err else '',
-                bad_streak=bad_s, good_streak=good_s, ts=round(tnow, 1),
-            )
-            self.io_health = rec
-            if paused and not was_paused:
-                print(json.dumps(dict(event='NAS_IO_STALL', host=getattr(self, 'host', ''), **rec)), flush=True)
-            elif not paused and was_paused:
-                print(json.dumps(dict(event='NAS_IO_RECOVERED', host=getattr(self, 'host', ''), **rec)), flush=True)
-            return rec
-
-        prev_th = getattr(self, '_io_probe_thread', None)
-        if prev_th is not None and prev_th.is_alive():
-            return _apply(False, True, 0.0, prev.get('path') or paths[0], f'probe thread still hung (> {timeout_s:g}s)')
-
-        run_default_meta = (probe_fn is None and meta_fn is None and meta_files > 0)
-        fn = probe_fn or (lambda p: measure_dir_read_mb_s(p, host=getattr(self, 'host', 'node'), probe_bytes=probe_bytes))
-        mfn = meta_fn or ((lambda p: measure_dir_meta_ms(p, host=getattr(self, 'host', 'node'), n_files=meta_files)) if run_default_meta else None)
-        res_box = {}
-        done = threading.Event()
-
-        def _worker():
-            worst_mb, worst_meta, worst_path, err = None, None, paths[0], ''
-            for p in paths:
-                try:
-                    raw_r = fn(p)
-                    if isinstance(raw_r, (tuple, list)) and len(raw_r) >= 3:
-                        mb_s, _, m_ms = raw_r[0], raw_r[1], raw_r[2]
-                    else:
-                        mb_s = raw_r[0]
-                        m_ms = mfn(p) if mfn is not None else None
-                    mb_s = round(float(mb_s), 2)
-                    if m_ms is not None:
-                        m_ms = round(float(m_ms), 1)
-                    if worst_mb is None or mb_s < worst_mb:
-                        worst_mb, worst_path = mb_s, p
-                    if m_ms is not None and (worst_meta is None or m_ms > worst_meta):
-                        worst_meta = m_ms
-                        if worst_mb is None or worst_mb >= min_mb_s:
-                            worst_path = p
-                except Exception as exc:  # noqa: BLE001
-                    worst_mb, worst_path, err = 0.0, p, f'{type(exc).__name__}: {exc}'
-                    break
-            res_box['out'] = (worst_mb, worst_meta, worst_path, err)
-            done.set()
-
-        th = threading.Thread(target=_worker, name='xk-io-probe', daemon=True)
-        self._io_probe_thread = th
-        th.start()
-        if not done.wait(max(0.05, timeout_s)):
-            return _apply(False, True, 0.0, paths[0], f'timeout after {timeout_s:g}s')
-        worst_mb, worst_meta, worst_path, err = res_box.get('out') or (0.0, None, paths[0], 'no probe output')
-        if err:
-            return _apply(False, True, 0.0, worst_path, err, worst_meta)
-        if worst_mb is None and worst_meta is None:
-            return _apply(True, False, None, worst_path, '', None)
-        mb_stall = (worst_mb is not None and worst_mb < stall_mb_s)
-        meta_stall = (worst_meta is not None and worst_meta >= meta_stall_ms)
-        stalled = bool(mb_stall or meta_stall)
-        mb_ok = (worst_mb is None or worst_mb >= min_mb_s)
-        meta_ok = (worst_meta is None or worst_meta <= meta_max_ms)
-        ok = bool(mb_ok and meta_ok)
-        why_parts = []
-        if not mb_ok:
-            why_parts.append(f'read {worst_mb} MB/s < {min_mb_s:g} MB/s')
-        if not meta_ok:
-            why_parts.append(f'meta {worst_meta} ms > {meta_max_ms:g} ms')
-        return _apply(ok, stalled, worst_mb, worst_path, '; '.join(why_parts), worst_meta)
 
     def checkpoint_ts(self, j, now):
         """Read checkpoint timestamp from <root>/checkpoints/<name>.json or the latest stable mtime of declared checkpoint_files."""
@@ -1383,6 +952,578 @@ class Agent:
             n += 1
         return (round(cur, 3), round(pk, 3)) if n else (None, None)
 
+    # ------------------------------------------------------------ Telemetry
+    def _cpu_sample(self):
+        """Return (busy_s, total_s, cores); uses cgroup CPU quota when configured."""
+        quota = None
+        try:
+            q, per = open('/sys/fs/cgroup/cpu.max').read().split()[:2]
+            quota = None if q == 'max' else int(q) / int(per)
+        except (OSError, ValueError):
+            pass
+        if quota:
+            us = next(int(l.split()[1]) for l in open('/sys/fs/cgroup/cpu.stat') if l.startswith('usage_usec'))
+            return us / 1e6, time.time() * quota, quota
+        if not os.path.exists('/proc/stat'):      # macOS: no /proc; report 0 busy time rather than failing telemetry
+            return 0.0, time.time() * (os.cpu_count() or 1), float(os.cpu_count() or 1)
+        v = list(map(int, open('/proc/stat').readline().split()[1:]))
+        hz = os.sysconf('SC_CLK_TCK')
+        return (sum(v) - v[3] - v[4]) / hz, sum(v) / hz, float(os.cpu_count() or 1)
+
+    def _gpu_basic(self):
+        src = self.cfg.get('gpu_source', '')
+        if not src and self.cfg.get('telemetry_statusfile'):
+            st = _read_json(self.cfg['telemetry_statusfile'], {}) or {}
+            rows = st.get('gpus') or {}
+            age = time.time() - float(st.get('ts') or 0)
+            if rows and age <= 300:
+                return [dict(i=str(k), used=float(v.get('mem_used_mib', 0)),
+                             total=float(v.get('mem_total_mib') or self.gpus.get(str(k), {}).get('total_gib', 24) * 1024),
+                             util=float(v.get('util_pct', 0)), temp=float(v.get('temp_c', 0)), name=v.get('name', 'GPU'),
+                             stale=age > 180 or not st.get('ok', True))
+                        for k, v in rows.items() if isinstance(v, dict)], {}
+            return [], {}
+        if src.startswith('statusfile:'):
+            st = json.load(open(src.split(':', 1)[1]))
+            rows = st.get('gpus') or {next(iter(self.gpus), '0'): st}
+            age = time.time() - st.get('ts', 0)
+            return [dict(i=str(k), used=float(v['mem_used_mib']), total=float(v.get('mem_total_mib') or self.gpus.get(str(k), {}).get('total_gib', 24) * 1024),
+                         util=float(v['util_pct']), temp=float(v.get('temp_c', 0)), name=v.get('name', 'GPU'), stale=age > 180 or not st.get('ok', True))
+                    for k, v in rows.items()], {}
+        if not src.startswith('nvidia-smi:'):
+            return [], {}
+        exe = src.split(':', 1)[1]
+        out = subprocess.run([exe, '--query-gpu=index,memory.used,memory.total,utilization.gpu,temperature.gpu,name,uuid',
+                              '--format=csv,noheader,nounits'], capture_output=True, text=True, timeout=5).stdout   # short timeout so driver stalls drop fewer samples
+        rows, uu = [], {}
+        for line in out.strip().splitlines():
+            f = [x.strip() for x in line.split(',')]
+            if len(f) < 7 or not f[1].replace('.', '').isdigit():
+                continue
+            rows.append(dict(i=f[0], used=float(f[1]), total=float(f[2]), util=float(f[3]) if f[3].replace('.', '').isdigit() else None,
+                             temp=float(f[4]) if f[4].replace('.', '').isdigit() else None, name=f[5]))
+            uu[f[6]] = f[0]
+        return rows, uu
+
+    def _gproc(self, uu):
+        """Per-GPU own vs external VRAM. In container mode (device_pids_foreign) host PIDs cannot be matched, so hub falls back to job accounting."""
+        exe = self.cfg.get('gpu_source', '').split(':', 1)[1] if self.cfg.get('gpu_source', '').startswith('nvidia-smi:') else None
+        if not exe or self.cfg.get('device_pids_foreign'):
+            return {}
+        out = subprocess.run([exe, '--query-compute-apps=gpu_uuid,pid,used_memory', '--format=csv,noheader,nounits'],
+                             capture_output=True, text=True, timeout=30).stdout
+        me, mine_pg = os.getuid(), {j.get('pid') for j in self.jobs.values()}
+        res = {i: dict(own_mib=0.0, other_mib=0.0, own_n=0, other_n=0, exact=True, other_procs=[], jobs_mib={}) for i in uu.values()}
+        import pwd
+        for line in out.strip().splitlines():
+            try:
+                gu, pid, mib = [x.strip() for x in line.split(',')][:3]
+                pid, mib = int(pid), float(mib)
+            except ValueError:
+                continue
+            g = res.get(uu.get(gu))
+            if g is None:
+                continue
+            try:
+                uid = os.stat(f'/proc/{pid}').st_uid
+            except OSError:
+                uid = None
+            try:
+                pg = job_group(pid, mine_pg)
+            except OSError:
+                pg = None
+            if uid == me or pg in mine_pg:
+                g['own_mib'] += mib
+                g['own_n'] += 1
+                if pg in mine_pg:
+                    name = next((j['name'] for j in self.jobs.values() if j.get('pid') == pg), None)
+                    if name:
+                        g['jobs_mib'][name] = g['jobs_mib'].get(name, 0.0) + mib
+            else:
+                g['other_mib'] += mib
+                g['other_n'] += 1
+                if len(g['other_procs']) < 8:
+                    try:
+                        user = pwd.getpwuid(uid).pw_name if uid is not None else '?'
+                    except KeyError:
+                        user = f'uid{uid}'
+                    try:
+                        comm = open(f'/proc/{pid}/comm').read().strip()
+                    except OSError:
+                        comm = '?'
+                    g['other_procs'].append(dict(user=user, pid=pid, mib=mib, comm=comm))
+        return res
+
+    def telemetry_loop(self):
+        period, gp_every = float(self.cfg.get('tele_s', 1)), float(self.cfg.get('gproc_s', 10))
+        gp_min_gap = float(self.cfg.get('gproc_min_gap_s', 1.5))
+        prev, fails = None, 0
+        gpx = dict(uu={}, gp={}, ts=0.0)
+        gp_ev = threading.Event()
+        last_used, last_jids, last_gp_trig = {}, None, 0.0
+
+        def gproc_loop():       # per-process GPU attribution can take several seconds; run off the 1s sample loop
+            while True:
+                gp_ev.clear()
+                t1 = time.time()
+                try:
+                    if gpx['uu']:
+                        gpx['gp'], gpx['ts'] = self._gproc(dict(gpx['uu'])), t1
+                except Exception:  # noqa: BLE001
+                    pass
+                elapsed = time.time() - t1
+                if gp_ev.is_set():
+                    time.sleep(max(0.0, gp_min_gap - elapsed))
+                else:
+                    gp_ev.wait(max(1.0, gp_every - elapsed))
+        threading.Thread(target=gproc_loop, daemon=True).start()
+        # Decouple sampling from HTTP posting so transient link stalls do not drop samples; include a 30s recent ring buffer for backfill.
+        recent, box, ev = [], dict(body=None), threading.Event()
+
+        def sender():
+            sfails = 0
+            while True:
+                ev.wait(5)
+                ev.clear()
+                body = box['body']
+                if body is None:
+                    continue
+                try:
+                    self.client.call('POST', '/v1/telemetry', body, timeout=10)
+                    sfails = 0
+                except Exception as e:  # noqa: BLE001 — telemetry errors must not affect scheduling or jobs
+                    sfails += 1
+                    if sfails in (1, 10) or sfails % 300 == 0:
+                        print(json.dumps(dict(event='telemetry_error', error=repr(e)[:200], fails=sfails)), flush=True)
+                    time.sleep(min(30.0, period * sfails) if sfails >= 5 else 0)
+        threading.Thread(target=sender, daemon=True).start()
+        while True:
+            t0 = time.time()
+            try:
+                gpus, uu = self._gpu_basic()
+                if uu:
+                    gpx['uu'] = uu
+                cur_used = {str(g['i']): float(g.get('used') or 0) for g in gpus}
+                with self.lock:
+                    cur_jids = frozenset(self.jobs.keys())
+                # Wake _gproc immediately when VRAM shifts >=256 MiB, active jobs change, or on startup.
+                vram_jumped = any(abs(cur_used.get(k, 0.0) - last_used.get(k, 0.0)) >= 256.0
+                                  for k in set(cur_used) | set(last_used))
+                jobs_changed = (last_jids is not None and cur_jids != last_jids)
+                if (gpx['ts'] == 0.0 or vram_jumped or jobs_changed) and (t0 - last_gp_trig >= gp_min_gap) and gpx['uu']:
+                    last_gp_trig = t0
+                    gp_ev.set()
+                last_used, last_jids = cur_used, cur_jids
+                gp, gp_ts = gpx['gp'], gpx['ts']
+                cur = self._cpu_sample()
+                busy = None
+                if prev and cur[1] > prev[1]:
+                    busy = round(100 * min(1.0, max(0.0, (cur[0] - prev[0]) / (cur[1] - prev[1]))), 1)
+                    self.cpu_view = (busy, cur[2])
+                try:
+                    self.host_load1m = round(os.getloadavg()[0], 2)
+                except OSError:
+                    self.host_load1m = None
+                prev = cur
+                avail, total = effective_available_gib()
+                disks = []
+                for d in [self.cfg.get('disk_path')] + list(self.cfg.get('disk_paths') or []):
+                    if d:
+                        try:
+                            u = shutil.disk_usage(d)
+                            disks.append(dict(path=d, total_gb=u.total / 2**30, free_gb=u.free / 2**30))
+                        except OSError:
+                            pass
+                with self.lock:
+                    names = [j['name'] for j in self.jobs.values()]
+                    cbj = {j['name']: j.get('cpu_cores') for j in self.jobs.values() if j.get('cpu_cores') is not None}
+                    cgj = {j['name']: j.get('cpu_granted') or j.get('cpu') for j in self.jobs.values()}
+                prog = {}
+                for n in names:
+                    pr = _read_json(self.path('progress', n + '.json'))
+                    if isinstance(pr, dict):
+                        prog[n] = pr
+                body = dict(host=self.host, ts=t0, gpus=gpus, gproc=gp, gproc_ts=gp_ts, cpu_busy_pct=busy, cpu_cores=cur[2],
+                            nproc=os.cpu_count(), load1=os.getloadavg()[0], mem_total_gb=total, mem_avail_gb=avail, disks=disks,
+                            progress=prog, own_whole=bool(self.cfg.get('own_whole')),
+                            cpu_own_cores=getattr(self, 'own_cpu_cores', None), mem_own_gb=getattr(self, 'own_mem_gib', None),
+                            cpu_by_job=cbj, cpu_grant_by_job=cgj)
+                recent.append(dict(ts=t0, cpu=busy, g=[[g['i'], g['used'], g['util']] for g in gpus]))
+                del recent[:-30]
+                body['recent'] = list(recent)
+                box['body'] = body
+                ev.set()
+                fails = 0
+            except Exception as e:  # noqa: BLE001 — telemetry errors must not affect scheduling or jobs
+                fails += 1
+                if fails in (1, 10) or fails % 300 == 0:
+                    print(json.dumps(dict(event='telemetry_error', error=repr(e)[:200], fails=fails)), flush=True)
+            time.sleep(max(0.2, period - (time.time() - t0)) if fails < 5 else min(60, period * fails))
+
+
+# ==============================================================================
+# Section: protect.py (from x_sched/agent_src/protect.py)
+# ==============================================================================
+
+def detect_net_fs_paths(candidates, mounts_path='/proc/mounts', dedup_mount=False):
+    """Return directories residing on network/shared filesystems (NFS/Lustre/GPFS/Ceph, etc.); real mounts override autofs."""
+    by_mp = {}
+    try:
+        with open(mounts_path, encoding='utf-8', errors='replace') as fh:
+            for line in fh:
+                parts = line.split()
+                if len(parts) >= 3:
+                    mp = parts[1].replace('\\040', ' ').rstrip('/') or '/'
+                    fstype = parts[2].lower()
+                    if fstype == 'autofs' and mp in by_mp:
+                        continue
+                    by_mp[mp] = fstype
+    except OSError:
+        return []
+    if not by_mp:
+        return []
+    mounts = sorted(((0 if mp == '/' else len(mp), mp, ft) for mp, ft in by_mp.items()), key=lambda x: -x[0])
+    out, seen_mp = [], set()
+    for p in candidates:
+        if not p:
+            continue
+        rp = os.path.realpath(os.path.expanduser(str(p)))
+        for _, mp, fstype in mounts:
+            if mp == '/' or rp == mp or rp.startswith(mp + '/'):
+                if fstype in NET_FS_TYPES and rp not in out and (not dedup_mount or mp not in seen_mp):
+                    out.append(rp)
+                    seen_mp.add(mp)
+                break
+    return out
+
+
+def measure_dir_read_mb_s(directory, host='node', probe_bytes=4 * 1024 * 1024):
+    """Measure sequential read throughput (MB/s) bypassing page cache (posix_fadvise DONTNEED), default 4 MB, to detect stalled NAS mounts."""
+    d = os.path.expanduser(str(directory))
+    if not os.path.isdir(d):
+        raise FileNotFoundError(f'probe dir missing: {d}')
+    safe_h = re.sub(r'[^A-Za-z0-9_.-]+', '_', str(host or 'node'))
+    probe_path = os.path.join(d, f'.xk_io_probe.{safe_h}.bin')
+    target = max(1024 * 1024, int(probe_bytes))
+    read_target = probe_path
+    try:
+        need_write = (not os.path.isfile(probe_path)) or os.path.getsize(probe_path) < target
+        if need_write:
+            tmp = f'{probe_path}.tmp.{os.getpid()}'
+            chunk = b'XKIO' * 262144
+            rem = target
+            with open(tmp, 'wb') as f:
+                while rem > 0:
+                    n = min(rem, len(chunk))
+                    f.write(chunk[:n])
+                    rem -= n
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, probe_path)
+    except OSError:
+        read_target = ''
+        try:
+            for e in os.scandir(d):
+                if e.is_file(follow_symlinks=True):
+                    st = e.stat()
+                    if st.st_size >= 1024 * 1024:
+                        read_target = e.path
+                        target = min(target, st.st_size)
+                        break
+        except OSError:
+            pass
+        if not read_target:
+            raise
+    fd = os.open(read_target, os.O_RDONLY)
+    try:
+        if hasattr(os, 'posix_fadvise') and hasattr(os, 'POSIX_FADV_DONTNEED'):
+            try:
+                os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+            except OSError:
+                pass
+        t0 = time.monotonic()
+        total = 0
+        while total < target:
+            buf = os.read(fd, min(1024 * 1024, target - total))
+            if not buf:
+                break
+            total += len(buf)
+        dt = max(time.monotonic() - t0, 1e-4)
+        if hasattr(os, 'posix_fadvise') and hasattr(os, 'POSIX_FADV_DONTNEED'):
+            try:
+                os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+            except OSError:
+                pass
+    finally:
+        os.close(fd)
+    return round((total / float(1024 * 1024)) / dt, 2), read_target
+
+
+def measure_dir_meta_ms(directory, host='node', n_files=16):
+    """Measure small-file metadata + cold-read latency (ms) via stat+open+DONTNEED+read(4KB)*n_files to detect degraded shared storage."""
+    d = os.path.expanduser(str(directory))
+    if not os.path.isdir(d):
+        raise FileNotFoundError(f'meta probe dir missing: {d}')
+    cnt = max(4, int(n_files))
+    safe_h = re.sub(r'[^A-Za-z0-9_.-]+', '_', str(host or 'node'))
+    mdir = os.path.join(d, f'.xk_io_meta.{safe_h}')
+    targets = []
+    try:
+        os.makedirs(mdir, exist_ok=True)
+        payload = b'XKM0' * 1024
+        for i in range(cnt):
+            fp = os.path.join(mdir, f'f{i:02d}.bin')
+            if not os.path.isfile(fp) or os.path.getsize(fp) < 4096:
+                with open(fp, 'wb') as f:
+                    f.write(payload)
+            targets.append(fp)
+    except OSError:
+        targets = []
+        try:
+            for e in os.scandir(d):
+                if e.is_file(follow_symlinks=True):
+                    targets.append(e.path)
+                    if len(targets) >= cnt:
+                        break
+        except OSError:
+            pass
+    if not targets:
+        return 0.0
+    t0 = time.monotonic()
+    for fp in targets:
+        os.stat(fp)
+        fd = os.open(fp, os.O_RDONLY)
+        try:
+            if hasattr(os, 'posix_fadvise') and hasattr(os, 'POSIX_FADV_DONTNEED'):
+                try:
+                    os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+                except OSError:
+                    pass
+            os.read(fd, 4096)
+            if hasattr(os, 'posix_fadvise') and hasattr(os, 'POSIX_FADV_DONTNEED'):
+                try:
+                    os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+                except OSError:
+                    pass
+        finally:
+            os.close(fd)
+    return round((time.monotonic() - t0) * 1000.0, 1)
+
+
+class ProtectMixin:
+    """Memory/thermal/storage guards, credit gate, capability detection, bwrap guard, and zombie scanning."""
+
+    def cu_gate(self, idx):
+        """Credit-balance floor for on-demand cloud GPUs (e.g. Colab): report acquirable only when
+        balance - active session reserves - 1h for the new session >= floor; never acquire if balance is unreadable.
+        Drops floor to 0 when an expiring credit tranche is within 14 days of its exhaust_lead_days cutoff."""
+        c = self.cfg.get('cu_gate')
+        if not c:
+            return True
+        st = _read_json(c['balance_file'], {}) or {}
+        bal = st.get('balance_cu')
+        if not isinstance(bal, (int, float)):
+            return False
+        cp = ((_read_json(c.get('policy_file', ''), {}) or {}).get('colab') or {})
+        floor = float(cp.get('cu_floor', c.get('floor', 100)))
+        lead_days = float(cp.get('exhaust_lead_days', 10.0))
+        rates, now, seen = c.get('rates') or {}, time.time(), float(st.get('observed_ts') or 0)
+        for tr in st.get('tranches') or ():
+            try:
+                if float(tr.get('remaining_cu') or 0) <= 1e-6:
+                    continue
+                exp_s = str(tr.get('expires_at') or '')
+                if not exp_s:
+                    continue
+                from datetime import datetime, timezone, timedelta
+                dt = datetime.fromisoformat(exp_s.replace('Z', '+00:00'))
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone(timedelta(hours=8)))
+                if (dt.timestamp() - lead_days * 86400.0 - now) / 86400.0 <= 14.0:
+                    floor = 0.0
+                    break
+            except (ValueError, TypeError):
+                continue
+        held = sum(float(rates.get(str(k), 10)) * ((now - max(float(v.get('started') or now), seen)) / 3600 + 1)
+                   for k, v in (_read_json(c['sessions_file'], {}) or {}).items())
+        return bal - held - float(rates.get(str(idx), 10)) >= floor
+
+    def pause_reason(self):
+        if os.path.exists(self.path('PAUSE')) or any(os.path.exists(os.path.expanduser(p)) for p in self.cfg.get('pause_files', [])):
+            return 'pause_file'
+        if self.cfg.get('disk_path'):
+            try:
+                if shutil.disk_usage(self.cfg['disk_path']).free / 2**30 < self.cfg.get('disk_min_gb', 0):
+                    return 'disk_low'
+            except OSError:
+                return 'disk_err'
+        for dp, dmin in (self.cfg.get('extra_disk_floors') or {}).items():
+            try:
+                if shutil.disk_usage(dp).free / 2**30 < float(dmin):
+                    return f'disk_low:{dp}'
+            except OSError:
+                return f'disk_err:{dp}'
+        if self.cfg.get('mem_min_avail_gb') and (getattr(self, 'memrow', None) or {}).get('avail_gib', 1e9) < self.cfg['mem_min_avail_gb']:
+            return 'mem_low'
+        if self.cfg.get('hot_c') and self.gs:
+            if max(v['temp'] for v in self.gs.values()) >= self.cfg['hot_c']:
+                return 'hot'
+        ih = getattr(self, 'io_health', None) or {}
+        if ih.get('paused'):
+            meta_s = f", meta={ih['meta_ms']}ms" if ih.get('meta_ms') is not None else ''
+            return f"IO_DEGRADED:nas_io_stall({ih.get('mb_s')} MB/s{meta_s} @{ih.get('path') or 'nas'})"
+        return ''
+
+    def paused(self):
+        return bool(self.pause_reason())
+
+    def io_probe_paths(self):
+        """Shared/network storage paths to probe: use explicit io_probe config if set, else auto-detect network mounts under work/data/XP_DATA."""
+        cfg_io = self.cfg.get('io_probe')
+        if cfg_io is False or (isinstance(cfg_io, dict) and cfg_io.get('enabled') is False):
+            return []
+        paths = []
+        if isinstance(cfg_io, list):
+            paths.extend(str(x) for x in cfg_io if x)
+        elif isinstance(cfg_io, dict):
+            for x in (cfg_io.get('paths') or ()):
+                if x:
+                    paths.append(str(x))
+            if cfg_io.get('path'):
+                paths.append(str(cfg_io['path']))
+        if not paths:
+            xp_data = (self.cfg.get('env') or {}).get('XP_DATA') or ''
+            cands = [getattr(self, 'work', ''), getattr(self, 'data', ''), xp_data]
+            paths = detect_net_fs_paths([c for c in cands if c], dedup_mount=True)
+        out = []
+        for p in paths:
+            ep = os.path.expanduser(str(p))
+            if ep not in out:
+                out.append(ep)
+        return out
+
+    def run_io_probe(self, now=None, probe_fn=None, meta_fn=None):
+        """Single-flight background probe for shared-storage read throughput and small-file metadata latency.
+        Marks IO_DEGRADED immediately on timeout, read < stall_mb_s, or metadata >= meta_stall_ms, or after pause_rounds degraded probes;
+        auto-resumes after resume_rounds healthy probes without blocking heartbeats."""
+        paths = self.io_probe_paths()
+        if not paths:
+            return getattr(self, 'io_health', None)
+        tnow = time.time() if now is None else float(now)
+        cfg_io = self.cfg.get('io_probe') if isinstance(self.cfg.get('io_probe'), dict) else {}
+        min_mb_s = float(cfg_io.get('min_mb_s', 12.0))
+        stall_mb_s = float(cfg_io.get('stall_mb_s', min(2.0, min_mb_s)))
+        resume_mb_s = float(cfg_io.get('resume_mb_s', max(min_mb_s * 1.5, 20.0)))
+        pause_rounds = max(1, int(cfg_io.get('pause_rounds', 2)))
+        resume_rounds = max(1, int(cfg_io.get('resume_rounds', 2)))
+        probe_mb = float(cfg_io.get('probe_mb', 4.0))
+        probe_bytes = int(probe_mb * 1024 * 1024)
+        timeout_s = float(cfg_io.get('timeout_s', 6.0))
+        meta_files = int(cfg_io.get('meta_files', 16))
+        meta_max_ms = float(cfg_io.get('meta_max_ms', 800.0))
+        meta_stall_ms = float(cfg_io.get('meta_stall_ms', max(2000.0, meta_max_ms * 2.0)))
+        meta_resume_ms = float(cfg_io.get('meta_resume_ms', min(400.0, meta_max_ms * 0.6)))
+
+        prev = dict(getattr(self, 'io_health', None) or {})
+        was_paused = bool(prev.get('paused'))
+
+        def _apply(ok, stalled, worst_mb, worst_path, err, worst_meta=None):
+            meta_healthy = (worst_meta is None) or (worst_meta <= meta_resume_ms)
+            mb_healthy = (worst_mb is None) or (worst_mb >= resume_mb_s)
+            fully_healthy = bool(ok and mb_healthy and meta_healthy)
+            prev_bad = int(prev.get('bad_streak') or 0)
+            if not ok:
+                bad_s = prev_bad + 1
+            elif fully_healthy:
+                bad_s = 0
+            else:
+                # Keep bad_streak in the hysteresis band (min_mb_s <= mb_s < resume_mb_s) so jitter does not bypass pausing.
+                bad_s = prev_bad
+            # Resume once throughput is back >= min_mb_s and metadata <= meta_resume_ms for resume_rounds; bad_streak resets only at >= resume_mb_s.
+            recovered = bool(ok and ((worst_mb is None) or (worst_mb >= min_mb_s)) and meta_healthy)
+            good_s = (int(prev.get('good_streak') or 0) + 1) if recovered else 0
+            if stalled or (not ok and bad_s >= pause_rounds):
+                paused = True
+            elif was_paused:
+                paused = not (good_s >= resume_rounds)
+            else:
+                paused = False
+            read_s = round(probe_mb / worst_mb, 2) if (worst_mb is not None and worst_mb > 0) else None
+            rec = dict(
+                ok=ok, paused=paused, stalled=bool(stalled),
+                status='IO_DEGRADED' if paused else ('degraded' if not ok else 'ok'),
+                mb_s=worst_mb, read_s=read_s, meta_ms=worst_meta, path=worst_path,
+                min_mb_s=min_mb_s, stall_mb_s=stall_mb_s, resume_mb_s=resume_mb_s,
+                meta_max_ms=meta_max_ms, meta_stall_ms=meta_stall_ms, meta_resume_ms=meta_resume_ms,
+                resume_rounds=resume_rounds,
+                err=err[:160] if err else '',
+                bad_streak=bad_s, good_streak=good_s, ts=round(tnow, 1),
+            )
+            self.io_health = rec
+            if paused and not was_paused:
+                print(json.dumps(dict(event='NAS_IO_STALL', host=getattr(self, 'host', ''), **rec)), flush=True)
+            elif not paused and was_paused:
+                print(json.dumps(dict(event='NAS_IO_RECOVERED', host=getattr(self, 'host', ''), **rec)), flush=True)
+            return rec
+
+        prev_th = getattr(self, '_io_probe_thread', None)
+        if prev_th is not None and prev_th.is_alive():
+            return _apply(False, True, 0.0, prev.get('path') or paths[0], f'probe thread still hung (> {timeout_s:g}s)')
+
+        run_default_meta = (probe_fn is None and meta_fn is None and meta_files > 0)
+        fn = probe_fn or (lambda p: measure_dir_read_mb_s(p, host=getattr(self, 'host', 'node'), probe_bytes=probe_bytes))
+        mfn = meta_fn or ((lambda p: measure_dir_meta_ms(p, host=getattr(self, 'host', 'node'), n_files=meta_files)) if run_default_meta else None)
+        res_box = {}
+        done = threading.Event()
+
+        def _worker():
+            worst_mb, worst_meta, worst_path, err = None, None, paths[0], ''
+            for p in paths:
+                try:
+                    raw_r = fn(p)
+                    if isinstance(raw_r, (tuple, list)) and len(raw_r) >= 3:
+                        mb_s, _, m_ms = raw_r[0], raw_r[1], raw_r[2]
+                    else:
+                        mb_s = raw_r[0]
+                        m_ms = mfn(p) if mfn is not None else None
+                    mb_s = round(float(mb_s), 2)
+                    if m_ms is not None:
+                        m_ms = round(float(m_ms), 1)
+                    if worst_mb is None or mb_s < worst_mb:
+                        worst_mb, worst_path = mb_s, p
+                    if m_ms is not None and (worst_meta is None or m_ms > worst_meta):
+                        worst_meta = m_ms
+                        if worst_mb is None or worst_mb >= min_mb_s:
+                            worst_path = p
+                except Exception as exc:  # noqa: BLE001
+                    worst_mb, worst_path, err = 0.0, p, f'{type(exc).__name__}: {exc}'
+                    break
+            res_box['out'] = (worst_mb, worst_meta, worst_path, err)
+            done.set()
+
+        th = threading.Thread(target=_worker, name='xk-io-probe', daemon=True)
+        self._io_probe_thread = th
+        th.start()
+        if not done.wait(max(0.05, timeout_s)):
+            return _apply(False, True, 0.0, paths[0], f'timeout after {timeout_s:g}s')
+        worst_mb, worst_meta, worst_path, err = res_box.get('out') or (0.0, None, paths[0], 'no probe output')
+        if err:
+            return _apply(False, True, 0.0, worst_path, err, worst_meta)
+        if worst_mb is None and worst_meta is None:
+            return _apply(True, False, None, worst_path, '', None)
+        mb_stall = (worst_mb is not None and worst_mb < stall_mb_s)
+        meta_stall = (worst_meta is not None and worst_meta >= meta_stall_ms)
+        stalled = bool(mb_stall or meta_stall)
+        mb_ok = (worst_mb is None or worst_mb >= min_mb_s)
+        meta_ok = (worst_meta is None or worst_meta <= meta_max_ms)
+        ok = bool(mb_ok and meta_ok)
+        why_parts = []
+        if not mb_ok:
+            why_parts.append(f'read {worst_mb} MB/s < {min_mb_s:g} MB/s')
+        if not meta_ok:
+            why_parts.append(f'meta {worst_meta} ms > {meta_max_ms:g} ms')
+        return _apply(ok, stalled, worst_mb, worst_path, '; '.join(why_parts), worst_meta)
+
     def memory_protect(self, now):
         """When available host RAM falls below max(floor, floor_pct * total), terminate agent-owned job groups by (non-cold, CPU-first, filler-first, lowest PreemptCost, highest PSS)."""
         for j in self.jobs.values():
@@ -1443,12 +1584,8 @@ class Agent:
     @staticmethod
     def _is_wsl(proc_version='/proc/version'):
         """Detect WSL2 kernel (where concurrent CLONE_NEWNET under mirrored networking deadlocks rtnl_lock)."""
-        try:
-            with open(proc_version, encoding='utf-8', errors='replace') as fh:
-                v = fh.read().lower()
-            return ('microsoft' in v) or ('wsl' in v)
-        except OSError:
-            return False
+        v = _read_proc(proc_version).lower()
+        return ('microsoft' in v) or ('wsl' in v)
 
     def _forbid_bwrap_netns(self, proc_version='/proc/version'):
         """True on WSL2 (or when cfg['forbid_bwrap_netns'] is explicitly set); disables netns caps & wraps bwrap."""
@@ -1743,11 +1880,7 @@ class Agent:
             return False
 
         def read_wchan(p):
-            try:
-                with open(os.path.join(proc, str(p), 'wchan')) as _wf:
-                    return _wf.read().strip()[:64]
-            except OSError:
-                return ''
+            return _read_proc(os.path.join(proc, str(p), 'wchan')).strip()[:64]
 
         hist = getattr(self, '_proc_cpu_hist', None)
         if hist is None:
@@ -1881,216 +2014,6 @@ class Agent:
         print(json.dumps(dict(ts=time.time(), event='D_ZOMBIE_SCAN_STALLED', timeout_s=tmo)), flush=True)
         return getattr(self, 'd_zombies', None) or []
 
-    # ------------------------------------------------------------ Hub sync
-    def heartbeat(self):
-        self.seq += 1
-        running = {}
-        for aid, j in self.jobs.items():
-            running[aid] = dict(pid=j.get('pid'), t0=j.get('t0'), busy=j.get('busy'), vram_gib=j.get('vram_gib'), pss_gib=j.get('pss_gib'),
-                                ckpt_ts=j.get('ckpt_ts'), receipt=self.receipt(j), progress_age_s=j.get('progress_age_s'),
-                                cpu_now=j.get('cpu_cores'))       # live CPU cores used for hub CPU lending/reclaim
-        for aid in self.waiting:
-            running[aid] = dict(pid=None, waiting='stage')
-        c = self.cfg
-        return dict(seq=self.seq, pool=c.get('pool', 'pool:' + self.host), cpu=self.cpu_cap(), ram_gib=c.get('ram_gib', 0),
-                    paused=self.paused(), caps=self.caps, cards=self.cards(), running=running, agent_sha=self.sha,
-                    acquire_cost=c.get('acquire_cost', 0), boot_s=c.get('boot_s', 0), quota_group=c.get('quota_group', ''),
-                    release_idle_s=c.get('release_idle_s', 600), mem=getattr(self, 'memrow', None), shared_pools=c.get('shared_pools', []),
-                    cpu_phys=(getattr(self, 'cpu_view', (None, None))[1] or os.cpu_count() or 0),
-                    load1m=getattr(self, 'host_load1m', None),
-                    d_zombies=getattr(self, 'd_zombies', None) or [],
-                    disk_write_err=getattr(self, '_disk_write_err', None),
-                    io_health=getattr(self, 'io_health', None),
-                    pause_reason=self.pause_reason())
-
-    def cpu_cap(self):
-        """Reported CPU accounting cap. With cpu_auto on shared hosts, expand from base up to cpu_max using
-        currently free cores (total - load1m - margin) and yield automatically as host load rises.
-        When 1m load >= cpu_overload_mult * phys_cores (default 1.35), clamp cap to current job usage to shed new load."""
-        c = self.cfg
-        base = float(c.get('cpu', os.cpu_count() or 1))
-        ours = sum(max(float(j.get('cpu') or 1), float(j.get('cpu_cores') or 0)) for j in self.jobs.values())
-        cap = base
-        if c.get('cpu_auto'):
-            try:
-                total = float(os.cpu_count() or 1)
-                free = total - os.getloadavg()[0] - float(c.get('cpu_margin', 4))
-                cap = round(max(base, min(float(c.get('cpu_max', total)), ours + max(0.0, free))), 1)
-            except OSError:
-                cap = base
-        load1m = getattr(self, 'host_load1m', None)
-        mult = float(c.get('cpu_overload_mult', 1.35))
-        phys = float((getattr(self, 'cpu_view', (None, None)) or (None, None))[1] or os.cpu_count() or 0)
-        if load1m is not None and phys > 0 and mult > 0 and load1m >= phys * mult:
-            floor = float(c.get('cpu_overload_floor', 1.0))
-            cap = round(min(cap, max(floor, ours)), 1)
-        return cap
-
-    def sync(self, wait):
-        with self.lock:
-            events, acks, hb = list(self.outbox), sorted(self.acks), self.heartbeat()
-        try:
-            resp = self.client.call('POST', '/v1/poll', dict(host=self.host, hb=hb, events=events, acks=acks, wait=wait), timeout=wait + 20)
-        except Exception:  # noqa: BLE001 — offline: keep jobs running and buffer events in local outbox
-            self.connected = False
-            return False
-        self.connected = True
-        with self.lock:
-            if isinstance(resp.get('policy_overrides'), dict):
-                self.policy_ov = dict(resp['policy_overrides'])
-            sent = {e['eid'] for e in events}
-            self.outbox = [e for e in self.outbox if e['eid'] not in sent]
-            self._persist_json(self.path('outbox.json'), self.outbox, label='outbox')
-            self.acks -= set(acks)
-            for cmd in resp.get('cmds', []):
-                if cmd['id'] not in self.handled:
-                    self.handled.add(cmd['id'])
-                    try:
-                        self.handle(cmd)
-                    except Exception as e:  # noqa: BLE001
-                        _safe_log(dict(event='cmd_error', cmd=cmd.get('cmd'), error=repr(e)[:300]))
-                self.acks.add(cmd['id'])
-        if resp.get('agent_sha') and resp['agent_sha'] != self.sha and self.cfg.get('auto_update', True):
-            try:
-                self.self_update(resp['agent_sha'])
-            except OSError as e:
-                self._disk_write_err = dict(ts=round(time.time(), 1), label='self_update', errno=getattr(e, 'errno', None), err=str(e)[:180])
-                _safe_log(dict(event='self_update_error', errno=getattr(e, 'errno', None), error=str(e)[:200]))
-        return True
-
-    def handle(self, c):
-        kind = c['cmd']
-        if kind == 'run':
-            if c['attempt'] in self.jobs or c['attempt'] in self.waiting:
-                return
-            if self.cfg.get('slot_mode') == 'reserve' and _job_gpu_list(c) and self.cfg.get('gpus_file'):
-                booked = {str(k) for k in (_read_json(self.cfg['gpus_file'], {}) or {})}
-                missing_g = [g for g in _job_gpu_list(c) if g not in booked]
-                if missing_g:      # refuse to launch on unbooked GPU in reserve mode
-                    self.emit('exit', attempt=c['attempt'], rc=None, reason=f"lost: gpu {','.join(missing_g)} not booked on this host")
-                    return
-            csig = self._code_sig(c)
-            if csig and not c.get('_code_ready') and not self._code_is_ready(c, csig):
-                # Fetch/extract code snapshots in a background thread so slow links do not stall heartbeats.
-                key = 'code:' + csig
-                self.stages.setdefault(key, 'pending')
-                self.waiting[c['attempt']] = dict(c, wait_stage=[key])
-                threading.Thread(target=self._prep_code, args=(c,), daemon=True).start()
-                return
-            miss = [f for f in c.get('needs_files') or [] if not os.path.exists(os.path.join(self.work, f))]
-            if miss:      # required files absent on host: return to hub as lost for re-dispatch without consuming retries
-                self.acks.add(c['id']) if c.get('id') else None
-                self.emit('exit', attempt=c['attempt'], rc=None, reason='lost: needs_files missing on host: ' + ','.join(miss[:3]))
-                return
-            if c.get('env'):      # resolve requested env tag; return to hub as lost if absent (never fall back to default XP_PY)
-                py = self.env_python(c)
-                if not py:
-                    self.acks.add(c['id']) if c.get('id') else None
-                    self.emit('exit', attempt=c['attempt'], rc=None, reason=f"lost: env {c['env']} missing on host")
-                    return
-                c['xp_py'] = py
-            if any(self.stages.get(a) != 'ok' for a in c.get('wait_stage') or []):
-                self.waiting[c['attempt']] = c
-            else:
-                self.launch(c)
-        elif kind in ('kill', 'drain'):
-            j = self.jobs.get(c['attempt'])
-            if j is None:
-                if self.waiting.pop(c['attempt'], None):
-                    self.emit('exit', attempt=c['attempt'], rc=None, reason='killed before start')
-                return
-            if kind == 'drain':
-                j['draining'] = True
-                ev = j.get('_drain')
-                if ev:
-                    ev.set()
-            elif not j.get('term_at'):
-                j.update(term_at=time.time(), stop_reason=c.get('reason', 'killed'))
-                try:
-                    os.killpg(j['pid'], signal.SIGTERM)
-                except (ProcessLookupError, TypeError):
-                    pass
-            self.save_job(j)
-        elif kind == 'stage':
-            self.stages[c['artifact']] = 'running'
-            threading.Thread(target=self.stage, args=(c,), daemon=True).start()
-        elif kind in ('acquire', 'release'):
-            cmd = self.cfg.get(kind + '_cmd')
-            if cmd:
-                threading.Thread(target=lambda: self.emit('acquired' if kind == 'acquire' else 'released', index=c['index'],
-                                 ok=subprocess.run(cmd.format(index=c['index']), shell=True, capture_output=True).returncode == 0),
-                                 daemon=True).start()
-
-    def local_env_dirs(self):
-        """Ordered search directories for local fast-disk venv mirrors: local_env_dirs, local_env_dir, then <root>/local_envs."""
-        raw = []
-        v_list = self.cfg.get('local_env_dirs')
-        if isinstance(v_list, str):
-            raw.extend(x.strip() for x in v_list.split(',') if x.strip())
-        elif isinstance(v_list, (list, tuple)):
-            raw.extend(str(x).strip() for x in v_list if str(x).strip())
-        if self.cfg.get('local_env_dir'):
-            raw.append(str(self.cfg['local_env_dir']).strip())
-        raw.append(self.path('local_envs'))
-        out = []
-        for d in raw:
-            ep = os.path.expanduser(d)
-            if ep and ep not in out:
-                out.append(ep)
-        return out
-
-    def env_python(self, c):
-        """Resolve env interpreter: prefer verified local mirror (local_env_dirs/<tag>/bin/python + .env_ok), else env_path or $XP_DATA/<tag>."""
-        tag = str(c.get('env') or '').strip()
-        want_sha = str(c.get('env_sha') or '').strip()
-        if tag:
-            for ld in self.local_env_dirs():
-                ed = os.path.join(ld, tag)
-                py = os.path.join(ed, 'bin', 'python')
-                ok_f = os.path.join(ed, '.env_ok')
-                if not (os.path.isfile(py) and os.access(py, os.X_OK) and os.path.isfile(ok_f)):
-                    continue
-                try:
-                    with open(ok_f, encoding='utf-8', errors='replace') as _of:
-                        ok_txt = _of.read(4096)
-                except OSError:
-                    continue
-                if 'lock_sha256=' not in ok_txt:
-                    continue
-                if want_sha and f'lock_sha256={want_sha}' not in ok_txt:
-                    continue
-                return py
-        data = (self.cfg.get('env') or {}).get('XP_DATA') or self.path('data')
-        cands = []
-        if c.get('env_path'):
-            cands.append(os.path.join(c['env_path'].replace('${XP_DATA}', data).replace('$XP_DATA', data), 'bin', 'python'))
-        if tag:
-            cands.append(os.path.join(data, tag, 'bin', 'python'))
-        return next((x for x in cands if os.path.isfile(x) and os.access(x, os.X_OK)), '')
-
-    def stage(self, c):
-        """Stage an artifact onto this host via rate-limited rsync (host:path) or local copy, verifying tree sha256 if provided."""
-        aid = c['artifact']
-        dst = os.path.join(os.path.expandvars(self.job_env({'name': 'stage', 'cpu': 1, 'gpu_gib': 0}).get('XP_DATA') or self.path('data')), aid)
-        src, err = c['src'], ''
-        try:
-            if ':' in src.split('/')[0]:
-                r = subprocess.run(['rsync', '-a', f'--bwlimit={c.get("bwlimit_kbps", 8000)}', src.rstrip('/') + ('/' if not src.endswith(('.gz', '.tar')) else ''), dst],
-                                   capture_output=True, text=True)
-                err = r.stderr[-300:] if r.returncode else ''
-            elif os.path.isdir(src):
-                shutil.copytree(src, dst, dirs_exist_ok=True)
-            else:
-                os.makedirs(os.path.dirname(dst), exist_ok=True)
-                shutil.copy2(src, dst)
-            if not err and c.get('sha256') and tree_sha256(dst) != c['sha256']:
-                err = 'sha256 mismatch after transfer'
-        except OSError as e:
-            err = repr(e)[:300]
-        with self.lock:
-            self.stages[aid] = 'failed' if err else 'ok'
-        self.emit('staged', artifact=aid, ok=not err, path=dst, error=err)
-
     @staticmethod
     def _is_elf_executable(path: str) -> bool:
         try:
@@ -2190,6 +2113,345 @@ class Agent:
             os.chmod(wp + '.tmp', 0o755)
             os.replace(wp + '.tmp', wp)
         return bdir
+
+
+# ==============================================================================
+# Section: code_sync.py (from x_sched/agent_src/code_sync.py)
+# ==============================================================================
+
+class CodeSyncMixin:
+    """Git bare-mirror sync, hub tarball code snapshots, and path-traversal/symlink safety checks."""
+
+    def _code_sig(self, c):
+        gc = str(c.get('git_commit') or '').strip()
+        gd = str(c.get('git_diff_sha') or '').strip()
+        cs = str(c.get('code_sha') or '').strip()
+        if gc:
+            return 'git-' + gc[:16] + ('-' + gd[:12] if gd else '') + ('-' + cs[:12] if cs and not gd else '')
+        return cs
+
+    def _read_head_sig(self):
+        try:
+            return open(self.path('code', 'HEAD.sig')).read().strip()
+        except OSError:
+            return ''
+
+    def _code_is_ready(self, c, csig):
+        if not csig:
+            return True
+        if c.get('git_commit'):
+            return os.path.exists(self.path('code', csig + '.applied')) and self._read_head_sig() == csig
+        return os.path.exists(self.path('code', csig + '.applied'))
+
+    def _find_git_mirror(self):
+        exp = self.cfg.get('git_mirror') or os.environ.get('XK_GIT_MIRROR')
+        if exp:
+            p = os.path.expanduser(exp)
+            return p if os.path.isdir(p) else ''
+        mdir = os.path.expanduser('~/.xkernel/git-mirror')
+        try:
+            for name in sorted(os.listdir(mdir)):
+                p = os.path.join(mdir, name)
+                if name.endswith('.git') and os.path.isdir(p):
+                    return p
+        except OSError:
+            pass
+        return ''
+
+    _UNSAFE_SYMLINK_PREFIXES = (
+        '/etc', '/usr', '/bin', '/sbin', '/lib', '/lib64', '/var', '/tmp',
+        '/private/etc', '/private/var', '/private/tmp', '/proc', '/sys', '/dev', '/boot', '/root',
+    )
+    _UNSAFE_HOME_SUBDIRS = ('.ssh', '.gnupg', '.aws', '.config', '.xkernel')
+
+    def _is_safe_symlink_target(self, target_real: str, work_real: str) -> bool:
+        if target_real == work_real or target_real.startswith(work_real + os.sep):
+            return True
+        for extra in [self.cfg.get('data'), (self.cfg.get('env') or {}).get('XP_DATA'), *(self.cfg.get('allowed_symlink_roots') or [])]:
+            if extra:
+                er = os.path.realpath(os.path.expanduser(str(extra)))
+                if target_real == er or target_real.startswith(er + os.sep):
+                    return True
+        for bad in self._UNSAFE_SYMLINK_PREFIXES:
+            if target_real == bad or target_real.startswith(bad + os.sep):
+                return False
+        home_real = os.path.realpath(os.path.expanduser('~'))
+        for sub in self._UNSAFE_HOME_SUBDIRS:
+            hb = os.path.join(home_real, sub)
+            if target_real == hb or target_real.startswith(hb + os.sep):
+                return False
+        return target_real != '/'
+
+    def _prepare_safe_code_dst(self, work: str, raw_name: str):
+        """Validate code snapshot member path and create parent dirs (allow safe workspace/data symlinks, replace dangling dir symlinks, reject escapes)."""
+        s = str(raw_name or '').replace('\\', '/')
+        while s.startswith('./'):
+            s = s[2:]
+        if not s or s.startswith('/') or (len(s) >= 2 and s[1] == ':'):
+            return None, 'unsafe path ' + str(raw_name)
+        parts = [p for p in s.split('/') if p and p != '.']
+        if not parts or any(p == '..' for p in parts):
+            return None, 'unsafe path ' + str(raw_name)
+        cur = work
+        for seg in parts[:-1]:
+            cur = os.path.join(cur, seg)
+            if os.path.islink(cur):
+                if os.path.exists(cur):
+                    real_t = os.path.realpath(cur)
+                    if not os.path.isdir(real_t) or not self._is_safe_symlink_target(real_t, work):
+                        return None, 'unsafe path ' + str(raw_name)
+                else:
+                    # Replace dangling directory symlinks (e.g. from another host's mount layout) with a local directory.
+                    try:
+                        os.unlink(cur)
+                    except OSError:
+                        pass
+                    os.makedirs(cur, exist_ok=True)
+            else:
+                os.makedirs(cur, exist_ok=True)
+        return os.path.join(cur, parts[-1]), None
+
+    def _apply_tar_stream(self, tf):
+        """Atomically extract tarfile stream into self.work (skip unchanged files so open files and untracked outputs stay untouched)."""
+        work = os.path.realpath(self.work)
+        n = 0
+        for m in tf:
+            if not m.isfile():
+                continue
+            dst, perr = self._prepare_safe_code_dst(work, m.name)
+            if perr:
+                return None, perr
+            if os.path.islink(dst):
+                os.unlink(dst)
+            fobj = tf.extractfile(m)
+            if fobj is None:
+                continue
+            body = fobj.read()
+            try:
+                if open(dst, 'rb').read() == body:
+                    continue
+            except OSError:
+                pass
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            with open(dst + '.xk-tmp', 'wb') as f:
+                f.write(body)
+            os.chmod(dst + '.xk-tmp', m.mode & 0o777 or 0o644)
+            os.replace(dst + '.xk-tmp', dst)
+            n += 1
+        return n, None
+
+    def _sync_git_commit(self, commit):
+        """Extract commit from local bare mirror (~/.xkernel/git-mirror/*.git) into self.work; return (found_in_mirror, err)."""
+        import tarfile
+        if not re.fullmatch(r'[0-9a-f]{7,40}', commit or ''):
+            return False, 'invalid commit'
+        mirror = self._find_git_mirror()
+        if not mirror:
+            return False, 'no local git mirror'
+        chk = subprocess.run(['git', '--git-dir', mirror, 'cat-file', '-e', commit + '^{commit}'],
+                             capture_output=True, timeout=10)
+        if chk.returncode != 0:
+            return False, f'commit {commit[:12]} not in mirror'
+        p = subprocess.Popen(['git', '--git-dir', mirror, 'archive', '--format=tar', commit],
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        err = None
+        try:
+            with tarfile.open(fileobj=p.stdout, mode='r|') as tf:
+                _n, err = self._apply_tar_stream(tf)
+        except Exception as e:  # noqa: BLE001
+            err = f'{type(e).__name__}: {e}'[:200]
+        finally:
+            try:
+                p.stdout.close()
+            except OSError:
+                pass
+            rc = p.wait(timeout=120)
+            stderr = p.stderr.read().decode(errors='replace')[-160:]
+            p.stderr.close()
+        if err:
+            return True, err
+        if rc != 0:
+            return True, f'git archive rc={rc}: {stderr}'
+        return True, None
+
+    def sync_job_code(self, c):
+        """Prefer local bare git mirror (git_commit + git_diff_sha) for fast workspace sync; fall back to code_sha if commit is absent."""
+        csig = self._code_sig(c)
+        if not csig:
+            return None
+        with self.lock:
+            apply_lk = self.__dict__.setdefault('_code_apply_lock', threading.Lock())
+        with apply_lk:
+            if self._code_is_ready(c, csig):
+                return None
+            gc = str(c.get('git_commit') or '').strip()
+            gd = str(c.get('git_diff_sha') or '').strip()
+            cs = str(c.get('code_sha') or '').strip()
+            if gc:
+                found, gerr = self._sync_git_commit(gc)
+                if found and gerr:
+                    return gerr
+                if found:
+                    if gd:
+                        derr = self._sync_code(gd, force=True)
+                        if derr:
+                            return 'git diff ' + derr
+                    os.makedirs(self.path('code'), exist_ok=True)
+                    open(self.path('code', 'HEAD.sig'), 'w').write(csig)
+                    open(self.path('code', csig + '.applied'), 'w').write('git')
+                    return None
+                if not cs:
+                    return gerr or f'commit {gc[:12]} unavailable and no code_sha fallback'
+            err = self.sync_code(cs) if cs else None
+            if err:
+                return err
+            if gd and gd != cs:
+                derr = self._sync_code(gd, force=True)
+                if derr:
+                    return 'git diff ' + derr
+            if gc:
+                os.makedirs(self.path('code'), exist_ok=True)
+                open(self.path('code', 'HEAD.sig'), 'w').write(csig)
+                open(self.path('code', csig + '.applied'), 'w').write('fallback')
+            return None
+
+    def _prep_code(self, c):
+        err = self.sync_job_code(c)
+        with self.lock:
+            if self.waiting.pop(c['attempt'], None) is None:
+                return                                   # killed or drained while waiting
+            if err:      # download/verify failed: return to hub as lost without consuming retries
+                self.acks.add(c['id']) if c.get('id') else None
+                self.emit('exit', attempt=c['attempt'], rc=None, reason='lost: code snapshot ' + err)
+                return
+            self.handle(dict(c, _code_ready=True))
+
+    def sync_code(self, sha):
+        with self.lock:
+            lk = self.__dict__.setdefault('_code_locks', {}).setdefault(sha, threading.Lock())
+        with lk:                                         # deduplicate concurrent downloads of the same snapshot
+            return self._sync_code(sha)
+
+    def _sync_code(self, sha, force=False):
+        """Fetch <sha>.tgz snapshot from hub (cached locally), verify sha256, and atomically extract changed files into self.work."""
+        import io, tarfile
+        cache = self.path('code', sha + '.tgz')
+        done = self.path('code', sha + '.applied')
+        if os.path.exists(done) and not force:
+            return None
+        try:
+            if os.path.exists(cache):
+                data = open(cache, 'rb').read()
+            else:
+                # Retry transient transfer errors (up to 4 attempts with backoff) before reporting failure.
+                data, last = None, None
+                for i, wait in enumerate((0, 5, 15, 45)):
+                    time.sleep(wait)
+                    try:
+                        data = self.client.call('GET', '/v1/code/' + sha, timeout=300, raw=True)
+                        break                                    # full payload received (sha mismatch is not retried)
+                    except Exception as e:  # noqa: BLE001     # retry transient network drops
+                        last = f'{type(e).__name__}: {str(e)[:120]}'
+                if data is None:
+                    return f'{last} after 4 tries'
+            if hashlib.sha256(data).hexdigest() != sha:
+                return 'sha256 mismatch'
+            os.makedirs(os.path.dirname(cache), exist_ok=True)
+            if not os.path.exists(cache):
+                with open(cache + '.tmp', 'wb') as f:
+                    f.write(data)
+                os.replace(cache + '.tmp', cache)
+            with tarfile.open(fileobj=io.BytesIO(data), mode='r:gz') as tf:
+                n, err = self._apply_tar_stream(tf)
+            if err:
+                return err
+            open(done, 'w').write(str(n))
+            return None
+        except Exception as e:  # noqa: BLE001
+            return f'{type(e).__name__}: {e}'[:200]
+
+
+# ==============================================================================
+# Section: runner.py (from x_sched/agent_src/runner.py)
+# ==============================================================================
+
+class RunnerMixin:
+    """Job execution environment, resource grants, launch/reap lifecycle, and failure diagnosis."""
+
+    def nice_prefix(self, j):
+        """Run CPU-only jobs at lower priority so GPU training and data loaders get CPU first. Set cfg cpu_job_nice=0 to disable."""
+        n = int(self.cfg.get('cpu_job_nice', 15))
+        return ['nice', '-n', str(n)] if n and j.get('gpu') in (None, '') else []
+
+    def local_env_dirs(self):
+        """Ordered search directories for local fast-disk venv mirrors: local_env_dirs, local_env_dir, then <root>/local_envs."""
+        raw = []
+        v_list = self.cfg.get('local_env_dirs')
+        if isinstance(v_list, str):
+            raw.extend(x.strip() for x in v_list.split(',') if x.strip())
+        elif isinstance(v_list, (list, tuple)):
+            raw.extend(str(x).strip() for x in v_list if str(x).strip())
+        if self.cfg.get('local_env_dir'):
+            raw.append(str(self.cfg['local_env_dir']).strip())
+        raw.append(self.path('local_envs'))
+        out = []
+        for d in raw:
+            ep = os.path.expanduser(d)
+            if ep and ep not in out:
+                out.append(ep)
+        return out
+
+    def env_python(self, c):
+        """Resolve env interpreter: prefer verified local mirror (local_env_dirs/<tag>/bin/python + .env_ok), else env_path or $XP_DATA/<tag>."""
+        tag = str(c.get('env') or '').strip()
+        want_sha = str(c.get('env_sha') or '').strip()
+        if tag:
+            for ld in self.local_env_dirs():
+                ed = os.path.join(ld, tag)
+                py = os.path.join(ed, 'bin', 'python')
+                ok_f = os.path.join(ed, '.env_ok')
+                if not (os.path.isfile(py) and os.access(py, os.X_OK) and os.path.isfile(ok_f)):
+                    continue
+                try:
+                    with open(ok_f, encoding='utf-8', errors='replace') as _of:
+                        ok_txt = _of.read(4096)
+                except OSError:
+                    continue
+                if 'lock_sha256=' not in ok_txt:
+                    continue
+                if want_sha and f'lock_sha256={want_sha}' not in ok_txt:
+                    continue
+                return py
+        data = (self.cfg.get('env') or {}).get('XP_DATA') or self.path('data')
+        cands = []
+        if c.get('env_path'):
+            cands.append(os.path.join(c['env_path'].replace('${XP_DATA}', data).replace('$XP_DATA', data), 'bin', 'python'))
+        if tag:
+            cands.append(os.path.join(data, tag, 'bin', 'python'))
+        return next((x for x in cands if os.path.isfile(x) and os.access(x, os.X_OK)), '')
+
+    def stage(self, c):
+        """Stage an artifact onto this host via rate-limited rsync (host:path) or local copy, verifying tree sha256 if provided."""
+        aid = c['artifact']
+        dst = os.path.join(os.path.expandvars(self.job_env({'name': 'stage', 'cpu': 1, 'gpu_gib': 0}).get('XP_DATA') or self.path('data')), aid)
+        src, err = c['src'], ''
+        try:
+            if ':' in src.split('/')[0]:
+                r = subprocess.run(['rsync', '-a', f'--bwlimit={c.get("bwlimit_kbps", 8000)}', src.rstrip('/') + ('/' if not src.endswith(('.gz', '.tar')) else ''), dst],
+                                   capture_output=True, text=True)
+                err = r.stderr[-300:] if r.returncode else ''
+            elif os.path.isdir(src):
+                shutil.copytree(src, dst, dirs_exist_ok=True)
+            else:
+                os.makedirs(os.path.dirname(dst), exist_ok=True)
+                shutil.copy2(src, dst)
+            if not err and c.get('sha256') and tree_sha256(dst) != c['sha256']:
+                err = 'sha256 mismatch after transfer'
+        except OSError as e:
+            err = repr(e)[:300]
+        with self.lock:
+            self.stages[aid] = 'failed' if err else 'ok'
+        self.emit('staged', artifact=aid, ok=not err, path=dst, error=err)
 
     def runtime_dir(self):
         # Write sitecustomize.py hook that enforces PyTorch memory fraction, thread limits, and VRAM sampling.
@@ -2847,213 +3109,234 @@ class Agent:
                 del self.waiting[aid]
                 self.launch(c)
 
-    # ------------------------------------------------------------ Telemetry
-    def _cpu_sample(self):
-        """Return (busy_s, total_s, cores); uses cgroup CPU quota when configured."""
-        quota = None
+
+# ==============================================================================
+# Section: core.py (from x_sched/agent_src/core.py)
+# ==============================================================================
+
+class Agent(TelemetryMixin, ProtectMixin, CodeSyncMixin, RunnerMixin):
+    def __init__(self, cfg_path: str):
+        self.cfg_path = os.path.abspath(cfg_path)
+        cfg = self.cfg = json.load(open(cfg_path))
+        self.host, self.root, self.work = cfg['host'], cfg['root'], cfg['work']
+        # Append configured extra_path entries to PATH so non-login shells find user-installed tools (e.g., ~/.local/bin/bwrap).
+        for d in cfg.get('extra_path') or []:
+            d = os.path.expanduser(str(d))
+            if d and d not in os.environ.get('PATH', '').split(os.pathsep):
+                os.environ['PATH'] = (os.environ.get('PATH', '') + os.pathsep + d).lstrip(os.pathsep)
+        for d in ('running', 'logs', 'checkpoints', 'progress', 'peaks', 'scripts', 'memory', 'data'):
+            os.makedirs(os.path.join(self.root, d), exist_ok=True)
+        key = open(os.path.expanduser(cfg['key_file']), 'rb').read().strip()
+        self.client = Client(cfg['hub'], cfg.get('id', self.host), key)
+        total = float(cfg.get('gpu_total_gib', 24.0))
+        self.gpus = {}
+        for idx, v in (cfg.get('gpus') or {}).items():
+            v = v if isinstance(v, dict) else dict(limit_gib=float(v))
+            self.gpus[str(idx)] = dict(limit_gib=float(v['limit_gib']), tier=v.get('tier', cfg.get('tier', f'{round(total)}g')),
+                                       total_gib=float(v.get('total_gib', total)))
+            if 'acquire_cost' in v:      # per-GPU acquisition cost for on-demand tiers
+                self.gpus[str(idx)]['acquire_cost'] = float(v['acquire_cost'])
+        self.lock = threading.RLock()
+        self.jobs, self.procs, self.waiting, self.stages, self.handled = {}, {}, {}, {}, set()
+        self.outbox = _read_json(os.path.join(self.root, 'outbox.json'), []) or []
+        self.acks, self.gs, self.mem, self.caps, self.seq = set(), None, {}, [], 0
+        self.connected, self.oom_last = False, 0.0
+        # Wake monitor immediately on job events or process exit instead of waiting for the next sample_s tick.
+        self.wake = threading.Event()
+        self.sha = hashlib.sha256(open(os.path.abspath(__file__), 'rb').read()).hexdigest()
+        self.adopt()
+
+    # ------------------------------------------------------------ State persistence
+    def path(self, *p):
+        return os.path.join(self.root, *p)
+
+    def _persist_json(self, path, obj, label='state'):
+        """Persist JSON without crashing on EDQUOT/ENOSPC; keep in-memory state, report disk_write_err in heartbeat, and clear once writes recover."""
         try:
-            q, per = open('/sys/fs/cgroup/cpu.max').read().split()[:2]
-            quota = None if q == 'max' else int(q) / int(per)
-        except (OSError, ValueError):
-            pass
-        if quota:
-            us = next(int(l.split()[1]) for l in open('/sys/fs/cgroup/cpu.stat') if l.startswith('usage_usec'))
-            return us / 1e6, time.time() * quota, quota
-        if not os.path.exists('/proc/stat'):      # macOS: no /proc; report 0 busy time rather than failing telemetry
-            return 0.0, time.time() * (os.cpu_count() or 1), float(os.cpu_count() or 1)
-        v = list(map(int, open('/proc/stat').readline().split()[1:]))
-        hz = os.sysconf('SC_CLK_TCK')
-        return (sum(v) - v[3] - v[4]) / hz, sum(v) / hz, float(os.cpu_count() or 1)
+            _write_json(path, obj)
+            cur = getattr(self, '_disk_write_err', None)
+            if cur and (label == 'outbox' or cur.get('label') == label):
+                self._disk_write_err = None
+            return True
+        except OSError as e:
+            now = time.time()
+            prev = getattr(self, '_disk_write_err', None)
+            since = float(prev.get('since') or now) if isinstance(prev, dict) else now
+            self._disk_write_err = dict(since=round(since, 1), ts=round(now, 1), label=label, errno=getattr(e, 'errno', None), err=str(e)[:180])
+            if now - getattr(self, '_disk_err_log_ts', 0.0) >= 60.0:
+                self._disk_err_log_ts = now
+                _safe_log(dict(event='disk_write_error', label=label, errno=getattr(e, 'errno', None), error=str(e)[:200]))
+            return False
 
-    def _gpu_basic(self):
-        src = self.cfg.get('gpu_source', '')
-        if not src and self.cfg.get('telemetry_statusfile'):
-            st = _read_json(self.cfg['telemetry_statusfile'], {}) or {}
-            rows = st.get('gpus') or {}
-            age = time.time() - float(st.get('ts') or 0)
-            if rows and age <= 300:
-                return [dict(i=str(k), used=float(v.get('mem_used_mib', 0)),
-                             total=float(v.get('mem_total_mib') or self.gpus.get(str(k), {}).get('total_gib', 24) * 1024),
-                             util=float(v.get('util_pct', 0)), temp=float(v.get('temp_c', 0)), name=v.get('name', 'GPU'),
-                             stale=age > 180 or not st.get('ok', True))
-                        for k, v in rows.items() if isinstance(v, dict)], {}
-            return [], {}
-        if src.startswith('statusfile:'):
-            st = json.load(open(src.split(':', 1)[1]))
-            rows = st.get('gpus') or {next(iter(self.gpus), '0'): st}
-            age = time.time() - st.get('ts', 0)
-            return [dict(i=str(k), used=float(v['mem_used_mib']), total=float(v.get('mem_total_mib') or self.gpus.get(str(k), {}).get('total_gib', 24) * 1024),
-                         util=float(v['util_pct']), temp=float(v.get('temp_c', 0)), name=v.get('name', 'GPU'), stale=age > 180 or not st.get('ok', True))
-                    for k, v in rows.items()], {}
-        if not src.startswith('nvidia-smi:'):
-            return [], {}
-        exe = src.split(':', 1)[1]
-        out = subprocess.run([exe, '--query-gpu=index,memory.used,memory.total,utilization.gpu,temperature.gpu,name,uuid',
-                              '--format=csv,noheader,nounits'], capture_output=True, text=True, timeout=5).stdout   # short timeout so driver stalls drop fewer samples
-        rows, uu = [], {}
-        for line in out.strip().splitlines():
-            f = [x.strip() for x in line.split(',')]
-            if len(f) < 7 or not f[1].replace('.', '').isdigit():
-                continue
-            rows.append(dict(i=f[0], used=float(f[1]), total=float(f[2]), util=float(f[3]) if f[3].replace('.', '').isdigit() else None,
-                             temp=float(f[4]) if f[4].replace('.', '').isdigit() else None, name=f[5]))
-            uu[f[6]] = f[0]
-        return rows, uu
+    def save_job(self, j):
+        self._persist_json(self.path('running', j['attempt'] + '.json'), {k: v for k, v in j.items() if not k.startswith('_')}, label='job')
 
-    def _gproc(self, uu):
-        """Per-GPU own vs external VRAM. In container mode (device_pids_foreign) host PIDs cannot be matched, so hub falls back to job accounting."""
-        exe = self.cfg.get('gpu_source', '').split(':', 1)[1] if self.cfg.get('gpu_source', '').startswith('nvidia-smi:') else None
-        if not exe or self.cfg.get('device_pids_foreign'):
-            return {}
-        out = subprocess.run([exe, '--query-compute-apps=gpu_uuid,pid,used_memory', '--format=csv,noheader,nounits'],
-                             capture_output=True, text=True, timeout=30).stdout
-        me, mine_pg = os.getuid(), {j.get('pid') for j in self.jobs.values()}
-        res = {i: dict(own_mib=0.0, other_mib=0.0, own_n=0, other_n=0, exact=True, other_procs=[], jobs_mib={}) for i in uu.values()}
-        import pwd
-        for line in out.strip().splitlines():
-            try:
-                gu, pid, mib = [x.strip() for x in line.split(',')][:3]
-                pid, mib = int(pid), float(mib)
-            except ValueError:
+    def emit(self, ev, **kw):
+        with self.lock:
+            self.outbox.append(dict(kw, ev=ev, eid=uuid.uuid4().hex, ts=time.time()))
+            self._persist_json(self.path('outbox.json'), self.outbox, label='outbox')
+        self.wake.set()          # wake monitor immediately to flush outbox to hub
+
+    def adopt(self):
+        """Adopt surviving jobs after restart: single jobs keep running in their own session; array workers exit since their pipes closed."""
+        for f in sorted(os.listdir(self.path('running'))):
+            if not f.endswith('.json'):         # ignore sidecar files such as <attempt>.rc
                 continue
-            g = res.get(uu.get(gu))
-            if g is None:
+            j = _read_json(self.path('running', f))
+            if not isinstance(j, dict) or not j.get('attempt'):
                 continue
+            if j.get('array') or not j.get('pid'):
+                self.emit('exit', attempt=j['attempt'], rc=-1, reason='agent restarted: array worker pipe closed')
+                if j.get('pid') and group_alive(j['pid']):
+                    os.killpg(j['pid'], signal.SIGTERM)
+                os.remove(self.path('running', f))
+                continue
+            r = j.get('rcpt')
+            if isinstance(r, dict) and r.get('cpu_v') != CPU_RCPT_V:     # reset legacy CPU accumulators
+                for k in ('cpu_n', 'cpu_sum', 'cpu_first', 'cpu_last'):
+                    r.pop(k, None)
+                r['cpu_v'] = CPU_RCPT_V
+            self.jobs[j['attempt']] = j
+
+    # ------------------------------------------------------------ Hub sync
+    def heartbeat(self):
+        self.seq += 1
+        running = {}
+        for aid, j in self.jobs.items():
+            running[aid] = dict(pid=j.get('pid'), t0=j.get('t0'), busy=j.get('busy'), vram_gib=j.get('vram_gib'), pss_gib=j.get('pss_gib'),
+                                ckpt_ts=j.get('ckpt_ts'), receipt=self.receipt(j), progress_age_s=j.get('progress_age_s'),
+                                cpu_now=j.get('cpu_cores'))       # live CPU cores used for hub CPU lending/reclaim
+        for aid in self.waiting:
+            running[aid] = dict(pid=None, waiting='stage')
+        c = self.cfg
+        return dict(seq=self.seq, pool=c.get('pool', 'pool:' + self.host), cpu=self.cpu_cap(), ram_gib=c.get('ram_gib', 0),
+                    paused=self.paused(), caps=self.caps, cards=self.cards(), running=running, agent_sha=self.sha,
+                    acquire_cost=c.get('acquire_cost', 0), boot_s=c.get('boot_s', 0), quota_group=c.get('quota_group', ''),
+                    release_idle_s=c.get('release_idle_s', 600), mem=getattr(self, 'memrow', None), shared_pools=c.get('shared_pools', []),
+                    cpu_phys=(getattr(self, 'cpu_view', (None, None))[1] or os.cpu_count() or 0),
+                    load1m=getattr(self, 'host_load1m', None),
+                    d_zombies=getattr(self, 'd_zombies', None) or [],
+                    disk_write_err=getattr(self, '_disk_write_err', None),
+                    io_health=getattr(self, 'io_health', None),
+                    pause_reason=self.pause_reason())
+
+    def cpu_cap(self):
+        """Reported CPU accounting cap. With cpu_auto on shared hosts, expand from base up to cpu_max using
+        currently free cores (total - load1m - margin) and yield automatically as host load rises.
+        When 1m load >= cpu_overload_mult * phys_cores (default 1.35), clamp cap to current job usage to shed new load."""
+        c = self.cfg
+        base = float(c.get('cpu', os.cpu_count() or 1))
+        ours = sum(max(float(j.get('cpu') or 1), float(j.get('cpu_cores') or 0)) for j in self.jobs.values())
+        cap = base
+        if c.get('cpu_auto'):
             try:
-                uid = os.stat(f'/proc/{pid}').st_uid
+                total = float(os.cpu_count() or 1)
+                free = total - os.getloadavg()[0] - float(c.get('cpu_margin', 4))
+                cap = round(max(base, min(float(c.get('cpu_max', total)), ours + max(0.0, free))), 1)
             except OSError:
-                uid = None
+                cap = base
+        load1m = getattr(self, 'host_load1m', None)
+        mult = float(c.get('cpu_overload_mult', 1.35))
+        phys = float((getattr(self, 'cpu_view', (None, None)) or (None, None))[1] or os.cpu_count() or 0)
+        if load1m is not None and phys > 0 and mult > 0 and load1m >= phys * mult:
+            floor = float(c.get('cpu_overload_floor', 1.0))
+            cap = round(min(cap, max(floor, ours)), 1)
+        return cap
+
+    def sync(self, wait):
+        with self.lock:
+            events, acks, hb = list(self.outbox), sorted(self.acks), self.heartbeat()
+        try:
+            resp = self.client.call('POST', '/v1/poll', dict(host=self.host, hb=hb, events=events, acks=acks, wait=wait), timeout=wait + 20)
+        except Exception:  # noqa: BLE001 — offline: keep jobs running and buffer events in local outbox
+            self.connected = False
+            return False
+        self.connected = True
+        with self.lock:
+            if isinstance(resp.get('policy_overrides'), dict):
+                self.policy_ov = dict(resp['policy_overrides'])
+            sent = {e['eid'] for e in events}
+            self.outbox = [e for e in self.outbox if e['eid'] not in sent]
+            self._persist_json(self.path('outbox.json'), self.outbox, label='outbox')
+            self.acks -= set(acks)
+            for cmd in resp.get('cmds', []):
+                if cmd['id'] not in self.handled:
+                    self.handled.add(cmd['id'])
+                    try:
+                        self.handle(cmd)
+                    except Exception as e:  # noqa: BLE001
+                        _safe_log(dict(event='cmd_error', cmd=cmd.get('cmd'), error=repr(e)[:300]))
+                self.acks.add(cmd['id'])
+        if resp.get('agent_sha') and resp['agent_sha'] != self.sha and self.cfg.get('auto_update', True):
             try:
-                pg = job_group(pid, mine_pg)
-            except OSError:
-                pg = None
-            if uid == me or pg in mine_pg:
-                g['own_mib'] += mib
-                g['own_n'] += 1
-                if pg in mine_pg:
-                    name = next((j['name'] for j in self.jobs.values() if j.get('pid') == pg), None)
-                    if name:
-                        g['jobs_mib'][name] = g['jobs_mib'].get(name, 0.0) + mib
+                self.self_update(resp['agent_sha'])
+            except OSError as e:
+                self._disk_write_err = dict(ts=round(time.time(), 1), label='self_update', errno=getattr(e, 'errno', None), err=str(e)[:180])
+                _safe_log(dict(event='self_update_error', errno=getattr(e, 'errno', None), error=str(e)[:200]))
+        return True
+
+    def handle(self, c):
+        kind = c['cmd']
+        if kind == 'run':
+            if c['attempt'] in self.jobs or c['attempt'] in self.waiting:
+                return
+            if self.cfg.get('slot_mode') == 'reserve' and _job_gpu_list(c) and self.cfg.get('gpus_file'):
+                booked = {str(k) for k in (_read_json(self.cfg['gpus_file'], {}) or {})}
+                missing_g = [g for g in _job_gpu_list(c) if g not in booked]
+                if missing_g:      # refuse to launch on unbooked GPU in reserve mode
+                    self.emit('exit', attempt=c['attempt'], rc=None, reason=f"lost: gpu {','.join(missing_g)} not booked on this host")
+                    return
+            csig = self._code_sig(c)
+            if csig and not c.get('_code_ready') and not self._code_is_ready(c, csig):
+                # Fetch/extract code snapshots in a background thread so slow links do not stall heartbeats.
+                key = 'code:' + csig
+                self.stages.setdefault(key, 'pending')
+                self.waiting[c['attempt']] = dict(c, wait_stage=[key])
+                threading.Thread(target=self._prep_code, args=(c,), daemon=True).start()
+                return
+            miss = [f for f in c.get('needs_files') or [] if not os.path.exists(os.path.join(self.work, f))]
+            if miss:      # required files absent on host: return to hub as lost for re-dispatch without consuming retries
+                self.acks.add(c['id']) if c.get('id') else None
+                self.emit('exit', attempt=c['attempt'], rc=None, reason='lost: needs_files missing on host: ' + ','.join(miss[:3]))
+                return
+            if c.get('env'):      # resolve requested env tag; return to hub as lost if absent (never fall back to default XP_PY)
+                py = self.env_python(c)
+                if not py:
+                    self.acks.add(c['id']) if c.get('id') else None
+                    self.emit('exit', attempt=c['attempt'], rc=None, reason=f"lost: env {c['env']} missing on host")
+                    return
+                c['xp_py'] = py
+            if any(self.stages.get(a) != 'ok' for a in c.get('wait_stage') or []):
+                self.waiting[c['attempt']] = c
             else:
-                g['other_mib'] += mib
-                g['other_n'] += 1
-                if len(g['other_procs']) < 8:
-                    try:
-                        user = pwd.getpwuid(uid).pw_name if uid is not None else '?'
-                    except KeyError:
-                        user = f'uid{uid}'
-                    try:
-                        comm = open(f'/proc/{pid}/comm').read().strip()
-                    except OSError:
-                        comm = '?'
-                    g['other_procs'].append(dict(user=user, pid=pid, mib=mib, comm=comm))
-        return res
-
-    def telemetry_loop(self):
-        period, gp_every = float(self.cfg.get('tele_s', 1)), float(self.cfg.get('gproc_s', 10))
-        gp_min_gap = float(self.cfg.get('gproc_min_gap_s', 1.5))
-        prev, fails = None, 0
-        gpx = dict(uu={}, gp={}, ts=0.0)
-        gp_ev = threading.Event()
-        last_used, last_jids, last_gp_trig = {}, None, 0.0
-
-        def gproc_loop():       # per-process GPU attribution can take several seconds; run off the 1s sample loop
-            while True:
-                gp_ev.clear()
-                t1 = time.time()
+                self.launch(c)
+        elif kind in ('kill', 'drain'):
+            j = self.jobs.get(c['attempt'])
+            if j is None:
+                if self.waiting.pop(c['attempt'], None):
+                    self.emit('exit', attempt=c['attempt'], rc=None, reason='killed before start')
+                return
+            if kind == 'drain':
+                j['draining'] = True
+                ev = j.get('_drain')
+                if ev:
+                    ev.set()
+            elif not j.get('term_at'):
+                j.update(term_at=time.time(), stop_reason=c.get('reason', 'killed'))
                 try:
-                    if gpx['uu']:
-                        gpx['gp'], gpx['ts'] = self._gproc(dict(gpx['uu'])), t1
-                except Exception:  # noqa: BLE001
+                    os.killpg(j['pid'], signal.SIGTERM)
+                except (ProcessLookupError, TypeError):
                     pass
-                elapsed = time.time() - t1
-                if gp_ev.is_set():
-                    time.sleep(max(0.0, gp_min_gap - elapsed))
-                else:
-                    gp_ev.wait(max(1.0, gp_every - elapsed))
-        threading.Thread(target=gproc_loop, daemon=True).start()
-        # Decouple sampling from HTTP posting so transient link stalls do not drop samples; include a 30s recent ring buffer for backfill.
-        recent, box, ev = [], dict(body=None), threading.Event()
-
-        def sender():
-            sfails = 0
-            while True:
-                ev.wait(5)
-                ev.clear()
-                body = box['body']
-                if body is None:
-                    continue
-                try:
-                    self.client.call('POST', '/v1/telemetry', body, timeout=10)
-                    sfails = 0
-                except Exception as e:  # noqa: BLE001 — telemetry errors must not affect scheduling or jobs
-                    sfails += 1
-                    if sfails in (1, 10) or sfails % 300 == 0:
-                        print(json.dumps(dict(event='telemetry_error', error=repr(e)[:200], fails=sfails)), flush=True)
-                    time.sleep(min(30.0, period * sfails) if sfails >= 5 else 0)
-        threading.Thread(target=sender, daemon=True).start()
-        while True:
-            t0 = time.time()
-            try:
-                gpus, uu = self._gpu_basic()
-                if uu:
-                    gpx['uu'] = uu
-                cur_used = {str(g['i']): float(g.get('used') or 0) for g in gpus}
-                with self.lock:
-                    cur_jids = frozenset(self.jobs.keys())
-                # Wake _gproc immediately when VRAM shifts >=256 MiB, active jobs change, or on startup.
-                vram_jumped = any(abs(cur_used.get(k, 0.0) - last_used.get(k, 0.0)) >= 256.0
-                                  for k in set(cur_used) | set(last_used))
-                jobs_changed = (last_jids is not None and cur_jids != last_jids)
-                if (gpx['ts'] == 0.0 or vram_jumped or jobs_changed) and (t0 - last_gp_trig >= gp_min_gap) and gpx['uu']:
-                    last_gp_trig = t0
-                    gp_ev.set()
-                last_used, last_jids = cur_used, cur_jids
-                gp, gp_ts = gpx['gp'], gpx['ts']
-                cur = self._cpu_sample()
-                busy = None
-                if prev and cur[1] > prev[1]:
-                    busy = round(100 * min(1.0, max(0.0, (cur[0] - prev[0]) / (cur[1] - prev[1]))), 1)
-                    self.cpu_view = (busy, cur[2])
-                try:
-                    self.host_load1m = round(os.getloadavg()[0], 2)
-                except OSError:
-                    self.host_load1m = None
-                prev = cur
-                avail, total = effective_available_gib()
-                disks = []
-                for d in [self.cfg.get('disk_path')] + list(self.cfg.get('disk_paths') or []):
-                    if d:
-                        try:
-                            u = shutil.disk_usage(d)
-                            disks.append(dict(path=d, total_gb=u.total / 2**30, free_gb=u.free / 2**30))
-                        except OSError:
-                            pass
-                with self.lock:
-                    names = [j['name'] for j in self.jobs.values()]
-                    cbj = {j['name']: j.get('cpu_cores') for j in self.jobs.values() if j.get('cpu_cores') is not None}
-                    cgj = {j['name']: j.get('cpu_granted') or j.get('cpu') for j in self.jobs.values()}
-                prog = {}
-                for n in names:
-                    pr = _read_json(self.path('progress', n + '.json'))
-                    if isinstance(pr, dict):
-                        prog[n] = pr
-                body = dict(host=self.host, ts=t0, gpus=gpus, gproc=gp, gproc_ts=gp_ts, cpu_busy_pct=busy, cpu_cores=cur[2],
-                            nproc=os.cpu_count(), load1=os.getloadavg()[0], mem_total_gb=total, mem_avail_gb=avail, disks=disks,
-                            progress=prog, own_whole=bool(self.cfg.get('own_whole')),
-                            cpu_own_cores=getattr(self, 'own_cpu_cores', None), mem_own_gb=getattr(self, 'own_mem_gib', None),
-                            cpu_by_job=cbj, cpu_grant_by_job=cgj)
-                recent.append(dict(ts=t0, cpu=busy, g=[[g['i'], g['used'], g['util']] for g in gpus]))
-                del recent[:-30]
-                body['recent'] = list(recent)
-                box['body'] = body
-                ev.set()
-                fails = 0
-            except Exception as e:  # noqa: BLE001 — telemetry errors must not affect scheduling or jobs
-                fails += 1
-                if fails in (1, 10) or fails % 300 == 0:
-                    print(json.dumps(dict(event='telemetry_error', error=repr(e)[:200], fails=fails)), flush=True)
-            time.sleep(max(0.2, period - (time.time() - t0)) if fails < 5 else min(60, period * fails))
+            self.save_job(j)
+        elif kind == 'stage':
+            self.stages[c['artifact']] = 'running'
+            threading.Thread(target=self.stage, args=(c,), daemon=True).start()
+        elif kind in ('acquire', 'release'):
+            cmd = self.cfg.get(kind + '_cmd')
+            if cmd:
+                threading.Thread(target=lambda: self.emit('acquired' if kind == 'acquire' else 'released', index=c['index'],
+                                 ok=subprocess.run(cmd.format(index=c['index']), shell=True, capture_output=True).returncode == 0),
+                                 daemon=True).start()
 
     def monitor(self):
         # Two cadences: immediate wakeups (emit / job exit) do cheap reap + sync(0);
@@ -3105,254 +3388,6 @@ class Agent:
                 print(json.dumps(dict(event='monitor_error', error=repr(e)[:300])), flush=True)
             self.wake.wait(max(0.05, period - (time.time() - last_full)))
 
-    def _code_sig(self, c):
-        gc = str(c.get('git_commit') or '').strip()
-        gd = str(c.get('git_diff_sha') or '').strip()
-        cs = str(c.get('code_sha') or '').strip()
-        if gc:
-            return 'git-' + gc[:16] + ('-' + gd[:12] if gd else '') + ('-' + cs[:12] if cs and not gd else '')
-        return cs
-
-    def _read_head_sig(self):
-        try:
-            return open(self.path('code', 'HEAD.sig')).read().strip()
-        except OSError:
-            return ''
-
-    def _code_is_ready(self, c, csig):
-        if not csig:
-            return True
-        if c.get('git_commit'):
-            return os.path.exists(self.path('code', csig + '.applied')) and self._read_head_sig() == csig
-        return os.path.exists(self.path('code', csig + '.applied'))
-
-    def _find_git_mirror(self):
-        exp = self.cfg.get('git_mirror') or os.environ.get('XK_GIT_MIRROR')
-        if exp:
-            p = os.path.expanduser(exp)
-            return p if os.path.isdir(p) else ''
-        mdir = os.path.expanduser('~/.xkernel/git-mirror')
-        try:
-            for name in sorted(os.listdir(mdir)):
-                p = os.path.join(mdir, name)
-                if name.endswith('.git') and os.path.isdir(p):
-                    return p
-        except OSError:
-            pass
-        return ''
-
-    _UNSAFE_SYMLINK_PREFIXES = (
-        '/etc', '/usr', '/bin', '/sbin', '/lib', '/lib64', '/var', '/tmp',
-        '/private/etc', '/private/var', '/private/tmp', '/proc', '/sys', '/dev', '/boot', '/root',
-    )
-    _UNSAFE_HOME_SUBDIRS = ('.ssh', '.gnupg', '.aws', '.config', '.xkernel')
-
-    def _is_safe_symlink_target(self, target_real: str, work_real: str) -> bool:
-        if target_real == work_real or target_real.startswith(work_real + os.sep):
-            return True
-        for extra in [self.cfg.get('data'), (self.cfg.get('env') or {}).get('XP_DATA'), *(self.cfg.get('allowed_symlink_roots') or [])]:
-            if extra:
-                er = os.path.realpath(os.path.expanduser(str(extra)))
-                if target_real == er or target_real.startswith(er + os.sep):
-                    return True
-        for bad in self._UNSAFE_SYMLINK_PREFIXES:
-            if target_real == bad or target_real.startswith(bad + os.sep):
-                return False
-        home_real = os.path.realpath(os.path.expanduser('~'))
-        for sub in self._UNSAFE_HOME_SUBDIRS:
-            hb = os.path.join(home_real, sub)
-            if target_real == hb or target_real.startswith(hb + os.sep):
-                return False
-        return target_real != '/'
-
-    def _prepare_safe_code_dst(self, work: str, raw_name: str):
-        """Validate code snapshot member path and create parent dirs (allow safe workspace/data symlinks, replace dangling dir symlinks, reject escapes)."""
-        s = str(raw_name or '').replace('\\', '/')
-        while s.startswith('./'):
-            s = s[2:]
-        if not s or s.startswith('/') or (len(s) >= 2 and s[1] == ':'):
-            return None, 'unsafe path ' + str(raw_name)
-        parts = [p for p in s.split('/') if p and p != '.']
-        if not parts or any(p == '..' for p in parts):
-            return None, 'unsafe path ' + str(raw_name)
-        cur = work
-        for seg in parts[:-1]:
-            cur = os.path.join(cur, seg)
-            if os.path.islink(cur):
-                if os.path.exists(cur):
-                    real_t = os.path.realpath(cur)
-                    if not os.path.isdir(real_t) or not self._is_safe_symlink_target(real_t, work):
-                        return None, 'unsafe path ' + str(raw_name)
-                else:
-                    # Replace dangling directory symlinks (e.g. from another host's mount layout) with a local directory.
-                    try:
-                        os.unlink(cur)
-                    except OSError:
-                        pass
-                    os.makedirs(cur, exist_ok=True)
-            else:
-                os.makedirs(cur, exist_ok=True)
-        return os.path.join(cur, parts[-1]), None
-
-    def _apply_tar_stream(self, tf):
-        """Atomically extract tarfile stream into self.work (skip unchanged files so open files and untracked outputs stay untouched)."""
-        work = os.path.realpath(self.work)
-        n = 0
-        for m in tf:
-            if not m.isfile():
-                continue
-            dst, perr = self._prepare_safe_code_dst(work, m.name)
-            if perr:
-                return None, perr
-            if os.path.islink(dst):
-                os.unlink(dst)
-            fobj = tf.extractfile(m)
-            if fobj is None:
-                continue
-            body = fobj.read()
-            try:
-                if open(dst, 'rb').read() == body:
-                    continue
-            except OSError:
-                pass
-            os.makedirs(os.path.dirname(dst), exist_ok=True)
-            with open(dst + '.xk-tmp', 'wb') as f:
-                f.write(body)
-            os.chmod(dst + '.xk-tmp', m.mode & 0o777 or 0o644)
-            os.replace(dst + '.xk-tmp', dst)
-            n += 1
-        return n, None
-
-    def _sync_git_commit(self, commit):
-        """Extract commit from local bare mirror (~/.xkernel/git-mirror/*.git) into self.work; return (found_in_mirror, err)."""
-        import tarfile
-        if not re.fullmatch(r'[0-9a-f]{7,40}', commit or ''):
-            return False, 'invalid commit'
-        mirror = self._find_git_mirror()
-        if not mirror:
-            return False, 'no local git mirror'
-        chk = subprocess.run(['git', '--git-dir', mirror, 'cat-file', '-e', commit + '^{commit}'],
-                             capture_output=True, timeout=10)
-        if chk.returncode != 0:
-            return False, f'commit {commit[:12]} not in mirror'
-        p = subprocess.Popen(['git', '--git-dir', mirror, 'archive', '--format=tar', commit],
-                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        err = None
-        try:
-            with tarfile.open(fileobj=p.stdout, mode='r|') as tf:
-                _n, err = self._apply_tar_stream(tf)
-        except Exception as e:  # noqa: BLE001
-            err = f'{type(e).__name__}: {e}'[:200]
-        finally:
-            try:
-                p.stdout.close()
-            except OSError:
-                pass
-            rc = p.wait(timeout=120)
-            stderr = p.stderr.read().decode(errors='replace')[-160:]
-            p.stderr.close()
-        if err:
-            return True, err
-        if rc != 0:
-            return True, f'git archive rc={rc}: {stderr}'
-        return True, None
-
-    def sync_job_code(self, c):
-        """Prefer local bare git mirror (git_commit + git_diff_sha) for fast workspace sync; fall back to code_sha if commit is absent."""
-        csig = self._code_sig(c)
-        if not csig:
-            return None
-        with self.lock:
-            apply_lk = self.__dict__.setdefault('_code_apply_lock', threading.Lock())
-        with apply_lk:
-            if self._code_is_ready(c, csig):
-                return None
-            gc = str(c.get('git_commit') or '').strip()
-            gd = str(c.get('git_diff_sha') or '').strip()
-            cs = str(c.get('code_sha') or '').strip()
-            if gc:
-                found, gerr = self._sync_git_commit(gc)
-                if found and gerr:
-                    return gerr
-                if found:
-                    if gd:
-                        derr = self._sync_code(gd, force=True)
-                        if derr:
-                            return 'git diff ' + derr
-                    os.makedirs(self.path('code'), exist_ok=True)
-                    open(self.path('code', 'HEAD.sig'), 'w').write(csig)
-                    open(self.path('code', csig + '.applied'), 'w').write('git')
-                    return None
-                if not cs:
-                    return gerr or f'commit {gc[:12]} unavailable and no code_sha fallback'
-            err = self.sync_code(cs) if cs else None
-            if err:
-                return err
-            if gd and gd != cs:
-                derr = self._sync_code(gd, force=True)
-                if derr:
-                    return 'git diff ' + derr
-            if gc:
-                os.makedirs(self.path('code'), exist_ok=True)
-                open(self.path('code', 'HEAD.sig'), 'w').write(csig)
-                open(self.path('code', csig + '.applied'), 'w').write('fallback')
-            return None
-
-    def _prep_code(self, c):
-        err = self.sync_job_code(c)
-        with self.lock:
-            if self.waiting.pop(c['attempt'], None) is None:
-                return                                   # killed or drained while waiting
-            if err:      # download/verify failed: return to hub as lost without consuming retries
-                self.acks.add(c['id']) if c.get('id') else None
-                self.emit('exit', attempt=c['attempt'], rc=None, reason='lost: code snapshot ' + err)
-                return
-            self.handle(dict(c, _code_ready=True))
-
-    def sync_code(self, sha):
-        with self.lock:
-            lk = self.__dict__.setdefault('_code_locks', {}).setdefault(sha, threading.Lock())
-        with lk:                                         # deduplicate concurrent downloads of the same snapshot
-            return self._sync_code(sha)
-
-    def _sync_code(self, sha, force=False):
-        """Fetch <sha>.tgz snapshot from hub (cached locally), verify sha256, and atomically extract changed files into self.work."""
-        import io, tarfile
-        cache = self.path('code', sha + '.tgz')
-        done = self.path('code', sha + '.applied')
-        if os.path.exists(done) and not force:
-            return None
-        try:
-            if os.path.exists(cache):
-                data = open(cache, 'rb').read()
-            else:
-                # Retry transient transfer errors (up to 4 attempts with backoff) before reporting failure.
-                data, last = None, None
-                for i, wait in enumerate((0, 5, 15, 45)):
-                    time.sleep(wait)
-                    try:
-                        data = self.client.call('GET', '/v1/code/' + sha, timeout=300, raw=True)
-                        break                                    # full payload received (sha mismatch is not retried)
-                    except Exception as e:  # noqa: BLE001     # retry transient network drops
-                        last = f'{type(e).__name__}: {str(e)[:120]}'
-                if data is None:
-                    return f'{last} after 4 tries'
-            if hashlib.sha256(data).hexdigest() != sha:
-                return 'sha256 mismatch'
-            os.makedirs(os.path.dirname(cache), exist_ok=True)
-            if not os.path.exists(cache):
-                with open(cache + '.tmp', 'wb') as f:
-                    f.write(data)
-                os.replace(cache + '.tmp', cache)
-            with tarfile.open(fileobj=io.BytesIO(data), mode='r:gz') as tf:
-                n, err = self._apply_tar_stream(tf)
-            if err:
-                return err
-            open(done, 'w').write(str(n))
-            return None
-        except Exception as e:  # noqa: BLE001
-            return f'{type(e).__name__}: {e}'[:200]
-
     def self_update(self, want):
         """Verify agent_sha from hub, atomically replace this script, and re-exec (running job sessions survive; deferred while array workers run)."""
         if any(j.get('array') for j in self.jobs.values()):
@@ -3401,6 +3436,9 @@ class Agent:
 
 
 if __name__ == '__main__':
+    if len(sys.argv) == 2 and sys.argv[1] in ('-h', '--help'):
+        print('usage: agent.py <agent.json>')
+        raise SystemExit(0)
     if len(sys.argv) != 2:
         raise SystemExit('usage: agent.py agent.json')
     Agent(sys.argv[1]).main()

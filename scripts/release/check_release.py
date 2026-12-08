@@ -11,6 +11,7 @@ Checks performed:
      are included; tests, scripts, caches, and private files are excluded.
   4. Repository hygiene scan via scripts/scan_hygiene.py (with optional --denylist).
   5. CJK scan ensuring no CJK characters exist outside allowed i18n files.
+  6. Standalone agent bundle parity via scripts/build_agent.py --check.
 
 Exit 0 when all checks pass, 1 if any check fails.
 """
@@ -521,6 +522,21 @@ def check_distributions(dist_dir: Path, expected_version: str | None) -> dict:
     return {"ok": not errors, "errors": errors, "details": details}
 
 
+def check_agent_bundle(root: Path) -> dict:
+    builder_path = root / "scripts" / "build_agent.py"
+    if not builder_path.is_file():
+        return {"ok": False, "errors": [f"Missing agent bundle builder: {builder_path}"]}
+    spec = importlib.util.spec_from_file_location("build_agent", builder_path)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    try:
+        ok, msg = mod.check_agent_bundle(root)
+    except Exception as exc:
+        return {"ok": False, "errors": [f"Agent bundle check failed: {exc!r}"]}
+    return {"ok": ok, "errors": [] if ok else [msg], "details": {"message": msg}}
+
+
 def check_hygiene(root: Path, denylist: Path | None) -> dict:
     scanner_path = root / "scripts" / "scan_hygiene.py"
     if not scanner_path.is_file():
@@ -618,9 +634,11 @@ def main(argv: list[str] | None = None) -> int:
 
     hygiene_res = check_hygiene(root, args.denylist)
     cjk_res = check_cjk(root, set(args.allow_cjk))
+    agent_bundle_res = check_agent_bundle(root)
 
     checks = {
         "version_consistency": version_res,
+        "agent_bundle": agent_bundle_res,
         "build_dist": build_res,
         "wheel_contents": dist_res,
         "hygiene_scan": hygiene_res,
