@@ -2551,20 +2551,27 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
         return stats
 
     @staticmethod
-    def _runstats_entry(stats, t):
-        """Exact family stats if >=2 samples, else coarse calib_key fallback."""
+    def _runstats_entry_with_level(stats, t):
+        """Exact family stats if >=2 samples, else coarse calib_key fallback. Returns (entry, from_coarse)."""
         if not stats:
-            return {}
+            return {}, False
         fk = fam_key(t)
         exact = (stats.get('families') or {}).get(fk) or {}
         if (exact.get('n_done') or 0) >= 2 or ((exact.get('vram_gib') or {}).get('n') or 0) >= 2:
-            return exact
+            return exact, False
         coarse = (stats.get('coarse') or {}).get(calib_key(fk)) or {}
         if coarse and ((coarse.get('n_done') or 0) >= 2 or ((coarse.get('vram_gib') or {}).get('n') or 0) >= 2 or (coarse.get('cpu_n') or 0) >= 3):
-            return coarse
-        return exact or coarse
+            return coarse, True
+        if exact:
+            return exact, False
+        return coarse, bool(coarse)
 
-    def _measured_estimates(self, t, rq, entry, *, adjust_vram=False):
+    @classmethod
+    def _runstats_entry(cls, stats, t):
+        """Exact family stats if >=2 samples, else coarse calib_key fallback."""
+        return cls._runstats_entry_with_level(stats, t)[0]
+
+    def _measured_estimates(self, t, rq, entry, *, adjust_vram=False, from_coarse=False):
         hdr = t.hdr or {}
         if hdr.get('measured_estimates_exempt'):
             return t.est_s, rq
@@ -2572,9 +2579,11 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
         p95 = (entry.get('vram_gib') or {}).get('p95') or 0
         vram = round(p95 * 1.2, 3)
         strict = str(hdr.get('vram_strict') or '').strip().lower() in ('1', 'true', 'yes')
+        vram_diff_big = max(vram, t.req.vram) > 2.0 * min(vram, t.req.vram) + 1.0
+        coarse_up = bool(from_coarse and vram > t.req.vram)
         use_vram = (adjust_vram and hdr.get('_measured_vram') and vram > 0 and t.req.vram > 0 and not strict
                     and not t.exclusive and not hdr.get('gpu_oom_n') and not hdr.get('gpu_oom_sibling_from')
-                    and max(vram, t.req.vram) > 2 * min(vram, t.req.vram))
+                    and vram_diff_big and not coarse_up)
         if use_vram:
             rq = dataclasses.replace(rq, vram=vram)
         # GPU job historical CPU soft-calibration (floor 2 cores, opt-out via # cpu_strict=1)
@@ -2866,7 +2875,8 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
             leased = sum(r['state'] == 'leased' for r in rows) if rows else 0
             ck = calib_key(fam_key(t))
             rq = self.calibrated(t, fam_vram.get(ck), fam_ram.get(ck), fam_cpu.get(ck))     # 同族实测校准（显存/内存/CPU，治理 16 核虚报）
-            est_s, rq = self._measured_estimates(t, rq, self._runstats_entry(stats, t), adjust_vram=True)
+            rs_entry, rs_coarse = self._runstats_entry_with_level(stats, t)
+            est_s, rq = self._measured_estimates(t, rq, rs_entry, adjust_vram=True, from_coarse=rs_coarse)
             if rq is not t.req:
                 self.calib[t.id] = rq
             caps = frozenset(t.requires_cap)
@@ -3159,7 +3169,7 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
         min_s = float(self.cfg.get('fam_min_done_s', FAM_MIN_DONE_S)) if a.state == 'done' else FAM_MIN_RUN_S
         if dur < min_s:
             return
-        vp = a.receipt.get('vram_peak_gib')
+        vp = None if a.receipt.get('vram_unattributed') else a.receipt.get('vram_peak_gib')
         cpu_avg = a.receipt.get('cpu_cores_avg')
         ram_pk = self.ram_peak(a)
         if a.state == 'done' and dur < FAM_MIN_RUN_S:

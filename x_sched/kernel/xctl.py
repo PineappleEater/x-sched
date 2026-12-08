@@ -1055,7 +1055,8 @@ def plan_specs(path):
 
 V3_HEADER = ('gpu_gib', 'cpu', 'priority', 'line', 'card', 'est_h', 'est_s', 'host_mem_gib', 'after', 'needs', 'needs_files',
              'checkpoint_files', 'machines', 'max_retries', 'why', 'output_key', 'pin_reason', 'fairness_group',
-             'pools', 'requires_cap', 'outputs', 'sm', 'issuer_session', 'issuer_label', 'submitted_via')
+             'pools', 'requires_cap', 'outputs', 'sm', 'issuer_session', 'issuer_label', 'submitted_via',
+             'measured_estimates_exempt', 'outputs_verify_exempt')
 
 
 def v3_plan_specs(path):

@@ -372,7 +372,8 @@ def task_from_header(name: str, script: str, h: dict, now: float, pools_of_host=
                 submit_ts=now, family=family(name),
                 hdr=dict({k: h[k] for k in ('card', 'checkpoint_files', 'needs_files', 'why', 'output_key', 'pin_reason', 'v3_parents', 'code', 'code_sha',
                                        'vram_strict', 'ram_strict', 'cpu_strict', 'packed', 'halving', 'kind', 'perf_receipt', 'pin', 'env', 'home',
-                                       'issuer_session', 'issuer_label', 'submitted_via')},
+                                       'issuer_session', 'issuer_label', 'submitted_via',
+                                       'measured_estimates_exempt', 'outputs_verify_exempt')},
                          outputs=clean_outs,             # 11-20：$XP_WORK 下的产物相对路径（# outputs=），完成后登记 work:<task>
                          **({'receipt_gpu_busy': _rgb} if _rgb is not None else {}),
                          **({'outputs_none': True} if outs_none else {}),

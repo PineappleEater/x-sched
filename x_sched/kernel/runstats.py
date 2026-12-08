@@ -42,7 +42,7 @@ TRANSFERS_LEDGER = os.path.join(XK, "transfers.jsonl")
 WINDOWS = dict(family_days=60.0, link_days=30.0, node_days=14.0)
 MIN_DUR_S = 30.0          # 短于此的 done 不进时长统计（冒烟/秒退）
 KEEP_EVENTS = ("relay_done", "relay_failed", "lost")
-CACHE_VERSION = 3          # 3：calib_key 保留版本/修订段（p3r3/v2/r3），避免跨版本混桶
+CACHE_VERSION = 4          # 4：过滤 vram_unattributed 共享卡噪点，并记录同卡叠放密度 n_avg 供 compute_eta 折算
 
 
 # ---------------------------------------------------------------- 口径（与 hub.calib_key / fam_key 保持一致，见单测）
@@ -122,12 +122,17 @@ def compact_attempt(a: dict) -> dict:
     st, fi = float(a.get("started_ts") or 0), a.get("finished_ts")
     first_busy = rc.get("first_gpu_busy_ts")
     startup = first_busy - st if st and isinstance(first_busy, (int, float)) and fi and st <= first_busy <= fi else None
+    n_avg_raw = rc.get("n_avg")
+    if n_avg_raw is None and isinstance(rc.get("card_jobs"), (int, float)) and rc.get("card_jobs") >= 1:
+        n_avg_raw = float(rc["card_jobs"])
+    vram_raw = None if rc.get("vram_unattributed") else rc.get("vram_peak_gib")
     return dict(id=a.get("id"), task=a.get("task"), host=a.get("host") or "", slot=a.get("slot") or "",
                 state=a.get("state") or "", rc=a.get("rc"), reason=(a.get("reason") or "")[:100],
                 started=st or None, finished=float(fi) if fi else None,
                 dur=(float(fi) - st) if (fi and st) else None, gpu_startup_s=startup,
                 gpu_zero_tail_s=rc.get("gpu_zero_tail_s"),
-                vram=rc.get("vram_peak_gib"), busy=rc.get("gpu_busy_ratio"), cpu=rc.get("cpu_cores_avg"),
+                vram=vram_raw, busy=rc.get("gpu_busy_ratio"), cpu=rc.get("cpu_cores_avg"),
+                n_avg=float(n_avg_raw) if isinstance(n_avg_raw, (int, float)) and n_avg_raw >= 1.0 else None,
                 ram=max(rams) if rams and max(rams) > 0.05 else None)
 
 
@@ -266,6 +271,7 @@ def _family_stats(rows, tiers, windows):
     recent = sorted(done, key=lambda a: -(a.get("finished") or 0))[:3]
     ended = sum(outcome[s] for s in ("done", "failed", "lost", "preempted"))
     cpus = [a["cpu"] for a, _ in rows if isinstance(a.get("cpu"), (int, float)) and a["cpu"] > 0]
+    n_avgs = [float(a["n_avg"]) for a in done if isinstance(a.get("n_avg"), (int, float)) and a["n_avg"] >= 1.0]
     return dict(
         lines=sorted({t["line"] for _, t in rows if t.get("line")}),
         families=sorted({t["family"] for _, t in rows})[:8],
@@ -274,6 +280,7 @@ def _family_stats(rows, tiers, windows):
         dur_s=dict(p50=_r(dur_p50, 0), p90=_r(dur_p90, 0), max=_r(max([a["dur"] for a in done], default=None), 0)),
         vram_gib=dict(p50=_r(pctl(vr, 0.5)), p95=_r(vram_p95), max=_r(max(vr, default=None)), n=len(vr)),
         gpu_busy=dict(p50=_r(pctl(busy, 0.5), 3), p25=_r(pctl(busy, 0.25), 3), n=len(busy)),
+        coloc_n_avg=dict(p50=_r(pctl(n_avgs, 0.5), 2), p90=_r(pctl(n_avgs, 0.9), 2), n=len(n_avgs)),
         gpu_startup_s=dict(p90=_r(pctl(startup, 0.9), 0), n=len(startup)),
         gpu_zero_tail_s=dict(p50=_r(pctl(zero_tail, 0.5), 0), n=len(zero_tail)),
         cpu_avg_p50=_r(pctl(cpus, 0.5)),

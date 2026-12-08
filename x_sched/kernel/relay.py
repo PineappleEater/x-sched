@@ -1041,7 +1041,9 @@ class Relay:
         return job.get('kind') == 'drive' and self._remote_drive_healthy(dst) and (dst in self.drive.get('dst', {}) or dst in self.eph)
 
     def src_pushes_drive(self, job):
-        return job.get('kind') == 'drive_push' and self.drive_cfg(job.get('src')) is not None
+        src = job.get('src')
+        return (job.get('kind') == 'drive_push' and self.drive_cfg(src) is not None
+                and self._allow_remote_drive_upload(src, int(job.get('bytes') or 0)))
 
     def cap_link(self, job):
         """并发限额按哪条链路算。11-21：经 Drive 进站的件（dst 配了 drive_ephemeral，或源就是 pool:drive）字节不走飞连，
@@ -1287,7 +1289,8 @@ class Relay:
                 return dict(ok=False, err=f'transfer {src}->{dst} ({rkind}): {err}', bytes=n, secs=secs, route=rkind)
         elif via_drive:
             rc, n, secs, err = self._copy_via_drive(src, dst, sa, da, sb, db, tar_c, enc, dec, probe, keep, cz,
-                                                    tar_setup=tar_setup, tar_clean=tar_clean)
+                                                    tar_setup=tar_setup, tar_clean=tar_clean,
+                                                    size_bytes=int(job.get('bytes') or 0))
             if rc:
                 return dict(ok=False, err=f'transfer {src}->{dst} (via drive): {err}', bytes=n, secs=secs, route='drive')
         else:
@@ -1389,7 +1392,8 @@ class Relay:
         rc, out, _ = self.runner.run(self.runner.argv('', f'{local} lsf --files-only --format ps --separator " " {q(remote)}'),
                                      timeout=120, env=env)
         existing = dict(line.split() for line in out.splitlines() if len(line.split()) == 2) if rc == 0 else {}
-        from_source = self.drive_hub and scfg and not scfg.get('local') and self._eph_push(src)
+        from_source = (self.drive_hub and scfg and not scfg.get('local')
+                       and self._allow_remote_drive_upload(src, size) and self._eph_push(src))
         for index in range(n_chunks):
             length = min(chunk, size - index * chunk)
             name = f'{index:06d}'
@@ -1548,8 +1552,21 @@ class Relay:
         self._eph_until[dst] = exp
         return True
 
-    def _copy_via_drive(self, src, dst, sa, da, sb, db, tar_c, enc, dec, probe, keep, cz, tar_setup='', tar_clean=''):
-        """经 Drive 中转：上传——源端能连 Drive 且开了 drive_hub 就在源端直接 rcat，否则经 hub-host 流式 rcat；
+    def _allow_remote_drive_upload(self, pool, size_bytes=0):
+        """Check whether source pool allows direct remote upload for size_bytes; falls back to hub pipe when exceeded."""
+        scfg = self.drive_cfg(pool) or (self.rc.get('drive_ephemeral') or {}).get(pool) or {}
+        if scfg.get('no_direct_upload'):
+            return False
+        cap = scfg.get('direct_upload_max_bytes')
+        if cap is None:
+            caps = self.rc.get('drive_direct_upload_max_bytes') or {}
+            cap = caps.get(pool)
+        if cap is not None and int(cap) > 0 and int(size_bytes or 0) > int(cap):
+            return False
+        return True
+
+    def _copy_via_drive(self, src, dst, sa, da, sb, db, tar_c, enc, dec, probe, keep, cz, tar_setup='', tar_clean='', size_bytes=0):
+        """经 Drive 中转：上传——源端能连 Drive、未超直传上限且开了 drive_hub 就在源端直接 rcat，否则经 hub-host 流式 rcat；
         下载——目的端 rclone cat 解包（本机就本地跑）。无论成败都删临时件。返回 (rc, 字节, 秒, 错误)。"""
         q = shlex.quote
         scfg, dcfg = self.drive_cfg(src), self.drive_cfg(dst) or {}
@@ -1570,7 +1587,7 @@ class Relay:
                                     self.runner.argv('', f'{rcl} rcat {q(tmp)}'),
                                     self.hub_bps_cap(src, 'pool:drive'), self.timeout_s, env=ld_env)
 
-        if self.drive_hub and scfg and not scfg.get('local') and self._eph_push(src):
+        if self.drive_hub and scfg and not scfg.get('local') and self._allow_remote_drive_upload(src, size_bytes) and self._eph_push(src):
             if tar_setup:
                 up = f'set -o pipefail\ncd {q(sb)} || exit 3\n{tar_setup}trap {q(tar_clean)} EXIT\n{tar_c} | {enc} | {on(scfg)} rcat {q(tmp)}\n'
                 rc, out, err = self.runner.run(self.runner.argv(sa, 'bash -s'), input=up, timeout=self.timeout_s)
@@ -2001,7 +2018,9 @@ class Relay:
                                     0, self.timeout_s, env=ld_env)
 
         used_pipe = False
-        if scfg and not scfg.get('local') and self._eph_push(src):
+        if (scfg and not scfg.get('local')
+                and self._allow_remote_drive_upload(src, int(job.get('bytes') or 0))
+                and self._eph_push(src)):
             if uses_tar_list:
                 up = f'set -o pipefail\ncd {q(sb)} || exit 3\n{tar_setup}trap {q(tar_clean)} EXIT\n{tar_c} | {enc} | {on_fn(scfg)} rcat {q(rem_arc)}{tps_sfx}\n'
                 rc, _, err = self.runner.run(self.runner.argv(sa, 'bash -s'), input=up, timeout=self.timeout_s)
