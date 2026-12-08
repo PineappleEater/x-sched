@@ -99,6 +99,17 @@ def _heavy(kind, v, hsm):
     return v is None or v >= hsm
 
 
+def _max_fit(caps_asc, reqs_asc):
+    """1D capacity max-matching between sorted-ascending empty-card VRAMs and pending heavy VRAM demands."""
+    i = m = 0
+    n = len(reqs_asc)
+    for c in caps_asc:
+        if i < n and reqs_asc[i] <= c + 1e-9:
+            m += 1
+            i += 1
+    return m
+
+
 def _cpu_only(s):
     """kind=cpu 永不占 GPU 槽：误报的显存/算力/独占清零，只进 CPU 槽。没有这类作业时原样返回。"""
     if not any(t.kind == 'cpu' and (t.req.vram > 0 or t.exclusive) for t in s.tasks):
@@ -396,12 +407,14 @@ class _Round:
         self.leta, self.gain_blocked, self._task_quota_wait = {}, False, set()
         # 11-19 重训练叠放闸门：每卡在跑重训练数 hk、最新一个的启动时刻 hlast、是否有关键路径重训练 hcrit；本轮已加过重训练的卡 hadd
         self.hk, self.hlast, self.hcrit, self.hadd = collections.Counter(), {}, set(), set()
-        self.hwhole, self._hh, self._hh_vram, self._oh = set(), None, None, None      # 11-19 按类型：有整卡作业的卡；待放重训练主机/最小显存；待放超大显存(>h200_only_gib)作业主机
+        self.placed_cnt = collections.Counter()
+        self.hwhole, self._hh, self._hh_vram, self._hh_pending, self._oh = set(), None, None, None, None      # 11-19 按类型：有整卡作业的卡；待放重训练主机/显存需求；待放超大显存(>h200_only_gib)作业主机
         fsm, hsm, desc, solo = s.fam_sm, self.P['heavy_sm'], s.desc, self.P['crit_solo']
         for r in s.running:
             if r.draining or r.stopping or r.slot not in self.slots:
                 continue
-            v = fsm.get(r.family or r.task)
+            fv = fsm.get(r.family or r.task)
+            v = max(r.D.sm, fv) if (r.D.sm > 0 and fv is not None) else (r.D.sm if r.D.sm > 0 else fv)
             if _heavy(r.kind, v, hsm):
                 if r.kind in WHOLE_KINDS and r.D.vram >= self.P['whole_frac'] * self.slots[r.slot].vram - 1e-9:
                     self.hwhole.add(r.slot)
@@ -690,9 +703,8 @@ class _Round:
         crit = hv and self.s.desc.get(t.id, 0) >= P['crit_solo']
         hk = self.hk
         # 11-19 按类型：eval/api（轻）在有待放重训练可去的机器上先填有余量的在用卡，把装得下重训练的空卡留给重训练；
-        # 装不下待放重训练的小/半空卡不白留，无重训练排队或超保底已 ≥2 作业时优先摊空卡
+        # 仅保护待放重训练真正需要的空卡，多余空卡不白留
         fill = gpu and not hv and t.kind in FILL_KINDS
-        fill_vram = self.heavy_min_vram() if fill else {}
         eval_proven_light = self._eval_proven_light(t)
         smu, est1 = P['sm_unknown'], (est or 3600.0)
         a100_gate = (not P.get('colab_open_a100') and float(P.get('colab_urgency', 0.0)) < 0.5
@@ -741,15 +753,29 @@ class _Round:
                 occupied = self.occ[hname] > 0
             else:
                 base, used_cards, occupied = None, 0, False
-            h_fmin = fill_vram.get(hname)
-            if gpu and not colab and fill and h_fmin is not None:
-                has_unres_empty = any(
-                    not su[s0][2] and slots[s0].state == 'up' and s0 not in reserved
-                    and rv <= slots[s0].vram + 2e-9 and slots[s0].vram + 1e-9 < h_fmin
-                    for s0 in gslots.get(hname, ())
+            if gpu and not colab and fill:
+                empty_up = sorted(
+                    (slots[s0].vram, s0) for s0 in gslots.get(hname, ())
+                    if not su[s0][2] and slots[s0].state == 'up' and s0 not in reserved
                 )
+                h_cnt = self.heavy_pending_by_host().get(hname)
+                h_fmin = min(h_cnt) if h_cnt else None
+                reqs_asc = self._heavy_reqs_asc(hname, len(empty_up)) if (h_cnt and empty_up) else []
+                if reqs_asc:
+                    caps_asc = [v0 for v0, _ in empty_up]
+                    m_all = _max_fit(caps_asc, reqs_asc)
+                    needed_empty = {
+                        s0 for idx, (_, s0) in enumerate(empty_up)
+                        if m_all > 0 and _max_fit(caps_asc[:idx] + caps_asc[idx + 1:], reqs_asc) < m_all
+                    }
+                    has_unres_empty = any(rv <= v0 + 2e-9 and s0 not in needed_empty for v0, s0 in empty_up)
+                else:
+                    needed_empty = frozenset()
+                    has_unres_empty = (h_fmin is None)
             else:
-                has_unres_empty = (h_fmin is None)
+                h_fmin = None
+                needed_empty = frozenset()
+                has_unres_empty = True
             for sid in (gslots.get(hname, ()) if gpu else (cslot.get(hname),)):
                 if sid is None or sid in reserved:
                     continue
@@ -803,21 +829,29 @@ class _Round:
                     load = 0.0
                     # 2026-11-23：纯 CPU 作业按主机综合余量与负载打分，不再把 20 核/39G 控制面与 128 核/1880G 算力机一视同仁
                     score = (sp[0] + boot + est1 * self.cpu_host_cost(hname)) * (1 + sl.acquire_cost) * pref
-                if fill and h_fmin is not None and not colab and ((not u[2] and sl.vram + 1e-9 >= h_fmin) or (u[2] and (self.s.slot_util.get(sid) or 0.0) >= P['stack_util_max'])):
-                    score *= P['fill_empty']              # 装得下待放重训练的空卡留给重训练；util 已满的在用卡也不优先
+                card_needed = (
+                    (sid in needed_empty)
+                    if sl.state == 'up'
+                    else (h_fmin is not None and sl.vram + 1e-9 >= h_fmin)
+                )
+                if fill and h_fmin is not None and not colab and (
+                    (not u[2] and card_needed)
+                    or (u[2] and (self.s.slot_util.get(sid) or 0.0) >= P['stack_util_max'])
+                ):
+                    score *= P['fill_empty']              # 仅保护待放重训练真正需要的空卡；util 已满的在用卡也不优先
                 if gpu and not colab:
                     over = base is not None and used_cards >= base and hname not in P['prime_hosts']
                     if not u[2]:
                         # 2026-11-23 对齐用户 11-19 23:0x 定案：重训练先去空卡一卡一个（不再受 open_card 2× 惩罚）；
                         # 仅轻作业保留 open_card 优先填在用卡空余显存，且不与超保底 tier_over 叠乘成 6×。
                         mult = 1.0
-                        if not hv and occupied and not (fill and (h_fmin is None or sl.vram + 1e-9 < h_fmin)):
+                        if not hv and occupied and not (fill and not card_needed):
                             mult = max(mult, P['open_card'])
                         if over:
                             mult = max(mult, htier_over)
                         score *= mult
                     elif over and (
-                        (hv and hk[sid])
+                        (hv and (hk[sid] or self.su_eff_sm.get(sid, 0.0) >= P['heavy_sm'] or u[1] >= P['heavy_sm']))
                         or (t.kind in FILL_KINDS and has_unres_empty and (not eval_proven_light or rq.vram >= P['eval_spread_gib'] or u[2] >= 2))
                         or ((self.s.slot_util.get(sid) or 0.0) >= P['stack_util_max'])
                     ):
@@ -838,34 +872,51 @@ class _Round:
         return None if best is None else (best[0], best[2], best[3])
 
     def heavy(self, t):
-        """重训练：见 _heavy（11-19 按 kind；未声明：本族实测平均 GPU 忙碌率 ≥ heavy_sm 或没有实测样本）。纯 CPU 作业不算。"""
+        """重计算/高 SM 作业：见 _heavy（train-*/llm-serve 一律重；eval/api 显式 --sm 或收据/同族实测忙碌率 ≥ heavy_sm 亦按重；未声明无样本按重）。纯 CPU 作业不算。"""
         if t.req.vram <= 0 and not t.exclusive:
             return False
-        return _heavy(t.kind, self.s.fam_sm.get(t.family or t.id), self.P['heavy_sm'])
+        fv = self.s.fam_sm.get(t.family or t.id)
+        v = max(t.req.sm, fv) if (t.req.sm > 0 and fv is not None) else (t.req.sm if t.req.sm > 0 else fv)
+        return _heavy(t.kind, v, self.P['heavy_sm'])
 
     def whole(self, t, sl):
         """11-19：train-large / llm-serve 申请 ≥ whole_frac 卡显存 → 整卡（不与其他重训练同卡；轻作业显存够照填）。"""
         return t.kind in WHOLE_KINDS and t.req.vram >= self.P['whole_frac'] * sl.vram - 1e-9
 
-    def heavy_min_vram(self):
-        """Map hosts reachable by pending heavy GPU tasks to the minimum requested VRAM."""
-        if self._hh_vram is None:
-            hm = {}
+    def heavy_pending_by_host(self):
+        """Map hosts reachable by remaining pending heavy GPU tasks to Counter({vram: count})."""
+        if self._hh_pending is None:
+            hp = {}
             for t in self.s.tasks:
-                if _instances(t) and self.heavy(t):
+                rem = _instances(t) - self.placed_cnt.get(t.id, 0)
+                if rem > 0 and self.heavy(t):
                     v = t.req.vram
                     for n, _ in self.elig_hosts(t, t.pools):
-                        if n not in hm or v < hm[n]:
-                            hm[n] = v
-            self._hh_vram = hm
-            self._hh = set(hm)
-        return self._hh_vram
+                        c = hp.setdefault(n, collections.Counter())
+                        c[v] += rem
+            self._hh_pending = hp
+        return self._hh_pending
+
+    def _heavy_reqs_asc(self, hname, limit):
+        cnt = self.heavy_pending_by_host().get(hname)
+        if not cnt or limit <= 0:
+            return []
+        out = []
+        for v in sorted(cnt):
+            take = min(cnt[v], limit - len(out))
+            out.extend([v] * take)
+            if len(out) >= limit:
+                break
+        return out
+
+    def heavy_min_vram(self):
+        """Map hosts reachable by pending heavy GPU tasks to the minimum requested VRAM."""
+        hp = self.heavy_pending_by_host()
+        return {n: min(c) for n, c in hp.items() if c}
 
     def heavy_hosts(self):
-        """有待放重训练（GPU、还有实例）能去的主机（按池/能力，不看数据副本）；每轮懒算一次，eval/api 用来决定是否把空卡留给重训练。"""
-        if self._hh is None:
-            self.heavy_min_vram()
-        return self._hh
+        """有待放重训练（GPU、还有实例）能去的主机（按池/能力，不看数据副本），eval/api 用来决定是否把空卡留给重训练。"""
+        return set(self.heavy_min_vram())
 
     def oversized_hosts(self):
         """Hosts reachable by pending oversized GPU tasks (req.vram > h200_only_gib); lazily computed once per round."""
@@ -974,7 +1025,18 @@ class _Round:
 
     def commit_run(self, t, sid, plan):
         sl, h = self.slots[sid], self.slots[sid].host
-        if sl.index is not None and h not in self.drive_hosts and self.heavy(t):
+        self.placed_cnt[t.id] += 1
+        is_hv = (t.req.vram > 0 or t.exclusive) and self.heavy(t)
+        if is_hv and self._hh_pending is not None:
+            v = t.req.vram
+            for n, _ in self.elig_hosts(t, t.pools):
+                cnt = self._hh_pending.get(n)
+                if cnt and cnt.get(v, 0) > 0:
+                    if cnt[v] <= 1:
+                        del cnt[v]
+                    else:
+                        cnt[v] -= 1
+        if sl.index is not None and h not in self.drive_hosts and is_hv:
             self.hk[sid] += 1                 # 11-19：本轮往这张卡加了重训练，本轮不再加第二个
             self.hadd.add(sid)
             self.hlast[sid] = self.now

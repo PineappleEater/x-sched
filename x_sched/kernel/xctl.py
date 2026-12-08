@@ -819,6 +819,21 @@ def _cluster_mod():
         return None
 
 
+def _attach_receipt_busy(specs, hs, perf_gate, root):
+    """Attach measured gpu_busy from perf_receipt onto spec headers so scheduling honors high-SM receipts from run #1."""
+    for sp, h in zip(specs, hs):
+        hdr = sp.setdefault('header', {})
+        rec_raw = str(hdr.get('perf_receipt') or h.get('perf_receipt') or '').strip()
+        if not rec_raw:
+            continue
+        rec_p = rec_raw.split()[0]
+        hdr.setdefault('perf_receipt', rec_p)
+        if 'receipt_gpu_busy' not in hdr and hasattr(perf_gate, 'receipt_busy'):
+            rb = perf_gate.receipt_busy(rec_p, root)
+            if isinstance(rb, (int, float)) and 0.0 < rb <= 1.0:
+                hdr['receipt_gpu_busy'] = round(float(rb), 3)
+
+
 def perf_check(specs, extra=None, dry=False):
     """性能闸门（用户 11-19：“必须写死，以后效率永远是第一位”“一个进程打包训练 8–16 个 run 必须用”；规则 executor-rules §1.9，
     实现 tools/scripts/perf_gate.py）：每个作业要 # kind= 并过该类规则；一次提交 GPU 作业合计 ≥15 GPU·h（同卡在池的也算）
@@ -826,6 +841,7 @@ def perf_check(specs, extra=None, dry=False):
     from schema import header
     perf_gate = _gate_mod('perf_gate')
     hs = perf_gate.merged_headers(specs, header)
+    root = os.environ.get('XK_CODE_ROOT') or os.getcwd()
     _cl = _cluster_mod()
     mode = _cl.perf_gate_mode() if _cl else 'enforce'
     if mode == 'off':
@@ -833,6 +849,7 @@ def perf_check(specs, extra=None, dry=False):
             if h.get('kind'):
                 sp['kind'] = h['kind']
                 sp.setdefault('header', {})['kind'] = h['kind']
+        _attach_receipt_busy(specs, hs, perf_gate, root)
         return 'off'
     gpu_h, cards, prior = sum(perf_gate.job_gpu_h(h) for h in hs), {h.get('card') for h in hs} - {'', None}, 0.0
     tasks, free_cards = None, None
@@ -848,7 +865,6 @@ def perf_check(specs, extra=None, dry=False):
             tasks, free_cards = None, None
     if 0 < gpu_h < perf_gate.GATE_GPU_H and cards and tasks is not None:
         prior = perf_gate.prior_card_gpu_h(tasks, cards)
-    root = os.environ.get('XK_CODE_ROOT') or os.getcwd()
     import inspect
     params = inspect.signature(perf_gate.enforce).parameters
 
@@ -868,15 +884,20 @@ def perf_check(specs, extra=None, dry=False):
 
     if mode == 'warn':
         try:
-            return _run_enforce()
+            res = _run_enforce()
+            _attach_receipt_busy(specs, hs, perf_gate, root)
+            return res
         except SystemExit as e:
             for sp, h in zip(specs, hs):
                 if h.get('kind'):
                     sp['kind'] = h['kind']
                     sp.setdefault('header', {})['kind'] = h['kind']
+            _attach_receipt_busy(specs, hs, perf_gate, root)
             sys.stderr.write(f"[perf_gate warn] {e}\n")
             return 'warn'
-    return _run_enforce()
+    res = _run_enforce()
+    _attach_receipt_busy(specs, hs, perf_gate, root)
+    return res
 
 
 def pin_policy():

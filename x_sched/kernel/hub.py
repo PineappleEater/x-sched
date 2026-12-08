@@ -522,10 +522,14 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
             try:
                 h = header(sp.get('script') or '')
                 h.update({k: v for k, v in (sp.get('header') or {}).items() if v is not None})
-                for k in ('kind', 'perf_receipt'):             # 11-19：xctl 放在 spec 顶层的作业类型 / 性能收据也收进作业头
-                    if sp.get(k) and not h.get(k):
-                        h[k] = str(sp[k]).strip()
+                for k in ('kind', 'perf_receipt', 'receipt_gpu_busy'):             # 11-19：xctl 放在 spec 顶层的作业类型 / 性能收据也收进作业头
+                    if sp.get(k) not in (None, '') and not h.get(k):
+                        h[k] = sp[k] if k == 'receipt_gpu_busy' else str(sp[k]).strip()
                 t = task_from_header(name, sp.get('script') or '', h, now, self.pool_of)
+                if t.hdr.get('perf_receipt') and not t.hdr.get('receipt_gpu_busy'):
+                    rb = self._receipt_gpu_busy(t.hdr['perf_receipt'])
+                    if rb is not None:
+                        t.hdr['receipt_gpu_busy'] = rb
                 t.hdr['_measured_vram'] = True
                 expected = str(h.get('expect_files', 0))
                 if not re.fullmatch(r'[0-9]+', expected):
@@ -2954,10 +2958,43 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
                     out[sha].add(p)
         return out
 
+    def _receipt_gpu_busy(self, rec_path):
+        """Read measured gpu_busy (0..1) from a local perf_receipt file with in-memory TTL caching."""
+        rp = str(rec_path or '').strip()
+        if not rp:
+            return None
+        cache = self.__dict__.setdefault('_rec_busy_cache', {})
+        now = time.time()
+        root = str(self.cfg.get('workspace') or os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+        full = rp if os.path.isabs(rp) else os.path.join(root, rp)
+        hit = cache.get(full)
+        if hit is not None and (now - hit[0]) < 300.0:
+            return hit[1]
+        val = None
+        try:
+            with open(full, encoding='utf-8', errors='replace') as f:
+                for line in f:
+                    s = line.strip()
+                    if s.startswith('#') or (':' not in s and '：' not in s):
+                        continue
+                    k, _, v = s.replace('：', ':', 1).partition(':')
+                    if k.strip().lower().replace('/', '_') == 'gpu_busy':
+                        m = re.search(r'(\d+(?:\.\d+)?)\s*(%)?', v or '')
+                        if m:
+                            x = float(m.group(1)) / (100.0 if m.group(2) or float(m.group(1)) > 1 else 1.0)
+                            if 0.0 < x <= 1.0:
+                                val = round(x, 3)
+                        break
+        except OSError:
+            val = None
+        cache[full] = (now, val)
+        return val
+
     def family_sm(self, running):
         """11-19 叠放闸门的轻/重判定：作业族 -> 实测平均 GPU 忙碌率（独占卡窗口内的卡 util 均值）。
-        来源：已结束尝试回执的 gpu_busy_ratio（self.fam，各卡型合并）+ 在跑尝试回执里已有的 gpu_busy_ratio；至少 2 个样本才给，
-        没给的族 solver 按重训练处理。"""
+        来源：已结束尝试回执的 gpu_busy_ratio（self.fam，各卡型合并）+ 在跑尝试回执里已有的 gpu_busy_ratio；
+        证明轻量（< heavy_sm）至少需 2 个运行时样本，证明高 SM（>= heavy_sm）有 1 个实测样本或 perf_receipt gpu_busy 即生效。"""
+        hsm = float((self.cfg.get('solver') or {}).get('heavy_sm', solver.DEFAULTS['heavy_sm']))
         vals = collections.defaultdict(list)
         for (f, _tier), st in self.fam.items():
             if f:
@@ -2967,7 +3004,30 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
             v = (a.receipt or {}).get('gpu_busy_ratio')
             if t and t.family and isinstance(v, (int, float)):
                 vals[fam_key(t)].append(v)
-        return {f: round(sum(v) / len(v), 3) for f, v in vals.items() if len(v) >= 2}
+        out = {}
+        for f, v in vals.items():
+            if not v:
+                continue
+            avg = round(sum(v) / len(v), 3)
+            if len(v) >= 2 or avg >= hsm:
+                out[f] = avg
+        # Seed high-SM priors (>= heavy_sm) from perf_receipt for active families without runtime samples yet.
+        rec_sm = {}
+        for t in self.tasks.values():
+            if t.state in TERMINAL:
+                continue
+            fk = fam_key(t)
+            if not fk or fk in out:
+                continue
+            rv = (t.hdr or {}).get('receipt_gpu_busy')
+            if rv is None and (t.hdr or {}).get('perf_receipt'):
+                rv = self._receipt_gpu_busy(t.hdr['perf_receipt'])
+                if rv is not None:
+                    t.hdr['receipt_gpu_busy'] = rv
+            if isinstance(rv, (int, float)) and hsm <= float(rv) <= 1.0:
+                rec_sm[fk] = max(rec_sm.get(fk, 0.0), round(float(rv), 3))
+        out.update(rec_sm)
+        return out
 
     def slot_util(self, now):
         """slot -> 近 CARD_UTIL_S 秒心跳里的卡 util 均值（0..1）；没有新样本的卡不给（solver 视为未知）。"""
@@ -3464,7 +3524,7 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
                 tasks[t.id]['sync_wait'] = list(t.hdr['sync_wait'])
             if (t.hdr or {}).get('doomed'):
                 tasks[t.id]['doomed'] = t.hdr['doomed']
-            for k in ('kind', 'perf_receipt', 'perf_probe', 'issuer_session', 'issuer_label', 'submitted_via'):
+            for k in ('kind', 'perf_receipt', 'receipt_gpu_busy', 'perf_probe', 'issuer_session', 'issuer_label', 'submitted_via'):
                 if (t.hdr or {}).get(k):
                     tasks[t.id][k] = t.hdr[k]
             if t.pools:                                   # 11-19：钉住的池；没写 pin_reason 的标出来（xctl why / 面板 / compute_watch PIN）

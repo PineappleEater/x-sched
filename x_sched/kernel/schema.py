@@ -337,6 +337,14 @@ def clean_outputs_list(raw):
     return [x for x in items if x.lower() not in OUTPUTS_NONE_TOKENS], False
 
 
+def _unit_float(v):
+    try:
+        x = float(v)
+    except (TypeError, ValueError):
+        return None
+    return round(x, 3) if 0.0 < x <= 1.0 else None
+
+
 def task_from_header(name: str, script: str, h: dict, now: float, pools_of_host=None) -> Task:
     """v3 脚本头 → Task。machines= 旧硬钉换算成存储池（pools_of_host: host -> pool）；pools= 自动补全 pool: 前缀。"""
     pools, prefer = norm_pools(h.get('pools'), pools_of_host) or None, []
@@ -353,6 +361,7 @@ def task_from_header(name: str, script: str, h: dict, now: float, pools_of_host=
     excl = str(h['exclusive_gpu']) == '1'
     sm = h['sm'] or (1.0 if excl else 0.0)
     clean_outs, outs_none = clean_outputs_list(h['outputs'])
+    _rgb = _unit_float(h.get('receipt_gpu_busy'))
     return Task(id=name, line=h['line'] or 'unassigned', script=script, items=h['items'] or None,
                 req=Req(h['gpu_gib'], sm, max(float(h['cpu']), GPU_CPU_MIN) if h['gpu_gib'] > 0 else float(h['cpu']), h['host_mem_gib']),
                 resumable=str(h['resumable']) == '1', exclusive=excl, fairness_group=h['fairness_group'],
@@ -365,6 +374,7 @@ def task_from_header(name: str, script: str, h: dict, now: float, pools_of_host=
                                        'vram_strict', 'ram_strict', 'cpu_strict', 'packed', 'halving', 'kind', 'perf_receipt', 'pin', 'env', 'home',
                                        'issuer_session', 'issuer_label', 'submitted_via')},
                          outputs=clean_outs,             # 11-20：$XP_WORK 下的产物相对路径（# outputs=），完成后登记 work:<task>
+                         **({'receipt_gpu_busy': _rgb} if _rgb is not None else {}),
                          **({'outputs_none': True} if outs_none else {}),
                          **({'inherit_after_outputs': h['inherit_after_outputs']} if str(h.get('inherit_after_outputs') or '').strip() else {}),
                          **({'after_outputs_exempt': h['after_outputs_exempt']} if str(h.get('after_outputs_exempt') or '').strip() else {}),

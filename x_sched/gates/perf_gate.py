@@ -1591,8 +1591,14 @@ def enforce(specs, header_fn, root, extra=None, prior_gpu_h=0.0, actor=None, dry
         d, hdr = job_directives(sp.get('script'), extra), sp.setdefault('header', {})
         if r['kinds'].get(sp.get('name', '?')):
             sp['kind'] = hdr['kind'] = r['kinds'][sp.get('name', '?')]
-        if d.get('perf_receipt', '').strip():
-            hdr['perf_receipt'] = d['perf_receipt'].split()[0]
+        rec_raw = (d.get('perf_receipt') or str(hdr.get('perf_receipt') or '')).strip()
+        if rec_raw:
+            rec_p = rec_raw.split()[0]
+            hdr['perf_receipt'] = rec_p
+            if 'receipt_gpu_busy' not in hdr:
+                rb = receipt_busy(rec_p, root)
+                if isinstance(rb, (int, float)) and 0.0 < rb <= 1.0:
+                    hdr['receipt_gpu_busy'] = round(float(rb), 3)
         if as_int(d.get('packed')) and 'packed' not in hdr:
             hdr['packed'] = as_int(d['packed'])
         if is_probe(sp.get('name', ''), d):
