@@ -15,6 +15,7 @@ Subcommands:
   guard         Run the 4-minute GPU waste detector & automatic pending-sibling hold guard
   audit         Run the weekly compute efficiency audit report
   stats         Build and query empirical runtime, VRAM, link-bandwidth, and node-readiness statistics
+  sim           Run the offline trace-driven scheduling simulator
 """
 from __future__ import annotations
 
@@ -183,7 +184,7 @@ def main(argv=None):
         "command",
         choices=(
             "demo", "init", "up", "deploy", "down", "tunnel", "render", "install-skill",
-            "hub", "agent", "panel", "ctl", "guard", "audit", "stats",
+            "hub", "agent", "panel", "ctl", "guard", "audit", "stats", "sim",
         ),
         help="Subcommand to invoke",
     )
@@ -234,6 +235,9 @@ def main(argv=None):
     if args.command == "stats":
         from .kernel import runstats
         return runstats.main(rest)
+    if args.command == "sim":
+        from .sim import cli as sim_cli
+        return sim_cli.main(rest)
     return 0
 
 
