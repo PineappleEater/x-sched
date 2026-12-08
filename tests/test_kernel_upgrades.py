@@ -9,6 +9,7 @@ import sys
 import tempfile
 import threading
 import unittest
+import shutil
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -185,14 +186,18 @@ class CoarseSlowdownAndCpuCalibrationTests(PortableBase):
             with mock.patch("agent.shutil.which", side_effect=lambda x: f"/usr/bin/{x}" if x in ("bwrap", "unshare") else None), \
                  mock.patch("agent.subprocess.run", return_value=mock.Mock(returncode=0)):
                 ag.detect_capabilities()
-            self.assertNotIn("bwrap", ag.caps)
+            # forbid_bwrap_netns hosts still advertise bwrap (probed with --share-net) but never netns
+            self.assertIn("bwrap", ag.caps)
             self.assertNotIn("netns", ag.caps)
 
-            env = ag.job_environment({"name": "j1", "task": "j1", "gpu": "0", "gpu_gib": 4.0, "cpu": 2, "line": "rl"})
-            gdir = os.path.join(td, "runtime", "bin")
-            run_env = dict(env, PATH=gdir + os.pathsep + real_bin + os.pathsep + os.environ.get("PATH", ""))
-            r = subprocess.run(["bwrap", "--unshare-all", "--unshare-net", "--", "true"], env=run_env, capture_output=True, text=True, check=True)
-            self.assertEqual([ln[1:-1] for ln in r.stdout.splitlines()], ["--unshare-all", "--share-net", "--", "true"])
+            # The guard re-execs only a real ELF bwrap, so the wrapper itself is exercised only where one exists.
+            if sys.platform.startswith("linux") and shutil.which("bwrap"):
+                env = ag.job_environment({"name": "j1", "task": "j1", "gpu": "0", "gpu_gib": 4.0, "cpu": 2, "line": "rl"})
+                gdir = os.path.join(td, "runtime", "bin")
+                run_env = dict(env, PATH=gdir + os.pathsep + real_bin + os.pathsep + os.environ.get("PATH", ""))
+                # pass-through needs a real ELF bwrap (the guard refuses to re-exec scripts); only the refusal path is portable
+                denied = subprocess.run(["bwrap", "--unshare-net", "--", "true"], env=run_env, capture_output=True, text=True)
+                self.assertEqual(denied.returncode, 125, "new network namespaces must be refused on forbid_bwrap_netns hosts")
 
 
 if __name__ == "__main__":

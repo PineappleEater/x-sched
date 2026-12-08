@@ -8,6 +8,8 @@ import sys
 import tempfile
 import time
 import unittest
+import importlib.util
+_HAS_NUMPY = importlib.util.find_spec("numpy") is not None
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -100,6 +102,7 @@ class Retro1203ClosureTests(unittest.TestCase):
         self.assertGreater(t_same.req.vram, 14.0)
         self.assertEqual(t_new.req.vram, 14.0)
 
+    @unittest.skipUnless(_HAS_NUMPY, "numpy is optional; clustered AUROC helper needs it")
     def test_plan_eta_scale_and_perf_kit_operators(self):
         rec_p = os.path.join(self._td.name, 'rc.md')
         open(rec_p, 'w').write('clips: 95\n')

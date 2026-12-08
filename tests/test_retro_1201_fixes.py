@@ -15,6 +15,8 @@ import tempfile
 import threading
 import time
 import unittest
+import importlib.util
+_HAS_NUMPY = importlib.util.find_spec("numpy") is not None
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 XK = os.path.join(ROOT, 'x_sched', 'kernel')
@@ -179,6 +181,7 @@ class RetroFixesTest(unittest.TestCase):
         self.assertIn(t0.family, self.hub.fam_hold)
         self.assertEqual(self.hub.fam_hold[t0.family].get('kind'), 'quick')
 
+    @unittest.skipUnless(_HAS_NUMPY, "numpy is optional; bootstrap CI path needs it")
     def test_batched_clustered_partial_spearman_ci(self):
         rng = random.Random(7)
         clusters = [f'subj-{i // 10}' for i in range(200)]
