@@ -820,68 +820,59 @@ def _attach_receipt_busy(specs, hs, perf_gate, root):
 
 
 def perf_check(specs, extra=None, dry=False):
-    """Run the performance gate (x_sched/gates/perf_gate.py): validate # kind=, per-kind rules, and # perf_receipt=
-    for batches >= GATE_GPU_H; stamps resolved kind and receipt gpu_busy onto each spec."""
+    """Run the performance gate (x_sched/gates/perf_gate.py via the gate registry): validate # kind=,
+    per-kind rules, and # perf_receipt= according to the active policy profile; always stamps optional
+    # kind= and receipt_gpu_busy onto each spec so scheduling honors them even under the default profile."""
     from .schema import header
     perf_gate = _gate_mod('perf_gate')
+    reg = _gate_mod('registry')
     hs = perf_gate.merged_headers(specs, header)
     root = os.environ.get('XK_CODE_ROOT') or os.getcwd()
     _cl = _cluster_mod()
-    mode = _cl.perf_gate_mode() if _cl else 'enforce'
-    if mode == 'off':
-        for sp, h in zip(specs, hs):
-            if h.get('kind'):
-                sp['kind'] = h['kind']
-                sp.setdefault('header', {})['kind'] = h['kind']
-        _attach_receipt_busy(specs, hs, perf_gate, root)
-        return 'off'
-    gpu_h, cards, prior = sum(perf_gate.job_gpu_h(h) for h in hs), {h.get('card') for h in hs} - {'', None}, 0.0
-    tasks, free_cards = None, None
-    if gpu_h > 0:                                # Query hub snapshot for prior card GPU-h, probe counts, and free cards
-        try:
-            snap = get('/v1/snapshot')
-            tasks = snap.get('tasks')
-            busy_slots = {a.get('slot') for a in (snap.get('attempts') or {}).values()
-                          if a.get('state') in ('starting', 'running') and a.get('slot')}
-            free_cards = sum(1 for sid, s in (snap.get('slots') or {}).items()
-                             if s.get('state') == 'up' and sid not in busy_slots and float(s.get('vram') or 0) >= 8.0)
-        except (Exception, SystemExit):          # noqa: BLE001  Submit itself will fail if hub is unreachable
-            tasks, free_cards = None, None
-    if 0 < gpu_h < perf_gate.GATE_GPU_H and cards and tasks is not None:
-        prior = perf_gate.prior_card_gpu_h(tasks, cards)
-    import inspect
-    params = inspect.signature(perf_gate.enforce).parameters
-
-    def _run_enforce():
-        if 'free_cards' in params:
-            return perf_gate.enforce(specs, header, root, extra, prior, dry=dry, tasks=tasks, free_cards=free_cards)
-        if 'tasks' in params:
-            return perf_gate.enforce(specs, header, root, extra, prior, dry=dry, tasks=tasks)
-        if 'dry' in params:      # Backwards-compatible fallback for older perf_gate signatures
-            return perf_gate.enforce(specs, header, root, extra, prior, dry=dry)
-        if not dry:
-            return perf_gate.enforce(specs, header, root, extra, prior)
-        verdict, _, detail = perf_gate.evaluate(specs, header, root, extra, prior)
-        if verdict == 'reject':
-            raise SystemExit(detail)
-        return verdict
-
-    if mode == 'warn':
-        try:
-            res = _run_enforce()
-            _attach_receipt_busy(specs, hs, perf_gate, root)
-            return res
-        except SystemExit as e:
-            for sp, h in zip(specs, hs):
-                if h.get('kind'):
-                    sp['kind'] = h['kind']
-                    sp.setdefault('header', {})['kind'] = h['kind']
-            _attach_receipt_busy(specs, hs, perf_gate, root)
-            sys.stderr.write(f"[perf_gate warn] {e}\n")
-            return 'warn'
-    res = _run_enforce()
+    mode = _cl.perf_gate_mode() if _cl else 'off'
+    prior, tasks, free_cards = 0.0, None, None
+    if mode != 'off':
+        gpu_h = sum(perf_gate.job_gpu_h(h) for h in hs)
+        cards = {h.get('card') for h in hs} - {'', None}
+        if gpu_h > 0:                            # Query hub snapshot for prior card GPU-h, probe counts, and free cards
+            try:
+                snap = get('/v1/snapshot')
+                tasks = snap.get('tasks')
+                busy_slots = {a.get('slot') for a in (snap.get('attempts') or {}).values()
+                              if a.get('state') in ('starting', 'running') and a.get('slot')}
+                free_cards = sum(1 for sid, s in (snap.get('slots') or {}).items()
+                                 if s.get('state') == 'up' and sid not in busy_slots and float(s.get('vram') or 0) >= 8.0)
+            except (Exception, SystemExit):      # noqa: BLE001  Submit itself will fail if hub is unreachable
+                tasks, free_cards = None, None
+        if 0 < gpu_h < perf_gate.GATE_GPU_H and cards and tasks is not None:
+            prior = perf_gate.prior_card_gpu_h(tasks, cards)
+    ctx = dict(
+        header_fn=header,
+        root=root,
+        extra=extra,
+        dry=dry,
+        perf_gate_mode=mode,
+        prior_gpu_h=prior,
+        tasks=tasks,
+        free_cards=free_cards,
+    )
+    gate = reg.default_registry().get('perf_gate') or reg.PerfGate()
+    res = gate.check(specs, ctx)
     _attach_receipt_busy(specs, hs, perf_gate, root)
-    return res
+    if mode == 'off':
+        return 'off'
+    if mode == 'warn':
+        if res.verdict == 'warn' and res.warnings:
+            sys.stderr.write('[perf_gate warn] Performance gate rejected submission:\n  ' + '\n  '.join(res.warnings) + '\n')
+            return 'warn'
+        for w in res.warnings:
+            print('Warning: ' + w, file=sys.stderr)
+        return res.verdict or 'ok'
+    if not res.ok:
+        raise SystemExit('Performance gate rejected submission:\n  ' + '\n  '.join(res.errors))
+    for w in res.warnings:
+        print('Warning: ' + w, file=sys.stderr)
+    return res.verdict or 'ok'
 
 
 def pin_policy():
@@ -889,23 +880,43 @@ def pin_policy():
 
 
 def pin_check(specs):
-    """Validate placement pin policies via x_sched/gates/pin_policy.py (hard pins require an allowed pin_reason;
-    huge_data size threshold is verified on the hub)."""
+    """Validate placement pin policies via x_sched/gates/pin_policy.py according to pin_gate_mode/policy_profile."""
     from .schema import header
-    pp, bad = pin_policy(), []
-    for sp in specs:
-        h = header(sp.get('script') or '')
-        h.update({k: v for k, v in (sp.get('header') or {}).items() if v is not None})
-        reason = str(h.get('pin_reason') or '').strip()
-        pinned = bool(h.get('pools')) or (bool(h.get('machines')) and not h.get('anywhere')) or str(h.get('exclusive_gpu')) == '1'
-        hard = bool(h.get('pools')) or (bool(h.get('machines')) and not h.get('anywhere')
-                                        and (str(h.get('pin') or '').lower() in ('hard', 'compliance') or bool(reason)))
-        why = pp.admit(reason, hard=hard)
-        why = why if pinned else [w for w in why if w.startswith('PIN_REASON_RETIRED')]
-        bad += [f"{sp['name']}: {w}" for w in why]
-    if bad:
+    reg = _gate_mod('registry')
+    _cl = _cluster_mod()
+    mode = _cl.pin_gate_mode() if _cl else 'off'
+    gate = reg.default_registry().get('pin_policy') or reg.PinPolicyGate()
+    res = gate.check(specs, dict(header_fn=header, pin_gate_mode=mode))
+    if res.warnings:
+        sys.stderr.write(
+            '[pin_policy warn] ' + '; '.join(res.warnings[:20])
+            + (f' ... and {len(res.warnings) - 20} more' if len(res.warnings) > 20 else '') + '\n'
+        )
+    if not res.ok or res.errors:
+        bad = res.errors or ['rejected']
         raise SystemExit('pin policy rejected (x_sched/gates/pin_policy.py):\n' + '\n'.join(bad[:20]) +
                          (f'\n... and {len(bad) - 20} more' if len(bad) > 20 else ''))
+    return res.verdict or 'ok'
+
+
+def custom_gates_check(specs, extra=None, dry=False):
+    """Run any custom submission gates registered programmatically, via cluster.json/XK_GATES, or entry points."""
+    from .schema import header
+    reg = _gate_mod('registry')
+    _cl = _cluster_mod()
+    prof = _cl.load_cluster_profile() if _cl else {}
+    pol = _cl.policy_settings(profile=prof) if _cl else {'policy_profile': 'default', 'perf_gate_mode': 'off', 'pin_gate_mode': 'off'}
+    r = reg.load_configured_gates(profile=prof)
+    root = os.environ.get('XK_CODE_ROOT') or os.getcwd()
+    ctx = dict(header_fn=header, root=root, extra=extra, dry=dry, policy=pol, cluster_profile=prof, **pol)
+    results = r.run(specs, ctx, skip=('pin_policy', 'perf_gate'))
+    for res in results:
+        for w in res.warnings:
+            sys.stderr.write(f'[gate:{res.gate} warn] {w}\n')
+        if not res.ok or res.errors:
+            errs = res.errors or ['rejected']
+            raise SystemExit(f'gate {res.gate} rejected submission:\n  ' + '\n  '.join(errs))
+    return results
 
 
 def submit_args(p):
@@ -1481,9 +1492,11 @@ def main(argv=None):
     if a.op == 'submit' or (a.op == 'backlog' and a.bcmd == 'add'):
         specs = [spec_from_args(a, filler=a.op == 'backlog')]
         prov_actor = stamp_provenance(specs, explicit_issuer=getattr(a, 'issuer', None))
+        extra_flags = {g: getattr(a, g, None) for g in GATE_FLAGS}
         pin_check(specs)
-        perf_check(specs, {g: getattr(a, g, None) for g in GATE_FLAGS})
-        for hint in check_perf_exempt_eval_hints(specs, {g: getattr(a, g, None) for g in GATE_FLAGS}):
+        perf_check(specs, extra_flags)
+        custom_gates_check(specs, extra_flags)
+        for hint in check_perf_exempt_eval_hints(specs, extra_flags):
             sys.stderr.write('[xctl perf-hint] ' + hint['hint'] + '\n')
         for cw in check_code_imports(specs)[:8]:
             sys.stderr.write('[xctl code-lint] ' + cw['hint'] + '\n')
@@ -1508,8 +1521,10 @@ def main(argv=None):
             raise SystemExit('plan: --line does not match the plan line')
         raw = json.load(open(files[0]))
         prov_actor = stamp_provenance(specs, explicit_issuer=raw.get('issuer'))
+        extra_flags = {k: raw.get(k) for k in GATE_FLAGS}
         pin_check(specs)
-        gate = perf_check(specs, {k: raw.get(k) for k in GATE_FLAGS}, dry=act == 'validate')
+        gate = perf_check(specs, extra_flags, dry=act == 'validate')
+        custom_res = custom_gates_check(specs, extra_flags, dry=act == 'validate')
         eta_warn = check_plan_eta_scale(specs, raw)
         code_warn = check_code_imports(specs)
         exempt_hints = check_perf_exempt_eval_hints(specs, raw)
@@ -1517,6 +1532,9 @@ def main(argv=None):
             sys.stderr.write('[xctl perf-hint] ' + eh['hint'] + '\n')
         if act == 'validate':
             out_v = dict(ok=True, action='validate', jobs=[sp['name'] for sp in specs], perf_gate=gate)
+            custom_warns = [f"{r.gate}: {w}" for r in custom_res for w in r.warnings]
+            if custom_warns:
+                out_v['custom_gate_warnings'] = custom_warns
             if exempt_hints:
                 out_v['perf_exempt_hints'] = exempt_hints
             if eta_warn:

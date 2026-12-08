@@ -11,7 +11,8 @@
   "defaults": {
     "slot_mode": "shared",
     "auto_update": true,
-    "perf_gate_mode": "warn"
+    "policy_profile": "default",
+    "_policy_profile_note": "Set to 'strict-lab' to enforce perf_gate receipts/packing and pin_policy enums, or 'warn' for advisory warnings."
   },
   "nodes": {
     "workstation": {

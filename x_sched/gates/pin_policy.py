@@ -122,3 +122,46 @@ def check(name, combined, *, exclusive, hard_machines, gpu_class, checkpoint):
         from .store import StateConflict
         raise StateConflict('PIN_REASON_REQUIRED: ' + name + ': ' + '. '.join(parts + hints))
     return tokens
+
+
+def check_specs(specs, header_fn, *, mode='enforce', artifact_bytes=None):
+    """Evaluate pin_policy across submission specs for ``mode`` in ``('off', 'warn', 'enforce')``.
+
+    Returns ``(warnings, errors)``:
+      - ``off``: ``([], [])`` (hard pins allowed without ``pin_reason``; retired tokens not rejected).
+      - ``warn``: missing/invalid ``pin_reason`` emitted as warnings; retired tokens still rejected.
+      - ``enforce``: all violations returned as errors.
+    """
+    m = str(mode or 'enforce').strip().lower()
+    if m == 'off':
+        return [], []
+    warnings, errors = [], []
+    for sp in specs:
+        name = sp.get('name') or '?'
+        h = header_fn(sp.get('script') or '')
+        h.update({k: v for k, v in (sp.get('header') or {}).items() if v is not None})
+        reason = str(h.get('pin_reason') or '').strip()
+        pinned = bool(h.get('pools')) or (bool(h.get('machines')) and not h.get('anywhere')) or str(h.get('exclusive_gpu')) == '1'
+        hard = bool(h.get('pools')) or (
+            bool(h.get('machines'))
+            and not h.get('anywhere')
+            and (str(h.get('pin') or '').lower() in ('hard', 'compliance') or bool(reason))
+        )
+        lb = None
+        if artifact_bytes is not None and 'huge_data' in reason:
+            needs = h.get('needs') or ()
+            if isinstance(needs, str):
+                needs = [x.strip() for x in needs.split(',') if x.strip()]
+            if callable(artifact_bytes):
+                lb = artifact_bytes(needs)
+            elif isinstance(artifact_bytes, dict):
+                lb = sum(int(artifact_bytes[x]) for x in needs if x in artifact_bytes)
+        why = admit(reason, hard=hard, label_bytes=lb)
+        why = why if pinned else [w for w in why if w.startswith('PIN_REASON_RETIRED')]
+        for w in why:
+            msg = f'{name}: {w}'
+            if m == 'warn' and not w.startswith('PIN_REASON_RETIRED'):
+                warnings.append(msg)
+            else:
+                errors.append(msg)
+    return warnings, errors

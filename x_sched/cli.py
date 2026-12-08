@@ -39,7 +39,18 @@ def _cmd_init(argv: list[str]) -> int:
     ap.add_argument("--panel-port", type=int, default=8791, help="Web dashboard listen port")
     ap.add_argument("--work", default=os.getcwd(), help="Default workspace path for jobs")
     ap.add_argument("--name", default="my-lab", help="Cluster name")
-    ap.add_argument("--gate-mode", choices=("warn", "enforce", "off"), default="warn", help="Default perf_gate mode")
+    ap.add_argument(
+        "--policy-profile",
+        choices=("default", "open", "warn", "strict-lab"),
+        default="default",
+        help="Submission policy profile: default/open (permissive), warn, or strict-lab (enforce all gates)",
+    )
+    ap.add_argument(
+        "--gate-mode",
+        choices=("warn", "enforce", "off"),
+        default=None,
+        help="Optional perf_gate_mode override (backward-compatible with --policy-profile)",
+    )
     args = ap.parse_args(argv)
 
     raw_target = Path(args.target).expanduser()
@@ -59,6 +70,7 @@ def _cmd_init(argv: list[str]) -> int:
         panel_port=args.panel_port,
         state_dir=str(state_dir),
         cluster_name=args.name,
+        policy_profile=args.policy_profile,
         gate_mode=args.gate_mode,
     )
     cluster_file.parent.mkdir(parents=True, exist_ok=True)
@@ -68,6 +80,9 @@ def _cmd_init(argv: list[str]) -> int:
         "initialized": str(state_dir),
         "cluster_json": str(cluster_file),
         "env_sh": rendered["env_sh"],
+        "policy_profile": rendered["policy_profile"],
+        "perf_gate_mode": rendered["perf_gate_mode"],
+        "pin_gate_mode": rendered["pin_gate_mode"],
         "next_steps": [
             f"# 1. (Optional) Edit {cluster_file} to customize nodes, pools, or lines",
             f"x-sched up {cluster_file}",

@@ -1523,6 +1523,31 @@ def flush_exempt_agg(ws=WS, now=None, post=None):
     return sent
 
 
+def stamp_spec_metadata(specs, kinds, root, extra=None):
+    """Persist resolved kind, perf_receipt / receipt_gpu_busy, packed, and perf_probe onto each spec/header.
+
+    Safe to call in all policy modes ('off', 'warn', 'enforce'): optional directives are still honored
+    for scheduling and receipt gpu_busy propagation even when enforcement is turned off.
+    """
+    for sp in specs:
+        d, hdr = job_directives(sp.get('script'), extra), sp.setdefault('header', {})
+        k = (kinds or {}).get(sp.get('name', '?')) or d.get('kind') or hdr.get('kind')
+        if k:
+            sp['kind'] = hdr['kind'] = str(k).strip().lower()
+        rec_raw = (d.get('perf_receipt') or str(hdr.get('perf_receipt') or '')).strip()
+        if rec_raw:
+            rec_p = rec_raw.split()[0]
+            hdr['perf_receipt'] = rec_p
+            if 'receipt_gpu_busy' not in hdr:
+                rb = receipt_busy(rec_p, root)
+                if isinstance(rb, (int, float)) and 0.0 < rb <= 1.0:
+                    hdr['receipt_gpu_busy'] = round(float(rb), 3)
+        if as_int(d.get('packed')) and 'packed' not in hdr:
+            hdr['packed'] = as_int(d['packed'])
+        if is_probe(sp.get('name', ''), d):
+            hdr['perf_probe'] = 1  # Tracked in hub snapshot for per-card/family 24h probe quota
+
+
 def enforce(specs, header_fn, root, extra=None, prior_gpu_h=0.0, actor=None, dry=False, tasks=None, free_cards=None):
     """Enforce performance gates before submission: reject -> SystemExit; exempt -> log & allow.
 
@@ -1552,22 +1577,7 @@ def enforce(specs, header_fn, root, extra=None, prior_gpu_h=0.0, actor=None, dry
                              line=(hs0[0].get('line') if hs0 else '') or '', digest=True)
             except Exception as e:                   # noqa: BLE001
                 print(f'perf_gate: failed to record receipt digest: {e}', file=sys.stderr)
-    for sp in specs:  # Persist gate metadata onto spec/header for hub scheduling and telemetry alerts.
-        d, hdr = job_directives(sp.get('script'), extra), sp.setdefault('header', {})
-        if r['kinds'].get(sp.get('name', '?')):
-            sp['kind'] = hdr['kind'] = r['kinds'][sp.get('name', '?')]
-        rec_raw = (d.get('perf_receipt') or str(hdr.get('perf_receipt') or '')).strip()
-        if rec_raw:
-            rec_p = rec_raw.split()[0]
-            hdr['perf_receipt'] = rec_p
-            if 'receipt_gpu_busy' not in hdr:
-                rb = receipt_busy(rec_p, root)
-                if isinstance(rb, (int, float)) and 0.0 < rb <= 1.0:
-                    hdr['receipt_gpu_busy'] = round(float(rb), 3)
-        if as_int(d.get('packed')) and 'packed' not in hdr:
-            hdr['packed'] = as_int(d['packed'])
-        if is_probe(sp.get('name', ''), d):
-            hdr['perf_probe'] = 1  # Tracked in hub snapshot for per-card/family 24h probe quota
+    stamp_spec_metadata(specs, r['kinds'], root, extra)
     if not r['exempts']:
         return 'ok'
     if not dry:

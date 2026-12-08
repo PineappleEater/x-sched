@@ -20,7 +20,7 @@ from .portable import PortableHub     # Portable task output registration, input
 from .hub_array import HubArrayMixin
 from .hub_metrics import HubMetricsMixin
 from .hub_http import _ReusableHTTPServer, make_handler, run_hub_main, show, why
-from ..gates import halving, goodput as GP, pin_policy as PIN
+from ..gates import halving, goodput as GP, pin_policy as PIN, profiles as policy_profiles
 
 DOOM_AFTER_S = 3600.0     # Fail ready tasks blocked purely by static config issues after 60 min
 DOOM_STATIC = ('pool ', 'missing capability', 'Colab only', 'Colab requires', 'needed artifact has no replica anywhere')
@@ -549,7 +549,7 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
 
     def op_submit(self, specs, now):
         """Submit task specs ([{name, script, header}]) and return {accepted, rejected, warnings?}."""
-        batch, rejected = [], {}
+        batch, rejected, pin_warns = [], {}, {}
         for sp in specs:
             name = sp['name']
             if not re.fullmatch(r'[\w.@+-]{1,160}', name or ''):
@@ -605,6 +605,10 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
                 rejected[name] = bad
                 self.log('rejected', task=name, why=bad)
                 continue
+            if self.pin_gate_mode() == 'warn':
+                pw = [w for w in self._pin_gate_issues(t, h) if not w.startswith('PIN_REASON_RETIRED')]
+                if pw:
+                    pin_warns[name] = pw
             self.soften_pin(t, h, batch, now)
             old = self.tasks.get(name)
             if old and old.state not in TERMINAL:
@@ -635,7 +639,7 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
                 self.items[t.id] = [dict(state='todo', worker=None, tries=0, rc=None) for _ in range(t.items)]
                 self.db.put_items(t.id, self.items[t.id])
             self.log('submit', task=t.id, line=t.line, items=t.items)
-            tw = []
+            tw = list(pin_warns.get(t.id) or ())
             ps_info = (t.hdr or {}).get('pin_softened')
             if ps_info:
                 tw.append(
@@ -692,8 +696,11 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
             res['warnings'] = warnings
         return res
 
-    def pin_gate(self, t, h):
-        """Validate hard pool/exclusive pins against pin_policy enums (reject retired reasons; verify huge_data size)."""
+    def pin_gate_mode(self):
+        """Return active pin_policy gate mode ('off' | 'warn' | 'enforce') from env / hub.json policy_profile."""
+        return policy_profiles.resolve_policy(cluster_profile={}, hub_cfg=self.cfg)['pin_gate_mode']
+
+    def _pin_gate_issues(self, t, h):
         reason = str(h.get('pin_reason') or '').strip()
         pinned = t.pools is not None or t.exclusive
         if not (pinned or reason):
@@ -702,6 +709,21 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
         lb = sum(self.artifacts[x].bytes for x in t.artifacts_in if x in self.artifacts) if 'huge_data' in reason else None
         bad = PIN.admit(reason, hard=hard, label_bytes=lb)
         return bad if pinned else [b for b in bad if b.startswith('PIN_REASON_RETIRED')]
+
+    def pin_gate(self, t, h):
+        """Validate hard pool/exclusive pins against pin_policy enums according to pin_gate_mode/policy_profile.
+
+        When pin_gate_mode is 'off' (default/open profile), hard pins work without pin_reason and
+        retired tokens are not rejected. When 'warn', retired tokens are rejected while other issues
+        surface as warnings. When 'enforce' (strict-lab), all violations are rejected.
+        """
+        mode = self.pin_gate_mode()
+        if mode == 'off':
+            return []
+        issues = self._pin_gate_issues(t, h)
+        if mode == 'warn':
+            return [b for b in issues if b.startswith('PIN_REASON_RETIRED')]
+        return issues
 
     def no_privacy_rules(self):
         """When True, disable general job/data privacy gates so datasets and jobs may run on any reachable machine,
