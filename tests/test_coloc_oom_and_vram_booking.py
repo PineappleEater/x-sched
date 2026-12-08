@@ -1,4 +1,4 @@
-"""Regression tests for SF-20261204-2326-9196:
+"""Co-location OOM and VRAM booking regression tests:
 1. Preheat / declared VRAM booking protection: solver.demand() & hub.build_snapshot() must NOT
    shrink booked VRAM to ~0.5G during host RAM preheat (or below declared/calibrated VRAM for
    heavy/packed/strict/idle-GPU tasks), preventing two 54G jobs from being double-packed onto one 78G GPU.
@@ -14,15 +14,11 @@ import tempfile
 import time
 import unittest
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-XK = os.path.dirname(HERE) if os.path.isfile(os.path.join(os.path.dirname(HERE), 'hub.py')) else os.path.join(os.path.dirname(HERE), 'x_sched', 'kernel')
-sys.path.insert(0, XK)
-sys.path.insert(0, HERE)
 
-import agent as A  # noqa: E402
-import hub as H  # noqa: E402
-import solver  # noqa: E402
-from schema import Attempt, Req  # noqa: E402
+from x_sched.kernel import agent as A  # noqa: E402
+from x_sched.kernel import hub as H  # noqa: E402
+from x_sched.kernel import solver  # noqa: E402
+from x_sched.kernel.schema import Attempt, Req  # noqa: E402
 
 
 def mk_hub(td: str) -> H.Hub:

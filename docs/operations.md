@@ -46,6 +46,15 @@ xctl family resume <family>
 x-sched audit
 ```
 
+## Alert & Audit Hooks
+
+Gates, the hub and the Colab driver report through `x_sched.kernel.hooks`:
+
+- `notify(kind, text, **meta)` — operator alerts (perf-gate rejections/exemptions, idle GPUs, failing families). Common `meta`: `line`, `digest` (low urgency), `dedup`, `cooldown_min`.
+- `audit_log(actor, text, **meta)` — append-only operations log (who changed what and why).
+
+By default both log through Python `logging` (`x_sched.hooks`) and append JSON lines to `notify.jsonl` / `audit.jsonl` in the hub's directory (production hubs, i.e. with `policy_path`) or in `$XK_STATE_DIR` (exported by `x-sched up` / `env.sh`). Nothing is written when no state directory is configured. To deliver alerts elsewhere (chat, e-mail, an existing ops log), either call `hooks.register(notify=..., audit_log=...)` from your own launcher, or set `XK_HOOKS_MODULE=<importable module>` exposing `notify()` and/or `audit_log()`.
+
 ## Rollback
 
 Because every release is tagged in Git and `~/.xkernel/hub.db` is backward-compatible:

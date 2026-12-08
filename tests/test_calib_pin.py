@@ -1,4 +1,4 @@
-"""11-19 vision 请求：同族实测校准（显存/主机内存，pending 与在跑记账）、主机内存超声明标记、钉机器检查与自动解钉。
+"""vision 请求：同族实测校准（显存/主机内存，pending 与在跑记账）、主机内存超声明标记、钉机器检查与自动解钉。
 进程内构造 Hub（临时目录、临时密钥），直接摆主机/槽位/尝试，调 build_snapshot / publish / why，不起 HTTP、不碰生产目录。"""
 import os
 import secrets
@@ -7,10 +7,8 @@ import tempfile
 import time
 import unittest
 
-XK = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'x_sched', 'kernel')
-sys.path.insert(0, XK)
-import hub as H  # noqa: E402
-from schema import Attempt, Slot, family  # noqa: E402
+from x_sched.kernel import hub as H  # noqa: E402
+from x_sched.kernel.schema import Attempt, Slot, family  # noqa: E402
 
 
 def mk_hub(td):
@@ -152,7 +150,7 @@ class Calibration(Base):
 
 class Pins(Base):
     def test_pin_without_reason_marked_and_unpinned_fit_found(self):
-        from schema import Artifact
+        from x_sched.kernel.schema import Artifact
         self.hub.artifacts['ds'] = Artifact('ds', bytes=10**9)
         self.hub.replicas['ds'] = {'pool:a': '/data/ds'}                          # 数据只在 a
         submit(self.hub, 'pinned-s1', self.now, gpu_gib=4, machines=['a'], needs=['ds'])
@@ -182,7 +180,7 @@ class AutoUnpin(Base):
         return t
 
     def test_unpins_after_30_min_when_labels_registered(self):
-        from schema import Artifact
+        from x_sched.kernel.schema import Artifact
         self.hub.artifacts['ds'] = Artifact('ds')
         t = self.old('free-s1', machines=['a'], needs=['ds'])
         young = submit(self.hub, 'young-s1', self.now, gpu_gib=4, machines=['a'])
@@ -267,7 +265,7 @@ class GpuOomPoolBound(unittest.TestCase):
         self.assertIn('OOM_EXCEEDS_POOL_MAX', a2.reason)
 
     def test_agent_classifies_quota_vs_physical_oom(self):
-        import agent as A
+        from x_sched.kernel import agent as A
         ag = A.Agent.__new__(A.Agent)
         ag.gpus = {'0': {'total_gib': 24.0}}
         q = ag.classify_gpu_oom(dict(gpu='0', gpu_gib=14.0),

@@ -337,7 +337,7 @@ GPU_OOM_RE = re.compile(r'CUDA out of memory|torch\.OutOfMemoryError|OutOfMemory
                         r'|No available memory for the cache blocks|larger than the available KV cache memory|CUDA error: out of memory', re.I)
 # 11-20 用户批准：缺模块（代码快照漏目录 / 环境缺包）重试多少次都不会好；只认日志末尾 40 行里 traceback 的最终异常行
 IMPORT_ERR_RE = re.compile(r'^\s*(ModuleNotFoundError|ImportError): ')
-# 12-03（SF-20261203-2036-bae3）：日志末尾指向工作区相对路径的 FileNotFoundError（代码快照漏协议/配置/脚本文件），直接标 CODE_MISSING_FILE 防误归因 NAS IO
+# 12-03：日志末尾指向工作区相对路径的 FileNotFoundError（代码快照漏协议/配置/脚本文件），直接标 CODE_MISSING_FILE 防误归因 NAS IO
 FILE_NOT_FOUND_RE = re.compile(r'^\s*(FileNotFoundError|IsADirectoryError|NotADirectoryError): ')
 _FNF_PATH_RE = re.compile(r"No such file or directory:\s*['\"]([^'\"]+)['\"]")
 _CODE_MISSING_BLOB_RE = re.compile(r'\.(pt|pth|ckpt|safetensors|bin|npy|npz|h5|parquet|mp4|mov|avi|mkv|wav|tar|zst|zip|gz|db|sqlite|sqlite3|pkl)$', re.I)
@@ -376,7 +376,7 @@ def group_mem_gib(pgids, proc='/proc'):
     if os.path.isdir(os.path.join(proc, 'self')):
         ticks = {g: 0 for g in want}
         d_state = {}
-        # 2026-12-03（SF-20261202-1305-8905 / SF-20261203-1412-8a14）：先建 (pid -> state, ppid, pgid, sid, ticks, path) 全表，
+        # 2026-12-03：先建 (pid -> state, ppid, pgid, sid, ticks, path) 全表，
         # 按 pgid / sid / PPID 祖先链归属整棵进程树（覆盖 vLLM EngineCore / bwrap setsid 子进程），
         # 并顺手记下 D 态进程及 wchan（跳过 D 态进程的 smaps_rollup，防止 NFS mmap_lock 卡死采样）。
         ptbl = {}
@@ -587,7 +587,7 @@ class Agent:
         return os.path.join(self.root, *p)
 
     def _persist_json(self, path, obj, label='state'):
-        """2026-12-02 (SF-20261202-1644-fcfc)：写盘遇 EDQUOT(122)/ENOSPC(28) 等 OSError 时绝不崩溃退出；
+        """2026-12-02：写盘遇 EDQUOT(122)/ENOSPC(28) 等 OSError 时绝不崩溃退出；
         内存态保持完整、心跳继续向 hub 报活并附带 disk_write_err，磁盘恢复后自动清零。"""
         try:
             _write_json(path, obj)
@@ -940,7 +940,7 @@ class Agent:
         return out
 
     def run_io_probe(self, now=None, probe_fn=None, meta_fn=None):
-        """单飞守护线程探测 NAS/共享存储读吞吐 + 小文件元数据延迟（SF-20261203-1412-8a14 / SF-20261203-2001-a7dc）：
+        """单飞守护线程探测 NAS/共享存储读吞吐 + 小文件元数据延迟：
         - 默认 4 MB 微探针 + 16 小文件 stat/open/read；
         - 超时、读 4 MB 超 2s（< stall_mb_s=2.0 MB/s）或元数据 ≥ meta_stall_ms(2000ms) 立即标 IO_DEGRADED 暂停接新单；
         - 读吞吐 < min_mb_s(12 MB/s) 或元数据 > meta_max_ms(800ms) 累计 pause_rounds(2) 轮标 paused，中间波动不重置 bad_streak；
@@ -1405,7 +1405,7 @@ class Agent:
         cands = [j for j in self.jobs.values() if j.get('pid') and not j.get('term_at') and self.mem.get(j['pid'], 0) >= 0.5]
         if not cands:
             return
-        # 2026-12-03（SF-20261202-1305-8905）：GPU 作业冷加载期（如 vLLM 权重初始化，默认 180s）在非极端危急（avail >= 0.7*floor）时给予保护，优先淘汰非冷加载作业
+        # 2026-12-03：GPU 作业冷加载期（如 vLLM 权重初始化，默认 180s）在非极端危急（avail >= 0.7*floor）时给予保护，优先淘汰非冷加载作业
         cold_s = float(self.cfg.get('mem_cold_grace_s', 180.0))
         def _cold(j):
             is_gpu = j.get('gpu') is not None and j.get('gpu') != ''
@@ -1502,6 +1502,7 @@ class Agent:
         'agent.py', 'mem_guard.py', 'gpu_idle_guard.py', 'hub.py', 'compute_dashboard.py', 'dashboard_recorder.py',
         'eth4proxy.py', 'openai_meter.py', 'sm_queue.py', 'qiancpu_idle_keeper.py', 'whu_booking_keeper.py',
         'colab.py', 'mirasim', 'jupyter', 'ipykernel', 'vscode', 'tensorboard',
+        '-m x_sched', 'bin/x-sched',       # scheduler daemons started as `python -m x_sched...` or via the console script
     )
 
     @staticmethod
@@ -2580,7 +2581,7 @@ class Agent:
         return ''
 
     def missing_file_err_line(self, j, nbytes=65536, last=40):
-        """12-03（SF-20261203-2036-bae3）：作业非 0 退出时，日志末尾 last 行内若有指向工作区相对路径的 FileNotFoundError
+        """12-03：作业非 0 退出时，日志末尾 last 行内若有指向工作区相对路径的 FileNotFoundError
         （如协议 .md / 配置文件 / 代码文件漏打进 # code=），返回 '<相对路径> | <异常行>'；外部数据大文件或无关路径返回 ''。"""
         tail = self.job_log_tail(j, nbytes)
         work_abs = os.path.abspath(getattr(self, 'work', '') or '')

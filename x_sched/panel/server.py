@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 """xcluster 面板服务 = 旧接口适配层（2026-11-19 用户：“UI 要保持当前的，不要重新做”）。
 
-页面是现网 tools/scripts/compute_dashboard.html 的逐字副本（static/index.html）。本服务用 xcluster hub 的数据
+页面是生产面板 compute_dashboard.html 的逐字副本（static/index.html）。本服务用 xcluster hub 的数据
 （/v1/snapshot、/v1/stream、/v1/policy）加自己的 SQLite 历史，按现网 compute_dashboard.py 的同名 /api/* 格式回给页面。
 - 只读 hub；写操作（卡的可用/借出/停用、线份额）只转成 PROTOCOL §5 的 patch 发给 hub /v1/policy，由 hub 校验落盘；
   影子运行时 hub 就是影子 hub，碰不到现网。
 - 现网有、xcluster 还没有来源的数据（任务卡报告、磁盘占用、Colab 额度、调度核心日志）按原格式回空值，页面显示“暂无”。
 - 主机名按 --host-alias 换成现网面板的机器名（gpu-node-a → gpu-node-a），写回时反向换。
 
-用法：python3 server.py --hub http://127.0.0.1:18900 --port 8792 [--id panel --key-file KEY] [--dash-config tools/scripts/dashboard.config.json]
+用法：python3 server.py --hub http://127.0.0.1:18900 --port 8792 [--id panel --key-file KEY] [--dash-config dashboard.json]
 """
 import argparse, collections, copy, gzip, hashlib, hmac, ipaddress, json, mimetypes, os, secrets, sqlite3, threading, time
 import urllib.error, urllib.request
@@ -137,7 +137,7 @@ class Adapter:
                 't0': a.get('started_ts') or a.get('dispatched_ts'), 'est_h': r1((t.get('est_s') or 0) / 3600, 2) or None,
                 'draining': bool(a.get('draining')), 'source': 'xcluster', 'ram_over': over,
                 'cpu_measured': ms.get('cpu') if ms.get('cpu') is not None else (tl.get('cpu_by_job') or {}).get(a.get('task')),
-                'prog': prog, 'goodput_ratio': None, '_rate': rate, '_family': t.get('family'),       # 11-20 效率字段：hub goodput（tools/scripts/goodput.py）
+                'prog': prog, 'goodput_ratio': None, '_rate': rate, '_family': t.get('family'),       # 11-20 效率字段：hub goodput（x_sched/gates/goodput.py）
                 **{k: (a.get('goodput') or {}).get(x) for k, x in (('eff', 'eff'), ('eff_card', 'card_eff'), ('eff_tier', 'ref_tier'), ('stack_eff', 'stack_eff'), ('mfu', 'mfu'), ('eff_n', 'n'))}}
 
     def machine(self, h, m, hv, t, hs, runs, tasks, policy, now):

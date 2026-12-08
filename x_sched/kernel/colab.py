@@ -18,7 +18,8 @@ from pathlib import Path, PurePosixPath
 HERE = Path(__file__).resolve().parent
 WS = HERE.parents[1]
 STATE = Path(os.environ.get('XK_COLAB_DIR', os.path.expanduser('~/.xkernel/colab')))
-POLICY = WS / 'tools/scripts/compute_policy.json'
+POLICY = Path(os.path.expanduser(os.environ.get('XK_POLICY_FILE')
+                                 or os.path.join(os.environ.get('XK_STATE_DIR') or '~/.xkernel', 'policy.json')))
 BALANCE = WS / '_dashboard/colab-tranches.json'
 CLAIMS = WS / '_xpool/colab-claims'
 # 卡槽：index -> (Colab 加速器, 可用显存 GiB, CU/小时)。速率来自 2026-11-05 实测（A100 6.73）与 v3 记账（L4 1.94）。
@@ -39,21 +40,9 @@ DENIED_CRED_ONLY = re.compile(r'(^|/)(\.ssh|\.git|\.secrets)(/|$)|(^|/)\.env(\.|
 REMOTE = '/content/xk'
 # Drive 通道（2026-11-18 用户授权：所有数据都可以放 Google Drive 给 Colab 用）。国内各机上行 Drive 约 1 MB/s，
 # 所以大文件只传一次：按 sha256 内容寻址放 phd-data/xk-cache/sha256/<sha>（去重），VM 在 Google 内网按文件 ID 拉取并核 sha256。
-sys.path.insert(0, str(HERE))
-try:
-    import cluster as _cluster_mod  # noqa: E402
-    _COLAB_CFG = _cluster_mod.colab_settings()
-except ImportError:
-    _cluster_mod = None
-    _local_rc = os.path.expanduser('~/.local/bin/rclone')
-    _COLAB_CFG = {
-        'rclone': '~/.local/bin/rclone' if os.path.isfile(_local_rc) else 'rclone',
-        'rclone_conf': '~/.config/rclone/own-client.conf',
-        'rclone_conf_candidates': ('~/.config/rclone/own-client.conf', '~/.config/rclone/rclone.conf'),
-        'rclone_remote': 'gdrive-own',
-        'deny_inputs': (),
-        'extra_red_patterns': (),
-    }
+from . import cluster as _cluster_mod  # noqa: E402
+from . import hooks  # noqa: E402
+_COLAB_CFG = _cluster_mod.colab_settings()
 
 RCLONE = os.path.expanduser(os.environ.get('XK_RCLONE') or str(_COLAB_CFG['rclone']))
 RCLONE_CONF = os.path.expanduser('~/.config/rclone/own-client.conf')
@@ -155,19 +144,26 @@ def policy():
 
 
 def log_op(what, gpu='', job=''):
-    try:
-        subprocess.run([str(WS / 'tools/scripts/log_op.sh'), 'xkernel-colab', what, 'colab', str(gpu), job],
-                       capture_output=True, timeout=30)
-    except (OSError, subprocess.SubprocessError):
-        pass
+    """Operations-log entry through the pluggable audit hook."""
+    hooks.audit_log('xkernel-colab', what, where='colab', gpu=str(gpu), job=job)
+
+
+_MODULE_NAME = re.compile(r'[A-Za-z_][\w.]*')
+
+
+def _deployment_module(key, default):
+    """Import a deployment-provided helper module named in cluster.json `colab.<key>` (must be on PYTHONPATH)."""
+    import importlib
+    name = str(_COLAB_CFG.get(key) or default)
+    if not _MODULE_NAME.fullmatch(name):
+        raise ImportError(f'invalid colab.{key} module name: {name!r}')
+    return importlib.import_module(name)
 
 
 class Backend:
-    """官方 CLI 0.7.5 的薄封装：复用 tools/colab/colab_bridge.py 的 --internal-cli（限启动超时、关掉 CLI 日志），输出不落日志。"""
+    """官方 CLI 0.7.5 的薄封装：复用部署方提供的 Colab CLI 桥接模块（cluster.json colab.bridge_module，默认 colab_bridge）的 --internal-cli（限启动超时、关掉 CLI 日志），输出不落日志。"""
     def __init__(self):
-        sys.path[:0] = [str(WS / 'tools/colab'), str(WS / 'tools/scripts')]
-        from colab_bridge import ColabBackend
-        self.b = ColabBackend(WS)
+        self.b = _deployment_module('bridge_module', 'colab_bridge').ColabBackend(WS)
 
     def sessions(self):
         return self.b.sessions()
@@ -497,7 +493,7 @@ def prewarm_files(files, budget=None, log=print):
     need = sum(x[3] for x in todo)
     if budget is not None and need > budget:
         raise ValueError(f'{need / 2**20:.0f} MiB 输入还没预热到 Drive（> {budget / 2**20:.0f} MiB）；先在 hub-host 运行 '
-                         f'python3 tools/xkernel/colab.py prewarm <作业脚本>，或改用 # drive_inputs=')
+                         f'python -m x_sched.kernel.colab prewarm <作业脚本>，或改用 # drive_inputs=')
     for rel, p, sha, size in todo:
         t0 = now()
         rclone(['copyto', str(p), f'gdrive-own:{CACHE}/{sha[:2]}/{sha}'], timeout=max(600, size // (256 * 1024)))
@@ -553,8 +549,10 @@ def access_token():
     except (KeyError, OSError, ValueError):
         tok, exp = None, 0
     if exp - now() < 1500:
-        subprocess.run([sys.executable, '-c', 'import sys;sys.path.insert(0,"tools/colab");import source_drive;'
-                        'source_drive.renew([],local=True,log=False)'], cwd=str(WS), capture_output=True, timeout=120)
+        mod = str(_COLAB_CFG.get('token_renew_module') or 'source_drive')
+        if _MODULE_NAME.fullmatch(mod):
+            subprocess.run([sys.executable, '-c', f'import {mod}; {mod}.renew([], local=True, log=False)'],
+                           cwd=str(WS), capture_output=True, timeout=120)
         tok, exp = read()
     if exp - now() < 600:
         raise RuntimeError('Drive 访问令牌续发失败')
@@ -563,10 +561,9 @@ def access_token():
 
 def prewarm_cmd(script):
     """预热一个作业脚本的大输入（在会话开机前跑，避免开着 Colab 等上传）。"""
-    sys.path.insert(0, str(HERE))
-    import schema
+    from . import schema
     text = Path(script).read_text()
-    work = os.environ.get('XP_WORK') or os.path.expanduser(_cluster_mod.hub_work_default() if _cluster_mod else '~/workspace')
+    work = os.environ.get('XP_WORK') or os.path.expanduser(_cluster_mod.hub_work_default())
     files = [(r, p) for r, p in collect_inputs(work, schema.header(text)['needs_files']) if p.stat().st_size >= BIG]
     items = prewarm_files(files)
     di = drive_inputs(text)
@@ -984,13 +981,12 @@ def env_spec(tag):
     return spec, files
 
 
-COMMON_HELPERS = ('tools/scripts/xpool_torch.py', 'tools/scripts/job_progress.py')
+COMMON_HELPERS = tuple(_COLAB_CFG.get('helpers') or ())   # cluster.json colab.helpers: shared helper scripts shipped with every bundle
 
 
 def run(script, be=None, poll_s=15):
     """agent 以 bash 包装调用；返回值即作业退出码。stdout 进 agent 的作业日志。"""
-    sys.path.insert(0, str(HERE))
-    import schema
+    from . import schema
     idx = os.environ.get('CUDA_VISIBLE_DEVICES', '')
     attempt = re.sub(r'[^A-Za-z0-9_.~-]', '_', os.environ.get('XK_ATTEMPT') or os.environ.get('XP_ATTEMPT_ID') or str(int(now())))
     task = os.environ.get('XK_TASK', attempt)
@@ -1061,7 +1057,7 @@ def run(script, be=None, poll_s=15):
             if sum(x['bytes'] for x in drive) > cap:
                 raise ValueError(f'Drive 输入超过 {cap / 2**30:.0f} GiB 上限')
             man['drive'] = drive
-            from agent import TORCH_STARTUP      # 与本地节点同一份显存/线程硬限额钩子（叠放时各作业锁在自己的 XP_GPU_FRACTION 内）
+            from .agent import TORCH_STARTUP      # 与本地节点同一份显存/线程硬限额钩子（叠放时各作业锁在自己的 XP_GPU_FRACTION 内）
             man['sitecustomize'] = TORCH_STARTUP
         except EnvSpecError as e:
             print(f'[colab] 环境规格不可用（退出码 {RC_ENV}）：', e); return RC_ENV

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Regression tests for SF-20261203-2036-bae3 (x-sched package):
+"""Code snapshot guard regression tests:
 1. xctl.auto_code AST recursive import + sys.path.insert sibling dir + static protocol file packing,
    plus LINT_CODE_IMPORT_UNRESOLVED warnings.
 2. agent.missing_file_err_line (CODE_MISSING_FILE) + hub.family_breaker + gpu_idle_guard non-misattribution.
@@ -14,7 +14,7 @@ import unittest
 from x_sched.gates import gpu_idle_guard as GIG
 from x_sched.kernel import hub as H
 from x_sched.kernel import xctl as XC
-from tests.test_nas_io_stall_guard import _make_agent, _make_hub
+from test_nas_io_stall_guard import _make_agent, _make_hub
 
 
 class CodeSnapshotAndStageEnvLintTests(unittest.TestCase):

@@ -26,7 +26,7 @@ PIN_REASONS = {
 # 11-20：已退役的枚举——新提交（xctl submit / plan validate / hub 准入）一律拒收；已在队列里的作业不受影响。
 RETIRED = {
     'data_local_only': 'data_local_only 已退役：改为声明 # needs=<数据标签> / # outputs=<产物相对路径> / # env=<环境标签>，'
-                       '调度器会自动搬运检查点、数据和环境（见 tools/xkernel/DESIGN.md「可移植作业：代码+数据+环境」）',
+                       '调度器会自动搬运检查点、数据和环境（见 docs/architecture.md）',
 }
 HUGE_DATA_MIN_BYTES = 300 * 10**9      # huge_data 门槛：引用的数据标签合计 ≥300 GB
 # 硬钉（xkernel：显式 pools= 或 pin=hard，或 machines= 带了理由）可用的理由

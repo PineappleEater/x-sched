@@ -1,7 +1,7 @@
 """xkernel 求解器：纯函数。solve(snapshot, now) -> [Decision]；不碰文件、数据库、网络、时钟，同输入同输出。"""
 from __future__ import annotations
 import collections, heapq, math, re
-from schema import Req, Decision
+from .schema import Req, Decision
 _COARSE_RE = re.compile(r'((?:^|(?<=-))(?:p\d+r\d+|v\d+(?:\.\d+)?|r\d+)(?=-|$))|\d+', re.I)
 
 DEFAULTS = dict(pack=0.92, pack_sm=2.0, preempt_tries=4, w_cap=4.0, min_rem_s=60.0, bw=10e6, measure_after_s=180.0, margin=1.15,

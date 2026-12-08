@@ -1,4 +1,4 @@
-"""xkernel 数据层：快照/决策数据类（求解器的输入输出）、记录数据类、v3 脚本头解析、SQLite 6 张表、JSONL 归档。"""
+"""x-sched data layer: snapshot/decision dataclasses (solver I/O), record dataclasses, script-header parsing, SQLite tables and JSONL archive."""
 from __future__ import annotations
 import json, os, re, sqlite3, time
 from dataclasses import dataclass, field, asdict, fields
@@ -55,7 +55,7 @@ class TaskV:
     resumable: bool = False
     fairness_group: str = ''
     pools: frozenset | None = None       # None = 任意池（硬白名单）
-    prefer: frozenset = frozenset()      # 软偏好池（v3 --machines 不带 --pin-reason）
+    prefer: frozenset = frozenset()      # 软偏好池（--machines 不带 --pin-reason）
     requires_cap: frozenset = frozenset()
     artifacts_in: tuple = ()
     est_s: float = 3600.0
@@ -143,7 +143,6 @@ class Task:
     priority: int = 5
     filler: bool = False
     after: list = field(default_factory=list)
-    ext_after: list = field(default_factory=list)   # v3 里仍在跑的父作业（hub 只读轮询 v3 库）
     artifacts_in: list = field(default_factory=list)
     artifacts_out: list = field(default_factory=list)
     privacy_tier: str = 'normal'
@@ -231,27 +230,27 @@ def from_doc(cls, d: dict):
     return cls(**d)
 
 
-# ---------------------------------------------------------------- 作业族与 v3 脚本头
+# ---------------------------------------------------------------- job families and script headers
 _FAM_TAIL = re.compile(r'(?:-(?:f|s|p|v|r|seed|fold|rep)\d+)+$')
 
 
 def family(name: str) -> str:
-    """去掉末尾 -(f|s|p|v|r|seed|fold|rep)\\d+，中间纯数字段换成 N（与 v3 node_receipts.norm_family 一致）。"""
+    """去掉末尾 -(f|s|p|v|r|seed|fold|rep)\\d+，中间纯数字段换成 N。"""
     base = _FAM_TAIL.sub('', name)
     return '-'.join('N' if p.isdigit() else p for p in base.split('-'))
 
 
-_LISTS = ('after', 'ext_after', 'v3_parents', 'machines', 'needs', 'needs_files', 'checkpoint_files', 'pools', 'requires_cap', 'outputs', 'code')
+_LISTS = ('after', 'machines', 'needs', 'needs_files', 'checkpoint_files', 'pools', 'requires_cap', 'outputs', 'code')
 _FLOATS = ('gpu_gib', 'est_h', 'est_s', 'host_mem_gib', 'sm')
 _INTS = ('cpu', 'priority', 'filler', 'items', 'max_retries', 'max_workers', 'packed', 'expect_files')
 _TEXT = ('why', 'pin_reason', 'output_key', 'anywhere', 'dep_local', 'code_sha', 'git_commit', 'git_diff_sha',
          'outputs_verify_exempt', 'measured_estimates_exempt', 'inherit_after_outputs', 'after_outputs_exempt',
          'vram_strict', 'ram_strict', 'cpu_strict', 'issuer_session', 'issuer_label', 'submitted_via', 'stream_predictions')
-HEADER_DEFAULTS = dict(gpu_gib=0.0, cpu=1, after=[], ext_after=[], priority=5, line='', card='', machines=[], needs=[],
+HEADER_DEFAULTS = dict(gpu_gib=0.0, cpu=1, after=[], priority=5, line='', card='', machines=[], needs=[],
                        needs_files=[], resumable='0', filler=0, est_h=0.0, est_s=0.0, exclusive_gpu='0',
                        host_mem_gib=0.0, checkpoint_files=[], sm=0.0, items=0, item_proto='env',
                        fairness_group='', privacy='normal', pools=[], requires_cap=[], outputs=[],
-                       max_retries=2, max_workers=0, why='', output_key='', pin_reason='', anywhere='', dep_local='', v3_parents=[],
+                       max_retries=2, max_workers=0, why='', output_key='', pin_reason='', anywhere='', dep_local='',
                        code=[], code_sha='', git_commit='', git_diff_sha='',
                        vram_strict='', ram_strict='', cpu_strict='', packed=0, halving='',
                        kind='', perf_receipt='', pin='', env='', home='', stream_predictions='',
@@ -260,7 +259,7 @@ HEADER_DEFAULTS = dict(gpu_gib=0.0, cpu=1, after=[], ext_after=[], priority=5, l
 
 
 def header(text: str) -> dict:
-    """解析脚本头注释（`# key=value`，与 v3 xpool_backlog.header 同语义：取首个空白前的值，列表用逗号）。"""
+    """Parse `# key=value` script header comments (value = text up to the first whitespace; lists are comma-separated)."""
     h = {k: (list(v) if isinstance(v, list) else v) for k, v in HEADER_DEFAULTS.items()}
     for line in text.splitlines():
         s = line.strip()
@@ -292,7 +291,7 @@ GPU_CPU_MIN = 4.0      # 11-19 用户钉死：每个 GPU 作业最少记 4 核�
 
 
 def norm_pool_token(tok: str, pools_of_host=None) -> str:
-    """SF-20261202-1156-b3e1：统一规范化池名/主机别名为 'pool:<id>'（对齐 compute_eta.py 与 migrate）。"""
+    """统一规范化池名/主机别名为 'pool:<id>'（对齐 compute_eta.py 与 migrate）。"""
     s = str(tok or '').strip()
     if not s:
         return ''
@@ -346,10 +345,10 @@ def _unit_float(v):
 
 
 def task_from_header(name: str, script: str, h: dict, now: float, pools_of_host=None) -> Task:
-    """v3 脚本头 → Task。machines= 旧硬钉换算成存储池（pools_of_host: host -> pool）；pools= 自动补全 pool: 前缀。"""
+    """Script header -> Task.machines= 旧硬钉换算成存储池（pools_of_host: host -> pool）；pools= 自动补全 pool: 前缀。"""
     pools, prefer = norm_pools(h.get('pools'), pools_of_host) or None, []
     mach = sorted({(pools_of_host or {}).get(m, m) for m in h['machines']})
-    # 2026-11-18 调度负责人：与 v3 一致，--machines（及导入作业的 v3 可去机器）是硬白名单——各线脚本依赖该机本地数据；
+    # --machines is a hard whitelist——各线脚本依赖该机本地数据；
     # 只有显式 --anywhere 才降为软偏好。（上线首小时按软偏好导入，数百作业被派到缺数据的机器 rc=2。）
     if mach and not h.get('anywhere'):
         pools = sorted(set(mach) | set(pools or []))
@@ -365,12 +364,12 @@ def task_from_header(name: str, script: str, h: dict, now: float, pools_of_host=
     return Task(id=name, line=h['line'] or 'unassigned', script=script, items=h['items'] or None,
                 req=Req(h['gpu_gib'], sm, max(float(h['cpu']), GPU_CPU_MIN) if h['gpu_gib'] > 0 else float(h['cpu']), h['host_mem_gib']),
                 resumable=str(h['resumable']) == '1', exclusive=excl, fairness_group=h['fairness_group'],
-                priority=h['priority'], filler=bool(h['filler']), after=list(h['after']), ext_after=list(h['ext_after']),
+                priority=h['priority'], filler=bool(h['filler']), after=list(h['after']),
                 artifacts_in=list(h['needs']), artifacts_out=clean_outs or ([h['output_key']] if h['output_key'] else []),
                 privacy_tier=h['privacy'], pools=pools, prefer=prefer, requires_cap=list(h['requires_cap']), est_s=est,
                 max_retries=h['max_retries'], max_workers=h['max_workers'], item_proto=h['item_proto'],
                 submit_ts=now, family=family(name),
-                hdr=dict({k: h[k] for k in ('card', 'checkpoint_files', 'needs_files', 'why', 'output_key', 'pin_reason', 'v3_parents', 'code', 'code_sha',
+                hdr=dict({k: h[k] for k in ('card', 'checkpoint_files', 'needs_files', 'why', 'output_key', 'pin_reason', 'code', 'code_sha',
                                        'vram_strict', 'ram_strict', 'cpu_strict', 'packed', 'halving', 'kind', 'perf_receipt', 'pin', 'env', 'home',
                                        'issuer_session', 'issuer_label', 'submitted_via')},
                          outputs=clean_outs,             # 11-20：$XP_WORK 下的产物相对路径（# outputs=），完成后登记 work:<task>
@@ -379,9 +378,9 @@ def task_from_header(name: str, script: str, h: dict, now: float, pools_of_host=
                          **({'inherit_after_outputs': h['inherit_after_outputs']} if str(h.get('inherit_after_outputs') or '').strip() else {}),
                          **({'after_outputs_exempt': h['after_outputs_exempt']} if str(h.get('after_outputs_exempt') or '').strip() else {}),
                          **({'perf_probe': 1} if str(h.get('perf_probe') or '').strip().lower() in ('1', 'yes', 'true', 'on') else {}),   # 11-21 性能探针（闸门按同卡同族根计数）
-                         # 2026-11-18：v3 dependency_locality=local（默认：有前置且未 --anywhere）→ 跟前置作业在同一存储池跑
+                         # dependency locality (default: has --after parents and no --anywhere) -> run in the parents' storage pool
                          dep_local=h['dep_local'] if h['dep_local'] in ('0', '1') else
-                         ('1' if (h['after'] or h['ext_after'] or h['v3_parents']) and not h['anywhere'] else '0'),
+                         ('1' if h['after'] and not h['anywhere'] else '0'),
                          **({'dep_local_explicit': h['dep_local']} if h['dep_local'] in ('0', '1') else {}),
                          # 11-19：池限定的来源。machines = 由 --machines 换算（未写 pin_reason 时 hub 等 30 分钟可自动降为软偏好）；pools = 显式 --pools（不自动解）
                          pin_src='pools' if h['pools'] else 'machines' if pools else ''))

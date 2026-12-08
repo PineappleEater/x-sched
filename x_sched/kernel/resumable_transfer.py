@@ -201,7 +201,7 @@ def _default_ssh_run(host: str, script: str, stdin_bytes: bytes | None = None, t
     if host in ("", "local"):
         argv = ["bash", "-c", script]
         return subprocess.run(argv, input=stdin_bytes, capture_output=True, timeout=timeout)
-    import relay as _relay
+    from . import relay as _relay
     tag = "xkr-" + os.urandom(6).hex()
     rcmd = _relay.remote_wrap_cmd("bash -c " + shlex.quote(script), timeout, tag)
     argv = ["ssh", *DEFAULT_SSH_OPTS, host, rcmd]

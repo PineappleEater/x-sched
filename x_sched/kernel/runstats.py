@@ -25,14 +25,8 @@ import subprocess
 import sys
 import time
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, HERE)
-from schema import family as task_family  # noqa: E402
-try:
-    from cluster import stats_remote as _default_stats_remote  # noqa: E402
-except ImportError:
-    def _default_stats_remote():
-        return ""
+from .schema import family as task_family
+from .cluster import stats_remote as _default_stats_remote
 
 XK = os.path.expanduser(os.environ.get("XK_STATE_DIR", "~/.xkernel"))
 OUT_DEFAULT = os.path.join(XK, "runstats.json")
@@ -250,7 +244,7 @@ def attempt_counts_for_duration(a: dict) -> bool:
 
 def _family_stats(rows, tiers, windows):
 
-    # SF-20261203-0703-b476 / SF-20261203-1835-a7e7：时长统计只认成功完成（rc==0，缺 rc 的旧归档按 done 算）的尝试，
+    # 时长统计只认成功完成（rc==0，缺 rc 的旧归档按 done 算）的尝试，
     # 取该次尝试自己的 started->finished；rc=-1（掉线/卡死，如 195 分钟挂死后 13–22 分钟重试成功）和其他失败不进 P50/P90。
     done = [a for a, _ in rows if attempt_counts_for_duration(a)]
     outcome = collections.Counter(a["state"] for a, _ in rows)
@@ -502,9 +496,11 @@ def build_stats(tasks: dict, attempts: list, events: list, tiers: dict, relay_bw
 
 
 # ---------------------------------------------------------------- 节点在线采样
-def sample_nodes(xctl_path: str, ledger: str, now: float) -> bool:
+def sample_nodes(ledger: str, now: float, cmd: list | None = None) -> bool:
+    """Append one host readiness sample (stale/paused per host) from `xctl status --json` to the ledger."""
+    cmd = list(cmd) if cmd else [sys.executable, "-m", "x_sched.kernel.xctl", "status", "--json"]
     try:
-        r = subprocess.run([sys.executable, xctl_path, "status", "--json"], capture_output=True, text=True, timeout=60)
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
         snap = json.loads(r.stdout)
     except (subprocess.TimeoutExpired, OSError, ValueError):
         return False
@@ -534,7 +530,7 @@ def load_stats(path: str = OUT_DEFAULT, remote: str | None = None) -> dict:
         remote = _default_stats_remote()
     if remote in ("", "local", "none"):
         raise FileNotFoundError(path)
-    from remote_exec import ssh_argv
+    from .remote_exec import ssh_argv
     r = subprocess.run(ssh_argv(remote, "cat ~/.xkernel/runstats.json", 80,
                                 options=("-o", "ControlPath=none")),
                        capture_output=True, text=True, timeout=90)
@@ -606,7 +602,7 @@ def main(argv=None) -> int:
     if a.op == "build":
         now = time.time()
         if not a.no_sample:
-            sample_nodes(os.path.join(HERE, "xctl.py"), NODES_LEDGER, now)
+            sample_nodes(NODES_LEDGER, now)
         since = now - max(WINDOWS.values()) * 86400
         arc = load_archive(a.archive, a.cache, since)
         hot = load_hot_db(a.db)

@@ -108,7 +108,7 @@ def bwrap_mounts(
 ) -> list[str]:
     """返回 bwrap 沙箱运行 Python 所需的去重只读挂载目录列表（覆盖多跳软链中间目录与 pyvenv.cfg base home）。
 
-    解决 SF-20261202-0008-90d6：WHU NAS `.envpack` 等虚拟环境存在两跳及以上软链
+    解决 WHU NAS `.envpack` 等虚拟环境存在两跳及以上软链
     （`env/bin/python -> .envpack/python/cpython-3.10-.../bin/python3.10 -> cpython-3.10.12-...`），
     仅挂载 `sys.prefix` 与 `realpath(sys.base_prefix)` 会漏掉中间软链目录导致 `execvp: No such file or directory`。
     """
@@ -221,7 +221,7 @@ def stage_bundle_to_local_tmp(
 ) -> str:
     """将单文件归档（`.tar.zst` / `.tar.gz` / `.tar`，或同名旁路归档的目录）经跨进程 `flock` 一次性解压至本机 `/tmp`。
 
-    解决 SF-20261202-0124-02dd：避免多分片在共享 NAS 上并发 `cp -a` 数万小文件（`toolbox`/`site-packages`）
+    解决 避免多分片在共享 NAS 上并发 `cp -a` 数万小文件（`toolbox`/`site-packages`）
     引发 7+ 分钟 NFS 元数据风暴。若传入目录且同路径旁存在 `<dir>.tar.zst` 或 `<dir>.tar.gz`，自动优先走单文件顺序流解压。
     """
     import fcntl
@@ -288,7 +288,7 @@ def stage_bundle_to_local_tmp(
             meta = None
         if not isinstance(meta, dict) or meta.get("sig") != sig_raw or "n_files" not in meta:
             return False
-        # 若距上次刷新已超 1 小时，或需核验宿主机 tmpwatch/tmpreaper 是否按旧 mtime 删空了部分文件（SF-20261202-0551-9a07），
+        # 若距上次刷新已超 1 小时，或需核验宿主机 tmpwatch/tmpreaper 是否按旧 mtime 删空了部分文件，
         # 核对文件总数；一致则顺手刷新 mtime，不一致则判失效触发完整重解压。
         actual = sum(len([f for f in fs if f != ".xk_ready"]) for _, _, fs in os.walk(dest_dir))
         if actual != int(meta["n_files"]):
@@ -363,7 +363,7 @@ def recommend_kv_cache_gib(
     """按调度分配显存 `alloc_gib`（如 `--gpu-gib 65`）与模型权重体积计算安全的显式 KV cache GiB。
 
     防止在 H200/A800 共享卡上仅靠 `--gpu-memory-utilization` 把同卡邻租户显存算进自身扣减导致
-    `Available KV cache memory: -23 GiB` 秒退（SF-20261129-2102-d032, SF-20261130-0411-237b）。
+    `Available KV cache memory: -23 GiB` 秒退。
     """
     budget = float(alloc_gib) - float(model_weights_gib) - float(overhead_gib)
     if budget < 1.0:

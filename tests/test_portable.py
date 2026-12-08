@@ -1,4 +1,4 @@
-"""11-20 可移植作业：relay 中转（假 ssh 执行器：每个“主机”是一个临时目录，命令在本机 bash 里跑，真 tar/sha256）、
+"""可移植作业：relay 中转（假 ssh 执行器：每个“主机”是一个临时目录，命令在本机 bash 里跑，真 tar/sha256）、
 产物登记与回 home、输入解析、env→XP_PY、解钉迁移、钉子准入（pin_policy 唯一真相源）。不碰生产目录、不起 HTTP。"""
 import json
 import os
@@ -9,12 +9,10 @@ import threading
 import time
 import unittest
 
-XK = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'x_sched', 'kernel')
-sys.path.insert(0, XK)
-import hub as H  # noqa: E402
-import relay as R  # noqa: E402
-import solver  # noqa: E402
-from schema import Artifact, Attempt, Decision, Slot  # noqa: E402
+from x_sched.kernel import hub as H  # noqa: E402
+from x_sched.kernel import relay as R  # noqa: E402
+from x_sched.kernel import solver  # noqa: E402
+from x_sched.kernel.schema import Artifact, Attempt, Decision, Slot  # noqa: E402
 
 
 class FakeSSH(R.Runner):
@@ -159,7 +157,7 @@ class RelayCopy(Base):
         self.assertEqual(open(os.path.join(B, 'z/f.txt')).read(), 'old-keep\n', '绝不覆盖已存在文件')
 
     def test_source_changed_after_register_is_resealed(self):
-        """11-20：登记后源目录又被写入，DST 拷到的与源端现状一致 → 按现状重封，不再 sha mismatch 无限重试。"""
+        """登记后源目录又被写入，DST 拷到的与源端现状一致 → 按现状重封，不再 sha mismatch 无限重试。"""
         A = self.dirs['pool:a']['work']
         write(os.path.join(A, 'r/f.txt'), 'v1\n')
         old = self.hub.relay.measure('pool:a', [('k', 'work', ['r'])])['k']['sha']
@@ -188,7 +186,7 @@ class RelayCopy(Base):
 
 class SyncRecover(Base):
     def test_lost_relay_jobs_are_requeued_after_restart(self):
-        """11-20：hub 重启后中转队列丢失，停在 syncing/measuring 的作业由 sync_recover 补排。"""
+        """hub 重启后中转队列丢失，停在 syncing/measuring 的作业由 sync_recover 补排。"""
         t = self.submit('rl-train-m3-f0', self.TRAIN)
         Bw = self.dirs['pool:b']['work']
         write(os.path.join(Bw, 'ng/ck/m3-f0/train-v1/last_model.pth'), 'weights')
@@ -290,7 +288,7 @@ class WorkArtifacts(Base):
 
 
 class TaskHome(Base):
-    """11-21（vision）：作业头 # home=<池> 按作业覆盖 line_home。"""
+    """作业头 # home=<池> 按作业覆盖 line_home。"""
     def test_home_header_overrides_line_home(self):
         t = self.submit('rl-train-hb', self.TRAIN.replace('m3-f0', 'hb').replace('# line=rl\n', '# line=rl\n# home=b\n'))
         self.assertEqual(self.hub.task_home(t), 'pool:b')
@@ -342,7 +340,7 @@ class EnvPy(Base):
         self.assertEqual((cmd['env'], cmd['env_path']), ('stack-x', '$XP_DATA/stack-x'))
 
     def test_agent_sets_xp_py_or_refuses(self):
-        import agent as A
+        from x_sched.kernel import agent as A
         ag = A.Agent.__new__(A.Agent)
         data = self.dirs['pool:b']['data']
         ag.cfg, ag.root = dict(env=dict(XP_DATA=data)), self.td
@@ -397,7 +395,7 @@ class Unpin(Base):
 
     def legacy(self, name, script, **kw):
         """旧作业（准入改之前进队列的）：直接放进 hub，不走准入。"""
-        from schema import header, task_from_header
+        from x_sched.kernel.schema import header, task_from_header
         h = header(script)
         h.update(kw)
         t = task_from_header(name, script, h, self.now, self.hub.pool_of)
@@ -459,7 +457,7 @@ class Update(unittest.TestCase):
         write(key, secrets.token_hex(8))
         cfg = dict(keys=dict(admin=key), db=os.path.join(td.name, 'db'), stale_s=60, pools_of_host={'a': 'pool:a'})
         hub = H.Hub(cfg, td.name)
-        from schema import Task, Req
+        from x_sched.kernel.schema import Task, Req
         hub.tasks['x'] = Task('x', req=Req(vram=0), state='failed')
         hub.tasks['x'].hdr['pin_reason'] = ''
         r = hub.op_update('x', dict(pools_add=['pool:a']))
@@ -491,7 +489,7 @@ class Gate(Base):
         self.assertIn('≥300 GB', self.rej('h2', '#!/bin/bash\n# machines=a\n# needs=small\n# pin_reason=huge_data: big\ntrue\n')[0])
 
     def test_xctl_gate(self):
-        import xctl
+        from x_sched.kernel import xctl
         with self.assertRaises(SystemExit) as cm:
             xctl.pin_check([dict(name='x', script='#!/bin/bash\n# machines=gpu-node-a\n# pin_reason=data_local_only: c\ntrue\n', header={})])
         self.assertIn('data_local_only 已退役', str(cm.exception.code))
@@ -620,7 +618,7 @@ class VerifyOutputsGuards(Base):
         r2 = self.hub.op_submit([dict(name='rl-eval-s0-r2', script=s_ok, header={})], self.now)
         self.assertNotIn('LINT_OUTPUTS_JOB_MISMATCH', (r2.get('warnings') or {}).get('rl-eval-s0-r2', ''))
 
-        import agent as A
+        from x_sched.kernel import agent as A
         ag = A.Agent.__new__(A.Agent)
         ag.host, ag.work, ag.gpus = 'b', self.dirs['pool:b']['work'], {'0': {'total_gib': 24.0, 'tier': '24g'}}
         ag.cfg = dict(job_machine='b', gpu_total_gib=24.0, exec_wrapper='echo')
@@ -633,7 +631,7 @@ class VerifyOutputsGuards(Base):
     def test_agent_survives_edquot_on_outbox_and_state_writes(self):
         import errno
         from unittest import mock
-        import agent as A
+        from x_sched.kernel import agent as A
         ag = A.Agent.__new__(A.Agent)
         ag.host, ag.root, ag.work = 'n0', self.td, self.td
         for d in ('running', 'memory'):

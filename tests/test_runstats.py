@@ -7,16 +7,10 @@ import time
 import unittest
 from unittest import mock
 
-TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
-ROOT_DIR = os.path.dirname(TESTS_DIR)
-KERNEL_DIR = os.path.join(ROOT_DIR, "x_sched", "kernel")
-for _p in (KERNEL_DIR, ROOT_DIR):
-    if _p not in sys.path:
-        sys.path.insert(0, _p)
 
-import hub as H  # noqa: E402
-import runstats as RS  # noqa: E402
-import schema  # noqa: E402
+from x_sched.kernel import hub as H  # noqa: E402
+from x_sched.kernel import runstats as RS  # noqa: E402
+from x_sched.kernel import schema  # noqa: E402
 
 NOW = 1_800_000_000.0
 DAY = 86400.0
@@ -205,7 +199,6 @@ class ArchiveCache(unittest.TestCase):
         os.utime(a_path, (NOW + 10, NOW + 10))
         r3 = RS.load_archive(arc, cache, NOW - DAY)
         self.assertEqual((r3["reparsed"], len(r3["attempts"])), (1, 2))
-
 
 
 if __name__ == "__main__":

@@ -11,7 +11,7 @@
 作业侧上报（复用进度文件 $JOB_PROGRESS，不另开通道；agent 随心跳回执带给 hub）：
   from job_progress import update
   update(step, total, stage="train", halving={"frac": step / total, "metric": val_mae, "split": "val"})
-  shell：python3 tools/scripts/job_progress.py <done> <total> <stage> halving=<frac>:<metric>:val
+  shell：python3 job_progress.py <done> <total> <stage> halving=<frac>:<metric>:val
   每个 rung 处（frac ≥ 0.2、≥ 0.5 …）至少报一次；frac 跨过某个 rung 时第一次上报的 metric 就是该 rung 的成绩。
 
 判定（hub 每轮调用 Engine.step）：

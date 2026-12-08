@@ -10,8 +10,6 @@ import time
 import unittest
 
 WS = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-if WS not in sys.path:
-    sys.path.insert(0, WS)
 
 from x_sched.perf_kit import (  # noqa: E402
     BoundedSandboxPool,
@@ -778,10 +776,8 @@ class NvdecAndStackFoldsTests(unittest.TestCase):
         self.assertIn("# after=vision-fpv2p2-ds-sealed-s1-gpu", plan2[1]["script"])
         self.assertIn("OMP_NUM_THREADS=1", plan2[1]["script"])
 
-        sys.path.insert(0, os.path.join(WS, "tools", "scripts"))
-        sys.path.insert(0, os.path.join(WS, "x_sched", "kernel"))
-        import perf_gate  # type: ignore
-        import schema  # type: ignore
+        from x_sched.gates import perf_gate
+        from x_sched.kernel import schema
 
         gate_res = perf_gate.check(plan2, schema.header, WS)
         self.assertEqual(gate_res["problems"], [], gate_res)
@@ -944,7 +940,7 @@ class NvdecAndStackFoldsTests(unittest.TestCase):
         stub_src = os.path.join(src_tb, "mne", "__init__.pyi")
         with open(stub_src, "w", encoding="utf-8") as fh:
             fh.write("def read_raw() -> None: ...\n")
-        # Backdate stub mtime to 30 days ago to simulate old Nov 20 file inside archive (SF-20261202-0551-9a07)
+        # Backdate stub mtime to 30 days ago to simulate old Nov 20 file inside archive
         old_ts = time.time() - 30 * 86400
         os.utime(stub_src, (old_ts, old_ts))
 

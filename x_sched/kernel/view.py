@@ -15,20 +15,13 @@ import sys
 import threading
 import time
 
+from . import cluster as _cluster_mod
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 
 def _cluster():
-    import importlib.util
-    if 'xk_cluster' not in sys.modules:
-        cp = os.path.join(HERE, 'cluster.py')
-        if not os.path.isfile(cp):
-            return None
-        spec = importlib.util.spec_from_file_location('xk_cluster', cp)
-        mod = importlib.util.module_from_spec(spec)
-        sys.modules['xk_cluster'] = mod
-        spec.loader.exec_module(mod)
-    return sys.modules['xk_cluster']
+    return _cluster_mod
 
 
 PANEL_TO_XK, SKIP, _OWN_WHOLE = _cluster().ui_settings() if _cluster() else ({}, frozenset(), frozenset())
@@ -41,13 +34,8 @@ _L = threading.Lock()
 
 def _client():
     os.environ.setdefault('XK_KEY_FILE', os.path.expanduser('~/.xkernel/keys/admin.key'))
-    import importlib.util
-    if 'xk_xctl' not in sys.modules:            # 按文件加载，不改 sys.path（避免抢走别处同名模块）
-        spec = importlib.util.spec_from_file_location('xk_xctl', os.path.join(HERE, 'xctl.py'))
-        mod = importlib.util.module_from_spec(spec)
-        sys.modules['xk_xctl'] = mod
-        spec.loader.exec_module(mod)
-    return sys.modules['xk_xctl']
+    from . import xctl
+    return xctl
 
 
 def fetch(max_age=0.8):
@@ -110,7 +98,7 @@ def _gp(a):
 
 
 def waste_today():
-    """11-20：今日浪费卡时（hub 每 60 s 算一次，口径见 tools/scripts/goodput.py）；hub 不通返回 None。"""
+    """11-20：今日浪费卡时（hub 每 60 s 算一次，口径见 x_sched/gates/goodput.py）；hub 不通返回 None。"""
     snap, _, _ = fetch()
     return (snap or {}).get('waste')
 

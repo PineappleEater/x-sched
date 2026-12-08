@@ -22,8 +22,9 @@ import math
 import time
 import os
 import re
-import subprocess
 import sys
+
+from ..kernel import hooks
 
 GATE_GPU_H = 15.0
 # 2026-11-21 03:4x 用户：“所有 gpu 任务派发的时候就明确要求做性能测试和对应的 cuda 等算力优化”。
@@ -53,7 +54,7 @@ KIND_ENFORCE_SINCE = 1795147200.0  # 2026-11-20 12:00 HKT：此前缺 `# kind=` 
 GATE_SINCE = 1795104000.0          # 2026-11-20 00:00 HKT：同卡累计只算这之后提交的作业（在跑的旧网格不追溯）
 KEYS = ('n1_step_s', 'top_ops', 'fusion', 'equiv_test')
 PACK_MIN, PACK_MAX = 8, 16
-ELASTIC_PACK_BUSY = 0.70          # 2026-11-30（SF-20261130-0147-8aaf）：探针实测 gpu_busy≥70% 或 vram_peak≥12GiB，或空闲卡数≥分片数时放行 packed=1..7
+ELASTIC_PACK_BUSY = 0.70          # 2026-11-30：探针实测 gpu_busy≥70% 或 vram_peak≥12GiB，或空闲卡数≥分片数时放行 packed=1..7
 ELASTIC_PACK_VRAM_GIB = 12.0
 PACK_RNG = ('per-run', 'init-only')
 # 作业类型与各类规则（单一来源：xctl 闸门与 card_lint 都从这里读）。receipt = ≥15 GPU·h 时收据必须填的字段。
@@ -126,13 +127,7 @@ _CKPT_TOKEN = re.compile(r'[\w./${}\-]+\.(?:pt|pth|ckpt|safetensors|bin)\b')
 def _family_measurements(name, stats=None, *, exact=False):
     """Read the closest available family measurements from the local runstats cache."""
     try:
-        try:
-            from x_sched.kernel import runstats
-        except ImportError:
-            xk = os.path.join(WS, 'tools', 'xkernel')
-            if xk not in sys.path:
-                sys.path.insert(0, xk)
-            import runstats
+        from ..kernel import runstats
         if stats is None:
             stats = runstats.load_stats(remote='none')
         if exact:
@@ -152,7 +147,7 @@ def _family_run_h(name, stats=None):
 
 
 def eval_exempt_hint(name, script, h=None, d=None, est_h=None, stats=None):
-    """SF-20261203-0703-b476：perf_exempt 的 eval 作业 est_h<0.5 时的**非阻断**复核提示（只返回文本，不拒收）。
+    """perf_exempt 的 eval 作业 est_h<0.5 时的**非阻断**复核提示（只返回文本，不拒收）。
     条件：kind=eval 且带 perf_exempt 且 est_h<0.5，并且（同族实测 P50 ≥ 3×est_h，或 ckpt 数 ≥10）。无需提示返回 None。"""
     d = d or job_directives(script)
     h = h or {}
@@ -707,7 +702,7 @@ def receipt_problems(path, root, keys=KEYS):
 
 
 def _elastic_pack_allowed(name, d, root, free_cards=None, n_train_small=0):
-    """2026-11-30（SF-20261130-0147-8aaf）：小参数时空帧模型单卡塞 K≥8 会逼出梯度重算慢 4-6× 或闲置空卡。
+    """2026-11-30：小参数时空帧模型单卡塞 K≥8 会逼出梯度重算慢 4-6× 或闲置空卡。
     满足任一客观实测条件时自动放行 packed=1..7（不触发 pack_exempt 告警）：
     1) 本身是性能探针（perf_probe=1 / -smoke），允许探针实测 K=1..7 吞吐；
     2) 收据实测 gpu_busy ≥ 0.70 或 vram_peak ≥ 12.0 GiB（单进程算力/显存已饱和）；
@@ -988,14 +983,7 @@ def all_gpu_problems(specs, hs, ds, root, tasks=None, now=None, ws=None, batch_g
 def _nas_cp_regex():
     extra = []
     try:
-        import importlib
-        try:
-            cl = importlib.import_module('x_sched.kernel.cluster')
-        except ImportError:
-            kdir = os.path.join(WS, 'tools', 'xkernel')
-            if os.path.isdir(kdir) and kdir not in sys.path:
-                sys.path.insert(0, kdir)
-            cl = importlib.import_module('cluster')
+        from ..kernel import cluster as cl
         for r in (cl.load_cluster_profile().get('extra_abs_roots') or ()):
             s = str(r).strip('/')
             if s and '\\' not in s:
@@ -1242,7 +1230,7 @@ def static_antipattern_problems(name, script, d, root, h=None):
                     exempts.append((f'perf_lint_exempt({rule_id})', ex))
                 else:
                     probs.append(f'{name}（{src_name}）命中静态性能反模式 [{rule_id}]：{advice}；确需保留请加 `# perf_lint_exempt=<理由>`')
-    # 2026-11-30（SF-20261129-2102-d032, SF-20261130-0411-237b）：共享卡（非 exclusive_gpu=1）启动 vLLM 必须显式指定 --kv-cache-memory-bytes
+    # 2026-11-30：共享卡（非 exclusive_gpu=1）启动 vLLM 必须显式指定 --kv-cache-memory-bytes
     excl = str((h or {}).get('exclusive_gpu') or '0').strip().lower() in ('1', 'true', 'yes')
     gpu_gib = float((h or {}).get('gpu_gib') or 0.0)
     if vllm_src is not None and gpu_gib > 0 and not excl:
@@ -1273,7 +1261,7 @@ def check(specs, header_fn, root, extra=None, prior_gpu_h=0.0, tasks=None, now=N
     out['problems'] += p
     out['grace'] += g
     out['exempts'] += e
-    # 2026-12-02（SF-20261202-0008-90d6）：防止正式分片沿用探针脚本的 # pools=... + # pin_reason=debug_single_host
+    # 2026-12-02：防止正式分片沿用探针脚本的 # pools=... + # pin_reason=debug_single_host
     # 在上线时被 hub.soften_pin 静默清空 pools 扩池误派（如正式多折分片被误派异池节点）。
     dbg_pin_specs = []
     for sp, h, d in zip(specs, hs, ds):
@@ -1334,7 +1322,7 @@ def check(specs, header_fn, root, extra=None, prior_gpu_h=0.0, tasks=None, now=N
         out['problems'] += p
         out['warnings'] += w
         out['exempts'] += e
-        # 2026-12-03（SF-20261203-1420-af31 / measured-estimates）：带 perf_receipt 且声明了 est_h 时，核对 step_s×总步数（按 packed 折算）
+        # 2026-12-03：带 perf_receipt 且声明了 est_h 时，核对 step_s×总步数（按 packed 折算）
         rec_p = (d.get('perf_receipt') or '').split()[0] if (d.get('perf_receipt') or '').strip() else ''
         decl_h = _as_pos_float(h.get('est_h')) or ((_as_pos_float(h.get('est_s')) or 0.0) / 3600.0)
         if rec_p and decl_h > 0 and not is_probe(sp.get('name', '?'), d):
@@ -1452,14 +1440,8 @@ def record_exempt(specs, hs, gpu_h, reason, actor=None, ws=WS):
     text = (f'跳过性能闸门：{len(names)} 个作业（{names[0]}{"…" if len(names) > 1 else ""}，卡 {card or "-"}，'
             f'预计 {gpu_h:.1f} GPU·h）{reason}')
     who = actor or os.environ.get('XP_ACTOR') or 'xctl'
+    hooks.audit_log(who, text, job=names[0], line=line, card=card)
     try:
-        subprocess.run([os.path.join(ws, 'tools/scripts/log_op.sh'), who, text, '', '', names[0]],
-                       cwd=ws, timeout=30, capture_output=True)
-    except Exception as e:                       # noqa: BLE001
-        print(f'perf_gate: 写调度日志失败：{e}', file=sys.stderr)
-    try:
-        sys.path.insert(0, os.path.join(ws, 'tools/scripts'))
-        from alert_outbox import post
         # 11-20 21:1x 用户“合并”：同一线 + 同卡（没写卡时按同一豁免理由，rerun 批次各作业族名不同但理由相同）10 分钟内
         # 只立即发第一条，后续累计，窗口到期由 flush_exempt_agg 发一条摘要
         grp = card or ('同理由:' + _family(names[0]).split('-')[0] + ':' + reason[:60])
@@ -1468,25 +1450,26 @@ def record_exempt(specs, hs, gpu_h, reason, actor=None, ws=WS):
         _day_ledger(ws, line + '|' + grp, names, gpu_h)
         why = push_reason(ws, line + '|' + grp, gpu_h)
         if not why:
-            from alert_outbox import digest
-            digest(line, f'[{who}] {text}', 'perf_exempt', ws=ws)
+            hooks.notify('perf_exempt', f'[{who}] {text}', line=line, digest=True)
         elif _agg_add(ws, line, grp, names, gpu_h, reason, who) and line:
-            post(line, f'[{who}] {text}（推送原因：{why}；同{"卡" if card else "线同理由"} 10 分钟内后续跳过闸门的作业合并成一条摘要）',
-                 dedup=f'perf_exempt:{line}:{grp}:{int(time.time())}', cooldown_min=0, ws=ws, kind='perf_exempt')
+            _post(line, f'[{who}] {text}（推送原因：{why}；同{"卡" if card else "线同理由"} 10 分钟内后续跳过闸门的作业合并成一条摘要）',
+                  dedup=f'perf_exempt:{line}:{grp}:{int(time.time())}', cooldown_min=0, kind='perf_exempt')
     except Exception as e:                       # noqa: BLE001
-        print(f'perf_gate: 写告警失败：{e}', file=sys.stderr)
+        print(f'perf_gate: failed to record exemption alert: {e}', file=sys.stderr)
+
+
+def _post(line, text, kind='perf_exempt', **meta):
+    """Urgent per-line alert routed through the pluggable notify hook."""
+    meta.pop('ws', None)
+    return hooks.notify(kind, text, line=line, **meta)
 
 
 AGG_WINDOW_S = 600
 
 
 def _family(name):
-    try:
-        sys.path.insert(0, os.path.join(WS, 'tools/xkernel'))
-        from schema import family
-        return family(name)
-    except Exception:                            # noqa: BLE001
-        return re.sub(r'-(f|s|p|v|r|seed|fold|rep|rerun)\d+$', '', name)
+    from ..kernel.schema import family
+    return family(name)
 
 
 def _agg_path(ws):
@@ -1529,8 +1512,7 @@ def flush_exempt_agg(ws=WS, now=None, post=None):
     if not os.path.exists(p):
         return []
     if post is None:
-        sys.path.insert(0, os.path.join(ws, 'tools/scripts'))
-        from alert_outbox import post
+        post = _post
     sent = []
     with open(p + '.lock', 'w') as lk:
         fcntl.flock(lk, fcntl.LOCK_EX)
@@ -1563,14 +1545,13 @@ def enforce(specs, header_fn, root, extra=None, prior_gpu_h=0.0, actor=None, dry
     if r['problems']:
         if not dry and GRACE_DIGEST:                 # 11-21：拒收也进每日汇总（kind=perf_reject），否则只能事后 grep 接力日志
             try:
-                sys.path.insert(0, os.path.join(WS, 'tools/scripts'))
-                from alert_outbox import digest
                 hs0 = merged_headers(specs, header_fn)
                 names = [sp.get('name', '?') for sp in specs]
-                digest((hs0[0].get('line') if hs0 else '') or '', f'性能闸门拒收 {len(names)} 个作业：' + '；'.join(r['problems'])[:1500],
-                       'perf_reject', extra=dict(tasks=names[:50], card=(hs0[0].get('card') if hs0 else '') or ''))
+                hooks.notify('perf_reject', f'性能闸门拒收 {len(names)} 个作业：' + '；'.join(r['problems'])[:1500],
+                             line=(hs0[0].get('line') if hs0 else '') or '', digest=True,
+                             extra=dict(tasks=names[:50], card=(hs0[0].get('card') if hs0 else '') or ''))
             except Exception as e:                   # noqa: BLE001
-                print(f'perf_gate: 写每日汇总失败：{e}', file=sys.stderr)
+                print(f'perf_gate: failed to record rejection digest: {e}', file=sys.stderr)
         raise SystemExit('性能闸门拒收：\n  ' + '\n  '.join(r['problems']))
     for w in r['warnings']:
         print('注意：' + w, file=sys.stderr)
@@ -1580,13 +1561,11 @@ def enforce(specs, header_fn, root, extra=None, prior_gpu_h=0.0, actor=None, dry
             print(f'注意（{when} 起拒收）：' + w, file=sys.stderr)
         if not dry and GRACE_DIGEST:
             try:
-                sys.path.insert(0, os.path.join(WS, 'tools/scripts'))
-                from alert_outbox import digest
                 hs0 = merged_headers(specs, header_fn)
-                digest((hs0[0].get('line') if hs0 else '') or '', f'缺 GPU 性能收据（{when} 起拒收）：' + '；'.join(r['grace'])[:1500],
-                       'perf_receipt_grace')
+                hooks.notify('perf_receipt_grace', f'缺 GPU 性能收据（{when} 起拒收）：' + '；'.join(r['grace'])[:1500],
+                             line=(hs0[0].get('line') if hs0 else '') or '', digest=True)
             except Exception as e:                   # noqa: BLE001
-                print(f'perf_gate: 写每日汇总失败：{e}', file=sys.stderr)
+                print(f'perf_gate: failed to record receipt digest: {e}', file=sys.stderr)
     for sp in specs:                          # 交给 hub：spec['kind'] 与 header（kind / perf_receipt / packed 落进 t.hdr，调度器与收据-实测告警用）
         d, hdr = job_directives(sp.get('script'), extra), sp.setdefault('header', {})
         if r['kinds'].get(sp.get('name', '?')):

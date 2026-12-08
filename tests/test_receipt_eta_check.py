@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""SF-20261203-1420-af31 (principle: measured-estimates) regression tests.
+"""Measured-estimates regression tests (perf receipt vs. declared ETA).
 
 Verifies receipt step_s x total_steps (scaled by packed) cross-check against
 declared est_h in both perf_gate.check() and xctl.check_plan_eta_scale().

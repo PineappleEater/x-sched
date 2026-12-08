@@ -7,7 +7,7 @@
   work-static:<线>:<rel>    作业读、但没有上游作业产出的 $XP_WORK 路径（源码、readout、冻结参照），在线的 home 池测量登记
   env:<tag>                 环境；“搬运”= 在 DST 上跑 tools/envs/build_env.sh <tag> <XP_DATA>（按锁文件重建并自检），不拷文件
 数据集（needs 标签）只有登记了大小、且不超过 max_dataset_bytes 的才搬；pool:drive 源用 rclone（DST 有 token 就在 DST 上拉，
-否则在 hub-host 上经 proxy 代理中转，与 tools/scripts/drive_queue.py 一致）。受限（restricted）数据永不搬运。
+否则在 hub-host 上经 proxy 代理中转）。受限（restricted）数据永不搬运。
 
 11-20 旁路（见 Relay._load_routes 上方的配置说明）：relay.direct 配了的主机对（某一侧能用自己的钥匙 ssh 到另一侧）
 在客户端主机上直接 pull/push，relay.shared_fs 同组且两端目录都在共享盘前缀下的，在一台主机上本地 tar | tar；
@@ -18,7 +18,7 @@
 from __future__ import annotations
 import glob, hashlib, json, math, os, re, shlex, signal, socket, subprocess, threading, time
 
-import resumable_transfer as _transfer
+from . import resumable_transfer as _transfer
 
 # ------------------------------------------------------------------ 脚本推断（纯函数）
 _REL = r'[\w.*/-]+'
@@ -79,7 +79,7 @@ def outputs_of(script, declared=()):
 
 
 def work_refs(script):
-    """脚本正文里出现的全部 $XP_WORK/<rel>（按出现顺序去重；忽略 PYTHONPATH/PATH/LD_LIBRARY_PATH 赋值里的代码搜索路径，避免把 tools/scripts 整目录当静态数据搬运）。"""
+    """脚本正文里出现的全部 $XP_WORK/<rel>（按出现顺序去重；忽略 PYTHONPATH/PATH/LD_LIBRARY_PATH 赋值里的代码搜索路径，避免把整个代码目录当静态数据搬运）。"""
     cleaned = _ENV_PATH_ASSIGN.sub(' ', body(script))
     return list(dict.fromkeys(r for r in (norm(x) for x in WORK_REF.findall(cleaned)) if r))
 
@@ -304,7 +304,7 @@ def aside_script(base, rels, ts):
 
 
 def remote_wrap_cmd(cmd: str, timeout: float, tag: str) -> str:
-    """SF-20261202-0920-e6ec：所有发往远端 ssh 的命令一律包进远端 timeout -k 30 独立进程组，并写 /tmp/<tag>.pgid。
+    """所有发往远端 ssh 的命令一律包进远端 timeout -k 30 独立进程组，并写 /tmp/<tag>.pgid。
     严格不读 stdin、不写 stdout（保护 bash -s 与 tar/zstd 二进制流），即使 hub/ssh 断连，远端 timeout 仍会按时整组收尾。"""
     t_sec = max(5, int(math.ceil(float(timeout or 600))) + 5)
     inner = (
@@ -316,7 +316,7 @@ def remote_wrap_cmd(cmd: str, timeout: float, tag: str) -> str:
         'trap \'rm -f "$PF"\' EXIT\n'
         + cmd
     )
-    from remote_exec import bounded_command
+    from .remote_exec import bounded_command
     return bounded_command(f'export XK_RTOK={shlex.quote(tag)}\n' + inner, t_sec,
                            tag=tag, kill_after=30)
 
@@ -413,7 +413,7 @@ class Runner:
         """本地超时/stall 后尽力 ssh 到远端按进程组收尾（严格本人 uid + 本次 tag，不阻塞超 15s）。"""
         if not alias or not tag:
             return
-        from remote_exec import bounded_command
+        from .remote_exec import bounded_command
         cmd = ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5', '-o', 'ControlMaster=no',
                '-o', 'ControlPath=none', alias, bounded_command('bash -s', 12)]
         try:
@@ -678,7 +678,7 @@ class Relay:
         self._eph_until = {}
         # 11-21 用户同意：Drive 作通用中转站——两端主机都能跑 rclone（本机 / 常驻 token / 临时令牌）且没有直连或共享盘旁路时，
         # 源端直接 rcat 上 Drive、目的端直接 cat 下来，字节不经 hub-host。gpu-cluster/h200 经用户本人的 127.0.0.1:17890 代理连 Google。
-        import cluster as _cl
+        from . import cluster as _cl
         self.drive_hub = bool(rc.get('drive_hub', False))
         self.local_pools = set(rc.get('local_pools') or _cl.local_pools())
         self.pools = self.load_pools(cfg, rc)
@@ -1633,7 +1633,7 @@ class Relay:
             ssh = 'ssh' + (' -n' if mode == 'pull' else '') + f' -i {qpath(cfg["key"])}' + \
                   ''.join(f' -o {q(o)}' for o in opts) + ' ' + ' '.join(q(a) for a in shlex.split(cfg['target']))
             far_tmo = max(5, int(math.ceil(float(self.timeout_s or 600))) + 5)
-            from remote_exec import bounded_command
+            from .remote_exec import bounded_command
 
             def far_wrap(command):
                 return bounded_command(command, far_tmo, kill_after=30)

@@ -7,26 +7,10 @@ import math
 import os
 import traceback
 
-import runstats
-from schema import GPU_CPU_MIN, Req, TERMINAL
+from . import runstats
+from .schema import GPU_CPU_MIN, Req, TERMINAL
 
-try:
-    from x_sched.gates import goodput as GP
-except ImportError:
-    GP = None
-    import importlib.util as _ilu
-    _here = os.path.dirname(os.path.abspath(__file__))
-    for _cand in (os.path.join(_here, '..', 'gates', 'goodput.py'),
-                  os.path.join(_here, '..', 'scripts', 'goodput.py')):
-        if os.path.isfile(_cand):
-            try:
-                _gs = _ilu.spec_from_file_location('xk_goodput', _cand)
-                _mod = _ilu.module_from_spec(_gs)
-                _gs.loader.exec_module(_mod)
-                GP = _mod
-                break
-            except Exception:  # noqa: BLE001
-                GP = None
+from ..gates import goodput as GP
 
 ALIVE = ('starting', 'running')
 FAM_MIN_RUN_S = 600.0

@@ -9,20 +9,14 @@ import tempfile
 import time
 import unittest
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-XK = os.path.join(ROOT, 'x_sched', 'kernel')
-GATES = os.path.join(ROOT, 'x_sched', 'gates')
-for _p in (ROOT, XK, GATES):
-    if _p not in sys.path:
-        sys.path.insert(0, _p)
 
-import agent as A  # noqa: E402
-import hub as H  # noqa: E402
-import hub_http as HH  # noqa: E402
-import perf_gate as PG  # noqa: E402
-import relay as R  # noqa: E402
-import resumable_transfer as RT  # noqa: E402
-from schema import Artifact, Attempt, Req, Slot  # noqa: E402
+from x_sched.kernel import agent as A  # noqa: E402
+from x_sched.kernel import hub as H  # noqa: E402
+from x_sched.kernel import hub_http as HH  # noqa: E402
+from x_sched.gates import perf_gate as PG  # noqa: E402
+from x_sched.kernel import relay as R  # noqa: E402
+from x_sched.kernel import resumable_transfer as RT  # noqa: E402
+from x_sched.kernel.schema import Artifact, Attempt, Req, Slot  # noqa: E402
 from test_portable import FakeSSH  # noqa: E402
 
 
@@ -43,7 +37,7 @@ def _write_proc_entry(proc_dir, pid, *, comm, state, ppid, start_ticks, wchan='0
         fh.write(wchan + '\n')
 
 
-class Retro1208KernelTests(unittest.TestCase):
+class OutputVerificationTransferTests(unittest.TestCase):
     def setUp(self):
         self._td = tempfile.TemporaryDirectory()
         td = self.td = self._td.name

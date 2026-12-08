@@ -220,7 +220,7 @@ def main(argv=None):
         if not rest:
             raise SystemExit("usage: x-sched agent <agent.json>")
         sys.argv = ["x-sched agent"] + rest
-        return agent.main() if hasattr(agent, "main") else agent.Agent(rest[0]).run()
+        return agent.main() if hasattr(agent, "main") else agent.Agent(rest[0]).main()
     if args.command == "ctl":
         from .kernel import xctl
         return xctl.main(rest)

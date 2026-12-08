@@ -1,4 +1,4 @@
-"""2026-11-23 调度效率与可靠性硬化全套回归测试：
+"""调度效率与可靠性硬化全套回归测试：
 1. relay 超长文件清单走 bash -s + tar -T，免疫 OSError(7, 'Argument list too long')；
 2. acquire 遇到 rc=2 / quota full 时对整个 quota_group 统一冷却，release 成功立即清零；
 3. 全池静态致命 lost 立即终态失败 + 非数组任务全局尝试上限（不计 preempted）；
@@ -20,13 +20,11 @@ import unittest
 HERE = os.path.dirname(os.path.abspath(__file__))
 XK = os.path.join(os.path.dirname(HERE), 'x_sched', 'kernel')
 SCRIPTS = os.path.join(os.path.dirname(XK), 'gates')
-sys.path.insert(0, XK)
-sys.path.insert(0, HERE)
 
-import hub as H  # noqa: E402
-import relay as R  # noqa: E402
-import solver  # noqa: E402
-from schema import DB, Req, Slot, Task  # noqa: E402
+from x_sched.kernel import hub as H  # noqa: E402
+from x_sched.kernel import relay as R  # noqa: E402
+from x_sched.kernel import solver  # noqa: E402
+from x_sched.kernel.schema import DB, Req, Slot, Task  # noqa: E402
 from test_calib_pin import Base, run_att, round_, submit  # noqa: E402
 
 
@@ -206,7 +204,7 @@ class EfficiencyHardeningTests(Base):
         self.assertTrue(solver.admit(bad_data, known_tasks={}))
 
     def test_efficiency_audit_reads_archive_and_preempt_loss(self):
-        spec = importlib.util.spec_from_file_location('cea', os.path.join(SCRIPTS, 'audit.py'))
+        spec = importlib.util.spec_from_file_location('x_sched.gates._audit_fresh', os.path.join(SCRIPTS, 'audit.py'))
         cea = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(cea)
         td = tempfile.mkdtemp(prefix='xk_audit_')
@@ -219,7 +217,7 @@ class EfficiencyHardeningTests(Base):
             # 1 hot done task (1h, busy=0.8)
             t1 = Task(id='fam-hot-s0', line='sm', req=Req(16, 0, 8, 8), state='done', finished_ts=now - 60)
             db.put_task(t1)
-            from schema import Attempt
+            from x_sched.kernel.schema import Attempt
             a1 = Attempt('fam-hot-s0~1', 'fam-hot-s0', 'gpu-cluster', 'gpu-cluster/0', '0', Req(16, 0, 8, 8), 'done',
                          now - 3660, now - 3660, now - 60, 0, '', receipt={'gpu_busy_ratio': 0.8, 'cpu_cores_avg': 1.0, 'cpu_granted': 16.0})
             db.put_attempt(a1)
@@ -268,7 +266,7 @@ class EfficiencyHardeningTests(Base):
 
 class Round2ComputeUtilization(Base):
     def test_calibrated_req_pushed_to_agent_and_no_cpu_burst_back(self):
-        import agent as A
+        from x_sched.kernel import agent as A
         self.hub.slots['a/0'].vram = 80.0
         t = submit(self.hub, 'eval-lowcpu-s1', self.now, gpu_gib=40, cpu=16)
         self.hub.fam[(H.fam_key(t), '24g')] = dict(vram=[8.0, 9.0, 10.0], cpu=[1.0, 1.1, 1.2])
@@ -298,7 +296,7 @@ class Round2ComputeUtilization(Base):
 
     def test_short_job_70s_emits_gpu_busy_and_cpu_receipt(self):
         import tempfile, unittest.mock
-        import agent as A
+        from x_sched.kernel import agent as A
         ag = A.Agent.__new__(A.Agent)
         ag.cfg, ag.lock, ag.cpu_view = {}, __import__('threading').RLock(), (20.0, 64.0)
         ag.root = tempfile.mkdtemp()
@@ -349,7 +347,7 @@ class Round2ComputeUtilization(Base):
         self.assertEqual(s.bw['pool:drive->pool:a'], 15_000_000.0, '未实测路由保留静态兜底')
 
     def test_heavy_prefers_empty_card_over_stacking_past_baseline(self):
-        from schema import HostV, SlotV, TaskV, RunV, Snapshot, Req
+        from x_sched.kernel.schema import HostV, SlotV, TaskV, RunV, Snapshot, Req
         hs = {
             'gpu-node-a': HostV('gpu-node-a', 'pool:vol', 218.0, 1880.0, cpu_phys=128.0),
             'gpu-node-b': HostV('gpu-node-b', 'pool:qian', 64.0, 500.0, cpu_phys=64.0),
@@ -381,7 +379,7 @@ class Round2ComputeUtilization(Base):
 
     def test_agent_extra_disk_floors_pause_check(self):
         import unittest.mock
-        import agent as A
+        from x_sched.kernel import agent as A
         ag = A.Agent.__new__(A.Agent)
         ag.root = '/tmp/xk_none'
         ag.gs = {}
@@ -395,14 +393,14 @@ class Round2ComputeUtilization(Base):
 
 
 class Round3NorthStar(Base):
-    """2026-11-23 第三轮（全算力北极星）：CPU 智能路由 + OOM 优先保 GPU + 智能解钉 + 运行时 TF32/线程/CUDA 预警 + Colab 遥测 + perf_kit/receipt。"""
+    """第三轮（全算力北极星）：CPU 智能路由 + OOM 优先保 GPU + 智能解钉 + 运行时 TF32/线程/CUDA 预警 + Colab 遥测 + perf_kit/receipt。"""
     def setUp(self):
         super().setUp()
         self.tmp = tempfile.mkdtemp()
         self.hub.cfg['pin_soften'] = dict(enabled=True, debug_max_24h=2, debug_max_est_s=3600, vram_min_gib=22.0, hw_fairness_group=True)
 
     def test_cpu_smart_routing_avoids_control_plane_and_low_ram_oom_hosts(self):
-        from schema import HostV, SlotV, TaskV, Snapshot, Req
+        from x_sched.kernel.schema import HostV, SlotV, TaskV, Snapshot, Req
         hs = {
             'hub-host': HostV('hub-host', 'pool:win', 28.0, 96.0, cpu_phys=28.0, load1m=1.0),
             'gpu-cluster': HostV('gpu-cluster', 'pool:gpu-cluster', 64.0, 128.0, cpu_phys=64.0, load1m=2.0),
@@ -423,7 +421,7 @@ class Round3NorthStar(Base):
 
     def test_oom_memory_protect_sacrifices_cpu_before_gpu(self):
         import unittest.mock
-        import agent as A
+        from x_sched.kernel import agent as A
         ag = A.Agent.__new__(A.Agent)
         ag.cfg = dict(mem_floor_gib=16.0, oom_batch_max=1)
         ag.oom_last = 0.0
@@ -484,8 +482,8 @@ class Round3NorthStar(Base):
 
     def test_runtime_env_guards_tf32_and_colab_telemetry(self):
         import threading
-        import agent as A
-        import colab as C
+        from x_sched.kernel import agent as A
+        from x_sched.kernel import colab as C
         # 1. TORCH_STARTUP 含 TF32 与子进程 CUDA 泄漏预警
         self.assertIn('allow_tf32', A.TORCH_STARTUP)
         self.assertIn('XP_STRICT_FP32', A.TORCH_STARTUP)
@@ -527,7 +525,7 @@ class Round3NorthStar(Base):
 
     def test_xctl_perf_kit_autoship_and_receipt_builder(self):
         import unittest.mock
-        import xctl
+        from x_sched.kernel import xctl
         # 1. 脚本引用 perf_kit 时 ship_code 自动打进 tools/perf_kit
         pk_dir = os.path.join(self.tmp, 'tools', 'perf_kit')
         os.makedirs(pk_dir, exist_ok=True)
@@ -602,7 +600,7 @@ class Round3NorthStar(Base):
 
     def test_agent_clears_no_bytecode_and_sets_local_pycache(self):
         import threading
-        import agent as A
+        from x_sched.kernel import agent as A
 
         ag = A.Agent.__new__(A.Agent)
         ag.root = self.tmp
@@ -640,7 +638,7 @@ class Round3NorthStar(Base):
                     os.environ[k] = v
 
     def test_perf_gate_static_antipattern_lint_and_exempt(self):
-        spec = importlib.util.spec_from_file_location('pg', os.path.join(SCRIPTS, 'perf_gate.py'))
+        spec = importlib.util.spec_from_file_location('x_sched.gates._perf_gate_fresh', os.path.join(SCRIPTS, 'perf_gate.py'))
         pg = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(pg)
         pg.GRACE_DIGEST = False
@@ -690,7 +688,7 @@ class Round3NorthStar(Base):
 
     def test_view_transient_gproc_lag_no_gray_flash_and_rounding_clamp(self):
         import unittest.mock
-        import view as V
+        from x_sched.kernel import view as V
 
         now = 2000.0
         cfg = {'machines': {

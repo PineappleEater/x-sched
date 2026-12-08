@@ -8,7 +8,7 @@ import os
 import tarfile
 import traceback
 
-from schema import TERMINAL
+from .schema import TERMINAL
 
 ALIVE = ('starting', 'running')
 CODE_GC_KEEP_S = 3 * 86400.0

@@ -1,4 +1,4 @@
-"""11-21 运行中 GPU 空转守卫（gpu_idle_guard.py）：判空转、按族根标记与告警（只发所属线）、60 分钟去重、自动解除。"""
+"""运行中 GPU 空转守卫（gpu_idle_guard.py）：判空转、按族根标记与告警（只发所属线）、60 分钟去重、自动解除。"""
 import json
 import os
 import sys
@@ -93,7 +93,7 @@ class Guard(unittest.TestCase):
 
 
 class OverCores(Guard):
-    """11-21 16:5x：实际平均用核 > 1.2×分到且多 ≥2 核 → 告警所属线，60 分钟一次；GPU/CPU 作业都看；不标记族。"""
+    """实际平均用核 > 1.2×分到且多 ≥2 核 → 告警所属线，60 分钟一次；GPU/CPU 作业都看；不标记族。"""
     def test_cpu_job_over_alerts_once(self):
         a = {'a': att('exp-cmp-d1f-c1eeg1x', None, 21.0, granted=16.0)}
         tasks = {'exp-cmp-d1f-c1eeg1x': dict(gpu_gib=0, line='sm')}
@@ -119,7 +119,7 @@ class OverCores(Guard):
 
 
 class CpuBoundAndCudaBloat(Guard):
-    """11-21：抓“高 CPU + 低 GPU（含叠卡整卡上界）”与“单卡多进程 CUDA 上下文泄漏”。"""
+    """抓“高 CPU + 低 GPU（含叠卡整卡上界）”与“单卡多进程 CUDA 上下文泄漏”。"""
     def test_stacked_card_cpu_bound_alerts_without_alone_busy(self):
         a = {'a1': dict(task='vision-rawpng-f0', slot='gpu-node-a/0', state='running', started_ts=self.now - 1800,
                         receipt=dict(gpu_busy_ratio=None, card_util_avg=0.14, card_util_window_s=1200, card_jobs=3,
@@ -173,7 +173,7 @@ class CpuBoundAndCudaBloat(Guard):
 
 
 class Round3FastGuardAndAutoHold(Guard):
-    """2026-11-23：4 分钟快检 + 短作业批次低效检测 + 自动暂停排队兄弟（不杀在跑）与恢复。"""
+    """4 分钟快检 + 短作业批次低效检测 + 自动暂停排队兄弟（不杀在跑）与恢复。"""
     def test_four_minute_fast_detection(self):
         a = att('vision-fast-f0', 0.04, 1.0, granted=8.0, window=190, age=250)
         a['receipt']['first_gpu_busy_ts'] = self.now - 240

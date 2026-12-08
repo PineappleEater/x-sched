@@ -19,18 +19,12 @@ import tempfile
 import time
 import unittest
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-XK = os.path.join(ROOT, 'x_sched', 'kernel')
-GATES = os.path.join(ROOT, 'x_sched', 'gates')
-for _p in (ROOT, XK, GATES):
-    if _p not in sys.path:
-        sys.path.insert(0, _p)
 
-import hub as H  # noqa: E402
-import perf_gate as PG  # noqa: E402
-import solver  # noqa: E402
-import xctl  # noqa: E402
-from schema import Attempt, HostV, Req, RunV, Slot, SlotV, Snapshot, TaskV, header  # noqa: E402
+from x_sched.kernel import hub as H  # noqa: E402
+from x_sched.gates import perf_gate as PG  # noqa: E402
+from x_sched.kernel import solver  # noqa: E402
+from x_sched.kernel import xctl  # noqa: E402
+from x_sched.kernel.schema import Attempt, HostV, Req, RunV, Slot, SlotV, Snapshot, TaskV, header  # noqa: E402
 
 NOW = 10000.0
 BASE_PARAMS = {'host_baseline': {'gpu-shared': 2}, 'tier_over': 3.0}

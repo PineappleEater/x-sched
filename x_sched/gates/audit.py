@@ -8,7 +8,7 @@
 4. 落盘 `experiments/plans/efficiency/YYYY-MM-DD.md` 并向 `trend.tsv` 追加一行长期趋势记录。
 
 用法：
-    python3 tools/scripts/compute_efficiency_audit.py [--db ~/.xkernel/hub.db] [--days 7] [--out-dir experiments/plans/efficiency] [--stdout]
+    x-sched audit [--db ~/.xkernel/hub.db] [--days 7] [--out-dir experiments/plans/efficiency] [--stdout]
 """
 from __future__ import annotations
 
@@ -25,12 +25,7 @@ from typing import Any
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 WS = os.environ.get("PHD_WS") or os.path.abspath(os.path.join(HERE, "..", ".."))
-if HERE not in sys.path:
-    sys.path.insert(0, HERE)
-try:
-    from perf_gate import fam_root  # type: ignore
-except Exception:
-    fam_root = lambda x: x  # noqa: E731
+from .perf_gate import fam_root
 
 
 def _med(xs: list[float]) -> float | None:
@@ -437,7 +432,7 @@ def render_markdown(rep: dict[str, Any]) -> str:
     L = [
         f"# 算力效率与热点体检报告 · {rep['date']}",
         "",
-        f"> 统计窗口：热库+归档近 **{rep['span_days']} 天**（扫描 {rep['scanned_attempts']} 次尝试，其中归档补齐 {rep.get('archived_loaded', 0)} 条）；生成工具：`tools/scripts/compute_efficiency_audit.py`。",
+        f"> 统计窗口：热库+归档近 **{rep['span_days']} 天**（扫描 {rep['scanned_attempts']} 次尝试，其中归档补齐 {rep.get('archived_loaded', 0)} 条）；生成工具：`x-sched audit`。",
         "",
         "## 一、全组总览",
         f"- **总 GPU 消耗**：`{rep['tot_gpu_h']} GPU·h`",

@@ -10,7 +10,7 @@
 4. 超核告警（11-21 16:5x，sm 建议）：在跑作业回执窗口 ≥ 600 s、cpu_cores_avg > OVER_FRAC × cpu_granted 且多出 ≥ OVER_MIN_EXTRA 核
    → 发所属线（kind=job，同族根 60 分钟一次），只告警不标记。exp-batch-cmp-d1f 的 worker 在 torch import 之后才设 OMP_NUM_THREADS=1，
    libgomp 自旋，每个作业约 21 核/申报 16 核，单晚 CPU 是单独跑时的约 100 倍，1 小时后才被人发现。
-只读 hub；不杀、不改任何作业。用法：python3 tools/scripts/gpu_idle_guard.py [tick|list|clear <族根>] [--dry-run]
+只读 hub；不杀、不改任何作业。用法：x-sched guard [tick|list|clear <族根>] [--dry-run]
 """
 import json
 import os
@@ -48,22 +48,17 @@ SHORT_DONE_BUSY_MAX = 0.25
 SHORT_DONE_WINDOW_S = 3600
 SHORT_DONE_MIN_WIN_S = 30
 AUTO_HOLD_MIN_TASKS = 2
-# 2026-12-03（SF-20261203-1412-8a14）：进程长时间处于内核 D 态（如 NFS/NAS 读取卡死 folio_wait_bit_common）或宿主机 NAS 探活已卡死，
+# 2026-12-03：进程长时间处于内核 D 态（如 NFS/NAS 读取卡死 folio_wait_bit_common）或宿主机 NAS 探活已卡死，
 # 改报【IO 卡死】，绝不记成代码空转，也不给族加 perf_receipt 门槛或触发低效 family hold。
 IO_STALL_D_STREAK_S = 120.0
 IO_STALL_D_FRAC = 0.35
-# SF-20261203-1717：IO 卡死告警前，(a) 日志/进度/检查点 N 分钟内有推进则不报；(b) 需连续两次巡检样本都命中才报。
+# IO 卡死告警前，(a) 日志/进度/检查点 N 分钟内有推进则不报；(b) 需连续两次巡检样本都命中才报。
 IO_STALL_PROGRESS_MIN = float(os.environ.get('XK_IO_STALL_PROGRESS_MIN', '10'))
 IO_STALL_CONSECUTIVE = 2
 def _xk_mod(mod_name, ws=None):
+    """Lazily import a kernel module (x_sched.kernel.<mod_name>); `ws` is accepted for backward compatibility."""
     import importlib
-    try:
-        return importlib.import_module(f'x_sched.kernel.{mod_name}')
-    except ImportError:
-        kdir = os.path.join(ws or WS, 'tools', 'xkernel')
-        if os.path.isdir(kdir) and kdir not in sys.path:
-            sys.path.insert(0, kdir)
-        return importlib.import_module(mod_name)
+    return importlib.import_module(f'..kernel.{mod_name}', __package__)
 
 
 def _load_ssh_aliases():
@@ -87,8 +82,7 @@ def fam_root(name):
     """族根：去掉末尾版本后缀（-v14、-r2、-c4-v4、-r30b …），再按 hub 的 family 规则（末尾 -f/-s/-p/-seed… 数字段、中间纯数字段→N）。
     11-21：定义只在 perf_gate.fam_root 一处（标记与拦截必须同口径），这里优先调用它；导入失败才用下面的本地兜底。"""
     try:
-        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-        from perf_gate import fam_root as _pg_fam_root
+        from .perf_gate import fam_root as _pg_fam_root
         return _pg_fam_root(name)
     except Exception:                            # noqa: BLE001
         pass
@@ -170,7 +164,7 @@ def io_stalled_info(a, t, hosts, now):
     """判别在跑 GPU 作业是否因内核 D 态 / 共享 NAS 读盘卡死导致 0% GPU，避免误判为代码空转。"""
     if (a.get('state') != 'running') or not float((t or {}).get('gpu_gib') or 0) > 0:
         return None
-    # SF-20261203-2036-bae3：代码快照缺模块/缺文件绝不误归因为 NAS IO
+    # 代码快照缺模块/缺文件绝不误归因为 NAS IO
     if str(a.get('reason') or '').startswith(('IMPORT_ERR', 'CODE_MISSING_FILE')):
         return None
     r = a.get('receipt') or {}
@@ -241,7 +235,7 @@ def _recent_half_p50(a, r, key='recent_gpu_busy_p50', fallback_sm=True):
 
 
 def _in_ram_preheat(a, t, r, age, now):
-    """2026-12-05 (SF-20261204-2014-ac6b)：对齐 44887576 的 cold CUDA 判定（<1.5 GiB）——
+    """2026-12-05：对齐 44887576 的 cold CUDA 判定（<1.5 GiB）——
     一次性 CPU/RAM 预热阶段（尚未实质分配 CUDA 显存，或首次实质分配显存后稳态窗口未满 MIN_WINDOW_S）不判空转。"""
     gpu_gib = float((t or {}).get('gpu_gib') or 0.0)
     vpeak = r.get('vram_peak_gib')
@@ -392,11 +386,19 @@ def pyspy_dump(slot, attempt_task, timeout=40):
     return '\n'.join(keep[:20])
 
 
-def _log_op(text, ws):
-    try:
-        subprocess.run([os.path.join(ws, 'tools/scripts/log_op.sh'), '调度·空转守卫', text], cwd=ws, timeout=30, capture_output=True)
-    except Exception:                            # noqa: BLE001
-        pass
+def _log_op(text, ws=None):
+    """Operations-log entry through the pluggable audit hook (`ws` kept for call-site compatibility)."""
+    _hooks().audit_log('gpu_idle_guard', text)
+
+
+def _hooks():
+    from ..kernel import hooks
+    return hooks
+
+
+def _post(line, text, kind='job', **meta):
+    """Per-line alert through the pluggable notify hook (default sink for tick() when no `post` is given)."""
+    return _hooks().notify(kind, text, line=line, **meta)
 
 
 def _hub_family(family, action, reason=None, kind=None):
@@ -467,8 +469,7 @@ def tick(snap=None, ws=None, now=None, post=None, dump=pyspy_dump, dry=False, ho
         view = _xk_mod('view', ws)
         snap = view._client().get('/v1/snapshot')
     if post is None:
-        sys.path.insert(0, os.path.join(ws, 'tools/scripts'))
-        from alert_outbox import post
+        post = _post
     tasks, atts, hosts = snap.get('tasks') or {}, snap.get('attempts') or {}, snap.get('hosts') or {}
     if startup_stats is None:
         try:

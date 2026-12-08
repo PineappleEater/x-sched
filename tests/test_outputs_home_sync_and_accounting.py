@@ -11,17 +11,11 @@ import unittest
 import importlib.util
 _HAS_NUMPY = importlib.util.find_spec("numpy") is not None
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-ROOT = os.path.dirname(HERE)
-XK = os.path.join(ROOT, 'x_sched', 'kernel')
-for p in (XK, HERE, ROOT):
-    if p not in sys.path:
-        sys.path.insert(0, p)
 
-import agent as A  # noqa: E402
-import hub as H  # noqa: E402
-import relay as R  # noqa: E402
-import xctl as XC  # noqa: E402
+from x_sched.kernel import agent as A  # noqa: E402
+from x_sched.kernel import hub as H  # noqa: E402
+from x_sched.kernel import relay as R  # noqa: E402
+from x_sched.kernel import xctl as XC  # noqa: E402
 from test_calib_pin import add_host, mk_hub, run_att, submit  # noqa: E402
 from x_sched.perf_kit import (  # noqa: E402
     append_prediction_journal,
@@ -32,7 +26,7 @@ from x_sched.perf_kit import (  # noqa: E402
 )
 
 
-class Retro1203ClosureTests(unittest.TestCase):
+class OutputsHomeSyncAccountingTests(unittest.TestCase):
     def setUp(self):
         self._td = tempfile.TemporaryDirectory()
         self.now = time.time()

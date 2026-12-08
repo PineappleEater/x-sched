@@ -1,23 +1,11 @@
-"""Regression tests for SF-20261204-2014-ac6b:
-gpu_idle_guard + agent steady-state CUDA sampling after one-shot RAM preheat.
+"""Regression tests for gpu_idle_guard + agent steady-state CUDA sampling after one-shot RAM preheat.
 """
 from __future__ import annotations
 
-import os
-import sys
 import unittest
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-if os.path.isfile(os.path.join(os.path.dirname(HERE), 'hub.py')):
-    sys.path.insert(0, os.path.dirname(HERE))
-    sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(HERE)), 'scripts'))
-    import agent as A  # noqa: E402
-    import gpu_idle_guard as G  # noqa: E402
-else:
-    sys.path.insert(0, os.path.join(os.path.dirname(HERE), 'x_sched', 'kernel'))
-    sys.path.insert(0, os.path.join(os.path.dirname(HERE), 'x_sched', 'gates'))
-    import agent as A  # noqa: E402
-    import gpu_idle_guard as G  # noqa: E402
+from x_sched.gates import gpu_idle_guard as G
+from x_sched.kernel import agent as A
 
 
 class RamPreheatIdleGuardTests(unittest.TestCase):

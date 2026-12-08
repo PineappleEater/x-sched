@@ -1,4 +1,4 @@
-"""Regression tests for 24h retro fixes:
+"""Relay, OOM escalation, failure breaker and staging regression tests:
 1) HTTP CONNECT proxy health check (_proxy_can_connect / _local_drive_env)
 2) Same-path re-run add-only sync preservation stops infinite sync_tick retry loop
 3) Sibling VRAM escalation on GPU_OOM (OOM_QUOTA) prevents sibling cascades
@@ -18,15 +18,9 @@ import unittest
 import importlib.util
 _HAS_NUMPY = importlib.util.find_spec("numpy") is not None
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-XK = os.path.join(ROOT, 'x_sched', 'kernel')
-if ROOT not in sys.path:
-    sys.path.insert(0, ROOT)
-if XK not in sys.path:
-    sys.path.insert(0, XK)
-import hub as H  # noqa: E402
-import relay as R  # noqa: E402
-from schema import Artifact, Attempt, Slot  # noqa: E402
+from x_sched.kernel import hub as H  # noqa: E402
+from x_sched.kernel import relay as R  # noqa: E402
+from x_sched.kernel.schema import Artifact, Attempt, Slot  # noqa: E402
 from x_sched.perf_kit import batched_clustered_partial_spearman_ci  # noqa: E402
 
 
@@ -36,7 +30,7 @@ def _write(path, text):
         f.write(text)
 
 
-class RetroFixesTest(unittest.TestCase):
+class RelayOomBreakerStagingTest(unittest.TestCase):
     def setUp(self):
         self._td = tempfile.TemporaryDirectory()
         td = self.td = self._td.name
@@ -201,7 +195,7 @@ class RetroFixesTest(unittest.TestCase):
 
     def test_pack_code_zeroes_gzip_mtime_and_dedupes_shards(self):
         from unittest import mock
-        import xctl
+        from x_sched.kernel import xctl
         src = tempfile.mkdtemp()
         os.makedirs(os.path.join(src, 'proj'))
         _write(os.path.join(src, 'proj', 'main.py'), 'print(42)\n')
@@ -222,8 +216,8 @@ class RetroFixesTest(unittest.TestCase):
     def test_bwrap_mounts_and_debug_single_host_guard(self):
         import io
         from contextlib import redirect_stderr
-        import xctl
-        from schema import header
+        from x_sched.kernel import xctl
+        from x_sched.kernel.schema import header
         from x_sched.gates import perf_gate
         from x_sched.perf_kit import bwrap_mounts, bwrap_ro_bind_args
 
@@ -275,8 +269,8 @@ class RetroFixesTest(unittest.TestCase):
     def test_stage_register_pool_validation_and_job_env_stage_paths(self):
         import argparse
         import json
-        import agent as A
-        import xctl
+        from x_sched.kernel import agent as A
+        from x_sched.kernel import xctl
 
         with self.assertRaisesRegex(ValueError, r"未知的数据池 'pool:aa'.*pool:a"):
             self.hub.op_stage(dict(register=dict(id='sots-d3-resp', sha256='ab' * 32, bytes=1024,
@@ -368,9 +362,9 @@ class RetroFixesTest(unittest.TestCase):
         import io
         import json
         import tarfile
-        import agent as A
-        import xctl
-        from schema import Attempt, Req
+        from x_sched.kernel import agent as A
+        from x_sched.kernel import xctl
+        from x_sched.kernel.schema import Attempt, Req
         from test_portable import FakeSSH
 
         self.hub.relay.runner = FakeSSH()

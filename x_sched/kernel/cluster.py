@@ -320,6 +320,11 @@ def colab_settings(profile: dict | None = None) -> dict[str, object]:
         "rclone_remote": str(c.get("rclone_remote") or "gdrive-own"),
         "drive_exclude_restricted_lines": frozenset(str(x).lower() for x in (c.get("drive_exclude_restricted_lines") or ())),
         "drive_sealed_subdir": str(c.get("drive_sealed_subdir") or "sealed/runs"),
+        # Deployment-provided helper modules (importable via PYTHONPATH): Colab CLI bridge and Drive token renewal.
+        "bridge_module": str(c.get("bridge_module") or "colab_bridge"),
+        "token_renew_module": str(c.get("token_renew_module") or "source_drive"),
+        # Workspace-relative helper scripts (e.g. a torch startup hook) bundled with every Colab job.
+        "helpers": tuple(str(x) for x in (c.get("helpers") or ())),
     }
 
 
@@ -977,15 +982,17 @@ def deploy_cluster(
     child_env["XK_CLUSTER_CONFIG"] = str(state_dir / "cluster.json")
     child_env["XK_HUB"] = hub_url
     child_env["XK_KEY_FILE"] = str(admin_key)
+    # Child daemons are started with `python -m x_sched...`: make the package importable from a plain checkout too.
+    pkg_root = str(HERE.parent.parent)
+    child_env["PYTHONPATH"] = os.pathsep.join([pkg_root] + [x for x in child_env.get("PYTHONPATH", "").split(os.pathsep) if x and x != pkg_root])
 
     # 1. Start Hub idempotently
     snap = _hub_get_snapshot(hub_url, admin_key, timeout=0.8)
     hub_status = "already_running"
     hub_pid = _read_pid(pids_dir / "hub.pid")
     if snap is None:
-        hub_py = HERE / "hub.py"
         hub_pid = _spawn_daemon(
-            [sys.executable, str(hub_py), str(state_dir / "hub.json")],
+            [sys.executable, "-m", "x_sched.kernel.hub", str(state_dir / "hub.json")],
             logs_dir / "hub.log",
             pids_dir / "hub.pid",
             env=child_env,

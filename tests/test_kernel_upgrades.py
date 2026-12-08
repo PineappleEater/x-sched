@@ -14,16 +14,12 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
-for p in (str(ROOT), str(ROOT / "x_sched" / "kernel"), str(ROOT / "x_sched" / "gates"), str(ROOT / "tests")):
-    if p not in sys.path:
-        sys.path.insert(0, p)
 
-import hub as H
-import resumable_transfer as rt
-import runstats
-import solver
-from schema import Artifact, HostV, Req, RunV, SlotV, Snapshot, Task, TaskV
+from x_sched.kernel import hub as H
+from x_sched.kernel import resumable_transfer as rt
+from x_sched.kernel import runstats
+from x_sched.kernel import solver
+from x_sched.kernel.schema import Artifact, HostV, Req, RunV, SlotV, Snapshot, Task, TaskV
 from test_portable import Base as PortableBase, FakeSSH
 
 
@@ -165,7 +161,7 @@ class CoarseSlowdownAndCpuCalibrationTests(PortableBase):
     def test_agent_wsl_forbids_bwrap_netns_and_wraps_bwrap_path(self):
         import subprocess
         from unittest import mock
-        import agent as A
+        from x_sched.kernel import agent as A
 
         with tempfile.TemporaryDirectory() as td:
             real_bin = os.path.join(td, "realbin")
@@ -183,8 +179,8 @@ class CoarseSlowdownAndCpuCalibrationTests(PortableBase):
             ag.cpu_grant = lambda c: 2.0
             ag.vram_grant = lambda c: 4.0
 
-            with mock.patch("agent.shutil.which", side_effect=lambda x: f"/usr/bin/{x}" if x in ("bwrap", "unshare") else None), \
-                 mock.patch("agent.subprocess.run", return_value=mock.Mock(returncode=0)):
+            with mock.patch("x_sched.kernel.agent.shutil.which", side_effect=lambda x: f"/usr/bin/{x}" if x in ("bwrap", "unshare") else None), \
+                 mock.patch("x_sched.kernel.agent.subprocess.run", return_value=mock.Mock(returncode=0)):
                 ag.detect_capabilities()
             # forbid_bwrap_netns hosts still advertise bwrap (probed with --share-net) but never netns
             self.assertIn("bwrap", ag.caps)

@@ -1,11 +1,13 @@
 """Repository hygiene test: guarantees zero leaked secrets, user home paths, private IPs, or lab-specific names."""
+import importlib.util
 import unittest
 from pathlib import Path
 
-import sys
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "scripts"))
-import scan_hygiene  # noqa: E402
+# scripts/ is not a package: load the scanner straight from its file.
+_spec = importlib.util.spec_from_file_location("scan_hygiene", ROOT / "scripts" / "scan_hygiene.py")
+scan_hygiene = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(scan_hygiene)
 
 
 class HygieneTests(unittest.TestCase):

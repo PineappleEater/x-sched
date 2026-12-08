@@ -1,4 +1,4 @@
-"""Regression tests for SF-20261202-0920-e6ec:
+"""Remote command timeout and zombie-process scan regression tests:
 1) relay/Runner remote-side timeout (-k 30) + remote process-group cleanup on local timeout/stall.
 2) agent scan_d_zombies: >24h high-CPU (>30%) orphan Python detection (reparented to 1/systemd or sshd gone, excluding active jobs & daemon whitelist).
 3) agent scan_d_zombies: C++ mangled wchan (_ZN...) and uid=0 container platform supervisord filtering.
@@ -18,14 +18,9 @@ XK_DIR = os.path.dirname(TESTS_DIR)
 if not os.path.isfile(os.path.join(XK_DIR, "agent.py")):
     # Running inside standalone x-sched repo (tests/ -> x_sched/kernel/)
     XK_DIR = os.path.join(XK_DIR, "x_sched", "kernel")
-WS_ROOT = os.path.dirname(os.path.dirname(XK_DIR))
-SCRIPTS_DIR = os.path.join(WS_ROOT, "tools", "scripts")
-for _p in (XK_DIR, SCRIPTS_DIR):
-    if os.path.isdir(_p) and _p not in sys.path:
-        sys.path.insert(0, _p)
 
-import agent as A  # noqa: E402
-import relay as R  # noqa: E402
+from x_sched.kernel import agent as A  # noqa: E402
+from x_sched.kernel import relay as R  # noqa: E402
 
 
 FAKE_SSH_SH = r"""#!/bin/bash
@@ -89,7 +84,7 @@ def _write_proc(
     return pdir
 
 
-class SF0920RelayTimeoutAndZombieTests(unittest.TestCase):
+class RemoteTimeoutAndZombieScanTests(unittest.TestCase):
     @unittest.skipUnless(sys.platform.startswith("linux"), "remote wrapper requires Linux ulimit -v")
     def test_remote_wrap_cmd_and_runner_timeout_reaps_detached_child(self) -> None:
         wrapped = R.remote_wrap_cmd("bash -s", 120, "xkr-abc123")
@@ -367,7 +362,7 @@ class SF0920RelayTimeoutAndZombieTests(unittest.TestCase):
 
             ag2 = A.Agent.__new__(A.Agent)
             ag2.cfg = {"d_zombie_min_age_s": 86400.0, "d_zombie_min_samples": 1, "d_zombie_min_span_s": 0.0}
-            with mock.patch("agent.os.stat", side_effect=_fake_stat):
+            with mock.patch("x_sched.kernel.agent.os.stat", side_effect=_fake_stat):
                 zs_uid0 = ag2.scan_d_zombies({300: ("sm-job", "sm")}, proc=td, uid=0, agent_pid=50)
             self.assertEqual(sorted(z["pid"] for z in zs_uid0), [302, 303])
 

@@ -363,7 +363,7 @@ def batched_clustered_partial_spearman_ci(
     device: str = "auto",
     higher_is_better: bool = True,
 ) -> list[dict[str, Any]]:
-    """批量受试者/聚类级秩残差偏 Spearman 相关与 Bootstrap CI 原语（SF-20261130-1251-b9ee）。
+    """批量受试者/聚类级秩残差偏 Spearman 相关与 Bootstrap CI 原语。
 
     利用同一聚类内所有样本在每次 Bootstrap 重采样中共享相同重数 $W_{b,g}$ 的代数性质，预先按 $G$ 个受试者
     聚合秩设计矩阵充分统计量（$S_{ZZ}, S_{ZU}, S_{ZV}, S_{UU}, S_{VV}, S_{UV}$），一次张量乘法 + 小矩阵线性求解

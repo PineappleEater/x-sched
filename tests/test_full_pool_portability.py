@@ -24,15 +24,11 @@ import time
 import unittest
 from unittest import mock
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-XK = os.path.dirname(HERE) if os.path.isfile(os.path.join(os.path.dirname(HERE), 'hub.py')) else os.path.join(os.path.dirname(HERE), 'x_sched', 'kernel')
-sys.path.insert(0, XK)
-sys.path.insert(0, HERE)
 
-import agent as A  # noqa: E402
-import hub as H  # noqa: E402
-import solver  # noqa: E402
-from schema import Artifact, HostV, Req, RunV, SlotV, Snapshot, TaskV  # noqa: E402
+from x_sched.kernel import agent as A  # noqa: E402
+from x_sched.kernel import hub as H  # noqa: E402
+from x_sched.kernel import solver  # noqa: E402
+from x_sched.kernel.schema import Artifact, HostV, Req, RunV, SlotV, Snapshot, TaskV  # noqa: E402
 from test_calib_pin import add_host, mk_hub, run_att, submit  # noqa: E402
 
 
@@ -488,8 +484,8 @@ class ColabExpiryAndNoPrivacyTests(unittest.TestCase):
         self.assertIn('--data="$XP_DATA/sealed_ds/cohort.csv"', cscript)
 
         # 5. colab.safe_rel allows test/private/mimic when no_privacy_rules=True, still blocks .ssh/id_ed25519
-        import colab as C
-        import schema
+        from x_sched.kernel import colab as C
+        from x_sched.kernel import schema
         pol_f = os.path.join(self._td.name, 'colab_pol.json')
         with open(pol_f, 'w') as f:
             json.dump({'no_privacy_rules': True}, f)
@@ -502,8 +498,8 @@ class ColabExpiryAndNoPrivacyTests(unittest.TestCase):
             self.assertFalse(C.safe_rel('drive/rclone-token.conf'))
 
     def test_no_privacy_rules_honors_privacy_hard_exclude(self):
-        import colab as C
-        import schema
+        from x_sched.kernel import colab as C
+        from x_sched.kernel import schema
         self.hub.cfg['no_privacy_rules'] = True
         self.hub.cfg['privacy_hard_exclude'] = ['/mnt/clinical_raw', 'private_pii_map']
         self.hub.policy = {

@@ -9,7 +9,7 @@
 三元组字段：
   issuer_session: 不可变发起会话 key（如 claude:<uuid> / antigravity:<uuid>；手工场景为空串）
   issuer_label:   可读发起人标签（如 alpha·执行Claude / scheduler·讨论AGY / user@host）
-  submitted_via:  提交渠道（direct / card:<card_name>(<executor>) / manual / import-v3）
+  submitted_via:  提交渠道（direct / card:<card_name>(<executor>) / manual）
 """
 from __future__ import annotations
 

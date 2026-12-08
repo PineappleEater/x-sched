@@ -1,9 +1,8 @@
 """solver 单元测试 + 单轮求解基准（50 卡 / 1,000 任务 < 10 ms；11-19 用户放宽）。"""
 import dataclasses, os, random, statistics, sys, time, unittest
 
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'x_sched', 'kernel'))
-from schema import Req, SlotV, HostV, TaskV, RunV, Snapshot, Task  # noqa: E402
-import solver  # noqa: E402
+from x_sched.kernel.schema import Req, SlotV, HostV, TaskV, RunV, Snapshot, Task  # noqa: E402
+from x_sched.kernel import solver  # noqa: E402
 
 NOW = 10000.0
 
@@ -126,7 +125,7 @@ class SolverTests(unittest.TestCase):
         self.assertEqual(kinds(solver.solve(s, NOW))[0][0], 'run', 'GPU 作业仍可用预留核')
 
     def test_host_priority_and_baseline(self):
-        """11-19 用户用卡优先：4v/win 先；共享机保底（gpu-node-b 3 张）内次之；超出保底只在别处放不下时开新卡。"""
+        """用户用卡优先：4v/win 先；共享机保底（gpu-node-b 3 张）内次之；超出保底只在别处放不下时开新卡。"""
         hs = [host('cloud-4gpu', 'pool:4v'), host('gpu-node-b', 'pool:qian')]
         sl = [gpu('cloud-4gpu', 0), gpu('gpu-node-b', 0), gpu('gpu-node-b', 1), gpu('gpu-node-b', 2), gpu('gpu-node-b', 3)]
         self.assertEqual(solver.solve(snap(sl, hs, [task('t', vram=8)]), NOW)[0].slot, 'cloud-4gpu/0', '包月机优先')
@@ -155,7 +154,7 @@ class SolverTests(unittest.TestCase):
         self.assertEqual(kinds(solver.solve(snap(sl, hs, [g], cpu_runs), NOW))[0][0], 'run', 'GPU 作业仍可用预留内存')
 
     def test_colab_a100_opens_only_for_big_or_enough_small_work(self):
-        """11-18 用户定案：Colab 卡和本地卡一样可叠；A100 只在单作业 >22 GiB、或排队小作业合计 ≥20 GiB、或声明 a100 时开机。"""
+        """用户定案：Colab 卡和本地卡一样可叠；A100 只在单作业 >22 GiB、或排队小作业合计 ≥20 GiB、或声明 a100 时开机。"""
         cc = frozenset({'colab'})
         hs = [host('colab', 'pool:drive', cpu=36, caps=cc)]
         full = [run(f'r{i}', f'x{i}', f'colab/{i % 2}', vram=10) for i in range(4)]          # 两张 L4 各叠 2 个，已满
@@ -170,7 +169,7 @@ class SolverTests(unittest.TestCase):
         self.assertTrue(d and d[0].slot in ('colab/0', 'colab/1'), 'Colab L4 可以叠或用另一张')
 
     def test_big_job_reserves_card_against_small_backfill(self):
-        """11-19：28 GiB 关键作业等满 20 分钟仍放不下时预留一张卡，别的线的 16 GiB 小作业不再往上叠，腾出后由它接手。"""
+        """28 GiB 关键作业等满 20 分钟仍放不下时预留一张卡，别的线的 16 GiB 小作业不再往上叠，腾出后由它接手。"""
         hs = [host('v', 'pool:v', cpu=200)]
         sl = [gpu('v', 0, 80, '80g'), gpu('v', 1, 80, '80g')]
         busy = [run(f'a{i}', f'x{i}', 'v/0', vram=16, line='vision') for i in range(4)] + [run(f'b{i}', f'y{i}', 'v/1', vram=16, line='vision') for i in range(3)]
@@ -183,7 +182,7 @@ class SolverTests(unittest.TestCase):
         self.assertIn('v/1', [x.slot for x in d if x.task == 'small'], '没等满 20 分钟不预留')
 
     def test_cpu_jobs_capped_by_physical_cores(self):
-        """11-18 22:2x：vol 动态上限涨到 218（物理 109），纯 CPU 作业不许超过 物理核 − 每卡 8 核。"""
+        """vol 动态上限涨到 218（物理 109），纯 CPU 作业不许超过 物理核 − 每卡 8 核。"""
         hs = [host('a', 'pool:a', cpu=218, cpu_phys=109)]
         sl = [gpu('a', i) for i in range(6)] + [cpu('a')]
         cpu_runs = [run(f'c{i}', f'cj{i}', 'a/cpu', vram=0) for i in range(61)]       # 109 − 6×8 = 61 已用满
@@ -191,7 +190,7 @@ class SolverTests(unittest.TestCase):
         self.assertEqual(kinds(solver.solve(snap(sl, hs, [task('cnew', vram=0, prio=0)], cpu_runs[:60]), NOW))[0][0], 'run')
 
     def test_prefers_empty_slower_card_over_crowded_fast_card(self):
-        """11-18：vol A800 每卡叠 5–6 个、单作业慢 5 倍，同时 4v 有空卡。有空卡先用空卡。"""
+        """vol A800 每卡叠 5–6 个、单作业慢 5 倍，同时 4v 有空卡。有空卡先用空卡。"""
         hs = [host('vol', 'pool:a', cpu=200), host('4v', 'pool:a', cpu=64)]
         sl = [gpu('vol', 0, 80, '80g'), gpu('4v', 0, 24, '24g')]
         busy = [run(f'r{i}', f'x{i}', 'vol/0', vram=12) for i in range(4)]
@@ -213,7 +212,7 @@ class SolverTests(unittest.TestCase):
         self.assertEqual(with_measurement._sharing_factor(new, slot, 0.5), 3)
 
     def test_stops_stacking_when_throughput_saturates(self):
-        """11-18 用户“每张卡的吞吐要压榨到最高”：同族实测叠 3 个时整卡吞吐比叠 2 个只高 5%（<15%），不再往这张卡叠；
+        """用户“每张卡的吞吐要压榨到最高”：同族实测叠 3 个时整卡吞吐比叠 2 个只高 5%（<15%），不再往这张卡叠；
         增幅够大或没有 k+1 样本（且最近一个已跑满 10 分钟）时照常叠；11-19 起卡上混了别的族也照样拦。"""
         hs = [host('a', 'pool:a', cpu=64)]
         sl = [gpu('a', 0, 80, '80g')]
@@ -232,7 +231,7 @@ class SolverTests(unittest.TestCase):
 
     # ---------------------------------------------------------------- 11-19 重训练叠放闸门 + 关键路径
     def test_stackgate_a800_no_baseline_one_per_round_then_wait_10min(self):
-        """11-19 A800 实测：单个 2.49 step/s，叠 4 个合计 2.40。没有吞吐样本：空卡一轮只加一个；10 分钟内不加第二个；满 10 分钟再探 +1。"""
+        """A800 实测：单个 2.49 step/s，叠 4 个合计 2.40。没有吞吐样本：空卡一轮只加一个；10 分钟内不加第二个；满 10 分钟再探 +1。"""
         hs = [host('vol', 'pool:vol', cpu=96)]
         sl = [gpu('vol', 0, 79.5, '80g')]
         jobs = [task(f'ng-f{i}', vram=8, family='ng', submit=i) for i in range(4)]
@@ -252,7 +251,7 @@ class SolverTests(unittest.TestCase):
         self.assertIn('实测叠加增益', solver.explain(s, 'ng-f1', NOW)['hosts'][0]['slots'][0])
 
     def test_stackgate_h200_stops_at_4(self):
-        """11-19 H200 实测：4 个合计 4.60，7 个 4.71。增幅 ≥15% 才叠：1→2→3→4 都够，4→5 只 +3%，停在 4。"""
+        """H200 实测：4 个合计 4.60，7 个 4.71。增幅 ≥15% 才叠：1→2→3→4 都够，4→5 只 +3%，停在 4。"""
         hs = [host('h', 'pool:h', cpu=200)]
         sl = [gpu('h', 0, 136, '141g')]
         thru = {('ng', '141g'): {1: 2.2, 2: 1.5, 3: 1.25, 4: 1.15, 5: 0.95}}   # 合计 2.2→3.0→3.75→4.6→4.75
@@ -305,7 +304,7 @@ class SolverTests(unittest.TestCase):
         self.assertEqual(len(d), 1, 'util 低也每轮每卡只加一个')
 
     def test_foreign_occupancy_penalised_on_idle_looking_card(self):
-        """11-22（vision：gpu-cluster GPU5 外部作业致实测慢 8 倍）：本池在这张卡上没有作业、但卡 util 高（全是外部进程）→
+        """本池在这张卡上没有作业、但卡 util 高（全是外部进程）→
         先放实测空闲的那张卡；两张都看着“空”时不再一视同仁。"""
         hs = [host('a', 'pool:a', cpu=64)]
         sl = [gpu('a', 0, 80, '80g'), gpu('a', 1, 80, '80g')]
@@ -512,7 +511,7 @@ class SolverTests(unittest.TestCase):
         self.assertTrue(any('cycle' in w for w in solver.admit(a, known_tasks={}, batch=[a, b])))
 
     def test_best_fit_h200_soft_penalty_and_overflow(self):
-        """11-21 Best-Fit 软惩罚：小作业（≤60G）在 40G 卡有空时优先 40G、不抢 H200；别处满时仍可溢出到 H200 不造空卡。"""
+        """Best-Fit 软惩罚：小作业（≤60G）在 40G 卡有空时优先 40G、不抢 H200；别处满时仍可溢出到 H200 不造空卡。"""
         hs = [host('gpu-cluster', 'pool:gpu-cluster'), host('gpu-node-c', 'pool:gpu-cluster')]
         sl = [gpu('gpu-cluster', 0, vram=40, tier='40g'), gpu('gpu-node-c', 0, vram=136, tier='141g')]
         ts = {'40g': 1.0, '141g': 0.55}
@@ -528,7 +527,7 @@ class SolverTests(unittest.TestCase):
         self.assertEqual(kinds(d3), [('run', 'small30', 'gpu-node-c/0')])
 
     def test_h200_only_big_job_fast_reserves_after_60s(self):
-        """11-21：>78G 只能去超大卡的排队作业等满 60s 即预留一张 H200，挡住新来的小作业反复抢跑。"""
+        """>78G 只能去超大卡的排队作业等满 60s 即预留一张 H200，挡住新来的小作业反复抢跑。"""
         hs = [host('gpu-node-c', 'pool:gpu-cluster')]
         sl = [gpu('gpu-node-c', 0, vram=136, tier='141g')]
         # H200/0 上已有 1 个 30G 轻作业，剩余 106G 放不下 120G 但放得下新来的 20G
@@ -540,7 +539,7 @@ class SolverTests(unittest.TestCase):
         self.assertEqual(solver.LAST_STARVE.get('gpu-node-c/0'), 'big120')
 
     def test_card_cpu_stack_cap_spreads_heavy_cpu_jobs_and_allows_light(self):
-        """11-21：vol 形态（128 物理核 / 8 卡 → 单卡叠放 CPU 上限 24 核）拦住多个 16 核高核作业叠在同一张卡上，
+        """vol 形态（128 物理核 / 8 卡 → 单卡叠放 CPU 上限 24 核）拦住多个 16 核高核作业叠在同一张卡上，
         强制散开到空卡；轻作业（cpu_lent 后 D.cpu=2）仍可照常同卡叠放。"""
         hs = [HostV('gpu-node-a', 'pool:vol', 218.0, 1880.0, False, frozenset(), frozenset({'pool:vol'}), 128.0)]
         sl = [gpu('gpu-node-a', i, vram=79.5, tier='80g') for i in range(8)]
@@ -631,7 +630,7 @@ class SharedWindowAndEvalSpreadTests(unittest.TestCase):
         self.assertEqual(len(d_full), 1)
 
     def test_shared_agent_util_60s_mean_and_ext_vram_10m_peak(self):
-        import agent as A
+        from x_sched.kernel import agent as A
         ag = A.Agent.__new__(A.Agent)
         ag.cfg = dict(
             slot_mode='shared', idle_mem_gib=64.0, share_util_pct=50.0,
@@ -701,7 +700,7 @@ class SharedWindowAndEvalSpreadTests(unittest.TestCase):
 class ElasticVramAndThreeTierPolicyTests(unittest.TestCase):
     def test_all_card_elastic_vram_grant_and_cap_stepdown(self):
         import json, os, tempfile, threading
-        import agent as A
+        from x_sched.kernel import agent as A
 
         tmp = tempfile.mkdtemp()
         ag = A.Agent.__new__(A.Agent)

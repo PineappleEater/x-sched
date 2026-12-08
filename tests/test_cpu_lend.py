@@ -1,10 +1,9 @@
-"""11-21 03:4x 用户批准“把用不上的 CPU 还回去”：GPU 作业实测用核远低于分到的核时，hub 把 CPU 记账借出（名下不变），
+"""用户批准“把用不上的 CPU 还回去”：GPU 作业实测用核远低于分到的核时，hub 把 CPU 记账借出（名下不变），
 用回来时恢复；不动显存记账；作业结束借出记录释放；借出的核能放新作业。进程内 Hub，不碰生产目录。"""
 import os
 import sys
 import unittest
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from test_calib_pin import Base, submit, run_att, round_  # noqa: E402
 
 

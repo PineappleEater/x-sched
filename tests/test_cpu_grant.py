@@ -1,4 +1,4 @@
-"""弹性核数（2026-11-18）：声明是下限，空闲核分一半，封顶 16，近期已加的扣掉。"""
+"""弹性核数：声明是下限，空闲核分一半，封顶 16，近期已加的扣掉。"""
 import os
 import sys
 import threading
@@ -6,8 +6,7 @@ import time
 import unittest
 import unittest.mock
 
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'x_sched', 'kernel'))
-import agent as A  # noqa: E402
+from x_sched.kernel import agent as A  # noqa: E402
 
 
 def mk(busy, cores, cfg=None, jobs=None):

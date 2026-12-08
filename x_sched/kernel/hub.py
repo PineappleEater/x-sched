@@ -6,21 +6,16 @@ import collections, copy, dataclasses, hashlib, hmac, json, math, os, queue, re,
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse, parse_qs, unquote
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from schema import (GPU_CPU_MIN, Req, SlotV, HostV, TaskV, RunV, Snapshot, Task, Attempt, Slot, Artifact, DB, TERMINAL,
+from .schema import (GPU_CPU_MIN, Req, SlotV, HostV, TaskV, RunV, Snapshot, Task, Attempt, Slot, Artifact, DB, TERMINAL,
                     header, task_from_header, to_doc)
-import runstats
-import solver
-import policy_limits
-from portable import PortableHub     # 11-20 可移植作业：产物登记、回 home、输入解析、解钉迁移、经 hub-host 中转（relay.py）
-from hub_array import HubArrayMixin
-from hub_metrics import HubMetricsMixin
-from hub_http import _ReusableHTTPServer, make_handler, run_hub_main, show, why
-try:
-    from x_sched.gates import halving, goodput as GP, pin_policy as PIN
-except ImportError:
-    sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'gates'))
-    import halving, goodput as GP, pin_policy as PIN
+from . import runstats
+from . import solver
+from . import policy_limits
+from .portable import PortableHub     # 11-20 可移植作业：产物登记、回 home、输入解析、解钉迁移、经 hub-host 中转（relay.py）
+from .hub_array import HubArrayMixin
+from .hub_metrics import HubMetricsMixin
+from .hub_http import _ReusableHTTPServer, make_handler, run_hub_main, show, why
+from ..gates import halving, goodput as GP, pin_policy as PIN
 
 DOOM_AFTER_S = 3600.0     # 11-20 #4：就绪满 60 分钟仍被纯配置原因挡住 → 判失败
 DOOM_STATIC = ('pool ', 'missing capability', 'Colab 只接收', 'needed artifact has no replica anywhere')
@@ -38,8 +33,9 @@ CARD_UTIL_S = 120.0       # 11-19 叠放闸门：卡 util 取近 2 分钟心跳�
 CPU_LEND_WINDOW_S, CPU_LEND_FRAC, CPU_LEND_RESTORE = 900.0, 0.25, 0.8    # 11-21 GPU 作业用不上的 CPU 借出（cfg cpu_lend 可覆盖/关闭）
 SAMPLES_KEEP_S, SAMPLES_FLUSH_S = 14 * 86400.0, 60.0    # 11-19：测量样本（吞吐/同族/卡 util）落 hub.db samples 表，最多每 60 s 写一次，保留 14 天
 PIN_UNPIN_S = 1800.0      # 11-19：--machines 钉住、未写 pin_reason、数据标签都已登记的作业，等满 30 分钟自动降为软偏好
-from agent import sign
-import cluster as _cluster_mod
+from .agent import sign
+from . import hooks
+from . import cluster as _cluster_mod
 
 ALIVE = ('starting', 'running')
 POLICY_HOST, POLICY_TWINS = _cluster_mod.policy_host_maps()
@@ -49,7 +45,6 @@ MODE_TABLE = {
     '正常': dict(share_util_pct=50.0, gpu_margin_gib=2.0, pack=0.92, stack_heavy=True, stack_probe_s=600.0, tier_over=3.0),
     '激进': dict(share_util_pct=75.0, gpu_margin_gib=1.0, pack=0.96, stack_heavy=True, stack_probe_s=180.0, tier_over=1.0),
 }
-V3_DEAD = ('FAILED', 'CANCELLED', 'SUPERSEDED')
 
 # ------------------------------------------------------------ 11-19 自动 Colab 资格（用户：“有任务在排队，按理应该自动用 colab 算力”）
 # 没声明 requires_cap=colab 的作业，满足下列全部条件时 hub 在 build_snapshot 里给它补上 colab 能力（TaskV.requires_cap 加
@@ -57,7 +52,7 @@ V3_DEAD = ('FAILED', 'CANCELLED', 'SUPERSEDED')
 # 隐私判定是保守白名单：拿不准就不去。工作区红线：Colab 绝不引用 sealed 路径、冻结 test 数据不解包、MIMIC 绝不进 Colab。
 COLAB_POOL = 'pool:drive'
 COLAB_AUTO = 'colab_auto'                 # TaskV.requires_cap 里的标记：自动资格（不享受 burn 模式的 Colab 优先，只溢出排队）
-COLAB_HELPERS = ('tools/scripts/xpool_torch.py', 'tools/scripts/job_progress.py')   # colab.py 自动随包带的公共小工具
+COLAB_HELPERS = tuple(_cluster_mod.colab_settings().get('helpers') or ())   # shared helper scripts colab.py ships with every bundle
 RC_STAGE = 76                             # colab.py：上传/准备失败的退出码
 RC_ENV = 79                               # 11-20 colab.py：VM 上按 # env=<tag> 建/恢复环境或探针失败（不是作业代码的错，也不是 76）
 COLAB_STAGE_MAX = 2                       # 同族连续 2 次准备失败 → 退避停派 Colab（含声明 colab 的作业）并告警
@@ -87,7 +82,7 @@ _CA_BLOB = re.compile(r'\.(pt|pth|ckpt|safetensors|bin|npy|npz|h5|parquet|tar|zs
 _DRIVE_SCRIPT_RE = re.compile(r'\brclone\b|gdrive[-_a-z0-9]*:|--rclone[-_]conf|rclone[^/\s]*\.conf|googleapis\.com/drive', re.I)
 # Portable env fallback expressions (${XK_STAGE_...:-/storage/...}) are not hardcoded host paths
 _ENV_FALLBACK_RE = re.compile(r'\$\{(?:XK_STAGE_[A-Za-z0-9_]+|XP_STAGE_[A-Za-z0-9_]+|XP_DATA|XP_WORK|XP_PY):-[^}]+\}')
-# 2026-12-07 (SF-20261206-2000-1528): Keep hard pin when script references host-local API credentials/secrets.
+# 2026-12-07 : Keep hard pin when script references host-local API credentials/secrets.
 _LOCAL_CRED_SCRIPT_RE = re.compile(
     r'(?:\$HOME|\$\{HOME\}|~|/home/[^/\s]+)/[^\s"\']*(?:\.secrets/|credentials?|\.env\b)'
     r'|(?:^|[\s"\'/=])\.secrets/'
@@ -191,7 +186,7 @@ def colab_static_block(t, no_privacy=False, hard_exclude=()):
 
 def colab_work_reads(t):
     """作业读的 $XP_WORK 相对路径（不含自己的产物、根目录参数）：Colab 侧要从 hub-host 随包带上的输入。"""
-    import relay as _R
+    from . import relay as _R
     hdr = t.hdr or {}
     try:
         decl = hdr.get('outputs') if hdr.get('outputs') is not None else (header(t.script or '').get('outputs') or [])
@@ -289,15 +284,15 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
         pools = {h: [v] if isinstance(v, str) else list(v) for h, v in cfg.get('pools_of_host', {}).items()}
         self.pool_of = {h: v[0] for h, v in pools.items()}            # 本机池（工作区）
         self.pools_of = pools                                          # 本机池 + 共享池（如 gpu-cluster 的 pool:gpu-node-c）
-        from schema import norm_pools
+        from .schema import norm_pools
         for t in self.tasks.values():                                  # 12-02（SF-1156-b3e1）：重启时自愈历史未带 pool: 前缀的待跑作业
             if t.pools and t.state not in TERMINAL:
                 fixed_p = norm_pools(t.pools, self.pool_of)
                 if fixed_p and fixed_p != list(t.pools):
                     t.pools = fixed_p
                     self.db.put_task(t)
-        self.v3_states, self.v3_polled, self.cool, self.host_missing_files = {}, 0.0, {}, {}
-        self.done_host, self.v3_hosts = {}, {}
+        self.cool, self.host_missing_files = {}, {}
+        self.done_host = {}
         for a in sorted(self.attempts.values(), key=lambda a: a.finished_ts or 0):
             if a.state == 'done':
                 self.done_host[a.task] = a.host
@@ -361,6 +356,8 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
             self.relay.drive_gate = self._relay_drive_gate
             self.relay.on_drive_rate_limit = self._relay_drive_rate_limit
         self.policy_path = p(cfg['policy_path']) if cfg.get('policy_path') else None
+        if self.policy_path:                       # production hub: default alert/audit sinks live next to hub.json
+            hooks.configure(state_dir=os.path.abspath(base))
         self.policy = json.load(open(self.policy_path)) if self.policy_path and os.path.exists(self.policy_path) else {}
         agent_path = p(cfg.get('agent_path', os.path.join(os.path.dirname(os.path.abspath(__file__)), 'agent.py')))
         self.agent_code = open(agent_path, 'rb').read()
@@ -434,9 +431,6 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
                 except Exception:  # noqa: BLE001 — 快照 GC 失败不影响主循环
                     traceback.print_exc()
             self.revive(now)
-            if self.cfg.get('v3_db') and now - self.v3_polled >= self.cfg.get('v3_poll_s', 30):
-                self.v3_polled = now
-                self.poll_v3()
 
     def log(self, ev, **kw):
         row = dict(ts=round(time.time(), 3), event=ev, **kw)
@@ -447,7 +441,7 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
             print(json.dumps(row, ensure_ascii=False), flush=True)
 
     def as_actor(self, actor, op, fn):
-        """写操作记在签名身份（如 admin）名下，并保留请求自报的 actor（v3 --why / XP_ACTOR），便于追溯是哪条线。"""
+        """写操作记在签名身份（如 admin）名下，并保留请求自报的 actor（--why / XP_ACTOR），便于追溯是哪条线。"""
         self.actor = actor
         try:
             self.log('request', op=op)
@@ -481,7 +475,7 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
 
     # ------------------------------------------------------------ 导入与提交
     def import_machines(self, path):
-        """v3 xpool_machines.json 的 data 标签 → Artifact + 副本（同池机器共享）。文件变了就重建（各线自助登记即时生效）。"""
+        """Machines file (`import_machines`, {machines: {host: {data: [labels]}}}) data labels -> Artifact + 副本（同池机器共享）。文件变了就重建（各线自助登记即时生效）。"""
         for label, pool in getattr(self, 'mreps', set()):
             (self.replicas.get(label) or {}).pop(pool, None)
         self.mreps = set()
@@ -1007,9 +1001,9 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
 
     def is_pure_gate_after(self, t, parents):
         """2026-11-23：识别纯逻辑门禁型 --after（如 preflight/smoke/probe -> 独立并行分片）：
-        未显式写 # dep_local=1、无跨 v3 依赖、全部父作业为门禁/探针类且子脚本不引用任何父作业名或其声明的 outputs →
+        未显式写 # dep_local=1、全部父作业为门禁/探针类且子脚本不引用任何父作业名或其声明的 outputs →
         不再把并行子作业硬锁到父作业单池，而是降级为软偏好，放开全网并行。"""
-        if not parents or any(p is None for p in parents) or t.ext_after or (t.hdr or {}).get('v3_parents'):
+        if not parents or any(p is None for p in parents):
             return False
         if (t.hdr or {}).get('dep_local_explicit') == '1':
             return False
@@ -1113,7 +1107,7 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
 
     def _resolve_migrate_targets(self, raw_vals):
         """Resolve migrate targets distinguishing host names (host:<name> or known host) from pool names (pool:<id>)."""
-        from schema import norm_pool_token
+        from .schema import norm_pool_token
         seq = raw_vals.split(',') if isinstance(raw_vals, str) else list(raw_vals or ())
         tokens = []
         for item in seq:
@@ -1355,7 +1349,7 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
         self.log('stage', artifact=aid, src=src, dst=dst, host=host)
 
     def policy_refresh(self):
-        # 2026-11-18 调度负责人：规则文件与面板（v3 gpu-access）共用，文件变了就重读，写回前也先重读，避免覆盖面板的改动。
+        # 2026-11-18 调度负责人：规则文件与面板（gpu-access）共用，文件变了就重读，写回前也先重读，避免覆盖面板的改动。
         try:
             m = os.stat(self.policy_path).st_mtime_ns if self.policy_path else None
             if m is not None and m != getattr(self, '_policy_m', None):
@@ -1805,27 +1799,24 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
         return True
 
     def alert(self, msg, where='colab'):
-        """告警进调度日志（只在生产：配置了 policy_path 时；测试不写真实日志）。后台线程执行，不阻塞 hub 轮次。"""
-        sh = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'scripts', 'log_op.sh')
-        if not self.cfg.get('policy_path') or not os.path.exists(sh):
+        """Operations-log entry via the pluggable audit hook (production only, i.e. when `policy_path` is configured;
+        tests never write real logs). Runs on a daemon thread so a slow deployment hook never blocks a hub round."""
+        if not self.cfg.get('policy_path'):
             return
-        threading.Thread(target=lambda: subprocess.run([sh, '调度xkernel', msg, where], capture_output=True, timeout=60),
-                         daemon=True).start()
+        threading.Thread(target=hooks.audit_log, args=('hub', msg), kwargs=dict(where=where), daemon=True).start()
 
     def alert_line(self, line, msg, where='hub', dedup=''):
+        """Per-line alert: audit entry plus an operator notification via the pluggable notify hook."""
         ln = str(line or 'scheduler').strip() or 'scheduler'
         self.alert(f'[{ln}] {msg}', where)
         if not self.cfg.get('policy_path'):
             return
-        outbox = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'scripts', 'alert_outbox.py')
-        if not os.path.exists(outbox):
-            return
-        cmd = [sys.executable, outbox, ln, msg]
+        meta = dict(line=ln, where=where)
         if dedup:
-            cmd += ['--dedup', dedup, '--cooldown-min', '360']
-        threading.Thread(target=lambda: subprocess.run(cmd, capture_output=True, timeout=30), daemon=True).start()
+            meta.update(dedup=dedup, cooldown_min=360)
+        threading.Thread(target=hooks.notify, args=('hub', msg), kwargs=meta, daemon=True).start()
 
-    # ------------------------------------------------------------ 11-20 逐轮淘汰（规则与判定在 tools/scripts/halving.py）
+    # ------------------------------------------------------------ 11-20 逐轮淘汰（规则与判定在 x_sched/gates/halving.py）
     def hv_report(self, a, rep, now):
         t = self.tasks.get(a.task)
         if not t or not t.hdr.get('halving') or rep is None:
@@ -2450,7 +2441,7 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
         if not t or t.state in TERMINAL:
             return
         if t.state == 'verifying_outputs' and a.state != 'done':
-            # SF-20261206-2000-6269：已进入产出核验态的任务，绝不被残留尝试的非 0/失联退出打回 pending
+            # 已进入产出核验态的任务，绝不被残留尝试的非 0/失联退出打回 pending
             self.log('STALE_ATTEMPT_IGNORED_VERIFYING', task=t.id, attempt=a.id, state=a.state, reason=a.reason)
             return
         if a.array:
@@ -2464,7 +2455,7 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
         elif a.state == 'done':
             self.finish_successful_task(t, a.host, now, started_ts=a.started_ts)
         else:
-            # 2026-12-06（SF-20261206-2000-6269）：kind=api 作业为计费外调，任何非抢占重派（含 quick fail / lost / stage_fail）
+            # 2026-12-06：kind=api 作业为计费外调，任何非抢占重派（含 quick fail / lost / stage_fail）
             # 均须计入 tries / max_retries，禁止绕过 max_retries 反复重派造成倍增扣费。
             is_api = task_kind(t) == 'api' and not a.array
             if is_api and not preempted:
@@ -2728,7 +2719,7 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
         any_drive_probed = any(('drive' in h.caps or 'no_drive' in h.caps) for h in hosts.values() if not h.paused and h.pool != COLAB_POOL)
         c_auto, c_why = set(), {}
         for t in self.tasks.values():
-            # SF-20261206-2000-6269：仅允许 pending（或阵列作业 running）进求解器；verifying_outputs 等后置态绝不重复派发
+            # 仅允许 pending（或阵列作业 running）进求解器；verifying_outputs 等后置态绝不重复派发
             if t.state != 'pending' and not (t.state == 'running' and t.items):
                 self.port_wait.pop(t.id, None)
                 continue
@@ -2742,8 +2733,7 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
                     self.log('HALVING_ELIM', task=t.id, group=t.hdr['halving_elim'].get('group'),
                              cascade_of=t.hdr['halving_elim'].get('cascade_of'), reason=cut)
                     continue
-            ext = [self.v3_states.get(p) for p in t.ext_after]
-            if any(p is not None and p.state in ('failed', 'cancelled') for p in parents) or any(x in V3_DEAD for x in ext):
+            if any(p is not None and p.state in ('failed', 'cancelled') for p in parents):
                 t.tries = t.max_retries + 1
                 self.finish_task(t, 'failed', now)
                 continue
@@ -2751,7 +2741,7 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
             if output_wait and t.hdr.get('sync_wait') != output_wait[:5]:
                 t.hdr['sync_wait'] = output_wait[:5]
                 self.log('SYNC_GATE_WAIT', task=t.id, parents=output_wait[:5])
-            if not all(p is None or p.state == 'done' for p in parents) or any(x != 'DONE' for x in ext):
+            if not all(p is None or p.state == 'done' for p in parents):
                 continue
             pend = sync_gate(parents, now)            # 11-20 07:5x：上游 done 但产出还没回 home（measuring/syncing）→ 下游不算就绪
             if pend:
@@ -2777,7 +2767,7 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
                     t.hdr['gate_dep_relaxed'] = list(t.after)
                     self.log('DEP_LOCAL_GATE_RELAXED', task=t.id, parents=list(t.after))
             if dep_local_active and not port and not gate_relaxed:          # 11-20：可移植作业的 dep_local 只是偏好（见下）
-                phosts = {self.done_host.get(p) for p in t.after} | {self.v3_hosts.get(p) for p in list(t.ext_after) + list(t.hdr.get('v3_parents') or [])}
+                phosts = {self.done_host.get(p) for p in t.after}
                 local = {(self.pools_of.get(h) or [self.pool_of.get(h, 'pool:' + h)])[0] for h in phosts if h}
                 if COLAB_POOL in local:              # 11-20：Colab 跑的父作业产物在 hub-host 的 XP_WORK
                     local.add(COLAB_RELAY_POOL)
@@ -3307,7 +3297,7 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
         s = self.slots.get(d.slot)
         if d.kind == 'run':
             t = self.tasks[d.task]
-            # SF-20261206-2000-6269：派发前硬门禁——阻断 verifying_outputs/终态误派、连续 rc=0 重复派发与 kind=api 超限重派
+            # 派发前硬门禁——阻断 verifying_outputs/终态误派、连续 rc=0 重复派发与 kind=api 超限重派
             if t.state != 'pending' and not (t.state == 'running' and t.items):
                 self.log('DISPATCH_BLOCKED_STATE', task=t.id, state=t.state, slot=s.id)
                 return
@@ -3767,24 +3757,6 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
 
     # ------------------------------------------------------------ goodput / MFU / advice 见 hub_metrics.py (HubMetricsMixin)
 
-    def poll_v3(self):
-        """导入自 v3 的任务若有仍在 v3 跑的父作业：只读查 v3 库，父作业 DONE 解锁，FAILED/CANCELLED 级联失败。"""
-        import sqlite3
-        names = sorted({p for t in self.tasks.values() if t.state not in TERMINAL for p in list(t.ext_after) + list(t.hdr.get('v3_parents') or [])})
-        if not names:
-            return
-        try:
-            con = sqlite3.connect(f"file:{os.path.expanduser(self.cfg['v3_db'])}?mode=ro", uri=True, timeout=60)
-            for i in range(0, len(names), 500):
-                part = names[i:i + 500]
-                self.v3_states.update(con.execute(f"SELECT name, state FROM jobs WHERE name IN ({','.join('?' * len(part))})", part).fetchall())
-                self.v3_hosts.update(con.execute(f"SELECT job_name, host FROM job_attempts WHERE lease_state='DONE' AND job_name IN "
-                                                 f"({','.join('?' * len(part))}) ORDER BY finished_ts", part).fetchall())
-            con.close()
-            self.dirty = True
-        except sqlite3.Error as e:
-            self.log('v3_poll_failed', error=repr(e)[:200])
-
     def host_all_off(self, host):
         """2026-11-23：判断机器在 compute_policy.json gpu_access 中是否全部卡已关停（如随时可再开机的 on-demand cloud 关机待命态）。"""
         pk = (self.cfg.get('host_aliases') or POLICY_HOST).get(host, host)
@@ -3826,7 +3798,11 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
                 self.log('revive', host=host, next_in_s=st['wait'])
 
 
-def main(argv):
+def main(argv=None):
+    """Run the hub: `python -m x_sched.kernel.hub hub.json` (argv follows sys.argv: argv[1] is the config path)."""
+    argv = sys.argv if argv is None else argv
+    if len(argv) < 2:
+        raise SystemExit('usage: python -m x_sched.kernel.hub <hub.json>')
     return run_hub_main(argv, Hub)
 
 

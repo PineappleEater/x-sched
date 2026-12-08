@@ -10,8 +10,8 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlparse
 
-import solver
-from schema import to_doc
+from . import solver
+from .schema import to_doc
 
 ALIVE = ('starting', 'running')
 
@@ -158,7 +158,7 @@ def show(hub, name):
 
 
 def why(hub, name, unpin=False):
-    import runstats
+    from . import runstats
     t = hub.view.get('tasks', {}).get(name)
     if t is None:
         return dict(task=name, error='unknown task (or archived)')

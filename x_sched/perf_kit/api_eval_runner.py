@@ -1,9 +1,9 @@
 """受试者保序滑动窗口并发 + `fcntl` 锁预算账本 + 近闸门并发渐缩与排空长尾 ETA 原语。
 
 覆盖复盘工单：
-- SF-20261129-2217-44bb：跨受试者有界窗口并发 + 带锁预算预留/结算（`LockedBudgetLedger`）+ 仅完整受试者落盘提交（防半截受试者污染与并发冲穿预算上限）。
-- SF-20261129-2346-01c2：接近预算闸门时自动渐缩并发窗口（`tapered_concurrency_limit`）+ 纳入在途请求 P95 排空长尾计算 ETA。
-- SF-20261129-2347-938f：结构化区分 `settled_usd / reserved_usd / draining` 状态与全程有效速率（`compute_api_eta`），防止把瞬时完成尖峰或排空等待误读为停滞或乐观秒完。
+- 跨受试者有界窗口并发 + 带锁预算预留/结算（`LockedBudgetLedger`）+ 仅完整受试者落盘提交（防半截受试者污染与并发冲穿预算上限）。
+- 接近预算闸门时自动渐缩并发窗口（`tapered_concurrency_limit`）+ 纳入在途请求 P95 排空长尾计算 ETA。
+- 结构化区分 `settled_usd / reserved_usd / draining` 状态与全程有效速率（`compute_api_eta`），防止把瞬时完成尖峰或排空等待误读为停滞或乐观秒完。
 """
 from __future__ import annotations
 
@@ -130,7 +130,7 @@ def tapered_concurrency_limit(
     *,
     safety_factor: float = 1.25,
 ) -> int:
-    """近预算闸门并发渐缩（SF-20261129-2346-01c2）：
+    """近预算闸门并发渐缩：
 
     当可用预算充足时放满 `max_concurrency`；接近上限时按 `available_usd / (est_unit_usd * safety_factor)`
     线性收窄窗口至 `1`，不足 1 个完整单元时返回 `0`（进入纯排空阶段）。
@@ -165,7 +165,7 @@ def compute_api_eta(
     current_window: int | None = None,
     max_window: int | None = None,
 ) -> dict[str, Any]:
-    """区分全程有效速率、预留占额与 P95 排空长尾的 API 评测进度/ETA 估算器（SF-20261129-2346-01c2, SF-20261129-2347-938f）。"""
+    """区分全程有效速率、预留占额与 P95 排空长尾的 API 评测进度/ETA 估算器。"""
     el = max(1e-6, float(elapsed_s))
     done = max(0, int(completed_units))
     rem = max(0, int(remaining_units))
@@ -235,7 +235,7 @@ def run_subject_window_eval(
     resume: bool = True,
     safety_factor: float = 1.25,
 ) -> dict[str, Any]:
-    """受试者保序滑动窗口并发 API 评测器（SF-20261129-2217-44bb）：
+    """受试者保序滑动窗口并发 API 评测器：
 
     1. 每次仅在受试者序列前缀开 `tapered_concurrency_limit` 个受试者并发，受试者内部条目经线程池受
        `max_item_concurrency` 限流；

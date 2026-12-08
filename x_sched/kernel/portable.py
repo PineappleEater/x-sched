@@ -12,10 +12,10 @@ Hub 继承 PortableHub；本模块只读写 hub 的内存状态（tasks/artifact
 from __future__ import annotations
 import json, os, re, time
 
-import relay as R
+from . import relay as R
 
 try:
-    from runstats import DETERMINISTIC_ERRS, err_kind
+    from .runstats import DETERMINISTIC_ERRS, err_kind
 except Exception:  # noqa: BLE001
     DETERMINISTIC_ERRS = ('dst_conflict', 'arg_too_long', 'src_missing')
     
@@ -138,7 +138,7 @@ class PortableHub:
         h = str(((t.hdr or {}).get('home')) or '').strip()
         if h:
             try:
-                import cluster as _cl
+                from . import cluster as _cl
                 base_alias = _cl.home_aliases()
             except ImportError:
                 base_alias = {}
@@ -167,7 +167,7 @@ class PortableHub:
             decl = (t.hdr or {}).get('outputs')
             if decl is None:                  # 11-20 前提交的作业：hdr 里没存，从脚本头重读 # outputs=
                 try:
-                    from schema import header
+                    from .schema import header
                     decl = header(t.script or '').get('outputs') or []
                 except ValueError:
                     decl = []
@@ -485,7 +485,7 @@ class PortableHub:
         return next((reps[p] for p in [s.pool] + list(self.pools_of.get(s.host, [])) if p in reps), '')
 
     def ensure_env_artifact(self, tag, reps):
-        from schema import Artifact
+        from .schema import Artifact
         aid = 'env:' + tag
         a = self.artifacts.get(aid)
         if a is None:
@@ -662,7 +662,7 @@ class PortableHub:
             self.db.put_task(t)
 
     def on_relay(self, job):
-        from schema import Artifact
+        from .schema import Artifact
         now, res = time.time(), job.get('result') or {}
         if job['kind'] == 'measure':
             for it in job['items'].values():
@@ -1231,7 +1231,7 @@ class PortableHub:
 
     # -------------------------------------------------------------- 操作入口 / 只读视图
     def op_portable(self, body, now):
-        from schema import Artifact
+        from .schema import Artifact
         if 'rollout' in body:
             r = body['rollout']
             self.port['rollout'] = 'all' if r == 'all' else [x for x in (r or []) if x]
@@ -1288,7 +1288,7 @@ class PortableHub:
     def register_work(self, entries, now):
         """批量登记 work / work-static 工件（含预计算的 sha/bytes/rels）。sealed 的（含 dataset-a 保留 7 人 test 参照）
         记 restricted + 白名单=全部计算池（不含 pool:drive），永不解包上 Drive；仅在各计算池之间中转。"""
-        from schema import Artifact
+        from .schema import Artifact
         WLC = ['pool:vol', 'pool:4v', 'pool:qian', 'pool:gpu-cluster', 'pool:gpu-node-c', self.cfg.get('colab_relay_pool', 'pool:hub')]
         ok = []
         for e in entries:
