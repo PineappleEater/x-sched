@@ -19,9 +19,20 @@ from . import solver
 from . import policy_limits
 from .portable import PortableHub     # Portable task output registration, input resolution, and relay transfers
 from .hub_array import HubArrayMixin
+from .hub_breaker import FamilyBreaker
+from .hub_drive import DriveLeaseCoordinator
 from .hub_metrics import HubMetricsMixin
 from .hub_http import _ReusableHTTPServer, make_handler, run_hub_main, show, why
 from ..gates import halving, goodput as GP, pin_policy as PIN, profiles as policy_profiles
+from ..providers import Provider, ProviderRegistry, ColabProvider, ShellProvider, build_shell_providers
+from ..providers.colab import (
+    COLAB_POOL, COLAB_AUTO, COLAB_HELPERS, RC_STAGE, RC_ENV, COLAB_STAGE_MAX,
+    COLAB_BACKOFF_S, COLAB_BACKOFF_MAX, COLAB_RELAY_POOL, COLAB_DENY_INPUTS,
+    COLAB_MAX_UPLOAD_MIB, COLAB_BIG, _CA_VLLM, _CA_VLLM_INSTALL, _CA_ENV,
+    _CA_RED, _CA_CRED_ONLY, _CA_SEG, _CA_ABS, _CA_PATH, _CA_WORK, _CA_DATA,
+    _CA_BLOB, _ENV_FALLBACK_RE, _match_red_patterns, script_unaliased_abs_paths,
+    _ca_bad_path, colab_static_block, colab_work_reads, colab_denied, script_data_mounts,
+)
 
 DOOM_AFTER_S = 3600.0     # Fail ready tasks blocked purely by static config issues after 60 min
 DOOM_STATIC = ('pool ', 'missing capability', 'Colab only', 'Colab requires', 'needed artifact has no replica anywhere')
@@ -57,42 +68,9 @@ _MODE_ALIASES = {
     'greedy': 'greedy', 'aggressive': 'greedy', '\u6fc0\u8fdb': 'greedy',
 }
 
-# ------------------------------------------------------------ Automatic Colab eligibility
-# Tasks without explicit requires_cap=colab can overflow to Colab (pool:drive) when all safety
-# and portability checks pass; eligibility is precomputed in build_snapshot outside the solver hot loop.
-COLAB_POOL = 'pool:drive'
-COLAB_AUTO = 'colab_auto'                 # Marker cap for auto-eligible tasks (overflow only, no burn-mode priority)
-COLAB_HELPERS = tuple(_cluster_mod.colab_settings().get('helpers') or ())   # shared helper scripts colab.py ships with every bundle
-RC_STAGE = 76                             # colab.py exit code for upload/staging failure
-RC_ENV = 79                               # colab.py exit code for remote VM env build/probe failure
-COLAB_STAGE_MAX = 2                       # Consecutive stage failures before alerting
-COLAB_BACKOFF_S, COLAB_BACKOFF_MAX = 600.0, 6 * 3600.0   # Exponential backoff (10m..6h) for transient Colab stage/session errors
-COLAB_RELAY_POOL = _cluster_mod.colab_relay_pool()
-# Configured reference inputs denied from Colab/Drive (extensible via cfg.colab_deny_inputs)
-COLAB_DENY_INPUTS = _cluster_mod.colab_settings()['deny_inputs']
-COLAB_MAX_UPLOAD_MIB = 100.0              # Code bundle size limit (overridable via policy colab.max_upload_mib)
-COLAB_BIG = 16 * 2**20                    # Files >=16 MiB go through Drive cache instead of code bundle
-_CA_VLLM = re.compile(r'vllm', re.I)
-_CA_VLLM_INSTALL = re.compile(r'pip3?\s+install[^\n]*vllm', re.I)
-_CA_ENV = re.compile(r'^\s*#\s*colab_env=\S+', re.M)
-# Built-in defaults block only generic secret/credential patterns; dataset-specific rules come from
-# cfg.privacy_hard_exclude and cfg.colab.red_patterns.
-_CA_RED = re.compile(r'id_ed25519|id_rsa|\.ssh/|\.secrets/|credential|rclone[^/\s]*\.conf|(?:^|[\s"\'/=])\.env(?:\.|$|[\s"\'/])', re.I)
-_CA_CRED_ONLY = re.compile(r'id_ed25519|id_rsa|\.ssh/|\.secrets/|rclone[^/\s]*\.conf|(?:^|[\s"\'/=])\.env(?:\.|$|[\s"\'/])', re.I)
 DEFAULT_HARD_EXCLUDE = ()
-# Path/label segment denylist for Colab privacy mode (holdout/test splits, private dirs, secrets)
-_CA_SEG = re.compile(r'^(tests?|test[-_.].*|.*[-_]tests?|holdout|held-?out|private|keys?|secrets?|\.env.*|.*token.*)$', re.I)
-# Host-local absolute paths absent on Colab VMs (tasks should use $XP_WORK / $XP_DATA / relative paths)
-_CA_ABS = re.compile(r'(?<![\w$}.~-])/(data|storage|home|root|mnt|nfs|opt|srv|scratch|Users|media|public|share|workspace)(/|\b)')
-_CA_PATH = re.compile(r'[\w.$/{}~-]*/[\w.$/{}~-]*')
-# Relative $XP_WORK and $XP_DATA references inside scripts
-_CA_WORK = re.compile(r'\$\{?XP_WORK\}?/([\w./-]+)')
-_CA_DATA = re.compile(r'\$\{?XP_DATA\}?/([\w.-]+)')
-_CA_BLOB = re.compile(r'\.(pt|pth|ckpt|safetensors|bin|npy|npz|h5|parquet|tar|zst|zip|gz|pkl|joblib|onnx)$', re.I)
 # Detect scripts directly invoking rclone / Google Drive remotes or configs
 _DRIVE_SCRIPT_RE = re.compile(r'\brclone\b|gdrive[-_a-z0-9]*:|--rclone[-_]conf|rclone[^/\s]*\.conf|googleapis\.com/drive', re.I)
-# Portable env fallback expressions (${XK_STAGE_...:-/storage/...}) are not hardcoded host paths
-_ENV_FALLBACK_RE = re.compile(r'\$\{(?:XK_STAGE_[A-Za-z0-9_]+|XP_STAGE_[A-Za-z0-9_]+|XP_DATA|XP_WORK|XP_PY):-[^}]+\}')
 # Keep hard pin when script references host-local API credentials/secrets.
 _LOCAL_CRED_SCRIPT_RE = re.compile(
     r'(?:\$HOME|\$\{HOME\}|~|/home/[^/\s]+)/[^\s"\']*(?:\.secrets/|credentials?|\.env\b)'
@@ -106,150 +84,16 @@ _CRED_FAIL_RE = re.compile(
 )
 
 
-def _match_red_patterns(text, patterns):
-    """Return the first configured red-list pattern match in text, or None."""
-    s = str(text or '')
-    if not s or not patterns:
-        return None
-    for pat in patterns:
-        p = str(pat or '').strip()
-        if not p:
-            continue
-        try:
-            m = re.search(p, s, re.I)
-        except re.error:
-            m = re.search(re.escape(p), s, re.I)
-        if m:
-            return m.group(0)
-    return None
-
-
 def script_local_cred_refs(script):
     """Return host-local credential/secret path snippets referenced in executable script lines."""
     body = '\n'.join(x for x in (script or '').splitlines() if not x.lstrip().startswith('#'))
     return [m.group(0).strip() for m in _LOCAL_CRED_SCRIPT_RE.finditer(body)]
 
 
-def script_unaliased_abs_paths(script, path_aliases=None):
-    """Return unaliased host/shared-FS absolute path prefixes in executable script lines."""
-    body = '\n'.join(x for x in (script or '').splitlines() if not x.lstrip().startswith('#'))
-    body = _ENV_FALLBACK_RE.sub('$XP_DATA/_env_fallback', body)
-    for phys in sorted((path_aliases or {}).keys(), key=len, reverse=True):
-        if phys:
-            body = re.sub(r'(?<![A-Za-z0-9_.\-/])' + re.escape(phys) + r'(?=$|[\s"\'/,:;)\]}])', '$XP_DATA/_aliased', body)
-    seen = []
-    for m in _CA_ABS.finditer(body):
-        tok = m.group(0)
-        if tok not in seen:
-            seen.append(tok)
-    return seen
-
-
 def script_needs_drive(script):
     """Return True if executable script lines invoke rclone or Google Drive remotes/configs."""
     body = '\n'.join(x for x in (script or '').splitlines() if not x.lstrip().startswith('#'))
     return bool(_DRIVE_SCRIPT_RE.search(body))
-
-
-def _ca_bad_path(p):
-    return next((seg for seg in str(p).replace('\\', '/').split('/') if seg and _CA_SEG.match(seg)), None)
-
-
-def colab_static_block(t, no_privacy=False, hard_exclude=(), red_patterns=()):
-    """Static per-task auto-Colab check; returns '' if eligible, else the first blocking reason.
-
-    When no_privacy=True, general data/path privacy checks are relaxed while credential/SSH-key
-    protection and hard_exclude patterns remain enforced. Aliased physical paths are allowed.
-    """
-    if not no_privacy and t.privacy_tier != 'normal':
-        return f'privacy_tier={t.privacy_tier} (only normal tasks auto-eligible for Colab)'
-    if t.items:
-        return 'TaskArray is not supported on Colab'
-    if getattr(t.req, 'gpus', 1) > 1:
-        return 'Colab only supports single-GPU jobs'
-    text = t.script or ''
-    m = (_CA_CRED_ONLY if no_privacy else _CA_RED).search(text)
-    if m:
-        return f'script matches restricted credential/key pattern {m.group(0)!r} (blocked from Colab)'
-    if not no_privacy and red_patterns:
-        hit = _match_red_patterns(text, red_patterns)
-        if hit:
-            return f'script matches configured Colab red_patterns {hit!r}'
-    if hard_exclude:
-        tl = text.lower()
-        for pat in hard_exclude:
-            if pat and pat in tl:
-                return f'script matches privacy_hard_exclude pattern {pat!r} (blocked from Colab/Drive)'
-    try:
-        h = header(text)
-    except ValueError as e:
-        return f'failed to parse script header: {e}'
-    outs = h.get('outputs') or []       # Optional; when omitted, Colab collects files modified after t0
-    for o in outs:
-        if o.startswith('/') or '..' in o.split('/') or (not no_privacy and _ca_bad_path(o)):
-            return f'invalid outputs path for Colab: {o}'
-    hdr = t.hdr or {}
-    code = [c.rstrip('/') for c in (hdr.get('code') or []) if c]
-    nf = [n.rstrip('/') for n in (hdr.get('needs_files') or []) if n]
-    if not hdr.get('code_sha') or not code:
-        return 'missing code snapshot (code_sha): code cannot be shipped to Colab'
-    for n in nf:
-        if n not in COLAB_HELPERS and not any(n == c or n.startswith(c + '/') for c in code):
-            return f'needs_files {n} is outside code snapshot (# code=): unavailable on Colab'
-    if hard_exclude:
-        for p in list(t.artifacts_in) + code + nf + outs:
-            pl = str(p or '').lower()
-            for pat in hard_exclude:
-                if pat and pat in pl:
-                    return f'path/label {p} matches privacy_hard_exclude pattern {pat!r} (blocked from Colab/Drive)'
-    if not no_privacy:
-        for p in list(t.artifacts_in) + code + nf + outs:
-            bad = _ca_bad_path(p) or (_CA_RED.search(p) and p) or (_match_red_patterns(p, red_patterns) and p)
-            if bad:
-                return f'needs/code path {p} matches privacy blocklist ({bad})'
-        for tok in _CA_PATH.findall(text):
-            if tok.startswith('#!'):
-                continue
-            bad = _ca_bad_path(tok)
-            if bad:
-                return f'script path {tok} matches restricted segment {bad!r}'
-    unaliased_abs = script_unaliased_abs_paths(text, hdr.get('path_aliases'))
-    if unaliased_abs:
-        return f'script references host absolute path {unaliased_abs[0]} (unavailable on Colab; use $XP_WORK/$XP_DATA)'
-    # Relative $XP_WORK reads are validated dynamically in colab_auto_check against relay/hub-host copies.
-    return ''
-
-
-def colab_work_reads(t):
-    """Relative $XP_WORK input paths read by the task (excluding its own outputs and helper scripts)."""
-    from . import relay as _R
-    hdr = t.hdr or {}
-    try:
-        decl = hdr.get('outputs') if hdr.get('outputs') is not None else (header(t.script or '').get('outputs') or [])
-    except ValueError:
-        decl = []
-    outs = _R.outputs_of(t.script, decl)
-    return [r for r in _R.inputs_of(t.script, outs, hdr.get('code') or [])[1] if r not in COLAB_HELPERS]
-
-
-def colab_denied(rel, extra=(), red_patterns=()):
-    """Check whether an input path matches Colab privacy rules or configured deny lists; returns reason or ''."""
-    rel = str(rel)
-    red_m = _CA_RED.search(rel)
-    bad = _ca_bad_path(rel) or (red_m and red_m.group(0)) or _match_red_patterns(rel, red_patterns)
-    if bad:
-        return f'privacy blocklist ({bad})'
-    for d in tuple(COLAB_DENY_INPUTS) + tuple(extra or ()):
-        d = d.strip('/')
-        if d and (rel == d or rel.startswith(d + '/') or d.startswith(rel.rstrip('/') + '/')):
-            return f'denied input {d} (blocked from Colab/Drive)'
-    return ''
-
-
-def script_data_mounts(text):
-    """Extract $XP_DATA/<mount> directory names referenced in executable script lines."""
-    body = '\n'.join(x for x in (text or '').splitlines() if not x.lstrip().startswith('#'))
-    return frozenset(_CA_DATA.findall(body))
 
 
 _CALIB_TOK = re.compile(r'((?:^|(?<=-))(?:p\d+r\d+|v\d+(?:\.\d+)?|r\d+)(?=-|$))|\d+', re.I)
@@ -332,7 +176,6 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
         self.hosts, self.cmds, self.wake, self.cmd_lock = {}, {}, {}, threading.Lock()
         self._acquire_locks, self._acquire_mu = {}, threading.Lock()   # Serialize external acquire/release per quota_group to prevent overbooking
         self._mirror_sem, self._mirror_inflight, self._mirror_lock, self._mirror_runner = threading.Semaphore(2), set(), threading.Lock(), None
-        self._colab_expiry_cache = (0.0, None)
         self.tele = {}                     # host -> latest telemetry payload pushed by agent
         self.staging, self.seen, self.log_rows, self.actor = {}, collections.OrderedDict(), [], None
         self.fam = {}                      # (family, tier) -> {'vram':[], 'sm':[], 'ram':[]}
@@ -343,32 +186,28 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
         self.calib, self.booked, self.ram_over = {}, {}, {}   # Per-round snapshots: task -> calibrated Req; attempt -> booked Req; attempt -> RAM ratio
         self.cpu_lend_back = {}            # attempt -> last restore timestamp (enforces cooldown before lending again)
         self.cpu_lend = {}                 # attempt -> dict(orig, lent, since, avg) for idle CPU accounting loans
-        # Family circuit breaker: hold a family when repeated identical failures hit threshold within the window
-        self.fam_fail = {}                 # (family, reason) -> [ts]
-        self.fam_auto = {}                 # family -> [auto-resume timestamps] (debounce)
-        self.hold_path = p(cfg.get('family_hold', os.path.join(os.path.dirname(p(cfg.get('db', 'xkernel.db'))), 'family_hold.json')))
-        try:
-            self.fam_hold = json.load(open(self.hold_path))
-        except (OSError, ValueError):
-            self.fam_hold = {}
-        # Auto-Colab failure memory (family -> {ts, task, attempt, reason}), persisted to disk
-        self.colab_fail_path = p(cfg.get('colab_auto_fail', os.path.join(os.path.dirname(p(cfg.get('db', 'xkernel.db'))), 'colab_auto_fail.json')))
-        try:
-            with open(self.colab_fail_path) as f:
-                self.colab_fail = json.load(f)
-        except (OSError, ValueError):
-            self.colab_fail = {}
+        db_dir = os.path.dirname(p(cfg.get('db', 'xkernel.db')))
+        # Composed subsystems: family circuit breaker, Drive write-lease coordinator, and elastic provider registry
+        _log_cb = lambda ev, **kw: self.log(ev, **kw)
+        _alert_cb = lambda msg, where='colab': self.alert(msg, where)
+        hold_path = p(cfg.get('family_hold', os.path.join(db_dir, 'family_hold.json')))
+        self.breaker = FamilyBreaker(self.cfg, hold_path, log_fn=_log_cb, alert_fn=_alert_cb, mark_dirty=self._mark_dirty)
+        self.drive = DriveLeaseCoordinator(self.cfg, log_fn=_log_cb, mark_dirty=self._mark_dirty)
+        shell_provs = build_shell_providers(self.cfg)
+        self.shell_provider = next(prov for prov in shell_provs if prov.name == 'shell')
+        colab_fail_path = p(cfg.get('colab_auto_fail', os.path.join(db_dir, 'colab_auto_fail.json')))
+        self.colab = ColabProvider(self, fail_path=colab_fail_path, shell=self.shell_provider)
+        self.providers = ProviderRegistry([self.colab, *shell_provs])
         # Successive halving state persisted to halving.json; per-task reports live in task.hdr
-        self.hv_path = p(cfg.get('halving_state', os.path.join(os.path.dirname(p(cfg.get('db', 'xkernel.db'))), 'halving.json')))
+        self.hv_path = p(cfg.get('halving_state', os.path.join(db_dir, 'halving.json')))
         try:
             with open(self.hv_path) as f:
                 self.hv = halving.Engine(json.load(f))
         except (OSError, ValueError):
             self.hv = halving.Engine()
         self.hv_ts = 0.0
-        self.colab_auto, self.colab_why, self._colab_static, self._colab_pkg = frozenset(), {}, {}, {}   # Per-round auto-Colab eligibility and caches
         self.rate_obs = {}                # attempt -> (family, tier, co-located count n, rate/s, ts)
-        self.n1_path = p(cfg.get('n1_ref', os.path.join(os.path.dirname(p(cfg.get('db', 'xkernel.db'))), 'n1_ref.json')))
+        self.n1_path = p(cfg.get('n1_ref', os.path.join(db_dir, 'n1_ref.json')))
         try:                              # Per-(family, tier) solo throughput reference {"family|tier": [rate, ts]}
             with open(self.n1_path) as f:
                 self.n1 = json.load(f)
@@ -381,10 +220,7 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
         self.load_samples(time.time())    # Reload persisted throughput, calibration, and slot-util samples
         self.q, self.dirty, self.seq = queue.Queue(), True, int(time.time() * 1000)
         self.last_loop_ts = time.time()
-        self._drive_leases = {}
         self.dispatch_hold = {}           # task -> {host, pool, slot, missing, detail, ts}: apply() hold reasons for why()
-        self._drive_backoff = {'until': 0.0, 'level': 0, 'last_hit': 0.0, 'hits': 0, 'reason': '', 'by': ''}
-        self._drive_host_backoff = {}     # host -> {until, level, last_hit, hits, reason, by} (per-host 429 egress backoff)
         self.portable_init(p)
         if hasattr(self, 'relay') and self.relay is not None:
             self.relay.drive_gate = self._relay_drive_gate
@@ -405,6 +241,25 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
                                        float(v.get('release_idle_s', 60)), None, True)
         if cfg.get('import_machines'):
             self.import_machines(p(cfg['import_machines']))
+
+    def _mark_dirty(self):
+        self.dirty = True
+
+    # Compatibility properties forwarding to composed subsystems (`breaker`, `colab`, `drive`)
+    fam_hold = property(lambda self: self.breaker.fam_hold, lambda self, v: setattr(self.breaker, 'fam_hold', v))
+    fam_fail = property(lambda self: self.breaker.fam_fail, lambda self, v: setattr(self.breaker, 'fam_fail', v))
+    fam_auto = property(lambda self: self.breaker.fam_auto, lambda self, v: setattr(self.breaker, 'fam_auto', v))
+    hold_path = property(lambda self: self.breaker.hold_path, lambda self, v: setattr(self.breaker, 'hold_path', v))
+    colab_fail = property(lambda self: self.colab.fail, lambda self, v: setattr(self.colab, 'fail', v))
+    colab_fail_path = property(lambda self: self.colab.fail_path, lambda self, v: setattr(self.colab, 'fail_path', v))
+    colab_auto = property(lambda self: self.colab.auto, lambda self, v: setattr(self.colab, 'auto', v))
+    colab_why = property(lambda self: self.colab.why, lambda self, v: setattr(self.colab, 'why', v))
+    _colab_static = property(lambda self: self.colab._static, lambda self, v: setattr(self.colab, '_static', v))
+    _colab_pkg = property(lambda self: self.colab._pkg, lambda self, v: setattr(self.colab, '_pkg', v))
+    _colab_expiry_cache = property(lambda self: self.colab._expiry_cache, lambda self, v: setattr(self.colab, '_expiry_cache', v))
+    _drive_leases = property(lambda self: self.drive.leases, lambda self, v: setattr(self.drive, 'leases', v))
+    _drive_backoff = property(lambda self: self.drive.backoff, lambda self, v: setattr(self.drive, 'backoff', v))
+    _drive_host_backoff = property(lambda self: self.drive.host_backoff, lambda self, v: setattr(self.drive, 'host_backoff', v))
 
     # ------------------------------------------------------------ Threading model
     def call(self, fn, *args):
@@ -749,19 +604,7 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
         return tuple(pats)
 
     def colab_red_patterns(self):
-        """Return configured Colab red-list patterns from hub cfg, live policy, and cluster settings."""
-        pats = []
-        for src in (
-            (self.cfg.get('colab') or {}).get('red_patterns') or (),
-            self.cfg.get('colab_red_patterns') or (),
-            ((self.policy or {}).get('colab') or {}).get('red_patterns') or (),
-            _cluster_mod.colab_settings().get('extra_red_patterns') or (),
-        ):
-            for x in src:
-                s = str(x or '').strip()
-                if s and s not in pats:
-                    pats.append(s)
-        return tuple(pats)
+        return self.colab.colab_red_patterns()
 
     def is_hard_excluded_text(self, text):
         tl = str(text or '').lower()
@@ -796,87 +639,7 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
         return False
 
     def colab_expiry_plan(self, now=None):
-        """Compute FIFO expiry-driven urgency and weight: every tranche must be exhausted `lead_days` (default 10d) before expiry."""
-        tnow = time.time() if now is None else float(now)
-        cp = (self.policy or {}).get('colab') or {}
-        lead = max(0.0, float(cp.get('exhaust_lead_days', self.cfg.get('colab_exhaust_lead_days', 10.0))))
-        cap = max(0.1, float(cp.get('max_cu_h', self.cfg.get('colab_max_cu_h', 10.61))))
-        tranches = cp.get('tranches')
-        if tranches is None:
-            cached_ts, cached_plan = getattr(self, '_colab_expiry_cache', (0.0, None))
-            if cached_plan is not None and abs(tnow - cached_ts) < 30.0:
-                return cached_plan
-            tpath = self.cfg.get('colab_tranches_path') or cp.get('tranches_file')
-            if not tpath and self.cfg.get('policy_path'):
-                pp = os.path.expanduser(str(self.cfg['policy_path']))
-                tpath = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(pp))), '_dashboard', 'colab-tranches.json')
-            if tpath:
-                try:
-                    with open(os.path.expanduser(str(tpath))) as f:
-                        tranches = (json.load(f) or {}).get('tranches') or []
-                except (OSError, ValueError):
-                    tranches = []
-            else:
-                tranches = []
-        from datetime import datetime, timezone, timedelta
-        active = []
-        for b in tranches or ():
-            try:
-                rem = float(b.get('remaining_cu') or 0.0)
-                exp_s = str(b.get('expires_at') or '')
-                if rem <= 1e-6 or not exp_s:
-                    continue
-                dt = datetime.fromisoformat(exp_s.replace('Z', '+00:00'))
-                if dt.tzinfo is None:
-                    dt = dt.replace(tzinfo=timezone(timedelta(hours=8)))
-                active.append((dt.timestamp(), rem, b))
-            except (ValueError, TypeError):
-                continue
-        active.sort(key=lambda x: x[0])
-        if not active:
-            plan = dict(lead_days=lead, max_cu_h=cap, total_remaining_cu=0.0, required_cu_h=0.0,
-                        pressure=0.0, urgency=0.0, score_mult=1.0, burn=False, open_a100=False,
-                        ignore_cu_floor=False, nearest_tranche=None, nearest_deadline=None, days_to_deadline=None)
-        else:
-            cum_cu, max_req, min_days, nearest_id, nearest_dl = 0.0, 0.0, None, None, None
-            for exp_ts, rem, b in active:
-                cum_cu += rem
-                dl_ts = exp_ts - lead * 86400.0
-                days_dl = (dl_ts - tnow) / 86400.0
-                req_h = cum_cu / max((dl_ts - tnow) / 3600.0, 1.0)
-                if req_h > max_req:
-                    max_req = req_h
-                if min_days is None or days_dl < min_days:
-                    min_days = days_dl
-                    nearest_id = b.get('id')
-                    nearest_dl = datetime.fromtimestamp(dl_ts, timezone(timedelta(hours=8))).date().isoformat()
-            pressure = max_req / cap
-            if min_days <= 0.0:
-                tf = 1.0
-            elif min_days <= 7.0:
-                tf = 0.70 + 0.30 * (1.0 - min_days / 7.0)
-            elif min_days <= 30.0:
-                tf = 0.25 + 0.45 * (1.0 - (min_days - 7.0) / 23.0)
-            else:
-                tf = max(0.05, 0.25 * (30.0 / min_days))
-            urg = round(max(min(pressure, 2.0), tf), 4)
-            if urg >= 0.85:
-                mult = 0.005
-            elif urg >= 0.35:
-                mult = round(min(0.20, 0.05 / urg), 4)
-            elif urg >= 0.12:
-                mult = round(max(0.25, 1.0 - 2.0 * urg), 4)
-            else:
-                mult = 1.0
-            plan = dict(lead_days=lead, max_cu_h=cap, total_remaining_cu=round(cum_cu, 4),
-                        required_cu_h=round(max_req, 3), pressure=round(pressure, 4), urgency=urg,
-                        score_mult=mult, burn=(urg >= 0.35), open_a100=((urg >= 0.50) or (max_req > 3.88)),
-                        ignore_cu_floor=((min_days <= 14.0) or (pressure >= 0.35)),
-                        nearest_tranche=nearest_id, nearest_deadline=nearest_dl,
-                        days_to_deadline=round(min_days, 2))
-        if cp.get('tranches') is None:
-            self._colab_expiry_cache = (tnow, plan)
-        return plan
+        return self.colab.expiry_plan(policy=self.policy, now=now)
 
     def _inject_default_env(self, t, h):
         """Auto-inject per-line locked environment (line_default_env) for GPU tasks without explicit # env=."""
@@ -1103,15 +866,7 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
         return True
 
     def _maybe_clear_orphan_hold_on_cancel(self, fam):
-        h = self.fam_hold.get(fam) if fam else None
-        if not h or h.get('reason') == 'manual':
-            return
-        if not any(x.state not in TERMINAL for x in self.tasks.values() if x.family == fam):
-            self.fam_hold.pop(fam, None)
-            for k in [k for k in self.fam_fail if k[0] == fam]:
-                self.fam_fail.pop(k)
-            self.save_hold()
-            self.log('FAMILY_HOLD_PRUNED', family=fam, reason='cancelled_no_active_tasks')
+        self.breaker.clear_orphan_on_cancel(fam, self.tasks)
 
     def op_cancel(self, name, now):
         t = self.tasks.get(name)
@@ -1163,28 +918,11 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
 
     def op_family(self, family, action, reason=None, kind=None):
         if action == 'resume':
-            gone = self.fam_hold.pop(family, None)
-            for k in [k for k in self.fam_fail if k[0] == family]:
-                self.fam_fail.pop(k)
-            self.save_hold()
-            self.dirty = True
-            self.log('FAMILY_RESUME', family=family)
-            return dict(family=family, resumed=bool(gone))
+            return self.breaker.resume(family)
         if action == 'colab-reset':          # Clear Colab auto-block/backoff for family (empty family lists records)
-            gone = self.colab_fail.pop(family, None) if family else None
-            if gone:
-                self.save_colab_fail()
-                self.dirty = True
-                self.log('COLAB_AUTO_RESET', family=family)
-            return dict(family=family, reset=bool(gone), colab_fail=self.colab_fail)
+            return self.colab.reset_family(family)
         if action == 'hold':
-            rec = dict(since=time.time(), reason=str(reason or 'manual')[:200], n=0)
-            if kind:
-                rec['kind'] = str(kind)[:32]
-            self.fam_hold[family] = rec
-            self.save_hold()
-            self.log('FAMILY_HOLD', family=family, reason=rec['reason'], **({'kind': rec['kind']} if kind else {}))
-            return dict(family=family, held=True, **({'kind': rec['kind']} if kind else {}))
+            return self.breaker.hold(family, reason=reason, kind=kind)
         return dict(holds=self.fam_hold)
 
     def _resolve_migrate_targets(self, raw_vals):
@@ -1742,163 +1480,25 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
                 s.state = 'acquirable'
                 self.db.put_slot(s)
 
+    # ------------------------------------------------------------ Family circuit breaker (hub_breaker.py)
     def family_breaker(self, t, a, now):
-        if not t or not t.family or t.family in self.fam_hold:
-            return
-        raw_reason = a.reason or ''
-        imp = raw_reason.startswith('IMPORT_ERR')
-        cmf = raw_reason.startswith('CODE_MISSING_FILE')
-        dur = (a.finished_ts or now) - a.started_ts if a.started_ts else 1e9
-        quick = (not imp and not cmf and 'HOST_OOM' not in raw_reason
-                 and 0 <= dur < float(self.cfg.get('quick_fail_s', 120)))
-        reason = raw_reason[:160] if (imp or cmf) else re.sub(r'\d+', '#', raw_reason)[:80]
-        k = (t.family, reason)
-        if imp or cmf:
-            win, need = 86400, int(self.cfg.get('import_breaker_n', 2))
-        elif quick:
-            win, need = 3600, min(int(self.cfg.get('breaker_n', 20)), int(self.cfg.get('quick_breaker_n', 3)))
-        else:
-            win, need = 3600, int(self.cfg.get('breaker_n', 20))
-        ts = [x for x in self.fam_fail.get(k, []) if now - x < win] + [now]
-        self.fam_fail[k] = ts
-        if len(ts) < need:
-            return
-        kind_kw = {'kind': 'import'} if imp else ({'kind': 'code_missing'} if cmf else ({'kind': 'quick'} if quick else {}))
-        self.fam_hold[t.family] = dict(since=now, reason=reason, n=len(ts), line=t.line, card=t.hdr.get('card', ''), example=a.id,
-                                       **kind_kw)
-        self.save_hold()
-        self.log('FAMILY_BREAKER', family=t.family, reason=reason, n=len(ts), line=t.line, card=t.hdr.get('card', ''),
-                 kind=kind_kw.get('kind', 'repeat'))
-        if cmf:
-            detail = reason.split(': ', 1)[-1]
-            missing_rel = detail.split(' | ', 1)[0].strip()
-            self.alert(f"Family {t.family} ({t.line}, card {t.hdr.get('card', '') or '?'}) failed {len(ts)} times (e.g. {a.id}): "
-                       f"code snapshot missing {missing_rel}; add # code={missing_rel} (not a storage I/O issue). "
-                       f"Family held; resume after fixing: xctl family resume {t.family}", 'all')
-        elif imp:
-            detail = reason.split(': ', 1)[-1]
-            m_mod = re.search(r"No module named ['\"]([^'\"]+)['\"]", detail)
-            mod_hint = f"module {m_mod.group(1)}" if m_mod else detail
-            self.alert(f"Family {t.family} ({t.line}, card {t.hdr.get('card', '') or '?'}) failed {len(ts)} times with import error: {detail} (e.g. {a.id}). "
-                       f"Check # code= or # env= ({mod_hint}; not a storage I/O issue). "
-                       f"Family held; resume after fixing: xctl family resume {t.family}", 'all')
-        elif quick:
-            self.alert(f"Family {t.family} ({t.line}, card {t.hdr.get('card', '') or '?'}) failed quickly {len(ts)} times (<120s, reason: {reason}, e.g. {a.id}); "
-                       f"family auto-held. Check CLI args/paths/env, then run: xctl family resume {t.family}", 'all')
+        return self.breaker.record_failure(t, a, now)
 
     def family_autoresume(self, t, a, now):
-        """Auto-resume a held family if a member succeeds (rc=0) after the hold timestamp.
-
-        Never auto-resumes import/code_missing/perf holds or manual holds, and debounces after
-        2 auto-resumes within 24h so persistent issues require explicit `xctl family resume`.
-        """
-        h = self.fam_hold.get(t.family) if t and t.family else None
-        if not h or h.get('kind') in ('import', 'code_missing', 'perf') or h.get('reason') == 'manual' or now <= h.get('since', now):
-            return
-        hist = [x for x in self.fam_auto.get(t.family, []) if now - x < 86400]
-        if len(hist) >= 2:
-            return
-        self.fam_auto[t.family] = hist + [now]
-        self.fam_hold.pop(t.family, None)
-        for k in [k for k in self.fam_fail if k[0] == t.family]:
-            self.fam_fail.pop(k)
-        self.save_hold()
-        self.dirty = True
-        self.log('FAMILY_AUTO_RESUME', family=t.family, line=t.line, task=t.id, attempt=a.id, held_reason=h.get('reason', ''), held_n=h.get('n', 0))
-        self.alert(f"Family {t.family} ({t.line}) auto-resumed after {t.id} ({a.id}) succeeded "
-                   f"(previous hold: {h.get('reason', '')[:60]}, n={h.get('n', 0)}). Auto-resume caps at 2 per 24h; otherwise run: xctl family resume", 'all')
+        return self.breaker.autoresume(t, a, now)
 
     def prune_stale_holds(self, now):
-        """Prune non-manual family holds once no active tasks remain (immediately if all cancelled, else after hold_orphan_ttl_s)."""
-        if not self.fam_hold:
-            return 0
-        ttl_s = float(self.cfg.get('hold_orphan_ttl_s', 1800.0))
-        by_fam = collections.defaultdict(list)
-        for t in self.tasks.values():
-            if t.family:
-                by_fam[t.family].append(t)
-        newer_success = {}
-        for a in getattr(self, 'attempts', {}).values():
-            t = self.tasks.get(a.task)
-            h = self.fam_hold.get(t.family) if t else None
-            if (h and a.state == 'done' and a.rc == 0
-                    and float(a.finished_ts or 0) > float(h.get('since') or now)):
-                prior = newer_success.get(t.family)
-                if prior is None or a.finished_ts > prior[1].finished_ts:
-                    newer_success[t.family] = t, a
-        for t, a in newer_success.values():
-            self.family_autoresume(t, a, now)
-        pruned = []
-        for fam, h in list(self.fam_hold.items()):
-            if (h or {}).get('reason') == 'manual':
-                continue
-            ts = by_fam.get(fam, ())
-            if any(t.state not in TERMINAL for t in ts):
-                continue
-            if ts and all(t.state == 'cancelled' for t in ts):
-                pruned.append((fam, 'all_cancelled'))
-                continue
-            last_ts = max([float((h or {}).get('since') or 0.0)] + [
-                float(getattr(t, 'finished_ts', 0) or getattr(t, 'submit_ts', 0) or 0.0) for t in ts
-            ])
-            if now - last_ts >= ttl_s:
-                pruned.append((fam, 'orphan_ttl'))
-        if pruned:
-            for fam, why in pruned:
-                self.fam_hold.pop(fam, None)
-                for k in [k for k in self.fam_fail if k[0] == fam]:
-                    self.fam_fail.pop(k)
-                self.log('FAMILY_HOLD_PRUNED', family=fam, reason=why)
-            self.save_hold()
-        return len(pruned)
+        return self.breaker.prune_stale_holds(self.tasks, getattr(self, 'attempts', {}), now)
 
+    def save_hold(self):
+        return self.breaker.save_hold()
+
+    # ------------------------------------------------------------ Colab provider adapter (providers/colab.py)
     def colab_auto_failed(self, t, a, now):
-        """Permanently disable auto-Colab for a family after a task-code failure on Colab (excluding transient stage/env errors)."""
-        if (not t or self.pool_of.get(a.host) != COLAB_POOL or 'colab' in (t.requires_cap or []) or a.rc in (RC_STAGE, RC_ENV)
-                or not (a.state == 'failed' or (a.state == 'lost' and a.reason.startswith(('lost: needs_files', 'lost: code snapshot'))))):
-            return
-        fam = t.family or t.id
-        old = self.colab_fail.get(fam) or {}
-        if old and old.get('blocked', True) and old.get('kind') == 'auto':
-            return
-        self.colab_fail[fam] = dict(ts=round(now), task=t.id, attempt=a.id, line=t.line, reason=(a.reason or '')[:200],
-                                    kind='auto', blocked=True)
-        self.save_colab_fail()
-        self.log('COLAB_AUTO_FAIL', family=fam, task=t.id, reason=(a.reason or '')[:200])
-        self.alert(f"Family {fam} ({t.line}) failed on auto-Colab ({a.id}: {(a.reason or '')[:80]}); "
-                   f"disabled auto-Colab for this family (local hosts unaffected). Reset after fixing: xctl family colab-reset {fam}")
+        return self.colab.colab_auto_failed(t, a, now)
 
     def colab_stage_result(self, t, a, now):
-        """Track transient Colab stage/env/session failures with exponential backoff (10m..6h); clears on first normal run."""
-        if not t or self.pool_of.get(a.host) != COLAB_POOL or a.state not in ('failed', 'lost', 'done'):
-            return False
-        fam = t.family or t.id
-        rec = self.colab_fail.get(fam)
-        env = a.state == 'failed' and (a.rc in (RC_ENV, 42) or (a.reason or '').startswith('IMPORT_ERR'))
-        stage = env or (a.state == 'failed' and a.rc == RC_STAGE) or (a.state == 'lost' and 'remote session unavailable' in (a.reason or ''))
-        if not stage:
-            if rec and rec.get('kind') in ('stage', 'env'):     # Remote task actually executed; clear stage/env backoff
-                self.colab_fail.pop(fam)
-                self.save_colab_fail()
-            return False
-        if rec and rec.get('kind') == 'auto':
-            return True                                    # Preserve permanent auto-Colab block
-        rec = self.colab_fail.setdefault(fam, dict(kind='stage', blocked=False, stage_n=0))
-        rec['stage_n'] = n = int(rec.get('stage_n', 0)) + 1
-        rec.update(ts=round(now), task=t.id, attempt=a.id, line=t.line, reason=(a.reason or '')[:200], kind='env' if env else 'stage')
-        rec.pop('blocked', None)
-        back = min(COLAB_BACKOFF_S * 2 ** (n - 1), COLAB_BACKOFF_MAX)
-        rec['until'] = round(now + back)
-        what = 'VM env build/probe failure' if env else 'upload/staging or session error'
-        msg = (f"Family {fam} ({t.line}) hit {n} consecutive Colab {what} (latest {a.id}: {rec['reason'][:80]}); "
-               f"backing off Colab for {back / 60:.0f} min (until {time.strftime('%H:%M', time.localtime(now + back))}), local hosts unaffected. "
-               f"Clears on first success or run: xctl family colab-reset {fam}")
-        self.log('COLAB_STAGE_BACKOFF', family=fam, line=t.line, n=n, task=t.id, reason=rec['reason'], until=rec['until'])
-        if n >= COLAB_STAGE_MAX or env:                 # Alert on env errors or repeated stage failures
-            print(json.dumps(dict(event='COLAB_STAGE_BACKOFF', family=fam, msg=msg), ensure_ascii=False), flush=True)
-            self.alert(msg)
-        self.save_colab_fail()
-        return True
+        return self.colab.colab_stage_result(t, a, now)
 
     def alert(self, msg, where='colab'):
         """Operations-log entry via the pluggable audit hook (production only, i.e. when `policy_path` is configured;
@@ -1972,114 +1572,22 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
         os.replace(tmp, self.hv_path)
 
     def colab_blocked(self, fam, auto=True, now=None):
-        """Return True if family is currently blocked from Colab (auto=True includes permanent auto-fail; auto=False checks backoff only)."""
-        rec = self.colab_fail.get(fam)
-        if not rec:
-            return False
-        if rec.get('kind') == 'auto':
-            return auto and rec.get('blocked', True)
-        if 'until' in rec:
-            return (time.time() if now is None else now) < rec['until']
-        return bool(rec.get('blocked', False))
+        return self.colab.colab_blocked(fam, auto=auto, now=now)
 
     def colab_block_text(self, fam, now=None):
-        r = self.colab_fail.get(fam) or {}
-        if r.get('kind') == 'auto':
-            return f"family {fam} failed on auto-Colab ({r.get('reason', '')[:80]}); auto-Colab disabled; reset via xctl family colab-reset {fam}"
-        left = (r.get('until') or 0) - (time.time() if now is None else now)
-        what = 'VM env build failures' if r.get('kind') == 'env' else 'upload/staging or session errors'
-        return (f"family hit {r.get('stage_n', COLAB_STAGE_MAX)} consecutive Colab {what} ({r.get('reason', '')[:60]}), "
-                + (f'backing off ({left / 60:.0f} min remaining)' if left > 0 else 'paused') + f'; reset via xctl family colab-reset {fam}')
+        return self.colab.colab_block_text(fam, now=now)
 
     def colab_work(self):
-        return os.path.expanduser(self.cfg.get('colab_work', '~/workspace'))
+        return self.colab.colab_work()
 
     def colab_pkg_mib(self, t):
-        """Estimate Colab code bundle size in MiB (excluding Drive inputs), cached per task code signature."""
-        hdr = t.hdr or {}
-        code = sorted({x.strip().strip('/') for x in hdr.get('code') or [] if x and x.strip()})
-        extra = sorted({x.strip().strip('/') for x in list(hdr.get('needs_files') or []) + self.colab_needs(t, existing=False) if x and x.strip()})
-        key = (hdr.get('code_sha') or '', tuple(code), tuple(extra))
-        if key in self._colab_pkg:
-            return self._colab_pkg[key]
-        snap, work = None, self.colab_work()
-        if hdr.get('code_sha') and os.path.exists(self.code_path(hdr['code_sha'])):
-            import tarfile
-            try:
-                with tarfile.open(self.code_path(hdr['code_sha'])) as tf:
-                    snap = sum(m.size for m in tf.getmembers() if m.isfile())
-            except (OSError, tarfile.TarError):
-                snap = None
-
-        def small(paths):
-            tot = 0
-            for rel in paths:
-                q = os.path.join(work, rel)
-                walk = os.walk(q) if os.path.isdir(q) else [(os.path.dirname(q), [], [os.path.basename(q)])] if os.path.isfile(q) else []
-                for dpath, _ds, fs in walk:
-                    if '__pycache__' in dpath:
-                        continue
-                    for f in fs:
-                        try:
-                            sz = os.path.getsize(os.path.join(dpath, f))
-                        except OSError:
-                            continue
-                        if sz < COLAB_BIG:
-                            tot += sz
-            return tot
-        if snap is not None:
-            under = lambda r: any(r == c or r.startswith(c + '/') for c in code)
-            tot = snap + (small([x for x in extra if not under(x)]) if os.path.isdir(work) else 0)
-        elif os.path.isdir(work) and (code or extra):
-            tot = small(sorted(set(code) | set(extra)))
-        else:
-            tot = None
-        self._colab_pkg[key] = None if tot is None else round(tot / 2**20, 1)
-        return self._colab_pkg[key]
+        return self.colab.colab_pkg_mib(t)
 
     def colab_needs(self, t, existing=True):
-        """Relative $XP_WORK inputs to bundle from hub-host for Colab (excluding code snapshot)."""
-        rels = list(colab_work_reads(t))
-        if self.is_portable(t):
-            for aid, kind, rr, _pid in self.work_inputs(t):
-                if kind == 'work-static':
-                    rels += [r for r in rr if r not in rels]
-        if self.no_privacy_rules():
-            rels = [r for r in dict.fromkeys(rels) if not self.is_hard_excluded_text(r) and not _CA_CRED_ONLY.search(str(r))]
-        else:
-            deny = tuple(self.cfg.get('colab_deny_inputs') or ())
-            red_pats = self.colab_red_patterns()
-            rels = [r for r in dict.fromkeys(rels) if not colab_denied(r, deny, red_patterns=red_pats)]
-        if existing:
-            w = self.colab_work()
-            rels = [r for r in rels if os.path.exists(os.path.join(w, r))]
-        return rels
+        return self.colab.colab_needs(t, existing=existing)
 
     def colab_script(self, t):
-        """Prepare script copy for Colab dispatch (inject # env=, # xk_code=, # xk_code_sha=, and rewrite aliased paths)."""
-        text, add = t.script or '', []
-        try:
-            h = header(text)
-        except ValueError:
-            h = {}
-        tag = self.env_tag(t)
-        if tag and h.get('env') != tag:
-            add.append(f'# env={tag}')
-        hdr = t.hdr or {}
-        aliases = hdr.get('path_aliases') or {}
-        for phys, aid in sorted(aliases.items(), key=lambda kv: -len(kv[0])):
-            rep = (self.replicas.get(aid) or {}).get(COLAB_POOL)
-            if phys and rep and phys in text:
-                mount = rep.partition('@')[2] or aid
-                text = re.sub(r'(?<![A-Za-z0-9_.\-/])' + re.escape(phys) + r'(?=$|[\s"\'/,:;)\]}])',
-                              lambda _, m=mount: f'$XP_DATA/{m}', text)
-        if hdr.get('code_sha') and hdr.get('code'):
-            add += [f"# xk_code={','.join(c.strip().strip('/') for c in hdr['code'] if c)}", f"# xk_code_sha={hdr['code_sha']}"]
-        if not add:
-            return text
-        lines = text.split('\n')
-        at = 1 if lines and lines[0].startswith('#!') else 0
-        return '\n'.join(lines[:at] + add + lines[at:])
+        return self.colab.colab_script(t)
 
     def env_lock_sha(self, tag):
         """Return sha256 of envs/<tag>/lock.txt (dispatched as env_sha so agents invalidate stale local env mirrors), or ''."""
@@ -2108,49 +1616,13 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
         return cache[tag][1]
 
     def colab_env_block(self, tag):
-        """Verify locked env spec under envs/<tag>/ (lock.txt, python_version, probe.py, build_env.sh, and hosts.json) for Colab."""
-        d = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'envs')
-        miss = [f for f in ('lock.txt', 'python_version', 'probe.py') if not os.path.isfile(os.path.join(d, tag, f))]
-        if miss or not os.path.isfile(os.path.join(d, 'build_env.sh')):
-            return f'env {tag} lock spec is incomplete (envs/{tag}/ missing {",".join(miss) or "build_env.sh"}); cannot build on Colab'
-        try:
-            with open(os.path.join(d, tag, 'hosts.json')) as f:
-                hj = (json.load(f) or {}).get('colab') or {}
-            if hj.get('status') == 'unsupported':
-                return f'env {tag} is marked unsupported on colab in hosts.json: {hj.get("reason", "")[:80]}'
-        except (OSError, ValueError):
-            pass
-        return ''
+        return self.colab.colab_env_block(tag)
 
     def colab_hard_block(self, t, cp, now=None):
-        """Hard eligibility checks required for all Colab tasks (both explicit and auto-eligible); returns '' if allowed."""
-        if self.is_hard_excluded_task(t):
-            return 'matches privacy_hard_exclude (blocked from Colab/Drive)'
-        fam = t.family or t.id
-        if self.colab_blocked(fam, auto=False, now=now):
-            return self.colab_block_text(fam, now)
-        for x in t.artifacts_in:            # Dataset artifacts must have a pool:drive replica; work:/env: inputs are relayed/rebuilt
-            art = self.artifacts.get(x)
-            if art is not None and art.kind not in ('work', 'work-static', 'env') and COLAB_POOL not in self.replicas.get(x, {}):
-                return f'needs label {x} has no pool:drive replica (available on: {",".join(sorted(self.replicas.get(x, {}))) or "none"})'
-        tag = self.env_tag(t)
-        if tag:
-            eb = self.colab_env_block(tag)
-            if eb:
-                return eb
-        mib, cap = self.colab_pkg_mib(t), float(cp.get('max_upload_mib', COLAB_MAX_UPLOAD_MIB))
-        if mib is not None and mib > cap:
-            return f'Colab code bundle is ~{mib:.0f} MiB > limit {cap:.0f} MiB (narrow # code= to source files; stage large files via Drive)'
-        text = t.script or ''
-        if _CA_VLLM.search(text) and not (_CA_ENV.search(text) or _CA_VLLM_INSTALL.search(text) or tag):
-            return 'task uses vLLM which is not in default Colab image; install in script or declare # env=<tag> / # colab_env=<env>'
-        return ''
+        return self.colab.colab_hard_block(t, cp, now=now)
 
     def save_colab_fail(self):
-        tmp = self.colab_fail_path + '.tmp'
-        with open(tmp, 'w') as f:
-            json.dump(self.colab_fail, f, ensure_ascii=False, indent=1)
-        os.replace(tmp, self.colab_fail_path)
+        return self.colab.save_colab_fail()
 
     def fam_has_success(self, fam):
         """Return True if the family (or coarse calibration group) has at least one prior successful sample."""
@@ -2166,101 +1638,10 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
         return False
 
     def colab_auto_check(self, t, pools, rq, cp, slot_max, extra_in=(), now=None):
-        """Check automatic Colab overflow eligibility for a ready task; returns '' if eligible, else the first blocking reason."""
-        if 'colab' in (t.requires_cap or []):
-            return 'already declares requires_cap=colab (explicit Colab mode)'
-        if cp.get('enabled') is False or cp.get('auto', True) is False:
-            return 'policy colab.enabled/auto is disabled'
-        if (cp.get('auto_lines') or {}).get(t.line, True) is False:
-            return f'auto-Colab disabled for line {t.line} (policy colab.auto_lines)'
-        if not slot_max:
-            return 'no Colab GPU slots configured'
-        if pools is not None and COLAB_POOL not in pools:
-            return f'pinned to {sorted(pools)}, excluding pool:drive'
-        fam = t.family or t.id
-        if self.colab_blocked(fam, now=now):
-            return self.colab_block_text(fam, now)
-        plan = self.colab_expiry_plan(now)
-        if cp.get('require_local_smoke') and plan.get('urgency', 0.0) < 0.50 and not self.fam_has_success(fam):
-            return f'family {fam} has no local success sample yet (colab.require_local_smoke gate)'
-        if not (rq.vram > 0 or t.exclusive):
-            return 'Colab only runs GPU tasks'
-        if rq.vram > slot_max + 1e-9:
-            return f'requested VRAM {rq.vram:g} GiB > max Colab card {slot_max:g} GiB'
-        if self.is_hard_excluded_task(t):
-            return 'matches privacy_hard_exclude (blocked from Colab/Drive)'
-        no_priv = self.no_privacy_rules()
-        hard_ex = self.privacy_hard_exclude()
-        red_pats = () if no_priv else self.colab_red_patterns()
-        for x in t.artifacts_in:
-            art = self.artifacts.get(x)
-            if art is None:
-                return f'needs label {x} is not registered'
-            if self.is_hard_excluded_artifact(x, art):
-                return f'needs label {x} matches privacy_hard_exclude (blocked from Colab/Drive)'
-            if not no_priv and art.privacy_tier != 'normal':
-                return f'needs label {x} has privacy_tier={art.privacy_tier}'
-            if COLAB_POOL not in self.replicas.get(x, {}) and art.kind not in ('work', 'work-static', 'env'):
-                return f'needs label {x} has no pool:drive replica (available on: {",".join(sorted(self.replicas.get(x, {}))) or "none"})'
-        ckey = (t.id, no_priv, hard_ex, red_pats)
-        r = self._colab_static.get(ckey)
-        if r is None:
-            r = self._colab_static[ckey] = (
-                colab_static_block(t, no_privacy=no_priv, hard_exclude=hard_ex, red_patterns=red_pats),
-                script_data_mounts(t.script),
-                tuple(colab_work_reads(t)),
-            )
-        if r[0]:
-            return r[0]
-        mounts = {(self.replicas[x][COLAB_POOL].partition('@')[2] or x) for x in t.artifacts_in if COLAB_POOL in self.replicas.get(x, {})}
-        miss = sorted(r[1] - mounts)
-        if miss:
-            return f'script reads $XP_DATA/{miss[0]}, but no needs label has a Drive replica mounted at that name'
-        deny = () if no_priv else tuple(self.cfg.get('colab_deny_inputs') or ())
-        ok_rels = []
-        for x in extra_in:
-            if x.startswith('env:'):
-                continue                                   # Rebuilt on Colab VM from envs/<tag> lock spec
-            art = self.artifacts.get(x)
-            if art is None:
-                return f'input {x} is not registered yet (measuring)'
-            if self.is_hard_excluded_artifact(x, art):
-                return f'input {x} matches privacy_hard_exclude (blocked from Colab/Drive)'
-            if not no_priv and art.privacy_tier != 'normal':
-                return f'input {x} has privacy_tier={art.privacy_tier} (restricted from Colab)'
-            if not no_priv:
-                for rel in list(art.rels or []) or [x.split(':', 2)[-1]]:
-                    d = colab_denied(rel, deny, red_patterns=red_pats)
-                    if d:
-                        return f'input {x} blocked by {d}'
-            reps = self.replicas.get(x) or {}
-            if COLAB_RELAY_POOL not in reps and not (self.stageable(x, art) and any(self.relay.reachable(p) for p in reps)):
-                return f'input {x} is not on hub-host and cannot be relayed (replicas: {",".join(sorted(reps)) or "none"})'
-            ok_rels += list(art.rels or [])
-        w = self.colab_work()
-        for rel in r[2]:
-            if not no_priv:
-                d = colab_denied(rel, deny, red_patterns=red_pats)
-                if d:
-                    return f'script reads $XP_WORK/{rel}, blocked by {d}'
-            if not (any(rel == o or rel.startswith(o.rstrip('/') + '/') for o in ok_rels) or os.path.exists(os.path.join(w, rel))):
-                return f'script reads $XP_WORK/{rel}, which is missing on hub-host and has no registered upstream/static replica'
-        return self.colab_hard_block(t, cp, now)
+        return self.colab.colab_auto_check(t, pools, rq, cp, slot_max, extra_in=extra_in, now=now)
 
     def drive_manifest(self, t):
-        """Build Colab Drive input specs ('<remote_path>:data/<mount>') from pool:drive replicas (supports path@mount)."""
-        out = []
-        for x in t.artifacts_in:
-            rep = self.replicas.get(x, {}).get(COLAB_POOL)
-            if rep:
-                path, _, mount = rep.partition('@')
-                out.append(f'{path}:data/{mount or x}')
-        return out
-
-    def save_hold(self):
-        tmp = self.hold_path + '.tmp'
-        json.dump(self.fam_hold, open(tmp, 'w'), ensure_ascii=False, indent=1)
-        os.replace(tmp, self.hold_path)
+        return self.colab.drive_manifest(t)
 
     def fam_eta(self, now):
         """Estimate per-family completion interval [eta_lo, eta_hi] from measured P50 duration, active/free slots, and upstream dependencies."""
@@ -3296,22 +2677,17 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
             self.dirty = True
 
     def solver_params(self, now=None, active_policy=None):
-        """hub.json solver section + live 3-tier mode_parameters, host_baseline, line_gates, and colab policy."""
+        """hub.json solver section + live 3-tier mode_parameters, host_baseline, line_gates, and provider policies."""
         cp = self.policy.get('colab') or {}
         p = dict(self.cfg.get('solver', {}))
-        p['colab_min_gain_s'] = float(cp.get('min_gain_s', 600))
-        p['colab_upload_s'] = float(cp.get('upload_s', 60))
-        plan = self.colab_expiry_plan(now)
-        p['colab_urgency'] = plan['urgency']
-        p['colab_score_mult'] = plan['score_mult']
-        p['colab_open_a100'] = plan['open_a100']
-        p['colab_burn'] = bool(cp.get('burn_mode', False)) or bool(plan['burn'])
-        p['colab_expiry_plan'] = plan
+        for prov in self.providers:
+            pp = prov.solver_params(self.policy, now)
+            if pp:
+                p.update(pp)
         p['no_privacy_rules'] = self.no_privacy_rules()
         if p['no_privacy_rules']:
             p['hard_exclude_artifacts'] = frozenset(aid for aid, a in self.artifacts.items() if self.is_hard_excluded_artifact(aid, a))
             p['hard_exclude_tasks'] = frozenset(tid for tid, t in self.tasks.items() if t.state not in TERMINAL and self.is_hard_excluded_task(t))
-        p['colab_relay_pool'] = self.cfg.get('colab_relay_pool', COLAB_RELAY_POOL)
         p['colab_speed'] = dict(solver.DEFAULTS['colab_speed'], **(cp.get('speed') or {}))
         pmach = self.policy.get('machines') or {}
         if pmach:
@@ -3455,22 +2831,22 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
                 transition_task(t, 'running', now=now, reason=f'dispatch:{a.id}')
                 self.db.put_task(t)
             self.db.put_attempt(a)
-            colab = s.pool == COLAB_POOL
-            nfiles = list(t.hdr.get('needs_files', []))
-            if colab:
-                nfiles += [r for r in self.colab_needs(t) if r not in nfiles]
-            self.push(s.host, dict(cmd='run', attempt=a.id, task=t.id, name=t.id, script=self.colab_script(t) if colab else t.script, array=bool(t.items),
-                                   item_proto=t.item_proto, gpu=s.index, gpus=gpu_indices, gpu_gib=push_vram, cpu=rq.cpu, cpu_calibrated=cpu_cal, line=t.line,
-                                   resumable=t.resumable, filler=t.filler, priority=t.priority, exclusive=t.exclusive,
-                                   checkpoint_files=t.hdr.get('checkpoint_files', []), needs_files=nfiles, est_s=t.est_s,
-                                   code_sha=t.hdr.get('code_sha') or '', code=t.hdr.get('code') or [],
-                                   git_commit=t.hdr.get('git_commit') or '', git_diff_sha=t.hdr.get('git_diff_sha') or '',
-                                   wait_stage=[] if self.relay.enabled else list(d.deps),
-                                   stage_paths=self.task_stage_paths(t, s.host, s.pool),
-                                   path_aliases=dict((t.hdr or {}).get('path_aliases') or {}),
-                                   # For Colab, env is built on VM from # env= in colab_script; Drive inputs come from drive_manifest
-                                   env='' if s.pool == COLAB_POOL else self.env_tag(t), env_sha='' if s.pool == COLAB_POOL else self.env_lock_sha(self.env_tag(t)), env_path='' if s.pool == COLAB_POOL else self.env_path(t, s),
-                                   drive_inputs=self.drive_manifest(t) if s.pool == COLAB_POOL else []))
+            env_t = self.env_tag(t)
+            cmd = dict(
+                cmd='run', attempt=a.id, task=t.id, name=t.id, script=t.script, array=bool(t.items),
+                item_proto=t.item_proto, gpu=s.index, gpus=gpu_indices, gpu_gib=push_vram, cpu=rq.cpu, cpu_calibrated=cpu_cal, line=t.line,
+                resumable=t.resumable, filler=t.filler, priority=t.priority, exclusive=t.exclusive,
+                checkpoint_files=t.hdr.get('checkpoint_files', []), needs_files=list(t.hdr.get('needs_files', [])), est_s=t.est_s,
+                code_sha=t.hdr.get('code_sha') or '', code=t.hdr.get('code') or [],
+                git_commit=t.hdr.get('git_commit') or '', git_diff_sha=t.hdr.get('git_diff_sha') or '',
+                wait_stage=[] if self.relay.enabled else list(d.deps),
+                stage_paths=self.task_stage_paths(t, s.host, s.pool),
+                path_aliases=dict((t.hdr or {}).get('path_aliases') or {}),
+                env=env_t, env_sha=self.env_lock_sha(env_t), env_path=self.env_path(t, s),
+                drive_inputs=[],
+            )
+            cmd = self.providers.prepare_run(t, s, cmd)
+            self.push(s.host, cmd)
             if len(sids) > 1:
                 self.log('dispatch', attempt=a.id, host=s.host, slot=s.id, slots=sids)
             else:
@@ -3494,10 +2870,12 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
             self.db.put_slot(s)
             self.log(d.kind, slot=s.id, reason=d.reason)
             live = s.host in self.hosts and now - self.hosts[s.host]['last'] < self.cfg.get('stale_s', 60)
-            vs = next((v for v in self.cfg.get('virtual_slots', []) if f"{v['host']}/{v['index']}" == s.id), None)
-            cmd = ((self.cfg.get('booking') or {}).get(s.host) or vs or {}).get(d.kind + '_cmd')
+            prov = self.providers.for_slot(s)
+            cmd = prov.command_for(s, d.kind) if isinstance(prov, ShellProvider) else self.shell_provider.command_for(s, d.kind)
             if cmd:      # External booking/cloud provider command runs on hub-host where credentials live
-                threading.Thread(target=self.run_provider, args=(cmd.format(index=s.index, host=s.host), s.id, d.kind, s.quota_group), daemon=True).start()
+                threading.Thread(target=self.run_provider, args=(cmd, s.id, d.kind, s.quota_group), daemon=True).start()
+            elif prov is not None and not isinstance(prov, (ShellProvider, ColabProvider)):
+                threading.Thread(target=self._run_provider_action, args=(prov, s, d.kind), daemon=True).start()
             elif live:
                 self.push(s.host, dict(cmd=d.kind, index=s.index))
 
@@ -3531,29 +2909,30 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
         return out
 
     def _provider_lock(self, key):
-        with self._acquire_mu:
-            lk = self._acquire_locks.get(key)
-            if lk is None:
-                lk = self._acquire_locks[key] = threading.Lock()
-            return lk
+        return self.shell_provider.lock_for(key)
 
-    def run_provider(self, cmd, sid, kind, qgroup=''):
-        # Serialize external acquire/release calls per quota_group to prevent concurrent quota races
-        lk = self._provider_lock(qgroup or sid)
-        with lk:
-            try:
-                r = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=420)
-                rc, out = r.returncode, (r.stdout or '')[-200:]
-            except subprocess.TimeoutExpired as e:      # Provider command timed out: revert slot to acquirable with cooldown
-                rc, out = -9, f'timeout after {e.timeout}s'
-            except Exception as e:  # noqa: BLE001
-                rc, out = -1, str(e)[:200]
+    def _finish_provider_result(self, sid, kind, qgroup, rc, out):
         if rc and kind == 'acquire':
             self.q.put((self.acquire_failed, (sid, rc, out), {}, threading.Event()))
         elif not rc and kind == 'release' and qgroup:
             self.q.put((self.quota_released, (qgroup,), {}, threading.Event()))
         elif rc:
             self.log('release_failed', slot=sid, rc=rc, out=out)
+
+    def _run_provider_action(self, prov, slot, kind):
+        fn = prov.acquire if kind == 'acquire' else prov.release
+        try:
+            res = fn(slot) or {}
+            rc = int(res.get('rc', 0 if res.get('ok') else -1))
+            out = str(res.get('out', ''))[-200:]
+        except Exception as e:  # noqa: BLE001
+            rc, out = -1, str(e)[:200]
+        self._finish_provider_result(slot.id, kind, slot.quota_group, rc, out)
+
+    def run_provider(self, cmd, sid, kind, qgroup=''):
+        # Serialize external acquire/release calls per quota_group via ShellProvider to prevent concurrent quota races
+        res = self.shell_provider.run_command(cmd, lock_key=qgroup or sid)
+        self._finish_provider_result(sid, kind, qgroup, res['rc'], res['out'])
 
     def quota_released(self, qgroup):
         """Clear cooldowns across a quota_group immediately after a successful slot release."""
@@ -3664,185 +3043,24 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
             traceback.print_exc()
         self.goodput_publish(now, atts)
 
-    # ------------------------------------------------------------ Global cloud-storage write lease & backoff coordinator
+    # ------------------------------------------------------------ Global cloud-storage write lease & backoff (hub_drive.py)
     def drive_write_max(self) -> int:
-        rc = self.cfg.get('relay') or {}
-        return max(1, int(self.cfg.get('drive_write_max', rc.get('drive_write_max', 2))))
+        return self.drive.drive_write_max()
 
     def _prune_drive_leases(self, now: float) -> None:
-        dead = [lid for lid, row in self._drive_leases.items() if float(row.get('expires_ts') or 0) <= now]
-        for lid in dead:
-            self._drive_leases.pop(lid, None)
-        bo = self._drive_backoff
-        if bo['last_hit'] and (now - bo['last_hit']) > 3600:
-            bo['level'] = 0
-        hbo = getattr(self, '_drive_host_backoff', None)
-        if isinstance(hbo, dict):
-            for hk in list(hbo):
-                row = hbo[hk]
-                if float(row.get('until') or 0) <= now and row.get('last_hit') and (now - float(row['last_hit'])) > 3600:
-                    hbo.pop(hk, None)
+        return self.drive.prune(now)
 
     def drive_lease_snapshot(self, now: float | None = None) -> dict:
-        now = time.time() if now is None else float(now)
-        self._prune_drive_leases(now)
-        bo = self._drive_backoff
-        rem = max(0.0, float(bo['until']) - now)
-        holders = [
-            dict(
-                id=lid,
-                holder=row['holder'],
-                line=row['line'],
-                host=row['host'],
-                what=row['what'],
-                since=round(row['since'], 1),
-                age_s=round(max(0.0, now - row['since']), 1),
-                ttl_s=round(max(0.0, row['expires_ts'] - now), 1),
-            )
-            for lid, row in sorted(self._drive_leases.items(), key=lambda kv: kv[1]['since'])
-        ]
-        hbo_view = {}
-        for hk, row in sorted((getattr(self, '_drive_host_backoff', None) or {}).items()):
-            hrem = max(0.0, float(row.get('until') or 0) - now)
-            if hrem > 0:
-                hbo_view[hk] = dict(
-                    until=round(float(row['until']), 1),
-                    remaining_s=round(hrem, 1),
-                    reason=row.get('reason') or '',
-                    by=row.get('by') or '',
-                    hits=int(row.get('hits') or 0),
-                )
-        return dict(
-            ok=True,
-            max_slots=self.drive_write_max(),
-            used=len(holders),
-            holders=holders,
-            backoff_until=round(float(bo['until']), 1) if rem > 0 else 0.0,
-            backoff_remaining_s=round(rem, 1),
-            backoff_reason=bo['reason'] if rem > 0 else '',
-            backoff_by=bo['by'] if rem > 0 else '',
-            backoff_hits=int(bo['hits']),
-            host_backoffs=hbo_view,
-        )
+        return self.drive.snapshot(now)
 
     def _relay_drive_gate(self, now: float | None = None) -> tuple[bool, int, int]:
-        now = time.time() if now is None else float(now)
-        self._prune_drive_leases(now)
-        bo_until = float(self._drive_backoff['until'])
-        return (now >= bo_until, self.drive_write_max(), len(self._drive_leases))
+        return self.drive.relay_gate(now)
 
     def _relay_drive_rate_limit(self, src: str, err: str, now: float | None = None, scope: str = 'global') -> dict:
-        now = time.time() if now is None else float(now)
-        payload = {'action': 'backoff', 'by': f'relay:{src}', 'reason': str(err or '')[:180], 'scope': scope}
-        if scope == 'host':
-            host_alias = ((self.cfg.get('pools') or {}).get(src) or {}).get('ssh') or str(src).removeprefix('pool:')
-            payload['host'] = host_alias
-        return self.op_drive_lease(payload, now)
+        return self.drive.relay_rate_limit(src, err, now=now, scope=scope)
 
     def op_drive_lease(self, data: dict, now: float) -> dict:
-        self._prune_drive_leases(now)
-        act = str((data or {}).get('action') or 'status').strip().lower()
-        bo = self._drive_backoff
-        if act == 'status':
-            return self.drive_lease_snapshot(now)
-        if act == 'backoff':
-            scope = str(data.get('scope') or 'global').strip().lower()
-            if scope == 'host':
-                host = str(data.get('host') or data.get('by') or 'unknown').strip()[:64]
-                hbo = self.__dict__.setdefault('_drive_host_backoff', {})
-                row = hbo.setdefault(host, {'until': 0.0, 'level': 0, 'last_hit': 0.0, 'hits': 0, 'reason': '', 'by': ''})
-                if row['last_hit'] and (now - row['last_hit']) > 3600:
-                    row['level'] = 0
-                row['hits'] = int(row['hits']) + 1
-                row['last_hit'] = now
-                base_s = float(data.get('wait_s') or min(3600.0, 600.0 * (2 ** min(row['level'], 4))))
-                row['level'] = min(int(row['level']) + 1, 4)
-                explicit_until = float(data.get('until_ts') or 0.0)
-                target_until = max(now + max(10.0, base_s), explicit_until)
-                row['until'] = max(float(row['until']), target_until)
-                row['reason'] = str(data.get('reason') or '429 automated queries (proxy egress)')[:200]
-                row['by'] = str(data.get('by') or data.get('holder') or host)[:80]
-                self.log('DRIVE_EGRESS_BACKOFF', host=host, by=row['by'], wait_s=round(row['until'] - now, 1), hits=row['hits'], reason=row['reason'])
-                self.dirty = True
-                return self.drive_lease_snapshot(now)
-            if bo['last_hit'] and (now - bo['last_hit']) > 3600:
-                bo['level'] = 0
-            bo['hits'] = int(bo['hits']) + 1
-            bo['last_hit'] = now
-            base_s = float(data.get('wait_s') or min(1800.0, 180.0 * (2 ** min(bo['level'], 6))))
-            bo['level'] = min(int(bo['level']) + 1, 6)
-            explicit_until = float(data.get('until_ts') or 0.0)
-            target_until = max(now + max(10.0, base_s), explicit_until)
-            bo['until'] = max(float(bo['until']), target_until)
-            bo['reason'] = str(data.get('reason') or '403 userRateLimitExceeded')[:200]
-            bo['by'] = str(data.get('by') or data.get('holder') or '-')[:80]
-            self.log('DRIVE_RATE_BACKOFF', by=bo['by'], wait_s=round(bo['until'] - now, 1), hits=bo['hits'], reason=bo['reason'])
-            self.dirty = True
-            return self.drive_lease_snapshot(now)
-        if act == 'release':
-            lid = str(data.get('lease_id') or data.get('id') or '').strip()
-            existed = self._drive_leases.pop(lid, None) is not None
-            if existed:
-                self.log('DRIVE_LEASE_RELEASED', lease_id=lid)
-                self.dirty = True
-            snap = self.drive_lease_snapshot(now)
-            snap['released'] = existed
-            return snap
-        if act == 'renew':
-            lid = str(data.get('lease_id') or data.get('id') or '').strip()
-            ttl_s = max(30.0, min(1800.0, float(data.get('ttl_s') or 300.0)))
-            row = self._drive_leases.get(lid)
-            if row is None:
-                snap = self.drive_lease_snapshot(now)
-                snap.update(ok=False, granted=False, reason='unknown_or_expired')
-                return snap
-            row['expires_ts'] = now + ttl_s
-            snap = self.drive_lease_snapshot(now)
-            snap.update(granted=True, lease_id=lid, expires_ts=round(row['expires_ts'], 1))
-            return snap
-        if act == 'acquire':
-            ttl_s = max(30.0, min(1800.0, float(data.get('ttl_s') or 300.0)))
-            lid = str(data.get('lease_id') or data.get('id') or '').strip() or f"dl-{int(now * 1000)}-{len(self._drive_leases)}"
-            if now < float(bo['until']) and not data.get('force'):
-                snap = self.drive_lease_snapshot(now)
-                snap.update(ok=False, granted=False, reason='rate_limit_backoff', wait_s=round(float(bo['until']) - now, 1))
-                return snap
-            req_host = str(data.get('host') or '').strip()[:64]
-            hrow = (getattr(self, '_drive_host_backoff', None) or {}).get(req_host) if req_host else None
-            if hrow and now < float(hrow.get('until') or 0) and not data.get('force'):
-                snap = self.drive_lease_snapshot(now)
-                snap.update(
-                    ok=False, granted=False, reason='host_egress_backoff', host=req_host,
-                    wait_s=round(float(hrow['until']) - now, 1),
-                    egress_reason=hrow.get('reason') or '',
-                    hint='egress IP hit Google 429 automated-queries; switch proxy egress or relay via another host',
-                )
-                return snap
-            if lid in self._drive_leases:
-                self._drive_leases[lid]['expires_ts'] = now + ttl_s
-                snap = self.drive_lease_snapshot(now)
-                snap.update(granted=True, lease_id=lid, expires_ts=round(self._drive_leases[lid]['expires_ts'], 1))
-                return snap
-            max_slots = self.drive_write_max()
-            if len(self._drive_leases) >= max_slots:
-                snap = self.drive_lease_snapshot(now)
-                snap.update(ok=False, granted=False, reason='slots_full', wait_s=15.0)
-                return snap
-            row = dict(
-                holder=str(data.get('holder') or 'unknown')[:80],
-                line=str(data.get('line') or 'other')[:40],
-                host=str(data.get('host') or 'unknown')[:64],
-                what=str(data.get('what') or '')[:160],
-                since=now,
-                expires_ts=now + ttl_s,
-            )
-            self._drive_leases[lid] = row
-            self.log('DRIVE_LEASE_ACQUIRED', lease_id=lid, holder=row['holder'], line=row['line'], host=row['host'], what=row['what'])
-            self.dirty = True
-            snap = self.drive_lease_snapshot(now)
-            snap.update(granted=True, lease_id=lid, expires_ts=round(row['expires_ts'], 1))
-            return snap
-        raise ValueError(f'unknown drive lease action: {act}')
+        return self.drive.op_lease(data, now)
 
     # ------------------------------------------------------------ goodput / MFU / advice in hub_metrics.py (HubMetricsMixin)
 

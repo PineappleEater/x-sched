@@ -19,7 +19,10 @@ from .solver_plugins import (
     DRIVE, COLAB_CAP, COLAB_MAX_EST_S, COLAB_STABLE_S, COLAB_AUTO, _SOFT_CAPS, _NOSTAGE,
     KINDS, HEAVY_KINDS, WHOLE_KINDS, FILL_KINDS,
     _max_fit, stage_plan, _stage_block_reason,
-    Filter, EvalCtx, STATIC_HOST_FILTERS, DYNAMIC_HOST_FILTERS, HOST_FILTERS, SLOT_FILTERS,
+    Filter, EvalCtx,
+    CORE_STATIC_HOST_FILTERS, CORE_DYNAMIC_HOST_FILTERS, CORE_PRE_SLOT_FILTERS, CORE_POST_SLOT_FILTERS,
+    SolverProviderPlugin, ColabProviderPlugin, DEFAULT_PROVIDER_PLUGINS, build_filter_pipeline,
+    STATIC_HOST_FILTERS, DYNAMIC_HOST_FILTERS, HOST_FILTERS, SLOT_FILTERS,
     legacy_score, cost_score, SCORERS, resolve_scoring,
 )
 _COARSE_RE = re.compile(r'((?:^|(?<=-))(?:p\d+r\d+|v\d+(?:\.\d+)?|r\d+)(?=-|$))|\d+', re.I)
@@ -222,15 +225,30 @@ def effective_pools(s, t):
 class _Round:
     """Mutable working state for a single solve() round (discarded on return)."""
 
-    def __init__(self, s, now, *, scoring=None, host_filters=HOST_FILTERS, slot_filters=SLOT_FILTERS):
+    def __init__(self, s, now, *, scoring=None, host_filters=None, slot_filters=None, provider_plugins=DEFAULT_PROVIDER_PLUGINS):
         self.s, self.now, self.P = s, now, {**DEFAULTS, **s.params}
         self.scoring = resolve_scoring(self.P.get('scoring', 'legacy') if scoring is None else scoring)
-        self.host_filters = HOST_FILTERS if host_filters is None else tuple(host_filters)
-        self.slot_filters = SLOT_FILTERS if slot_filters is None else tuple(slot_filters)
-        self._default_host_filters = (self.host_filters == HOST_FILTERS)
-        self._default_slot_filters = (self.slot_filters == SLOT_FILTERS)
-        self._h_checks = tuple(f.check for f in (DYNAMIC_HOST_FILTERS if self._default_host_filters else self.host_filters))
+        self.provider_plugins = tuple(provider_plugins or ())
+        if self.provider_plugins == DEFAULT_PROVIDER_PLUGINS:
+            static_hf, dynamic_hf, default_sf = STATIC_HOST_FILTERS, DYNAMIC_HOST_FILTERS, SLOT_FILTERS
+            default_hf = HOST_FILTERS
+        else:
+            static_hf, dynamic_hf, default_sf = build_filter_pipeline(self.provider_plugins)
+            default_hf = static_hf + dynamic_hf
+        self.static_host_filters = static_hf
+        self.dynamic_host_filters = dynamic_hf
+        self.host_filters = default_hf if host_filters is None else tuple(host_filters)
+        self.slot_filters = default_sf if slot_filters is None else tuple(slot_filters)
+        self._default_host_filters = (self.host_filters == default_hf)
+        self._default_slot_filters = (self.slot_filters == default_sf)
+        self._h_checks = tuple(f.check for f in (self.dynamic_host_filters if self._default_host_filters else self.host_filters))
         self._s_checks = tuple(f.check for f in self.slot_filters)
+        self._score_plugins = tuple(
+            p for p in self.provider_plugins if type(p).score_adjust is not SolverProviderPlugin.score_adjust
+        )
+        self._plugin_pools = frozenset(pool for p in self._score_plugins for pool in p.pools)
+        self._has_global_score_plugin = any(not p.pools for p in self._score_plugins)
+        self._colab_plugin = next((p for p in self.provider_plugins if isinstance(p, ColabProviderPlugin)), None)
         self._ctx = EvalCtx()
         self._static_ctx = EvalCtx()
         self._hmp = self.P.get('host_mode_params') or {}
@@ -318,12 +336,13 @@ class _Round:
         self.room = {}
         for h in s.hosts:
             self.host_room(h)
-        self.drive_hosts = {n for n, h in s.hosts.items() if h.pool in DRIVE}
-        self.colab_small_gib = sum(t.req.vram for t in s.tasks if COLAB_CAP in t.requires_cap and 0 < t.req.vram <= self.P['colab_a100_min_gib'])
-        self.colab_fam = {(r.family or r.task) for r in s.running
-                          if r.host in self.drive_hosts and now - (r.started_ts or now) < COLAB_STABLE_S}
-        self.colab_booting = any(x.state == 'booting' for x in s.slots if x.host in self.drive_hosts)
+        self.drive_hosts = set()
+        self.colab_small_gib = 0.0
+        self.colab_fam = set()
+        self.colab_booting = False
         self.leta, self.gain_blocked, self._task_quota_wait = {}, False, set()
+        for pp in self.provider_plugins:
+            pp.init_round(self)
         # Per-slot heavy stacking state: heavy count hk, latest start hlast, critical-path flag hcrit, added-this-round hadd.
         self.hk, self.hlast, self.hcrit, self.hadd = collections.Counter(), {}, set(), set()
         self.placed_cnt = collections.Counter()
@@ -385,30 +404,13 @@ class _Round:
 
     def colab_gain(self, t, pools, sl):
         """Return '' if this Colab slot meets the ETA gain threshold, otherwise an explanation."""
-        P = self.P
-        sp = max(1e-3, float((P.get('colab_speed') or {}).get(sl.tier, 1.0)))
-        ceta = (0.0 if sl.state == 'up' else sl.boot_s) + P['colab_upload_s'] + t.est_s / sp
-        leta = self.local_eta(t, pools)
-        urg = float(P.get('colab_urgency', 0.0))
-        min_gain = float(P['colab_min_gain_s']) * max(0.0, 1.0 - urg / 0.35) if urg > 0.0 else float(P['colab_min_gain_s'])
-        if leta is None or leta - ceta >= min_gain:
-            return ''
-        return (f'Colab ({sl.tier}) ETA {ceta / 60:.0f}m vs local ETA {leta / 60:.0f}m; '
-                f'below {min_gain / 60:.0f}m min gain')
+        cp = self._colab_plugin or ColabProviderPlugin()
+        return cp.slot_gain(self, t, pools, sl)
 
     def colab_block(self, t):
         """Return a block reason if `t` cannot run on Colab, else ''. Not cached in elig (depends on est_s/resumable/family)."""
-        if not (t.req.vram > 0 or t.exclusive):
-            return 'Colab only accepts GPU jobs'
-        if t.req.gpus > 1:
-            return 'Colab only supports single-GPU jobs'
-        if t.array:
-            return 'Colab does not support TaskArray jobs'
-        if t.est_s > COLAB_MAX_EST_S and not t.resumable:
-            return f'estimated {t.est_s / 3600:.1f} h > 6 h and non-resumable; blocked from Colab'
-        if (t.family or t.id) in self.colab_fam:
-            return f'family {t.family or t.id} has not run stably on Colab for {COLAB_STABLE_S:.0f}s yet; fan-out held'
-        return ''
+        cp = self._colab_plugin or ColabProviderPlugin()
+        return cp.task_block(self, t)
 
     def share(self, line):
         v = self.shares.get(line)
@@ -488,7 +490,7 @@ class _Round:
         ctx.pools = pools
         ctx.hname = h.name
         ctx.host = h
-        for f in STATIC_HOST_FILTERS:
+        for f in self.static_host_filters:
             why = f.check(self, t, ctx)
             if why is not None:
                 return why
@@ -960,15 +962,13 @@ class _Round:
                 if self.whole(t, sl):
                     self.hwhole.add(s_id)
         deps = tuple(a for a, _ in plan) if plan else ()
-        if h in self.drive_hosts:
-            self.colab_fam.add(t.family or t.id)
-            if any(self.slots[s_id].state == 'acquirable' for s_id in sids):
-                self.colab_booting = True
+        for pp in self.provider_plugins:
+            pp.on_commit(self, t, sids)
         for a, src in plan:
             if src is not None:
                 dst = self.s.hosts[h].pool
-                if h in self.drive_hosts:                 # Stage Colab work inputs to the relay pool for packaging
-                    dst = self.P.get('colab_relay_pool') or 'pool:hub'
+                for pp in self.provider_plugins:
+                    dst = pp.stage_dst_pool(self, dst)
                 self.out.append(Decision('stage', task=t.id, slot=sid0, artifact=a, src=src, dst=dst))
         if any(self.slots[s_id].state in ('acquirable', 'booting') for s_id in sids):
             # Never dispatch `run` onto an acquirable/booting slot; emit `acquire`, reserve all gang slots, and wait for `up`.
@@ -1107,15 +1107,15 @@ def _instances(t):
 LAST_STARVE = {}
 
 
-def solve(s, now: float, *, scoring=None, host_filters=HOST_FILTERS, slot_filters=SLOT_FILTERS) -> list:
+def solve(s, now: float, *, scoring=None, host_filters=None, slot_filters=None, provider_plugins=DEFAULT_PROVIDER_PLUGINS) -> list:
     """Compute one scheduling round of decisions: run, stage, acquire, release, drain, kill."""
     s = _cpu_only(s)              # Ensure kind=cpu tasks never occupy GPU slots
-    R = _Round(s, now, scoring=scoring, host_filters=host_filters, slot_filters=slot_filters)
+    R = _Round(s, now, scoring=scoring, host_filters=host_filters, slot_filters=slot_filters, provider_plugins=provider_plugins)
     out, P = R.out, R.P
     default_pipeline = R._default_host_filters and R._default_slot_filters
     default_scoring = (R.scoring is legacy_score or R.scoring is cost_score)
     has_hard_tasks = bool((s.params or {}).get('hard_exclude_tasks'))
-    has_drive = bool(R.drive_hosts)
+    dom_plugins = tuple(p for p in R.provider_plugins if type(p).dominance_key is not SolverProviderPlugin.dominance_key)
     line_ex = P.get('line_exclude_hosts') or {}
     LAST_STARVE.clear()       # Anti-starvation reservations {slot: task} for hub display only
     # Reclaimed cards (owner returned): evict pool jobs immediately (TaskArrays drain at item boundary).
@@ -1153,7 +1153,7 @@ def solve(s, now: float, *, scoring=None, host_filters=HOST_FILTERS, slot_filter
         hv_t = gpu_t and R.heavy(t)
         light_t = R._eval_proven_light(t) if gpu_t else False
         eff_sm_t = max(rq.sm, R._job_eff_sm(t.kind, rq.sm, t.family or t.id)) if gpu_t else 0.0
-        has_colab = has_drive and COLAB_CAP in t.requires_cap
+        prov_dom = tuple(pp.dominance_key(R, t) for pp in dom_plugins) if dom_plugins else ()
         key = (
             pools, t.hosts, t.requires_cap, t.artifacts_in,
             R.group_tier.get(t.fairness_group) if t.fairness_group else None,
@@ -1162,10 +1162,7 @@ def solve(s, now: float, *, scoring=None, host_filters=HOST_FILTERS, slot_filter
             hv_t, (t.family or t.id) if (hv_t and s.thru) else '',
             t.kind in WHOLE_KINDS if hv_t else False,
             (s.desc.get(t.id, 0) >= P['crit_solo']) if hv_t else False,
-            t.array if has_colab else False,
-            (t.est_s > COLAB_MAX_EST_S and not t.resumable) if has_colab else False,
-            ((t.family or t.id) in R.colab_fam) if has_colab else False,
-            (rq.vram <= P['colab_a100_min_gib']) if has_colab else False,
+            prov_dom,
         )
         v0, v1, v2, v3, v4, v5, v6, v7 = rq.vram, rq.sm, eff_sm_t, rq.cpu, rq.ram, t.exclusive, not t.resumable, (not light_t) if gpu_t else False
         vec = (v0, v1, v2, v3, v4, v5, v6, v7)
@@ -1219,13 +1216,13 @@ def solve(s, now: float, *, scoring=None, host_filters=HOST_FILTERS, slot_filter
     return out
 
 
-def explain(s, task_id: str, now: float, *, host_filters=HOST_FILTERS, slot_filters=SLOT_FILTERS) -> dict:
+def explain(s, task_id: str, now: float, *, host_filters=None, slot_filters=None, provider_plugins=DEFAULT_PROVIDER_PLUGINS) -> dict:
     """/v1/why: per-host placement block reasons and T_finish = stage + queue + run breakdown."""
     s = _cpu_only(s)
     t = next((x for x in s.tasks if x.id == task_id), None)
     if t is None:
         return dict(task=task_id, ready=False, hosts=[])
-    R = _Round(s, now, host_filters=host_filters, slot_filters=slot_filters)
+    R = _Round(s, now, host_filters=host_filters, slot_filters=slot_filters, provider_plugins=provider_plugins)
     pools, rows = effective_pools(s, t), []
     ctx = EvalCtx.for_task(R, t, pools)
     h_filters, s_filters = R.host_filters, R.slot_filters

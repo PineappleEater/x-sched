@@ -196,16 +196,12 @@ class EvalCtx:
         self.fill = gpu and not hv and task.kind in FILL_KINDS
         self.eval_proven_light = rnd._eval_proven_light(task) if gpu else False
         self.lock = rnd.group_tier.get(task.fairness_group) if task.fairness_group else None
-        self.burn = bool(P.get('colab_burn'))
-        self.colab_mult = float(P.get('colab_score_mult', 1.0))
-        self.colab_urg = float(P.get('colab_urgency', 0.0))
-        self.a100_gate = (
-            not P.get('colab_open_a100')
-            and self.colab_urg < 0.5
-            and rq.vram <= P['colab_a100_min_gib']
-            and 'a100' not in task.requires_cap
-            and rnd.colab_small_gib < P['colab_a100_open_gib']
-        )
+        self.burn = False
+        self.colab_mult = 1.0
+        self.colab_urg = 0.0
+        self.a100_gate = False
+        for pp in rnd.provider_plugins:
+            pp.init_task(rnd, task, self)
         self.eligible_hosts = eligible_hosts
         self._big_card_ready = False
         self._host_score_ready = False
@@ -461,24 +457,20 @@ class CandidateSlotsFilter(Filter):
         return None
 
 
-STATIC_HOST_FILTERS: tuple[Filter, ...] = (
+CORE_STATIC_HOST_FILTERS: tuple[Filter, ...] = (
     HostPausedFilter('host_paused'),
     LineExcludeFilter('line_exclude_hosts'),
     TargetHostsFilter('target_hosts'),
     AllowedPoolsFilter('allowed_pools'),
     HostCapsFilter('host_caps'),
-    ColabCapFilter('colab_cap'),
 )
 
-DYNAMIC_HOST_FILTERS: tuple[Filter, ...] = (
+CORE_DYNAMIC_HOST_FILTERS: tuple[Filter, ...] = (
     ArtifactStageFilter('artifact_stage'),
     HostCpuRamFilter('host_cpu_ram'),
     CpuGpuReserveFilter('cpu_gpu_reserve'),
-    ColabTaskGuardFilter('colab_task_guard'),
     CandidateSlotsFilter('has_candidate_slots'),
 )
-
-HOST_FILTERS: tuple[Filter, ...] = STATIC_HOST_FILTERS + DYNAMIC_HOST_FILTERS
 
 
 # ---------------------------------------------------------------- Slot-level filters
@@ -598,13 +590,19 @@ class SlotAcquireQuotaFilter(Filter):
 
     def check(self, rnd, task, ctx: EvalCtx) -> str | None:
         sl = ctx.slot
-        if sl.state == 'acquirable':
-            if not rnd.slot_usable(sl):
-                if sl.quota_group:
-                    rnd._task_quota_wait.add(sl.quota_group)
-                return f'state {sl.state} (quota full)'
-            if ctx.colab and rnd.colab_booting:
-                return 'another Colab VM is already booting'
+        if sl.state == 'acquirable' and not rnd.slot_usable(sl):
+            if sl.quota_group:
+                rnd._task_quota_wait.add(sl.quota_group)
+            return f'state {sl.state} (quota full)'
+        return None
+
+
+class ColabBootLimitFilter(Filter):
+    __slots__ = ()
+
+    def check(self, rnd, task, ctx: EvalCtx) -> str | None:
+        if ctx.colab and ctx.slot.state == 'acquirable' and rnd.colab_booting:
+            return 'another Colab VM is already booting'
         return None
 
 
@@ -620,20 +618,184 @@ class ColabGainFilter(Filter):
         return None
 
 
-SLOT_FILTERS: tuple[Filter, ...] = (
+CORE_PRE_SLOT_FILTERS: tuple[Filter, ...] = (
     SlotReservedFilter('slot_reserved'),
     SlotOnlineFilter('slot_online'),
     ResumableOnlyFilter('resumable_only'),
     TierLockFilter('tier_lock'),
-    ColabA100GateFilter('colab_a100_gate'),
+)
+
+CORE_POST_SLOT_FILTERS: tuple[Filter, ...] = (
     SlotCardVramFilter('slot_card_vram'),
     SlotCapacityFilter('slot_capacity', queueable=True),
     CardCpuCapFilter('card_cpu_cap', queueable=True),
     SlotSmBlockFilter('slot_sm_block', queueable=True),
     StackGateFilter('stack_gate', queueable=True),
     SlotAcquireQuotaFilter('slot_acquire_quota'),
-    ColabGainFilter('colab_gain'),
 )
+
+
+# ---------------------------------------------------------------- Provider plugins (host/slot gates & score hooks)
+class SolverProviderPlugin:
+    """Pluggable provider gate and scoring extension for the solver pipeline."""
+
+    name: str = ''
+    pools: frozenset[str] = frozenset()
+    static_host_filters: tuple[Filter, ...] = ()
+    dynamic_host_filters: tuple[Filter, ...] = ()
+    pre_slot_filters: tuple[Filter, ...] = ()
+    slot_filters: tuple[Filter, ...] = ()
+
+    def init_round(self, rnd) -> None:
+        pass
+
+    def init_task(self, rnd, task, ctx: EvalCtx) -> None:
+        pass
+
+    def on_commit(self, rnd, task, sids: tuple[str, ...]) -> None:
+        pass
+
+    def score_adjust(self, rnd, task, ctx: EvalCtx, score: float) -> float:
+        return score
+
+    def dominance_key(self, rnd, task) -> tuple:
+        return ()
+
+    def stage_dst_pool(self, rnd, host_pool: str) -> str:
+        return host_pool
+
+
+class ColabProviderPlugin(SolverProviderPlugin):
+    """Colab-specific host/slot gates, overflow ETA gain, boot guard, and expiry scoring."""
+
+    name: str = 'colab'
+    pools: frozenset[str] = DRIVE
+    static_host_filters: tuple[Filter, ...] = (
+        ColabCapFilter('colab_cap'),
+    )
+    dynamic_host_filters: tuple[Filter, ...] = (
+        ColabTaskGuardFilter('colab_task_guard'),
+    )
+    pre_slot_filters: tuple[Filter, ...] = (
+        ColabA100GateFilter('colab_a100_gate'),
+    )
+    slot_filters: tuple[Filter, ...] = (
+        ColabBootLimitFilter('colab_boot_limit'),
+        ColabGainFilter('colab_gain'),
+    )
+
+    def init_round(self, rnd) -> None:
+        s, now = rnd.s, rnd.now
+        rnd.drive_hosts = {n for n, h in s.hosts.items() if h.pool in self.pools}
+        rnd.colab_small_gib = sum(
+            t.req.vram for t in s.tasks
+            if COLAB_CAP in t.requires_cap and 0 < t.req.vram <= rnd.P['colab_a100_min_gib']
+        )
+        rnd.colab_fam = {
+            (r.family or r.task) for r in s.running
+            if r.host in rnd.drive_hosts and now - (r.started_ts or now) < COLAB_STABLE_S
+        }
+        rnd.colab_booting = any(x.state == 'booting' for x in s.slots if x.host in rnd.drive_hosts)
+
+    def init_task(self, rnd, task, ctx: EvalCtx) -> None:
+        P, rq = rnd.P, task.req
+        ctx.burn = bool(P.get('colab_burn'))
+        ctx.colab_mult = float(P.get('colab_score_mult', 1.0))
+        ctx.colab_urg = float(P.get('colab_urgency', 0.0))
+        ctx.a100_gate = (
+            not P.get('colab_open_a100')
+            and ctx.colab_urg < 0.5
+            and rq.vram <= P['colab_a100_min_gib']
+            and 'a100' not in task.requires_cap
+            and rnd.colab_small_gib < P['colab_a100_open_gib']
+        )
+
+    def task_block(self, rnd, task) -> str:
+        """Return a block reason if `task` cannot run on Colab, else ''."""
+        if not (task.req.vram > 0 or task.exclusive):
+            return 'Colab only accepts GPU jobs'
+        if task.req.gpus > 1:
+            return 'Colab only supports single-GPU jobs'
+        if task.array:
+            return 'Colab does not support TaskArray jobs'
+        if task.est_s > COLAB_MAX_EST_S and not task.resumable:
+            return f'estimated {task.est_s / 3600:.1f} h > 6 h and non-resumable; blocked from Colab'
+        if (task.family or task.id) in rnd.colab_fam:
+            return f'family {task.family or task.id} has not run stably on Colab for {COLAB_STABLE_S:.0f}s yet; fan-out held'
+        return ''
+
+    def slot_gain(self, rnd, task, pools, sl) -> str:
+        """Return '' if this Colab slot meets the ETA gain threshold, otherwise an explanation."""
+        P = rnd.P
+        sp = max(1e-3, float((P.get('colab_speed') or {}).get(sl.tier, 1.0)))
+        ceta = (0.0 if sl.state == 'up' else sl.boot_s) + P['colab_upload_s'] + task.est_s / sp
+        leta = rnd.local_eta(task, pools)
+        urg = float(P.get('colab_urgency', 0.0))
+        min_gain = float(P['colab_min_gain_s']) * max(0.0, 1.0 - urg / 0.35) if urg > 0.0 else float(P['colab_min_gain_s'])
+        if leta is None or leta - ceta >= min_gain:
+            return ''
+        return (f'Colab ({sl.tier}) ETA {ceta / 60:.0f}m vs local ETA {leta / 60:.0f}m; '
+                f'below {min_gain / 60:.0f}m min gain')
+
+    def on_commit(self, rnd, task, sids: tuple[str, ...]) -> None:
+        if not sids:
+            return
+        h = rnd.slots[sids[0]].host
+        if h in rnd.drive_hosts:
+            rnd.colab_fam.add(task.family or task.id)
+            if any(rnd.slots[s_id].state == 'acquirable' for s_id in sids):
+                rnd.colab_booting = True
+
+    def score_adjust(self, rnd, task, ctx: EvalCtx, score: float) -> float:
+        if not ctx.colab:
+            return score
+        if ctx.colab_mult < 1.0:
+            return score * ctx.colab_mult
+        if ctx.burn and COLAB_AUTO not in task.requires_cap:
+            return score * 0.01
+        return score
+
+    def dominance_key(self, rnd, task) -> tuple:
+        if not (rnd.drive_hosts and COLAB_CAP in task.requires_cap):
+            return ()
+        return (
+            task.array,
+            task.est_s > COLAB_MAX_EST_S and not task.resumable,
+            (task.family or task.id) in rnd.colab_fam,
+            task.req.vram <= rnd.P['colab_a100_min_gib'],
+        )
+
+    def stage_dst_pool(self, rnd, host_pool: str) -> str:
+        if host_pool in self.pools:
+            return rnd.P.get('colab_relay_pool') or 'pool:hub'
+        return host_pool
+
+
+DEFAULT_PROVIDER_PLUGINS: tuple[SolverProviderPlugin, ...] = (ColabProviderPlugin(),)
+
+
+def build_filter_pipeline(
+    provider_plugins: tuple[SolverProviderPlugin, ...] | list[SolverProviderPlugin] = DEFAULT_PROVIDER_PLUGINS,
+) -> tuple[tuple[Filter, ...], tuple[Filter, ...], tuple[Filter, ...]]:
+    """Assemble (static_host_filters, dynamic_host_filters, slot_filters) from core filters + provider plugins."""
+    plugins = tuple(provider_plugins or ())
+    static_hf = CORE_STATIC_HOST_FILTERS + tuple(f for p in plugins for f in p.static_host_filters)
+    dynamic_hf = (
+        CORE_DYNAMIC_HOST_FILTERS[:-1]
+        + tuple(f for p in plugins for f in p.dynamic_host_filters)
+        + (CORE_DYNAMIC_HOST_FILTERS[-1],)
+    )
+    slot_f = (
+        CORE_PRE_SLOT_FILTERS
+        + tuple(f for p in plugins for f in p.pre_slot_filters)
+        + CORE_POST_SLOT_FILTERS
+        + tuple(f for p in plugins for f in p.slot_filters)
+    )
+    return static_hf, dynamic_hf, slot_f
+
+
+STATIC_HOST_FILTERS, DYNAMIC_HOST_FILTERS, SLOT_FILTERS = build_filter_pipeline(DEFAULT_PROVIDER_PLUGINS)
+HOST_FILTERS: tuple[Filter, ...] = STATIC_HOST_FILTERS + DYNAMIC_HOST_FILTERS
 
 
 # ---------------------------------------------------------------- Soft scoring (swappable via `scoring` param)
@@ -696,11 +858,10 @@ def legacy_score(rnd, task, ctx: EvalCtx) -> tuple[float, tuple]:
         ctx.ensure_big_card(rnd, task)
         if ctx.has_empty_small or hname in ctx.ov_hosts:
             score *= P['big_card_penalty']    # Best-fit protection for large cards when smaller cards fit or oversized jobs wait
-    if colab:
-        if ctx.colab_mult < 1.0:
-            score *= ctx.colab_mult
-        elif ctx.burn and COLAB_AUTO not in task.requires_cap:
-            score *= 0.01
+    if rnd._score_plugins and (ctx.host.pool in rnd._plugin_pools or rnd._has_global_score_plugin):
+        for pp in rnd._score_plugins:
+            if not pp.pools or ctx.host.pool in pp.pools:
+                score = pp.score_adjust(rnd, task, ctx, score)
     if task.avoid_slots and sid in task.avoid_slots:
         score *= 100.0
     tie = (u[2], round(load, 4) if gpu else 0.0, u[0] - sl.vram, sid)
@@ -790,11 +951,10 @@ def cost_score(rnd, task, ctx: EvalCtx) -> tuple[float, tuple]:
             policy_cost_s += ctx.hover_baseline_s
 
     total_s = finish_time_s + opportunity_cost_s + policy_cost_s
-    if colab:
-        if ctx.colab_mult < 1.0:
-            total_s *= ctx.colab_mult
-        elif ctx.burn and COLAB_AUTO not in task.requires_cap:
-            total_s *= 0.01
+    if rnd._score_plugins and (ctx.host.pool in rnd._plugin_pools or rnd._has_global_score_plugin):
+        for pp in rnd._score_plugins:
+            if not pp.pools or ctx.host.pool in pp.pools:
+                total_s = pp.score_adjust(rnd, task, ctx, total_s)
     if task.avoid_slots and sid in task.avoid_slots:
         total_s += P['avoid_slot_s']
     tie = (u[2], round(load, 4) if gpu else 0.0, u[0] - sl.vram, sid)
