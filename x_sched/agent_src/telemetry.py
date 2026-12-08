@@ -179,6 +179,8 @@ class TelemetryMixin:
             if self.cfg.get('device_pids_foreign'):
                 # Inside containers with host PIDs, process ownership cannot be matched directly;
                 # treat compute PIDs first seen before our earliest job on that GPU as external (ext_known) as a lower bound.
+                for g in r.values():
+                    g['pids_foreign'] = True
                 apps = subprocess.run([exe, '--query-compute-apps=gpu_uuid,pid,used_memory', '--format=csv,noheader,nounits'],
                                       capture_output=True, text=True, timeout=10)
                 if apps.returncode == 0:
@@ -213,8 +215,13 @@ class TelemetryMixin:
                 own = {j['pid'] for j in self.jobs.values()}
                 for g in r.values():
                     g['ext'], g['own'], g['own_procs'], g['card_own_procs'] = 0.0, {}, {}, 0
+                has_proc = os.path.isdir('/proc/1')
+                parsed_apps, n_local = [], 0
                 for line in apps.stdout.splitlines():
-                    gu, pid, mib = [x.strip() for x in line.split(',')][:3]
+                    f = [x.strip() for x in line.split(',')]
+                    if len(f) < 3:
+                        continue
+                    gu, pid, mib = f[:3]
                     g = r.get(uuids.get(gu))
                     if g is None or not pid.isdigit():
                         continue
@@ -222,12 +229,42 @@ class TelemetryMixin:
                         pg = job_group(int(pid), own)
                     except OSError:
                         pg = None
-                    if pg in own:
-                        g['own'][pg] = g['own'].get(pg, 0.0) + float(mib) / 1024
-                        g['own_procs'][pg] = g['own_procs'].get(pg, 0) + 1
-                        g['card_own_procs'] += 1
-                    else:
-                        g['ext'] += float(mib) / 1024
+                    if pg in own or (has_proc and os.path.exists(f'/proc/{pid}')):
+                        n_local += 1
+                    parsed_apps.append((gu, uuids.get(gu), pid, mib, pg))
+                has_gpu_job = any(bool(_job_gpu_list(j)) for j in self.jobs.values())
+                if has_proc and parsed_apps and n_local == 0 and has_gpu_job:
+                    now, seen, live = time.time(), self._pid_seen(), set()
+                    first = {}
+                    with self.lock:
+                        for j in self.jobs.values():
+                            for gi in _job_gpu_list(j):
+                                first[gi] = min(first.get(gi, now), j.get('t0') or now)
+                    for g in r.values():
+                        g['pids_foreign'] = True
+                        g['ext'] = None
+                        g.pop('own', None)
+                        g.pop('own_procs', None)
+                        g['ext_known'] = 0.0
+                        g['card_own_procs'] = 0
+                    for gu, i, pid, mib, _ in parsed_apps:
+                        key = gu + ':' + pid
+                        live.add(key)
+                        t = seen.setdefault(key, now)
+                        if t < first.get(i, now) - 5:
+                            r[i]['ext_known'] += float(mib) / 1024 if mib.replace('.', '').isdigit() else 0.0
+                        elif i in first:
+                            r[i]['card_own_procs'] += 1
+                    self._pid_seen_save({k: v for k, v in seen.items() if k in live})
+                else:
+                    for _, i, _, mib, pg in parsed_apps:
+                        g = r[i]
+                        if pg in own:
+                            g['own'][pg] = g['own'].get(pg, 0.0) + float(mib) / 1024
+                            g['own_procs'][pg] = g['own_procs'].get(pg, 0) + 1
+                            g['card_own_procs'] += 1
+                        else:
+                            g['ext'] += float(mib) / 1024
             return r
         except (OSError, ValueError, KeyError, subprocess.TimeoutExpired):
             return None
@@ -479,16 +516,35 @@ class TelemetryMixin:
             if not g:
                 continue
             peak = (_read_json(self.path('peaks', j['name'] + '.peak.json'), {}) or {}).get('gib')
+            pids_foreign = bool(self.cfg.get('device_pids_foreign') or g.get('pids_foreign'))
+            if pids_foreign:
+                r['pids_foreign'] = True
             own = (g.get('own') or {}).get(j['pid'])
             known_ext = g['ext'] if g.get('ext') is not None else (g.get('ext_known') or 0.0)   # container mode: subtract only confirmed external VRAM
-            alone = all(len(on_card.get(gi, [])) == 1 for gi in j_gids) and (g.get('ext') is None or g['ext'] < 0.5)
-            cur = own if own is not None else (max(0.0, g['used'] - known_ext) if alone else None)
-            if cur is None:
-                # In container mode with co-located jobs, per-process VRAM from nvidia-smi is unavailable;
-                # fall back to PyTorch memory_reserved snapshots in XP_MEMORY_DIR plus 0.5 GiB CUDA context overhead per process.
-                cur, mpeak = self.torch_mem(j['name'], now)
-                if mpeak is not None:
-                    peak = max(peak or 0.0, mpeak)
+            ext_unknown_shared = (not pids_foreign) and g.get('ext') is None and self.cfg.get('slot_mode') == 'shared'
+            alone = all(len(on_card.get(gi, [])) == 1 for gi in j_gids) and known_ext < 0.5 and not ext_unknown_shared
+            t_cur, t_peak = (None, None)
+            if own is None:
+                # Prefer per-process PyTorch memory snapshots from XP_MEMORY_DIR so shared-card external tenants never pollute VRAM.
+                t_cur, t_peak = self.torch_mem(j['name'], now)
+                if t_peak is not None:
+                    peak = max(peak or 0.0, t_peak)
+                if pids_foreign and t_cur is not None and alone and (g['used'] - known_ext - t_cur) >= 2.0:
+                    alone = False
+            if own is not None:
+                cur = own
+            elif t_cur is not None:
+                cur = t_cur
+            elif (not pids_foreign) and ('own' in g):
+                cur = None
+            elif alone and not ext_unknown_shared:
+                cur = max(0.0, g['used'] - known_ext)
+            else:
+                cur = None
+            if cur is None and (known_ext >= 0.5 or ext_unknown_shared) and not r.get('vram_peak'):
+                r['vram_unattributed'] = True
+            elif cur is not None:
+                r.pop('vram_unattributed', None)
             vals = [v for v in (peak, cur) if isinstance(v, (int, float))]
             if vals:
                 j['vram_gib'] = round(max(vals), 3)
@@ -535,6 +591,8 @@ class TelemetryMixin:
                         r['ss_last'] = now
                 else:
                     r.pop('gpu_zero_since', None)
+                    if cu >= 0.05 and (r.get('cuda_active_ts') is not None or (j.get('cuda_procs') or 0) > 0):
+                        r.setdefault('first_gpu_busy_ts', now)
             own_p = (g.get('own_procs') or {}).get(j['pid'])
             if own_p is None:
                 own_p = self._torch_cuda_procs(j['name'], now)
@@ -605,7 +663,22 @@ class TelemetryMixin:
             out.update(rate_per_s=j['rate'], prog_total=j.get('prog_total'))
         if j.get('halving'):
             out['halving'] = j['halving']
-        if n >= mins and window >= (min(30, minw) if final else minw):
+        card_last = float(r.get('card_last') or 0)
+        solo_last = float(r.get('last') or 0)
+        gap_lim = max(120.0, 3.0 * float(r.get('sample_gap_s') or 10.0))
+        solo_stale = bool(n and card_last and (card_last - solo_last) > gap_lim)
+        cuda_ts = r.get('cuda_active_ts')
+        solo_pre_cuda_only = bool(n and cuda_ts is not None and solo_last and solo_last < float(cuda_ts) and card_last > float(cuda_ts))
+        cn = r.get('card_n', 0)
+        card_avg = (r['card_util_sum'] / cn) if cn else None
+        solo_avg = (r['busy_sum'] / n) if n else None
+        solo_unrep = bool(
+            solo_pre_cuda_only
+            or (n and cn >= max(4 * n, n + 10)
+                and card_avg is not None and card_avg >= 0.20
+                and solo_avg is not None and solo_avg < 0.15)
+        )
+        if n >= mins and window >= (min(30, minw) if final else minw) and not solo_unrep:
             out.update(gpu_busy_ratio=round(r['busy_sum'] / n, 3), samples=n, window_s=round(window), source='node-host', final=final)
         if r.get('cuda_active_ts') is not None:
             out['cuda_active_ts'] = round(float(r['cuda_active_ts']), 1)
@@ -614,17 +687,20 @@ class TelemetryMixin:
         if sn >= mins and swin >= (min(30, minw) if final else minw):
             out.update(steady_gpu_busy_ratio=round(r['ss_busy_sum'] / sn, 3), steady_window_s=round(swin))
         bt = r.get('busy_tail') or ()
-        if len(bt) >= mins:
+        if len(bt) >= mins and not solo_stale:
             half = sorted(bt[len(bt) // 2:])
             out['recent_gpu_busy_p50'] = round(float(half[len(half) // 2]), 3)
         ct = r.get('card_tail') or ()
         if len(ct) >= mins:
             chalf = sorted(ct[len(ct) // 2:])
             out['recent_card_util_p50'] = round(float(chalf[len(chalf) // 2]), 3)
-        cn = r.get('card_n', 0)
         cwin = r.get('card_last', 0) - r.get('card_first', 0) if cn else 0
         if cn >= mins and cwin >= (min(30, minw) if final else minw):
             out.update(card_util_avg=round(r['card_util_sum'] / cn, 3), card_util_window_s=round(cwin), card_jobs=r.get('card_jobs'))
+        if cn >= mins and ('gpu_busy_ratio' not in out or solo_stale):
+            out['gpu_busy_status'] = 'unknown_foreign_pid' if r.get('pids_foreign') else 'unknown_colocated'
+        if r.get('vram_unattributed'):
+            out['vram_unattributed'] = True
         if j.get('cuda_procs') is not None:
             out['cuda_procs'] = j['cuda_procs']
         if j.get('log_age_s') is not None:
