@@ -8,7 +8,7 @@ Serves the static UI (`static/index.html`) backed by hub state and a local SQLit
 
 Usage: python3 server.py --hub http://127.0.0.1:18800 --port 8787 [--id panel --key-file KEY] [--dash-config dashboard.json]
 """
-import argparse, collections, copy, gzip, hashlib, hmac, ipaddress, json, mimetypes, os, secrets, sqlite3, threading, time
+import argparse, collections, copy, gzip, hashlib, hmac, ipaddress, json, mimetypes, os, secrets, signal, sqlite3, sys, threading, time
 import urllib.error, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -17,6 +17,12 @@ class FastThreadingHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
     request_queue_size = 128
     daemon_threads = True
+
+    def handle_error(self, request, client_address):
+        _, exc, _ = sys.exc_info()
+        if isinstance(exc, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)):
+            return
+        super().handle_error(request, client_address)
 from urllib.parse import parse_qs, urlparse
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -949,7 +955,22 @@ def make_server(argv=None):
 
 
 def main(argv=None):
-    make_server(argv).serve_forever()
+    srv = make_server(argv)
+
+    def _stop(_signum, _frame):
+        threading.Thread(target=srv.shutdown, daemon=True).start()
+
+    try:
+        signal.signal(signal.SIGTERM, _stop)
+    except (ValueError, OSError):
+        pass
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        srv.server_close()
+    return 0
 
 
 if __name__ == '__main__':

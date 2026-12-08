@@ -5,6 +5,7 @@ import dataclasses
 import json
 import os
 import re
+import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -276,6 +277,12 @@ def why(hub, name, unpin=False):
 
 class _ReusableHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
+
+    def handle_error(self, request, client_address):
+        _, exc, _ = sys.exc_info()
+        if isinstance(exc, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)):
+            return
+        super().handle_error(request, client_address)
 
 
 class _InheritedLockFD:

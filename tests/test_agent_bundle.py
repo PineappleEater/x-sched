@@ -135,6 +135,29 @@ class AgentBundleTests(unittest.TestCase):
             BundledAgentModule.sign(b"secret", "POST", "/v1/poll", b"{}", "100"),
         )
 
+    def test_nvidia_smi_empty_exe_fallback_no_permission_error(self):
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory(prefix="xsched-nosmi-") as td:
+            key = Path(td) / "k.key"
+            key.write_text("secret\n", encoding="utf-8")
+            cfg = Path(td) / "agent.json"
+            cfg.write_text(
+                '{"host":"cpu-node","id":"cpu-node","hub":"http://127.0.0.1:1","key_file":"'
+                + str(key)
+                + '","root":"'
+                + td
+                + '","work":"'
+                + td
+                + '","gpu_source":"nvidia-smi:"}',
+                encoding="utf-8",
+            )
+            ag = BundledAgentModule.Agent(str(cfg))
+            with mock.patch.object(BundledAgentModule.shutil, "which", return_value=None):
+                self.assertEqual(ag.gpu_state(), {})
+                self.assertEqual(ag._gpu_basic(), ([], {}))
+                self.assertEqual(ag._gproc({"GPU-0": "0"}), {})
+
 
 if __name__ == "__main__":
     unittest.main()

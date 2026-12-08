@@ -142,6 +142,14 @@ def tick_cores(prev_t, cur_t, debt, dt_s, hz, cap):
     return per, new_debt
 
 
+def _nvidia_smi_exe(src):
+    """Resolve executable path for a `nvidia-smi:<path>` gpu_source; falls back to PATH lookup."""
+    if not isinstance(src, str) or not src.startswith('nvidia-smi:'):
+        return None
+    exe = src.split(':', 1)[1].strip()
+    return exe or shutil.which('nvidia-smi')
+
+
 class TelemetryMixin:
     """Sampling, GPU/CPU telemetry, progress rates, and resource receipts."""
 
@@ -158,7 +166,9 @@ class TelemetryMixin:
                                      ext=v.get('external_mib', 0) / 1024 if 'external_mib' in v else None) for k, v in rows.items()}
             if not src.startswith('nvidia-smi:'):
                 return {}
-            exe = src.split(':', 1)[1]
+            exe = _nvidia_smi_exe(src)
+            if not exe:
+                return {} if not self.gpus else None
             out = subprocess.run([exe, '--query-gpu=index,memory.used,utilization.gpu,temperature.gpu,uuid', '--format=csv,noheader,nounits'],
                                  capture_output=True, text=True, timeout=25).stdout
             r, uuids = {}, {}
@@ -709,7 +719,9 @@ class TelemetryMixin:
                     for k, v in rows.items()], {}
         if not src.startswith('nvidia-smi:'):
             return [], {}
-        exe = src.split(':', 1)[1]
+        exe = _nvidia_smi_exe(src)
+        if not exe:
+            return [], {}
         out = subprocess.run([exe, '--query-gpu=index,memory.used,memory.total,utilization.gpu,temperature.gpu,name,uuid',
                               '--format=csv,noheader,nounits'], capture_output=True, text=True, timeout=5).stdout   # short timeout so driver stalls drop fewer samples
         rows, uu = [], {}
@@ -724,7 +736,7 @@ class TelemetryMixin:
 
     def _gproc(self, uu):
         """Per-GPU own vs external VRAM. In container mode (device_pids_foreign) host PIDs cannot be matched, so hub falls back to job accounting."""
-        exe = self.cfg.get('gpu_source', '').split(':', 1)[1] if self.cfg.get('gpu_source', '').startswith('nvidia-smi:') else None
+        exe = _nvidia_smi_exe(self.cfg.get('gpu_source', ''))
         if not exe or self.cfg.get('device_pids_foreign'):
             return {}
         out = subprocess.run([exe, '--query-compute-apps=gpu_uuid,pid,used_memory', '--format=csv,noheader,nounits'],

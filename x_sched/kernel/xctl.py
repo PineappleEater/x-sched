@@ -3,7 +3,7 @@
 XK_KEY_FILE (default ~/.xkernel/keys/admin.key). Actor identity: XP_ACTOR env var or --why.
 
   submit  --name N (--script F | --cmd C) [header options...] [--array N --item-proto stdin|env --fairness-group G --privacy restricted --pools a,b]
-          --kind train-small|train-large|eval|llm-serve|cpu|api (or # kind= in script, required)
+          --kind train-small|train-large|eval|llm-serve|cpu|api (or # kind= in script; optional in default profile, required under strict-lab)
           [--packed K --pack-rng per-run|init-only --ckpts N --workers N --concurrency N --perf-receipt FILE | --<rule>-exempt REASON]
           (gate rules in x_sched/gates/perf_gate.py KIND_RULES)
           [--halving group:metric:min|max:rungs:keep[:min_members[:timeout_x]]] (see x_sched/gates/halving.py)
@@ -14,7 +14,7 @@ XK_KEY_FILE (default ~/.xkernel/keys/admin.key). Actor identity: XP_ACTOR env va
   stage register ID PATH [--pool P] [--privacy restricted --whitelist a,b] | stage copy ID --to POOL [--from POOL] | stage unregister ID [--pool P] | stage pull-run TASK
   portable status | rollout PREFIX...|all|none | revert PREFIX | env-register TAG PATH --pool P | env-build TAG --pool P | sync NAME | adopt PREFIX...
           (portable jobs transfer checkpoints, artifacts, and envs via the hub; hard pins require a valid pin_reason
-           from x_sched/gates/pin_policy.py; adopt registers done-job artifacts and copies them add-only back to home)"""
+           under strict-lab (x_sched/gates/pin_policy.py); adopt registers done-job artifacts and copies them add-only back to home)"""
 import argparse, base64, gzip, hashlib, io, json, os, re, sys, tarfile, time
 
 from .agent import Client, tree_sha256

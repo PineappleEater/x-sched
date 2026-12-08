@@ -231,7 +231,7 @@ x-sched install-skill --claude --codex
 ## 测试与发布校验
 
 ```bash
-# 运行全部单元、属性与集成测试（436 个测试，约 21.6 秒）
+# 运行全部单元、属性与集成测试（438 个测试，约 22 秒）
 python3 -W ignore::ResourceWarning -m unittest discover -s tests -p "test_*.py"
 
 # 校验单文件 agent.py 与 x_sched/agent_src/ 一致

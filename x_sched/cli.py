@@ -1,4 +1,4 @@
-"""Unified command-line interface for x-sched v2.
+"""Unified command-line interface for x-sched.
 
 Subcommands:
   demo          Launch the real-time web dashboard with a synthetic 4-node lab cluster (zero setup)

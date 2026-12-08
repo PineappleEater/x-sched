@@ -231,7 +231,7 @@ Check cluster health, inspect placement and pin-softening decisions with `xctl w
 ## Testing and Verification
 
 ```bash
-# Full unit, property, and integration test suite (436 tests, ~21.6 s)
+# Full unit, property, and integration test suite (438 tests, ~22 s)
 python3 -W ignore::ResourceWarning -m unittest discover -s tests -p "test_*.py"
 
 # Verify standalone agent bundle matches x_sched/agent_src/
