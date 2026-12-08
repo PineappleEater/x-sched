@@ -160,6 +160,7 @@ class TraceTask:
                 "sm": self.req.sm,
                 "cpu": self.req.cpu,
                 "ram": self.req.ram,
+                **({"gpus": self.req.gpus} if self.req.gpus != 1 else {}),
             },
             "priority": self.priority,
             "filler": self.filler,
@@ -214,7 +215,13 @@ class TraceAttempt:
             "finished_ts": self.finished_ts,
             "rc": self.rc,
             "D": (
-                {"vram": self.D.vram, "sm": self.D.sm, "cpu": self.D.cpu, "ram": self.D.ram}
+                {
+                    "vram": self.D.vram,
+                    "sm": self.D.sm,
+                    "cpu": self.D.cpu,
+                    "ram": self.D.ram,
+                    **({"gpus": self.D.gpus} if self.D.gpus != 1 else {}),
+                }
                 if self.D is not None
                 else None
             ),
@@ -342,6 +349,7 @@ def _parse_req(raw: dict | None) -> Req:
         sm=float(raw.get("sm", 0.0) or 0.0),
         cpu=float(raw.get("cpu", 1.0) if raw.get("cpu") is not None else 1.0),
         ram=float(raw.get("ram", 0.0) or 0.0),
+        gpus=int(raw.get("gpus", 1) if raw.get("gpus") is not None else 1),
     )
 
 

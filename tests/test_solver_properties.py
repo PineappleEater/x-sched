@@ -17,7 +17,7 @@ KINDS = ('', 'train-small', 'train-large', 'eval', 'llm-serve', 'cpu', 'api')
 TIERS = (('24g', 24.0), ('40g', 40.0), ('80g', 80.0), ('141g', 136.0))
 
 
-def _gen_snapshot(seed: int, *, allow_colab: bool = True, allow_preempt: bool = True) -> Snapshot:
+def _gen_snapshot(seed: int, *, allow_colab: bool = True, allow_preempt: bool = True, allow_multi_gpu: bool = True) -> Snapshot:
     """Generate a diverse, physically valid random cluster Snapshot for a fixed seed."""
     rng = random.Random(seed)
     n_hosts = rng.randint(1, 4)
@@ -47,7 +47,7 @@ def _gen_snapshot(seed: int, *, allow_colab: bool = True, allow_preempt: bool = 
             cpu_phys=cpu_phys,
             load1m=round(rng.uniform(0.0, 8.0), 2),
         )
-        n_gpus = rng.randint(1, 3)
+        n_gpus = rng.choice([2, 2, 4, 4, 6]) if allow_multi_gpu else rng.randint(1, 3)
         for gi in range(n_gpus):
             tier, vram = rng.choice(TIERS)
             state = rng.choices(
@@ -207,15 +207,17 @@ def _gen_snapshot(seed: int, *, allow_colab: bool = True, allow_preempt: bool = 
             vram = 0.0
             sm = 0.0
             excl = False
+            gpus = 1
             if kind in ('train-small', 'train-large', 'llm-serve'):
                 kind = 'cpu'
         else:
             vram = float(rng.choice([2, 4, 8, 12, 16, 20, 28, 40, 60, 90]))
             sm = round(rng.choice([0.0, 0.1, 0.2, 0.5, 0.9, 1.0]), 2)
             excl = rng.random() < 0.15
+            gpus = rng.choices([1, 2, 4], weights=[65, 20, 15])[0] if allow_multi_gpu else 1
         rcpu = float(rng.choice([1, 2, 4, 8, 16]))
         rram = float(rng.choice([0, 4, 8, 16, 32]))
-        is_arr = rng.random() < 0.2
+        is_arr = (rng.random() < 0.2) if gpus == 1 else False
         todo = rng.randint(1, 5) if is_arr else 1
         max_w = rng.randint(0, 3) if is_arr else 0
         pools_t = None if rng.random() < 0.6 else frozenset(rng.sample(all_pools, rng.randint(1, len(all_pools))))
@@ -233,7 +235,7 @@ def _gen_snapshot(seed: int, *, allow_colab: bool = True, allow_preempt: bool = 
             id=f't{ti}',
             line=rng.choice(LINES),
             priority=rng.randint(0, 9),
-            req=Req(vram, sm, rcpu, rram),
+            req=Req(vram, sm, rcpu, rram, gpus),
             submit_ts=NOW - rng.randint(0, 2400),
             filler=rng.random() < 0.2,
             exclusive=excl,
@@ -317,7 +319,8 @@ def _explain_fits_slots(ex: dict) -> set[str]:
 
 class SolverPropertyTests(unittest.TestCase):
     def test_invariants_across_300_random_snapshots(self):
-        """Check capacity, state, resumable, uniqueness, exclusive, and determinism across 300 random seeds."""
+        """Check capacity, state, resumable, uniqueness, exclusive, gang placement, and determinism across 300 random seeds."""
+        multi_gpu_runs = 0
         for seed in range(NUM_SNAPSHOTS):
             s = _gen_snapshot(1000 + seed)
             decisions = solver.solve(s, NOW)
@@ -342,10 +345,11 @@ class SolverPropertyTests(unittest.TestCase):
             host_cpu = {h: 0.0 for h in s_norm.hosts}
             host_ram = {h: 0.0 for h in s_norm.hosts}
             for r in s_norm.running:
-                if r.slot in card_vram:
-                    card_vram[r.slot] += r.D.vram
-                    card_cnt[r.slot] += 1
-                    card_excl[r.slot] = card_excl[r.slot] or r.exclusive
+                for rsid in (r.slots or (r.slot,)):
+                    if rsid in card_vram:
+                        card_vram[rsid] += r.D.vram
+                        card_cnt[rsid] += 1
+                        card_excl[rsid] = card_excl[rsid] or r.exclusive
                 if r.host in host_cpu:
                     host_cpu[r.host] += r.D.cpu
                     host_ram[r.host] += r.D.ram
@@ -362,34 +366,47 @@ class SolverPropertyTests(unittest.TestCase):
                 if d.kind != 'run':
                     continue
                 t = tasks[d.task]
-                sl = slots[d.slot]
-                h = s_norm.hosts[sl.host]
-
-                # 2. Never place on reclaim/down slots (nor acquirable/booting for 'run').
-                self.assertEqual(sl.state, 'up', f'seed={seed} run on state={sl.state} slot={sl.id}')
-                self.assertNotIn(sl.state, ('reclaim', 'down'), f'seed={seed}')
-
-                # 3. Never place non-resumable task on resumable_only slot.
-                if sl.resumable_only:
-                    self.assertTrue(t.resumable, f'seed={seed} non-resumable {t.id} on resumable_only {sl.id}')
+                d_slots = d.slots or (d.slot,)
+                self.assertEqual(d.slot, d_slots[0], f'seed={seed} primary slot mismatch {d}')
+                # Multi-GPU gang invariants: exact card count, distinct cards, single host.
+                expected_ng = max(1, t.req.gpus) if (t.req.vram > 0 or t.exclusive) else 1
+                self.assertEqual(len(d_slots), expected_ng, f'seed={seed} gang size mismatch {t.id}: {d_slots}')
+                self.assertEqual(len(set(d_slots)), len(d_slots), f'seed={seed} overlapping cards {t.id}: {d_slots}')
+                gang_hosts = {slots[x].host for x in d_slots}
+                self.assertEqual(len(gang_hosts), 1, f'seed={seed} gang split across hosts {t.id}: {d_slots}')
+                if len(d_slots) > 1:
+                    multi_gpu_runs += 1
+                hname = next(iter(gang_hosts))
 
                 # 4. Never dispatch the same non-array task twice in a round.
                 if not t.array:
                     self.assertNotIn(t.id, dispatched_non_array, f'seed={seed} duplicate run for {t.id}')
                     dispatched_non_array.add(t.id)
 
-                # 5. Exclusive tasks get an empty card, and nothing stacks onto an exclusive card.
-                if t.exclusive:
-                    self.assertEqual(card_cnt[sl.id], 0, f'seed={seed} exclusive {t.id} placed on non-empty {sl.id}')
-                self.assertFalse(card_excl[sl.id], f'seed={seed} {t.id} placed onto exclusive card {sl.id}')
+                for sid in d_slots:
+                    sl = slots[sid]
+                    # 2. Never place on reclaim/down slots (nor acquirable/booting for 'run').
+                    self.assertEqual(sl.state, 'up', f'seed={seed} run on state={sl.state} slot={sl.id}')
+                    self.assertNotIn(sl.state, ('reclaim', 'down'), f'seed={seed}')
 
-                card_vram[sl.id] += t.req.vram
-                card_cnt[sl.id] += 1
-                card_excl[sl.id] = card_excl[sl.id] or t.exclusive
-                host_cpu[sl.host] += t.req.cpu
-                host_ram[sl.host] += t.req.ram
-                touched_slots.add(sl.id)
-                touched_hosts.add(sl.host)
+                    # 3. Never place non-resumable task on resumable_only slot.
+                    if sl.resumable_only:
+                        self.assertTrue(t.resumable, f'seed={seed} non-resumable {t.id} on resumable_only {sl.id}')
+
+                    # 5. Exclusive tasks get an empty card, and nothing stacks onto an exclusive card.
+                    if t.exclusive:
+                        self.assertEqual(card_cnt[sl.id], 0, f'seed={seed} exclusive {t.id} placed on non-empty {sl.id}')
+                    self.assertFalse(card_excl[sl.id], f'seed={seed} {t.id} placed onto exclusive card {sl.id}')
+
+                    card_vram[sl.id] += t.req.vram
+                    card_cnt[sl.id] += 1
+                    card_excl[sl.id] = card_excl[sl.id] or t.exclusive
+                    touched_slots.add(sl.id)
+
+                # Host CPU and RAM are counted once per run (even for multi-GPU gangs).
+                host_cpu[hname] += t.req.cpu
+                host_ram[hname] += t.req.ram
+                touched_hosts.add(hname)
 
             # 6. Never exceed pack*VRAM on co-located cards (or full VRAM on single-job cards) or host CPU/RAM.
             for sid in touched_slots:
@@ -405,6 +422,7 @@ class SolverPropertyTests(unittest.TestCase):
                 self.assertLessEqual(host_cpu[hname], h.cpu + 1e-6, f'seed={seed} host={hname} cpu overflow')
                 if h.ram > 0:
                     self.assertLessEqual(host_ram[hname], h.ram + 1e-6, f'seed={seed} host={hname} ram overflow')
+        self.assertGreater(multi_gpu_runs, 50)
 
     def test_explain_fits_now_iff_solver_accepts_sole_candidate(self):
         """explain(task) reports 'fits now' on a slot iff the solver accepts that slot when it is the only candidate."""
@@ -420,6 +438,21 @@ class SolverPropertyTests(unittest.TestCase):
                 ex = solver.explain(s, t.id, NOW)
                 fit_sids = _explain_fits_slots(ex)
                 pools = solver.effective_pools(s_norm, t)
+                if t.req.gpus > 1:
+                    # For multi-GPU gang tasks, explain() accepts at least one host iff best_slot() accepts.
+                    rnd_full = solver._Round(s_norm, NOW)
+                    accepted_gang = rnd_full.best_slot(t, pools) is not None
+                    explained_gang = any(not row.get('reason') for row in ex.get('hosts', ()))
+                    self.assertEqual(
+                        explained_gang, accepted_gang,
+                        f'seed={seed} gang task={t.id} gpus={t.req.gpus}: explain={explained_gang} != best_slot={accepted_gang} | ex={ex}',
+                    )
+                    checked_pairs += 1
+                    if explained_gang:
+                        fit_count += 1
+                    else:
+                        reject_count += 1
+                    continue
                 for sl in s_norm.slots:
                     # (A) Full-context sole-candidate check: reserve all other slots in _Round and call best_slot.
                     rnd = solver._Round(s_norm, NOW)
@@ -475,7 +508,7 @@ class SolverPropertyTests(unittest.TestCase):
         (tested across 300 multi-line/multi-pool/mixed snapshots without preemption or cross-tier fairness locks)."""
         checked = 0
         for seed in range(NUM_SNAPSHOTS):
-            s0 = _gen_snapshot(9000 + seed, allow_preempt=False)
+            s0 = _gen_snapshot(9000 + seed, allow_preempt=False, allow_multi_gpu=False)
             s0 = dataclasses.replace(
                 s0,
                 tasks=tuple(dataclasses.replace(t, fairness_group='') for t in s0.tasks),

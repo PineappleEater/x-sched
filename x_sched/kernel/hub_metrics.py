@@ -104,7 +104,7 @@ class HubMetricsMixin:
             r = fr
         if fc and rq.vram > 0 and GPU_CPU_MIN <= fc < c and not t.exclusive and not on('cpu_strict'):
             c = fc
-        return rq if (v, r, c) == (rq.vram, rq.ram, rq.cpu) else Req(round(v, 3), rq.sm, round(c, 2), round(r, 3))
+        return rq if (v, r, c) == (rq.vram, rq.ram, rq.cpu) else Req(round(v, 3), rq.sm, round(c, 2), round(r, 3), rq.gpus)
 
     def gp_rows(self):
         names = {(h, str(g.get('i'))): (g.get('name'), (g.get('total') or 0) / 1024) for h, T in self.tele.items() for g in (T or {}).get('gpus') or []}

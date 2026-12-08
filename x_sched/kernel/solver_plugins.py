@@ -241,17 +241,33 @@ class EvalCtx:
         su, reserved, slots, hu, gslots = rnd.su, rnd.reserved, rnd.slots, rnd.hu, rnd.gpu_slots
         rv, lock = rq.vram + 1e-9, self.lock
         big_gib = P['big_card_gib']
-        self.has_empty_small = any(
-            not su[s0][2] and s0 not in reserved and slots[s0].vram < big_gib
-            and rv <= slots[s0].vram + 2e-9 and rnd.slot_usable(slots[s0])
-            and (not lock or slots[s0].tier == lock)
-            for hn0, h0 in hosts
-            if hn0 not in rnd.drive_hosts
-            and hu[hn0][0] + rq.cpu <= h0.cpu + 1e-9
-            and (h0.ram <= 0 or hu[hn0][1] + rq.ram <= h0.ram + 1e-9)
-            and (not task.artifacts_in or stage_plan(rnd.s, task, h0, P) is not None)
-            for s0 in gslots.get(hn0, ())
-        )
+        need = max(1, rq.gpus)
+        if need == 1:
+            self.has_empty_small = any(
+                not su[s0][2] and s0 not in reserved and slots[s0].vram < big_gib
+                and rv <= slots[s0].vram + 2e-9 and rnd.slot_usable(slots[s0])
+                and (not lock or slots[s0].tier == lock)
+                for hn0, h0 in hosts
+                if hn0 not in rnd.drive_hosts
+                and hu[hn0][0] + rq.cpu <= h0.cpu + 1e-9
+                and (h0.ram <= 0 or hu[hn0][1] + rq.ram <= h0.ram + 1e-9)
+                and (not task.artifacts_in or stage_plan(rnd.s, task, h0, P) is not None)
+                for s0 in gslots.get(hn0, ())
+            )
+        else:
+            self.has_empty_small = any(
+                sum(
+                    1 for s0 in gslots.get(hn0, ())
+                    if not su[s0][2] and s0 not in reserved and slots[s0].vram < big_gib
+                    and rv <= slots[s0].vram + 2e-9 and rnd.slot_usable(slots[s0])
+                    and (not lock or slots[s0].tier == lock)
+                ) >= need
+                for hn0, h0 in hosts
+                if hn0 not in rnd.drive_hosts
+                and hu[hn0][0] + rq.cpu <= h0.cpu + 1e-9
+                and (h0.ram <= 0 or hu[hn0][1] + rq.ram <= h0.ram + 1e-9)
+                and (not task.artifacts_in or stage_plan(rnd.s, task, h0, P) is not None)
+            )
         self.ov_hosts = rnd.oversized_hosts() if not self.has_empty_small else ()
 
     def ensure_host_score(self, rnd, task) -> None:
@@ -539,9 +555,10 @@ class CardCpuCapFilter(Filter):
     def check(self, rnd, task, ctx: EvalCtx) -> str | None:
         if not rnd.card_cpu_lim or not ctx.gpu or ctx.usage[2] == 0:
             return None
-        if not rnd.card_cpu_fits(ctx.sid, ctx.hname, task.req.cpu):
+        per_card_cpu = task.req.cpu / max(1, task.req.gpus)
+        if not rnd.card_cpu_fits(ctx.sid, ctx.hname, per_card_cpu):
             lim = rnd.card_cpu_lim[ctx.hname]
-            return f'co-located CPU booking {rnd.su_cpu[ctx.sid]:.1f}+{task.req.cpu:.1f} > per-card cap {lim:.0f} cores'
+            return f'co-located CPU booking {rnd.su_cpu[ctx.sid]:.1f}+{per_card_cpu:.1f} > per-card cap {lim:.0f} cores'
         return None
 
 

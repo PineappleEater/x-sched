@@ -164,6 +164,8 @@ def colab_static_block(t, no_privacy=False, hard_exclude=(), red_patterns=()):
         return f'privacy_tier={t.privacy_tier} (only normal tasks auto-eligible for Colab)'
     if t.items:
         return 'TaskArray is not supported on Colab'
+    if getattr(t.req, 'gpus', 1) > 1:
+        return 'Colab only supports single-GPU jobs'
     text = t.script or ''
     m = (_CA_CRED_ONLY if no_privacy else _CA_RED).search(text)
     if m:
@@ -534,6 +536,16 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
                 caps[s.pool] = max(caps.get(s.pool, 0.0), s.vram)
         return caps
 
+    def host_gpu_counts(self):
+        counts = {}
+        for s in self.slots.values():
+            if s.index is not None:
+                counts[(s.host, s.pool)] = counts.get((s.host, s.pool), 0) + 1
+        by_pool = {}
+        for (_h, pool), n in counts.items():
+            by_pool[pool] = max(by_pool.get(pool, 0), n)
+        return by_pool
+
     def op_submit(self, specs, now):
         """Submit task specs ([{name, script, header}]) and return {accepted, rejected, warnings?}."""
         batch, rejected = [], {}
@@ -604,9 +616,11 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
             batch.append((t, raw))
         tasks = [t for t, _ in batch]
         caps = self.slot_caps()
+        gpu_caps = self.host_gpu_counts()
         for t, raw in batch:
-            why = solver.admit(t, known_tasks=self.tasks, batch=tasks, slot_caps=caps, artifacts=self.artifacts,
-                               script_bytes=raw, no_privacy_rules=(self.no_privacy_rules() and not self.is_hard_excluded_task(t)))
+            why = solver.admit(t, known_tasks=self.tasks, batch=tasks, slot_caps=caps, host_gpu_caps=gpu_caps,
+                               artifacts=self.artifacts, script_bytes=raw,
+                               no_privacy_rules=(self.no_privacy_rules() and not self.is_hard_excluded_task(t)))
             if why:
                 rejected[t.id] = why
                 self.log('rejected', task=t.id, why=why)
@@ -2692,7 +2706,7 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
                 hosts[s.host] = HostV(s.host, s.pool, float(self.cfg.get('virtual_cpu', 8)), 0.0, False, frozenset())
         running = [a for a in self.attempts.values() if a.state in ALIVE]
         self.eff_state = {}                # Effective slot state seen by solver (reflects policy gpu_access); exported in publish()
-        busy = collections.Counter(a.slot for a in running)
+        busy = collections.Counter(sid for a in running for sid in (a.slots or [a.slot]))
         slots = []
         for s in sorted(self.slots.values(), key=lambda s: s.id):
             if s.host not in hosts:
@@ -2707,7 +2721,7 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
                 s.state = 'acquirable'      # Acquisition timed out; return slot and re-queue unacked attempts
                 self.db.put_slot(s)
                 for a in running:
-                    if a.slot == s.id and a.state == 'starting' and not a.acked:
+                    if s.id in (a.slots or [a.slot]) and a.state == 'starting' and not a.acked:
                         self.end_attempt(a, None, now, 'lost: acquire timed out')
             state = 'down' if s.state == 'acquirable' and self.cool.get(s.id, 0) > now else s.state
             pk = (self.cfg.get('host_aliases') or POLICY_HOST).get(s.host, s.host)        # Normalize host alias to canonical policy key
@@ -2715,7 +2729,8 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
             if setting.get('state', 'use') != 'use':
                 state = 'reclaim' if setting.get('evict') == 'now' and setting.get('confirmed') is True else 'down'
             mc = ((active_policy.get('machines') or {}).get(pk) or {}).get('max_cards')
-            if mc is not None and s.index is not None and not busy[s.id] and len({a.slot for a in running if a.host == s.host and a.gpu is not None}) >= int(mc):
+            if (mc is not None and s.index is not None and not busy[s.id]
+                    and len({sid for a in running if a.host == s.host and a.gpu is not None for sid in (a.slots or [a.slot])}) >= int(mc)):
                 state = 'down'
             ov = (self.cfg.get('slot_overrides') or {}).get(s.id) or {}      # Optional per-slot VRAM cap / resumable-only override
             vr = min(s.vram, float(ov['vram'])) if ov.get('vram') is not None else s.vram
@@ -2739,11 +2754,11 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
             tkind = task_kind(t)
             has_gpu_compute = any(float(x) >= 0.05 for x in ((a.samples or {}).get('sm') or ()))
             if t.exclusive:
-                D = Req(max(t.req.vram, D.vram), 1.0, D.cpu, D.ram)
+                D = Req(max(t.req.vram, D.vram), 1.0, D.cpu, D.ram, D.gpus)
             elif cal_rq.vram > 0 and (vram_strict or packed_k > 1 or tkind in solver.HEAVY_KINDS or not has_gpu_compute):
                 floor_v = t.req.vram if vram_strict else cal_rq.vram
                 if D.vram < floor_v:
-                    D = Req(floor_v, D.sm, D.cpu, D.ram)
+                    D = Req(floor_v, D.sm, D.cpu, D.ram, D.gpus)
             D = self.cpu_upward_adjust(a, t, D, age, cpu_cal=cal_rq.cpu < t.req.cpu)
             D = self.cpu_lend_adjust(a, t, D, now)
             self.booked[a.id] = D
@@ -2756,7 +2771,7 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
             runs.append(RunV(a.id, a.task, a.slot, a.host, t.line, t.priority, D, a.started_ts or a.dispatched_ts, est_s,
                              t.filler, t.exclusive, t.resumable, a.ckpt_ts, a.array, a.draining, a.stopping, t.fairness_group,
                              family=fam_key(t), est_known=bool(est_s != t.est_s or (t.hdr or {}).get('est_s') or (t.hdr or {}).get('est_h')),
-                             kind=task_kind(t)))
+                             kind=task_kind(t), slots=tuple(a.slots) if a.slots else (a.slot,)))
         alive = {a.id for a in running}
         for aid in [x for x in self.cpu_lend if x not in alive]:      # Release CPU loan entries once attempt ends
             self.cpu_lend.pop(aid, None)
@@ -3111,12 +3126,12 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
         P = solver.DEFAULTS
         if age < P['measure_after_s']:
             if not cpu_cal and len(samples) < 3 and granted > D.cpu:
-                return Req(D.vram, D.sm, round(granted, 2), D.ram)
+                return Req(D.vram, D.sm, round(granted, 2), D.ram, D.gpus)
             if len(samples) >= 3:
                 xs = sorted(samples[-40:])
                 actual = round(xs[min(len(xs) - 1, int(0.95 * len(xs)))] * P['margin'], 2)
                 if actual > D.cpu:
-                    return Req(D.vram, D.sm, actual, D.ram)
+                    return Req(D.vram, D.sm, actual, D.ram, D.gpus)
             return D
         if len(samples) >= 3:
             xs = sorted(samples[-40:])
@@ -3126,7 +3141,7 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
         else:
             return D
         if actual > D.cpu:
-            return Req(D.vram, D.sm, actual, D.ram)
+            return Req(D.vram, D.sm, actual, D.ram, D.gpus)
         return D
 
     def cpu_lend_adjust(self, a, t, D, now):
@@ -3147,7 +3162,7 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
                 self.cpu_lend_back[a.id] = now
                 self.log('CPU_RESTORE', attempt=a.id, task=a.task, host=a.host, orig=st['orig'], lent=st['lent'], use=round(float(use), 2))
                 return D
-            return Req(D.vram, D.sm, min(D.cpu, st['lent']), D.ram)
+            return Req(D.vram, D.sm, min(D.cpu, st['lent']), D.ram, D.gpus)
         granted = float(r.get('cpu_granted') or D.cpu or 0)
         age = now - (a.started_ts or now)
         warmup_s = float(P.get('warmup_s', 300.0))
@@ -3161,7 +3176,7 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
                 return D
             self.cpu_lend[a.id] = dict(orig=round(D.cpu, 2), lent=lent, since=round(now), avg=avg)
             self.log('CPU_LEND', attempt=a.id, task=a.task, host=a.host, orig=round(D.cpu, 2), lent=lent, avg=avg, granted=granted)
-            return Req(D.vram, D.sm, lent, D.ram)
+            return Req(D.vram, D.sm, lent, D.ram, D.gpus)
         return D
 
     def family_vram(self, running, now):
@@ -3398,7 +3413,10 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
             rq = self.calib.get(t.id, t.req)
             cpu_cal = t.id in self.calib and rq.cpu < t.req.cpu
             push_vram = round(min(t.req.vram, rq.vram * 1.25), 3) if (rq.vram > 0 and rq.vram < t.req.vram) else rq.vram
-            a = Attempt(f'{t.id}~{n}', t.id, s.host, s.id, s.index, rq, 'starting', now, array=bool(t.items))
+            sids = list(d.slots) if d.slots else [d.slot]
+            s = self.slots[sids[0]]
+            gpu_indices = [self.slots[x].index for x in sids if x in self.slots and self.slots[x].index is not None]
+            a = Attempt(f'{t.id}~{n}', t.id, s.host, sids[0], s.index, rq, 'starting', now, array=bool(t.items), slots=sids)
             while a.id in self.attempts:
                 n += 1
                 a.id = f'{t.id}~{n}'
@@ -3412,7 +3430,7 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
             if colab:
                 nfiles += [r for r in self.colab_needs(t) if r not in nfiles]
             self.push(s.host, dict(cmd='run', attempt=a.id, task=t.id, name=t.id, script=self.colab_script(t) if colab else t.script, array=bool(t.items),
-                                   item_proto=t.item_proto, gpu=s.index, gpu_gib=push_vram, cpu=rq.cpu, cpu_calibrated=cpu_cal, line=t.line,
+                                   item_proto=t.item_proto, gpu=s.index, gpus=gpu_indices, gpu_gib=push_vram, cpu=rq.cpu, cpu_calibrated=cpu_cal, line=t.line,
                                    resumable=t.resumable, filler=t.filler, priority=t.priority, exclusive=t.exclusive,
                                    checkpoint_files=t.hdr.get('checkpoint_files', []), needs_files=nfiles, est_s=t.est_s,
                                    code_sha=t.hdr.get('code_sha') or '', code=t.hdr.get('code') or [],
@@ -3423,7 +3441,10 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
                                    # For Colab, env is built on VM from # env= in colab_script; Drive inputs come from drive_manifest
                                    env='' if s.pool == COLAB_POOL else self.env_tag(t), env_sha='' if s.pool == COLAB_POOL else self.env_lock_sha(self.env_tag(t)), env_path='' if s.pool == COLAB_POOL else self.env_path(t, s),
                                    drive_inputs=self.drive_manifest(t) if s.pool == COLAB_POOL else []))
-            self.log('dispatch', attempt=a.id, host=s.host, slot=s.id)
+            if len(sids) > 1:
+                self.log('dispatch', attempt=a.id, host=s.host, slot=s.id, slots=sids)
+            else:
+                self.log('dispatch', attempt=a.id, host=s.host, slot=s.id)
         elif d.kind == 'stage':
             if self.relay.enabled:                 # Hub-host relay transfer (workers do not SSH directly)
                 self.relay_copy(d.artifact, d.src, d.dst, now, task=d.task)

@@ -7,11 +7,12 @@ from typing import NamedTuple
 # ---------------------------------------------------------------- Snapshots & decisions (immutable, read-only for solver)
 @dataclass(frozen=True, slots=True)
 class Req:
-    """4D resource vector: VRAM (GiB), SM busy ratio (0..1), CPU cores, host RAM (GiB)."""
+    """5D resource vector: per-GPU VRAM (GiB), per-GPU SM busy ratio (0..1), host CPU cores, host RAM (GiB), GPU count."""
     vram: float = 0.0
     sm: float = 0.0
     cpu: float = 1.0
     ram: float = 0.0
+    gpus: int = 1
 
 
 @dataclass(frozen=True, slots=True)
@@ -93,6 +94,7 @@ class RunV:
     family: str = ''
     est_known: bool = True               # True if est_s was explicitly declared (False = default 1h, remaining time unknown)
     kind: str = ''                       # Job kind (same as TaskV.kind)
+    slots: tuple[str, ...] = ()          # All occupied slots for multi-GPU gang runs (primary slot = slots[0])
 
 
 @dataclass(frozen=True, slots=True)
@@ -127,6 +129,7 @@ class Decision(NamedTuple):
     dst: str = ''
     reason: str = ''
     deps: tuple = ()
+    slots: tuple[str, ...] = ()
 
 
 # ---------------------------------------------------------------- Persistent records (hub in-memory state + SQLite)
@@ -183,6 +186,7 @@ class Attempt:
     receipt: dict = field(default_factory=dict)
     samples: dict = field(default_factory=dict)
     items_done: int = 0
+    slots: list[str] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -224,9 +228,11 @@ def to_doc(obj) -> dict:
 def from_doc(cls, d: dict):
     names = {f.name for f in fields(cls)}
     d = {k: v for k, v in d.items() if k in names}
+    rnames = {f.name for f in fields(Req)}
     for k in ('req', 'D'):
         if isinstance(d.get(k), dict):
-            d[k] = Req(**d[k])
+            rd = {rk: rv for rk, rv in d[k].items() if rk in rnames}
+            d[k] = Req(**rd)
     return cls(**d)
 
 
@@ -242,11 +248,11 @@ def family(name: str) -> str:
 
 _LISTS = ('after', 'machines', 'needs', 'needs_files', 'checkpoint_files', 'pools', 'requires_cap', 'outputs', 'code')
 _FLOATS = ('gpu_gib', 'est_h', 'est_s', 'host_mem_gib', 'sm')
-_INTS = ('cpu', 'priority', 'filler', 'items', 'max_retries', 'max_workers', 'packed', 'expect_files')
+_INTS = ('cpu', 'priority', 'filler', 'items', 'max_retries', 'max_workers', 'packed', 'expect_files', 'gpus')
 _TEXT = ('why', 'pin_reason', 'output_key', 'anywhere', 'dep_local', 'code_sha', 'git_commit', 'git_diff_sha',
          'outputs_verify_exempt', 'measured_estimates_exempt', 'inherit_after_outputs', 'after_outputs_exempt',
          'vram_strict', 'ram_strict', 'cpu_strict', 'issuer_session', 'issuer_label', 'submitted_via', 'stream_predictions')
-HEADER_DEFAULTS = dict(gpu_gib=0.0, cpu=1, after=[], priority=5, line='', card='', machines=[], needs=[],
+HEADER_DEFAULTS = dict(gpu_gib=0.0, gpus=1, cpu=1, after=[], priority=5, line='', card='', machines=[], needs=[],
                        needs_files=[], resumable='0', filler=0, est_h=0.0, est_s=0.0, exclusive_gpu='0',
                        host_mem_gib=0.0, checkpoint_files=[], sm=0.0, items=0, item_proto='env',
                        fairness_group='', privacy='normal', pools=[], requires_cap=[], outputs=[],
@@ -360,8 +366,9 @@ def task_from_header(name: str, script: str, h: dict, now: float, pools_of_host=
     sm = h['sm'] or (1.0 if excl else 0.0)
     clean_outs, outs_none = clean_outputs_list(h['outputs'])
     _rgb = _unit_float(h.get('receipt_gpu_busy'))
+    gpus = int(h['gpus']) if h.get('gpus') is not None else 1
     return Task(id=name, line=h['line'] or 'unassigned', script=script, items=h['items'] or None,
-                req=Req(h['gpu_gib'], sm, max(float(h['cpu']), GPU_CPU_MIN) if h['gpu_gib'] > 0 else float(h['cpu']), h['host_mem_gib']),
+                req=Req(h['gpu_gib'], sm, max(float(h['cpu']), GPU_CPU_MIN) if h['gpu_gib'] > 0 else float(h['cpu']), h['host_mem_gib'], gpus),
                 resumable=str(h['resumable']) == '1', exclusive=excl, fairness_group=h['fairness_group'],
                 priority=h['priority'], filler=bool(h['filler']), after=list(h['after']),
                 artifacts_in=list(h['needs']), artifacts_out=clean_outs or ([h['output_key']] if h['output_key'] else []),

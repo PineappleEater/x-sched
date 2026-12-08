@@ -134,6 +134,7 @@ class _ActiveRun:
     fairness_group: str
     family: str
     kind: str
+    slots: tuple[str, ...] = ()
     draining: bool = False
     stopping: bool = False
 
@@ -376,6 +377,7 @@ def simulate(
         if dt <= 0.0:
             return
         waiting_gpu = _has_waiting_gpu_task()
+        slot_sd: dict[str, float] = {}
 
         for sid in up_gpu_slot_ids:
             runs = slot_runs[sid]
@@ -385,38 +387,34 @@ def simulate(
                 continue
             gpu_busy_s += dt
             sd = _slot_slowdown(runs, True)
-            prog = dt / sd
+            slot_sd[sid] = sd
             share_dt = dt / len(runs)
             for r in runs:
-                r.rem_work_s -= prog
-                ts_obj = tstates[r.task_id]
-                ts_obj.solo_work_s += prog
-                ts_obj.wall_run_s += dt
                 per_line_gpu_s[r.line] += share_dt
 
-        # Also advance any runs on non-up GPU slots (defensive) and CPU slots.
-        for sid in cpu_slot_ids:
-            runs = slot_runs[sid]
-            if not runs:
-                continue
-            for r in runs:
-                r.rem_work_s -= dt
-                ts_obj = tstates[r.task_id]
-                ts_obj.solo_work_s += dt
-                ts_obj.wall_run_s += dt
+        for r in active_runs.values():
+            if r.is_gpu:
+                sd = max((slot_sd.get(sid, _slot_slowdown(slot_runs[sid], True)) for sid in r.slots), default=1.0)
+                prog = dt / sd
+            else:
+                prog = dt
+            r.rem_work_s -= prog
+            ts_obj = tstates[r.task_id]
+            ts_obj.solo_work_s += prog
+            ts_obj.wall_run_s += dt
 
     def _earliest_finish_ts() -> float:
         best = math.inf
+        slot_sd: dict[str, float] = {}
         for sid, runs in slot_runs.items():
-            if not runs:
-                continue
-            sl = slots_by_id[sid]
-            sd = _slot_slowdown(runs, sl.index is not None)
-            for r in runs:
-                rem = max(0.0, r.rem_work_s)
-                fin = now + rem * sd
-                if fin < best:
-                    best = fin
+            if runs and slots_by_id[sid].index is not None:
+                slot_sd[sid] = _slot_slowdown(runs, True)
+        for r in active_runs.values():
+            sd = max((slot_sd.get(sid, 1.0) for sid in r.slots), default=1.0) if r.is_gpu else 1.0
+            rem = max(0.0, r.rem_work_s)
+            fin = now + rem * sd
+            if fin < best:
+                best = fin
         return best
 
     def _next_solver_unlock_ts() -> float | None:
@@ -453,11 +451,12 @@ def simulate(
 
         return best if best < math.inf else None
 
-    def _start_run(tid: str, sid: str) -> bool:
+    def _start_run(tid: str, sid: str, sids: tuple[str, ...] = ()) -> bool:
         ts_obj = tstates[tid]
-        sl = slots_by_id.get(sid)
-        if sl is None or ts_obj.state == "done":
+        run_slots = tuple(sids) if sids else (sid,)
+        if not run_slots or any(x not in slots_by_id for x in run_slots) or ts_obj.state == "done":
             return False
+        sl = slots_by_id[run_slots[0]]
         t = ts_obj.spec
         if ts_obj.is_array:
             if ts_obj.todo <= 0:
@@ -481,14 +480,15 @@ def simulate(
         ts_obj.state = "running"
         if ts_obj.first_start_ts is None:
             ts_obj.first_start_ts = now
-        if sid not in ts_obj.slots_used:
-            ts_obj.slots_used.append(sid)
+        for s_id in run_slots:
+            if s_id not in ts_obj.slots_used:
+                ts_obj.slots_used.append(s_id)
         ts_obj.attempt_seq += 1
         rid = f"{tid}~{ts_obj.attempt_seq}"
         run = _ActiveRun(
             run_id=rid,
             task_id=tid,
-            slot_id=sid,
+            slot_id=run_slots[0],
             host=sl.host,
             line=t.line,
             tier=sl.tier,
@@ -507,9 +507,11 @@ def simulate(
             fairness_group=t.fairness_group,
             family=t.family,
             kind=t.kind,
+            slots=run_slots,
         )
         active_runs[rid] = run
-        slot_runs[sid].append(run)
+        for s_id in run_slots:
+            slot_runs[s_id].append(run)
         task_runs[tid].append(run)
         return True
 
@@ -534,7 +536,8 @@ def simulate(
                 return
             # Worker exits.
             active_runs.pop(run.run_id, None)
-            slot_runs[run.slot_id].remove(run)
+            for s_id in run.slots:
+                slot_runs[s_id].remove(run)
             task_runs[tid].remove(run)
             ts_obj.workers = max(0, ts_obj.workers - 1)
             if ts_obj.todo > 0:
@@ -545,7 +548,8 @@ def simulate(
                 return
         else:
             active_runs.pop(run.run_id, None)
-            slot_runs[run.slot_id].remove(run)
+            for s_id in run.slots:
+                slot_runs[s_id].remove(run)
             task_runs[tid].remove(run)
             ts_obj.workers = 0
             ts_obj.todo = 0
@@ -605,7 +609,8 @@ def simulate(
         preemptions += 1
         ts_obj.preemptions += 1
         active_runs.pop(run_id, None)
-        slot_runs[run.slot_id].remove(run)
+        for s_id in run.slots:
+            slot_runs[s_id].remove(run)
         task_runs[tid].remove(run)
         ts_obj.workers = max(0, ts_obj.workers - 1)
         if run.array:
@@ -668,36 +673,37 @@ def simulate(
             if sl.index is not None:
                 u = min(1.0, sum(r.sm_true for r in runs))
                 slot_util[sid] = round(u, 3)
-            for r in runs:
-                ckpt_ts = None
-                if r.resumable:
-                    age = now - r.started_ts
-                    if age >= _CKPT_INTERVAL_S:
-                        ckpt_ts = r.started_ts + math.floor(age / _CKPT_INTERVAL_S) * _CKPT_INTERVAL_S
-                run_views.append(
-                    RunV(
-                        id=r.run_id,
-                        task=r.task_id,
-                        slot=r.slot_id,
-                        host=r.host,
-                        line=r.line,
-                        priority=r.priority,
-                        D=r.D,
-                        started_ts=r.started_ts,
-                        est_s=r.est_s,
-                        filler=r.filler,
-                        exclusive=r.exclusive,
-                        resumable=r.resumable,
-                        ckpt_ts=ckpt_ts,
-                        array=r.array,
-                        draining=r.draining,
-                        stopping=r.stopping,
-                        fairness_group=r.fairness_group,
-                        family=r.family,
-                        est_known=True,
-                        kind=r.kind,
-                    )
+        for r in active_runs.values():
+            ckpt_ts = None
+            if r.resumable:
+                age = now - r.started_ts
+                if age >= _CKPT_INTERVAL_S:
+                    ckpt_ts = r.started_ts + math.floor(age / _CKPT_INTERVAL_S) * _CKPT_INTERVAL_S
+            run_views.append(
+                RunV(
+                    id=r.run_id,
+                    task=r.task_id,
+                    slot=r.slot_id,
+                    host=r.host,
+                    line=r.line,
+                    priority=r.priority,
+                    D=r.D,
+                    started_ts=r.started_ts,
+                    est_s=r.est_s,
+                    filler=r.filler,
+                    exclusive=r.exclusive,
+                    resumable=r.resumable,
+                    ckpt_ts=ckpt_ts,
+                    array=r.array,
+                    draining=r.draining,
+                    stopping=r.stopping,
+                    fairness_group=r.fairness_group,
+                    family=r.family,
+                    est_known=True,
+                    kind=r.kind,
+                    slots=r.slots,
                 )
+            )
 
         return Snapshot(
             slots=slot_views,
@@ -779,7 +785,7 @@ def simulate(
                 preempted_any = False
                 for d in decisions:
                     if d.kind == "run":
-                        _start_run(d.task, d.slot)
+                        _start_run(d.task, d.slot, d.slots)
                     elif d.kind == "kill":
                         if _preempt_run(d.attempt, is_drain=False):
                             preempted_any = True

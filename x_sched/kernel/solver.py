@@ -158,7 +158,7 @@ def demand(req: Req, age_s: float, samples: dict | None, P=DEFAULTS) -> Req:
             vals[0] = req.vram
     if samples.get('sm'):
         vals[1] = min(1.0, vals[1])
-    return Req(*vals)
+    return Req(*vals, req.gpus)
 
 
 def preempt_cost(r, now: float) -> float:
@@ -250,24 +250,28 @@ class _Round:
         self._coarse_cache = {}
         self._has_paired = bool(s.paired_slowdown)
         for r in s.running:
-            self.slot_families[r.slot].append(r.family or r.task)
-            self.slot_kinds[r.slot].append(r.kind or '')
-            for u, live in ((self.su.get(r.slot), True), (self.fu.get(r.slot), not (r.draining or r.stopping))):
-                if u is not None and live:
-                    u[0] += r.D.vram; u[1] += r.D.sm; u[2] += 1; u[3] = u[3] or r.exclusive
-            if r.slot in self.su_cpu:
-                self.su_cpu[r.slot] += r.D.cpu
-            if r.slot in self.su_eff_sm and (r.D.vram > 0 or r.exclusive):
-                self.su_eff_sm[r.slot] += self._job_eff_sm(r.kind, r.D.sm, r.family or r.task)
+            rsids = r.slots or (r.slot,)
+            ng = max(1, len(rsids))
+            per_slot_cpu = r.D.cpu / ng
+            for rsid in rsids:
+                self.slot_families[rsid].append(r.family or r.task)
+                self.slot_kinds[rsid].append(r.kind or '')
+                for u, live in ((self.su.get(rsid), True), (self.fu.get(rsid), not (r.draining or r.stopping))):
+                    if u is not None and live:
+                        u[0] += r.D.vram; u[1] += r.D.sm; u[2] += 1; u[3] = u[3] or r.exclusive
+                if rsid in self.su_cpu:
+                    self.su_cpu[rsid] += per_slot_cpu
+                if rsid in self.su_eff_sm and (r.D.vram > 0 or r.exclusive):
+                    self.su_eff_sm[rsid] += self._job_eff_sm(r.kind, r.D.sm, r.family or r.task)
+                self.by_slot.setdefault(rsid, []).append(r)
+                if r.fairness_group and rsid in self.slots:
+                    self.group_tier.setdefault(r.fairness_group, self.slots[rsid].tier)
             for hc, live in ((self.hu.get(r.host), True), (self.hf.get(r.host), not (r.draining or r.stopping))):
                 if hc is not None and live:
                     hc[0] += r.D.cpu; hc[1] += r.D.ram
-            self.by_slot.setdefault(r.slot, []).append(r)
             self.by_host.setdefault(r.host, []).append(r)
-            if r.fairness_group and r.slot in self.slots:
-                self.group_tier.setdefault(r.fairness_group, self.slots[r.slot].tier)
             lv = self.lv.setdefault(r.line, [0.0, 0.0])
-            lv[0] += r.D.vram; lv[1] += r.D.cpu
+            lv[0] += r.D.vram * ng; lv[1] += r.D.cpu
         self.tv = sum(x.vram for x in s.slots if x.index is not None and x.state in ('up', 'booting')) or 1.0
         self.tc = sum(h.cpu for h in s.hosts.values()) or 1.0
         self.gres = {h: self.P['gpu_cpu_reserve'] * sum(1 for x in s.slots if x.host == h and x.index is not None and x.state in ('up', 'booting'))
@@ -317,17 +321,21 @@ class _Round:
         self.hwhole, self._hh, self._hh_vram, self._hh_pending, self._oh = set(), None, None, None, None      # Whole-card slots; cached pending heavy/oversized host sets
         fsm, hsm, desc, solo = s.fam_sm, self.P['heavy_sm'], s.desc, self.P['crit_solo']
         for r in s.running:
-            if r.draining or r.stopping or r.slot not in self.slots:
+            if r.draining or r.stopping:
+                continue
+            rsids = tuple(sid for sid in (r.slots or (r.slot,)) if sid in self.slots)
+            if not rsids:
                 continue
             fv = fsm.get(r.family or r.task)
             v = max(r.D.sm, fv) if (r.D.sm > 0 and fv is not None) else (r.D.sm if r.D.sm > 0 else fv)
-            if _heavy(r.kind, v, hsm):
-                if r.kind in WHOLE_KINDS and r.D.vram >= self.P['whole_frac'] * self.slots[r.slot].vram - 1e-9:
-                    self.hwhole.add(r.slot)
-                self.hk[r.slot] += 1
-                self.hlast[r.slot] = max(self.hlast.get(r.slot, 0.0), r.started_ts or 0.0)
-                if desc.get(r.task, 0) >= solo:
-                    self.hcrit.add(r.slot)
+            if len(rsids) > 1 or r.D.gpus > 1 or _heavy(r.kind, v, hsm):
+                for rsid in rsids:
+                    if r.kind in WHOLE_KINDS and r.D.vram >= self.P['whole_frac'] * self.slots[rsid].vram - 1e-9:
+                        self.hwhole.add(rsid)
+                    self.hk[rsid] += 1
+                    self.hlast[rsid] = max(self.hlast.get(rsid, 0.0), r.started_ts or 0.0)
+                    if desc.get(r.task, 0) >= solo:
+                        self.hcrit.add(rsid)
 
     def local_eta(self, t, pools):
         """Earliest non-Colab finish ETA in seconds (queue wait + boot + est_s * tier_speed).
@@ -383,6 +391,8 @@ class _Round:
         """Return a block reason if `t` cannot run on Colab, else ''. Not cached in elig (depends on est_s/resumable/family)."""
         if not (t.req.vram > 0 or t.exclusive):
             return 'Colab only accepts GPU jobs'
+        if t.req.gpus > 1:
+            return 'Colab only supports single-GPU jobs'
         if t.array:
             return 'Colab does not support TaskArray jobs'
         if t.est_s > COLAB_MAX_EST_S and not t.resumable:
@@ -571,28 +581,156 @@ class _Round:
         return hosts
 
     def reserve_for(self, t, pools):
-        """Reserve the least-occupied eligible online GPU large enough for a starving task so no other job stacks onto it."""
-        best = None
+        """Reserve the least-occupied eligible online GPU(s) large enough for a starving task so no other job steals them."""
+        need = max(1, t.req.gpus)
+        lock = self.group_tier.get(t.fairness_group) if t.fairness_group else None
+        if need <= 1:
+            best = None
+            for hname, h in self.hosts_sorted:
+                if hname in self.drive_hosts or self.host_filter(t, h, pools):
+                    continue
+                if t.artifacts_in and stage_plan(self.s, t, h, self.P) is None:
+                    continue          # Skip hosts that lack required artifacts and cannot stage them
+                for sid in self.gpu_slots.get(hname, ()):
+                    sl, u = self.slots[sid], self.su[sid]
+                    if sid in self.reserved or sl.state != 'up' or (lock and sl.tier != lock) or _sv(sl, t) + 1e-9 < t.req.vram or u[3]:
+                        continue
+                    k = (u[0], u[2], sid)
+                    if best is None or k < best[0]:
+                        best = (k, sid)
+            if best:
+                self.reserved[best[1]] = t.id
+                LAST_STARVE[best[1]] = t.id
+            return best[1] if best else None
+        best_host = None
+        now = self.now
         for hname, h in self.hosts_sorted:
             if hname in self.drive_hosts or self.host_filter(t, h, pools):
                 continue
+            if t.req.cpu > h.cpu + 1e-9 or (h.ram > 0 and t.req.ram > h.ram + 1e-9):
+                continue
             if t.artifacts_in and stage_plan(self.s, t, h, self.P) is None:
-                continue          # Skip hosts that lack required artifacts and cannot stage them
+                continue
+            cands = []
             for sid in self.gpu_slots.get(hname, ()):
                 sl, u = self.slots[sid], self.su[sid]
-                if sid in self.reserved or sl.state != 'up' or _sv(sl, t) + 1e-9 < t.req.vram or u[3]:
+                if sid in self.reserved or sl.state != 'up' or (lock and sl.tier != lock) or _sv(sl, t) + 1e-9 < t.req.vram:
                     continue
-                k = (u[0], u[2], sid)
-                if best is None or k < best[0]:
-                    best = (k, sid)
-        if best:
-            self.reserved[best[1]] = t.id
-            LAST_STARVE[best[1]] = t.id
-        return best[1] if best else None
+                if u[2] == 0:
+                    clear_s = 0.0
+                else:
+                    clear_s = max(
+                        (max(0.0, r.est_s - (now - (r.started_ts or now))) for r in self.by_slot.get(sid, ())),
+                        default=0.0,
+                    )
+                cands.append((clear_s, u[0], u[2], sid))
+            if len(cands) < need:
+                continue
+            cands.sort()
+            chosen = cands[:need]
+            hkey = (max(c[0] for c in chosen), sum(c[0] for c in chosen), sum(c[1] for c in chosen), hname)
+            if best_host is None or hkey < best_host[0]:
+                best_host = (hkey, tuple(c[3] for c in chosen))
+        if best_host:
+            for sid in best_host[1]:
+                self.reserved[sid] = t.id
+                LAST_STARVE[sid] = t.id
+            return best_host[1]
+        return None
+
+    def _select_gang(self, scored_slots, need):
+        """Pick `need` lowest-ranked eligible slots on one host without exceeding acquirable quota_group caps."""
+        if len(scored_slots) < need:
+            return None
+        chosen, q_add = [], {}
+        slots, quotas, q_used = self.slots, self.s.quotas, self.quota_used
+        for item in scored_slots:
+            sid = item[3]
+            sl = slots[sid]
+            if sl.state == 'acquirable' and sl.quota_group:
+                qg = sl.quota_group
+                if q_used.get(qg, 0) + q_add.get(qg, 0) >= quotas.get(qg, 10**9):
+                    self._task_quota_wait.add(qg)
+                    continue
+                q_add[qg] = q_add.get(qg, 0) + 1
+            chosen.append(item)
+            if len(chosen) == need:
+                return chosen
+        return None
+
+    def _usable_gang_count(self, fit_sids):
+        """Count how many fitting slots on a host can be used simultaneously without exceeding acquirable quotas."""
+        cnt, q_add = 0, {}
+        slots, quotas, q_used = self.slots, self.s.quotas, self.quota_used
+        for sid in sorted(fit_sids, key=lambda x: (slots[x].state == 'acquirable', x)):
+            sl = slots[sid]
+            if sl.state == 'acquirable' and sl.quota_group:
+                qg = sl.quota_group
+                if q_used.get(qg, 0) + q_add.get(qg, 0) >= quotas.get(qg, 10**9):
+                    continue
+                q_add[qg] = q_add.get(qg, 0) + 1
+            cnt += 1
+        return cnt
+
+    def _best_gang(self, t, pools, *, scoring):
+        need = t.req.gpus
+        hosts = self.elig_hosts(t, pools) if self._default_host_filters else self.hosts_sorted
+        h_checks, s_checks = self._h_checks, self._s_checks
+        ctx = self._ctx.init_task(self, t, pools, eligible_hosts=hosts if self._default_host_filters else None)
+        room, rv_lim = self.room, t.req.vram - 1e-9
+        use_room_skip = self._default_slot_filters and ctx.gpu
+        slots, su = self.slots, self.su
+        best = None
+        for hname, h in hosts:
+            ctx.set_host(self, hname, h)
+            for chk in h_checks:
+                if chk(self, t, ctx) is not None:
+                    break
+            else:
+                if len(ctx.cands) < need or (use_room_skip and room[hname] < rv_lim):
+                    continue
+                eligible = []
+                for sid in ctx.cands:
+                    ctx.sid = sid
+                    ctx.slot = slots[sid]
+                    ctx.usage = su[sid]
+                    for chk in s_checks:
+                        if chk(self, t, ctx) is not None:
+                            break
+                    else:
+                        res = scoring(self, t, ctx)
+                        if isinstance(res, tuple):
+                            score, tie = res
+                        else:
+                            u = ctx.usage
+                            score, tie = float(res), (u[2], 0.0, u[0] - ctx.slot.vram, sid)
+                        eligible.append((1 if ctx.usage[2] > 0 else 0, score, tie, sid))
+                if len(eligible) < need:
+                    continue
+                eligible.sort(key=lambda x: (x[0], x[1], x[2]))
+                chosen = self._select_gang(eligible, need)
+                if not chosen:
+                    continue
+                scores = [x[1] for x in chosen]
+                host_score = max(scores) + 0.01 * sum(scores)
+                n_stacked = sum(x[0] for x in chosen)
+                all_up = all(slots[x[3]].state == 'up' for x in chosen)
+                tier_key = 0 if (n_stacked == 0 and all_up) else 1
+                chosen_sids = tuple(sorted(
+                    (x[3] for x in chosen),
+                    key=lambda s_id: (int(slots[s_id].index) if (slots[s_id].index and slots[s_id].index.isdigit()) else 10**9, s_id),
+                ))
+                host_tie = (n_stacked, tuple(x[2] for x in chosen), chosen_sids)
+                cand_key = (tier_key, host_score, host_tie)
+                if best is None or cand_key < best[0]:
+                    best = (cand_key, host_score, chosen_sids, ctx.stage_plan[1])
+        return None if best is None else (best[1], best[2], best[3])
 
     def best_slot(self, t, pools, *, scoring=None):
         self._task_quota_wait = set()
         score_fn = self.scoring if scoring is None else scoring
+        if t.req.gpus > 1:
+            return self._best_gang(t, pools, scoring=score_fn)
         if self._default_host_filters:
             hosts = self.elig_hosts(t, pools)
         else:
@@ -630,9 +768,11 @@ class _Round:
         return None if best is None else (best[0], best[2], best[3])
 
     def heavy(self, t):
-        """Return True if GPU task `t` is heavy compute (see _heavy). CPU-only tasks return False."""
+        """Return True if GPU task `t` is heavy compute (see _heavy). Multi-GPU tasks are always heavy; CPU-only tasks return False."""
         if t.req.vram <= 0 and not t.exclusive:
             return False
+        if t.req.gpus > 1:
+            return True
         fv = self.s.fam_sm.get(t.family or t.id)
         v = max(t.req.sm, fv) if (t.req.sm > 0 and fv is not None) else (t.req.sm if t.req.sm > 0 else fv)
         return _heavy(t.kind, v, self.P['heavy_sm'])
@@ -649,9 +789,10 @@ class _Round:
                 rem = _instances(t) - self.placed_cnt.get(t.id, 0)
                 if rem > 0 and self.heavy(t):
                     v = t.req.vram
+                    ng = max(1, t.req.gpus)
                     for n, _ in self.elig_hosts(t, t.pools):
                         c = hp.setdefault(n, collections.Counter())
-                        c[v] += rem
+                        c[v] += rem * ng
             self._hh_pending = hp
         return self._hh_pending
 
@@ -782,7 +923,11 @@ class _Round:
         return (1.0 + excess) if found_any else 1.0 + load
 
     def commit_run(self, t, sid, plan):
-        sl, h = self.slots[sid], self.slots[sid].host
+        sids = (sid,) if isinstance(sid, str) else tuple(sid)
+        sid0 = sids[0]
+        sl0 = self.slots[sid0]
+        h = sl0.host
+        ng = len(sids)
         self.placed_cnt[t.id] += 1
         is_hv = (t.req.vram > 0 or t.exclusive) and self.heavy(t)
         if is_hv and self._hh_pending is not None:
@@ -790,64 +935,77 @@ class _Round:
             for n, _ in self.elig_hosts(t, t.pools):
                 cnt = self._hh_pending.get(n)
                 if cnt and cnt.get(v, 0) > 0:
-                    if cnt[v] <= 1:
+                    if cnt[v] <= ng:
                         del cnt[v]
                     else:
-                        cnt[v] -= 1
-        if sl.index is not None and h not in self.drive_hosts and is_hv:
-            self.hk[sid] += 1                 # At most one new heavy job per card per round
-            self.hadd.add(sid)
-            self.hlast[sid] = self.now
-            if self.s.desc.get(t.id, 0) >= self.P['crit_solo']:
-                self.hcrit.add(sid)
-            if self.whole(t, sl):
-                self.hwhole.add(sid)
+                        cnt[v] -= ng
+        if sl0.index is not None and h not in self.drive_hosts and is_hv:
+            is_crit = self.s.desc.get(t.id, 0) >= self.P['crit_solo']
+            for s_id in sids:
+                sl = self.slots[s_id]
+                self.hk[s_id] += 1                 # At most one new heavy job per card per round
+                self.hadd.add(s_id)
+                self.hlast[s_id] = self.now
+                if is_crit:
+                    self.hcrit.add(s_id)
+                if self.whole(t, sl):
+                    self.hwhole.add(s_id)
         deps = tuple(a for a, _ in plan) if plan else ()
         if h in self.drive_hosts:
             self.colab_fam.add(t.family or t.id)
-            if sl.state == 'acquirable':
+            if any(self.slots[s_id].state == 'acquirable' for s_id in sids):
                 self.colab_booting = True
         for a, src in plan:
             if src is not None:
                 dst = self.s.hosts[h].pool
                 if h in self.drive_hosts:                 # Stage Colab work inputs to the relay pool for packaging
                     dst = self.P.get('colab_relay_pool') or 'pool:hub'
-                self.out.append(Decision('stage', task=t.id, slot=sid, artifact=a, src=src, dst=dst))
-        if sl.state in ('acquirable', 'booting'):
-            # Never dispatch `run` onto an acquirable/booting slot; emit `acquire`, reserve the slot, and wait for `up`.
-            if sl.state == 'acquirable':
-                self.out.append(Decision('acquire', slot=sid))
-                self.quota_used[sl.quota_group] = self.quota_used.get(sl.quota_group, 0) + 1
-                self.slots[sid] = _replace_state(sl, 'booting')
-            self.reserved[sid] = t.id
-            self.used_now.add(sid)
+                self.out.append(Decision('stage', task=t.id, slot=sid0, artifact=a, src=src, dst=dst))
+        if any(self.slots[s_id].state in ('acquirable', 'booting') for s_id in sids):
+            # Never dispatch `run` onto an acquirable/booting slot; emit `acquire`, reserve all gang slots, and wait for `up`.
+            for s_id in sids:
+                sl = self.slots[s_id]
+                if sl.state == 'acquirable':
+                    self.out.append(Decision('acquire', slot=s_id))
+                    self.quota_used[sl.quota_group] = self.quota_used.get(sl.quota_group, 0) + 1
+                    self.slots[s_id] = _replace_state(sl, 'booting')
+                self.reserved[s_id] = t.id
+                self.used_now.add(s_id)
             return
-        self.out.append(Decision('run', t.id, sid, '', '', '', '', '', deps))
-        rq, u = t.req, self.su[sid]
-        if self._has_paired:
-            self.slot_families[sid].append(t.family or t.id)
-            self.slot_kinds[sid].append(t.kind or '')
-        was = sl.vram if u[2] == 0 else -1.0 if u[3] else self._hpar(h, 'pack') * sl.vram - u[0]
-        if u[2] == 0 and sl.index is not None:
-            self.occ[h] += 1
-            self.gused[self.base_group.get(h, h)] += 1
-        for u in (u, self.fu[sid]):
-            u[0] += rq.vram; u[1] += rq.sm; u[2] += 1; u[3] = u[3] or t.exclusive
-        self.su_cpu[sid] = self.su_cpu.get(sid, 0.0) + rq.cpu
-        if sl.index is not None:
-            self.su_eff_sm[sid] = self.su_eff_sm.get(sid, 0.0) + self._job_eff_sm(t.kind, rq.sm, t.family or t.id)
+        self.out.append(Decision('run', t.id, sid0, '', '', '', '', '', deps, sids))
+        rq = t.req
+        per_slot_cpu = rq.cpu / ng
+        hpack = self._hpar(h, 'pack')
+        job_esm = self._job_eff_sm(t.kind, rq.sm, t.family or t.id) if sl0.index is not None else 0.0
+        room_changed = False
+        for s_id in sids:
+            sl, u = self.slots[s_id], self.su[s_id]
+            if self._has_paired:
+                self.slot_families[s_id].append(t.family or t.id)
+                self.slot_kinds[s_id].append(t.kind or '')
+            was = sl.vram if u[2] == 0 else -1.0 if u[3] else hpack * sl.vram - u[0]
+            if u[2] == 0 and sl.index is not None:
+                self.occ[h] += 1
+                self.gused[self.base_group.get(h, h)] += 1
+            for uu in (u, self.fu[s_id]):
+                uu[0] += rq.vram; uu[1] += rq.sm; uu[2] += 1; uu[3] = uu[3] or t.exclusive
+            self.su_cpu[s_id] = self.su_cpu.get(s_id, 0.0) + per_slot_cpu
+            if sl.index is not None:
+                self.su_eff_sm[s_id] = self.su_eff_sm.get(s_id, 0.0) + job_esm
+            self.used_now.add(s_id)
+            if sl.index is not None and was >= self.room[h]:
+                room_changed = True
         for hc in (self.hu[h], self.hf[h]):
             hc[0] += rq.cpu; hc[1] += rq.ram
-        if sl.index is None:
+        if sl0.index is None:
             self.hcpu[h] = self.hcpu.get(h, 0) + rq.cpu
             self.hram[h] = self.hram.get(h, 0) + rq.ram
         lv = self.lv.setdefault(t.line, [0.0, 0.0])
-        lv[0] += rq.vram; lv[1] += rq.cpu
+        lv[0] += rq.vram * ng; lv[1] += rq.cpu
         self.shares.pop(t.line, None)
         if t.fairness_group:
-            self.group_tier.setdefault(t.fairness_group, sl.tier)
-        self.used_now.add(sid)
-        if sl.index is not None and was >= self.room[h]:
+            self.group_tier.setdefault(t.fairness_group, sl0.tier)
+        if room_changed:
             self.host_room(h)
 
     def weight(self, t, r):
@@ -856,13 +1014,17 @@ class _Round:
             return P['w_cap']
         if t.priority < r.priority:
             return min(P['w_cap'], 1.0 + r.priority - t.priority)
-        if (r.line != t.line and t.priority <= r.priority and self.norm(t.line, t.req.vram, t.req.cpu) <= 1.0
-                and self.norm(r.line, -r.D.vram, -r.D.cpu) >= 1.0):
+        tv = t.req.vram * max(1, t.req.gpus)
+        rv = r.D.vram * max(1, len(r.slots or (r.slot,)))
+        if (r.line != t.line and t.priority <= r.priority and self.norm(t.line, tv, t.req.cpu) <= 1.0
+                and self.norm(r.line, -rv, -r.D.cpu) >= 1.0):
             return 1.0                    # Reclaim lent fair-share: owner stays <= share and borrower stays >= share
         return 0.0
 
     def try_preempt(self, t, pools):
         """Preempt only when benefit > preempt_cost; if an in-flight drain/kill will free room, just reserve. Returns True if handled."""
+        if t.req.gpus > 1:
+            return False
         P, now, best = self.P, self.now, None
         lock = self.group_tier.get(t.fairness_group) if t.fairness_group else None
         for hname in sorted(self.s.hosts):
@@ -909,10 +1071,12 @@ class _Round:
             self.stopped.add(r.id)
             why = f'preempt for {t.id}: cost {preempt_cost(r, now):.0f}s < benefit'
             self.out.append(Decision('drain' if r.array else 'kill', task=r.task, slot=r.slot, attempt=r.id, reason=why))
-            for u in ((self.fu[r.slot],) if r.slot in self.fu else ()):
-                u[0] -= r.D.vram; u[1] -= r.D.sm; u[2] -= 1
+            for rsid in (r.slots or (r.slot,)):
+                if rsid in self.fu:
+                    u = self.fu[rsid]
+                    u[0] -= r.D.vram; u[1] -= r.D.sm; u[2] -= 1
+                    u[3] = any(x.exclusive for x in self.by_slot.get(rsid, []) if x.id not in self.stopped and not (x.draining or x.stopping))
             self.hf[r.host][0] -= r.D.cpu; self.hf[r.host][1] -= r.D.ram
-        self.fu[sid][3] = any(x.exclusive for x in self.by_slot.get(sid, []) if x.id not in self.stopped and not (x.draining or x.stopping))
         self.reserved[sid] = t.id
         return True
 
@@ -949,7 +1113,7 @@ def solve(s, now: float, *, scoring=legacy_score, host_filters=HOST_FILTERS, slo
     for sl in s.slots:
         if sl.state == 'reclaim':
             for r in R.by_slot.get(sl.id, []):
-                if not (r.draining or r.stopping):
+                if not (r.draining or r.stopping or r.id in R.stopped):
                     R.stopped.add(r.id)
                     out.append(Decision('drain' if r.array else 'kill', task=r.task, slot=sl.id, attempt=r.id, reason='reclaim: owner returned'))
     # Per-line queues dequeued by (filler, effective_priority, over_share, share, submit_ts) for DRF across lines.
@@ -984,7 +1148,7 @@ def solve(s, now: float, *, scoring=legacy_score, host_filters=HOST_FILTERS, slo
         key = (
             pools, t.hosts, t.requires_cap, t.artifacts_in,
             R.group_tier.get(t.fairness_group) if t.fairness_group else None,
-            gpu_t,
+            gpu_t, rq.gpus,
             t.line if line_ex.get(t.line) else '',
             hv_t, (t.family or t.id) if (hv_t and s.thru) else '',
             t.kind in WHOLE_KINDS if hv_t else False,
@@ -1005,7 +1169,7 @@ def solve(s, now: float, *, scoring=legacy_score, host_filters=HOST_FILTERS, slo
                     break
         if not blocked:
             best = False
-            if default_pipeline and default_scoring and not (rq.vram > 0 or t.exclusive or t.artifacts_in or t.prefer or t.fairness_group or t.avoid_slots):
+            if default_pipeline and default_scoring and rq.gpus == 1 and not (rq.vram > 0 or t.exclusive or t.artifacts_in or t.prefer or t.fairness_group or t.avoid_slots):
                 best = R.best_fast(t, pools, vec, False)
             if best is False:
                 R.gain_blocked = False
@@ -1066,7 +1230,7 @@ def explain(s, task_id: str, now: float, *, host_filters=HOST_FILTERS, slot_filt
                 break
         row = dict(host=hname, pool=h.pool, reason=reason)
         if not reason:
-            notes, qs, gain_reasons, any_fit = [], [], [], False
+            notes, qs, slot_waits, gain_reasons, fit_sids = [], [], [], [], []
             for sid in ctx.cands:
                 ctx.set_slot(R, sid)
                 for sf in s_filters:
@@ -1074,29 +1238,59 @@ def explain(s, task_id: str, now: float, *, host_filters=HOST_FILTERS, slot_filt
                     if why is not None:
                         notes.append(f'{sid}: {why}')
                         if sf.queueable:
-                            qs += [max(0.0, r.est_s - (now - r.started_ts)) for r in R.by_slot.get(sid, [])]
+                            rem_list = [max(0.0, r.est_s - (now - r.started_ts)) for r in R.by_slot.get(sid, [])]
+                            qs += rem_list
+                            if rem_list:
+                                slot_waits.append(max(rem_list))
                         if sf.name == 'colab_gain':
                             gain_reasons.append(why)
                         break
                 else:
                     notes.append(f'{sid}: fits now')
-                    any_fit = True
-            if ctx.colab and not any_fit and gain_reasons and not qs:
-                row['reason'] = min(gain_reasons)
-            else:
+                    fit_sids.append(sid)
+            need = max(1, t.req.gpus)
+            if need > 1:
+                usable_fit = R._usable_gang_count(fit_sids)
                 row['slots'] = notes
                 row['stage_s'] = round(ctx.stage_plan[0], 1)
-                row['queue_s'] = 0.0 if any_fit else round(min(qs), 1) if qs else None
                 row['run_s'] = round(t.est_s, 1)
-                row['t_finish_s'] = None if row['queue_s'] is None else round(row['stage_s'] + row['queue_s'] + row['run_s'], 1)
+                if usable_fit >= need:
+                    row['queue_s'] = 0.0
+                    row['t_finish_s'] = round(row['stage_s'] + row['run_s'], 1)
+                else:
+                    row['reason'] = f'gang needs {need} GPUs, only {usable_fit}/{need} fit now'
+                    missing = need - usable_fit
+                    row['queue_s'] = round(sorted(slot_waits)[missing - 1], 1) if len(slot_waits) >= missing else None
+                    row['t_finish_s'] = None if row['queue_s'] is None else round(row['stage_s'] + row['queue_s'] + row['run_s'], 1)
+            else:
+                any_fit = bool(fit_sids)
+                if ctx.colab and not any_fit and gain_reasons and not qs:
+                    row['reason'] = min(gain_reasons)
+                else:
+                    row['slots'] = notes
+                    row['stage_s'] = round(ctx.stage_plan[0], 1)
+                    row['queue_s'] = 0.0 if any_fit else round(min(qs), 1) if qs else None
+                    row['run_s'] = round(t.est_s, 1)
+                    row['t_finish_s'] = None if row['queue_s'] is None else round(row['stage_s'] + row['queue_s'] + row['run_s'], 1)
         rows.append(row)
     return dict(task=task_id, ready=True, pools=sorted(pools) if pools is not None else None, hosts=rows)
 
 
-def admit(task, *, known_tasks, batch=(), slot_caps=None, artifacts=None, script_bytes=None, no_privacy_rules=False) -> list:
+def admit(task, *, known_tasks, batch=(), slot_caps=None, host_gpu_caps=None, artifacts=None, script_bytes=None, no_privacy_rules=False) -> list:
     """Hard admission checks; return a list of rejection reasons (empty list = admitted).
-    `slot_caps` maps pool -> largest usable single-GPU VRAM."""
+    `slot_caps` maps pool -> largest usable single-GPU VRAM; `host_gpu_caps` maps pool -> max GPUs on a single host."""
     why = []
+    gpus = getattr(task.req, 'gpus', 1)
+    if isinstance(gpus, bool) or not isinstance(gpus, int) or gpus < 1:
+        why.append(f'gpus={gpus!r} must be an integer >= 1')
+    elif gpus > 1:
+        if task.req.vram <= 0:
+            why.append(f'gpus={gpus} requires gpu_gib > 0')
+        if host_gpu_caps:
+            allowed_g = {p: c for p, c in host_gpu_caps.items() if task.pools is None or p in task.pools}
+            if allowed_g and max(allowed_g.values()) < gpus:
+                why.append(f'gpus={gpus} exceeds the largest single-host GPU count on allowed pools '
+                           f'({", ".join(f"{p}={c}" for p, c in sorted(allowed_g.items()))})')
     if script_bytes is not None:
         try:
             text = script_bytes.decode('utf-8')

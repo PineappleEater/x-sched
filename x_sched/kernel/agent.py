@@ -4,8 +4,28 @@ Long-polls the hub outbound, launches job process groups with setsid + oom_score
 collects GPU/memory/host receipts, enforces host OOM protection, and operates autonomously while offline.
 Usage: python3 agent.py agent.json"""
 from __future__ import annotations
-import hashlib, hmac, json, os, re, shlex, shutil, signal, subprocess, sys, threading, time, uuid
+import hashlib, hmac, json, os, re, shlex, shutil, signal, socket, subprocess, sys, threading, time, uuid
 import urllib.request
+
+
+def _job_gpu_list(obj) -> list[str]:
+    """Return ordered GPU index strings assigned to a run command or active job dict."""
+    gs = obj.get('gpus')
+    if isinstance(gs, (list, tuple)) and gs:
+        out = [str(x).strip() for x in gs if x is not None and str(x).strip()]
+        if out:
+            return out
+    g = obj.get('gpu')
+    if g is not None and str(g).strip():
+        return [x.strip() for x in str(g).split(',') if x.strip()]
+    return []
+
+
+def _pick_master_port() -> str:
+    """Bind an ephemeral TCP port on 127.0.0.1 and release it for single-host DDP MASTER_PORT."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(('127.0.0.1', 0))
+        return str(s.getsockname()[1])
 
 TORCH_STARTUP = r'''
 # Limits + zero-overhead TF32 fast-path + multi-CUDA leak warning applied lazily when torch is imported.
@@ -654,9 +674,8 @@ class Agent:
                     first = {}
                     with self.lock:
                         for j in self.jobs.values():
-                            if j.get('gpu') is not None:
-                                for gi in str(j['gpu']).split(','):
-                                    first[gi] = min(first.get(gi, now), j.get('t0') or now)
+                            for gi in _job_gpu_list(j):
+                                first[gi] = min(first.get(gi, now), j.get('t0') or now)
                     for g in r.values():
                         g['ext_known'] = 0.0
                         g['card_own_procs'] = 0
@@ -791,7 +810,7 @@ class Agent:
                 row['policy_mode'] = pmode
             if 'acquire_cost' in g:
                 row['acquire_cost'] = g['acquire_cost']
-            mine = [j for j in self.jobs.values() if str(j.get('gpu')) == idx]
+            mine = [j for j in self.jobs.values() if idx in _job_gpu_list(j)]
             s = (gs or {}).get(idx)
             if gs is None or (gs and s is None):
                 row['state'] = 'down'
@@ -1077,7 +1096,7 @@ class Agent:
         warm, minw, mins = cfg.get('receipt_warmup_s', 30), cfg.get('receipt_min_window_s', 120), cfg.get('receipt_min_samples', 3)
         self.gs = self.gpu_state()
         if self.gs and self.cfg.get('slot_mode') == 'shared':
-            _mine_gpus = {gi for j in self.jobs.values() if j.get('gpu') is not None for gi in str(j['gpu']).split(',')}
+            _mine_gpus = {gi for j in self.jobs.values() for gi in _job_gpu_list(j)}
             _uh = getattr(self, '_util_hist', None)
             for _idx, _st in self.gs.items():
                 if not isinstance(_st, dict):
@@ -1132,8 +1151,8 @@ class Agent:
         self.own_mem_gib = round(sum(self.mem.values()), 2)
         on_card = {}
         for j in self.jobs.values():
-            if j.get('gpu') is not None:
-                on_card.setdefault(str(j['gpu']), []).append(j)
+            for gi in _job_gpu_list(j):
+                on_card.setdefault(gi, []).append(j)
         for j in self.jobs.values():
             r = j.setdefault('rcpt', {})
             r.setdefault('cpu_v', CPU_RCPT_V)
@@ -1158,14 +1177,15 @@ class Agent:
                 r['cpu_sum'] = r.get('cpu_sum', 0.0) + j['cpu_cores']
                 r.setdefault('cpu_first', now)
                 r['cpu_last'] = now
-            g = (self.gs or {}).get(str(j.get('gpu'))) if j.get('gpu') is not None else None
+            j_gids = _job_gpu_list(j)
+            g = (self.gs or {}).get(j_gids[0]) if j_gids else None
             j['busy'] = None
             if not g:
                 continue
             peak = (_read_json(self.path('peaks', j['name'] + '.peak.json'), {}) or {}).get('gib')
             own = (g.get('own') or {}).get(j['pid'])
             known_ext = g['ext'] if g.get('ext') is not None else (g.get('ext_known') or 0.0)   # container mode: subtract only confirmed external VRAM
-            alone = len(on_card.get(str(j['gpu']), [])) == 1 and (g.get('ext') is None or g['ext'] < 0.5)
+            alone = all(len(on_card.get(gi, [])) == 1 for gi in j_gids) and (g.get('ext') is None or g['ext'] < 0.5)
             cur = own if own is not None else (max(0.0, g['used'] - known_ext) if alone else None)
             if cur is None:
                 # In container mode with co-located jobs, per-process VRAM from nvidia-smi is unavailable;
@@ -1180,7 +1200,7 @@ class Agent:
                 if r.get('cuda_active_ts') is None and r['vram_peak'] >= 1.5:
                     r['cuda_active_ts'] = now
             # Always record card-level utilization (upper bound even when co-located) while preserving exclusive gpu_busy_ratio semantics.
-            card_jobs = len(on_card.get(str(j['gpu']), []))
+            card_jobs = max((len(on_card.get(gi, [])) for gi in j_gids), default=0)
             if now - j['t0'] >= warm and isinstance(g.get('util'), (int, float)):
                 cu = min(max(g['util'], 0.0), 100.0) / 100
                 if r.get('cuda_active_ts') is None and cu >= 0.05:
@@ -1943,10 +1963,11 @@ class Agent:
         if kind == 'run':
             if c['attempt'] in self.jobs or c['attempt'] in self.waiting:
                 return
-            if self.cfg.get('slot_mode') == 'reserve' and c.get('gpu') is not None and self.cfg.get('gpus_file'):
+            if self.cfg.get('slot_mode') == 'reserve' and _job_gpu_list(c) and self.cfg.get('gpus_file'):
                 booked = {str(k) for k in (_read_json(self.cfg['gpus_file'], {}) or {})}
-                if str(c['gpu']) not in booked:      # refuse to launch on unbooked GPU in reserve mode
-                    self.emit('exit', attempt=c['attempt'], rc=None, reason=f"lost: gpu {c['gpu']} not booked on this host")
+                missing_g = [g for g in _job_gpu_list(c) if g not in booked]
+                if missing_g:      # refuse to launch on unbooked GPU in reserve mode
+                    self.emit('exit', attempt=c['attempt'], rc=None, reason=f"lost: gpu {','.join(missing_g)} not booked on this host")
                     return
             csig = self._code_sig(c)
             if csig and not c.get('_code_ready') and not self._code_is_ready(c, csig):
@@ -2186,7 +2207,8 @@ class Agent:
         sharing half of currently idle cores while deducting bursts granted in the last 120s.
         Disables bursting when 1m load >= cpu_burst_load_max * cores (default 0.75) and splits per-card share when co-locating GPU jobs."""
         cfg, declared = self.cfg, float(c.get('cpu', 1) or 1)
-        gpu = (c.get('gpu_gib') or 0) > 0 and c.get('gpu') is not None
+        c_gids = set(_job_gpu_list(c))
+        gpu = (c.get('gpu_gib') or 0) > 0 and bool(c_gids)
         if gpu:                                       # GPU jobs get at least gpu_cpu_min cores (default 4)
             declared = max(declared, float(cfg.get('gpu_cpu_min', 4)))
         if c.get('cpu_calibrated') or not cfg.get('cpu_burst', True) or cfg.get('exec_wrapper'):
@@ -2199,7 +2221,7 @@ class Agent:
         now = time.time()
         with self.lock:
             recent = sum(j.get('cpu_extra', 0) for j in self.jobs.values() if now - j.get('t0', 0) < 120)
-            same_card = (1 + sum(1 for j in self.jobs.values() if j.get('gpu') is not None and str(j['gpu']) == str(c['gpu']))) if gpu else 1
+            same_card = (1 + sum(1 for j in self.jobs.values() if c_gids & set(_job_gpu_list(j)))) if gpu else 1
         if load1m is not None and load_max > 0 and load1m >= cores * load_max:
             free = 0.0
         else:
@@ -2223,7 +2245,7 @@ class Agent:
         lim = min(float(g.get('limit_gib', total)), float(cap_ov)) if cap_ov is not None else float(g.get('limit_gib', total))
         margin = float(self._pol('gpu_margin_gib', 2.0))
         s = (getattr(self, 'gs', None) or {}).get(str(g_id))
-        mine = [j for j in (getattr(self, 'jobs', None) or {}).values() if str(j.get('gpu')) == str(g_id)]
+        mine = [j for j in (getattr(self, 'jobs', None) or {}).values() if str(g_id) in _job_gpu_list(j)]
         if s:
             own = sum(max(j.get('vram_gib') or 0, j.get('gpu_gib') or 0) for j in mine)
             ext = s['ext'] if s.get('ext') is not None else max(s.get('ext_known') or 0.0, s['used'] - own)
@@ -2240,12 +2262,10 @@ class Agent:
         """Dynamic transient VRAM burst cap: keeps XP_ALLOC_GIB at declared steady-state gib while allowing
         PyTorch memory fraction to absorb short spikes up to min(75% unreserved headroom, max(0.5*gib, min(8G, 0.25*total)))."""
         gib = float(c.get('gpu_gib') or 0.0)
-        if gib <= 0 or c.get('gpu') is None:
+        gids = _job_gpu_list(c)
+        if gib <= 0 or not gids:
             return 0.0
         if c.get('vram_strict_cap') or self.cfg.get('vram_burst') is False:
-            return gib
-        gids = [x.strip() for x in str(c['gpu']).split(',') if x.strip()]
-        if not gids:
             return gib
         caps = []
         for gid in gids:
@@ -2276,11 +2296,11 @@ class Agent:
             return
         for j in list(self.jobs.values()):
             gib = float(j.get('gpu_gib') or 0.0)
-            if gib <= 0 or j.get('gpu') is None:
+            gids = _job_gpu_list(j)
+            if gib <= 0 or not gids:
                 continue
-            gid = str(j['gpu']).split(',')[0].strip()
             gpus_map = getattr(self, 'gpus', None) or {}
-            total = float((gpus_map.get(gid) or {}).get('total_gib', self.cfg.get('gpu_total_gib', 24.0)) or 24.0)
+            total = min(float((gpus_map.get(gid) or {}).get('total_gib', self.cfg.get('gpu_total_gib', 24.0)) or 24.0) for gid in gids)
             cap = self.vram_grant(j)
             if abs(cap - float(j.get('vram_cap_gib') or 0.0)) >= 0.25:
                 j['vram_cap_gib'] = cap
@@ -2292,21 +2312,32 @@ class Agent:
         env = dict(os.environ, **cfg.get('env', {}))
         env.update(cfg.get('env_by_line', {}).get(c.get('line', ''), {}))
         gpus_map = getattr(self, 'gpus', None) or {}
-        gid0 = str(c.get('gpu') or '').split(',')[0].strip()
-        total = (gpus_map.get(gid0) or {}).get('total_gib', cfg.get('gpu_total_gib', 24.0))
-        cap_gib = c['vram_cap_gib'] = self.vram_grant(c) if (gib and c.get('gpu') is not None) else float(gib or 0.0)
+        gids = _job_gpu_list(c)
+        gid0 = gids[0] if gids else ''
+        total = (min((gpus_map.get(gi) or {}).get('total_gib', cfg.get('gpu_total_gib', 24.0)) for gi in gids)
+                 if gids else cfg.get('gpu_total_gib', 24.0))
+        cap_gib = c['vram_cap_gib'] = self.vram_grant(c) if (gib and gids) else float(gib or 0.0)
         frac_s = f'{min(1.0, cap_gib / total):.4f}' if (cap_gib and total) else '0.0000'
         if cap_gib > 0 and not cfg.get('exec_wrapper'):
             self._write_vram_cap_file(c.get('name'), cap_gib, total)
         cpu_s = str(int(cpu) if float(cpu).is_integer() else cpu)
         job_base = re.sub(r'-r\d+$', '', str(c['name'] or ''))
+        cuda_vis = ','.join(gids)
         env.update(XP_MACHINE=cfg.get('job_machine', self.host), XP_WORK=self.work, XP_JOB=c['name'], XP_JOB_BASE=job_base, XP_CPU=cpu_s, XP_CPU_DECLARED=str(c.get('cpu', 1)), XP_GPU_GIB=str(gib),
                    XP_GPU_BURST_GIB=str(cap_gib), XP_GPU_FRACTION=frac_s, SM_GPU_FRACTION=frac_s, WIN_GPU_GIB=str(gib),
-                   CUDA_VISIBLE_DEVICES=str(c['gpu']) if c.get('gpu') is not None else '',
+                   CUDA_VISIBLE_DEVICES=cuda_vis,
                    JOB_PROGRESS=self.path('progress', c['name'] + '.json'), XP_PEAK_FILE=self.path('peaks', c['name'] + '.peak.json'),
                    XP_MEMORY_DIR=self.path('memory', c['name']), XK_CHECKPOINT_FILE=self.path('checkpoints', c['name'] + '.json'),
                    XK_TASK=c.get('task', c['name']), XK_ATTEMPT=c.get('attempt', ''),
                    XK_GIT_COMMIT=str(c.get('git_commit') or ''), XK_GIT_DIFF_SHA=str(c.get('git_diff_sha') or ''))
+        if len(gids) >= 2:
+            env['XP_GPUS'] = str(len(gids))
+            env['XP_GPU_INDICES'] = cuda_vis
+            env['MASTER_ADDR'] = str(cfg.get('master_addr') or '127.0.0.1')
+            env['MASTER_PORT'] = str(c.get('master_port') or cfg.get('master_port') or _pick_master_port())
+        elif gids:
+            env['XP_GPUS'] = '1'
+            env['XP_GPU_INDICES'] = cuda_vis
         # Cap BLAS/OpenMP/NumExpr/tokenizer thread pools and use passive OMP waiting to prevent thread oversubscription.
         for k in ('OMP_NUM_THREADS', 'MKL_NUM_THREADS', 'TORCH_NUM_THREADS',
                   'OPENBLAS_NUM_THREADS', 'BLIS_NUM_THREADS', 'NUMEXPR_NUM_THREADS', 'VECLIB_MAXIMUM_THREADS'):
@@ -2325,7 +2356,7 @@ class Agent:
                 except OSError:
                     pass
         env.update(XP_ALLOC_GIB=str(gib), XP_ATTEMPT_ID=c.get('attempt', ''),
-                   XP_CARD_TIER=self.gpus.get(str(c.get('gpu')), {}).get('tier', ''))      # legacy job env contract
+                   XP_CARD_TIER=self.gpus.get(gid0, {}).get('tier', ''))      # legacy job env contract
         if c.get('xp_py'):                    # resolved interpreter for requested env tag
             env['XP_PY'] = c['xp_py']
             # Prepend the env's bin/ to PATH (without dereferencing symlinks) so env CLI tools like ninja/nvcc resolve first.
@@ -2400,7 +2431,8 @@ class Agent:
             with open(shim, 'w') as f:
                 f.write('exec ' + ' '.join(shlex.quote(str(x)) for x in self.cfg['exec_wrapper']) + ' ' + shlex.quote(sp) + '\n')
             sp = shim
-        j = dict(attempt=aid, task=c['task'], name=c['name'], t0=now, gpu=c.get('gpu'), gpu_gib=c.get('gpu_gib', 0), cpu=c.get('cpu', 1),
+        j_gids = _job_gpu_list(c)
+        j = dict(attempt=aid, task=c['task'], name=c['name'], t0=now, gpu=c.get('gpu'), gpus=j_gids, gpu_gib=c.get('gpu_gib', 0), cpu=c.get('cpu', 1),
                  line=c.get('line', ''), array=c.get('array', False), proto=c.get('item_proto', 'env'), resumable=c.get('resumable'),
                  filler=c.get('filler'), checkpoint_files=c.get('checkpoint_files') or [], script=sp, rcpt={},
                  cpu_granted=c.get('cpu_granted'), cpu_extra=max(0.0, float(c.get('cpu_granted') or 0) - float(c.get('cpu', 1) or 1)))
@@ -2620,11 +2652,11 @@ class Agent:
             if m_inuse:
                 used_gib = self._to_gib(*m_inuse.groups())
         if not m_allow and cap > 0 and used_gib < 0.85 * cap:
-            gpu_id = str(j.get('gpu'))
+            my_gids = set(_job_gpu_list(j))
             aid = j.get('attempt')
             peer_jobs = [
                 oid for oid, oj in (getattr(self, 'jobs', None) or {}).items()
-                if oid != aid and str(oj.get('gpu')) == gpu_id and not oj.get('term_at')
+                if oid != aid and (my_gids & set(_job_gpu_list(oj))) and not oj.get('term_at')
             ]
             other_gib = max(other_proc_gib, max(0.0, card_total - used_gib - free_gib) if (card_total > 0 and m_free) else 0.0)
             card_crammed = bool(m_free) and free_gib < 4.0 and (
