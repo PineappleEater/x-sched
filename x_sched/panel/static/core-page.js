@@ -1,18 +1,18 @@
-/* 2026-11-15 调度负责人：信息栏“调度指标”标签页 + 信息栏“跳到最新” + 顶部指标卡悬停弹层位置修正。
-   数据：/api/brief（xpool_brief.py 每 5 分钟）与 /api/metrics（调度核心 metrics.db，分钟/小时）。只读。 */
+/* Scheduler metrics drawer tab, jump-to-latest button, and KPI popover positioning.
+   Read-only sources: /api/brief and /api/metrics (scheduler core metrics.db). */
 (() => {
   "use strict";
   const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
   const f = (v, n = 0) => (v == null || !Number.isFinite(+v) ? "–" : Number(v).toFixed(n));
-  const RANGES = [["1h", 3600], ["6h", 21600], ["24h", 86400], ["昨晚", -1], ["7d", 604800]];
+  const RANGES = [["1h", 3600], ["6h", 21600], ["24h", 86400], ["Overnight", -1], ["7d", 604800]];
   const REASON = {
-    DEPENDENCY: "等前置", ONE_SATURATED_JOB_PER_CARD: "卡已满载", INSUFFICIENT_GPU_MEMORY: "显存不够",
-    EXCLUSIVE_OCCUPIED: "独占被占", SMQ_DISPATCH_BACKLOG: "vol 派发排队", BLOCKED_PIN_COMPLIANCE: "只能去指定机器",
-    DATA_UNAVAILABLE: "缺数据", HOST_PAUSED: "机器暂停", STALE_OR_UNREACHABLE: "节点失联", WAIT_READY_TIME: "退避中",
-    WAIT_EXT_UTIL_100PCT: "同事满载", LEASE_NOT_ACTIVE: "未预约", UNSPECIFIED: "未说明",
+    DEPENDENCY: "Waiting dep", ONE_SATURATED_JOB_PER_CARD: "Card saturated", INSUFFICIENT_GPU_MEMORY: "Low VRAM",
+    EXCLUSIVE_OCCUPIED: "Exclusive occupied", SMQ_DISPATCH_BACKLOG: "Dispatch backlog", BLOCKED_PIN_COMPLIANCE: "Pinned elsewhere",
+    DATA_UNAVAILABLE: "Missing data", HOST_PAUSED: "Host paused", STALE_OR_UNREACHABLE: "Node unreachable", WAIT_READY_TIME: "Backing off",
+    WAIT_EXT_UTIL_100PCT: "External busy", LEASE_NOT_ACTIVE: "Lease inactive", UNSPECIFIED: "Unspecified",
   };
-  const STATE = { busy: "有作业", no_work: "没有作业", gate: "等前置", compliance: "被指定别处", data_sync_or_soft_pin: "缺数据",
-    router: "能放未放", filler_not_placed: "填空未放", unknown: "状态未知", unattributed: "未归因" };
+  const STATE = { busy: "Busy", no_work: "No work", gate: "Waiting dep", compliance: "Pinned elsewhere", data_sync_or_soft_pin: "Missing data",
+    router: "Runnable unplaced", filler_not_placed: "Filler unplaced", unknown: "Unknown", unattributed: "Unattributed" };
   const PALETTE = ["var(--line-0)", "var(--line-1)", "var(--line-2)", "var(--line-3)", "var(--line-4)", "var(--line-other)"];
   let pane = null, timer = null, busy = false;
   let range = localStorage.dash_sm_range || "6h";
@@ -20,7 +20,7 @@
 
   function span() {
     const now = Date.now() / 1000;
-    if (range === "昨晚") {
+    if (range === "Overnight") {
       const d = new Date(); d.setHours(8, 0, 0, 0);
       let e = d.getTime() / 1000; if (e > now) e -= 86400;
       return [e - 36000, e];
@@ -70,7 +70,7 @@
     `<details class="sm-sec" data-sm-key="${key}" ${open[key] === false ? "" : "open"}><summary><span>${title}</span>${extra}</summary><div class="sm-sec-b">${body}</div></details>`;
 
   function briefBlock(b) {
-    if (!b) return section("brief", "算力简报", '<div class="sm-empty">简报暂不可用</div>');
+    if (!b) return section("brief", "Compute Brief", '<div class="sm-empty">Brief unavailable</div>');
     const now = b.now || {}, hosts = Object.keys(now);
     const cards = hosts.reduce((a, h) => a + (now[h].cards || 0), 0), empty = hosts.reduce((a, h) => a + (now[h].empty || 0), 0);
     const own = hosts.reduce((a, h) => a + (now[h].own || 0), 0), ext = hosts.reduce((a, h) => a + (now[h].ext || 0), 0), tot = hosts.reduce((a, h) => a + (now[h].total || 0), 0);
@@ -79,30 +79,30 @@
     for (const c of Object.values(queue)) for (const [k, v] of Object.entries(c)) { if (k === "DEPENDENCY") dep += v; else pend += v; }
     const lw = b.lowwater || {};
     const stat = (k, v, sub, cls = "") => `<div class="sm-stat ${cls}"><div class="k">${k}</div><div class="v">${v}</div><div class="s">${sub}</div></div>`;
-    let html = `<div class="sm-stats">${stat("可用卡", `${cards - empty}<small>/${cards} 在用</small>`, `空 ${empty} 张`)}${stat("显存", `${f(own)}<small>/${f(tot)} GiB</small>`, `别人 ${f(ext)} · 空 ${f(tot - own - ext)}`)}${stat("排队", `${pend}<small> 被挡</small>`, `等前置 ${dep}`)}${stat("90 分钟后", `${lw.idle_cards_at_lead ?? "–"}<small> 张空</small>`, lw.low ? "低于水位" : `水位 ${lw.threshold_cards ?? 4} 张`, lw.low ? "warn" : "")}</div>`;
+    let html = `<div class="sm-stats">${stat("Usable GPUs", `${cards - empty}<small>/${cards} busy</small>`, `${empty} idle`)}${stat("VRAM", `${f(own)}<small>/${f(tot)} GiB</small>`, `Ext ${f(ext)} · Free ${f(tot - own - ext)}`)}${stat("Queue", `${pend}<small> blocked</small>`, `Dep ${dep}`)}${stat("In 90m", `${lw.idle_cards_at_lead ?? "–"}<small> idle</small>`, lw.low ? "Below low-water" : `Floor ${lw.threshold_cards ?? 4}`, lw.low ? "warn" : "")}</div>`;
     const fc = b.forecast_free_card_h || {};
     if (Object.keys(fc).length)
-      html += `<div class="sm-sub">未来空闲卡时（2h / 6h / 12h）</div><div class="sm-kv">${Object.entries(fc).map(([h, v]) => `<div><span>${esc(h)}</span><b>${f(v["2h"], 1)} · ${f(v["6h"], 1)} · ${f(v["12h"], 1)}</b></div>`).join("")}</div>`;
+      html += `<div class="sm-sub">Forecast free GPU-h (2h / 6h / 12h)</div><div class="sm-kv">${Object.entries(fc).map(([h, v]) => `<div><span>${esc(h)}</span><b>${f(v["2h"], 1)} · ${f(v["6h"], 1)} · ${f(v["12h"], 1)}</b></div>`).join("")}</div>`;
     const walls = (b.data_walls || []).slice(0, 4);
     if (walls.length)
-      html += `<div class="sm-sub">铺数据收益</div>${walls.map((w) => `<div class="sm-item"><div><b>${esc(w.host)}</b> 缺 ${w.labels.map((x) => `<code>${esc(x)}</code>`).join(" ")}</div><div class="sm-meta">${w.jobs} 个作业 · 约 ${f(w.gpu_h, 1)} 卡时 · ${esc(Object.keys(w.lines || {}).join(","))}</div></div>`).join("")}`;
+      html += `<div class="sm-sub">Data staging impact</div>${walls.map((w) => `<div class="sm-item"><div><b>${esc(w.host)}</b> missing ${w.labels.map((x) => `<code>${esc(x)}</code>`).join(" ")}</div><div class="sm-meta">${w.jobs} jobs · ~${f(w.gpu_h, 1)} GPU-h · ${esc(Object.keys(w.lines || {}).join(","))}</div></div>`).join("")}`;
     const lowmem = b.saturated_low_memory || [], over = b.over_reserved || [];
     if (lowmem.length || over.length)
-      html += `<div class="sm-sub">点名</div>${lowmem.slice(0, 4).map((x) => `<div class="sm-item"><div><b>${esc(x.card)}</b> 利用率 ${x.util}% · 显存 ${f(x.own_gib, 1)}/${x.total_gib} GiB</div><div class="sm-meta">可加大 batch：${esc((x.jobs || []).slice(0, 2).join(", "))}</div></div>`).join("")}${over.slice(0, 4).map((o) => `<div class="sm-item"><div><b>${esc(o.job)}</b></div><div class="sm-meta">申请 ${o.alloc_gib} / 峰值 ${o.peak_gib} GiB · ${esc(o.host)}/${esc(o.gpu)}</div></div>`).join("")}`;
+      html += `<div class="sm-sub">Highlights</div>${lowmem.slice(0, 4).map((x) => `<div class="sm-item"><div><b>${esc(x.card)}</b> util ${x.util}% · VRAM ${f(x.own_gib, 1)}/${x.total_gib} GiB</div><div class="sm-meta">Batch headroom: ${esc((x.jobs || []).slice(0, 2).join(", "))}</div></div>`).join("")}${over.slice(0, 4).map((o) => `<div class="sm-item"><div><b>${esc(o.job)}</b></div><div class="sm-meta">Req ${o.alloc_gib} / Peak ${o.peak_gib} GiB · ${esc(o.host)}/${esc(o.gpu)}</div></div>`).join("")}`;
     const age = Math.round((Date.now() / 1000 - (b.ts || 0)) / 60);
-    return section("brief", "算力简报", html, `<em>${age} 分钟前</em>`);
+    return section("brief", "Compute Brief", html, `<em>${age}m ago</em>`);
   }
 
-  // 指标从 2026-11-15 11:09 才开始记录：横轴从第一条数据开始，避免左侧大段空白
+  // Start the time axis at the first recorded sample so sparse histories do not leave leading blank space.
   const axis = (d, P) => ({ t0: P.length ? Math.max(d.start, P[0][0]) : d.start, t1: d.end });
   function poolBlock(d) {
     const P = d.pool_series || [], o = axis(d, P);
-    if (!P.length) return section("pool", "全池显存（可用卡）", '<div class="sm-empty">该时段没有记录</div>');
+    if (!P.length) return section("pool", "Pool VRAM (Usable GPUs)", '<div class="sm-empty">No records in this window</div>');
     const own = P.map(([t, p]) => [t, 0, p.gib_own]), ext = P.map(([t, p]) => [t, p.gib_own, p.gib_used_usable]), free = P.map(([t, p]) => [t, p.gib_used_usable, p.gib_usable]);
     const last = P[P.length - 1][1];
     const body = chart([{ band: 1, pts: free, color: "var(--track)", op: 1 }, { band: 1, pts: ext, color: "var(--foreign)" }, { band: 1, pts: own, color: "var(--line-0)" }, { pts: P.map(([t, p]) => [t, p.gib_alloc]), color: "var(--text-2)", dash: 1, w: 1.4 }], { ...o, h: 130, stacked: true, unit: "G" }) +
-      legend([["我们实际", "var(--line-0)"], ["别人", "var(--foreign)"], ["空余", "var(--track)"], ["本池申请", "var(--text-2)", 1]]);
-    return section("pool", "全池显存（可用卡）", body, `<em>现在 我们 ${f(last.gib_own)} / ${f(last.gib_usable)} GiB</em>`);
+      legend([["Ours (used)", "var(--line-0)"], ["External", "var(--foreign)"], ["Free", "var(--track)"], ["Booked", "var(--text-2)", 1]]);
+    return section("pool", "Pool VRAM (Usable GPUs)", body, `<em>Now ${f(last.gib_own)} / ${f(last.gib_usable)} GiB</em>`);
   }
 
   function queueBlock(d) {
@@ -112,32 +112,32 @@
     for (const [, p] of P) for (const k of Object.keys(p)) if (k.startsWith("blocked_") || k === "cards_empty_usable") keys.add(k);
     const avg = (k) => P.reduce((s, [, p]) => s + (p[k] || 0), 0) / P.length;
     const ks = [...keys].sort((a, b) => avg(b) - avg(a)).slice(0, 5);
-    const name = (k) => (k === "cards_empty_usable" ? "空卡（张）" : REASON[k.slice(8)] || k.slice(8));
+    const name = (k) => (k === "cards_empty_usable" ? "Idle GPUs" : REASON[k.slice(8)] || k.slice(8));
     const body = chart(ks.map((k, i) => ({ pts: P.map(([t, p]) => [t, p[k] ?? 0]), color: PALETTE[i % PALETTE.length], w: 1.5 })), { ...o, h: 110 }) +
       legend(ks.map((k, i) => [name(k), PALETTE[i % PALETTE.length]]));
-    return section("queue", "空卡与排队原因", body);
+    return section("queue", "Idle GPUs & Queue Reasons", body);
   }
 
   function cardsBlock(d) {
     const cs = d.cards || [];
-    if (!cs.length) return section("cards", "每张卡", '<div class="sm-empty">该时段没有记录</div>');
+    if (!cs.length) return section("cards", "Per-GPU Stats", '<div class="sm-empty">No records in this window</div>');
     const rows = cs.map((c) => {
       const t = c.total || 1, own = Math.max(0, c.own || 0), ext = Math.max(0, c.ext || 0);
       const pw = Math.min(100, (own / t) * 100), ew = Math.min(100 - pw, (ext / t) * 100);
-      const top = Object.entries(c.states || {}).filter(([k]) => k !== "有作业").sort((a, b) => b[1] - a[1])[0];
+      const top = Object.entries(c.states || {}).filter(([k]) => k !== "Busy" && k !== "busy").sort((a, b) => b[1] - a[1])[0];
       const tag = top && top[1] >= 0.2 ? `<span class="sm-tag">${esc(top[0])} ${f(top[1] * 100)}%</span>` : "";
       const u = c.util;
       const ucls = u == null ? "" : u >= 80 ? "hi" : u >= 40 ? "mid" : "lo";
-      return `<div class="sm-card" title="覆盖 ${f(c.coverage * 100)}% · 申请 ${f(c.alloc, 1)} GiB · 平均作业数 ${f(c.jobs, 1)}"><div class="sm-card-h"><span class="sm-card-n">${esc(c.host)} <b>GPU${esc(c.gpu)}</b></span>${tag}<span class="sm-util ${ucls}">${f(u)}%</span></div><div class="sm-bar"><i class="own" style="width:${pw}%"></i><i class="ext" style="width:${ew}%"></i>${c.alloc ? `<s style="left:${Math.min(100, (c.alloc / t) * 100)}%"></s>` : ""}</div><div class="sm-card-f"><span>我们 ${f(own, 1)} · 别人 ${f(ext, 1)}</span><span>空 ${f(c.free, 1)} / ${f(t)} GiB</span></div></div>`;
+      return `<div class="sm-card" title="Coverage ${f(c.coverage * 100)}% · Booked ${f(c.alloc, 1)} GiB · Avg jobs ${f(c.jobs, 1)}"><div class="sm-card-h"><span class="sm-card-n">${esc(c.host)} <b>GPU${esc(c.gpu)}</b></span>${tag}<span class="sm-util ${ucls}">${f(u)}%</span></div><div class="sm-bar"><i class="own" style="width:${pw}%"></i><i class="ext" style="width:${ew}%"></i>${c.alloc ? `<s style="left:${Math.min(100, (c.alloc / t) * 100)}%"></s>` : ""}</div><div class="sm-card-f"><span>Ours ${f(own, 1)} · Ext ${f(ext, 1)}</span><span>Free ${f(c.free, 1)} / ${f(t)} GiB</span></div></div>`;
     }).join("");
-    return section("cards", "每张卡（时段均值）", rows + legend([["我们", "var(--line-0)"], ["别人", "var(--foreign)"], ["申请线", "var(--text-2)", 1]]));
+    return section("cards", "Per-GPU (Window Mean)", rows + legend([["Ours", "var(--line-0)"], ["External", "var(--foreign)"], ["Booked", "var(--text-2)", 1]]));
   }
 
   function linesBlock(d) {
     const L = d.line_series || {};
     const rows = Object.entries(L).map(([k, v]) => { const n = v.length || 1, m = (i) => v.reduce((s, r) => s + r[i], 0) / n; return [k, m(1), m(2), m(3)]; }).sort((a, b) => b[2] - a[2]);
     if (!rows.length) return "";
-    return section("lines", "各线占用", `<table class="sm-table"><tr><th>线</th><th>在跑</th><th>申请 GiB</th><th>排队</th></tr>${rows.map((r) => `<tr><td>${esc(r[0])}</td><td>${f(r[1], 1)}</td><td>${f(r[2])}</td><td>${f(r[3])}</td></tr>`).join("")}</table>`);
+    return section("lines", "Per-Line Usage", `<table class="sm-table"><tr><th>Line</th><th>Running</th><th>Booked GiB</th><th>Queued</th></tr>${rows.map((r) => `<tr><td>${esc(r[0])}</td><td>${f(r[1], 1)}</td><td>${f(r[2])}</td><td>${f(r[3])}</td></tr>`).join("")}</table>`);
   }
 
   async function load() {
@@ -146,14 +146,14 @@
     const [a, b] = span();
     try {
       const [m, br] = await Promise.all([
-        fetch(`/api/metrics?start=${a}&end=${b}`).then((r) => r.json()).catch(() => ({ error: "指标读取失败" })),
+        fetch(`/api/metrics?start=${a}&end=${b}`).then((r) => r.json()).catch(() => ({ error: "Failed to load metrics" })),
         fetch("/api/brief").then((r) => r.json()).catch(() => ({})),
       ]);
       const scroll = pane.scrollTop;
-      const head = `<div class="sm-top"><div class="sm-seg">${RANGES.map(([n]) => `<button data-sm-range="${n}" aria-pressed="${n === range}">${n}</button>`).join("")}</div><span class="sm-res">${m.error ? esc(m.error) : `每点 ${Math.round((m.step || 60) / 60)} 分钟`}</span></div>`;
+      const head = `<div class="sm-top"><div class="sm-seg">${RANGES.map(([n]) => `<button data-sm-range="${n}" aria-pressed="${n === range}">${n}</button>`).join("")}</div><span class="sm-res">${m.error ? esc(m.error) : `${Math.round((m.step || 60) / 60)}m / pt`}</span></div>`;
       pane.innerHTML = head + briefBlock(br.brief) + (m.error ? "" : poolBlock(m) + queueBlock(m) + cardsBlock(m) + linesBlock(m)) +
-        (br.text ? `<details class="sm-sec" data-sm-key="full" ${open.full ? "open" : ""}><summary><span>完整简报（文本）</span></summary><pre class="sm-pre">${esc(br.text)}</pre></details>` : "") +
-        `<div class="sm-foot">数据：调度核心 metrics.db（router 每 2.5 s 采样，按分钟落盘）与算力简报。缺观测留空，不按 0 计。</div>`;
+        (br.text ? `<details class="sm-sec" data-sm-key="full" ${open.full ? "open" : ""}><summary><span>Full Brief (Text)</span></summary><pre class="sm-pre">${esc(br.text)}</pre></details>` : "") +
+        `<div class="sm-foot">Sources: scheduler metrics.db (sampled every 2.5s, aggregated per minute) and compute brief. Missing telemetry is left blank, not counted as 0.</div>`;
       pane.scrollTop = scroll;
     } finally {
       busy = false;
@@ -174,7 +174,7 @@
     }, true);
   }
 
-  /* ---- 信息栏：一键跳到最新（最下面） ---- */
+  /* ---- Drawer: jump to latest (bottom) ---- */
   let jumpBtn = null, drawerEl = null;
   function activeScroller() {
     if (!drawerEl) return null;
@@ -198,15 +198,15 @@
     jumpBtn.className = "side-jump";
     jumpBtn.type = "button";
     jumpBtn.hidden = true;
-    jumpBtn.setAttribute("aria-label", "跳到最新（最下面）");
-    jumpBtn.innerHTML = '<svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3v9M3.5 8.5 8 13l4.5-4.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>最新';
+    jumpBtn.setAttribute("aria-label", "Jump to latest");
+    jumpBtn.innerHTML = '<svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3v9M3.5 8.5 8 13l4.5-4.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>Latest';
     jumpBtn.onclick = () => { const s = activeScroller(); if (s) s.scrollTo({ top: s.scrollHeight, behavior: "smooth" }); };
     drawer.append(jumpBtn);
     drawer.addEventListener("scroll", updateJump, true);
     setInterval(() => { if (!drawer.hidden) updateJump(); }, 1000);
   }
 
-  /* ---- 顶部指标卡悬停弹层：靠右的卡向左展开，避免出屏 ---- */
+  /* ---- Top KPI hover popovers: flip right-edge cards left so they stay in viewport ---- */
   function fixPops() {
     for (const k of document.querySelectorAll(".kpi2:hover, .kpi2:focus-within")) {
       const p = k.querySelector(".kpi-pop");
@@ -243,13 +243,13 @@
           })[c],
       ),
     labels = {
-      user: "我（用户）",
+      user: "Me (User)",
       nlp: "NLP Lead",
       vision: "Vision Lead",
       systems: "Systems Lead",
       bio: "Bio Lead",
-      system: "系统告警",
-      agent: "调度 agent",
+      system: "System Alerts",
+      agent: "Scheduler Agent",
     },
     state = {
       participant: "all",
@@ -273,7 +273,7 @@
       chatCursor: 0,
       chatKey: "",
       raw: false,
-      sideFilter: "全部",
+      sideFilter: "All",
       error: "",
     };
   async function get(path) {
@@ -300,7 +300,7 @@
           body: JSON.stringify(body),
         });
         const d = await r.json();
-        if (!r.ok || d.error) throw Error(d.error || "操作被拒绝");
+        if (!r.ok || d.error) throw Error(d.error || "Action rejected");
         return d;
       });
     writing = work;
@@ -316,9 +316,9 @@
       !JSON.stringify(e).toLowerCase().includes(state.query.toLowerCase())
     )
       return false;
-    if (side && state.sideFilter !== "全部") {
-      const kinds = { 放置: ["placed"], 失败: ["failed"], 值班: ["operator"] };
-      if (!kinds[state.sideFilter].includes(e.kind)) return false;
+    if (side && state.sideFilter !== "All") {
+      const kinds = { Placed: ["placed"], Failed: ["failed"], Operator: ["operator"] };
+      if (!kinds[state.sideFilter]?.includes(e.kind)) return false;
     }
     return true;
   }
@@ -341,7 +341,7 @@
         .filter(([, v]) => v !== undefined && v !== null && v !== "")
         .map(([k, v]) =>
           k === "job"
-            ? `<button class="core-chip" data-core-job="${esc(v)}" title="查看作业等待原因">${esc(v)}</button>`
+            ? `<button class="core-chip" data-core-job="${esc(v)}" title="Inspect job wait reason">${esc(v)}</button>`
             : `<span class="core-chip ${k === "line" ? "core-line" : ""}" ${k === "line" ? `data-line="${esc(v)}"` : ""}>${k === "GPU" ? "GPU " : k === "version" ? "v" : ""}${esc(v)}</span>`,
         )
         .join("") +
@@ -350,12 +350,12 @@
   }
   function text(v) {
     return esc(v).replace(
-      /(\b\d+(?:\.\d+)?\s*(?:GiB|GB|%|分钟|小时|s|h)\b)/g,
+      /(\b\d+(?:\.\d+)?\s*(?:GiB|GB|%|min|hr|s|h)\b)/g,
       '<span class="core-number">$1</span>',
     );
   }
   function event(e, inline = false) {
-    let raw = String(e.text || "").replace(/[：:]\s*ETA\s*未知/g, "：仍在等待"),
+    let raw = String(e.text || "").replace(/:\s*ETA\s*unknown/gi, ": still waiting"),
       blob = "";
     const jm = raw.match(/\s*·?\s*(\{[\s\S]*\})\s*$/);
     if (jm && jm.index > 0) {
@@ -364,7 +364,7 @@
     }
     const jobInText = e.job && raw.includes(String(e.job)),
       meta = chips({ ...e, job: jobInText ? undefined : e.job });
-    return `<article class="${inline ? "core-inline" : "core-event"} core-ev ${e.critical ? "critical" : ""}" style="--event-color:var(--c-${esc(e.color)})" data-event-id="${esc(e.id)}" data-key="core-event-${esc(e.id)}"><time class="core-time">${time(e.ts)}</time><div class="core-ev-main"><span class="core-event-type">${esc(e.icon)} ${esc(e.label)}</span> <span class="core-event-text" title="${esc(raw.length > 90 ? raw : "")}">${text(raw)}</span> ${meta}${e.raw || blob ? `<details class="core-evidence"><summary title="原始证据">证据</summary><pre>${esc([blob, e.raw].filter(Boolean).join("\n"))}</pre></details>` : ""}</div></article>`;
+    return `<article class="${inline ? "core-inline" : "core-event"} core-ev ${e.critical ? "critical" : ""}" style="--event-color:var(--c-${esc(e.color)})" data-event-id="${esc(e.id)}" data-key="core-event-${esc(e.id)}"><time class="core-time">${time(e.ts)}</time><div class="core-ev-main"><span class="core-event-type">${esc(e.icon)} ${esc(e.label)}</span> <span class="core-event-text" title="${esc(raw.length > 90 ? raw : "")}">${text(raw)}</span> ${meta}${e.raw || blob ? `<details class="core-evidence"><summary title="Raw evidence">Evidence</summary><pre>${esc([blob, e.raw].filter(Boolean).join("\n"))}</pre></details>` : ""}</div></article>`;
   }
   function grouped(events) {
     const groups = [];
@@ -382,7 +382,7 @@
         const key = g.key + "|" + g.rows[0].id;
         state.groupRows.set(key, g.rows);
         const open = state.openGroups.has(key);
-        return `<details class="core-event" data-core-group="${esc(key)}" style="--event-color:var(--c-${esc(g.rows[0].color)})" ${open ? "open" : ""}><summary class="core-ev"><time class="core-time">${time(g.rows[0].ts)}</time><div class="core-ev-main"><span class="core-event-type">${esc(g.rows[0].icon)} ${esc(g.rows[0].label)} ×${g.rows.length}</span> <span class="core-event-text">${(() => { const jobs = [...new Set(g.rows.map((e) => e.job).filter(Boolean))], head = esc(g.rows[0].machine || g.rows[0].line || "全部"); return jobs.length ? head + " · " + esc(jobs.slice(0, 2).join("、")) + (jobs.length > 2 ? " 等 " + jobs.length + " 个" : "") : head + " · " + esc(String(g.rows[0].text || "").replace(/\s*·?\s*\{[\s\S]*\}\s*$/, "").slice(0, 60)); })()}</span><small class="core-ev-more">展开</small></div></summary><div data-core-group-body>${open ? g.rows.map((e) => event(e, true)).join("") : ""}</div></details>`;
+        return `<details class="core-event" data-core-group="${esc(key)}" style="--event-color:var(--c-${esc(g.rows[0].color)})" ${open ? "open" : ""}><summary class="core-ev"><time class="core-time">${time(g.rows[0].ts)}</time><div class="core-ev-main"><span class="core-event-type">${esc(g.rows[0].icon)} ${esc(g.rows[0].label)} ×${g.rows.length}</span> <span class="core-event-text">${(() => { const jobs = [...new Set(g.rows.map((e) => e.job).filter(Boolean))], head = esc(g.rows[0].machine || g.rows[0].line || "All"); return jobs.length ? head + " · " + esc(jobs.slice(0, 2).join(", ")) + (jobs.length > 2 ? " + " + (jobs.length - 2) + " more" : "") : head + " · " + esc(String(g.rows[0].text || "").replace(/\s*·?\s*\{[\s\S]*\}\s*$/, "").slice(0, 60)); })()}</span><small class="core-ev-more">Expand</small></div></summary><div data-core-group-body>${open ? g.rows.map((e) => event(e, true)).join("") : ""}</div></details>`;
       })
       .join("");
   }
@@ -560,8 +560,8 @@
       const pending = ["core-journal-feed", "core-priority"].some(
         (id) => $(id)?.__corePending,
       );
-      if (n.textContent !== (pending ? "增量同步中" : ""))
-        n.textContent = pending ? "增量同步中" : "";
+      if (n.textContent !== (pending ? "Syncing..." : ""))
+        n.textContent = pending ? "Syncing..." : "";
     }
   }, 310);
 
@@ -581,14 +581,14 @@
         sorted()
           .filter((e) => filter(e))
           .slice(-(state.journalLimit || 300)),
-      ) || '<div class="core-empty">今天暂无符合筛选的事件</div>',
+      ) || '<div class="core-empty">No matching events today</div>',
     );
     if (near) feed.scrollTop = feed.scrollHeight;
     else feed.scrollTop = scroll;
     const btn = $("core-new-events");
     const hidden = state.follow || !state.newCount;
     if (btn.hidden !== hidden) btn.hidden = hidden;
-    const title = `有 ${state.newCount} 条新事件 ↓`;
+    const title = `${state.newCount} new events ↓`;
     if (btn.textContent !== title) btn.textContent = title;
     renderSide();
   }
@@ -604,13 +604,13 @@
       feed,
       state.raw
         ? `<pre>${esc(rows.map((e) => e.raw || e.text).join("\n"))}</pre>`
-        : grouped(rows) || '<div class="core-empty">暂无事件</div>',
+        : grouped(rows) || '<div class="core-empty">No events</div>',
     );
     if (near) feed.scrollTop = feed.scrollHeight;
   }
   function threadButtons() {
     const entries = [
-      { thread: "all", last: { body: "用户、agent 与各线总指挥的全部往来" } },
+      { thread: "all", last: { body: "All threads across user, scheduler agent, and line leads" } },
       ...state.threads,
     ];
     setHTML(
@@ -618,7 +618,7 @@
       entries
         .map(
           (t) =>
-            `<button class="core-thread ${state.participant === t.thread ? "core-selected" : ""}" data-core-thread="${esc(t.thread)}" aria-pressed="${state.participant === t.thread}"><span>${t.thread === "all" ? "全部参与方" : esc(labels[t.thread] || t.thread)} <span class="core-unread">${t.thread === "system" ? noticeRows().filter((n) => !n.handled).length || "" : t.unread || ""}</span></span><small>${esc(previewText(t.last?.body) || "暂无会话")}</small></button>`,
+            `<button class="core-thread ${state.participant === t.thread ? "core-selected" : ""}" data-core-thread="${esc(t.thread)}" aria-pressed="${state.participant === t.thread}"><span>${t.thread === "all" ? "All Participants" : esc(labels[t.thread] || t.thread)} <span class="core-unread">${t.thread === "system" ? noticeRows().filter((n) => !n.handled).length || "" : t.unread || ""}</span></span><small>${esc(previewText(t.last?.body) || "No messages")}</small></button>`,
         )
         .join(""),
     );
@@ -627,62 +627,62 @@
       entries
         .map(
           (t) =>
-            `<button data-core-thread="${esc(t.thread)}" aria-pressed="${state.participant === t.thread}">${t.thread === "all" ? "全部" : esc(labels[t.thread] || t.thread)}</button>`,
+            `<button data-core-thread="${esc(t.thread)}" aria-pressed="${state.participant === t.thread}">${t.thread === "all" ? "All" : esc(labels[t.thread] || t.thread)}</button>`,
         )
         .join(""),
     );
   }
   function deadlineLabel(value) {
-    if (!value) return "未设截止";
+    if (!value) return "No deadline";
     let at = Number(value);
     if (!Number.isFinite(at)) at = Date.parse(value) / 1000;
     else if (at > 1e12) at /= 1000;
-    if (!Number.isFinite(at)) return "截止时间未提供";
+    if (!Number.isFinite(at)) return "Deadline unavailable";
     const seconds = at - Date.now() / 1000;
     return (
       '<span class="' +
       (seconds < 0 ? "core-rank-down" : "core-deadline") +
-      '">截止 T' +
+      '">Due T' +
       (seconds < 0 ? "+" : "−") +
       Math.ceil(Math.abs(seconds) / 60) +
-      " 分钟</span>"
+      "m</span>"
     );
   }
   function renderAttention(rows) {
     const pending = rows.filter((a) => !a.handled),
       handled = rows.filter((a) => a.handled),
       render = (a) =>
-        `<details class="core-attention" data-key="attention-${esc(a.kind + "|" + a.name)}"><summary><span class="core-chip core-line" data-line="${esc(a.line || "")}">${esc(a.line || "其他")}</span> <span class="core-job">${esc(a.name)}</span><br><b>${esc(a.status || "需要处理")}</b> · ${esc(a.reason)}</summary><pre>${esc(JSON.stringify(a.evidence || {}, null, 2))}</pre></details>`;
+        `<details class="core-attention" data-key="attention-${esc(a.kind + "|" + a.name)}"><summary><span class="core-chip core-line" data-line="${esc(a.line || "")}">${esc(a.line || "Other")}</span> <span class="core-job">${esc(a.name)}</span><br><b>${esc(a.status || "Action needed")}</b> · ${esc(a.reason)}</summary><pre>${esc(JSON.stringify(a.evidence || {}, null, 2))}</pre></details>`;
     setHTML(
       $("core-attention"),
       pending.map(render).join("") ||
-        '<p class="core-empty">当前没有需要人工处理的调度异常</p>',
+        '<p class="core-empty">No scheduler issues requiring manual attention</p>',
     );
     setHTML(
       $("core-handled"),
-      "<summary>已接手 / 已处理（" +
+      "<summary>Handled (" +
         handled.length +
-        "）</summary>" +
+        ")</summary>" +
         handled.map(render).join(""),
     );
     const h = $("core-attention-title"),
-      title = "需要人处理 · " + pending.length;
+      title = "Needs Attention · " + pending.length;
     if (h && h.textContent !== title) h.textContent = title;
   }
   function renderExtraSidebar(d) {
     setHTML(
       $("core-next-plan"),
-      "<summary>接下来的排期</summary><div>" +
+      "<summary>Upcoming Schedule</summary><div>" +
         ((d.next_plan || [])
           .map(
             (j) =>
-              `<p class="core-plan-line"><b class="core-job">${esc(j.name)}</b><br>${esc(j.target_machine || "落点未定")}${j.target_gpu != null ? " GPU" + esc(j.target_gpu) : ""} · ${j.est_start ? time(j.est_start) : "预计开始未提供"}${j.est_dur_s ? " · 约 " + Math.ceil(j.est_dur_s / 60) + " 分钟" : ""}</p>`,
+              `<p class="core-plan-line"><b class="core-job">${esc(j.name)}</b><br>${esc(j.target_machine || "Unassigned")}${j.target_gpu != null ? " GPU" + esc(j.target_gpu) : ""} · ${j.est_start ? time(j.est_start) : "Start ETA pending"}${j.est_dur_s ? " · ~" + Math.ceil(j.est_dur_s / 60) + "m" : ""}</p>`,
           )
-          .join("") || "<p>暂无可用排期</p>") +
+          .join("") || "<p>No scheduled items</p>") +
         "</div>",
     );
-    const source = String(d.brief || "暂无今日简报"),
-      parts = [...source.matchAll(/\*\*(.+?)\*\*：([\s\S]*?)(?=\n\s*\*\*|$)/g)],
+    const source = String(d.brief || "No daily brief yet"),
+      parts = [...source.matchAll(/\*\*(.+?)\*\*:\s*([\s\S]*?)(?=\n\s*\*\*|$)/g)],
       html = parts.length
         ? "<dl>" +
           parts
@@ -691,13 +691,13 @@
                 "<dt>" +
                 esc(k) +
                 "</dt><dd>" +
-                esc(v.trim()).replace(/；/g, "<br>") +
+                esc(v.trim()).replace(/;\s*/g, "<br>") +
                 "</dd>",
             )
             .join("") +
           "</dl>"
         : "<p>" + esc(source).replace(/\n/g, "<br>") + "</p>";
-    setHTML($("core-today-brief"), "<summary>今日简报</summary>" + html);
+    setHTML($("core-today-brief"), "<summary>Daily Brief</summary>" + html);
   }
   function pruneLegacyCore(root) {
     for (const node of [...root.children])
@@ -740,7 +740,7 @@
       fresh = st.ts && Date.now() / 1000 - st.ts < 120;
     setHTML(
       $("core-kpi-line"),
-      `<span>调度器 <b class="${fresh ? "core-status-good" : "core-status-warn"}">${fresh ? "正常" : "状态待更新"}</b></span><span>排队 <b>${stableStatusCount("pending", st.pending)}</b>（可放 ${stableStatusCount("runnable", st.runnable)}）</span><span>在跑 <b>${stableStatusCount("running", st.running)}</b></span><span>值班 agent <b class="core-money">$${Number(wallet.monthly_usd || 0).toFixed(2)} / $${Number(wallet.monthly_limit || 10).toFixed(0)}</b></span><span>需要你 <b class="${needs.length ? "core-status-warn" : ""}">${stableStatusCount("needs-user", needs.length)}</b></span>`,
+      `<span>Scheduler <b class="${fresh ? "core-status-good" : "core-status-warn"}">${fresh ? "Healthy" : "Updating"}</b></span><span>Queued <b>${stableStatusCount("pending", st.pending)}</b> (runnable ${stableStatusCount("runnable", st.runnable)})</span><span>Running <b>${stableStatusCount("running", st.running)}</b></span><span>On-call Agent <b class="core-money">$${Number(wallet.monthly_usd || 0).toFixed(2)} / $${Number(wallet.monthly_limit || 10).toFixed(0)}</b></span><span>Needs You <b class="${needs.length ? "core-status-warn" : ""}">${stableStatusCount("needs-user", needs.length)}</b></span>`,
     );
   }
   function persistCoreFilters() {
@@ -799,7 +799,7 @@
   }
   function pinnedBrief() {
     return state.thread === "system" && state.data?.brief
-      ? `<article class="core-message core-pinned" data-key="system-daily-brief"><header>系统 · 今日简报</header><div class="core-body">${esc(state.data.brief).replace(/\*\*([^*]+)\*\*/g, "<b>$1</b>")}</div></article>`
+      ? `<article class="core-message core-pinned" data-key="system-daily-brief"><header>System · Daily Brief</header><div class="core-body">${esc(state.data.brief).replace(/\*\*([^*]+)\*\*/g, "<b>$1</b>")}</div></article>`
       : "";
   }
   function noticeRows() {
@@ -810,10 +810,10 @@
           reason: n.text,
           handled: ["resolved", "false_alarm"].includes(n.state),
           status: {
-            delivered: "已送达",
-            replied: "已回复",
-            resolved: "已解决",
-            false_alarm: "误报",
+            delivered: "Delivered",
+            replied: "Replied",
+            resolved: "Resolved",
+            false_alarm: "False alarm",
           }[n.state],
           evidence: n.resolution_evidence,
         }))
@@ -850,20 +850,20 @@
     );
   }
   function noticeStatus(n) {
-    return n.status === "误报"
-      ? "误报"
+    return n.status === "False alarm"
+      ? "False alarm"
       : n.handled
-        ? "已解决"
-        : n.status || "已送达";
+        ? "Resolved"
+        : n.status || "Delivered";
   }
   function noticeCards() {
     const show = $("core-show-resolved")?.checked;
     return noticeRows()
       .filter((n) => state.thread === "all" || n.line === state.thread)
-      .filter((n) => show || !["已解决", "误报"].includes(noticeStatus(n)))
+      .filter((n) => show || !["Resolved", "False alarm"].includes(noticeStatus(n)))
       .map(
         (n) =>
-          `<article class="core-message core-notice" data-key="notice-${esc(n.notice_id)}"><header><span><b class="core-who" data-who="agent">值班 agent</b> → <b class="core-who" data-who="${esc(n.line)}">${esc(labels[n.line] || n.line)}</b></span><span class="core-notice-status">${noticeStatus(n)}</span></header><div class="core-body">${esc(n.reason)}</div><details><summary>通知与处理证据</summary><pre>${esc(JSON.stringify(n.evidence || {}, null, 2))}</pre></details></article>`,
+          `<article class="core-message core-notice" data-key="notice-${esc(n.notice_id)}"><header><span><b class="core-who" data-who="agent">On-call Agent</b> → <b class="core-who" data-who="${esc(n.line)}">${esc(labels[n.line] || n.line)}</b></span><span class="core-notice-status">${noticeStatus(n)}</span></header><div class="core-body">${esc(n.reason)}</div><details><summary>Notice & resolution evidence</summary><pre>${esc(JSON.stringify(n.evidence || {}, null, 2))}</pre></details></article>`,
       )
       .join("");
   }
@@ -871,7 +871,7 @@
     const show = $("core-show-resolved")?.checked;
     if (show) return false;
     const n = sourceNotice(m);
-    return n && ["已解决", "误报"].includes(noticeStatus(n));
+    return n && ["Resolved", "False alarm"].includes(noticeStatus(n));
   }
 
   function renderSidebar() {
@@ -892,12 +892,12 @@
     const priority = $("core-priority");
     setHTML(
       priority,
-      ((d.queue||[]).some(q=>q.runnable)?'':'<div class="core-empty">当前无可放作业，最近的阻塞原因：'+esc((d.queue||[]).find(q=>q.reason_human||q.reason)?.reason_human||(d.queue||[]).find(q=>q.reason_human||q.reason)?.reason||((d.queue||[]).length?'等待调度器报告原因':'暂无排队作业'))+'</div>')+(d.queue||[])
+      ((d.queue||[]).some(q=>q.runnable)?'':'<div class="core-empty">No runnable jobs right now; latest block reason: '+esc((d.queue||[]).find(q=>q.reason_human||q.reason)?.reason_human||(d.queue||[]).find(q=>q.reason_human||q.reason)?.reason||((d.queue||[]).length?'Waiting for scheduler reason':'No queued jobs'))+'</div>')+(d.queue||[])
         .map(
           (q) =>
-            `<details class="core-priority" data-job="${esc(q.name)}" data-key="priority-${esc(q.name)}"><summary><span class="core-rank">${q.rank}</span><span class="core-job" title="${esc(q.name)}">${esc(q.name)}<span class="core-wait-reason">${q.runnable?"现在可放 · ":q.waiting_dependency?"等上游 · ":""}${esc(q.reason_human || q.reason || (q.dependencies?.length ? "等依赖 " + q.dependencies.join("、") : "等资源"))}</span></span><span class="core-rank-delta ${q.delta < 0 ? "core-rank-down" : ""}">${q.delta > 0 ? "↑" + q.delta : q.delta < 0 ? "↓" + Math.abs(q.delta) : ""}</span></summary><div class="core-rank-basis">${q.share_known === false ? "" : q.share_eligible ? "保底份额内" : "保底份额外"}${q.deadline ? " · " + deadlineLabel(q.deadline) : ""} · 已等 ${Math.round((q.wait_s || 0) / 60)} 分钟</div><details><summary>完整等待原因</summary><pre>${esc(JSON.stringify(q.reasons || [], null, 2))}</pre></details></details>`,
+            `<details class="core-priority" data-job="${esc(q.name)}" data-key="priority-${esc(q.name)}"><summary><span class="core-rank">${q.rank}</span><span class="core-job" title="${esc(q.name)}">${esc(q.name)}<span class="core-wait-reason">${q.runnable?"Runnable now · ":q.waiting_dependency?"Waiting dep · ":""}${esc(q.reason_human || q.reason || (q.dependencies?.length ? "Waiting dep " + q.dependencies.join(", ") : "Waiting resource"))}</span></span><span class="core-rank-delta ${q.delta < 0 ? "core-rank-down" : ""}">${q.delta > 0 ? "↑" + q.delta : q.delta < 0 ? "↓" + Math.abs(q.delta) : ""}</span></summary><div class="core-rank-basis">${q.share_known === false ? "" : q.share_eligible ? "Within base share" : "Over base share"}${q.deadline ? " · " + deadlineLabel(q.deadline) : ""} · waited ${Math.round((q.wait_s || 0) / 60)}m</div><details><summary>Full wait reasons</summary><pre>${esc(JSON.stringify(q.reasons || [], null, 2))}</pre></details></details>`,
         )
-        .join("") || '<div class="core-empty">暂无等待作业</div>',
+        .join("") || '<div class="core-empty">No waiting jobs</div>',
     );
     const now = Date.now() / 1000;
     const curveMinute = Math.floor(now / 60);
@@ -924,7 +924,7 @@
                 e.machine === machine &&
                 e.ts > now - 7200,
             );
-            return `<div class="core-spark-row" data-resource-machine="${esc(machine)}"><header><b>${esc(machine)}</b><span>${last ? `${last.cards} 卡 · ${last.gib.toFixed(1)} GiB` : "暂无可用卡遥测"}</span></header><svg class="core-spark" viewBox="0 0 260 46" role="img" aria-label="${esc(machine)} 两小时可用卡数和显存"><title>绿色：可用卡数；蓝色：可用显存；${rows.length} 个观测点，已积累 ${rows.length ? Math.round((now - rows[0].ts) / 60) : 0} 分钟（跨部署保留，最多两小时）</title><polyline class="cards" fill="none" stroke-width="1.7" points="${rows.map((p) => xy(p, "cards", maxC)).join(" ")}"/><polyline class="gib" fill="none" stroke-width="1.3" points="${rows.map((p) => xy(p, "gib", maxG)).join(" ")}"/>${markers
+            return `<div class="core-spark-row" data-resource-machine="${esc(machine)}"><header><b>${esc(machine)}</b><span>${last ? `${last.cards} GPUs · ${last.gib.toFixed(1)} GiB` : "No telemetry"}</span></header><svg class="core-spark" viewBox="0 0 260 46" role="img" aria-label="${esc(machine)} 2h available GPUs and VRAM"><title>Green: available GPUs; Blue: available VRAM; ${rows.length} samples over ${rows.length ? Math.round((now - rows[0].ts) / 60) : 0} min (retained up to 2h)</title><polyline class="cards" fill="none" stroke-width="1.7" points="${rows.map((p) => xy(p, "cards", maxC)).join(" ")}"/><polyline class="gib" fill="none" stroke-width="1.3" points="${rows.map((p) => xy(p, "gib", maxG)).join(" ")}"/>${markers
               .map((e) => {
                 const x = ((e.ts - (now - 7200)) / 7200) * 260;
                 return `<line x1="${x}" x2="${x}" y1="2" y2="44"><title>${esc(e.text)}</title></line>`;
@@ -972,9 +972,9 @@
               ...previous,
               corrected: true,
               correction,
-              label: previous.label.includes("已更正")
+              label: previous.label.includes("(corrected)")
                 ? previous.label
-                : previous.label + "（已更正）",
+                : previous.label + " (corrected)",
               color: "muted",
               critical: false,
             });
@@ -1021,7 +1021,7 @@
     const el = $("core-chat-error");
     if (el) el.textContent = msg;
     const s = $("core-live-status");
-    if (s) s.textContent = msg ? "连接异常 · " + msg : "实时连接";
+    if (s) s.textContent = msg ? "Connection error · " + msg : "Live";
   }
   async function threads() {
     if (document.hidden || !coreVisible()) return;
@@ -1035,7 +1035,7 @@
       if (m)
         setHTML(
           m,
-          `${esc(d.model)} · thinking 开 · 本月 <span class="core-money">$${Number(d.monthly_usd).toFixed(4)} / $${Number(d.monthly_limit).toFixed(2)}</span>`,
+          `${esc(d.model)} · thinking on · MTD <span class="core-money">$${Number(d.monthly_usd).toFixed(4)} / $${Number(d.monthly_limit).toFixed(2)}</span>`,
         );
     } catch (e) {
       showError(e.message);
@@ -1081,11 +1081,11 @@
           m.critical || m.severity === "critical" || m.severity === "warning",
       ),
       patrolHtml = routine.length
-        ? '<details class="core-patrol-summary" data-key="routine-summary"><summary>巡检 ' +
+        ? '<details class="core-patrol-summary" data-key="routine-summary"><summary>Patrols ' +
           routine.length +
-          " 次 · " +
-          (issues.length ? issues.length + " 条异常" : "无异常") +
-          "（点开）</summary>" +
+          " · " +
+          (issues.length ? issues.length + " issues" : "clean") +
+          " (expand)</summary>" +
           routine.slice(-80).map(message).join("") +
           "</details>"
         : "",
@@ -1102,28 +1102,28 @@
         html +
         (rows.length
           ? ""
-          : '<div class="core-empty">向调度 agent 询问当前状态，或使用 @线名 预演转达。</div>'),
+          : '<div class="core-empty">Ask the scheduler agent for status, or use @line-name to preview forwarding.</div>'),
     );
     if (near) feed.scrollTop = feed.scrollHeight;
   }
-  const EVT_ZH = {
-      retry_exhausted: "重试用尽",
-      placed: "已放置",
-      failed: "失败",
-      cancelled: "已取消",
-      preempted: "被抢占",
-      done: "完成",
-      idle: "空卡",
-      delivery_failed: "投递失败",
+  const EVT_LABEL = {
+      retry_exhausted: "Retry exhausted",
+      placed: "Placed",
+      failed: "Failed",
+      cancelled: "Cancelled",
+      preempted: "Preempted",
+      done: "Completed",
+      idle: "Idle GPU",
+      delivery_failed: "Delivery failed",
     },
-    ACT_ZH = {
-      escalate: "升级给人",
-      retry: "自动重试",
-      cancel: "取消",
-      requeue: "重新排队",
-      ignore: "忽略",
-      notify: "通知",
-      hold: "暂缓",
+    ACT_LABEL = {
+      escalate: "Escalated",
+      retry: "Auto-retry",
+      cancel: "Cancel",
+      requeue: "Requeue",
+      ignore: "Ignore",
+      notify: "Notify",
+      hold: "Hold",
     };
   function splitJson(body) {
     const s = String(body || ""),
@@ -1163,9 +1163,9 @@
     const o = p.obj,
       d = o.decision || {};
     return (
-      (p.head.replace(/^【[^】]*】/, "").trim() || o.name || "") +
-      (o.event_type ? " · " + (EVT_ZH[o.event_type] || o.event_type) : "") +
-      (d.action ? " → " + (ACT_ZH[d.action] || d.action) : "")
+      (p.head.replace(/^\[[^\]]*\]/, "").trim() || o.name || "") +
+      (o.event_type ? " · " + (EVT_LABEL[o.event_type] || o.event_type) : "") +
+      (d.action ? " → " + (ACT_LABEL[d.action] || d.action) : "")
     );
   }
   function conversationBody(m) {
@@ -1175,15 +1175,15 @@
       const o = p.obj,
         d = o.decision || {},
         facts = [
-          ["作业", o.name],
-          ["事件", o.event_type && (EVT_ZH[o.event_type] || o.event_type)],
+          ["Job", o.name],
+          ["Event", o.event_type && (EVT_LABEL[o.event_type] || o.event_type)],
           [
-            "处置",
+            "Action",
             d.action &&
-              (ACT_ZH[d.action] || d.action) + (d.reason ? "（" + d.reason + "）" : ""),
+              (ACT_LABEL[d.action] || d.action) + (d.reason ? " (" + d.reason + ")" : ""),
           ],
-          ["线", o.line],
-          ["卡", o.card],
+          ["Line", o.line],
+          ["GPU", o.card],
         ].filter((f) => f[1]);
       return (
         (p.head ? '<div class="core-body">' + esc(p.head) + "</div>" : "") +
@@ -1191,7 +1191,7 @@
         facts
           .map(([k, v]) => "<span><i>" + k + "</i>" + esc(String(v)) + "</span>")
           .join("") +
-        '<details class="core-message-full"><summary>原始数据</summary><pre>' +
+        '<details class="core-message-full"><summary>Raw payload</summary><pre>' +
         esc(JSON.stringify(o, null, 2)) +
         "</pre></details>" +
         "</div>" +
@@ -1208,9 +1208,9 @@
     return (
       '<div class="core-body">' +
       esc(intro.slice(0, 280)) +
-      '</div><details class="core-message-full"><summary>展开全文 · ' +
+      '</div><details class="core-message-full"><summary>Expand full text · ' +
       body.length +
-      ' 字符</summary><div class="core-body">' +
+      ' chars</summary><div class="core-body">' +
       esc(body) +
       "</div></details>"
     );
@@ -1233,14 +1233,14 @@
       recipient = m.recipient || (inbound ? "agent" : m.thread),
       thinking = m.thinking_duration_s,
       wall = m.model_wall_s;
-    return `<article class="core-message ${inbound ? "in" : ""} ${tool ? "core-action" : ""}" data-message-id="${esc(m.id)}" data-key="core-message-${esc(m.id)}" data-sender="${esc(m.sender)}"><header><span><b class="core-who" data-who="${esc(m.sender)}">${esc(labels[m.sender] || m.sender)}</b> → <b class="core-who" data-who="${esc(recipient)}">${esc(labels[recipient] || recipient)}</b>${status ? ` <b class="core-notice-status">${status}</b>` : ""}</span><span class="core-head-r">${m.jobs?.[0] ? chips({ job: m.jobs[0] }) : ""}<time>${time(m.ts)}</time></span></header>${conversationBody(m)}${thinking != null || wall != null ? `<details class="core-thinking"><summary>${thinking != null ? "思考 " + Number(thinking).toFixed(1) + " s" : "思考耗时未提供"}${wall != null ? " · 回复总耗时 " + Number(wall).toFixed(1) + " s" : ""}</summary><p>仅显示后端记录的耗时。</p></details>` : ""}${tool ? `<details class="core-tool"><summary>操作块 · ${esc(tool.command?.tool || m.source_kind || "工具调用")} · ${esc(op?.status || m.status)} · ${tool.elapsed_s != null ? Number(tool.elapsed_s).toFixed(1) + " s" : "耗时未提供"}</summary><h4>命令</h4><pre>${esc(JSON.stringify(tool.command, null, 2))}</pre><h4>预演结果</h4><pre>${esc(JSON.stringify(tool.preview || "尚无预演", null, 2))}</pre><h4>执行结果</h4><pre>${esc(JSON.stringify(tool.result || op?.error || "尚未执行", null, 2))}</pre></details>` : ""}${op?.status === "pending" ? `<div class="core-confirm"><button data-core-confirm="${esc(op.id)}" data-decision="confirm" ${op.sender !== "user" ? 'disabled title="仅原发送方可确认"' : ""}>确认执行</button><button data-core-confirm="${esc(op.id)}" data-decision="cancel" ${op.sender !== "user" ? "disabled" : ""}>取消</button></div>` : ""}</article>`;
+    return `<article class="core-message ${inbound ? "in" : ""} ${tool ? "core-action" : ""}" data-message-id="${esc(m.id)}" data-key="core-message-${esc(m.id)}" data-sender="${esc(m.sender)}"><header><span><b class="core-who" data-who="${esc(m.sender)}">${esc(labels[m.sender] || m.sender)}</b> → <b class="core-who" data-who="${esc(recipient)}">${esc(labels[recipient] || recipient)}</b>${status ? ` <b class="core-notice-status">${status}</b>` : ""}</span><span class="core-head-r">${m.jobs?.[0] ? chips({ job: m.jobs[0] }) : ""}<time>${time(m.ts)}</time></span></header>${conversationBody(m)}${thinking != null || wall != null ? `<details class="core-thinking"><summary>${thinking != null ? "Thinking " + Number(thinking).toFixed(1) + " s" : "Thinking duration N/A"}${wall != null ? " · Wall " + Number(wall).toFixed(1) + " s" : ""}</summary><p>Backend-recorded timings only.</p></details>` : ""}${tool ? `<details class="core-tool"><summary>Action · ${esc(tool.command?.tool || m.source_kind || "tool")} · ${esc(op?.status || m.status)} · ${tool.elapsed_s != null ? Number(tool.elapsed_s).toFixed(1) + " s" : "N/A"}</summary><h4>Command</h4><pre>${esc(JSON.stringify(tool.command, null, 2))}</pre><h4>Preview</h4><pre>${esc(JSON.stringify(tool.preview || "No preview", null, 2))}</pre><h4>Result</h4><pre>${esc(JSON.stringify(tool.result || op?.error || "Not executed", null, 2))}</pre></details>` : ""}${op?.status === "pending" ? `<div class="core-confirm"><button data-core-confirm="${esc(op.id)}" data-decision="confirm" ${op.sender !== "user" ? 'disabled title="Only original sender can confirm"' : ""}>Confirm</button><button data-core-confirm="${esc(op.id)}" data-decision="cancel" ${op.sender !== "user" ? "disabled" : ""}>Cancel</button></div>` : ""}</article>`;
   }
   async function loadMessages() {
     if (state.loadingMessages || state.thread === "journal") return;
     state.loadingMessages = true;
     try {
       let more = true;
-      // 2026-11-15 调度负责人：首屏只取最近 600 条并立即渲染；更早的点“更早”时按 before 往前翻。
+      // Initial load fetches the latest 600 timeline messages; older entries load on demand.
       if (!state.timelineCursor && coreVisible()) {
         try {
           const d = await get("/api/core/timeline?tail=600");
@@ -1315,8 +1315,8 @@
       const marker = $("core-timeline-coverage");
       if (marker)
         marker.textContent = state.timelinePartial
-          ? "部分 · 由历史会话拼合"
-          : "统一时间线";
+          ? "Partial · merged from history"
+          : "Unified timeline";
       renderMessages();
     } finally {
       state.loadingMessages = false;
@@ -1365,10 +1365,10 @@
     es.addEventListener("timeline", receive);
     es.addEventListener("escalation", () => loadEscalations());
     es.onopen = () => {
-      steadyCoreStatus("实时连接");
+      steadyCoreStatus("Live");
       loadMessages().catch((e) => showError(e.message));
     };
-    es.onerror = () => steadyCoreStatus("重连中 · 持久化游标续接");
+    es.onerror = () => steadyCoreStatus("Reconnecting · resuming cursor");
   }
   function steadyCoreStatus(value) {
     const n = $("core-live-status");
@@ -1399,9 +1399,9 @@
         String(b.dataset.coreMode === state.mode),
       );
     $("core-view-title").textContent = journal
-      ? "全部调度日志"
+      ? "All Scheduler Logs"
       : state.participant === "all"
-        ? "全部往来"
+        ? "All Threads"
         : labels[state.participant] || state.participant;
     $("core-journal-filters").hidden = !journal;
     $("core-journal-feed").hidden = !journal;
@@ -1432,7 +1432,7 @@
     const match = value.match(/^@([A-Za-z][A-Za-z0-9-]*)\s+([\s\S]+)$/),
       body = { thread: "user", text: value };
     if (value.startsWith("@") && !match) {
-      showError("请用 @<线名> 内容 指定转达");
+      showError("Use @<line> <message> to forward");
       return;
     }
     if (match) {
@@ -1442,7 +1442,7 @@
             t.thread === match[1] && !["user", "system"].includes(t.thread),
         )
       ) {
-        showError("未登记的转达对象：" + match[1]);
+        showError("Unknown forwarding target: " + match[1]);
         return;
       }
       body.action = { tool: "forward", line: match[1], text: match[2] };
@@ -1473,26 +1473,26 @@
     const tabs = document.createElement("div");
     tabs.id = "core-side-tabs";
     tabs.innerHTML =
-      '<button class="btn" data-core-side="alerts" aria-pressed="true">告警</button><button class="btn" data-core-side="scheduler" aria-pressed="false">调度器</button><button class="btn" data-core-side="metrics" aria-pressed="false">调度指标</button>';
+      '<button class="btn" data-core-side="alerts" aria-pressed="true">Alerts</button><button class="btn" data-core-side="scheduler" aria-pressed="false">Scheduler</button><button class="btn" data-core-side="metrics" aria-pressed="false">Metrics</button>';
     const header = drawer.querySelector("header"),
       close = $("alerts-close");
     header.replaceChildren(tabs, close);
     close.textContent = "×";
-    close.setAttribute("aria-label", "关闭信息栏");
+    close.setAttribute("aria-label", "Close drawer");
     const pane = document.createElement("div");
     pane.id = "core-side-journal";
     pane.hidden = true;
     pane.innerHTML =
       '<div class="core-filters">' +
-      ["全部", "放置", "失败", "值班"]
+      ["All", "Placed", "Failed", "Operator"]
         .map(
           (t) =>
-            `<button data-core-side-filter="${t}" aria-pressed="${t === "全部"}">${t}</button>`,
+            `<button data-core-side-filter="${t}" aria-pressed="${t === "All"}">${t}</button>`,
         )
         .join("") +
-      '<label><input id="core-side-raw" type="checkbox">原始日志</label></div><div class="core-feed" id="core-side-feed"></div>';
+      '<label><input id="core-side-raw" type="checkbox">Raw logs</label></div><div class="core-feed" id="core-side-feed"></div>';
     drawer.append(pane);
-    // 2026-11-15 调度负责人：信息栏第三个标签“调度指标”（原独立 /metrics 页并入这里）。
+    // Third drawer tab: scheduler metrics.
     $("core-side-metrics")?.remove();
     const metricsPane = document.createElement("div");
     metricsPane.id = "core-side-metrics";
@@ -1500,7 +1500,7 @@
     metricsPane.hidden = true;
     drawer.append(metricsPane);
     window.__schedMetrics?.mountJump?.(drawer);
-    drawer.setAttribute("aria-label", "告警、调度器与调度指标");
+    drawer.setAttribute("aria-label", "Alerts, scheduler logs, and metrics");
     tabs.onclick = (e) => {
       const b = e.target.closest("[data-core-side]");
       if (!b) return;
@@ -1595,9 +1595,9 @@
       document.body.append(dialog);
     }
     dialog.innerHTML =
-      '<button class="btn" data-core-dialog-close>关闭</button><h3>' +
+      '<button class="btn" data-core-dialog-close>Close</button><h3>' +
       esc(name) +
-      "</h3><p>正在读取调度原因…</p>";
+      "</h3><p>Loading scheduler diagnostics...</p>";
     dialog.showModal();
     dialog.querySelector("button").onclick = () => dialog.close();
     try {
@@ -1617,7 +1617,7 @@
     for (const el of [...root.children]) el.hidden = true;
     const page = document.createElement("div");
     page.id = "core-page";
-    page.innerHTML = `<div class="core-status" id="core-kpi-line">正在读取调度日志…</div><div class="core-layout"><nav class="core-threads core-box" aria-label="调度日志与会话"><h3>参与方</h3><div id="core-threads-list"></div></nav><section class="core-main core-box"><header class="core-head"><div class="core-main-tabs" role="tablist"><button data-core-mode="conversation" aria-selected="true">对话</button><button data-core-mode="journal" aria-selected="false">调度日志</button></div><span id="core-incremental-status" class="core-coverage"></span><strong id="core-view-title">全部调度日志</strong><div id="core-model" class="core-model">调度 agent · 正在读取模型与月账本</div><div class="core-filters" id="core-journal-filters"><label><input id="core-critical" type="checkbox">只看关键</label><label><input id="core-audit" type="checkbox">审计视图</label><select id="core-line-filter" aria-label="业务线"><option value="">全部线</option></select><select id="core-machine-filter" aria-label="机器"><option value="">全部机器</option></select><input id="core-search" type="search" placeholder="搜索作业 / 事件" aria-label="搜索事件"><div class="core-filters" id="core-type-filters"></div><button id="core-load-earlier">载入今天较早事件</button></div><div id="core-chat-view-options" hidden><div id="core-participants" class="core-participants"></div><button id="core-chat-earlier">较早往来</button><span id="core-timeline-coverage" class="core-coverage">正在同步</span> <select id="core-chat-line" aria-label="合并会话业务线"><option value="">全部线</option>${["user", "sm", "vision", "bench", "bio", "system"].map((v) => `<option value="${v}">${labels[v] || v}</option>`).join("")}</select> <label><input id="core-actions-only" type="checkbox">只看操作卡片</label> <label><input id="core-show-resolved" type="checkbox">显示已解决 / 误报</label> · <span id="core-live-status" class="core-connection">实时连接</span></div></header><div id="core-journal-feed" class="core-feed" role="log" aria-label="调度事件"></div><button class="core-new" id="core-new-events" hidden></button><div id="core-chat-feed-v2" class="core-feed" role="log" aria-label="调度会话" hidden></div><footer id="core-composer" class="core-composer" hidden><div class="core-input"><textarea id="core-chat-input-v2" maxlength="4000" placeholder="发给调度 agent；@sm / @vision 预演转达（Enter 发送）" aria-label="消息"></textarea><button id="core-send">发送</button></div><div id="core-chat-error" class="core-error" role="status"></div></footer></section><aside class="core-side"><div class="core-side-tabs" role="tablist"><button data-core-sidebar="priority" aria-selected="true">优先级队列</button><button data-core-sidebar="resources" aria-selected="false">资源变化</button></div><section class="core-box core-side-pane" id="core-priority-pane"><h3>优先级队列 · 前 10</h3><small>份额 → 截止 → priority → 等待 · Δ10分钟</small><div id="core-priority"></div></section><section class="core-box core-side-pane" id="core-resources-pane" hidden><h3>资源可用变化 · 2 h</h3><small>绿：可用卡数 · 蓝：可用显存</small><div id="core-resource-curves"></div></section></aside></div>`;
+    page.innerHTML = `<div class="core-status" id="core-kpi-line">Loading scheduler log...</div><div class="core-layout"><nav class="core-threads core-box" aria-label="Scheduler logs and threads"><h3>Participants</h3><div id="core-threads-list"></div></nav><section class="core-main core-box"><header class="core-head"><div class="core-main-tabs" role="tablist"><button data-core-mode="conversation" aria-selected="true">Threads</button><button data-core-mode="journal" aria-selected="false">Journal</button></div><span id="core-incremental-status" class="core-coverage"></span><strong id="core-view-title">All Scheduler Logs</strong><div id="core-model" class="core-model">Scheduler agent · loading model and monthly budget</div><div class="core-filters" id="core-journal-filters"><label><input id="core-critical" type="checkbox">Critical only</label><label><input id="core-audit" type="checkbox">Audit view</label><select id="core-line-filter" aria-label="Line"><option value="">All lines</option></select><select id="core-machine-filter" aria-label="Host"><option value="">All hosts</option></select><input id="core-search" type="search" placeholder="Search jobs / events" aria-label="Search events"><div class="core-filters" id="core-type-filters"></div><button id="core-load-earlier">Load earlier today</button></div><div id="core-chat-view-options" hidden><div id="core-participants" class="core-participants"></div><button id="core-chat-earlier">Load earlier</button><span id="core-timeline-coverage" class="core-coverage">Syncing</span> <select id="core-chat-line" aria-label="Filter thread line"><option value="">All lines</option>${["user", "nlp", "vision", "systems", "bio", "system"].map((v) => `<option value="${v}">${labels[v] || v}</option>`).join("")}</select> <label><input id="core-actions-only" type="checkbox">Actions only</label> <label><input id="core-show-resolved" type="checkbox">Show resolved / false alarms</label> · <span id="core-live-status" class="core-connection">Live</span></div></header><div id="core-journal-feed" class="core-feed" role="log" aria-label="Scheduler events"></div><button class="core-new" id="core-new-events" hidden></button><div id="core-chat-feed-v2" class="core-feed" role="log" aria-label="Scheduler threads" hidden></div><footer id="core-composer" class="core-composer" hidden><div class="core-input"><textarea id="core-chat-input-v2" maxlength="4000" placeholder="Message scheduler agent; @line-a to preview forward (Enter to send)" aria-label="Message"></textarea><button id="core-send">Send</button></div><div id="core-chat-error" class="core-error" role="status"></div></footer></section><aside class="core-side"><div class="core-side-tabs" role="tablist"><button data-core-sidebar="priority" aria-selected="true">Priority Queue</button><button data-core-sidebar="resources" aria-selected="false">Resources</button></div><section class="core-box core-side-pane" id="core-priority-pane"><h3>Priority Queue · Top 10</h3><small>Share → Deadline → Priority → Wait · Δ10m</small><div id="core-priority"></div></section><section class="core-box core-side-pane" id="core-resources-pane" hidden><h3>Available Resources · 2 h</h3><small>Green: free GPUs · Blue: free VRAM</small><div id="core-resource-curves"></div></section></aside></div>`;
     root.append(page);
     for (const kind of [
       "click",
@@ -1686,8 +1686,8 @@
         renderJournal();
         feed.scrollTop = 0;
         button.textContent = d.has_more
-          ? "继续载入今天较早事件"
-          : "已载入全部今日事件";
+          ? "Load more earlier events"
+          : "All events today loaded";
         button.disabled = !d.has_more;
       } catch (e) {
         showError(e.message);

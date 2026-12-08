@@ -1,5 +1,17 @@
 /* x-sched bilingual UI runtime (default: English; instant EN <-> 中文 toggle via #lang-toggle or ?lang=en|zh) */
 (() => {
+  window.__DEMO_BAR_ZH = {
+    badge: "交互演示 · x-kernel",
+    storm: "推入 18 作业洪峰",
+    lend: "在线借出共享卡",
+    guard: "4 分钟空转止损",
+    fix: "perf_kit 自动恢复",
+    fast: "+15m",
+    reset: "重置",
+    idle: "由真实 x-kernel 求解器驱动的 4 节点合成实验室 — 点击上方任意剧本，实时观察毫秒级调度、智能解钉、在线借卡与低效止损。",
+  };
+  window.__DEMO_TOAST_HI_RE = /(\d+\.\d+\s*ms|\d+\.\d+%|v\d+|9% GPU \/ 16 cores CPU|9% GPU|0 failures|0 running jobs killed|0 失败|在跑作业未中断)/g;
+
   const qsLang = new URLSearchParams(location.search).get("lang");
   const initLang = (qsLang === "zh" || qsLang === "en") ? qsLang : (localStorage.dash_lang || "en");
   window.__LANG = initLang;
@@ -530,7 +542,7 @@
       if (!brandWrap.querySelector(".xsched-ver")) {
         const tag = document.createElement("span");
         tag.className = "xsched-ver";
-        tag.textContent = "v2.2";
+        tag.textContent = "v3.0";
         brandWrap.appendChild(tag);
       }
     }
@@ -556,6 +568,15 @@
   };
 
   function boot() {
+    if (!document.getElementById("i18n-zh-css")) {
+      const st = document.createElement("style");
+      st.id = "i18n-zh-css";
+      st.textContent =
+        ':root[lang="zh-CN"] .gchip[data-state="use"] .g::after{content:"可用"}' +
+        ':root[lang="zh-CN"] .gchip[data-state="lent"] .g::after{content:"借出"}' +
+        ':root[lang="zh-CN"] .gchip[data-state="off"] .g::after{content:"停用"}';
+      document.head.appendChild(st);
+    }
     const foot = document.querySelector(".side-foot");
     if (foot && !document.getElementById("lang-toggle")) {
       const b = document.createElement("button");

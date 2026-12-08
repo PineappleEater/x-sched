@@ -70,27 +70,15 @@
     }
   `;
 
-  const COPY = {
-    en: {
-      badge: "LIVE DEMO · x-kernel",
-      storm: "Launch 18-Job Storm",
-      lend: "Lend Shared GPU",
-      guard: "4m Waste Guard",
-      fix: "perf_kit Auto-Resume",
-      fast: "+15m",
-      reset: "Reset",
-      idle: "Interactive synthetic 4-node lab backed by real x-kernel solver — click any scenario above to watch sub-ms dispatch, pin softening, live lending & waste protection.",
-    },
-    zh: {
-      badge: "交互演示 · x-kernel",
-      storm: "推入 18 作业洪峰",
-      lend: "在线借出共享卡",
-      guard: "4 分钟空转止损",
-      fix: "perf_kit 自动恢复",
-      fast: "+15m",
-      reset: "重置",
-      idle: "由真实 x-kernel 求解器驱动的 4 节点合成实验室 — 点击上方任意剧本，实时观察毫秒级调度、智能解钉、在线借卡与低效止损。",
-    },
+  const COPY_EN = {
+    badge: "LIVE DEMO · x-kernel",
+    storm: "Launch 18-Job Storm",
+    lend: "Lend Shared GPU",
+    guard: "4m Waste Guard",
+    fix: "perf_kit Auto-Resume",
+    fast: "+15m",
+    reset: "Reset",
+    idle: "Interactive synthetic 4-node lab backed by real x-kernel solver — click any scenario above to watch sub-ms dispatch, pin softening, live lending & waste protection.",
   };
 
   let lastMsg = null;
@@ -99,15 +87,15 @@
   function formatToast(txt, level) {
     const esc = txt.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/->/g, "→");
     const cls = level === "warn" ? "db-hi w" : "db-hi";
-    return esc
-      .replace(/(\d+\.\d+\s*ms|\d+\.\d+%|v\d+|9% GPU \/ 16 cores CPU|9% GPU|0 failures|0 running jobs killed|0 失败|在跑作业未中断)/g,
-        `<span class="${cls}">$1</span>`);
+    const hiRe = window.__DEMO_TOAST_HI_RE || /(\d+\.\d+\s*ms|\d+\.\d+%|v\d+|9% GPU \/ 16 cores CPU|9% GPU|0 failures|0 running jobs killed)/g;
+    return esc.replace(hiRe, `<span class="${cls}">$1</span>`);
   }
 
   function render() {
     const bar = document.getElementById("xsched-demo-bar");
     if (!bar) return;
-    const t = COPY[window.__LANG === "zh" ? "zh" : "en"];
+    const zhCopy = window.__DEMO_BAR_ZH;
+    const t = (window.__LANG === "zh" && zhCopy) ? zhCopy : COPY_EN;
     const raw = lastMsg ? (lastMsg[window.__LANG === "zh" ? "zh" : "en"] || lastMsg.en) : t.idle;
     bar.innerHTML =
       `<span class="db-badge"><span class="db-dot"></span>${t.badge}</span>` +

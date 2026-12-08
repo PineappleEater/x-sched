@@ -20,7 +20,7 @@
 </p>
 
 <p>
-  <a href="README.zh.md"><strong>中文文档</strong></a> &nbsp;·&nbsp;
+  <a href="README.zh.md"><strong>Chinese Docs (ZH)</strong></a> &nbsp;·&nbsp;
   <a href="#30-second-interactive-demo">30s Demo</a> &nbsp;·&nbsp;
   <a href="#live-feature-showcase">Showcase</a> &nbsp;·&nbsp;
   <a href="#why-x-sched">Why x-sched</a> &nbsp;·&nbsp;
@@ -55,7 +55,7 @@ Try the entire scheduler, live web dashboard, and real `x-kernel` solver locally
 ```bash
 pip install -e .
 x-sched demo
-# Open http://127.0.0.1:8787  (default English · 1-click EN / 中文 toggle at bottom-left)
+# Open http://127.0.0.1:8787  (default English · 1-click EN / ZH toggle at bottom-left)
 ```
 
 Click any scenario right inside the live dashboard's **Demo Bar**:
@@ -132,8 +132,8 @@ Detects GPU idle, CPU-bound starvation, and short-batch waste. Built-in `x_sched
 </td>
 <td width="50%" valign="top">
 
-**Bilingual Real-Time Web Panel (EN / 中文)**  
-Single-process Hub-direct dashboard defaulting to **English** with an instant lossless **`EN / 中文`** toggle, dark/light themes, live GPU sparklines, multi-range trends, 24h Gantt timeline, and atomic Policy editing.
+**Bilingual Real-Time Web Panel (EN / ZH)**  
+Single-process Hub-direct dashboard defaulting to **English** with an instant lossless **`EN / ZH`** toggle, dark/light themes, live GPU sparklines, multi-range trends, 24h Gantt timeline, and atomic Policy editing.
 
 </td>
 </tr>
@@ -148,7 +148,7 @@ Single-process Hub-direct dashboard defaulting to **English** with an instant lo
 | Sub-4ms solver + GPU-safe OOM (CPU sacrificed first) | **Built-in** | cgroups only | Pod OOMKill | No |
 | Automatic 4m GPU waste guard & `perf_kit` | **Built-in** | No | External tools | No |
 | Elastic cloud / Colab + cross-pool artifact relay | **Built-in** | Plugin | Cloud-specific | Manual rsync |
-| Real-time bilingual web dashboard (`EN / 中文`) | **Built-in (1 cmd)** | Separate stack | Grafana + Prom | None |
+| Real-time bilingual web dashboard (`EN / ZH`) | **Built-in (1 cmd)** | Separate stack | Grafana + Prom | None |
 
 ---
 
@@ -217,7 +217,7 @@ x-sched stats build && x-sched stats node
 |:---:|:---:|
 | ![Overview Dark EN](docs/screenshots/overview-dark.png) | ![Overview Light EN](docs/screenshots/overview-light.png) |
 
-| 24h GPU / CPU Gantt Timeline | Instant 1-Click Chinese UI (`中文`) |
+| 24h GPU / CPU Gantt Timeline | Instant 1-Click Chinese UI (`ZH`) |
 |:---:|:---:|
 | ![Timeline Dark EN](docs/screenshots/timeline-dark.png) | ![Overview Dark ZH](docs/screenshots/overview-zh.png) |
 
