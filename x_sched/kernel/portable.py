@@ -19,6 +19,7 @@ from __future__ import annotations
 import json, os, re, time
 
 from . import relay as R
+from .lifecycle import transition_task
 
 try:
     from .runstats import DETERMINISTIC_ERRS, err_kind
@@ -612,7 +613,7 @@ class PortableHub:
         t.hdr['sync'] = dict(state='outputs_missing', reason=reason, pool=pool, detail=detail,
                              missing=missing, stale=stale, ts=round(now))
         self._annotate_done_attempt_reason(t.id, f'pre_register_failed({reason}): {detail}')
-        self.finish_task(t, 'outputs_missing', now)
+        self.finish_task(t, 'outputs_missing', now, reason=reason)
         self.log('outputs_missing', task=t.id, line=t.line, pool=pool, reason=reason, detail=detail)
         base = re.sub(r'-r\d+$', '', t.id)
         hint = (
@@ -922,7 +923,7 @@ class PortableHub:
         t.hdr['sync'] = sync
         self._annotate_done_attempt_reason(t.id, '', resolve_only=True)
         if t.state == 'verifying_outputs':
-            self.finish_task(t, 'done', now)
+            self.finish_task(t, 'done', now, reason='outputs_verified')
             if art:
                 self.queue_drive_archive(t, art, pool, now)
         else:
@@ -1281,7 +1282,7 @@ class PortableHub:
             if t.state not in ('done', 'outputs_missing') or (not gated_array and a is None):
                 raise ValueError(f'{t.id} is {t.state}')
             if t.state == 'outputs_missing':
-                t.state, t.finished_ts = 'verifying_outputs', None
+                transition_task(t, 'verifying_outputs', now=now, reason='manual_resync')
             for k_df in [k for k in list(self.port_det_fail) if k[0] == 'work:' + t.id]:
                 self.port_det_fail.pop(k_df, None)
             self.on_task_done(t, self.array_output_host(t) if gated_array else a.host, now)

@@ -11,6 +11,7 @@ import collections, copy, dataclasses, hashlib, hmac, json, math, os, queue, re,
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse, parse_qs, unquote
 
+from .lifecycle import transition_task
 from .schema import (GPU_CPU_MIN, Req, SlotV, HostV, TaskV, RunV, Snapshot, Task, Attempt, Slot, Artifact, DB, TERMINAL,
                     header, task_from_header, to_doc)
 from . import runstats
@@ -1132,25 +1133,26 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
 
     def op_retry(self, name, now):
         t = self.tasks[name]
-        sync_missing = t.state == 'done' and ((t.hdr or {}).get('sync') or {}).get('state') == 'outputs_missing'
+        sync_missing = t.state == 'done' and (t.status.sync or {}).get('state') == 'outputs_missing'
         verify_failed = t.state == 'outputs_missing'
         if t.state not in ('failed', 'cancelled') and not (verify_failed or sync_missing):
             raise ValueError(f'task {name} is {t.state}; retry requires failed, cancelled or outputs_missing')
-        t.state, t.tries, t.finished_ts = 'pending', 0, None
+        transition_task(t, 'pending', now=now, reason='retry', retry=True)
+        t.tries = 0
         self.port_wait.pop(name, None)
         self.dispatch_hold.pop(name, None)
-        t.hdr.pop('bad_attempts', None)
-        t.hdr.pop('rc0_attempts', None)
-        t.hdr.pop('api_dispatches', None)
-        t.hdr.pop('repeat_rc0_stopped', None)
-        t.hdr.pop('sync', None)
-        t.hdr.pop('partial_sync', None)
-        if t.hdr.pop('halving_elim', None):          # Manual retry overrides halving elimination for subsequent rungs
-            t.hdr.pop('cancel_reason', None)
+        t.status.clear_field('bad_attempts')
+        t.status.clear_field('rc0_attempts')
+        t.status.clear_field('api_dispatches')
+        t.status.clear_field('repeat_rc0_stopped')
+        t.status.clear_field('sync')
+        t.status.clear_field('partial_sync')
+        if t.status.clear_field('halving_elim'):    # Manual retry overrides halving elimination for subsequent rungs
+            t.status.clear_field('cancel_reason')
             self.log('halving_override', task=name)
-        if 'pools0' in t.hdr:                       # Restore original allowed pools cleared by exclude_host
-            t.pools = t.hdr.pop('pools0')
-            t.hdr.pop('excluded', None)
+        if t.status.has('pools0'):                  # Restore original allowed pools cleared by exclude_host
+            t.pools = t.status.clear_field('pools0')
+            t.status.clear_field('excluded')
         for i, it in enumerate(self.items.get(name, [])):
             if verify_failed or it['state'] in ('failed', 'cancelled', 'leased'):
                 it.update(state='todo', worker=None, tries=0)
@@ -2393,12 +2395,14 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
             if 'CO_LOCATION_OOM' not in prev_reason:
                 a.reason = f'CO_LOCATION_OOM (used {obs:g}G/{old:g}G, {coloc_why}; {prev_reason})'
                 self.db.put_attempt(a)
-            t.hdr['co_loc_oom_n'] = cn + 1
-            t.hdr.setdefault('co_loc_oom', []).append(dict(host=a.host, slot=a.slot, card=card, req=old, peak=obs, why=coloc_why, ts=round(now)))
-            av = dict(t.hdr.get('co_loc_avoid_slots') or {})
+            t.status.co_loc_oom_n = cn + 1
+            if t.status.co_loc_oom is None:
+                t.status.co_loc_oom = []
+            t.status.co_loc_oom.append(dict(host=a.host, slot=a.slot, card=card, req=old, peak=obs, why=coloc_why, ts=round(now)))
+            av = dict(t.status.co_loc_avoid_slots or {})
             av[a.slot] = round(now + 600.0)
-            t.hdr['co_loc_avoid_slots'] = av
-            t.state = 'pending'
+            t.status.co_loc_avoid_slots = av
+            transition_task(t, 'pending', now=now, reason='co_location_oom', allow_same=True)
             self.db.put_task(t)
             self.dirty = True
             self.log('GPU_CO_LOCATION_OOM', task=t.id, host=a.host, slot=a.slot, card=card, req=old, peak=obs,
@@ -2454,9 +2458,11 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
             return True
         new = round(min(new, biggest), 1)
         t.req = dataclasses.replace(t.req, vram=new)
-        t.hdr['gpu_oom_n'] = n + 1
-        t.hdr.setdefault('gpu_oom', []).append(dict(host=a.host, slot=a.slot, card=card, old=old, new=new, peak=peak, ts=round(now)))
-        t.state = 'pending'
+        t.status.gpu_oom_n = n + 1
+        if t.status.gpu_oom is None:
+            t.status.gpu_oom = []
+        t.status.gpu_oom.append(dict(host=a.host, slot=a.slot, card=card, old=old, new=new, peak=peak, ts=round(now)))
+        transition_task(t, 'pending', now=now, reason='gpu_oom_escalate', allow_same=True)
         self.db.put_task(t)
         sib_bumped = 0
         if t.family:
@@ -2517,16 +2523,16 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
             self.family_autoresume(t, a, now)
         if a.state == 'lost':
             self.log('lost', attempt=a.id, host=a.host)
-            if t and t.state not in TERMINAL and a.reason.startswith(STATIC_LOST_PREFIXES):
+            if t and t.state not in (*TERMINAL, 'verifying_outputs') and a.reason.startswith(STATIC_LOST_PREFIXES):
                 # Static archive errors (unsafe path / sha mismatch) are host-independent; fail immediately
-                self.finish_task(t, 'failed', now)
+                self.finish_task(t, 'failed', now, reason='static_lost')
                 return
             if a.reason.startswith('lost: needs_files missing on host: '):
                 for _mf in a.reason.split(':', 2)[-1].strip().split(','):
                     _mf = _mf.strip()
                     if _mf:
                         self.host_missing_files[(a.host, _mf)] = now + 300
-            if t and a.reason.startswith(('lost: needs_files missing', 'lost: env ', 'lost: code snapshot')) and t.state not in TERMINAL:
+            if t and a.reason.startswith(('lost: needs_files missing', 'lost: env ', 'lost: code snapshot')) and t.state not in (*TERMINAL, 'verifying_outputs'):
                 if not self.exclude_host(t, a.host, a.reason, now):
                     return
         self.fam_add(a, now)
@@ -2565,7 +2571,7 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
             quick = a.state == 'failed' and 'HOST_OOM' not in a.reason and a.started_ts and (a.finished_ts or now) - a.started_ts < self.cfg.get('quick_fail_s', 120)
             if stage_fail and a.state == 'failed':
                 # Transient Colab stage/env errors (rc 76/79): re-queue without consuming retries; family backoff diverts to local hosts.
-                t.state = 'pending'
+                transition_task(t, 'pending', now=now, reason='colab_stage_fail', allow_same=True)
                 self.db.put_task(t)
                 self.dirty = True
                 return
@@ -2573,48 +2579,48 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
                 return
             # Global hard cap on failed/lost attempts (excludes preemptions; reset by op_retry) to stop infinite retry storms.
             if a.state in ('failed', 'lost') and not self.oom_free(a):
-                bad_n = int((t.hdr or {}).get('bad_attempts') or 0) + 1
-                t.hdr['bad_attempts'] = bad_n
+                bad_n = int(t.status.bad_attempts or 0) + 1
+                t.status.bad_attempts = bad_n
                 cap = int(self.cfg.get('max_total_attempts', max(12, (t.max_retries + 1) * 4)))
                 if bad_n >= cap:
                     self.log('ATTEMPT_CAP_EXCEEDED', task=t.id, bad_attempts=bad_n, cap=cap, reason=(a.reason or '')[:160])
-                    self.finish_task(t, 'failed', now)
+                    self.finish_task(t, 'failed', now, reason='attempt_cap_exceeded')
                     try:
                         self.on_task_failed_partial(t, a.host, now)
                     except Exception:  # noqa: BLE001
                         traceback.print_exc()
                     return
-            ps_info = (t.hdr or {}).get('pin_softened')
+            ps_info = t.status.pin_softened
             if (a.state == 'failed' and t.pools is None and isinstance(ps_info, dict)
                     and ps_info.get('orig') and self.pool_of.get(a.host) not in ps_info['orig']
                     and (_CRED_FAIL_RE.search(a.reason or '')
                          or (quick and (is_api or 'sealed_data' in (ps_info.get('tokens') or []))))):
                 orig_pools = list(ps_info['orig'])
                 t.pools = orig_pools
-                t.hdr['pin_restored'] = dict(orig=orig_pools, failed_host=a.host,
+                t.status.pin_restored = dict(orig=orig_pools, failed_host=a.host,
                                              reason=(a.reason or '')[:160], ts=round(now))
-                t.hdr.pop('pin_softened', None)
+                t.status.clear_field('pin_softened')
                 self.log('PIN_SOFTEN_RESTORED', task=t.id, orig=orig_pools,
                          failed_host=a.host, reason=(a.reason or '')[:160])
-                t.state = 'pending'
+                transition_task(t, 'pending', now=now, reason='pin_soften_restored', allow_same=True)
                 self.db.put_task(t)
                 self.dirty = True
                 return
             if quick:
                 if self.exclude_host(t, a.host, 'quick fail ' + a.reason, now, fail_if_none=False):
-                    t.state = 'pending'
+                    transition_task(t, 'pending', now=now, reason='quick_fail_requeue', allow_same=True)
                     self.db.put_task(t)
                     return
             if a.state == 'failed' and not self.oom_free(a) and not is_api:            # First 3 HOST_OOM kills do not consume retries
                 t.tries += 1
             if t.tries > t.max_retries:
-                self.finish_task(t, 'failed', now)
+                self.finish_task(t, 'failed', now, reason='retries_exhausted')
                 try:
                     self.on_task_failed_partial(t, a.host, now)
                 except Exception:  # noqa: BLE001
                     traceback.print_exc()
             else:
-                t.state = 'pending'
+                transition_task(t, 'pending', now=now, reason=f'requeue:{a.state}', allow_same=True)
                 self.db.put_task(t)
         self.dirty = True
 
@@ -3383,8 +3389,8 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
             if t.state != 'pending' and not (t.state == 'running' and t.items):
                 self.log('DISPATCH_BLOCKED_STATE', task=t.id, state=t.state, slot=s.id)
                 return
-            if not t.items and int((t.hdr or {}).get('rc0_attempts') or 0) >= 1:
-                rc0_n = int((t.hdr or {}).get('rc0_attempts') or 0)
+            if not t.items and int(t.status.rc0_attempts or 0) >= 1:
+                rc0_n = int(t.status.rc0_attempts or 0)
                 self.dispatch_hold[t.id] = dict(
                     host=s.host, pool=s.pool, slot=s.id, missing=[],
                     detail=f'duplicate rc=0 blocked (rc0_attempts={rc0_n})', ts=round(now),
@@ -3397,11 +3403,11 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
                     self.alert_line(t.line, msg, where=s.host, dedup=f'dup-rc0:{t.id}')
                 return
             if task_kind(t) == 'api' and not t.items:
-                api_n = int((t.hdr or {}).get('api_dispatches') or 0)
+                api_n = int(t.status.api_dispatches or 0)
                 max_d = max(1, int(t.max_retries) + 1)
                 if api_n >= max_d:
                     self.log('API_DISPATCH_CAP_BLOCKED', task=t.id, api_dispatches=api_n, max_retries=t.max_retries, slot=s.id)
-                    self.finish_task(t, 'failed', now)
+                    self.finish_task(t, 'failed', now, reason='api_dispatch_cap_blocked')
                     msg = (f'[API_DISPATCH_CAP_BLOCKED: {t.id}] kind=api task reached {api_n}/{max_d} dispatches '
                            f'(max_retries={t.max_retries}); stopped to prevent duplicate API spend. '
                            f'Verify usage, then run explicitly if needed: xctl retry {t.id}')
@@ -3431,7 +3437,7 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
                 return                          # Inputs still transferring via relay; retry dispatch next round
             self.dispatch_hold.pop(t.id, None)
             if task_kind(t) == 'api' and not t.items:
-                t.hdr['api_dispatches'] = int((t.hdr or {}).get('api_dispatches') or 0) + 1
+                t.status.api_dispatches = int(t.status.api_dispatches or 0) + 1
             n = sum(1 for a in self.attempts if a.startswith(t.id + '~')) + 1
             # Propagate calibrated Req into Attempt and agent dispatch (add 25% headroom on lowered VRAM for torch cap)
             rq = self.calib.get(t.id, t.req)
@@ -3446,7 +3452,7 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
                 a.id = f'{t.id}~{n}'
             self.attempts[a.id] = a
             if not t.items:
-                t.state = 'running'
+                transition_task(t, 'running', now=now, reason=f'dispatch:{a.id}')
                 self.db.put_task(t)
             self.db.put_attempt(a)
             colab = s.pool == COLAB_POOL

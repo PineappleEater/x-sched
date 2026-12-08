@@ -1611,7 +1611,7 @@ def main(argv=None):
         for n in a.names:
             try:
                 res = post('/v1/update', dict(task=n, fields={k: [x.strip() for x in a.to.split(',') if x.strip()]}))
-                hosts = (res.get('hdr') or {}).get('target_hosts')
+                hosts = (res.get('status') or {}).get('target_hosts') or (res.get('hdr') or {}).get('target_hosts')
                 out[n] = dict(pools=res.get('pools'), hosts=hosts) if hosts else res.get('pools')
             except Exception as e:                 # noqa: BLE001  report per-job errors without aborting the batch
                 out[n] = f'error: {e}'
@@ -1695,7 +1695,7 @@ def main(argv=None):
     if a.op == 'stage' and a.scmd == 'pull-run':
         import shlex, shutil, subprocess
         tdoc = get('/v1/task/' + a.task)
-        arc = (((tdoc.get('hdr') or {}).get('drive_archive') or {}).get('path') or '').partition('@')[0]
+        arc = ((((tdoc.get('status') or {}).get('drive_archive') or (tdoc.get('hdr') or {}).get('drive_archive')) or {}).get('path') or '').partition('@')[0]
         if not arc:
             snap = get('/v1/snapshot')
             arc = (((snap.get('artifacts') or {}).get('work:' + a.task) or {}).get('replicas', {}).get('pool:drive') or '').partition('@')[0]

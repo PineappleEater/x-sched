@@ -1,8 +1,10 @@
 """x-sched data layer: snapshot/decision dataclasses (solver I/O), record dataclasses, script-header parsing, SQLite tables and JSONL archive."""
 from __future__ import annotations
-import json, os, re, sqlite3, time
+import copy, json, os, re, sqlite3, time
 from dataclasses import dataclass, field, asdict, fields
 from typing import NamedTuple
+
+from .lifecycle import LEGACY_HDR_STATUS_KEYS, TaskHdr, TaskStatus, split_spec_and_status
 
 # ---------------------------------------------------------------- Snapshots & decisions (immutable, read-only for solver)
 @dataclass(frozen=True, slots=True)
@@ -156,12 +158,18 @@ class Task:
     max_retries: int = 2
     max_workers: int = 0
     item_proto: str = 'env'
-    state: str = 'pending'       # pending | running | done | failed | cancelled
+    state: str = 'pending'       # pending | running | verifying_outputs | outputs_missing | done | failed | cancelled
     submit_ts: float = 0.0
     finished_ts: float | None = None
     tries: int = 0
     family: str = ''
     hdr: dict = field(default_factory=dict)
+    status: TaskStatus = field(default_factory=TaskStatus)
+
+    def __post_init__(self):
+        spec, st = split_spec_and_status(self.hdr, self.status)
+        self.status = st
+        self.hdr = TaskHdr(spec, st)
 
 
 @dataclass(slots=True)
@@ -222,6 +230,22 @@ class Artifact:
 
 
 def to_doc(obj) -> dict:
+    if isinstance(obj, Task):
+        out = {}
+        for f in fields(obj):
+            val = getattr(obj, f.name)
+            if f.name == 'hdr':
+                if isinstance(val, TaskHdr):
+                    out['hdr'] = copy.deepcopy(val.spec_dict())
+                else:
+                    out['hdr'] = copy.deepcopy({k: v for k, v in (val or {}).items() if k not in LEGACY_HDR_STATUS_KEYS})
+            elif f.name == 'status':
+                out['status'] = val.to_dict() if isinstance(val, TaskStatus) else copy.deepcopy(val or {})
+            elif isinstance(val, Req):
+                out[f.name] = asdict(val)
+            else:
+                out[f.name] = copy.deepcopy(val)
+        return out
     return asdict(obj)
 
 
@@ -233,6 +257,8 @@ def from_doc(cls, d: dict):
         if isinstance(d.get(k), dict):
             rd = {rk: rv for rk, rv in d[k].items() if rk in rnames}
             d[k] = Req(**rd)
+    if cls is Task and isinstance(d.get('status'), dict):
+        d['status'] = TaskStatus.from_dict(d['status'])
     return cls(**d)
 
 
