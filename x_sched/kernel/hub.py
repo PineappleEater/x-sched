@@ -374,6 +374,7 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
         except (OSError, ValueError):
             self.n1 = {}
         self.gp, self.gp_ts, self.n1_saved = {}, 0.0, 0.0     # Recomputed every 60s: {ref, best, waste, live}
+        self._shadow_state()                                  # Rolling solver shadow-mode counters
         self.card_util = {}               # slot -> [(ts, util 0..1)] rolling slot utilization samples
         self.samples_ts, self.samples_pruned = time.time(), 0.0
         self.load_samples(time.time())    # Reload persisted throughput, calibration, and slot-util samples
@@ -3345,6 +3346,7 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
         t0 = time.perf_counter()
         decisions = solver.solve(snap, now)
         solve_ms = (time.perf_counter() - t0) * 1e3
+        self.run_solver_shadow(snap, now, decisions, solve_ms)
         self.dispatch_hold = {}
         for d in decisions:
             self.apply(d, now)

@@ -318,15 +318,16 @@ def _explain_fits_slots(ex: dict) -> set[str]:
 
 
 class SolverPropertyTests(unittest.TestCase):
-    def test_invariants_across_300_random_snapshots(self):
+    def _check_invariants_across_300_random_snapshots(self, scoring: str):
         """Check capacity, state, resumable, uniqueness, exclusive, gang placement, and determinism across 300 random seeds."""
         multi_gpu_runs = 0
         for seed in range(NUM_SNAPSHOTS):
             s = _gen_snapshot(1000 + seed)
+            s = dataclasses.replace(s, params={**s.params, 'scoring': scoring})
             decisions = solver.solve(s, NOW)
 
             # 1. Determinism: identical snapshot -> identical decisions.
-            self.assertEqual(decisions, solver.solve(s, NOW), f'non-deterministic on seed={seed}')
+            self.assertEqual(decisions, solver.solve(s, NOW), f'scoring={scoring} non-deterministic on seed={seed}')
 
             s_norm = solver._cpu_only(s)
             slots = {sl.id: sl for sl in s_norm.slots}
@@ -424,13 +425,20 @@ class SolverPropertyTests(unittest.TestCase):
                     self.assertLessEqual(host_ram[hname], h.ram + 1e-6, f'seed={seed} host={hname} ram overflow')
         self.assertGreater(multi_gpu_runs, 50)
 
-    def test_explain_fits_now_iff_solver_accepts_sole_candidate(self):
+    def test_invariants_across_300_random_snapshots(self):
+        self._check_invariants_across_300_random_snapshots('legacy')
+
+    def test_invariants_across_300_random_snapshots_cost(self):
+        self._check_invariants_across_300_random_snapshots('cost')
+
+    def _check_explain_fits_now_iff_solver_accepts_sole_candidate(self, scoring: str):
         """explain(task) reports 'fits now' on a slot iff the solver accepts that slot when it is the only candidate."""
         checked_pairs = 0
         fit_count = 0
         reject_count = 0
         for seed in range(NUM_SNAPSHOTS):
             s = _gen_snapshot(5000 + seed)
+            s = dataclasses.replace(s, params={**s.params, 'scoring': scoring})
             s_norm = solver._cpu_only(s)
             all_sids = {sl.id for sl in s_norm.slots}
             # Sample up to 3 tasks per snapshot to keep runtime crisp across 300 snapshots (~900 tasks, ~5000 slot checks).
@@ -503,7 +511,13 @@ class SolverPropertyTests(unittest.TestCase):
         self.assertGreater(fit_count, 200)
         self.assertGreater(reject_count, 200)
 
-    def test_extra_empty_card_never_reduces_placed_count(self):
+    def test_explain_fits_now_iff_solver_accepts_sole_candidate(self):
+        self._check_explain_fits_now_iff_solver_accepts_sole_candidate('legacy')
+
+    def test_explain_fits_now_iff_solver_accepts_sole_candidate_cost(self):
+        self._check_explain_fits_now_iff_solver_accepts_sole_candidate('cost')
+
+    def _check_extra_empty_card_never_reduces_placed_count(self, scoring: str):
         """Adding an extra empty 'up' GPU card never reduces the number of placed tasks
         (tested across 300 multi-line/multi-pool/mixed snapshots without preemption or cross-tier fairness locks)."""
         checked = 0
@@ -511,6 +525,7 @@ class SolverPropertyTests(unittest.TestCase):
             s0 = _gen_snapshot(9000 + seed, allow_preempt=False, allow_multi_gpu=False)
             s0 = dataclasses.replace(
                 s0,
+                params={**s0.params, 'scoring': scoring},
                 tasks=tuple(dataclasses.replace(t, fairness_group='') for t in s0.tasks),
                 running=tuple(dataclasses.replace(r, fairness_group='') for r in s0.running),
             )
@@ -546,10 +561,16 @@ class SolverPropertyTests(unittest.TestCase):
             n1 = sum(1 for d in solver.solve(s1, NOW) if d.kind == 'run')
             self.assertGreaterEqual(
                 n1, n0,
-                f'seed={seed}: adding extra empty card reduced placed tasks from {n0} to {n1}',
+                f'scoring={scoring} seed={seed}: adding extra empty card reduced placed tasks from {n0} to {n1}',
             )
             checked += 1
         self.assertGreater(checked, 250)
+
+    def test_extra_empty_card_never_reduces_placed_count(self):
+        self._check_extra_empty_card_never_reduces_placed_count('legacy')
+
+    def test_extra_empty_card_never_reduces_placed_count_cost(self):
+        self._check_extra_empty_card_never_reduces_placed_count('cost')
 
 
 if __name__ == '__main__':

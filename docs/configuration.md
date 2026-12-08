@@ -18,7 +18,8 @@ All cluster-specific topology, hostnames, SSH aliases, HMAC keys, and policies l
 | `colab_relay_pool` | `str` | `"pool:hub"` | Pool that stages code/inputs for elastic cloud/Colab nodes. |
 | `line_home` | `dict[str, str]` | `{}` | Project line → home storage pool for portable output sync. |
 | `pin_soften` | `dict` | `{}` | Enable smart softening: `{"enabled": true, "debug_max_24h": 2, "debug_max_est_s": 3600, "vram_min_gib": 22.0, "hw_fairness_group": true}`. |
-| `solver` | `dict` | `{}` | Override solver parameters: `prime_hosts`, `host_baseline`, `cpu_control_hosts`, `cpu_low_ram_gib`, `big_card_gib`, `foreign_util_penalty`, etc. |
+| `solver` | `dict` | `{}` | Override solver parameters: `scoring` (`"legacy"` \| `"cost"`), `over_baseline_s`, `open_card_s`, `empty_opp_weight`, `big_card_opp_s`, `avoid_slot_s`, `prefer_mismatch_frac`, `shared_host_frac`, `prime_hosts`, `host_baseline`, `cpu_control_hosts`, `cpu_low_ram_gib`, `big_card_gib`, `foreign_util_penalty`, etc. |
+| `solver_shadow` | `str` | `""` | Optional alternate scoring mode (`"cost"` or `"legacy"`) evaluated in shadow each round without affecting live dispatch; diffs log `SOLVER_SHADOW_DIFF` and counters are exposed at `GET /v1/metrics`. |
 | `slot_overrides` | `dict` | `{}` | Per-slot caps, e.g. `{"gpu-node-b/4": {"vram": 20, "resumable_only": true}}`. |
 
 ## 2. `agent.json`

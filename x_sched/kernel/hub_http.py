@@ -124,6 +124,8 @@ def make_handler(hub):
                     return self.reply(200, {k: v for k, v in fe.items() if not want or k.startswith(want)})
                 if method == 'GET' and parts == ['v1', 'advice']:
                     return self.reply(200, hub.call(hub.advice))
+                if method == 'GET' and parts == ['v1', 'metrics']:
+                    return self.reply(200, hub.call(hub.metrics_snapshot, now))
                 if method == 'GET' and parts == ['v1', 'drive', 'leases']:
                     return self.reply(200, hub.call(hub.drive_lease_snapshot, now))
                 if method == 'POST' and parts == ['v1', 'drive', 'lease']:

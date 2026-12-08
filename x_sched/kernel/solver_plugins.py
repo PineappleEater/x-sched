@@ -135,7 +135,7 @@ class EvalCtx:
         'burn', 'colab_mult', 'colab_urg', 'a100_gate', 'eligible_hosts',
         '_big_card_ready', 'has_empty_small', 'ov_hosts',
         'hname', 'host', 'colab', 'hpack', 'stage_plan', 'cands',
-        '_host_score_ready', 'pref', 'htier_over', 'base', 'used_cards',
+        '_host_score_ready', 'pref', 'htier_over', 'hover_baseline_s', 'base', 'used_cards',
         'occupied', 'h_fmin', 'needed_empty', 'has_unres_empty',
         'sid', 'slot', 'usage',
     )
@@ -165,6 +165,7 @@ class EvalCtx:
         self._host_score_ready = False
         self.pref = 1.0
         self.htier_over = 3.0
+        self.hover_baseline_s = 1800.0
         self.base = None
         self.used_cards = 0
         self.occupied = False
@@ -277,6 +278,13 @@ class EvalCtx:
         P, hname, h = rnd.P, self.hname, self.host
         pref = 1.0 if (not task.prefer or h.pool in task.prefer) else 1.25
         self.htier_over = rnd._hpar(hname, 'tier_over')
+        hm = rnd._hmp.get(hname)
+        if hm and 'over_baseline_s' in hm:
+            self.hover_baseline_s = float(hm['over_baseline_s'])
+        elif hm and 'tier_over' in hm:
+            self.hover_baseline_s = float(P['over_baseline_s']) * max(0.0, (float(hm['tier_over']) - 1.0) / 2.0)
+        else:
+            self.hover_baseline_s = float(P['over_baseline_s'])
         if self.gpu and not self.colab:
             gk = rnd.base_group.get(hname, hname)
             self.base = P['host_baseline'].get(gk)
@@ -697,3 +705,114 @@ def legacy_score(rnd, task, ctx: EvalCtx) -> tuple[float, tuple]:
         score *= 100.0
     tie = (u[2], round(load, 4) if gpu else 0.0, u[0] - sl.vram, sid)
     return score, tie
+
+
+def cost_score(rnd, task, ctx: EvalCtx) -> tuple[float, tuple]:
+    """Unified seconds-based soft score (lower is better): total_s = finish_time_s + opportunity_cost_s + policy_cost_s."""
+    ctx.ensure_host_score(rnd, task)
+    P, sl, u, sid, hname = rnd.P, ctx.slot, ctx.usage, ctx.sid, ctx.hname
+    rq, gpu, colab, hv, fill = task.req, ctx.gpu, ctx.colab, ctx.hv, ctx.fill
+    sp = ctx.stage_plan
+    boot = sl.boot_s if sl.state != 'up' else 0.0
+    est1 = task.est_s or 3600.0
+    ut = rnd.s.slot_util.get(sid)
+
+    # 1. Expected finish time (seconds): data staging + boot + hardware speed, external load, co-location slowdown, and acquire cost.
+    if gpu:
+        if u[2]:
+            base_load = max(u[1], rnd.su_eff_sm.get(sid, 0.0), P['sm_unknown'] * u[2])
+            if ut is not None and ut >= P['stack_util_max']:
+                load = max(base_load, ut)
+            elif not hv and ctx.eval_proven_light:
+                # Proven-light jobs experience contention only when summed SM exceeds 1.0, plus small co-location overhead.
+                cur_sm = ut if ut is not None else base_load
+                job_sm = rnd._job_eff_sm(task.kind, rq.sm, task.family or task.id)
+                load = max(0.0, cur_sm + job_sm - 1.0) + 0.10 * job_sm * max(cur_sm, 0.1)
+            else:
+                load = base_load
+        else:
+            load = 0.0
+            if ut is not None and ut > 0.0:
+                load += ut * P['foreign_util_penalty']
+            if not colab:
+                ht_max = rnd.host_tier_max_vram.get((hname, sl.tier), sl.vram)
+                ext_vram = ht_max - sl.vram
+                if ext_vram >= P['foreign_vram_gib']:
+                    load += min(0.65, 0.25 + 0.40 * (ext_vram / max(ht_max, 1.0)))
+        finish_time_s = (
+            sp[0]
+            + boot
+            + est1 * rnd.s.tier_speed.get(sl.tier, 1.0) * rnd._sharing_factor(task, sl, load) * (1.0 + sl.acquire_cost)
+        )
+    else:
+        load = 0.0
+        finish_time_s = sp[0] + boot + est1 * rnd.cpu_host_cost(hname) * (1.0 + sl.acquire_cost)
+
+    # 2. Opportunity cost (seconds): extra wait imposed on pending heavy or oversized jobs.
+    opportunity_cost_s = 0.0
+    h_fmin = ctx.h_fmin
+    card_needed = (
+        (sid in ctx.needed_empty)
+        if sl.state == 'up'
+        else (h_fmin is not None and sl.vram + 1e-9 >= h_fmin)
+    )
+    if fill and h_fmin is not None and not colab:
+        opp_w = P['empty_opp_weight']
+        if not u[2] and card_needed:
+            opportunity_cost_s += opp_w * est1 * 2.0
+        elif u[2] and (ut or 0.0) >= P['stack_util_max']:
+            opportunity_cost_s += opp_w * est1
+    if gpu and not colab and sl.vram >= P['big_card_gib'] and rq.vram <= P['big_card_small_gib'] + 1e-9:
+        ctx.ensure_big_card(rnd, task)
+        if ctx.has_empty_small:
+            opportunity_cost_s += P['big_card_opp_s']
+        elif hname in ctx.ov_hosts:
+            opportunity_cost_s += P['big_card_opp_s'] + est1
+
+    # 3. Policy cost (seconds): pool/host preferences, shared-host baseline symmetry, light packing, Colab urgency, avoid_slots.
+    policy_cost_s = 0.0
+    if task.prefer and ctx.host.pool not in task.prefer:
+        policy_cost_s += P['prefer_mismatch_frac'] * est1
+    if gpu and not colab:
+        if hname not in P['prime_hosts']:
+            policy_cost_s += P['shared_host_frac'] * est1
+        over = ctx.base is not None and ctx.used_cards >= ctx.base and hname not in P['prime_hosts']
+        if not u[2]:
+            if over:
+                policy_cost_s += ctx.hover_baseline_s
+            if not hv and ctx.occupied and not (fill and not card_needed):
+                policy_cost_s += P['open_card_s']
+        elif over and (
+            (hv and (rnd.hk[sid] or rnd.su_eff_sm.get(sid, 0.0) >= P['heavy_sm'] or u[1] >= P['heavy_sm']))
+            or (task.kind in FILL_KINDS and ctx.has_unres_empty and (not ctx.eval_proven_light or rq.vram >= P['eval_spread_gib'] or u[2] >= 2))
+            or ((ut or 0.0) >= P['stack_util_max'])
+        ):
+            policy_cost_s += ctx.hover_baseline_s
+
+    total_s = finish_time_s + opportunity_cost_s + policy_cost_s
+    if colab:
+        if ctx.colab_mult < 1.0:
+            total_s *= ctx.colab_mult
+        elif ctx.burn and COLAB_AUTO not in task.requires_cap:
+            total_s *= 0.01
+    if task.avoid_slots and sid in task.avoid_slots:
+        total_s += P['avoid_slot_s']
+    tie = (u[2], round(load, 4) if gpu else 0.0, u[0] - sl.vram, sid)
+    return total_s, tie
+
+
+SCORERS = {
+    'legacy': legacy_score,
+    'cost': cost_score,
+}
+
+
+def resolve_scoring(scoring):
+    """Resolve a scoring mode name ('legacy' | 'cost') or callable to a scoring function."""
+    if scoring is None:
+        return legacy_score
+    if callable(scoring):
+        return scoring
+    if isinstance(scoring, str) and scoring in SCORERS:
+        return SCORERS[scoring]
+    raise ValueError(f'unknown scoring mode: {scoring!r} (expected one of {sorted(SCORERS)} or callable)')

@@ -20,7 +20,7 @@ from .solver_plugins import (
     KINDS, HEAVY_KINDS, WHOLE_KINDS, FILL_KINDS,
     _max_fit, stage_plan, _stage_block_reason,
     Filter, EvalCtx, STATIC_HOST_FILTERS, DYNAMIC_HOST_FILTERS, HOST_FILTERS, SLOT_FILTERS,
-    legacy_score,
+    legacy_score, cost_score, SCORERS, resolve_scoring,
 )
 _COARSE_RE = re.compile(r'((?:^|(?<=-))(?:p\d+r\d+|v\d+(?:\.\d+)?|r\d+)(?=-|$))|\d+', re.I)
 
@@ -97,6 +97,15 @@ DEFAULTS = dict(
     cpu_control_pen=3.0,
     cpu_low_ram_gib=200.0,
     cpu_low_ram_pen=2.0,
+    # Unified seconds-based cost model (`scoring='cost'` vs `'legacy'`)
+    scoring='legacy',              # Active soft-scoring model: 'legacy' (multiplicative) or 'cost' (seconds-based)
+    over_baseline_s=1800.0,        # Seconds cost per card beyond shared-host baseline
+    open_card_s=300.0,             # Seconds preference for proven-light jobs to pack onto an occupied card with headroom
+    empty_opp_weight=1.0,          # Multiplier on opportunity-cost wait seconds imposed on pending heavy jobs
+    big_card_opp_s=1200.0,         # Seconds opportunity cost when a small job takes a >=big_card_gib card while smaller empty cards exist or oversized jobs wait
+    avoid_slot_s=86400.0,          # Seconds penalty for soft co-location OOM avoidance slots
+    prefer_mismatch_frac=0.25,     # Fractional time penalty when off preferred pool
+    shared_host_frac=0.30,         # Fractional time penalty for non-prime shared hosts
 )
 def _heavy(kind, v, hsm):
     """Classify heavy compute jobs: train-*/llm-serve are always heavy; eval/api/cpu only if SM >= heavy_sm; undeclared defaults to heavy if unmeasured."""
@@ -213,9 +222,9 @@ def effective_pools(s, t):
 class _Round:
     """Mutable working state for a single solve() round (discarded on return)."""
 
-    def __init__(self, s, now, *, scoring=legacy_score, host_filters=HOST_FILTERS, slot_filters=SLOT_FILTERS):
+    def __init__(self, s, now, *, scoring=None, host_filters=HOST_FILTERS, slot_filters=SLOT_FILTERS):
         self.s, self.now, self.P = s, now, {**DEFAULTS, **s.params}
-        self.scoring = legacy_score if scoring is None else scoring
+        self.scoring = resolve_scoring(self.P.get('scoring', 'legacy') if scoring is None else scoring)
         self.host_filters = HOST_FILTERS if host_filters is None else tuple(host_filters)
         self.slot_filters = SLOT_FILTERS if slot_filters is None else tuple(slot_filters)
         self._default_host_filters = (self.host_filters == HOST_FILTERS)
@@ -1098,13 +1107,13 @@ def _instances(t):
 LAST_STARVE = {}
 
 
-def solve(s, now: float, *, scoring=legacy_score, host_filters=HOST_FILTERS, slot_filters=SLOT_FILTERS) -> list:
+def solve(s, now: float, *, scoring=None, host_filters=HOST_FILTERS, slot_filters=SLOT_FILTERS) -> list:
     """Compute one scheduling round of decisions: run, stage, acquire, release, drain, kill."""
     s = _cpu_only(s)              # Ensure kind=cpu tasks never occupy GPU slots
     R = _Round(s, now, scoring=scoring, host_filters=host_filters, slot_filters=slot_filters)
     out, P = R.out, R.P
     default_pipeline = R._default_host_filters and R._default_slot_filters
-    default_scoring = (R.scoring is legacy_score)
+    default_scoring = (R.scoring is legacy_score or R.scoring is cost_score)
     has_hard_tasks = bool((s.params or {}).get('hard_exclude_tasks'))
     has_drive = bool(R.drive_hosts)
     line_ex = P.get('line_exclude_hosts') or {}
