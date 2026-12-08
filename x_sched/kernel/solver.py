@@ -1,7 +1,27 @@
-"""Pure scheduling solver: solve(snapshot, now) -> [Decision]. No I/O, DB, network, or clock access."""
+"""Pure scheduling solver: solve(snapshot, now) -> [Decision]. No I/O, DB, network, or clock access.
+
+Placement pipeline (single source of truth in solver_plugins.py, shared by best_slot and explain):
+  1. Host filters (`HOST_FILTERS = STATIC_HOST_FILTERS + DYNAMIC_HOST_FILTERS`):
+     paused, line_exclude_hosts, target_hosts, allowed_pools, host_caps, colab_cap,
+     artifact_stage, host_cpu_ram, cpu_gpu_reserve, colab_task_guard, has_candidate_slots.
+  2. Slot filters (`SLOT_FILTERS`):
+     slot_reserved, slot_online, resumable_only, tier_lock, colab_a100_gate, slot_card_vram,
+     slot_capacity, card_cpu_cap, slot_sm_block, stack_gate, slot_acquire_quota, colab_gain.
+  3. Soft scoring (`scoring` param, default `legacy_score(rnd, task, ctx) -> (score, tie)`):
+     ranks surviving slots by ETA, acquire cost, host tier/baseline, fill-empty, and big-card fit.
+Each Filter exposes `.name` and `.check(rnd, task, ctx) -> str | None` (None = pass).
+`best_slot` skips on first failing filter; `explain` records the exact same first failing reason.
+"""
 from __future__ import annotations
 import collections, heapq, math, re
 from .schema import Req, Decision
+from .solver_plugins import (
+    DRIVE, COLAB_CAP, COLAB_MAX_EST_S, COLAB_STABLE_S, COLAB_AUTO, _SOFT_CAPS, _NOSTAGE,
+    KINDS, HEAVY_KINDS, WHOLE_KINDS, FILL_KINDS,
+    _max_fit, stage_plan, _stage_block_reason,
+    Filter, EvalCtx, STATIC_HOST_FILTERS, DYNAMIC_HOST_FILTERS, HOST_FILTERS, SLOT_FILTERS,
+    legacy_score,
+)
 _COARSE_RE = re.compile(r'((?:^|(?<=-))(?:p\d+r\d+|v\d+(?:\.\d+)?|r\d+)(?=-|$))|\d+', re.I)
 
 DEFAULTS = dict(
@@ -78,21 +98,6 @@ DEFAULTS = dict(
     cpu_low_ram_gib=200.0,
     cpu_low_ram_pen=2.0,
 )
-DRIVE = frozenset({'pool:drive'})
-# Colab (pool:drive) guardrails: accept only requires_cap=colab GPU jobs, block >6h non-resumable jobs,
-# hold per-family fan-out until the first job is stable for COLAB_STABLE_S, and boot at most one VM at a time.
-COLAB_CAP, COLAB_MAX_EST_S, COLAB_STABLE_S = 'colab', 6 * 3600.0, 60.0
-# Auto-Colab eligibility added by hub: overflow-only (no burn-mode priority boost over idle local GPUs).
-COLAB_AUTO = 'colab_auto'
-_SOFT_CAPS = frozenset({COLAB_CAP, 'a100', COLAB_AUTO})
-_NOSTAGE = (0.0, ())
-# Task kinds (# kind=); empty or unrecognized falls back to measured/default rules.
-KINDS = frozenset({'train-small', 'train-large', 'eval', 'llm-serve', 'cpu', 'api'})
-HEAVY_KINDS = frozenset({'train-small', 'train-large', 'llm-serve'})    # Treated as heavy even without SM samples
-WHOLE_KINDS = frozenset({'train-large', 'llm-serve'})                   # Requesting >= whole_frac VRAM runs whole-card
-FILL_KINDS = frozenset({'eval', 'api'})                                 # Prefer spare VRAM on busy cards when heavy jobs wait
-
-
 def _heavy(kind, v, hsm):
     """Classify heavy compute jobs: train-*/llm-serve are always heavy; eval/api/cpu only if SM >= heavy_sm; undeclared defaults to heavy if unmeasured."""
     if kind in HEAVY_KINDS:
@@ -100,17 +105,6 @@ def _heavy(kind, v, hsm):
     if kind in KINDS:
         return v is not None and v >= hsm
     return v is None or v >= hsm
-
-
-def _max_fit(caps_asc, reqs_asc):
-    """1D capacity max-matching between sorted-ascending empty-card VRAMs and pending heavy VRAM demands."""
-    i = m = 0
-    n = len(reqs_asc)
-    for c in caps_asc:
-        if i < n and reqs_asc[i] <= c + 1e-9:
-            m += 1
-            i += 1
-    return m
 
 
 def _cpu_only(s):
@@ -175,14 +169,15 @@ def preempt_cost(r, now: float) -> float:
     return max(0.0, now - base)
 
 
-def _fits(u, vram, rq, excl, pack):
+def _fits(u, vram, rq, excl, pack, pack_sm=None):
     """Check whether `rq` fits in slot usage `u = [vram, sm, n, exclusive]`.
     Empty cards allow full capacity; co-location requires sum(vram) <= pack*vram, sum(sm) <= pack_sm, and neither job exclusive."""
     if u[2] == 0:
         return rq.vram <= vram + 1e-9 and rq.sm <= 1.0 + 1e-9
     if u[3] or excl:
         return False
-    return u[0] + rq.vram <= pack * vram + 1e-9 and u[1] + rq.sm <= DEFAULTS['pack_sm'] + 1e-9
+    psm = DEFAULTS['pack_sm'] if pack_sm is None else pack_sm
+    return u[0] + rq.vram <= pack * vram + 1e-9 and u[1] + rq.sm <= psm + 1e-9
 
 
 def _sv(sl, t):
@@ -215,105 +210,24 @@ def effective_pools(s, t):
     return pools
 
 
-def stage_plan(s, t, h, P):
-    """Return (transfer_seconds, [(artifact, src_pool|None)]) needed to run `t` on host `h`, or None if impossible/cooling."""
-    secs, plan, pool, near = 0.0, [], h.pool, h.pools or (h.pool,)
-    drive = pool in DRIVE
-    scool = P.get('stage_cool') or {}
-    sdet = P.get('stage_det_fail') or {}
-    for a in t.artifacts_in:
-        info = s.artifacts.get(a)
-        if info is None:
-            continue                      # Unregistered artifact tags do not block placement
-        reps = s.replicas.get(a, frozenset())
-        if a.startswith('code:'):
-            # Code snapshots are fetched by the agent at launch: charge transfer ETA only, never block or emit stage decisions.
-            if not drive and not any(p in reps for p in near):
-                secs += info[0] / s.bw.get(f'{P.get("code_src_pool", "pool:hub")}->{pool}', P['bw'])
-            continue
-        if drive:
-            # Colab builds env:<tag> on the VM, packages work:/work-static: from colab_relay_pool, and requires datasets on pool:drive.
-            if a.startswith('env:'):
-                continue
-            if a.startswith(('work:', 'work-static:')):
-                relay = P.get('colab_relay_pool') or 'pool:hub'
-                if relay in reps:
-                    continue
-                if (a, relay) in s.staging:
-                    plan.append((a, None))
-                    continue
-                if (a, relay) in scool or (a, relay) in sdet or not reps or not P['allow_stage'] or (len(info) > 3 and not info[3]):
-                    return None
-                bw = lambda p: s.bw.get(f'{p}->{relay}', P['bw'])
-                src = max(sorted(reps), key=bw)
-                secs += info[0] / bw(src)
-                plan.append((a, src))
-                continue
-        if any(p in reps for p in near):
-            continue
-        if drive:
-            return None                   # Dataset has no pool:drive replica
-        if (a, pool) in s.staging:
-            plan.append((a, None))
-            continue
-        if (a, pool) in scool or (a, pool) in sdet or not reps or not P['allow_stage'] or (len(info) > 3 and not info[3]):
-            return None                   # Staging disabled, non-stageable, missing replicas, or transfer cooling down
-        bw = lambda p: s.bw.get(f'{p}->{pool}', P['bw'])
-        src = max(sorted(reps), key=bw)
-        secs += info[0] / bw(src)
-        plan.append((a, src))
-    return secs, plan
-
-
-def _stage_block_reason(s, t, h, P):
-    """Explain why stage_plan returned None (deterministic failure, cooldown, non-stageable, or no replicas)."""
-    pool, near = h.pool, h.pools or (h.pool,)
-    drive = pool in DRIVE
-    scool = P.get('stage_cool') or {}
-    sdet = P.get('stage_det_fail') or {}
-    for a in t.artifacts_in:
-        info = s.artifacts.get(a)
-        if info is None or a.startswith('code:'):
-            continue
-        reps = s.replicas.get(a, frozenset())
-        if drive:
-            if a.startswith('env:'):
-                continue
-            if a.startswith(('work:', 'work-static:')):
-                relay = P.get('colab_relay_pool') or 'pool:hub'
-                if relay in reps or (a, relay) in s.staging:
-                    continue
-                if (a, relay) in sdet:
-                    ek, err = sdet[(a, relay)]
-                    return f'artifact {a} staging to {relay} failed [{ek}]' + (f': {err}' if err else '')
-                if (a, relay) in scool:
-                    rem, err = scool[(a, relay)]
-                    return f'artifact {a} staging to {relay} cooling ({rem}s left' + (f': {err}' if err else '') + ')'
-                if not reps:
-                    return f'needed artifact {a} has no replica anywhere'
-                return f'artifact {a} not on {relay} (stage disabled/not stageable; on {sorted(reps)})'
-            if any(p in reps for p in near):
-                continue
-            return f'needed artifact {a} has no pool:drive replica'
-        if any(p in reps for p in near) or (a, pool) in s.staging:
-            continue
-        if (a, pool) in sdet:
-            ek, err = sdet[(a, pool)]
-            return f'artifact {a} staging to {pool} failed [{ek}]' + (f': {err}' if err else '')
-        if (a, pool) in scool:
-            rem, err = scool[(a, pool)]
-            return f'artifact {a} staging to {pool} cooling ({rem}s left' + (f': {err}' if err else '') + ')'
-        if not reps:
-            return f'needed artifact {a} has no replica anywhere'
-        return f'artifact {a} not on {pool} (stage disabled/not stageable; on {sorted(reps)})'
-    return 'needed artifact has no replica anywhere'
-
-
 class _Round:
     """Mutable working state for a single solve() round (discarded on return)."""
 
-    def __init__(self, s, now):
+    def __init__(self, s, now, *, scoring=legacy_score, host_filters=HOST_FILTERS, slot_filters=SLOT_FILTERS):
         self.s, self.now, self.P = s, now, {**DEFAULTS, **s.params}
+        self.scoring = legacy_score if scoring is None else scoring
+        self.host_filters = HOST_FILTERS if host_filters is None else tuple(host_filters)
+        self.slot_filters = SLOT_FILTERS if slot_filters is None else tuple(slot_filters)
+        self._default_host_filters = (self.host_filters == HOST_FILTERS)
+        self._default_slot_filters = (self.slot_filters == SLOT_FILTERS)
+        self._h_checks = tuple(f.check for f in (DYNAMIC_HOST_FILTERS if self._default_host_filters else self.host_filters))
+        self._s_checks = tuple(f.check for f in self.slot_filters)
+        self._ctx = EvalCtx()
+        self._static_ctx = EvalCtx()
+        self._hmp = self.P.get('host_mode_params') or {}
+        self._hpack = {h: self._hpar(h, 'pack') for h in s.hosts}
+        self._stack_heavy = {h: self._hpar(h, 'stack_heavy') for h in s.hosts}
+        self._stack_probe_s = {h: self._hpar(h, 'stack_probe_s') for h in s.hosts}
         self.slots = {x.id: x for x in s.slots}
         self.gpu_slots, self.cpu_slot, self.host_tier_max_vram = {}, {}, {}
         for x in sorted(s.slots, key=lambda x: (x.host, x.index is None, str(x.index))):
@@ -500,7 +414,7 @@ class _Round:
         return sl.state == 'acquirable' and self.quota_used.get(sl.quota_group, 0) < self.s.quotas.get(sl.quota_group, 10**9)
 
     def _hpar(self, hname, key):
-        hm = (self.P.get('host_mode_params') or {}).get(hname)
+        hm = self._hmp.get(hname)
         if hm and key in hm:
             return hm[key]
         return self.P[key]
@@ -551,22 +465,14 @@ class _Round:
         return ''
 
     def host_filter(self, t, h, pools):
-        if h.paused:
-            return 'host paused (PAUSE file / heartbeat stale / low memory or disk / NAS IO stall)'
-        lex = (self.P.get('line_exclude_hosts') or {}).get(t.line)
-        if lex and h.name in lex:
-            return f'host {h.name} excluded for line {t.line} by line_gates'
-        if t.hosts is not None and h.name not in t.hosts:
-            return f'host {h.name} not in target hosts {sorted(t.hosts)}'
-        if pools is not None and h.pool not in pools:
-            return f'pool {h.pool} not in allowed {sorted(pools)}'
-        miss = t.requires_cap - h.caps - _SOFT_CAPS   # Soft caps (colab/a100/colab_auto) allow local placement too
-        if miss:
-            if 'drive' in miss and 'no_drive' in h.caps:
-                return f'missing capability {sorted(miss)} (host marked no_drive: Drive/proxy unreachable)'
-            return f'missing capability {sorted(miss)}'
-        if h.pool in DRIVE and COLAB_CAP not in t.requires_cap:
-            return 'Colab only accepts jobs declaring requires_cap=colab'
+        ctx = self._static_ctx
+        ctx.pools = pools
+        ctx.hname = h.name
+        ctx.host = h
+        for f in STATIC_HOST_FILTERS:
+            why = f.check(self, t, ctx)
+            if why is not None:
+                return why
         return ''
 
     def candidates(self, t, hname):
@@ -606,7 +512,8 @@ class _Round:
     def best_fast(self, t, pools, vec, gpu):
         """Lazy-heap fast path when tasks have no artifacts, preferences, or dynamic/heterogeneous slots;
         CPU-only tasks are dynamically ordered by cpu_host_cost."""
-        hk = (pools, t.hosts, t.requires_cap, vec)
+        lex = bool((self.P.get('line_exclude_hosts') or {}).get(t.line))
+        hk = (pools, t.hosts, t.requires_cap, t.line if lex else '', vec)
         heap = self.fast.get(hk)
         if heap is None:
             heap, speeds = [], set()
@@ -633,7 +540,7 @@ class _Round:
             self.fast[hk] = heap
         if heap is False:
             return False
-        rq, pack = t.req, self.P['pack']
+        rq, pack_sm = t.req, self.P['pack_sm']
         while heap:
             k0, k1, sid, hname = heap[0]
             sl, u = self.slots[sid], self.su[sid]
@@ -645,7 +552,9 @@ class _Round:
             if k0 != cur0 or k1 != cur1:
                 heapq.heapreplace(heap, (cur0, cur1, sid, hname))
                 continue
-            if (_fits(u, _sv(sl, t), rq, t.exclusive, self._hpar(hname, 'pack')) and _host_fits(self.hu[hname], self.s.hosts[hname], rq)
+            if (not (sl.resumable_only and not t.resumable)
+                    and _fits(u, _sv(sl, t), rq, t.exclusive, self._hpar(hname, 'pack'), pack_sm=pack_sm)
+                    and _host_fits(self.hu[hname], self.s.hosts[hname], rq)
                     and (sl.index is None or self.card_cpu_fits(sid, hname, rq.cpu))
                     and (sl.index is not None or (self.hcpu.get(hname, 0) + rq.cpu <= self.cpu_lim[hname] + 1e-9
                                                   and (self.ram_lim[hname] <= 0 or self.hram.get(hname, 0) + rq.ram <= self.ram_lim[hname] + 1e-9)))):
@@ -681,184 +590,43 @@ class _Round:
             LAST_STARVE[best[1]] = t.id
         return best[1] if best else None
 
-    def best_slot(self, t, pools):
+    def best_slot(self, t, pools, *, scoring=None):
         self._task_quota_wait = set()
-        P, best, rq = self.P, None, t.req
-        pack = P['pack']
-        gpu = rq.vram > 0 or t.exclusive
-        lock = self.group_tier.get(t.fairness_group) if t.fairness_group else None
-        hosts = self.elig_hosts(t, pools)
-        hu, room, gslots, cslot, slots, su, reserved = self.hu, self.room, self.gpu_slots, self.cpu_slot, self.slots, self.su, self.reserved
-        speed, est, excl, rv, rs = self.s.tier_speed, t.est_s, t.exclusive, rq.vram + 1e-9, rq.sm
-        burn = P.get('colab_burn')
-        hv = gpu and self.heavy(t)
-        crit = hv and self.s.desc.get(t.id, 0) >= P['crit_solo']
-        hk = self.hk
-        # Light eval/api jobs fill spare VRAM on occupied cards first so empty cards needed by pending heavy jobs stay free.
-        fill = gpu and not hv and t.kind in FILL_KINDS
-        eval_proven_light = self._eval_proven_light(t)
-        smu, est1 = P['sm_unknown'], (est or 3600.0)
-        a100_gate = (not P.get('colab_open_a100') and float(P.get('colab_urgency', 0.0)) < 0.5
-                     and rq.vram <= P['colab_a100_min_gib'] and 'a100' not in t.requires_cap
-                     and self.colab_small_gib < P['colab_a100_open_gib'])
-        # Dynamic large-card protection: apply big_card_penalty to small jobs only when a smaller empty card fits
-        # or an oversized (>h200_only_gib) task is queued; otherwise allow immediate overflow onto idle large GPUs.
-        has_empty_small = (
-            gpu and rq.vram <= P['big_card_small_gib'] + 1e-9 and any(
-                not su[s0][2] and s0 not in reserved and slots[s0].vram < P['big_card_gib']
-                and rv <= slots[s0].vram + 2e-9 and self.slot_usable(slots[s0])
-                and (not lock or slots[s0].tier == lock)
-                for hn0, h0 in hosts
-                if hn0 not in self.drive_hosts
-                and hu[hn0][0] + rq.cpu <= h0.cpu + 1e-9
-                and (h0.ram <= 0 or hu[hn0][1] + rq.ram <= h0.ram + 1e-9)
-                and (not t.artifacts_in or stage_plan(self.s, t, h0, P) is not None)
-                for s0 in gslots.get(hn0, ())
-            )
-        )
-        ov_hosts = self.oversized_hosts() if (gpu and rq.vram <= P['big_card_small_gib'] + 1e-9 and not has_empty_small) else ()
+        score_fn = self.scoring if scoring is None else scoring
+        if self._default_host_filters:
+            hosts = self.elig_hosts(t, pools)
+        else:
+            hosts = self.hosts_sorted
+        h_checks, s_checks = self._h_checks, self._s_checks
+        ctx = self._ctx.init_task(self, t, pools, eligible_hosts=hosts if self._default_host_filters else None)
+        room, rv_lim = self.room, t.req.vram - 1e-9
+        use_room_skip = self._default_slot_filters and ctx.gpu
+        slots, su = self.slots, self.su
+        best = None
         for hname, h in hosts:
-            hc = hu[hname]
-            if hc[0] + rq.cpu > h.cpu + 1e-9 or (h.ram > 0 and hc[1] + rq.ram > h.ram + 1e-9):
-                continue
-            if not gpu and (self.hcpu.get(hname, 0) + rq.cpu > self.cpu_lim[hname] + 1e-9
-                            or (self.ram_lim[hname] > 0 and self.hram.get(hname, 0) + rq.ram > self.ram_lim[hname] + 1e-9)):
-                continue                                   # Keep CPU/RAM reserves intact for GPU launches
-            if gpu and room[hname] < rq.vram - 1e-9:
-                continue
-            colab = hname in self.drive_hosts
-            if colab and self.colab_block(t):
-                continue
-            sp = stage_plan(self.s, t, h, P) if t.artifacts_in else _NOSTAGE
-            if sp is None:
-                continue
-            pref = 1.0 if (not t.prefer or h.pool in t.prefer) else 1.25
-            hpack = self._hpar(hname, 'pack')
-            htier_over = self._hpar(hname, 'tier_over')
-            if gpu and not colab:
-                gk = self.base_group.get(hname, hname)
-                base = P['host_baseline'].get(gk)
-                used_cards = self.gused[gk]
-                if hname not in P['prime_hosts']:
-                    pref *= P['tier_shared']
-                occupied = self.occ[hname] > 0
+            ctx.set_host(self, hname, h)
+            for chk in h_checks:
+                if chk(self, t, ctx) is not None:
+                    break
             else:
-                base, used_cards, occupied = None, 0, False
-            if gpu and not colab and fill:
-                empty_up = sorted(
-                    (slots[s0].vram, s0) for s0 in gslots.get(hname, ())
-                    if not su[s0][2] and slots[s0].state == 'up' and s0 not in reserved
-                )
-                h_cnt = self.heavy_pending_by_host().get(hname)
-                h_fmin = min(h_cnt) if h_cnt else None
-                reqs_asc = self._heavy_reqs_asc(hname, len(empty_up)) if (h_cnt and empty_up) else []
-                if reqs_asc:
-                    caps_asc = [v0 for v0, _ in empty_up]
-                    m_all = _max_fit(caps_asc, reqs_asc)
-                    needed_empty = {
-                        s0 for idx, (_, s0) in enumerate(empty_up)
-                        if m_all > 0 and _max_fit(caps_asc[:idx] + caps_asc[idx + 1:], reqs_asc) < m_all
-                    }
-                    has_unres_empty = any(rv <= v0 + 2e-9 and s0 not in needed_empty for v0, s0 in empty_up)
-                else:
-                    needed_empty = frozenset()
-                    has_unres_empty = (h_fmin is None)
-            else:
-                h_fmin = None
-                needed_empty = frozenset()
-                has_unres_empty = True
-            for sid in (gslots.get(hname, ()) if gpu else (cslot.get(hname),)):
-                if sid is None or sid in reserved:
+                if use_room_skip and room[hname] < rv_lim:
                     continue
-                sl, u = slots[sid], su[sid]
-                if sl.resumable_only and not t.resumable:
-                    continue      # Resumable-only GPU slot
-                if colab and a100_gate and sl.tier == 'a100' and sl.state != 'up':
-                    continue      # Do not boot a fresh A100 VM for small jobs below threshold (already-up A100s still pack)
-                if u[2] == 0:
-                    if rv > sl.vram + 2e-9:
-                        continue
-                elif u[3] or excl or u[0] + rv > hpack * sl.vram + 2e-9 or u[1] + rs > P['pack_sm'] + 1e-9:
-                    continue
-                if gpu and u[2] > 0 and not self.card_cpu_fits(sid, hname, rq.cpu):
-                    continue
-                if gpu and u[2] > 0 and self.slot_sm_block(t, sl, sid, hname, colab, hv, eval_proven_light):
-                    continue
-                if hv and not colab and hk[sid] and self.stack_gate(t, sl, sid, crit):
-                    continue      # Heavy stacking gate (Colab is exempt; governed by family fan-out guard)
-                if sl.state != 'up':
-                    if not self.slot_usable(sl) or (colab and sl.state == 'acquirable' and self.colab_booting):
-                        if sl.state == 'acquirable' and sl.quota_group and self.quota_used.get(sl.quota_group, 0) >= self.s.quotas.get(sl.quota_group, 10**9):
-                            self._task_quota_wait.add(sl.quota_group)
-                        continue
-                    boot = sl.boot_s
-                else:
-                    boot = 0.0
-                if lock and sl.tier != lock:
-                    continue
-                colab_mult = float(P.get('colab_score_mult', 1.0))
-                colab_urg = float(P.get('colab_urgency', 0.0))
-                if colab and not burn and colab_urg < 0.35 and self.colab_gain(t, pools, sl):
-                    self.gain_blocked = True
-                    continue
-                # Co-located jobs share GPU compute; scale ETA by card load so idle cards are preferred first.
-                if gpu:
-                    load = max(u[1], self.su_eff_sm.get(sid, 0.0), smu * u[2]) if u[2] else 0.0
-                    ut = self.s.slot_util.get(sid)                 # With no pool jobs on this card, util reflects external load
-                    if ut is not None and not u[2] and ut > 0.0:
-                        load += ut * P['foreign_util_penalty']
-                    elif ut is not None and u[2] and ut >= P['stack_util_max']:
-                        load = max(load, ut)
-                    if not colab and not u[2]:
-                        ht_max = self.host_tier_max_vram.get((hname, sl.tier), sl.vram)
-                        ext_vram = ht_max - sl.vram
-                        if ext_vram >= P['foreign_vram_gib']:
-                            load += min(0.65, 0.25 + 0.40 * (ext_vram / max(ht_max, 1.0)))
-                    score = (sp[0] + boot + est1 * speed.get(sl.tier, 1.0) * self._sharing_factor(t, sl, load)) * (1 + sl.acquire_cost) * pref
-                else:
-                    load = 0.0
-                    # Score CPU-only tasks by host headroom, load, and control/low-RAM host protection.
-                    score = (sp[0] + boot + est1 * self.cpu_host_cost(hname)) * (1 + sl.acquire_cost) * pref
-                card_needed = (
-                    (sid in needed_empty)
-                    if sl.state == 'up'
-                    else (h_fmin is not None and sl.vram + 1e-9 >= h_fmin)
-                )
-                if fill and h_fmin is not None and not colab and (
-                    (not u[2] and card_needed)
-                    or (u[2] and (self.s.slot_util.get(sid) or 0.0) >= P['stack_util_max'])
-                ):
-                    score *= P['fill_empty']              # Protect empty cards needed by pending heavy jobs; avoid util-saturated cards
-                if gpu and not colab:
-                    over = base is not None and used_cards >= base and hname not in P['prime_hosts']
-                    if not u[2]:
-                        # Heavy jobs spread one-per-empty-card (no open_card penalty); light jobs prefer occupied cards
-                        # without compounding open_card and tier_over multipliers.
-                        mult = 1.0
-                        if not hv and occupied and not (fill and not card_needed):
-                            mult = max(mult, P['open_card'])
-                        if over:
-                            mult = max(mult, htier_over)
-                        score *= mult
-                    elif over and (
-                        (hv and (hk[sid] or self.su_eff_sm.get(sid, 0.0) >= P['heavy_sm'] or u[1] >= P['heavy_sm']))
-                        or (t.kind in FILL_KINDS and has_unres_empty and (not eval_proven_light or rq.vram >= P['eval_spread_gib'] or u[2] >= 2))
-                        or ((self.s.slot_util.get(sid) or 0.0) >= P['stack_util_max'])
-                    ):
-                        score *= htier_over
-                if (gpu and not colab and sl.vram >= P['big_card_gib'] and rq.vram <= P['big_card_small_gib'] + 1e-9
-                        and (has_empty_small or hname in ov_hosts)):
-                    score *= P['big_card_penalty']        # Best-fit protection for large cards when smaller cards fit or oversized jobs wait
-                if colab:
-                    if colab_mult < 1.0:
-                        score *= colab_mult
-                    elif burn and COLAB_AUTO not in t.requires_cap:
-                        score *= 0.01
-                if t.avoid_slots and sid in t.avoid_slots:
-                    score *= 100.0
-                tie = (u[2], round(load, 4) if gpu else 0.0, u[0] - sl.vram, sid)
-                if best is None or score < best[0] or (score == best[0] and tie < best[1]):
-                    best = (score, tie, sid, sp[1])
+                for sid in ctx.cands:
+                    ctx.sid = sid
+                    ctx.slot = slots[sid]
+                    ctx.usage = su[sid]
+                    for chk in s_checks:
+                        if chk(self, t, ctx) is not None:
+                            break
+                    else:
+                        res = score_fn(self, t, ctx)
+                        if isinstance(res, tuple):
+                            score, tie = res
+                        else:
+                            u = ctx.usage
+                            score, tie = float(res), (u[2], 0.0, u[0] - ctx.slot.vram, sid)
+                        if best is None or score < best[0] or (score == best[0] and tie < best[1]):
+                            best = (score, tie, sid, ctx.stage_plan[1])
         return None if best is None else (best[0], best[2], best[3])
 
     def heavy(self, t):
@@ -923,7 +691,7 @@ class _Round:
         """Heavy-job stacking gate when a GPU already has k>=1 heavy jobs (same or mixed families).
         Returns '' if stacking is allowed, otherwise a short explanation."""
         P, k = self.P, self.hk[sid]
-        if not self._hpar(sl.host, 'stack_heavy'):
+        if not self._stack_heavy[sl.host]:
             return 'conservative mode (stacking a second heavy job on the same GPU is disabled)'
         if sid in self.hadd:
             return 'already added one heavy job to this GPU this round (max 1 per round until throughput is measured)'
@@ -948,7 +716,7 @@ class _Round:
             gain = (k + 1) * st[k + 1] / max(k * st[k], 1e-12) - 1.0
             return '' if gain >= g - 1e-9 else f'card has {k} heavy job(s); measured stacking gain {gain:+.0%} < {g:.0%}'
         if (k + 1) not in st:                             # c) Exploration: probe +1 after latest job runs >= stack_probe_s
-            probe_s = self._hpar(sl.host, 'stack_probe_s')
+            probe_s = self._stack_probe_s[sl.host]
             if age >= probe_s:
                 return ''
             return (f'card has {k} heavy job(s); latest ran {max(age, 0) / 60:.0f}m, '
@@ -1059,7 +827,7 @@ class _Round:
         if self._has_paired:
             self.slot_families[sid].append(t.family or t.id)
             self.slot_kinds[sid].append(t.kind or '')
-        was = sl.vram if u[2] == 0 else -1.0 if u[3] else self.P['pack'] * sl.vram - u[0]
+        was = sl.vram if u[2] == 0 else -1.0 if u[3] else self._hpar(h, 'pack') * sl.vram - u[0]
         if u[2] == 0 and sl.index is not None:
             self.occ[h] += 1
             self.gused[self.base_group.get(h, h)] += 1
@@ -1166,11 +934,16 @@ def _instances(t):
 LAST_STARVE = {}
 
 
-def solve(s, now: float) -> list:
+def solve(s, now: float, *, scoring=legacy_score, host_filters=HOST_FILTERS, slot_filters=SLOT_FILTERS) -> list:
     """Compute one scheduling round of decisions: run, stage, acquire, release, drain, kill."""
     s = _cpu_only(s)              # Ensure kind=cpu tasks never occupy GPU slots
-    R = _Round(s, now)
+    R = _Round(s, now, scoring=scoring, host_filters=host_filters, slot_filters=slot_filters)
     out, P = R.out, R.P
+    default_pipeline = R._default_host_filters and R._default_slot_filters
+    default_scoring = (R.scoring is legacy_score)
+    has_hard_tasks = bool((s.params or {}).get('hard_exclude_tasks'))
+    has_drive = bool(R.drive_hosts)
+    line_ex = P.get('line_exclude_hosts') or {}
     LAST_STARVE.clear()       # Anti-starvation reservations {slot: task} for hub display only
     # Reclaimed cards (owner returned): evict pool jobs immediately (TaskArrays drain at item boundary).
     for sl in s.slots:
@@ -1201,26 +974,38 @@ def solve(s, now: float) -> list:
         line, qi = cur[6], cur[7]
         entry = queues[line][qi]
         t = entry[0]
-        pools = effective_pools(s, t) if (t.artifacts_in or t.privacy_tier == 'restricted') else t.pools
+        pools = effective_pools(s, t) if (t.artifacts_in or t.privacy_tier == 'restricted' or has_hard_tasks) else t.pools
         rq = t.req
         gpu_t = rq.vram > 0 or t.exclusive
         hv_t = gpu_t and R.heavy(t)
         light_t = R._eval_proven_light(t) if gpu_t else False
         eff_sm_t = max(rq.sm, R._job_eff_sm(t.kind, rq.sm, t.family or t.id)) if gpu_t else 0.0
-        key = (pools, t.hosts, t.requires_cap, t.artifacts_in, R.group_tier.get(t.fairness_group) if t.fairness_group else None,
-               hv_t, (t.family or t.id) if (hv_t and s.thru) else '',
-               t.kind in WHOLE_KINDS if hv_t else False,
-               (s.desc.get(t.id, 0) >= P['crit_solo']) if hv_t else False)
-        vec = (rq.vram, rq.sm, eff_sm_t, rq.cpu, rq.ram, t.exclusive, not t.resumable, (not light_t) if gpu_t else False)
+        has_colab = has_drive and COLAB_CAP in t.requires_cap
+        key = (
+            pools, t.hosts, t.requires_cap, t.artifacts_in,
+            R.group_tier.get(t.fairness_group) if t.fairness_group else None,
+            gpu_t,
+            t.line if line_ex.get(t.line) else '',
+            hv_t, (t.family or t.id) if (hv_t and s.thru) else '',
+            t.kind in WHOLE_KINDS if hv_t else False,
+            (s.desc.get(t.id, 0) >= P['crit_solo']) if hv_t else False,
+            t.array if has_colab else False,
+            (t.est_s > COLAB_MAX_EST_S and not t.resumable) if has_colab else False,
+            ((t.family or t.id) in R.colab_fam) if has_colab else False,
+            (rq.vram <= P['colab_a100_min_gib']) if has_colab else False,
+        )
+        v0, v1, v2, v3, v4, v5, v6, v7 = rq.vram, rq.sm, eff_sm_t, rq.cpu, rq.ram, t.exclusive, not t.resumable, (not light_t) if gpu_t else False
+        vec = (v0, v1, v2, v3, v4, v5, v6, v7)
         blocked = placed = False
         R._task_quota_wait = set()
-        for f in infeasible.get(key, ()):
-            if all(a <= b for a, b in zip(f, vec)):
-                blocked = True
-                break
+        if default_pipeline:
+            for f in infeasible.get(key, ()):
+                if f[0] <= v0 and f[1] <= v1 and f[2] <= v2 and f[3] <= v3 and f[4] <= v4 and f[5] <= v5 and f[6] <= v6 and f[7] <= v7:
+                    blocked = True
+                    break
         if not blocked:
             best = False
-            if not (rq.vram > 0 or t.exclusive or t.artifacts_in or t.prefer or t.fairness_group):
+            if default_pipeline and default_scoring and not (rq.vram > 0 or t.exclusive or t.artifacts_in or t.prefer or t.fairness_group or t.avoid_slots):
                 best = R.best_fast(t, pools, vec, False)
             if best is False:
                 R.gain_blocked = False
@@ -1231,7 +1016,7 @@ def solve(s, now: float) -> list:
                 entry[1] -= 1
             else:
                 quota_blocked_groups.update(R._task_quota_wait)
-                if not R.gain_blocked:        # Do not prune peers when blocked solely by task-specific Colab ETA gain
+                if default_pipeline and not R.gain_blocked:        # Do not prune peers when blocked solely by task-specific Colab ETA gain
                     infeasible.setdefault(key, []).append(vec)
         if not placed and not t.filler and (t.workers == 0 or not t.array):
             pre = False
@@ -1261,74 +1046,49 @@ def solve(s, now: float) -> list:
     return out
 
 
-def explain(s, task_id: str, now: float) -> dict:
+def explain(s, task_id: str, now: float, *, host_filters=HOST_FILTERS, slot_filters=SLOT_FILTERS) -> dict:
     """/v1/why: per-host placement block reasons and T_finish = stage + queue + run breakdown."""
     s = _cpu_only(s)
     t = next((x for x in s.tasks if x.id == task_id), None)
     if t is None:
         return dict(task=task_id, ready=False, hosts=[])
-    R = _Round(s, now)
+    R = _Round(s, now, host_filters=host_filters, slot_filters=slot_filters)
     pools, rows = effective_pools(s, t), []
-    gpu_t = t.req.vram > 0 or t.exclusive
-    hv_t = gpu_t and R.heavy(t)
-    light_t = R._eval_proven_light(t) if gpu_t else False
-    for hname in sorted(s.hosts):
-        h = s.hosts[hname]
-        row = dict(host=hname, pool=h.pool, reason=R.host_filter(t, h, pools))
-        sp = stage_plan(s, t, h, R.P)
-        if not row['reason'] and sp is None:
-            row['reason'] = _stage_block_reason(s, t, h, R.P)
-        if not row['reason'] and not _host_fits(R.hu[hname], h, t.req):
-            row['reason'] = f'host cpu {R.hu[hname][0]:.0f}+{t.req.cpu:.0f} > {h.cpu:.0f} or ram full'
-        if not row['reason'] and t.req.vram <= 0 and not t.exclusive and R.hcpu.get(hname, 0) + t.req.cpu > R.cpu_lim[hname] + 1e-9:
-            row['reason'] = f'CPU jobs using {R.hcpu.get(hname, 0):.0f}/{R.cpu_lim[hname]:.0f} cores ({R.P["gpu_cpu_reserve"]:.0f} cores reserved per online GPU)'
-        if not row['reason'] and t.req.vram <= 0 and not t.exclusive and R.ram_lim[hname] > 0 and R.hram.get(hname, 0) + t.req.ram > R.ram_lim[hname] + 1e-9:
-            row['reason'] = f'CPU jobs using {R.hram.get(hname, 0):.0f}/{R.ram_lim[hname]:.0f} GiB RAM ({R.P["gpu_ram_reserve"]:.0f} GiB reserved per online GPU)'
-        if not row['reason'] and hname in R.drive_hosts:
-            row['reason'] = R.colab_block(t)
-            if not row['reason']:
-                cs = [R.slots[x] for x in R.gpu_slots.get(hname, ()) if R.slot_usable(R.slots[x]) and t.req.vram <= R.slots[x].vram]
-                why = [R.colab_gain(t, pools, sl) for sl in cs]
-                if cs and all(why) and not R.P.get('colab_burn'):
-                    row['reason'] = min(why)
-        cands = R.candidates(t, hname)
-        if not row['reason'] and not cands:
-            row['reason'] = 'no GPU slot' if t.req.vram > 0 else 'no CPU slot'
-        if not row['reason']:
-            notes, qs = [], []
-            hpack = float(R._hpar(hname, 'pack'))
-            for sid in cands:
-                sl, u = R.slots[sid], R.su[sid]
-                if not R.slot_usable(sl):
-                    notes.append(f'{sid}: state {sl.state}' + (' (quota full)' if sl.state == 'acquirable' else ''))
-                elif sl.resumable_only and not t.resumable:
-                    notes.append(f'{sid}: resumable jobs only')
-                elif t.req.vram > sl.vram:
-                    notes.append(f'{sid}: card limit {sl.vram:.1f} GiB < request {t.req.vram:.1f} GiB')
-                elif not _fits(u, _sv(sl, t), t.req, t.exclusive, hpack):
-                    busy = u[2] and u[1] + t.req.sm > R.P['pack_sm'] + 1e-9 and u[0] + t.req.vram <= hpack * sl.vram + 1e-9
-                    notes.append(f'{sid}: in use {u[0]:.1f} GiB/{u[2]} jobs' + (' exclusive' if u[3] or t.exclusive else '') +
-                                 (f'; GPU busy {u[1]:.2f}+{t.req.sm:.2f} > {R.P["pack_sm"]}' if busy else
-                                  f'; need {t.req.vram:.1f} GiB within {hpack}x{sl.vram:.1f}'))
-                    qs += [max(0.0, r.est_s - (now - r.started_ts)) for r in R.by_slot.get(sid, [])]
-                elif t.req.vram > 0 and u[2] > 0 and not R.card_cpu_fits(sid, hname, t.req.cpu):
-                    lim = R.card_cpu_lim[hname]
-                    notes.append(f'{sid}: co-located CPU booking {R.su_cpu[sid]:.1f}+{t.req.cpu:.1f} > per-card cap {lim:.0f} cores')
-                    qs += [max(0.0, r.est_s - (now - r.started_ts)) for r in R.by_slot.get(sid, [])]
-                elif sm_why := (gpu_t and u[2] > 0 and R.slot_sm_block(t, sl, sid, hname, hname in R.drive_hosts, hv_t, light_t)):
-                    notes.append(f'{sid}: {sm_why}')
-                    qs += [max(0.0, r.est_s - (now - r.started_ts)) for r in R.by_slot.get(sid, [])]
-                elif gate := (R.hk[sid] and hname not in R.drive_hosts and hv_t
-                              and R.stack_gate(t, sl, sid, s.desc.get(t.id, 0) >= R.P['crit_solo'])):
-                    notes.append(f'{sid}: {gate}')
-                    qs += [max(0.0, r.est_s - (now - r.started_ts)) for r in R.by_slot.get(sid, [])]
+    ctx = EvalCtx.for_task(R, t, pools)
+    h_filters, s_filters = R.host_filters, R.slot_filters
+    for hname, h in R.hosts_sorted:
+        ctx.set_host(R, hname, h)
+        reason = ''
+        for hf in h_filters:
+            why = hf.check(R, t, ctx)
+            if why is not None:
+                reason = why
+                break
+        row = dict(host=hname, pool=h.pool, reason=reason)
+        if not reason:
+            notes, qs, gain_reasons, any_fit = [], [], [], False
+            for sid in ctx.cands:
+                ctx.set_slot(R, sid)
+                for sf in s_filters:
+                    why = sf.check(R, t, ctx)
+                    if why is not None:
+                        notes.append(f'{sid}: {why}')
+                        if sf.queueable:
+                            qs += [max(0.0, r.est_s - (now - r.started_ts)) for r in R.by_slot.get(sid, [])]
+                        if sf.name == 'colab_gain':
+                            gain_reasons.append(why)
+                        break
                 else:
                     notes.append(f'{sid}: fits now')
-            row['slots'] = notes
-            row['stage_s'] = round(sp[0], 1)
-            row['queue_s'] = 0.0 if any(n.endswith('fits now') for n in notes) else round(min(qs), 1) if qs else None
-            row['run_s'] = round(t.est_s, 1)
-            row['t_finish_s'] = None if row['queue_s'] is None else round(row['stage_s'] + row['queue_s'] + row['run_s'], 1)
+                    any_fit = True
+            if ctx.colab and not any_fit and gain_reasons and not qs:
+                row['reason'] = min(gain_reasons)
+            else:
+                row['slots'] = notes
+                row['stage_s'] = round(ctx.stage_plan[0], 1)
+                row['queue_s'] = 0.0 if any_fit else round(min(qs), 1) if qs else None
+                row['run_s'] = round(t.est_s, 1)
+                row['t_finish_s'] = None if row['queue_s'] is None else round(row['stage_s'] + row['queue_s'] + row['run_s'], 1)
         rows.append(row)
     return dict(task=task_id, ready=True, pools=sorted(pools) if pools is not None else None, hosts=rows)
 

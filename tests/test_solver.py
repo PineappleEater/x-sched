@@ -889,5 +889,104 @@ class ElasticVramAndThreeTierPolicyTests(unittest.TestCase):
         self.assertEqual([x.slot for x in d_only], ['gpu-node-a/0'])
 
 
+class FilterScorePipelineTests(unittest.TestCase):
+    def test_pipeline_filters_have_unique_names_and_protocol(self):
+        all_filters = list(solver.HOST_FILTERS) + list(solver.SLOT_FILTERS)
+        names = [f.name for f in all_filters]
+        self.assertEqual(len(names), len(set(names)), 'filter names must be unique')
+        for f in all_filters:
+            self.assertIsInstance(f, solver.Filter)
+            self.assertTrue(f.name)
+            self.assertTrue(callable(f.check))
+
+    def test_explain_and_solver_agree_on_previously_divergent_filters(self):
+        # 1. fairness_group tier lock: explain must NOT say 'fits now' on wrong-tier slot.
+        hs = [host('gpu-node-a', 'pool:a'), host('gpu-node-b', 'pool:b')]
+        sl = [gpu('gpu-node-a', 0, vram=24.0, tier='24g'), gpu('gpu-node-b', 0, vram=80.0, tier='80g')]
+        r_lock = run('r0', 'g1', 'gpu-node-b/0', vram=70.0, fairness_group='cmp')
+        t_lock = task('g2', vram=10.0, fairness_group='cmp')
+        s_lock = snap(sl, hs, [t_lock], [r_lock])
+        self.assertEqual(solver.solve(s_lock, NOW), [])
+        ex_lock = {r['host']: r for r in solver.explain(s_lock, 'g2', NOW)['hosts']}
+        self.assertIn('locked to tier 80g', ex_lock['gpu-node-a']['slots'][0])
+        self.assertNotIn('fits now', ex_lock['gpu-node-a']['slots'][0])
+
+        # 2. Colab A100 boot gate: explain must NOT say 'fits now' on acquirable A100 for small job.
+        cc = frozenset({'colab'})
+        ch = host('cloud-node', 'pool:drive', cpu=36, caps=cc)
+        a100_acq = gpu('cloud-node', 0, vram=38.0, tier='a100', state='acquirable', boot_s=90)
+        s_a100 = snap([a100_acq], [ch], [task('small', vram=6.0, requires_cap=cc)], params={'colab_burn': True})
+        self.assertEqual(solver.solve(s_a100, NOW), [])
+        ex_a100 = solver.explain(s_a100, 'small', NOW)['hosts'][0]['slots'][0]
+        self.assertIn('A100 boot held', ex_a100)
+        self.assertNotIn('fits now', ex_a100)
+
+        # 3. Colab concurrent boot guard: explain must NOT say 'fits now' on second acquirable Colab VM while one is booting.
+        boot_sl = [
+            gpu('cloud-node', 0, vram=22.0, tier='l4', state='booting', boot_s=90),
+            gpu('cloud-node', 1, vram=22.0, tier='l4', state='acquirable', boot_s=90),
+        ]
+        s_boot = snap(boot_sl, [ch], [task('j1', vram=10.0, requires_cap=cc)], params={'colab_burn': True})
+        ex_boot = solver.explain(s_boot, 'j1', NOW)['hosts'][0]['slots']
+        n1 = next(x for x in ex_boot if x.startswith('cloud-node/1:'))
+        self.assertIn('already booting', n1)
+        self.assertNotIn('fits now', n1)
+
+        # 4. colab_urgency >= 0.35 bypasses colab_gain in both solve and explain.
+        loc = host('gpu-node-a', 'pool:a', caps=cc)
+        cl = gpu('cloud-node', 0, vram=22.0, tier='l4', state='acquirable', boot_s=90)
+        t_urg = task('tu', vram=10.0, requires_cap=cc, est_s=600)
+        s_urg = snap([gpu('gpu-node-a', 0, vram=24.0), cl], [loc, ch], [t_urg],
+                     [run('r1', 'occ', 'gpu-node-a/0', vram=20.0, started=NOW - 3000, est_s=3600)],
+                     params={'colab_urgency': 0.4})
+        self.assertEqual(kinds(solver.solve(s_urg, NOW)), [('acquire', 'cloud-node/0', 'cloud-node/0')])
+        ex_urg = {r['host']: r for r in solver.explain(s_urg, 'tu', NOW)['hosts']}
+        self.assertEqual(ex_urg['cloud-node']['reason'], '')
+        self.assertIn('cloud-node/0: fits now', ex_urg['cloud-node']['slots'])
+
+        # 5. Custom pack_sm parameter is respected identically by solve and explain.
+        s_psm = snap([gpu('gpu-node-a', 0, vram=24.0)], [host('gpu-node-a', 'pool:a')],
+                     [task('t-sm', vram=4.0, sm=0.6)],
+                     [run('r-sm', 'occ', 'gpu-node-a/0', vram=4.0, sm=0.6)],
+                     params={'pack_sm': 1.0})
+        self.assertEqual(solver.solve(s_psm, NOW), [])
+        ex_psm = solver.explain(s_psm, 't-sm', NOW)['hosts'][0]['slots'][0]
+        self.assertNotIn('fits now', ex_psm)
+        self.assertIn('1.0', ex_psm)
+
+        # 6. resumable_only CPU slot rejects non-resumable CPU task even via fast path.
+        c_ro = SlotV('gpu-node-a/cpu', 'gpu-node-a', None, 'cpu', state='up', resumable_only=True)
+        s_cro = snap([c_ro], [host('gpu-node-a', 'pool:a')], [task('c-nr', vram=0.0, resumable=False)])
+        self.assertEqual(solver.solve(s_cro, NOW), [])
+        ex_cro = solver.explain(s_cro, 'c-nr', NOW)['hosts'][0]['slots'][0]
+        self.assertIn('resumable jobs only', ex_cro)
+
+    def test_custom_filter_and_swappable_scoring_function(self):
+        hs = [host('gpu-node-a', 'pool:a', cpu=64)]
+        sl = [gpu('gpu-node-a', 0, vram=24.0), gpu('gpu-node-a', 1, vram=24.0)]
+        t = task('job-a', vram=8.0)
+        s = snap(sl, hs, [t])
+
+        # Default legacy_score picks slot 0 deterministically.
+        d_def = solver.solve(s, NOW)
+        d_leg = solver.solve(s, NOW, scoring=solver.legacy_score)
+        self.assertEqual(d_def, d_leg)
+        self.assertEqual(d_def[0].slot, 'gpu-node-a/0')
+
+        # Custom scoring function returning a plain float picks slot 1 instead.
+        prefer_higher = lambda rnd, task_v, ctx: -int(ctx.slot.index)
+        d_custom = solver.solve(s, NOW, scoring=prefer_higher)
+        self.assertEqual(d_custom[0].slot, 'gpu-node-a/1')
+
+        # Custom slot filter blocks slot 1 in BOTH solve() and explain() with the exact same reason.
+        no_slot_1 = solver.Filter('no_slot_1', lambda rnd, task_v, ctx: 'blocked by custom policy' if ctx.sid == 'gpu-node-a/1' else None)
+        custom_slot_filters = solver.SLOT_FILTERS + (no_slot_1,)
+        d_filt = solver.solve(s, NOW, scoring=prefer_higher, slot_filters=custom_slot_filters)
+        self.assertEqual(d_filt[0].slot, 'gpu-node-a/0')
+        ex_filt = solver.explain(s, 'job-a', NOW, slot_filters=custom_slot_filters)['hosts'][0]['slots']
+        self.assertIn('gpu-node-a/0: fits now', ex_filt)
+        self.assertIn('gpu-node-a/1: blocked by custom policy', ex_filt)
+
+
 if __name__ == '__main__':
     unittest.main()
