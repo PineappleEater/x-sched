@@ -1,37 +1,113 @@
 # Architecture
 
-x-sched v2 separates **scheduling decisions**, **node execution**, **efficiency governance**, and **visualization** into four clean, zero-dependency stdlib packages under `x_sched/`.
+`x-sched` v3 separates **scheduling decisions**, **control-plane state**, **elastic providers**, **node execution**, **submission governance**, **offline simulation**, and **visualization** into zero-dependency Python 3.10+ standard-library packages under `x_sched/`.
 
-## 1. Microkernel (`x_sched/kernel/`)
+```text
+x_sched/
+├── cli.py                 # Unified CLI (`x-sched demo|init|up|down|sim|guard|audit|stats|ctl`)
+├── kernel/                # Pure solver, Hub subsystems, lifecycle FSM, relay, xctl, built agent.py
+├── agent_src/             # Modular node-agent sources compiled into x_sched/kernel/agent.py
+├── providers/             # Elastic compute provider plugins (`Provider`, `ColabProvider`, `ShellProvider`)
+├── gates/                 # Policy profiles, GateRegistry, pin_policy, perf_gate, waste guard, halving, audit
+├── sim/                   # Offline trace-driven discrete-event scheduling simulator
+├── perf_kit/              # Drop-in GPU/CPU data-loading and serving utilities
+└── panel/                 # Single-process Hub-direct bilingual web dashboard + synthetic demo
+```
 
-- **`schema.py`**: Immutable `Snapshot` / `Decision` / `Req` views passed to the solver, SQLite WAL persistence (6 tables + periodic `VACUUM` + JSONL archive), and job-script header parsing (`# gpu_gib=`, `# cpu=`, `# needs=`, `# outputs=`, `# env=`, `# pin_reason=`, `# items=`, `# after=`).
-- **`solver.py`**: Strictly pure function `solve(snapshot, now) -> list[Decision]`. No I/O, no wall clock, deterministic output, **~3.7 ms median** for 50 GPUs / 1,000 queued tasks.
-  - **Heavy vs. light GPU placement**: Heavy training prefers empty cards over stacking past host baselines; lightweight eval/inference fills spare VRAM on active cards.
-  - **Best-Fit & large-VRAM protection**: Softly steers small jobs away from `≥100 GiB` cards when smaller cards are available, while allowing overflow instead of leaving GPUs idle.
-  - **Smart CPU routing (`cpu_host_cost`)**: Scores CPU slots using live `load1m / cpu_phys`, booked CPU/RAM ratios, core capacity, and configurable control-plane / low-RAM penalties.
-  - **Foreign process awareness**: Scales estimated runtime by observed GPU utilization when external non-pool processes occupy a shared card.
-- **`hub.py`**: Single-writer control loop over an HTTP+HMAC server. Handles long-polling agents, task arrays (`/v1/items/<task>`), measured family calibration (VRAM, RAM, CPU down/upward adjustments), smart pin softening (`pin_soften`), pure-gate `--after` relaxation (`is_pure_gate_after`), `quota_group` cooldowns, family circuit breakers (`import` and `perf`), and zero-downtime agent rolling updates.
-- **`agent.py`**: Single-file node worker. Runs isolated process groups, enforces `memory_protect()` (sacrificing CPU jobs before GPU jobs), monitors multi-mount `extra_disk_floors`, injects runtime accelerators (`TF32`, BLAS/OpenMP thread caps, `OMP_WAIT_POLICY=PASSIVE`, child-process CUDA context leak warnings), emits 30s/120s host receipts, and supports read-only `telemetry_statusfile` bridging for elastic cloud GPUs.
-- **`relay.py` & `portable.py`**: Cross-pool artifact, code, and environment transport with `tar -T` (immune to `ARG_MAX`), SHA-256 verification, measured-bandwidth routing, and verified replica tracking.
-- **`xctl.py`**: CLI client (`xctl`) with automatic `perf_kit` code bundling and `xctl receipt <task>` generation from live Hub telemetry.
+## 1. Pure Solver and Filter/Score Pipeline (`x_sched/kernel/solver.py`, `solver_plugins.py`)
 
-## 2. Efficiency Gates (`x_sched/gates/`)
+`solver.solve(snapshot, now) -> list[Decision]` is a pure function with zero I/O, zero database access, and zero wall-clock reads. Given an immutable `Snapshot` (`hosts`, `slots`, `tasks`, `running`, `artifacts`, `replicas`, `bw`, `fam_sm`, `slot_util`, `paired_slowdown`, `params`), it deterministically emits `Decision` records (`run`, `drain`, `kill`, `stage`, `acquire`, `release`).
 
-- **`pin_policy.py`**: Structured enum validation for hard pins (`hw_timing_fairness`, `vram_physical_min`, `vllm_whole_card`, `debug_single_host`, `checkpoint_resume`, `huge_data`, `sealed_data`).
-- **`perf_gate.py`**: Pre-submission performance receipt checks, VRAM anti-inflation / anti-cross-tier guardrails, and per-kind rules (`train-small` packing, `eval` multi-checkpoint batching, `cpu` worker matching).
-- **`gpu_idle_guard.py`**: 4-minute running guard + 1-hour short-batch detector. Automatically triggers `POST /v1/family` `hold (kind=perf)` on queued siblings once `≥2` distinct tasks confirm severe waste (never interrupts running jobs), and auto-resumes once a fixed run reaches `gpu_busy ≥ 50%`.
-- **`halving.py` & `goodput.py` & `audit.py`**: Successive halving for hyperparameter sweeps, BF16 MFU / goodput accounting, and weekly cluster efficiency auditing.
+### Shared Placement Pipeline
 
-## 3. Reusable Performance Kit (`x_sched/perf_kit/`)
+Both `solver.best_slot()` and `solver.explain()` (`GET /v1/why/<task>`) execute the exact same pipeline in `x_sched/kernel/solver_plugins.py`:
 
-Drop-in primitives automatically bundled whenever imported by job scripts:
-- `packed_dataset.py`: Zero-decode contiguous binary sharded dataset I/O.
-- `cpu_gpu_pipeline.py`: Bounded multiprocessing producer/consumer pipeline with BLAS thread guards and zero worker CUDA context leaks.
-- `shared_vllm.py`: Explicit KV-cache budget calculator and bounded `$XP_CPU` worker pools.
-- `torch_fast.py`: Fast-path PyTorch setup, vectorized batch signal helpers, and numerical equivalence checks.
+1. **Host filters (`HOST_FILTERS = STATIC_HOST_FILTERS + DYNAMIC_HOST_FILTERS`)**: paused host, per-line host exclusions, target host whitelist, allowed pools, required capabilities, Colab capability/guardrails, artifact staging reachability, host CPU/RAM availability, GPU CPU/RAM reserve, and candidate slot presence.
+2. **Slot filters (`SLOT_FILTERS`)**: anti-starvation reservation, slot online state, `resumable_only`, `fairness_group` hardware-tier lock, Colab A100 threshold gate, card VRAM fit, VRAM/SM capacity, per-card CPU stacking cap, `stack_gate` heavy co-location headroom check, `quota_group` acquisition cap, and Colab ETA gain check.
+3. **Soft scoring (`SCORERS`)**: ranks surviving candidate slots (or multi-GPU gangs):
+   - **`scoring='legacy'` (default)**: multiplicative heuristic (`legacy_score`).
+   - **`scoring='cost'`**: unified seconds-based cost model (`cost_score`, `total_s = finish_time_s + opportunity_cost_s + policy_cost_s`; see [docs/cost-model.md](cost-model.md)).
 
-## 4. Hub-Direct Real-Time Panel (`x_sched/panel/`)
+### Single-Host Multi-GPU Gang Scheduling (`gpus > 1`)
 
-- **`server.py`**: Lightweight HTTP + SSE server polling `/v1/snapshot`, `/v1/telemetry`, and `/v1/policy`, recording 10s ring + 1m SQLite history (`:memory:` in `--demo` mode), and forwarding policy mutations atomically to Hub `/v1/policy`.
-- **`demo.py`**: Self-contained 4-node synthetic cluster generator powering `x-sched demo`.
-- **`static/`**: Zero-build dark/light dashboard UI with config-driven dynamic line & host palettes.
+`Req.gpus` carries the per-task GPU count (`# gpus=N` or `--gpus N`). For `gpus > 1`:
+- Candidate evaluation selects the lowest-cost set of `N` eligible slots on the same host (all `N` slots must pass `SLOT_FILTERS` simultaneously).
+- Gang score aggregates per-slot scores via `max(scores) + 0.01 * sum(scores)`.
+- `Decision.slots` records all `N` slot IDs (`Decision.slot = slots[0]`). `RunV.slots` and `Attempt.slots` keep every assigned slot booked until completion.
+- At launch, the agent exports `CUDA_VISIBLE_DEVICES`, `XP_GPUS`, `XP_GPU_INDICES`, `MASTER_ADDR`, and an ephemeral `MASTER_PORT`.
+
+### Measured Solver Latency
+
+On the 50-GPU, 1,000-queued-task, 40-running benchmark (`tests/test_solver.py`):
+- `SolverBench.test_single_round_50_cards_1000_tasks_under_10ms`: **6.60 ms median**, **7.02 ms p95** (247 decisions).
+- Dual-scorer comparison (`tests/test_cost_model_and_shadow.py`): **5.91 ms median** (`legacy`) and **5.89 ms median** (`cost`), 239 decisions.
+
+## 2. Explicit Task Lifecycle FSM (`x_sched/kernel/lifecycle.py`)
+
+All Hub task state changes go through `transition_task(task, to_state, now=..., reason=...)`:
+
+- Validates `VALID_TRANSITIONS` across `pending`, `running`, `verifying_outputs`, `outputs_missing`, `done`, `failed`, and `cancelled`, raising `InvalidTransitionError` on illegal jumps.
+- Maintains `finished_ts` and transition audit fields (`last_transition_ts`, `last_transition_from`, `last_transition_reason`, `transitions`).
+- Separates user-declared spec keys (`Task.hdr`) from mutable runtime scheduler state (`Task.status: TaskStatus`), persisting clean spec-only `hdr` alongside `status` in SQLite while preserving backward-compatible `TaskHdr` indexing.
+
+See [docs/concepts.md](concepts.md) for the full state transition diagram.
+
+## 3. Hub Control Plane and Subsystems (`x_sched/kernel/`)
+
+The Hub runs a single-writer control loop backed by SQLite WAL (`schema.py:DB`, 6 core tables + periodic `VACUUM` + daily JSONL archival). Read endpoints serve the latest published immutable view (`hub.view`), while mutating API calls marshal onto the Hub main thread.
+
+In v3, Hub responsibilities are decomposed into focused subsystems:
+
+| Module | Responsibility |
+|---|---|
+| `hub.py` | Main scheduling loop, round orchestration, attempt lifecycle, OOM escalation, pin softening, and pure-gate `--after` relaxation |
+| `hub_http.py` | HTTP/1.1 + HMAC-SHA256 server, loopback `/v1/health`, `/v1/why`, `/v1/task`, and singleton `hub.lock` (`flock`) adoption |
+| `hub_breaker.py` | `FamilyBreaker`: per-family failure circuit breaker (`import`, `code_missing`, `quick`, `repeat`, `perf`) with JSON hold persistence and debounced auto-resume |
+| `hub_drive.py` | `DriveLeaseCoordinator`: bounded concurrent cloud-storage write leases (`/v1/drive/leases`, `/v1/drive/lease`) and global/per-host 429 rate-limit backoff |
+| `hub_array.py` | `HubArrayMixin`: dynamic work-stealing TaskArray item leasing (`/v1/items/<task>`) and completion tracking |
+| `hub_metrics.py` | `HubMetricsMixin`: 14-day sample persistence, P95 VRAM/RAM/CPU calibration, paired slowdown tracking, `/v1/metrics`, and isolated `solver_shadow` evaluation |
+| `portable.py` & `relay.py` | Portable output verification, artifact registration, `tar -T` (`ARG_MAX`-safe) cross-pool transfers, SHA-256 verification, and environment builds |
+| `hooks.py` | Pluggable `notify()` and `audit_log()` hooks with programmatic registration, `$XK_HOOKS_MODULE`, and JSONL sinks (`notify.jsonl`, `audit.jsonl`) |
+| `cluster.py` | Single-file `cluster.json` loader, compiler (`hub.json`, `agent-*.json`, `policy.json`, `env.sh`), SSH reverse-tunnel manager, and remote agent bootstrap |
+
+### Shadow-Mode Solver Evaluation
+
+When `hub.json` sets `"solver_shadow": "cost"` (or `"legacy"`), each `Hub.round(now)` evaluates the shadow scorer in an isolated `try/except` block (saving and restoring `solver.LAST_STARVE` so live scheduling is untouched), logs `SOLVER_SHADOW_DIFF` on dispatch discrepancies, and exposes rolling counters (`rounds`, `diff_rounds`, `diff_rate`, `active_ms_avg`, `shadow_ms_avg`, `recent_diffs`) at `GET /v1/metrics`.
+
+## 4. Elastic Compute Providers (`x_sched/providers/`)
+
+Backend-specific cloud/elastic behavior lives behind the `Provider` interface (`base.py`) and `ProviderRegistry`:
+
+- **`Provider` hooks**: `matches_slot(slot)`, `eligible(task, ctx)`, `prepare_run(task, slot, cmd)`, `expiry_plan(policy, now)`, `acquire(slot)`, `release(slot)`, and `solver_params(policy, now)`.
+- **`ShellProvider` (`shell.py`)**: Generic config-driven provider wrapping `acquire_cmd` / `release_cmd` from `hub.json` (`providers.<name>`, `booking`, or `virtual_slots`) with per-`quota_group` locking so concurrent acquisitions cannot race account caps. Suitable for RunPod, Lambda, Slurm partitions, or custom VM scripts.
+- **`ColabProvider` (`colab.py`)**: Encapsulates Colab eligibility checks, FIFO credit-expiry urgency planning, exponential failure backoff, Drive input manifests, and script/bundle preparation.
+
+## 5. Modular Node Agent (`x_sched/agent_src/` -> `x_sched/kernel/agent.py`)
+
+Remote compute nodes execute a single standalone Python file (`x_sched/kernel/agent.py`) fetched from the Hub over HTTP (`/v1/agent`), requiring no remote repository checkout or third-party packages.
+
+In v3, the agent source is modularized into six files under `x_sched/agent_src/`:
+
+| Module | Responsibility |
+|---|---|
+| `_header.py` | Constants, HMAC `sign()`, HTTP `Client`, file/tree SHA-256 helpers, process-group utilities |
+| `telemetry.py` | `nvidia-smi` / `statusfile` GPU telemetry, exact PID attribution, `/proc` PSS/CPU/load sampling, effective available RAM |
+| `protect.py` | `memory_protect()` (sacrifices CPU jobs before GPU jobs), multi-mount disk floors, shared-FS NAS I/O stall probes, D-state zombie scan with `protected_processes`, WSL2 `bwrap` netns guard |
+| `code_sync.py` | Code tarball and Git mirror + diff checkout, atomic unpacking, SHA-256 verification |
+| `runner.py` | Process-group launch, multi-GPU env injection (`CUDA_VISIBLE_DEVICES`, `XP_GPUS`, `MASTER_ADDR`/`MASTER_PORT`), BLAS/OpenMP thread caps, `TF32` setup, 30 s/120 s receipts |
+| `core.py` | Main long-poll loop, command handling (`run`, `kill`, `drain`), SHA-verified rolling `os.execv` self-update |
+
+Run `python3 scripts/build_agent.py` to regenerate `x_sched/kernel/agent.py` deterministically, or `python3 scripts/build_agent.py --check` in CI to verify parity.
+
+## 6. Policy Profiles and Pluggable Gates (`x_sched/gates/`)
+
+- **`profiles.py`**: Named submission presets — `default` (alias `open`, permissive `off`/`off`), `warn` (`warn`/`warn`), and `strict-lab` (`enforce`/`enforce`).
+- **`registry.py`**: `Gate` protocol (`name`, `check(specs, ctx) -> GateResult`) and `GateRegistry`. Built-in gates are `PinPolicyGate` (`pin_policy.py`) and `PerfGate` (`perf_gate.py`). Custom gates load via `registry.register()`, `cluster.json -> gates`, `XK_GATES`, or Python entry points (`x_sched.gates`).
+- **`gpu_idle_guard.py`**: 4-minute GPU waste detector and 1-hour short-batch detector that holds queued siblings (`kind=perf`) without killing active runs, then auto-resumes after verified recovery.
+- **`halving.py`**, **`goodput.py`**, **`audit.py`**: Successive halving for sweeps, BF16 MFU / goodput accounting, and weekly cluster efficiency auditing.
+
+## 7. Offline Simulator (`x_sched/sim/`), `perf_kit`, and Panel (`x_sched/panel/`)
+
+- **`x_sched/sim/`**: Deterministic discrete-event simulator (`engine.py`, `trace.py`, `synth.py`, `metrics.py`, `cli.py`) supporting synthetic workloads, recorded traces, single-host multi-GPU runs, pluggable co-location slowdown functions, and `--compare` A/B reports. See [docs/simulator.md](simulator.md).
+- **`x_sched/perf_kit/`**: Reusable GPU/CPU acceleration helpers (`packed_dataset.py`, `cpu_gpu_pipeline.py`, `shared_vllm.py`, `torch_fast.py`, `api_eval_runner.py`, `gpu_handoff.py`, `manifest_verify.py`, `paired_stats.py`, `video_roi.py`), automatically bundled when imported by submitted scripts.
+- **`x_sched/panel/`**: Single-process HTTP + SSE dashboard (`server.py`, default port `8787` for `x-sched demo`/`panel` and `8791` via `x-sched up`), storing a 10 s in-memory ring buffer and 1-minute SQLite history (`:memory:` in demo mode) with bilingual `EN / ZH` UI (`i18n.json`).

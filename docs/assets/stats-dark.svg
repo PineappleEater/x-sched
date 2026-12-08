@@ -4,8 +4,8 @@
     <rect x="1" y="1" width="286" height="130" rx="12" fill="#12161f" stroke="#252e3d" stroke-width="1.2"/>
     <rect x="1" y="1" width="286" height="3" rx="1.5" fill="#3987e5"/>
     <text x="22" y="34" fill="#8b949e" font-size="12" font-weight="600" letter-spacing="0.5">SOLVER LATENCY (50 GPUS / 1K JOBS)</text>
-    <text x="22" y="84" fill="#f0f6fc" font-family="'JetBrains Mono', ui-monospace, monospace" font-size="38" font-weight="800">3.7 <tspan font-size="18" fill="#58a6ff">ms</tspan></text>
-    <text x="22" y="111" fill="#7d8590" font-size="12.5">Pure function · deterministic · zero I/O</text>
+    <text x="22" y="84" fill="#f0f6fc" font-family="'JetBrains Mono', ui-monospace, monospace" font-size="38" font-weight="800">6.6 <tspan font-size="18" fill="#58a6ff">ms</tspan></text>
+    <text x="22" y="111" fill="#7d8590" font-size="12.5">Median (7.0 ms p95) · deterministic · zero I/O</text>
 
     <!-- Card 2 -->
     <rect x="305" y="1" width="286" height="130" rx="12" fill="#12161f" stroke="#252e3d" stroke-width="1.2"/>

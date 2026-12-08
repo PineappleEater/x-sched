@@ -3,8 +3,8 @@
     <rect x="1" y="1" width="286" height="130" rx="12" fill="#ffffff" stroke="#d5dde7" stroke-width="1.2"/>
     <rect x="1" y="1" width="286" height="3" rx="1.5" fill="#2563eb"/>
     <text x="22" y="34" fill="#64748b" font-size="12" font-weight="600" letter-spacing="0.5">SOLVER LATENCY (50 GPUS / 1K JOBS)</text>
-    <text x="22" y="84" fill="#0f172a" font-family="'JetBrains Mono', ui-monospace, monospace" font-size="38" font-weight="800">3.7 <tspan font-size="18" fill="#2563eb">ms</tspan></text>
-    <text x="22" y="111" fill="#64748b" font-size="12.5">Pure function · deterministic · zero I/O</text>
+    <text x="22" y="84" fill="#0f172a" font-family="'JetBrains Mono', ui-monospace, monospace" font-size="38" font-weight="800">6.6 <tspan font-size="18" fill="#2563eb">ms</tspan></text>
+    <text x="22" y="111" fill="#64748b" font-size="12.5">Median (7.0 ms p95) · deterministic · zero I/O</text>
 
     <rect x="305" y="1" width="286" height="130" rx="12" fill="#ffffff" stroke="#d5dde7" stroke-width="1.2"/>
     <rect x="305" y="1" width="286" height="3" rx="1.5" fill="#16a34a"/>

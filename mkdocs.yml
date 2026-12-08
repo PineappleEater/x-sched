@@ -1,0 +1,70 @@
+site_name: x-sched
+site_description: Zero-root, stdlib-only GPU/CPU job pool for small research labs
+repo_name: PineappleEater/x-sched
+repo_url: https://github.com/PineappleEater/x-sched
+docs_dir: .
+
+exclude_docs: |
+  README.zh.md
+  CODE_OF_CONDUCT.md
+  CONTRIBUTING.md
+  SECURITY.md
+  x_sched/
+  tests/
+  scripts/
+  examples/
+  skills/
+  .github/
+  *.py
+  *.sh
+  *.json
+  *.toml
+
+theme:
+  name: material
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: blue
+      accent: teal
+      toggle:
+        icon: material/brightness-7
+        name: Switch to dark mode
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: blue
+      accent: teal
+      toggle:
+        icon: material/brightness-4
+        name: Switch to light mode
+  features:
+    - navigation.sections
+    - navigation.top
+    - content.code.copy
+    - search.suggest
+
+markdown_extensions:
+  - admonition
+  - tables
+  - toc:
+      permalink: true
+  - pymdownx.highlight
+  - pymdownx.superfences:
+      custom_fences:
+        - name: mermaid
+          class: mermaid
+          format: !!python/name:pymdownx.superfences.fence_code_format
+
+nav:
+  - Overview: README.md
+  - Concepts: docs/concepts.md
+  - Architecture: docs/architecture.md
+  - Scheduling:
+      - Cost Model: docs/cost-model.md
+      - Offline Simulator: docs/simulator.md
+  - Reference:
+      - Job Script Headers: docs/job-headers.md
+      - Configuration: docs/configuration.md
+      - Hub HTTP API: docs/api.md
+  - Operations: docs/operations.md
+  - Changelog: CHANGELOG.md
