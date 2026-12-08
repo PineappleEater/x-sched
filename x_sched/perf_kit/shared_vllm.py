@@ -1,11 +1,11 @@
-"""共享 vLLM 启动模板（显式 KV cache 字节上限，禁用贪婪占满整卡）+ 有界 CPU 沙箱并发池。
+"""Shared vLLM launch helper (explicit KV cache byte cap, avoiding greedy full-GPU reservation) + bounded CPU sandbox pool.
 
-解决两类 LLM + 沙箱评测根因：
-1. vLLM 默认 `--gpu-memory-utilization 0.9` 会提前吃满整张 80G/141G 卡，导致实测 vram_peak 失真且无法并放作业。
-   改用显式 `--kv-cache-memory-bytes` + `--enable-prefix-caching`，按实际并发精确预留 KV cache。
-2. 多轮 agent 评测常开 32–64 路题间异步并发以喂饱 vLLM，但若同时把 32 个 Python REPL 沙箱直接放开跑，会在
-   `--cpu 16` 作业里飙到 20–40 核（如 sm628-rvl-c24）。`BoundedSandboxPool` 将 LLM 异步请求并发与活跃 CPU
-   沙箱子进程数解耦，沙箱默认严格钉在 `$XP_CPU` 以内，且隔离 CUDA 与 BLAS 线程。
+Addresses two common LLM + sandbox evaluation pitfalls:
+1. vLLM's default `--gpu-memory-utilization 0.9` pre-allocates most of the GPU, skewing measured peak VRAM
+   and blocking co-location. Use explicit `--kv-cache-memory-bytes` + `--enable-prefix-caching` instead.
+2. Multi-turn agent evals often run 32-64 concurrent async LLM requests; launching unbounded Python REPL
+   sandboxes alongside them oversubscribes CPU cores. `BoundedSandboxPool` decouples async LLM concurrency
+   from active CPU sandbox workers, defaulting to `$XP_CPU` with isolated CUDA and BLAS threads.
 """
 from __future__ import annotations
 
@@ -39,7 +39,7 @@ def _is_forbidden_mount_root(path: str) -> bool:
 
 
 def _expand_symlink_hops(seed_path: str, *, max_hops: int = 40) -> list[str]:
-    """逐跳展开路径自身及所有父目录组件的软链链条，保留全部中间跳（防 WHU NAS .envpack 两跳软链在 bwrap 内断链）。"""
+    """Expand symlinks hop-by-hop for a path and its parent components, keeping intermediate hops intact inside bwrap."""
     if not seed_path:
         return []
     cur = os.path.abspath(seed_path)
@@ -50,7 +50,7 @@ def _expand_symlink_hops(seed_path: str, *, max_hops: int = 40) -> list[str]:
             break
         seen.add(cur)
         hops.append(cur)
-        # 1) 优先展开末端自身软链（保持调用方原词法目录前缀，确保相对路径 ../../ 在 bwrap 同前缀挂载树内不断链）
+        # 1) Expand leaf symlink first (preserves lexical prefix so relative ../../ links stay valid in bwrap)
         if os.path.islink(cur):
             try:
                 target = os.readlink(cur)
@@ -58,7 +58,7 @@ def _expand_symlink_hops(seed_path: str, *, max_hops: int = 40) -> list[str]:
                 continue
             except OSError:
                 break
-        # 2) 再从左到右展开父目录组件软链（覆盖目录级软链如 /storage/data -> /mnt/nas）
+        # 2) Expand parent directory symlinks left-to-right (e.g. /storage/data -> /mnt/nas)
         parts = [p for p in cur.split("/") if p]
         jumped = False
         prefix = ""
@@ -84,11 +84,11 @@ def _expand_symlink_hops(seed_path: str, *, max_hops: int = 40) -> list[str]:
 
 
 def _install_root_for_hop(path: str) -> str | None:
-    """将可执行文件或软链节点归并到所属 Python/工具链安装根目录，同时严禁上卷到宽泛用户主目录或盘根。"""
+    """Map an executable or symlink hop to its Python/toolchain install root without rolling up to home or filesystem root."""
     norm = os.path.normpath(path)
     if not os.path.lexists(norm):
         return None
-    # 若是文件或指向文件的软链，先取所在目录
+    # For a file or symlink to a file, start from its containing directory
     is_dir = os.path.isdir(norm) and not os.path.islink(norm)
     d = norm if is_dir else os.path.dirname(norm)
     if os.path.basename(d) in ("bin", "sbin", "lib", "lib64", "libexec", "include", "Scripts"):
@@ -106,11 +106,11 @@ def bwrap_mounts(
     extra_paths: Sequence[str] = (),
     include_system: bool = True,
 ) -> list[str]:
-    """返回 bwrap 沙箱运行 Python 所需的去重只读挂载目录列表（覆盖多跳软链中间目录与 pyvenv.cfg base home）。
+    """Return deduplicated read-only mount directories for running Python inside bwrap (including multi-hop symlinks and pyvenv.cfg base home).
 
-    解决 WHU NAS `.envpack` 等虚拟环境存在两跳及以上软链
-    （`env/bin/python -> .envpack/python/cpython-3.10-.../bin/python3.10 -> cpython-3.10.12-...`），
-    仅挂载 `sys.prefix` 与 `realpath(sys.base_prefix)` 会漏掉中间软链目录导致 `execvp: No such file or directory`。
+    Handles virtual environments with multi-hop symlink chains (e.g. `env/bin/python ->
+    .envpack/python/cpython-3.10-.../bin/python3.10 -> cpython-3.10.12-...`), where mounting only
+    `sys.prefix` and `realpath(sys.base_prefix)` omits intermediate directories and fails with ENOENT.
     """
     py = python_exe or os.environ.get("XP_PY") or sys.executable
     seeds: list[str] = [py]
@@ -119,7 +119,7 @@ def bwrap_mounts(
             val = getattr(sys, attr, None)
             if val:
                 seeds.append(str(val))
-    # 解析虚拟环境 pyvenv.cfg 的 home = <dir>（兼容跨环境传入 python_exe）
+    # Parse home/base-prefix from pyvenv.cfg (supports passing an external python_exe)
     cand_venv = os.path.dirname(os.path.dirname(os.path.abspath(py)))
     for cfg_dir in (cand_venv, os.path.abspath(py)):
         cfg_p = os.path.join(cfg_dir, "pyvenv.cfg")
@@ -147,7 +147,7 @@ def bwrap_mounts(
             if root:
                 raw_roots.append(root)
 
-    # 保序去重（系统顶层目录如 /usr 不吞并独立挂载分区的子路径，避免跨文件系统非递归 ro-bind 漏挂）
+    # Order-preserving dedup (system tops like /usr do not absorb submounts across filesystems)
     sys_tops = frozenset({"/usr", "/lib", "/lib64", "/bin", "/sbin"})
     dedup: list[str] = []
     for r in raw_roots:
@@ -169,7 +169,7 @@ def bwrap_ro_bind_args(
     extra_paths: Sequence[str] = (),
     include_system: bool = True,
 ) -> list[str]:
-    """生成可直接拼入 `bwrap` 命令行的 `['--ro-bind', p, p, ...]` 参数列表。"""
+    """Return `['--ro-bind', p, p, ...]` flags ready to append to a `bwrap` command."""
     args: list[str] = []
     for m in bwrap_mounts(python_exe, extra_paths=extra_paths, include_system=include_system):
         args.extend(["--ro-bind", m, m])
@@ -177,7 +177,7 @@ def bwrap_ro_bind_args(
 
 
 def pack_dir_tar_zst(src_dir: str, out_archive: str | None = None) -> str:
-    """将含数万小文件的目录（如 `toolbox` / `site-packages`）一次性顺序打包为单文件 `.tar.zst`（无 zstd 时回退 `.tar.gz`）。"""
+    """Pack a directory with many small files (e.g. site-packages) into a single `.tar.zst` (falls back to `.tar.gz`)."""
     import hashlib
     import shutil
     import tarfile
@@ -219,10 +219,10 @@ def stage_bundle_to_local_tmp(
     *,
     cache_root: str = "/tmp/xk-local-bundles",
 ) -> str:
-    """将单文件归档（`.tar.zst` / `.tar.gz` / `.tar`，或同名旁路归档的目录）经跨进程 `flock` 一次性解压至本机 `/tmp`。
+    """Extract an archive (`.tar.zst`/`.tar.gz`/`.tar`, or a directory with a sibling archive) once into local `/tmp` under `flock`.
 
-    解决 避免多分片在共享 NAS 上并发 `cp -a` 数万小文件（`toolbox`/`site-packages`）
-    引发 7+ 分钟 NFS 元数据风暴。若传入目录且同路径旁存在 `<dir>.tar.zst` 或 `<dir>.tar.gz`，自动优先走单文件顺序流解压。
+    Avoids NFS metadata storms when multiple shards copy tens of thousands of small files concurrently
+    from shared storage. If a directory has a sibling `<dir>.tar.zst` or `.tar.gz`, prefers streaming the archive.
     """
     import fcntl
     import hashlib
@@ -288,8 +288,7 @@ def stage_bundle_to_local_tmp(
             meta = None
         if not isinstance(meta, dict) or meta.get("sig") != sig_raw or "n_files" not in meta:
             return False
-        # 若距上次刷新已超 1 小时，或需核验宿主机 tmpwatch/tmpreaper 是否按旧 mtime 删空了部分文件，
-        # 核对文件总数；一致则顺手刷新 mtime，不一致则判失效触发完整重解压。
+        # Verify file count in case tmpwatch/tmpreaper purged old files; refresh mtime hourly if intact
         actual = sum(len([f for f in fs if f != ".xk_ready"]) for _, _, fs in os.walk(dest_dir))
         if actual != int(meta["n_files"]):
             return False
@@ -327,7 +326,7 @@ def stage_bundle_to_local_tmp(
                     with tarfile.open(cand, mode="r:*") as tf:
                         tf.extractall(part)
             else:
-                # 兜底：若尚未预打 .tar.zst，也用单次顺序 tar 管道代替逐文件 cp -a 减少元数据往返，并加 -m 刷新 mtime
+                # Fallback: stream via tar pipe instead of per-file cp -a to reduce metadata round trips, refreshing mtime with -m
                 parent, base = os.path.dirname(cand), os.path.basename(cand)
                 q_par = subprocess.list2cmdline([parent])
                 q_base = subprocess.list2cmdline([base])
@@ -360,15 +359,15 @@ def recommend_kv_cache_gib(
     *,
     overhead_gib: float = 3.5,
 ) -> float:
-    """按调度分配显存 `alloc_gib`（如 `--gpu-gib 65`）与模型权重体积计算安全的显式 KV cache GiB。
+    """Compute a safe explicit KV cache budget in GiB from scheduler allocation `alloc_gib` and `model_weights_gib`.
 
-    防止在 H200/A800 共享卡上仅靠 `--gpu-memory-utilization` 把同卡邻租户显存算进自身扣减导致
-    `Available KV cache memory: -23 GiB` 秒退。
+    Prevents shared-GPU startups from failing with negative KV cache when `--gpu-memory-utilization`
+    accounts for co-located tenants' VRAM.
     """
     budget = float(alloc_gib) - float(model_weights_gib) - float(overhead_gib)
     if budget < 1.0:
         raise ValueError(
-            f"alloc_gib={alloc_gib} 不足以容纳 model_weights_gib={model_weights_gib} + overhead_gib={overhead_gib} + >=1 GiB KV cache"
+            f"alloc_gib={alloc_gib} is insufficient for model_weights_gib={model_weights_gib} + overhead_gib={overhead_gib} + >=1 GiB KV cache"
         )
     return round(budget, 2)
 
@@ -391,7 +390,7 @@ def build_vllm_cmd(
     card_total_gib: float | None = None,
     extra: Sequence[str] = (),
 ) -> list[str]:
-    """生成标准化 vLLM OpenAI server 命令（显式 `--kv-cache-memory-bytes`，禁止贪婪整卡预占）。"""
+    """Build a standardized vLLM OpenAI server command with explicit `--kv-cache-memory-bytes`."""
     if kv_cache_gib <= 0:
         raise ValueError("kv_cache_gib must be > 0")
     if gpu_memory_utilization is None and alloc_gib is not None and card_total_gib and card_total_gib > 0:
@@ -424,7 +423,7 @@ def build_vllm_cmd(
         cmd.extend(["--served-model-name", str(served_model_name)])
     for tok in extra:
         if str(tok).startswith("--gpu-memory-utilization"):
-            raise ValueError("禁止在共享模板中使用贪婪 --gpu-memory-utilization；请改调 kv_cache_gib")
+            raise ValueError("Do not pass greedy --gpu-memory-utilization in extra; configure kv_cache_gib instead")
         cmd.append(str(tok))
     return cmd
 
@@ -457,7 +456,7 @@ def _default_sandbox_cap() -> int:
 
 
 class BoundedSandboxPool:
-    """有界 CPU 沙箱并发执行器（同步/异步双接口），自动对齐 `$XP_CPU` 并隔离 GPU/BLAS 线程。"""
+    """Bounded CPU sandbox executor (sync & async), capped to `$XP_CPU` with isolated GPU and BLAS threads."""
 
     def __init__(self, max_cpu_workers: int | None = None, timeout_s: float = 60.0):
         self.max_cpu_workers = max(1, int(max_cpu_workers)) if max_cpu_workers is not None else _default_sandbox_cap()
@@ -494,7 +493,7 @@ class BoundedSandboxPool:
         timeout_s: float | None = None,
         env: dict[str, str] | None = None,
     ) -> dict[str, Any]:
-        """同步执行一条有界沙箱命令，返回 `{rc, stdout, stderr, elapsed_s, timed_out}`。"""
+        """Synchronously run a bounded sandbox command; returns `{rc, stdout, stderr, elapsed_s, timed_out}`."""
         tout = self.timeout_s if timeout_s is None else float(timeout_s)
         with self._sem_sync:
             self._enter_metrics()
@@ -533,7 +532,7 @@ class BoundedSandboxPool:
         timeout_s: float | None = None,
         env: dict[str, str] | None = None,
     ) -> dict[str, Any]:
-        """异步执行一条有界沙箱命令（可与 32–64 路并发 vLLM 请求配合，同时把活跃 CPU 沙箱钉在 `max_cpu_workers`）。"""
+        """Asynchronously run a bounded sandbox command, keeping active CPU sandboxes capped at `max_cpu_workers`."""
         if self._sem_async is None:
             self._sem_async = asyncio.Semaphore(self.max_cpu_workers)
         tout = self.timeout_s if timeout_s is None else float(timeout_s)

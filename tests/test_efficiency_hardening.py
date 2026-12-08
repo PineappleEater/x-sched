@@ -1,12 +1,12 @@
-"""调度效率与可靠性硬化全套回归测试：
-1. relay 超长文件清单走 bash -s + tar -T，免疫 OSError(7, 'Argument list too long')；
-2. acquire 遇到 rc=2 / quota full 时对整个 quota_group 统一冷却，release 成功立即清零；
-3. 全池静态致命 lost 立即终态失败 + 非数组任务全局尝试上限（不计 preempted）；
-4. Colab require_local_smoke 门禁与 rc=42 / IMPORT_ERR 退避；
-5. 短作业 done (>=45s) 进入同族样本库 + 同族实测 CPU 向下校准（治理 16 核虚报）+ cpu_lend warmup_s 可配；
-6. DB.archive 自动回收 freelist 空洞 + gc_code_snapshots 仅清过期未引用快照；
-7. solver.admit 放行构建脚本 tests-v4.init.gradle 同时严守数据测试集红线；
-8. compute_efficiency_audit 合并读取 archive-*.jsonl 覆盖 7 天并准确拆分抢占纯损。
+"""Scheduler efficiency and reliability hardening regression suite:
+1. Long relay file lists stream via bash -s + tar -T, avoiding OSError(7, 'Argument list too long').
+2. acquire rc=2 / quota full applies cooldown across quota_group; release clears cooldown immediately.
+3. Static fatal lost marks terminal failure immediately; non-array tasks enforce global attempt cap (excluding preempted).
+4. Colab require_local_smoke gate and rc=42 / IMPORT_ERR backoff.
+5. Short done jobs (>=45s) enter family stats + downward CPU calibration + configurable cpu_lend warmup_s.
+6. DB.archive reclaims freelist pages + gc_code_snapshots only deletes expired unreferenced snapshots.
+7. solver.admit allows build scripts like tests-v4.init.gradle while enforcing test-split data red lines.
+8. compute_efficiency_audit merges archive-*.jsonl over 7 days and isolates preemption overhead.
 """
 import importlib.util
 import json
@@ -29,7 +29,7 @@ from test_calib_pin import Base, run_att, round_, submit  # noqa: E402
 
 
 class LocalRunner(R.Runner):
-    """把任意 ssh 别名重定向到本地 bash 执行，用于真实 tar/bash 端到端测试。"""
+    """Redirect any SSH alias to local bash for real tar/bash end-to-end tests."""
     def argv(self, alias, cmd='bash -s'):
         return ['bash', '-c', cmd] if cmd != 'bash -s' else ['bash', '-s']
 
@@ -141,9 +141,9 @@ class EfficiencyHardeningTests(Base):
         t_strict = submit(self.hub, 'eval-fast-f10', self.now, gpu_gib=12, cpu=16, cpu_strict='1')
         snap = round_(self.hub, self.now)
         by_id = {x.id: x for x in snap.tasks}
-        self.assertEqual(by_id[t_new.id].req.cpu, 4.0, '同族实测 1.0 核应将申报 16 核校准至 GPU_CPU_MIN=4 核')
-        self.assertLess(by_id[t_new.id].req.vram, 12.0, '短 done 作业实测 6G 显存应触发显存校准')
-        self.assertEqual(by_id[t_strict.id].req.cpu, 16.0, '# cpu_strict=1 应退出 CPU 校准')
+        self.assertEqual(by_id[t_new.id].req.cpu, 4.0, 'family measured 1.0 core should calibrate declared 16 down to GPU_CPU_MIN=4')
+        self.assertLess(by_id[t_new.id].req.vram, 12.0, 'short done job measuring 6G VRAM should trigger VRAM calibration')
+        self.assertEqual(by_id[t_strict.id].req.cpu, 16.0, '# cpu_strict=1 should opt out of CPU calibration')
 
     def test_cpu_lend_configurable_warmup(self):
         self.hub.cfg['cpu_lend'] = dict(window_s=240, warmup_s=60)
@@ -244,7 +244,7 @@ class EfficiencyHardeningTests(Base):
             shutil.rmtree(td, ignore_errors=True)
 
     def test_standby_off_host_skips_revive_and_relay_but_resumes_on_use(self):
-        # cloud-gpu 等关机待命机：保留配置在册，全卡 off 且离线时不发 revive / measure SSH；开卡或恢复心跳即刻回归
+        # Powered-off standby host: registered in config; when offline with all cards off, skip revive/measure SSH; resumes on card enable or heartbeat
         self.hub.pools_of['cloud-4gpu'] = ['pool:4v']
         self.hub.pool_of['cloud-4gpu'] = 'pool:4v'
         self.hub.hosts['cloud-4gpu'] = dict(pool='pool:4v', last=self.now - 3600, paused=False, caps=frozenset(), cpu=32, ram=64)
@@ -254,10 +254,10 @@ class EfficiencyHardeningTests(Base):
         self.assertTrue(self.hub.pool_standby_off('pool:4v', self.now))
         self.hub.revive(self.now)
         self.assertNotIn('cloud-4gpu', self.hub.revived)
-        # 一旦重新开机上报心跳，自动退出待命态
+        # Automatically exits standby once host boots and sends a heartbeat
         self.hub.hosts['cloud-4gpu']['last'] = self.now - 5
         self.assertFalse(self.hub.pool_standby_off('pool:4v', self.now))
-        # 或者面板把任意卡切回 use，立即解除待命静默
+        # Or toggling any card back to 'use' in the panel immediately clears standby silence
         self.hub.hosts['cloud-4gpu']['last'] = self.now - 3600
         self.hub.policy['gpu_access']['cloud-4gpu']['0']['state'] = 'use'
         self.assertFalse(self.hub.host_all_off('cloud-4gpu'))
@@ -271,19 +271,19 @@ class Round2ComputeUtilization(Base):
         t = submit(self.hub, 'eval-lowcpu-s1', self.now, gpu_gib=40, cpu=16)
         self.hub.fam[(H.fam_key(t), '24g')] = dict(vram=[8.0, 9.0, 10.0], cpu=[1.0, 1.1, 1.2])
         s = round_(self.hub, self.now)
-        # 1. apply() 下发校准后的 cpu=4, cpu_calibrated=True, 以及带 25% 缓冲的显存上限（不再原样发 40G/16核）
+        # 1. apply() dispatches calibrated cpu=4, cpu_calibrated=True, and +25% buffered VRAM limit (not raw 40G/16-core)
         self.hub.apply(H.solver.Decision('run', t.id, 'a/0'), self.now)
         cmd = [c for c in self.hub.pending_cmds('a') if c.get('cmd') == 'run'][-1]
         self.assertEqual(cmd['cpu'], 4.0)
         self.assertTrue(cmd['cpu_calibrated'])
         self.assertLess(cmd['gpu_gib'], 20.0)
         self.assertEqual(self.hub.attempts[cmd['attempt']].D.cpu, 4.0)
-        # 2. agent.cpu_grant() 尊重 cpu_calibrated，不再在空闲机上弹性拉回 16 核
+        # 2. agent.cpu_grant() respects cpu_calibrated and does not burst back to 16 cores on idle host
         ag = A.Agent.__new__(A.Agent)
         ag.cfg, ag.lock, ag.jobs, ag.cpu_view = {}, __import__('threading').RLock(), {}, (5.0, 128.0)
         ag.gpus = {'0': dict(total_gib=80, limit_gib=79.5, tier='80g')}
         self.assertEqual(ag.cpu_grant(cmd), 4.0)
-        # 3. 预热期内即便旧 agent 报了 cpu_granted=16，cpu_upward_adjust 也不顶回 16 核；真实飙升才顶起
+        # 3. Even if an older agent reports cpu_granted=16 during warmup, cpu_upward_adjust does not inflate back to 16 unless actual usage spikes
         att = self.hub.attempts[cmd['attempt']]
         att.state, att.started_ts = 'running', self.now - 40
         att.receipt = dict(cpu_granted=16.0)
@@ -322,7 +322,7 @@ class Round2ComputeUtilization(Base):
         )
         _, inp = R.inputs_of(script, ['out/res'])
         self.assertEqual(inp, ['frozen/val.json'])
-        # 冷却中不再发出死 stage/run，why 如实报 cooling 而非 fits now
+        # While cooling, do not dispatch stale stage/run; why reports cooling instead of fits now
         self.hub.cfg['solver'] = {'allow_stage': True}
         self.hub.artifacts['work-static:sm:foo'] = H.Artifact('work-static:sm:foo', bytes=1024, kind='work-static', rels=['foo'])
         self.hub.replicas['work-static:sm:foo'] = {'pool:a': '$XP_WORK'}
@@ -343,8 +343,8 @@ class Round2ComputeUtilization(Base):
         self.hub.relay.bw = {'pool:a->pool:b': 42000.0}
         self.hub.cfg['bw'] = {'pool:a->pool:b': 4_000_000.0, 'pool:drive->pool:a': 15_000_000.0}
         s = round_(self.hub, self.now)
-        self.assertEqual(s.bw['pool:a->pool:b'], 42000.0, '实测带宽必须优先于静态配置')
-        self.assertEqual(s.bw['pool:drive->pool:a'], 15_000_000.0, '未实测路由保留静态兜底')
+        self.assertEqual(s.bw['pool:a->pool:b'], 42000.0, 'measured bandwidth must override static config')
+        self.assertEqual(s.bw['pool:drive->pool:a'], 15_000_000.0, 'unmeasured route keeps static fallback')
 
     def test_heavy_prefers_empty_card_over_stacking_past_baseline(self):
         from x_sched.kernel.schema import HostV, SlotV, TaskV, RunV, Snapshot, Req
@@ -356,7 +356,7 @@ class Round2ComputeUtilization(Base):
             [SlotV(f'gpu-node-a/{i}', 'gpu-node-a', str(i), '80g', 78.0) for i in range(4)]
             + [SlotV(f'gpu-node-b/{i}', 'gpu-node-b', str(i), '24g', 22.0) for i in range(3)]
         )
-        # gpu-node-a 已占 2 卡（达到 baseline=2），且 util=0.50 允许叠放；卡 2/3 为空
+        # gpu-node-a has 2 cards busy (at baseline=2) with util=0.50 allowing stacking; cards 2/3 are idle
         runs = tuple(
             RunV(f'r{i}', f'tr{i}', f'gpu-node-a/{i}', 'gpu-node-a', 'sm', 5, Req(12.0, 0.0, 4.0, 8.0),
                  self.now - 900, est_s=3600, family='tr', kind='train-small')
@@ -364,15 +364,15 @@ class Round2ComputeUtilization(Base):
         )
         sutil = {'gpu-node-a/0': 0.5, 'gpu-node-a/1': 0.5}
         ts = {'80g': 0.65, '24g': 0.85}
-        # 1. 不限池的重训练：优先去 gpu-node-b 保底空卡
+        # 1. Unpinned heavy training: prefers idle baseline card on gpu-node-b
         t_any = TaskV('t-any', 'sm', 5, Req(12.0, 0.0, 4.0, 8.0), self.now, family='tr', kind='train-small')
         d1 = H.solver.solve(Snapshot(sl, hs, (t_any,), runs, tier_speed=ts, slot_util=sutil, params={'host_baseline': {'gpu-node-a': 2, 'gpu-node-b': 3}}), self.now)
         self.assertEqual(d1[0].slot, 'gpu-node-b/0')
-        # 2. 只能留在 gpu-node-a 的重训练：开空卡 gpu-node-a/2，绝不硬叠到在用卡 gpu-node-a/0
+        # 2. Heavy training restricted to gpu-node-a: opens idle card gpu-node-a/2 instead of stacking onto busy gpu-node-a/0
         t_vol = TaskV('t-vol', 'sm', 5, Req(12.0, 0.0, 4.0, 8.0), self.now, pools=frozenset({'pool:vol'}), family='tr', kind='train-small')
         d2 = H.solver.solve(Snapshot(sl, hs, (t_vol,), runs, tier_speed=ts, slot_util=sutil, params={'host_baseline': {'gpu-node-a': 2, 'gpu-node-b': 3}}), self.now)
         self.assertEqual(d2[0].slot, 'gpu-node-a/2')
-        # 3. 轻评测任务在 gpu-node-a 仍优先填在用卡空余显存
+        # 3. Light eval on gpu-node-a still packs into free VRAM on an active card
         t_ev = TaskV('t-ev', 'sm', 5, Req(8.0, 0.0, 4.0, 4.0), self.now, pools=frozenset({'pool:vol'}), family='ev', kind='eval')
         d3 = H.solver.solve(Snapshot(sl, hs, (t_ev,), runs, tier_speed=ts, slot_util=sutil, fam_sm={'ev': 0.1}, params={'host_baseline': {'gpu-node-a': 2, 'gpu-node-b': 3}}), self.now)
         self.assertIn(d3[0].slot, ('gpu-node-a/0', 'gpu-node-a/1'))
@@ -393,7 +393,7 @@ class Round2ComputeUtilization(Base):
 
 
 class Round3NorthStar(Base):
-    """第三轮（全算力北极星）：CPU 智能路由 + OOM 优先保 GPU + 智能解钉 + 运行时 TF32/线程/CUDA 预警 + Colab 遥测 + perf_kit/receipt。"""
+    """Full-cluster efficiency hardening: smart CPU routing, GPU-preserving OOM, smart unpinning, runtime TF32/thread/CUDA warnings, Colab telemetry, perf_kit/receipt."""
     def setUp(self):
         super().setUp()
         self.tmp = tempfile.mkdtemp()
@@ -408,12 +408,12 @@ class Round3NorthStar(Base):
             'gpu-node-a': HostV('gpu-node-a', 'pool:vol', 218.0, 1880.0, cpu_phys=128.0, load1m=10.0),
         }
         sl = tuple(SlotV(f'{h}/cpu', h, None, 'cpu', 0.0) for h in hs)
-        # 一批普通 CPU 作业：先路由到大内存/低负载的 gpu-node-a 与 gpu-node-b，绝不优先打爆 hub-host 和小内存 gpu-cluster
+        # Normal CPU jobs route to high-RAM / low-load gpu-node-a and gpu-node-b rather than saturating hub-host or small-RAM gpu-cluster
         tasks = tuple(TaskV(f'cpu-{i}', 'sm', 5, Req(0.0, 0.0, 8.0, 8.0), self.now + i) for i in range(4))
         decs = H.solver.solve(Snapshot(sl, hs, tasks, (), params={'cpu_control_hosts': ('hub-host',)}), self.now)
         chosen = [d.slot.split('/')[0] for d in decs]
         self.assertTrue(all(h in ('gpu-node-a', 'gpu-node-b') for h in chosen), f'expected big-RAM compute hosts, got {chosen}')
-        # 当 gpu-node-a 实测 load1m 极高时自动切向空闲的 gpu-node-b
+        # When gpu-node-a load1m spikes, automatically shift to idle gpu-node-b
         hs_hot = dict(hs)
         hs_hot['gpu-node-a'] = HostV('gpu-node-a', 'pool:vol', 218.0, 1880.0, cpu_phys=128.0, load1m=240.0)
         d_hot = H.solver.solve(Snapshot(sl, hs_hot, (TaskV('cpu-hot', 'sm', 5, Req(0.0, 0.0, 4.0, 4.0), self.now),), (), params={'cpu_control_hosts': ('hub-host',)}), self.now)
@@ -438,11 +438,11 @@ class Round3NorthStar(Base):
              unittest.mock.patch.object(ag, 'save_job'), \
              unittest.mock.patch.object(ag, 'emit'):
             ag.memory_protect(self.now)
-        # 即使 GPU 作业占 40G、CPU 作业只占 12G 且跑得更久，也必须先牺牲 CPU 作业保 GPU 作业！
+        # Even if GPU job uses 40G and CPU job only 12G (and ran longer), sacrifice CPU job first to protect GPU job
         self.assertEqual(killed[0][0], 102)
 
     def test_pin_soften_rules_and_strict_pins_preserved(self):
-        # 1. debug_single_host：同族 24h 内前 2 个短作业保留硬钉，第 3 个及长作业自动软化
+        # 1. debug_single_host: first 2 short jobs per family in 24h keep hard pin; 3rd and long jobs auto-soften
         t1 = submit(self.hub, 'dbg-f0', self.now, gpu_gib=8, pools=['pool:a'], est_s=1800, pin_reason='debug_single_host: repro 1')
         t2 = submit(self.hub, 'dbg-f1', self.now, gpu_gib=8, pools=['pool:a'], est_s=1800, pin_reason='debug_single_host: repro 2')
         t3 = submit(self.hub, 'dbg-f2', self.now, gpu_gib=8, pools=['pool:a'], est_s=1800, pin_reason='debug_single_host: repro 3')
@@ -452,20 +452,20 @@ class Round3NorthStar(Base):
         self.assertIsNone(t3.pools)
         self.assertIn('pool:a', t3.prefer)
         self.assertIsNone(t_long.pools)
-        # 2. vram_physical_min：<=22G 软化，>22G 保留硬钉
+        # 2. vram_physical_min: <=22G softens, >22G keeps hard pin
         tv_small = submit(self.hub, 'vsmall', self.now, gpu_gib=12, pools=['pool:a'], pin_reason='vram_physical_min: wants big card')
         tv_big = submit(self.hub, 'vbig', self.now, gpu_gib=23.5, pools=['pool:a'], pin_reason='vram_physical_min: needs >22G')
         self.assertIsNone(tv_small.pools)
         self.assertEqual(tv_big.pools, ['pool:a'])
-        # 3. hw_timing_fairness：转为 fairness_group + 软偏好
+        # 3. hw_timing_fairness: converted to fairness_group + soft preference
         tf = submit(self.hub, 'fair-s1', self.now, gpu_gib=12, pools=['pool:a'], pin_reason='hw_timing_fairness: seed compare')
         self.assertIsNone(tf.pools)
         self.assertIn('pool:a', tf.prefer)
         self.assertTrue(bool(tf.fairness_group))
-        # 4. sealed_data / checkpoint_resume 绝不软化
+        # 4. sealed_data / checkpoint_resume never soften
         ts = submit(self.hub, 'sealed-eval', self.now, gpu_gib=8, pools=['pool:a'], pin_reason='sealed_data: frozen test')
         self.assertEqual(ts.pools, ['pool:a'])
-        # why() 展示 pin_softened 说明
+        # why() surfaces pin_softened details
         round_(self.hub, self.now)
         w = H.why(self.hub, tf.id)
         self.assertIn('pin_softened', w)
@@ -478,17 +478,17 @@ class Round3NorthStar(Base):
         t.family = 'slow-fam'
         a = H.Attempt('slow-fam-f0~1', t.id, 'a', 'a/0', '0', 'done', self.now, self.now, self.now + 60, rc=0)
         self.hub.family_autoresume(t, a, self.now + 60)
-        self.assertIn('slow-fam', self.hub.fam_hold, 'kind=perf 熔断不应被任意 rc=0 自动解锁')
+        self.assertIn('slow-fam', self.hub.fam_hold, 'kind=perf hold must not auto-release on an arbitrary rc=0')
 
     def test_runtime_env_guards_tf32_and_colab_telemetry(self):
         import threading
         from x_sched.kernel import agent as A
         from x_sched.kernel import colab as C
-        # 1. TORCH_STARTUP 含 TF32 与子进程 CUDA 泄漏预警
+        # 1. TORCH_STARTUP includes TF32 setup and subprocess CUDA-leak warnings
         self.assertIn('allow_tf32', A.TORCH_STARTUP)
         self.assertIn('XP_STRICT_FP32', A.TORCH_STARTUP)
         self.assertIn('XP_PERF_WARN', A.TORCH_STARTUP)
-        # 2. job_environment 注入 BLAS 线程上限、PASSIVE 与 PYTHONPATH=$XP_WORK
+        # 2. job_environment injects BLAS thread cap, PASSIVE wait policy, and PYTHONPATH=$XP_WORK
         ag = A.Agent.__new__(A.Agent)
         ag.root = self.tmp
         ag.work = '/w/phd'
@@ -504,7 +504,7 @@ class Round3NorthStar(Base):
         self.assertEqual(env['OMP_WAIT_POLICY'], 'PASSIVE')
         self.assertEqual(env['TOKENIZERS_PARALLELISM'], 'false')
         self.assertIn('/w/phd', env['PYTHONPATH'].split(':'))
-        # 3. colab.write_gpu_status 写出读数 + agent._gpu_basic 读 telemetry_statusfile 不影响 acquirable
+        # 3. colab.write_gpu_status writes readings + agent._gpu_basic reads telemetry_statusfile without affecting acquirable
         from pathlib import Path
         st_path = os.path.join(self.tmp, 'gpu-status.json')
         old_state = C.STATE
@@ -526,7 +526,7 @@ class Round3NorthStar(Base):
     def test_xctl_perf_kit_autoship_and_receipt_builder(self):
         import unittest.mock
         from x_sched.kernel import xctl
-        # 1. 脚本引用 perf_kit 时 ship_code 自动打进 tools/perf_kit
+        # 1. When script imports perf_kit, ship_code automatically bundles x_sched/perf_kit
         pk_dir = os.path.join(self.tmp, 'tools', 'perf_kit')
         os.makedirs(pk_dir, exist_ok=True)
         open(os.path.join(pk_dir, '__init__.py'), 'w').write('X = 1\n')
@@ -538,7 +538,7 @@ class Round3NorthStar(Base):
             xctl.ship_code(specs, root=self.tmp)
         self.assertIn('tools/perf_kit', specs[0]['header']['code'])
         self.assertEqual(len(posted), 1)
-        # 2. build_receipt_text 生成的字段符合 perf_gate 解析规范
+        # 2. Fields emitted by build_receipt_text satisfy perf_gate parser rules
         doc = dict(
             task=dict(id='sm-probe-1', req=dict(vram=16.0, cpu=8.0)),
             attempts=[dict(id='sm-probe-1~1', slot='gpu-node-a/0', state='done', started_ts=1000.0, finished_ts=1300.0,
@@ -553,13 +553,13 @@ class Round3NorthStar(Base):
         self.assertIn('tf32: on', txt)
 
     def test_pure_gate_after_relaxes_dep_local_while_data_after_stays_local(self):
-        # 1. 纯门禁父作业（preflight）跑在 pool:a，下游并行分片未写 --anywhere 也不应被硬锁在 pool:a
+        # 1. Pure gate parent (preflight) runs on pool:a; downstream shards without --anywhere must not be locked to pool:a
         p_gate = submit(self.hub, 'vision-crop-preflight-01', self.now, gpu_gib=8, pools=['pool:a'],
                         pin_reason='debug_single_host: preflight')
         p_gate.state = 'done'
         self.hub.done_host[p_gate.id] = 'a'
         self.hub.db.put_task(p_gate)
-        # 占满 pool:a 的卡，让 pool:b 空着
+        # Fill pool:a cards while leaving pool:b idle
         a_busy = submit(self.hub, 'fill-a', self.now, gpu_gib=20, pools=['pool:a'],
                         pin_reason='debug_single_host: occupy a')
         run_att(self.hub, a_busy, 'a/0', self.now)
@@ -567,9 +567,9 @@ class Round3NorthStar(Base):
         s = round_(self.hub, self.now + 2)
         decs = H.solver.solve(s, self.now + 2)
         placed = {d.task: d.slot for d in decs}
-        self.assertIn(child_gate.id, placed, '纯门禁 --after 子作业应能跨去空闲 pool:b 并行')
+        self.assertIn(child_gate.id, placed, 'pure-gate --after child should fan out to idle pool:b')
         self.assertTrue(placed[child_gate.id].startswith('b/'))
-        # 2. 真实训练 -> 评测链（非门禁父作业）仍保持 dep_local=1，不乱跨无产物池
+        # 2. Real train -> eval chain (non-gate parent) retains dep_local=1 so it stays with parent outputs
         p_train = submit(self.hub, 'sm-sft-v1', self.now, gpu_gib=8, pools=['pool:a'],
                          pin_reason='checkpoint_resume: local')
         p_train.state = 'done'
@@ -578,8 +578,8 @@ class Round3NorthStar(Base):
         child_eval = submit(self.hub, 'sm-eval-v1', self.now + 1, gpu_gib=12, after=[p_train.id])
         s2 = round_(self.hub, self.now + 3)
         decs2 = H.solver.solve(s2, self.now + 3)
-        self.assertNotIn(child_eval.id, {d.task for d in decs2}, '非门禁父作业子任务应保持 dep_local 不乱跨池')
-        # 3. 门禁父作业但子脚本显式读了父输出路径 → 仍保持 dep_local=1
+        self.assertNotIn(child_eval.id, {d.task for d in decs2}, 'non-gate child should keep dep_local and not cross pools')
+        # 3. Gate parent whose child explicitly reads parent output path still keeps dep_local=1
         child_gate.state = 'done'
         self.hub.db.put_task(child_gate)
         p_probe = submit(self.hub, 'sm-probe-01', self.now, gpu_gib=8, pools=['pool:a'],
@@ -596,7 +596,7 @@ class Round3NorthStar(Base):
         child_reads = self.hub.tasks['sm-main-01']
         s3 = round_(self.hub, self.now + 4)
         decs3 = H.solver.solve(s3, self.now + 4)
-        self.assertNotIn(child_reads.id, {d.task for d in decs3}, '读取了父输出路径的作业必须保留 dep_local')
+        self.assertNotIn(child_reads.id, {d.task for d in decs3}, 'child reading parent output path must retain dep_local')
 
     def test_agent_clears_no_bytecode_and_sets_local_pycache(self):
         import threading

@@ -225,7 +225,7 @@ class RemoteTimeoutAndZombieScanTests(unittest.TestCase):
             _write_proc(
                 td, 1004, comm="python3", state="S", ppid=1,
                 utime_ticks=int(2 * 86400 * 0.45 * hz), start_ticks=age_2d_start,
-                cmdline="python3 /opt/tools/scripts/mem_guard.py",
+                cmdline="python3 /opt/xsched/mem_guard.py",
             )
             # 1005: Active job in jmap -> IGNORED
             _write_proc(
@@ -379,7 +379,7 @@ class RemoteTimeoutAndZombieScanTests(unittest.TestCase):
             pdir = _write_proc(
                 td, 4001, comm="python3", state="R", ppid=1,
                 utime_ticks=int(4 * 86400 * 0.60 * hz), start_ticks=start_t,
-                cmdline="python3 /opt/tools/scripts/mem_guard.py",
+                cmdline="python3 /opt/xsched/mem_guard.py",
             )
             # Add a sibling thread 4002 in state 'D' -> has_d_thread(4001) must skip reading cmdline!
             tdir = os.path.join(pdir, "task", "4002")

@@ -115,7 +115,7 @@ Or write `~/.xkernel/cluster.json` directly using the discovered topology:
    xctl submit --name xk-smoke --gpu-gib 0 --cpu 1 --est-h 0.01 --cmd "hostname && date"
    ```
 4. Tell the user:
-   - **Web Dashboard**: `http://127.0.0.1:8791` (supports 1-click `EN / 中文` toggle and live GPU Usable / Lent / Off controls; if Hub is on a remote server, forward with `ssh -L 8791:127.0.0.1:8791 <hub-host>`).
+   - **Web Dashboard**: `http://127.0.0.1:8791` (supports 1-click `EN / ZH` language toggle and live GPU Usable / Lent / Off controls; if Hub is on a remote server, forward with `ssh -L 8791:127.0.0.1:8791 <hub-host>`).
    - **Shell setup**: add `source ~/.xkernel/env.sh` to `~/.bashrc` or `~/.zshrc`.
    - **Optional auto-heal cron** (re-establishes tunnels & daemons automatically after reboots without disturbing running jobs):
      Offer the `keepalive_cron` line printed by `x-sched up` before modifying `crontab`.

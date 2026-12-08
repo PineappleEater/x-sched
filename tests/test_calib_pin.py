@@ -1,5 +1,5 @@
-"""vision 请求：同族实测校准（显存/主机内存，pending 与在跑记账）、主机内存超声明标记、钉机器检查与自动解钉。
-进程内构造 Hub（临时目录、临时密钥），直接摆主机/槽位/尝试，调 build_snapshot / publish / why，不起 HTTP、不碰生产目录。"""
+"""Family calibration (VRAM/host RAM for pending and running booking), host-RAM over-declaration flags, pin warnings, and auto-unpin.
+Constructs an in-process Hub (temp dir and key), injects hosts/slots/attempts, and calls build_snapshot/publish/why without HTTP or production dirs."""
 import os
 import secrets
 import sys
@@ -71,7 +71,7 @@ class Calibration(Base):
     def test_running_vram_booked_with_family_estimate(self):
         t = submit(self.hub, 'abl-export-s1', self.now, gpu_gib=16)
         self.seed_fam('abl-export-s1', vram=[4, 5, 6])
-        run_att(self.hub, t, 'a/0', self.now - 60)              # 刚起 60 s：自身还没实测，按同族校准值记账
+        run_att(self.hub, t, 'a/0', self.now - 60)              # Just started (60s): no self samples yet, book via family calibration
         s = round_(self.hub, self.now)
         self.assertAlmostEqual(s.running[0].D.vram, 6 * 1.15, places=2)
         self.assertAlmostEqual(self.hub.view['attempts']['abl-export-s1~1']['booked']['vram'], 6.9, places=1)
@@ -99,9 +99,9 @@ class Calibration(Base):
         self.seed_fam('robust-cpu-s1', ram=[3.0, 2.8, 3.0])
         run_att(self.hub, t, 'a/cpu', self.now - 60)
         s = round_(self.hub, self.now)
-        self.assertAlmostEqual(s.running[0].D.ram, 3.6, places=2)                      # 往上调：记账用修正值
+        self.assertAlmostEqual(s.running[0].D.ram, 3.6, places=2)                      # Raised upward: booked with calibrated value
         pend = next(x for x in s.tasks if x.id == 'robust-cpu-s2')
-        self.assertAlmostEqual(pend.req.ram, 3.6, places=2)                            # ram_strict 也挡不住往上调
+        self.assertAlmostEqual(pend.req.ram, 3.6, places=2)                            # ram_strict still allows upward calibration
         self.assertAlmostEqual(self.hub.view['tasks']['robust-cpu-s2']['calib']['ram'], 3.6, places=2)
 
     def test_ram_lowered_unless_strict(self):
@@ -118,11 +118,11 @@ class Calibration(Base):
         submit(self.hub, 'few-s1', self.now, gpu_gib=16, host_mem_gib=2)
         self.seed_fam('few-s1', vram=[4, 5], ram=[9, 9])
         t2 = submit(self.hub, 'few-s2', self.now, gpu_gib=16, host_mem_gib=2)
-        run_att(self.hub, t2, 'a/0', self.now - 300, samples=dict(vram=[5.0], ram=[9.0]))   # 只跑了 5 分钟：不算样本
+        run_att(self.hub, t2, 'a/0', self.now - 300, samples=dict(vram=[5.0], ram=[9.0]))   # Only 5 min elapsed: not counted as sample
         s = round_(self.hub, self.now)
         pend = next(x for x in s.tasks if x.id == 'few-s1')
         self.assertEqual((pend.req.vram, pend.req.ram), (16.0, 2.0))
-        self.hub.attempts['few-s2~1'].started_ts = self.now - 700                          # 跑满 10 分钟：凑够 3 个
+        self.hub.attempts['few-s2~1'].started_ts = self.now - 700                          # Reached 10 min: now 3 samples total
         s = round_(self.hub, self.now)
         pend = next(x for x in s.tasks if x.id == 'few-s1')
         self.assertAlmostEqual(pend.req.vram, 5 * 1.15, places=2)
@@ -152,22 +152,22 @@ class Pins(Base):
     def test_pin_without_reason_marked_and_unpinned_fit_found(self):
         from x_sched.kernel.schema import Artifact
         self.hub.artifacts['ds'] = Artifact('ds', bytes=10**9)
-        self.hub.replicas['ds'] = {'pool:a': '/data/ds'}                          # 数据只在 a
+        self.hub.replicas['ds'] = {'pool:a': '/data/ds'}                          # Data only on a
         submit(self.hub, 'pinned-s1', self.now, gpu_gib=4, machines=['a'], needs=['ds'])
-        self.hub.slots['a/0'].state = 'down'                                     # 钉住的机器放不下
+        self.hub.slots['a/0'].state = 'down'                                     # Pinned host cannot fit
         round_(self.hub, self.now)
         v = self.hub.view['tasks']['pinned-s1']
         self.assertEqual((v['pins'], v['pin_no_reason']), (['pool:a'], True))
         w = H.why(self.hub, 'pinned-s1', unpin=True)
-        self.assertIn('未写钉住理由', w['pin_warning'])
-        self.assertEqual(w['unpinned_fits'], [])                                   # b 上没有数据副本：不算“别处放得下”
+        self.assertIn('missing pin_reason', w['pin_warning'])
+        self.assertEqual(w['unpinned_fits'], [])                                   # b lacks data replica: not an unpinned fit
         submit(self.hub, 'pinned2-s1', self.now, gpu_gib=4, machines=['a'])
         round_(self.hub, self.now)
         self.assertEqual(H.why(self.hub, 'pinned2-s1', unpin=True)['unpinned_fits'], ['b'])
         self.assertNotIn('unpinned_fits', H.why(self.hub, 'pinned2-s1'))
 
     def test_pin_with_reason_not_marked(self):
-        submit(self.hub, 'why-s1', self.now, gpu_gib=4, machines=['a'], pin_reason='debug_single_host: 只在 a 复现')     # 11-20 理由须是 pin_policy 枚举
+        submit(self.hub, 'why-s1', self.now, gpu_gib=4, machines=['a'], pin_reason='debug_single_host: repro only on a')  # Reason must be a pin_policy enum
         round_(self.hub, self.now)
         self.assertFalse(self.hub.view['tasks']['why-s1']['pin_no_reason'])
         self.assertNotIn('pin_warning', H.why(self.hub, 'why-s1'))
@@ -188,11 +188,11 @@ class AutoUnpin(Base):
         self.assertIsNone(t.pools)
         self.assertEqual((t.prefer, t.hdr['pools0_pin']), (['pool:a'], ['pool:a']))
         self.assertTrue(any(r['event'] == 'auto_unpin' and r['task'] == 'free-s1' for r in self.hub.log_rows))
-        self.assertEqual(young.pools, ['pool:a'])                                 # 不满 30 分钟不动
+        self.assertEqual(young.pools, ['pool:a'])                                 # Under 30 min: kept pinned
         self.assertEqual(self.hub.view['tasks']['free-s1']['auto_unpinned'], ['pool:a'])
 
     def test_no_unpin_with_reason(self):
-        t = self.old('keep-s1', machines=['a'], pin_reason='hw_timing_fairness: 计时对比只在 a')
+        t = self.old('keep-s1', machines=['a'], pin_reason='hw_timing_fairness: timing comparison on a')
         round_(self.hub, self.now)
         self.assertEqual(t.pools, ['pool:a'])
 
@@ -202,7 +202,7 @@ class AutoUnpin(Base):
         self.assertEqual(t.pools, ['pool:a'])
 
     def test_no_unpin_explicit_pools_or_excluded(self):
-        t = self.old('expl-s1', pools=['pool:a'], pin_reason='vram_physical_min: 只有 a 放得下')     # 11-20 显式 pools= 须带枚举理由
+        t = self.old('expl-s1', pools=['pool:a'], pin_reason='vram_physical_min: fits only on a')  # Explicit pools= requires enum reason
         t2 = self.old('excl-s1', machines=['a'])
         t2.hdr['excluded'] = {'b': 'quick fail'}
         round_(self.hub, self.now)

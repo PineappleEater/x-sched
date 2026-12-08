@@ -1,43 +1,49 @@
-"""xkernel relay（11-20 可移植作业：代码+数据+环境）。
+"""Hub-side relay engine for portable tasks (code, data, and environments).
 
-主机之间互不能 ssh，只有 hub 所在的 hub-host 能 ssh 到每台机器，所以所有搬运都在 hub-host 上做中转：
-  ssh SRC "cd <base> && tar -chf - <rel>… | zstd -1" | (hub-host 限速泵) | ssh DST "zstd -d | tar -xf -"
-然后在 DST 上用同一条清单命令重算 sha256，与源端一致才登记副本。三类东西：
-  work:<task>               作业产物（# outputs= 或脚本里 --out*/--output-dir "$XP_WORK/…" 推断），相对 $XP_WORK 的路径
-  work-static:<线>:<rel>    作业读、但没有上游作业产出的 $XP_WORK 路径（源码、readout、冻结参照），在线的 home 池测量登记
-  env:<tag>                 环境；“搬运”= 在 DST 上跑 tools/envs/build_env.sh <tag> <XP_DATA>（按锁文件重建并自检），不拷文件
-数据集（needs 标签）只有登记了大小、且不超过 max_dataset_bytes 的才搬；pool:drive 源用 rclone（DST 有 token 就在 DST 上拉，
-否则在 hub-host 上经 proxy 代理中转）。受限（restricted）数据永不搬运。
+Because worker hosts generally cannot SSH directly to one another, transfers are
+streamed through the hub host by default:
+  ssh SRC "cd <base> && tar -chf - <rel>... | zstd -1" | (rate-limited pump) | ssh DST "zstd -d | tar -xf -"
+After transfer, the destination re-runs the same manifest script and only registers
+the replica when its SHA-256 matches the source. Supported artifact classes:
+  work:<task>               Task outputs relative to $XP_WORK (# outputs= or inferred --out* args)
+  work-static:<line>:<rel>  Read-only $XP_WORK paths without an upstream producer (measured on line home)
+  env:<tag>                 Python environment rebuilt on DST via envs/build_env.sh <tag> <XP_DATA>
+Datasets (`needs` tags) are staged when sized within `max_dataset_bytes`; `pool:drive`
+sources use rclone (directly on DST if configured, otherwise via the hub host).
+Restricted artifacts are never transferred to Drive.
 
-11-20 旁路（见 Relay._load_routes 上方的配置说明）：relay.direct 配了的主机对（某一侧能用自己的钥匙 ssh 到另一侧）
-在客户端主机上直接 pull/push，relay.shared_fs 同组且两端目录都在共享盘前缀下的，在一台主机上本地 tar | tar；
-字节都不经 hub-host，hub-host 只发起、看进度、核 sha。没配的主机对照旧经 hub-host 中转。
+Optional bypass routes (see `_load_routes`): `relay.direct` runs pull/push directly
+between configured host pairs, and `relay.shared_fs` copies locally on a host sharing
+the filesystem prefix; in both cases bytes bypass the hub host while the hub controls
+progress and SHA verification.
 
-本模块不碰 hub 状态：Relay.submit(job) 排队，pump() 按链路并发上限起线程执行，结束时调 deliver(job)（hub 把它排进自己的
-单写线程）。runner 可注入：测试用假的 ssh 执行器。纯标准库。"""
+This module does not mutate hub state directly: `Relay.submit(job)` enqueues work,
+`pump()` dispatches threads within concurrency limits, and finished jobs are passed
+to `deliver(job)`. Pure stdlib; `runner` is injectable for tests.
+"""
 from __future__ import annotations
 import glob, hashlib, json, math, os, re, shlex, signal, socket, subprocess, threading, time
 
 from . import resumable_transfer as _transfer
 
-# ------------------------------------------------------------------ 脚本推断（纯函数）
+# ------------------------------------------------------------------ Script inference (pure functions)
 _REL = r'[\w.*/-]+'
 WORK_REF = re.compile(r'\$\{?XP_WORK\}?/(' + _REL + ')')
 _ENV_PATH_ASSIGN = re.compile(r'\b(?:PYTHONPATH|PATH|LD_LIBRARY_PATH)\s*=\s*(?:"[^"]*"|\'[^\']*\'|[^\s;]+)')
 OUT_ARG = re.compile(r'--out[\w-]*(?:=|\s+)["\']?\$\{?XP_WORK\}?/(' + _REL + ')')
-WRITE = re.compile(r'>\s*["\']?([^\s<>]+)["\']?')   # 脚本自己写的文件（cat > rel、>$XP_WORK/rel）：算产物不算输入
+WRITE = re.compile(r'>\s*["\']?([^\s<>]+)["\']?')   # Redirected outputs written by the script itself (not inputs)
 BLOB = re.compile(r'\.(pt|pth|ckpt|safetensors|bin|npy|npz|h5|parquet|tar|zst|zip|gz|pkl|joblib|onnx)$', re.I)
 SAFE = re.compile(r'^[\w.*/-]+$')
 DRIVE_SEGMENT_BYTES = 32 * 2**20
 
 
 def body(text):
-    """脚本去掉注释行（头注释）后的正文。"""
+    """Return script body with comment/header lines stripped."""
     return '\n'.join(x for x in (text or '').splitlines() if not x.lstrip().startswith('#'))
 
 
 def norm(rel):
-    """规范化相对路径；不安全（绝对、..、奇怪字符）返回 None。"""
+    """Normalize a relative path; return None if unsafe (absolute, '..', or disallowed chars)."""
     rel = str(rel or '').strip().strip('"\'')
     while rel.endswith('/') or rel.endswith('/.'):
         rel = rel[:-2] if rel.endswith('/.') else rel[:-1]
@@ -53,7 +59,7 @@ def under(rel, roots):
 
 
 def written_paths(script):
-    """脚本正文里用重定向写的路径（相对 $XP_WORK 或相对 cwd）；这些是作业自己造的中间文件，不当输入。"""
+    """Return relative paths written via shell redirection (excluded from inferred inputs)."""
     out = set()
     for m in WRITE.finditer(body(script)):
         p = m.group(1)
@@ -68,7 +74,7 @@ _OUTPUTS_NONE = frozenset({'none', 'null', 'nil', '-', 'n/a', 'na'})
 
 
 def outputs_of(script, declared=()):
-    """作业产物（相对 $XP_WORK）：# outputs= 优先；显式写 none/null/- 时返回空（不核验也不回传）；旧作业没写就从 --out*/--output-dir 推断。"""
+    """Infer task outputs relative to $XP_WORK (`# outputs=` takes precedence; none/null/- returns []; else infer from --out* args)."""
     raw = [str(x).strip() for x in (declared or ()) if str(x).strip()]
     if raw and all(x.lower() in _OUTPUTS_NONE for x in raw):
         return []
@@ -79,15 +85,16 @@ def outputs_of(script, declared=()):
 
 
 def work_refs(script):
-    """脚本正文里出现的全部 $XP_WORK/<rel>（按出现顺序去重；忽略 PYTHONPATH/PATH/LD_LIBRARY_PATH 赋值里的代码搜索路径，避免把整个代码目录当静态数据搬运）。"""
+    """Return deduplicated $XP_WORK/<rel> references in script body, ignoring PYTHONPATH/PATH/LD_LIBRARY_PATH assignments."""
     cleaned = _ENV_PATH_ASSIGN.sub(' ', body(script))
     return list(dict.fromkeys(r for r in (norm(x) for x in WORK_REF.findall(cleaned)) if r))
 
 
 def inputs_of(script, outputs, code=()):
-    """作业读的 $XP_WORK 路径：不在自己产物下；是别的引用或自己产物的上级目录的（如 --nextgen-dir "$XP_WORK/ng"）不算——
-    那是根目录参数，整个搬会把别的作业的检查点/导出全带上。代码快照（# code=）不可靠（快照在笔记本上打，服务器本机生成的
-    source/ 之类不在里面：11-20 试点 gpu-node-b 缺 phystate），所以不因落在 code 路径下就跳过。返回 (全部引用, 输入)。"""
+    """Infer $XP_WORK paths read by the task (excluding own outputs, redirected writes,
+    and parent directory arguments that contain other referenced paths).
+    Paths under `# code=` are kept because host-generated files may not exist in code snapshots.
+    Returns (all_non_output_refs, inputs)."""
     refs = work_refs(script)
     written = written_paths(script)
     out = [r for r in refs if not under(r, outputs)]
@@ -95,12 +102,12 @@ def inputs_of(script, outputs, code=()):
     return out, [r for r in out if not under(r, written) and not any(x != r and x.startswith(r.rstrip('/') + '/') for x in roots)]
 
 
-# ------------------------------------------------------------------ 远端命令（bash -s 从 stdin 读，避免多层转义）
+# ------------------------------------------------------------------ Remote commands (fed via bash -s stdin)
 OUTPUT_MTIME_SLOP_S = 5
 
 
 def manifest_script(items):
-    """items: [(key, base, [rel…]) | (key, base, [rel…], allow_partial) | (key, base, [rel…], allow_partial, min_mtime)]。
+    """Build a remote manifest script for items: (key, base, rels[, allow_partial[, min_mtime[, strict_after]]]).
     rc=0 ok, 3=missing, 4=base missing, 6=failed the output freshness check."""
     import time as _time
     out = ['set -u', 'export LC_ALL=C']
@@ -109,7 +116,7 @@ def manifest_script(items):
         allow_partial = bool(row[3]) if len(row) > 3 else False
         min_mtime = int(row[4]) if len(row) > 4 and row[4] else 0
         strict_after = float(row[5] or 0) if len(row) > 5 else 0
-        pats = ' '.join(rels)             # rels 已过 SAFE 校验：只含 [\w.*/-]，不加引号以便通配展开
+        pats = ' '.join(rels)             # rels passed SAFE check ([\w.*/-]+); left unquoted so globs expand
         miss_cond = '[ -z "$L" ]' if allow_partial else '[ -n "$MISS" ] || [ -z "$L" ]'
         stale_check = ''
         if strict_after:
@@ -165,28 +172,28 @@ def parse_manifest(text):
     return res
 
 
-# ------------------------------------------------------------------ 直连 / 共享盘路由（11-20）的远端命令
+# ------------------------------------------------------------------ Direct / shared-FS bypass commands
 DIRECT_SSH_OPTS = ('BatchMode=yes', 'ConnectTimeout=15', 'ServerAliveInterval=15', 'ServerAliveCountMax=4',
                    'StrictHostKeyChecking=accept-new')
-# 连接/认证类失败：只在内层 ssh 退出码非 0（或外层到客户端的 ssh 本身失败）时才按这些字样判定，避免把 tar 的
-# “Cannot open: Permission denied” 当成认证失败
+# Connection/auth errors: only checked when inner SSH fails (or outer SSH to client fails),
+# so tar's "Cannot open: Permission denied" is not misclassified as an SSH auth error.
 CONN_ERR = re.compile(r'Permission denied|Connection timed out|Operation timed out|Could not resolve|Connection refused|'
                       r'No route to host|Network is unreachable|Host key verification failed|Connection closed by|'
                       r'Connection reset by|kex_exchange_identification|ssh: connect to host')
 
 
 def qrels(rels):
-    """rels 一般已过 SAFE（不加引号以便通配展开）；不合 SAFE 的（来自外部的数据集路径等）一律 shlex 引号。"""
+    """Format rels for shell commands: leave SAFE globs unquoted, shlex-quote anything else."""
     return ' '.join(r if SAFE.match(r) else shlex.quote(r) for r in rels)
 
 
 def _needs_tar_list(rels):
-    """2026-11-23：避免超长 rels 撞破 Linux MAX_ARG_STRLEN (128 KB) 触发 OSError(7, 'Argument list too long')。"""
+    """Use a temporary file list when rels would risk hitting Linux MAX_ARG_STRLEN (E2BIG)."""
     return len(rels) > 150 or sum(len(r) + 1 for r in rels) > 24000
 
 
 def _tar_c_parts(rels):
-    """返回 (setup_sh, tar_cmd, cleanup_sh, uses_list)。短列表保持原单行 tar 语义；长列表改用临时清单 + tar -T。"""
+    """Return (setup_sh, tar_cmd, cleanup_sh, uses_list); use a temp manifest with `tar -T` for large lists."""
     if not _needs_tar_list(rels):
         return '', f'tar --format=pax -chf - --exclude=__pycache__ --exclude=*.pyc -- {qrels(rels)}', '', False
     eof = '__XK_TAR_' + os.urandom(6).hex() + '__'
@@ -203,22 +210,20 @@ def _tar_c_parts(rels):
 
 
 def qpath(p):
-    """客户端上的路径：~/ 开头保留 $HOME 展开，其余 shlex 引号。"""
+    """Shell-quote a remote path while preserving ~/ expansion via $HOME."""
     p = str(p)
     return '"$HOME"/' + shlex.quote(p[2:]) if p.startswith('~/') else shlex.quote(p)
 
 
 def pid_head(tag, role):
-    """把本 shell 所在进程组号写进 /tmp/<tag>.<role>.pid，供超时后从 hub-host 整组杀掉。
-    只在 进程组 == 会话（sshd 为非 pty 会话 setsid 过）时才写——否则宁可不写、退回 pkill -f <tag>，绝不误杀 sshd。"""
+    """Record the shell's PGID to /tmp/<tag>.<role>.pid for timeout cleanup when PGID == SID (never kill sshd)."""
     return (f'PF=/tmp/{tag}.{role}.pid; PG=$(ps -o pgid= -p $$ 2>/dev/null | tr -d " "); '
             f'SI=$(ps -o sid= -p $$ 2>/dev/null | tr -d " "); '
             f'if [ -n "$PG" ] && [ "$PG" = "$SI" ]; then echo "$PG" > "$PF"; fi\n')
 
 
 def counter_cmd(tag, bps=0):
-    """客户端上的字节计数器（stdin→stdout），每 2 s 往 stderr 打 'XKP <累计字节>'，结束打 'XKP <n> END'；bps>0 时限速。
-    hub-host 读外层 ssh 的 stderr 判断有没有进度（不另开轮询连接）。末尾的 tag 参数让 pkill -f 能找到它。"""
+    """Inline stdin->stdout byte counter emitting 'XKP <bytes>' every 2s to stderr (with optional bps rate limit)."""
     code = ('import sys,time\n'
             'i,o,e=sys.stdin.buffer,sys.stdout.buffer,sys.stderr\n'
             'L=float(sys.argv[1]);n=0;t=0.0;t0=time.time()\n'
@@ -286,7 +291,7 @@ PS_TAIL = ('S=("${PIPESTATUS[@]}"); echo "XKD_PS ${S[*]}" >&2\n'
 
 
 def direct_kill_script(tag):
-    """在一台主机上清掉某次直连搬运的全部进程：按 pid 文件整组 TERM → 2s → KILL，再 pkill -f <tag> 兜底。"""
+    """Kill all processes for a direct transfer tag on a host (PGID TERM -> 2s -> KILL, then pkill -f fallback)."""
     pat = f'[{tag[0]}]{tag[1:]}'
     return (f'for f in /tmp/{tag}.*.pid; do [ -s "$f" ] || continue; p=$(cat "$f"); '
             f'case "$p" in ""|*[!0-9]*|0|1) continue;; esac; kill -TERM -- "-$p" 2>/dev/null; done\n'
@@ -297,15 +302,15 @@ def direct_kill_script(tag):
 
 
 def aside_script(base, rels, ts):
-    """DST 上已有同名路径（内容不同）：挪到 <rel>.pre-xk-<ts>，不删任何东西。"""
+    """Move existing differing destination paths aside to <rel>.pre-xk-<ts> without deleting anything."""
     q = ' '.join(shlex.quote(r) for r in rels)
     return (f'set -eu\nmkdir -p {shlex.quote(base)}\ncd {shlex.quote(base)}\n'
             f'for r in {q}; do if [ -e "$r" ] || [ -L "$r" ]; then mv "$r" "$r.pre-xk-{ts}"; echo "ASIDE $r"; fi; done\n')
 
 
 def remote_wrap_cmd(cmd: str, timeout: float, tag: str) -> str:
-    """所有发往远端 ssh 的命令一律包进远端 timeout -k 30 独立进程组，并写 /tmp/<tag>.pgid。
-    严格不读 stdin、不写 stdout（保护 bash -s 与 tar/zstd 二进制流），即使 hub/ssh 断连，远端 timeout 仍会按时整组收尾。"""
+    """Wrap remote SSH commands in a bounded timeout process group writing /tmp/<tag>.pgid.
+    Preserves stdin/stdout untouched for bash -s and binary tar/zstd streams."""
     t_sec = max(5, int(math.ceil(float(timeout or 600))) + 5)
     inner = (
         'PF="/tmp/$0.pgid"; '
@@ -323,7 +328,7 @@ def remote_wrap_cmd(cmd: str, timeout: float, tag: str) -> str:
 
 
 def remote_reap_script(tag: str) -> str:
-    """本地 ssh 超时或管道断流时，在远端仅对本人账号下该命令所属进程组与 <tag> 进程发 TERM→KILL，绝不触碰他人进程。"""
+    """Reap timed-out or stalled remote commands owned by our UID matching the tag/PGID."""
     pat = f'[{tag[0]}]{tag[1:]}'
     q_pf = shlex.quote(f'/tmp/{tag}.pgid')
     return (
@@ -345,15 +350,14 @@ def remote_reap_script(tag: str) -> str:
     )
 
 
-# ------------------------------------------------------------------ 执行器
+# ------------------------------------------------------------------ Runner
 class Runner:
-    """真实执行器：ssh BatchMode、不复用连接（hub-host 的 ssh 配置关了复用）。pipe() 在本机泵字节并限速。
-    11-20 红线（调度总指挥）：每个 ssh 子进程都用 start_new_session 放进独立进程组；中止时 killpg 整组
-    （SIGTERM → 3s → SIGKILL），绝不留下孤儿 ssh tar 流。链路限速由 link_bps_cap 保证（vol 走 uplink 0.4 MB/s）。"""
+    """Subprocess/SSH runner (BatchMode, no ControlMaster multiplexing) with rate-limited pipe().
+    Each child runs in its own session so aborts kill the whole process group (SIGTERM -> 3s -> SIGKILL)."""
     SSH = ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=20', '-o', 'ControlMaster=no', '-o', 'ControlPath=none',
            '-o', 'ServerAliveInterval=30']
 
-    stall_s = float(os.environ.get('XK_RELAY_STALL_S', '300'))   # 管道连续这么久没有字节流动就掐断（0=不检测）
+    stall_s = float(os.environ.get('XK_RELAY_STALL_S', '300'))   # Abort stalled pipes with no bytes for this long (0 disables)
     ssh_pace_s = float(os.environ.get('XK_SSH_PACE_S', '0.5'))
     _pace_lock = threading.Lock()
     _pace_last: dict[str, float] = {}
@@ -384,7 +388,7 @@ class Runner:
             os.killpg(pgid, signal.SIGTERM)
         except (ProcessLookupError, OSError):
             return
-        for _ in range(30):                       # 最多 3 秒等它退出
+        for _ in range(30):                       # Wait up to 3s for graceful exit
             if p.poll() is not None:
                 return
             time.sleep(0.1)
@@ -410,7 +414,7 @@ class Runner:
                     pass
 
     def _reap_remote(self, alias, tag):
-        """本地超时/stall 后尽力 ssh 到远端按进程组收尾（严格本人 uid + 本次 tag，不阻塞超 15s）。"""
+        """Best-effort remote process-group cleanup after local timeout/stall (scoped to current UID and tag, <=15s)."""
         if not alias or not tag:
             return
         from .remote_exec import bounded_command
@@ -455,7 +459,7 @@ class Runner:
                 return -9, '', f'timeout after {timeout}s'
 
     def pipe(self, src_argv, dst_argv, bps, timeout, src_input=None, dst_input_prefix=None, env=None):
-        """src stdout → (限速) → dst stdin。返回 (rc, 传输字节, 秒, 错误)。中止时整组杀掉两个 ssh 并收尾远端进程组，不留孤儿。"""
+        """Stream src stdout -> dst stdin with optional bps cap; kills both process groups and reaps remotes on abort."""
         t0, n = time.time(), 0
         w_src, s_alias, s_tag = self._prepare_ssh(src_argv, timeout)
         w_dst, d_alias, d_tag = self._prepare_ssh(dst_argv, timeout)
@@ -469,7 +473,7 @@ class Runner:
         err = ''
         prog, stalled, fin = [time.time()], [], threading.Event()
 
-        def watchdog():                  # 11-20 vision 报：ssh/飞连挂住时阻塞读永不返回，单件占槽 20+ 分钟、全池回 home 停摆
+        def watchdog():                  # Abort hung SSH pipes that stop making byte progress
             while not fin.wait(min(10.0, max(0.2, self.stall_s / 3 if self.stall_s else 10.0))):
                 if self.stall_s and time.time() - prog[0] > self.stall_s:
                     stalled.append(time.time() - prog[0])
@@ -489,7 +493,7 @@ class Runner:
                 dst.stdin.write(b)
                 n += len(b)
                 prog[0] = time.time()
-                if bps and bps > 0:              # 令牌桶：累计字节不超过 bps × 已用时间
+                if bps and bps > 0:              # Token bucket: keep cumulative bytes <= bps * elapsed
                     lag = n / bps - (time.time() - t0)
                     if lag > 0:
                         time.sleep(min(lag, 5.0))
@@ -503,7 +507,7 @@ class Runner:
                 pass
         need_remote_reap = bool(stalled) or ('timeout' in (err or ''))
         if stalled:
-            err = f'stall: {stalled[0]:.0f}s 无进度（已传 {n} B），掐断重排'
+            err = f'stall: no progress for {stalled[0]:.0f}s ({n} B transferred); aborted for retry'
         if err:
             self._killpg(src); self._killpg(dst)
             try:
@@ -512,8 +516,7 @@ class Runner:
                 pass
         else:
             try:
-                # 11-20 12:1x：源端发完后 vol 那端 ssh（zstd|tar）不退出，原来最多等到 6 h 总超时，两槽挂 40+ 分钟；
-                # 数据已全部送出，远端收尾不该超过 stall_s
+                # Source finished; destination unpack/flush should not hang beyond stall_s
                 rd = dst.wait(timeout=max(60, min(timeout - (time.time() - t0), self.stall_s or float('inf'))))
                 rs = src.wait(timeout=60)
             except subprocess.TimeoutExpired:
@@ -534,9 +537,8 @@ class Runner:
         return (0 if not err else 1), n, time.time() - t0, err
 
     def direct(self, argv, timeout, input=None):
-        """直连/共享盘搬运：字节不经本机。跑 argv（ssh 客户端主机 'bash -c 脚本' 或 'bash -s' + input），读它 stderr 里计数器打的
-        'XKP <n>' 判断进度：连续 stall_s 秒字节数不增长（XK_RELAY_STALL_S，0=不检测）或总超时就整组杀掉本地 ssh；
-        远端进程由调用方按 tag 清理，且本层额外包远端 timeout + _reap_remote 兜底。返回 dict(rc, bytes, secs, err, stalled, timeout, ps)。"""
+        """Run a bypass transfer on a client host, monitoring 'XKP <n>' progress on stderr.
+        Aborts and reaps on stall_s without progress or total timeout. Returns dict(rc, bytes, secs, err, stalled, timeout, ps)."""
         t0 = time.time()
         w_argv, alias, rtag = self._prepare_ssh(argv, timeout)
         try:
@@ -574,7 +576,7 @@ class Runner:
                     del tail[:-40]
         th = threading.Thread(target=reader, daemon=True)
         th.start()
-        threading.Thread(target=lambda: p.stdout.read(), daemon=True).start()   # stdout 通常为空；排空以免阻塞
+        threading.Thread(target=lambda: p.stdout.read(), daemon=True).start()   # Drain stdout to prevent blocking
         stalled, tmo = 0.0, False
         step = min(1.0, max(0.05, (self.stall_s or 10.0) / 10))
         while p.poll() is None:
@@ -583,7 +585,7 @@ class Runner:
             if now - t0 > timeout:
                 tmo = True
                 break
-            if st['end'] is not None:                # 数据已送完：远端收尾与管道版一致，最多再等 max(60, stall_s)
+            if st['end'] is not None:                # Payload finished; cap remote finalization wait to max(60, stall_s)
                 if now - st['end'] > max(60.0, self.stall_s or 0.0):
                     stalled = now - st['t']
                     break
@@ -606,7 +608,7 @@ class Runner:
                 pass
         err = '\n'.join(tail)[-800:]
         if stalled:
-            err = f'stall: {stalled:.0f}s 无进度（已传 {st["n"]} B），掐断重排 | {err[-300:]}'
+            err = f'stall: no progress for {stalled:.0f}s ({st["n"]} B transferred); aborted | {err[-300:]}'
         elif tmo:
             err = f'timeout after {timeout}s | {err[-300:]}'
         rc = p.returncode if p.returncode is not None else -9
@@ -614,7 +616,7 @@ class Runner:
                     stalled=stalled, timeout=tmo, ps=st['ps'])
 
 
-# ------------------------------------------------------------------ 中转站
+# ------------------------------------------------------------------ Relay coordinator
 
 SMALL_BYTES = 64 * 2**20
 URGENT_PURPOSES = ('stage', 'manual')
@@ -633,34 +635,34 @@ def job_order(job):
 
 
 class Relay:
-    direct, shared = {}, {}                                  # 类级空默认：测试用 __new__ 造的半成品 Relay 也能 pump
-    eph, via_drive, drive_hub, local_pools = {}, frozenset(), False, frozenset({'pool:hub'})   # 11-21 经 Drive：同上，类级空默认
+    direct, shared = {}, {}                                  # Class defaults so partially constructed test instances can still pump()
+    eph, via_drive, drive_hub, local_pools = {}, frozenset(), False, frozenset({'pool:hub'})
 
     def __init__(self, cfg, runner=None, deliver=None, xk_dir=None, clock=time.time):
         rc = dict(cfg.get('relay') or {})
         self.cfg, self.rc, self.clock = cfg, rc, clock
-        self.enabled = bool(cfg.get('relay')) and bool(rc.get('enabled', True))     # hub.json 没有 relay 段 = 关（旧的目标机 stage 指令）
-        self.inline = bool(rc.get('inline', False))          # 测试：pump() 同步执行
+        self.enabled = bool(cfg.get('relay')) and bool(rc.get('enabled', True))     # Disabled if hub.json has no relay section
+        self.inline = bool(rc.get('inline', False))          # Synchronous execution in pump() for tests
         self.hub_host = rc.get('hub_host')
         self._link_stats_cache = (float('-inf'), {})
         self.block_reason = ''
-        # 11-20 红线（调度总指挥）：中转的字节流 ssh SRC | ssh DST 必须落在 hub 主机（hub-host）本机；
-        # 若 relay 被放到别的机器（比如笔记本）跑，字节就会穿越调用方。hub_host 对不上就整段禁用（fail closed）。
+        # Fail closed if relay is initialized on a host other than configured hub_host,
+        # preventing relay traffic from hairpinning through an unintended caller host.
         if self.hub_host and not self.inline and socket.gethostname() != self.hub_host:
             self.enabled = False
-            self.block_reason = f'relay must run on hub host {self.hub_host}; this host is {socket.gethostname()}（字节会穿越调用方，已禁用）'
+            self.block_reason = f'relay must run on hub host {self.hub_host}; this host is {socket.gethostname()} (disabled)'
         self.runner = runner or Runner()
         self.deliver = deliver or (lambda job: None)
         self.xk_dir = xk_dir or os.path.dirname(os.path.abspath(__file__))
         self.max_link = int(rc.get('max_per_link', 2))
-        self.max_total = int(rc.get('max_total', 2))         # 11-20：并发上限默认 2（调度总指挥）
-        self.express_max = int(rc.get('express_max', 2))     # 11-20：满槽后另给 measure/小件的额外并发（仍受 link_max）
-        self.link_max = dict(rc.get('link_max', {}))         # "pool:vol" 或 "src->dst" -> 并发上限（vol sshd 有 PerSourcePenalties）
-        self.link_bps = dict(rc.get('link_bps', {}))         # 同上 -> 字节/秒上限（vol 走 uplink，0.15–0.4 MB/s）
+        self.max_total = int(rc.get('max_total', 2))
+        self.express_max = int(rc.get('express_max', 2))     # Extra slots for measure/small transfers when full
+        self.link_max = dict(rc.get('link_max', {}))         # "pool:X" or "src->dst" -> concurrency cap
+        self.link_bps = dict(rc.get('link_bps', {}))         # "pool:X" or "src->dst" -> bytes/s cap
         self.default_bps = float(rc.get('default_bps', 4e6))
         self.max_dataset_bytes = float(rc.get('max_dataset_bytes', 5e9))
         self.max_static_bytes = float(rc.get('max_static_bytes', 2e9))
-        self.env_bytes = float(rc.get('env_bytes', 3e9))     # 求解器估“建环境”耗时用的名义大小
+        self.env_bytes = float(rc.get('env_bytes', 3e9))     # Nominal size used by solver to estimate env build time
         self.timeout_s = float(rc.get('timeout_s', 6 * 3600))
         self.env_timeout_s = float(rc.get('env_timeout_s', 3 * 3600))
         self.envs_src = os.path.expanduser(rc.get('envs_src') or os.path.join(os.path.dirname(self.xk_dir), 'envs'))
@@ -668,16 +670,14 @@ class Relay:
                           rclone=rc.get('rclone', 'rclone'),
                           conf=os.path.expanduser(rc.get('rclone_conf', '~/.config/rclone/rclone.conf')),
                           proxy=rc.get('drive_proxy', 'http://127.0.0.1:18443'),
-                          dst=dict(rc.get('rclone_on', {})))  # pool -> {"rclone": 路径, "conf": token 路径}（gpu-node-b 有自己的 token）
-        # 11-21 用户：“只 Drive 中转”。vol 进站只能走飞连（单连接 ~0.1 MB/s），但 vol 经公司代理下 Drive 17 MB/s、
-        # hub-host 传 Drive 5–8 MB/s → 进 vol 的拷贝改为 源 → hub-host 流式 rcat 到 Drive 临时目录 → vol rclone cat 解包 → 删临时件。
-        # vol 是多人共用的 root：不放长期 token，只推 ≤1 h、无 refresh_token 的临时访问令牌（_eph_push）。
-        # pool -> {"rclone": vol 上的 rclone, "conf": 临时令牌落点, "env": {代理}, "tmp": Drive 临时目录}
+                          dst=dict(rc.get('rclone_on', {})))  # pool -> {"rclone": bin, "conf": config_path}
+        # Ephemeral Drive configs for hosts that should not store long-lived refresh tokens:
+        # pool -> {"rclone": bin, "conf": temp_conf_path, "env": {...}, "tmp": drive_tmp_dir}
         self.eph = dict(rc.get('drive_ephemeral', {}))
         self.via_drive = set(rc.get('via_drive', list(self.eph)))
         self._eph_until = {}
-        # 11-21 用户同意：Drive 作通用中转站——两端主机都能跑 rclone（本机 / 常驻 token / 临时令牌）且没有直连或共享盘旁路时，
-        # 源端直接 rcat 上 Drive、目的端直接 cat 下来，字节不经 hub-host。gpu-cluster/h200 经用户本人的 127.0.0.1:17890 代理连 Google。
+        # Drive hub mode: when both ends can run rclone and no direct/shared bypass exists,
+        # upload directly from source to Drive and download directly on destination.
         from . import cluster as _cl
         self.drive_hub = bool(rc.get('drive_hub', False))
         self.local_pools = set(rc.get('local_pools') or _cl.local_pools())
@@ -694,30 +694,27 @@ class Relay:
         self.lock = threading.Lock()
         self.pending, self.running = {}, {}                  # key -> job
         self.degrade_s = float(rc.get('direct_degrade_s', 1800))
-        self.direct_default_bps = float(rc.get('direct_default_bps', 50e6))   # 直连/共享盘没配 bps 时求解器用的名义速率
+        self.direct_default_bps = float(rc.get('direct_default_bps', 50e6))   # Nominal solver rate for unthrottled bypass routes
         self.direct, self.direct_pairs, self.shared, self.route_errors = {}, {}, {}, []
-        self.direct_bad = {}                                 # 路由 key -> (降级到期时刻, 原因)
+        self.direct_bad = {}                                 # route key -> (degraded_until_ts, reason)
         self._proxy_cache = {}                               # proxy_url -> (ts, usable)
         self.drive_gate = None                               # () -> (allowed, max_slots, ext_used)
         self.on_drive_rate_limit = None                      # (src, err, now) -> None
         self._load_routes(rc)
 
-    # -------------------------------------------------------------- 直连 / 共享盘路由（11-20）
-    # hub.json relay 段（均可选）：
-    #   "direct": {                                    # 主机间直连：字节在两台主机之间走，不经 hub-host
-    #     "pool:A->pool:B":  {"client": "src"|"dst"|"pool:X", "target": "-p 17014 root@host", "key": "~/.ssh/xk_direct",
-    #                         "bps": 0, "max": 2, "opts": ["StrictHostKeyChecking=accept-new", …]},
-    #     "pool:A<->pool:B": {"client": "pool:A", …}  # 同一条物理链路两个方向都用；client 必须写池名
+    # -------------------------------------------------------------- Direct / shared-FS bypass routes
+    # Optional keys in hub.json `relay`:
+    #   "direct": {
+    #     "pool:A->pool:B":  {"client": "src"|"dst"|"pool:X", "target": "-p 2200 user@host",
+    #                         "key": "~/.ssh/xk_direct", "bps": 0, "max": 2, "opts": [...]},
+    #     "pool:A<->pool:B": {"client": "pool:A", ...}
     #   }
-    #   client 是开 ssh 的一侧：client==dst → pull（dst 上 ssh target 'tar c' | 解包）；client==src → push（src 打包 | ssh target 解包）。
-    #   target = client 上 ssh 到另一侧用的参数（shlex 切分后逐个引号）；key = client 上的私钥路径；bps 不写/0 = 不限速
-    #   （求解器按 direct_default_bps 估）；max = 该路由并发（默认 2，两个方向合计），不占 max_total / link_max。
-    #   "shared_fs": [{"pools": ["pool:gpu-cluster", "pool:gpu-node-c"], "prefix": "/storage/data/hkust_data/", "run_on": "pool:gpu-node-c",
-    #                  "max": 2}]
-    #   同组两池、且源/目的 base 都在 prefix 下：在 run_on 主机上本地 tar | tar，不走网络、不经 hub-host。
-    #   两种路由都沿用 sha 核对 / add-only / 挪开旧件 / 重封；无进度 stall_s 秒（XK_RELAY_STALL_S）掐断并清远端进程组；
-    #   连接/认证失败（ssh 255、Permission denied、Connection timed out、Could not resolve…）立即改走 hub-host 中转，
-    #   该路由降级 direct_degrade_s（默认 1800 s），状态见 direct_status()；sha 不一致按原失败语义，不回退。
+    #   `client` initiates SSH (client==dst pulls; client==src pushes); `max` is separate from max_total/link_max.
+    #   "shared_fs": [{"pools": ["pool:gpu-cluster", "pool:gpu-node-c"], "prefix": "/storage/shared/",
+    #                  "run_on": "pool:gpu-node-c", "max": 2}]
+    #   Shared-FS pools under the same prefix copy locally via tar | tar on `run_on`.
+    #   Connection/auth errors degrade the route for `direct_degrade_s` and fall back to hub relay;
+    #   SHA mismatches fail normally without fallback.
     def _load_routes(self, rc):
         for k, v in (rc.get('direct') or {}).items():
             if k.startswith('_') or not isinstance(v, dict):
@@ -729,7 +726,7 @@ class Relay:
             cp = {'src': a, 'dst': b}.get(c) if not both else None
             cp = cp or (c if c in (a, b) else None)
             if not (a and b and a != b and cp and v.get('target') and v.get('key')):
-                self.route_errors.append(f'direct {k}: 需要 A->B 或 A<->B、client（src/dst/两端之一的池名）、target、key')
+                self.route_errors.append(f'direct {k}: requires A->B or A<->B, client (src/dst/endpoint pool), target, and key')
                 continue
             self.direct[k] = dict(v, client_pool=cp, max=int(v.get('max', 2)), bps=float(v.get('bps') or 0))
             for pair in ([(a, b), (b, a)] if both else [(a, b)]):
@@ -737,7 +734,7 @@ class Relay:
         for i, g in enumerate(rc.get('shared_fs') or []):
             pools, pre, on = list(g.get('pools') or []), str(g.get('prefix') or ''), g.get('run_on')
             if len(pools) < 2 or not pre.startswith('/') or on not in pools:
-                self.route_errors.append(f'shared_fs[{i}]: 需要 ≥2 个 pools、绝对 prefix、run_on ∈ pools')
+                self.route_errors.append(f'shared_fs[{i}]: requires >=2 pools, absolute prefix, and run_on in pools')
                 continue
             self.shared['shared:' + '+'.join(pools)] = dict(g, pools=pools, prefix=pre.rstrip('/') + '/', run_on=on,
                                                             max=int(g.get('max', 2)), bps=float(g.get('bps') or 0))
@@ -759,8 +756,8 @@ class Relay:
                 job.get('dst_base') or self.base(job['dst'], job.get('root', 'work')))
 
     def route_for(self, src, dst, sb=None, db=None, active=True):
-        """src->dst 的旁路：('shared'|'direct', key, cfg) 或 None（走 hub-host 中转）。sb/db 不给时按 work 目录判断共享盘。
-        active=True 时跳过降级中的路由；两端都要 relay 可达（hub-host 要能 ssh 到客户端/运行端做控制与核对）。"""
+        """Return bypass route ('shared'|'direct', key, cfg) for src->dst, or None to relay via hub.
+        When active=True, skips degraded routes. Both endpoints must be reachable from the hub for control/verification."""
         if not (self.direct or self.shared) or src == dst or not (self.reachable(src) and self.reachable(dst)):
             return None
         sb = sb if sb is not None else self.base(src, 'work')
@@ -797,7 +794,7 @@ class Relay:
                                        fallback_pools=dict(zip(aliases, (src, dst))))
 
     def direct_status(self):
-        """面板/巡检：每条旁路的配置、在跑数、降级状态与实测速率。"""
+        """Return bypass route config, active count, degradation state, and observed bandwidth for diagnostics."""
         now, out = self.clock(), {}
         with self.lock:
             run = [j.get('_route') for j in self.running.values() if j.get('_route')]
@@ -815,10 +812,9 @@ class Relay:
             out['_errors'] = list(self.route_errors)
         return out
 
-    # -------------------------------------------------------------- 池 → 主机目录
+    # -------------------------------------------------------------- Pool -> host directories
     def load_pools(self, cfg, rc):
-        """池 -> {ssh 别名（'' = 本机）, work, data}。来源：hub.json pools[ssh] + deploy/agent_configs/*.json（work、env.XP_DATA），
-        relay.pool_dirs 覆盖。"""
+        """Build pool -> {ssh, work, data} from hub.json pools, agent_configs/*.json, and relay.pool_dirs overrides."""
         pools = {}
         acdir = os.path.expanduser(rc.get('agent_configs') or os.path.join(self.xk_dir, 'deploy', 'agent_configs'))
         try:
@@ -840,7 +836,7 @@ class Relay:
             d = pools.setdefault(pool, {})
             d.setdefault('work', ac.get('work'))
             d.setdefault('data', (ac.get('env') or {}).get('XP_DATA'))
-            for sp in ac.get('shared_pools') or []:          # 共享池（gpu-node-c）：数据目录同 XP_DATA
+            for sp in ac.get('shared_pools') or []:          # Shared pools inherit XP_DATA from the hosting agent config
                 pools.setdefault(sp, {}).setdefault('data', (ac.get('env') or {}).get('XP_DATA'))
         for pool, v in (cfg.get('pools') or {}).items():
             pools.setdefault(pool, {})['ssh'] = v.get('ssh', '')
@@ -848,7 +844,7 @@ class Relay:
             pools.setdefault(pool, {}).update(v)
         for pool, d in pools.items():
             if 'ssh' not in d:
-                d['ssh'] = '' if pool in local else None      # None = 不可达
+                d['ssh'] = '' if pool in local else None      # None means unreachable
         return pools
 
     def reachable(self, pool):
@@ -859,7 +855,7 @@ class Relay:
         d = self.pools.get(pool) or {}
         return d.get('work') if root == 'work' else d.get('data')
 
-    # -------------------------------------------------------------- 链路限额与带宽表
+    # -------------------------------------------------------------- Link limits and bandwidth table
     def _lim(self, table, src, dst, default):
         for k in (f'{src}->{dst}', dst, src):
             if k in table:
@@ -867,19 +863,19 @@ class Relay:
         return default
 
     def hub_bps_cap(self, src, dst):
-        """经 hub-host 中转时的链路限速。"""
+        """Return bandwidth cap (bytes/s) when relaying through the hub host."""
         return float(self._lim(self.link_bps, src, dst, self.default_bps))
 
     def link_bps_cap(self, src, dst):
-        """src->dst 当前生效路由的速率上限：旁路用它自己的 bps（没配 = direct_default_bps，偏高），否则中转限速。"""
+        """Return effective bandwidth cap for src->dst (bypass route cap if active, else hub relay cap)."""
         r = self.route_for(src, dst) if src != 'pool:drive' else None
         if r:
             return float(r[2]['bps'] or self.direct_default_bps)
         return self.hub_bps_cap(src, dst)
 
     def bw_table(self):
-        """求解器用的 "src->dst" -> 字节/秒：实测（EWMA）优先，否则按限速上限。src->dst 走旁路（未降级）时用旁路实测；
-        另给每条配置的旁路一项 "src->dst@direct" / "@shared"（求解器按精确键查，不受影响；面板/ETA 据此看真实速率）。"""
+        """Build "src->dst" -> bytes/s table for the solver (observed EWMA preferred over configured caps).
+        Also publishes "src->dst@direct" / "@shared" entries for diagnostics and ETA display."""
         out = {}
         pools = [p for p in self.pools if self.reachable(p)]
         for s in pools + ['pool:drive']:
@@ -897,7 +893,7 @@ class Relay:
         return out
 
     def observe_bw(self, src, dst, nbytes, secs, route=None):
-        """route='direct'|'shared'：旁路实测记在 "src->dst@<route>"，与经 hub-host 的中转实测分开。"""
+        """Record observed transfer bandwidth via EWMA, keeping @direct/@shared bypass stats separate from hub relay."""
         if nbytes <= 0 or secs <= 0:
             return
         k, v = f'{src}->{dst}' + (f'@{route}' if route in ('direct', 'shared') else ''), nbytes / secs
@@ -911,12 +907,12 @@ class Relay:
             except OSError:
                 pass
 
-    # -------------------------------------------------------------- 队列
+    # -------------------------------------------------------------- Queue
     def busy(self, key):
         return key in self.pending or key in self.running
 
     def submit(self, job):
-        """job: dict(kind=measure|copy|env|drive, key=…)。同 key 已在排队/在跑就忽略。measure 同池合批。"""
+        """Enqueue a relay job (deduplicated by key; measure jobs batch per pool)."""
         if not self.enabled:
             return False
         with self.lock:
@@ -927,13 +923,13 @@ class Relay:
                     b = self.pending[key] = dict(kind='measure', key=key, pool=job['pool'], items={}, t_submit=self.clock())
                 run = (self.running.get(key) or {}).get('items') or {}
                 for it in job['items']:
-                    if it['aid'] not in run:              # 正在测的不重复排
+                    if it['aid'] not in run:              # Skip items already being measured
                         b['items'][it['aid']] = it
                 return True
             if job['key'] in self.pending or job['key'] in self.running:
                 cur = self.pending.get(job['key'])
                 if cur is not None and job.get('purpose') in URGENT_PURPOSES and cur.get('purpose') not in URGENT_PURPOSES:
-                    cur['purpose'] = job['purpose']   # 11-21：已在排队的 sync 被待放作业需要 → 升为急用，保留原提交时间
+                    cur['purpose'] = job['purpose']   # Promote queued sync to urgent when needed by a pending task
                 return False
             job['t_submit'] = self.clock()
             self.pending[job['key']] = job
@@ -1019,7 +1015,7 @@ class Relay:
         return gs
 
     def drive_cfg(self, pool):
-        """该池主机上怎么跑 rclone：本机（hub-host）→ {'local': True}；常驻 token（rclone_on）；临时令牌（drive_ephemeral）；不能 → None。"""
+        """Return rclone config for `pool`: {'local': True} on local_pools, rclone_on, drive_ephemeral, or None."""
         if pool in self.local_pools:
             return dict(local=True)
         if not self._remote_drive_healthy(pool):
@@ -1031,12 +1027,12 @@ class Relay:
         return dict(e, ephemeral=True) if e else None
 
     def hub_drive_job(self, job):
-        """Drive 中转站：两端都能连 Drive 的 copy（旁路优先，pump 里已先判过）。"""
+        """Return True when a copy job can transfer directly via Drive between two rclone-capable pools."""
         return (self.drive_hub and not job.get('no_drive') and job.get('kind') == 'copy' and job.get('src') != job.get('dst')
                 and self.drive_cfg(job.get('src')) is not None and self.drive_cfg(job.get('dst')) is not None)
 
     def dst_pulls(self, job):
-        """Drive 源的件且 DST 能自己跑 rclone（常驻 token 或临时令牌）。"""
+        """Return True when a Drive source job can be pulled directly by a healthy rclone-capable destination."""
         dst = job.get('dst')
         return job.get('kind') == 'drive' and self._remote_drive_healthy(dst) and (dst in self.drive.get('dst', {}) or dst in self.eph)
 
@@ -1044,8 +1040,7 @@ class Relay:
         return job.get('kind') == 'drive_push' and self.drive_cfg(job.get('src')) is not None
 
     def cap_link(self, job):
-        """并发限额按哪条链路算。11-21：经 Drive 进站的件（dst 配了 drive_ephemeral，或源就是 pool:drive）字节不走飞连，
-        不占 dst（vol）的飞连名额，只按 源→Drive 那段算；否则同 link_of。"""
+        """Return the (src, dst) pair used for concurrency accounting (Drive-relayed transfers count against src->pool:drive)."""
         src, dst = self.link_of(job)
         if dst in self.eph and (src == 'pool:drive' or (
                 dst in self.via_drive and job.get('kind') == 'copy' and not job.get('no_drive'))):
@@ -1056,7 +1051,7 @@ class Relay:
         return (job.get('src') or job.get('pool') or 'hub-host', job.get('dst') or job.get('pool'))
 
     def pump(self):
-        """按并发上限启动排队的作业；inline 模式同步执行。返回启动数。"""
+        """Start queued jobs within concurrency limits (synchronously in inline mode); return number started."""
         started = []
         gate_cap = int((getattr(self, 'rc', None) or {}).get('ssh_gate_max', 3))
         with self.lock:
@@ -1067,7 +1062,7 @@ class Relay:
                     jgates = self._job_gates(job)
                     if any(sum(1 for rj in self.running.values() if g in self._job_gates(rj)) >= gate_cap for g in jgates):
                         continue
-                # 11-20 旁路（直连/共享盘）：字节不经 hub-host，不占 max_total / link_max / 快车道，只受本路由并发（默认 2）
+                # Bypass routes (direct / shared_fs) do not traverse the hub and use their own per-route concurrency cap
                 r = self.job_route(job)
                 if r:
                     if sum(1 for j in self.running.values() if j.get('_route') == r[1]) >= r[2]['max']:
@@ -1078,8 +1073,7 @@ class Relay:
                     continue
                 job.pop('_route', None); job.pop('_route_kind', None)
                 if self.dst_pulls(job):
-                    # 11-21：DST 自己从 Drive 拉（rclone_on / drive_ephemeral）：字节不经 hub-host，不占 max_total / 快车道 / 链路名额，
-                    # 只限每个 DST 同时 drive_pull_max 个（默认 2）。exp-batch Drive→vol 曾被 4 个慢 gpu-cluster→vol sync 占满总名额挡住
+                    # Direct Drive pulls bypass the hub and only count against per-destination drive_pull_max
                     if sum(1 for j in self.running.values() if j.get('_route') == 'drive-pull:' + job['dst']) >= int(self.rc.get('drive_pull_max', 2)):
                         continue
                     job['_route'], job['_route_kind'], job['_express'] = 'drive-pull:' + job['dst'], 'drive-pull', False
@@ -1118,7 +1112,7 @@ class Relay:
                     started.append(key)
                     continue
                 hub = [j for j in self.running.values() if not j.get('_route')]
-                express = job_order(job)[1] == 0          # measure 或 <64 MiB 小件：满槽时走快车道，不被大件/挂住的件堵死
+                express = job_order(job)[1] == 0          # Express lane for measure / <64 MiB items when hub slots are full
                 n_exp = sum(1 for j in hub if j.get('_express'))
                 if len(hub) >= self.max_total and not (express and n_exp < self.express_max):
                     continue
@@ -1145,10 +1139,10 @@ class Relay:
         job['t_start'] = self.clock()
         try:
             res = getattr(self, 'do_' + job['kind'])(job)
-        except Exception as e:  # noqa: BLE001 — 一次搬运出错只影响这一项
+        except Exception as e:  # noqa: BLE001 -- isolate per-job relay failures
             res = dict(ok=False, err=f'{type(e).__name__}: {e}'[:300])
         if res.get('fallback'):
-            # 旁路连接/认证失败：同一作业立即改走 hub-host 中转（重新排队，按中转并发上限起跑；路由已降级）
+            # Bypass connection/auth failure: re-queue via hub relay (route is already degraded)
             job['_no_direct'], job['direct_fallback'] = True, res.get('err', '')[:300]
             job.pop('_route', None); job.pop('_route_kind', None)
             with self.lock:
@@ -1161,9 +1155,9 @@ class Relay:
             self.running.pop(job['key'], None)
         self.deliver(job)
 
-    # -------------------------------------------------------------- 测量（sha256 清单 + 字节数）
+    # -------------------------------------------------------------- Measurement (SHA-256 manifest + byte size)
     def measure(self, pool, items, timeout=900):
-        """items: [(key, root, rels[, allow_partial])] → {key: {rc, sha, bytes, files, rels}}；ssh 一次测完。"""
+        """Measure items [(key, root, rels[, ...])] on `pool` in one SSH call; returns {key: {rc, sha, bytes, files, rels}}."""
         alias = (self.pools.get(pool) or {}).get('ssh')
         script = manifest_script([
             (r[0], self.base(pool, r[1]) or '/nonexistent', r[2],
@@ -1191,7 +1185,7 @@ class Relay:
             out[it['aid']] = dict(r, ok=r['rc'] == 0, **extra)
         return dict(ok=True, items=out)
 
-    # -------------------------------------------------------------- 搬运 work / work-static / 小数据集
+    # -------------------------------------------------------------- Copy work / work-static / small datasets
     def codec_of(self, pool):
         if pool not in self.codec:
             alias = (self.pools.get(pool) or {}).get('ssh')
@@ -1213,8 +1207,8 @@ class Relay:
         return cache[pool]
 
     def do_copy(self, job):
-        """job: src, dst, root, rels, sha, (src_base, dst_base 可选：数据集)。先核 DST，已一致就跳过；否则挪开旧的再传，传完核 sha。
-        add_only（回 home 用）：绝不覆盖 DST 上已存在的文件——tar 解包用 --skip-old-files，只补缺失的，旧文件原样保留。"""
+        """Copy rels from src to dst: skip if destination SHA already matches, move old paths aside unless add_only, then verify SHA.
+        With add_only=True, extraction uses --skip-old-files so existing files on dst are never overwritten."""
         src, dst, rels = job['src'], job['dst'], job['rels']
         add_only = bool(job.get('add_only'))
         sb = job.get('src_base') or self.base(src, job['root'])
@@ -1235,7 +1229,7 @@ class Relay:
         if exp and pre.get('rc') == 0 and pre.get('sha') == exp:
             return dict(ok=True, sha=exp, skipped=True, bytes=0, secs=0.0, base=db)
         if rkind == 'shared' and os.path.normpath(sb) == os.path.normpath(db):
-            # 共享盘上两池同一目录（如 XP_DATA 都在 NAS 同一路径）：本来就是同一份文件，绝不挪开（会挪走源）、也不拷
+            # Same directory on shared_fs: source and destination are identical; never move aside or copy
             if pre.get('rc') != 0:
                 return dict(ok=False, err=f'shared-fs same dir, paths missing: {pre.get("rels")}', route=rkind)
             if exp and pre.get('sha') != exp and job.get('root') != 'work':
@@ -1262,11 +1256,11 @@ class Relay:
                     dec = f"{dec} | {delta_tar_cmd('dec', pyd)}"
                     cz = cz + '+tdelta'
         tar_setup, tar_c, tar_clean, uses_tar_list = _tar_c_parts(rels)
-        # 11-20 12:2x：--keep-old-files 遇到已有文件退出 2，上次被掐的半截搬运让该件此后每次重试都失败（Cannot open: File exists）；
-        # --skip-old-files 同样绝不覆盖，只是静默跳过已有文件，内容是否一致由传完后的 sha 核对把关
+        # Use --skip-old-files instead of --keep-old-files so partial retries skip existing files without exiting 2;
+        # post-transfer SHA verification catches any content discrepancy.
         keep = ' $K' if add_only else ''
         probe = ('K=$(tar --skip-old-files -cf /dev/null /dev/null 2>/dev/null && echo --skip-old-files || echo -k); '
-                 if add_only else '')                     # GNU tar 用 --skip-old-files；bsdtar（本机测试）的 -k 同义
+                 if add_only else '')                     # GNU tar uses --skip-old-files; bsdtar uses -k
         resumed = None
         if rkind != 'shared' and exp and 2**20 <= int(job.get('bytes') or 0) <= int(self.rc.get('resume_max_bytes', 512 * 2**20)):
             resumed = self._resumable_copy(job, route, via_drive, sa, da, sb, db, tar_setup, tar_c, tar_clean, enc, dec, probe, keep, cz)
@@ -1282,7 +1276,7 @@ class Relay:
                                                 tar_setup=tar_setup, tar_clean=tar_clean)
             if fb:
                 self.degrade(route[1], err)
-                return dict(ok=False, fallback=True, err=f'{rkind} {src}->{dst} 连接失败，改走 hub-host 中转: {err}'[:400])
+                return dict(ok=False, fallback=True, err=f'{rkind} {src}->{dst} connection failed, falling back to hub relay: {err}'[:400])
             if rc:
                 return dict(ok=False, err=f'transfer {src}->{dst} ({rkind}): {err}', bytes=n, secs=secs, route=rkind)
         elif via_drive:
@@ -1441,7 +1435,7 @@ class Relay:
             self.runner.run(self.runner.argv('', f'{local} purge {q(remote)}'), timeout=120, env=env)
         return rc, n, time.monotonic() - start, err
 
-    # -------------------------------------------------------------- 11-21 经 Drive 进站（vol）
+    # -------------------------------------------------------------- Drive relay helpers
     @staticmethod
     def _proxy_alive(url):
         if not url:
@@ -1498,7 +1492,7 @@ class Relay:
         return env
 
     def _drive_token(self):
-        """hub-host 上 Drive token（自动续期的那份）里取当前访问令牌与公开 client_id；剩余 <40 分钟先让 rclone 续一次。"""
+        """Read the current Drive access token and public client_id from hub rclone config, refreshing if <40m remain."""
         import configparser
         from datetime import datetime
         def read():
@@ -1522,10 +1516,10 @@ class Relay:
         return t, exp, cid
 
     def _eph_push(self, dst):
-        """给 dst 推一份只含访问令牌（保留公开 client_id，无 client_secret/refresh_token、≤1 h 过期）的 rclone 配置。"""
+        """Push a short-lived access-token-only rclone config (no refresh_token/client_secret) to dst."""
         cfg = self.drive_cfg(dst) or {}
         if not cfg.get('ephemeral'):
-            return True                                   # 本机 / 常驻 token：不用推
+            return True                                   # Local or permanent rclone config needs no ephemeral token push
         if self._eph_until.get(dst, 0) - self.clock() > 1800:
             return True
         try:
@@ -1549,8 +1543,8 @@ class Relay:
         return True
 
     def _copy_via_drive(self, src, dst, sa, da, sb, db, tar_c, enc, dec, probe, keep, cz, tar_setup='', tar_clean=''):
-        """经 Drive 中转：上传——源端能连 Drive 且开了 drive_hub 就在源端直接 rcat，否则经 hub-host 流式 rcat；
-        下载——目的端 rclone cat 解包（本机就本地跑）。无论成败都删临时件。返回 (rc, 字节, 秒, 错误)。"""
+        """Transfer via temporary Drive object: upload directly from source (if drive_hub) or via hub, then extract on dst.
+        Always deletes the temporary object in finally. Returns (rc, bytes, secs, err)."""
         q = shlex.quote
         scfg, dcfg = self.drive_cfg(src), self.drive_cfg(dst) or {}
         ext = 'zst' if cz == 'zstd' else 'gz'
@@ -1611,7 +1605,7 @@ class Relay:
             self.runner.run(self.runner.argv('', f'{rcl} deletefile {q(tmp)}'), timeout=120, env=ld_env)
 
     def _bypass(self, route, src, dst, sb, db, tar_c, enc, dec, probe, keep, tar_setup='', tar_clean='', sink=None):
-        """旁路搬运（直连 pull/push 或共享盘本地管道）。返回 (rc, 字节, 秒, 错误, 是否改走中转)。"""
+        """Execute a direct pull/push or shared-FS local copy. Returns (rc, bytes, secs, err, should_fallback)."""
         kind, rkey, cfg = route
         tag = 'xkd-' + os.urandom(6).hex()
         bps = cfg.get('bps') or 0
@@ -1628,7 +1622,7 @@ class Relay:
             mode = 'push' if cpool == src else 'pull'
             far = dst if mode == 'push' else src
             opts = cfg.get('opts') or DIRECT_SSH_OPTS
-            if cfg.get('opts'):                         # 自定 opts 也保留 BatchMode/ConnectTimeout
+            if cfg.get('opts'):                         # Always keep BatchMode and ConnectTimeout on custom SSH options
                 opts = ['BatchMode=yes', 'ConnectTimeout=15'] + [o for o in opts if not o.startswith(('BatchMode', 'ConnectTimeout'))]
             ssh = 'ssh' + (' -n' if mode == 'pull' else '') + f' -i {qpath(cfg["key"])}' + \
                   ''.join(f' -o {q(o)}' for o in opts) + ' ' + ' '.join(q(a) for a in shlex.split(cfg['target']))
@@ -1645,7 +1639,7 @@ class Relay:
                 ssh_i = 0 if mode == 'pull' else -1
             elif mode == 'pull':
                 if tar_setup:
-                    # 远端 pull 超长清单：用 bash -s stdin 传入，避免内层 ssh argv 超长
+                    # Pass long pull scripts via bash -s stdin to avoid inner SSH argv limits
                     fe = '__XK_FAR_' + os.urandom(5).hex() + '__'
                     far_s = (pid_head(tag, 'far') + f'set -o pipefail\ncd {q(sb)} || exit 3\n{tar_setup}'
                              f'trap \'rm -f "$PF"; {tar_clean}\' EXIT\n{tar_c} | {enc}\n')
@@ -1670,21 +1664,21 @@ class Relay:
             r = self.runner.direct(self.runner.argv(alias, 'bash -c ' + q(script)), self.timeout_s)
         rc, ps, err = r['rc'], r.get('ps'), r.get('err') or ''
         if rc:
-            # 失败（含 stall/超时）一律清两端：客户端整组 + 远端（直连另一侧）整组，不留孤儿 tar/ssh
+            # On failure (including stall/timeout), reap process groups on both endpoints to avoid orphan tar/ssh
             hosts = [alias] + ([self.pools[far]['ssh']] if far else [])
             for h in dict.fromkeys(hosts):
                 try:
                     self.runner.run(self.runner.argv(h), input=direct_kill_script(tag), timeout=60)
-                except Exception:  # noqa: BLE001 — 清理失败不影响结果上报
+                except Exception:  # noqa: BLE001 -- cleanup failures should not hide the transfer result
                     pass
         if rc and (r.get('stalled') or r.get('timeout')):
-            self.degrade(rkey, err)                       # 挂住：本次按原语义失败重排，路由降级让重试走中转
+            self.degrade(rkey, err)                       # Degrade stalled/timed-out route so retries use hub relay
             return rc or 1, r.get('bytes', 0), r.get('secs', 0.0), f'{mode}: {err}', False
         fb = False
         if rc:
-            if not ps:                                    # 外层（hub-host→客户端）就没跑起来
+            if not ps:                                    # Outer SSH to client failed before pipeline ran
                 fb = rc == 255 or bool(CONN_ERR.search(err))
-            elif ssh_i is not None:                       # 内层 ssh（pull 管道首、push 管道尾）的退出码
+            elif ssh_i is not None:                       # Check inner SSH exit status (first in pull, last in push)
                 s = ps[ssh_i]
                 fb = s == 255 or (s != 0 and bool(CONN_ERR.search(err)))
         return rc, r.get('bytes', 0), r.get('secs', 0.0), f'{mode}: {err}' if rc else '', fb
@@ -1694,8 +1688,8 @@ class Relay:
         if post.get('rc') != 0:
             return dict(ok=False, err=f'after transfer, paths missing on {dst}: {post.get("rels")}', bytes=n, secs=secs)
         if exp and post['sha'] != exp and job.get('root') == 'work':
-            # 11-20 12:4x：作业产物登记后源目录又被写入（如 verify 作业往同一目录补文件），登记 sha 过时，每次重试必然不一致。
-            # 源端现状与 DST 一致 → 按现状重封，不再无限重试
+            # If source work outputs were appended after registration, re-measure source;
+            # when current source matches destination, reseal instead of failing repeatedly.
             now_src = self._measure_at(src, sb, rels)
             if now_src.get('rc') == 0 and now_src.get('sha') == post['sha']:
                 return dict(ok=True, sha=post['sha'], bytes=n, secs=secs, data_bytes=post.get('bytes', 0), base=db, codec=cz,
@@ -1704,7 +1698,7 @@ class Relay:
             extra = ''
             if add_only and rels:
                 extra = self._conflict_detail(src, sb, dst, db, rels)
-            kept = (f'（add-only：DST 已有且内容不同的文件被保留{extra}）') if add_only else ''
+            kept = (f' (add-only: existing differing files on destination were preserved{extra})') if add_only else ''
             return dict(ok=False, err=f'sha256 mismatch on {dst}: {post["sha"][:12]} != {exp[:12]}{kept}', bytes=n, secs=secs)
         return dict(ok=True, sha=post['sha'], bytes=n, secs=secs, data_bytes=post.get('bytes', 0), base=db, codec=cz)
 
@@ -1748,14 +1742,14 @@ class Relay:
                 diffs.append(f'{r} [src={fmt(sv[1])}({sv[0]}) vs dst={fmt(dv[1])}({dv[0]}) @ {os.path.join(db, r)}]')
                 if len(diffs) >= max_items:
                     break
-        return ('；冲突：' + ', '.join(diffs)) if diffs else ''
+        return ('; conflicts: ' + ', '.join(diffs)) if diffs else ''
 
     def _measure_at(self, pool, base, rels):
         alias = (self.pools.get(pool) or {}).get('ssh')
         rc, out, err = self.runner.run(self.runner.argv(alias), input=manifest_script([('x', base, rels)]), timeout=900)
         return parse_manifest(out).get('x') or dict(rc=rc or 5, err=err)
 
-    # -------------------------------------------------------------- 环境：DST 上按锁文件重建
+    # -------------------------------------------------------------- Environments: rebuild on dst from lockfiles
     def env_buildable(self, tag):
         return (os.path.isfile(os.path.join(self.envs_src, 'build_env.sh'))
                 and os.path.isdir(os.path.join(self.envs_src, tag)))
@@ -1772,7 +1766,7 @@ class Relay:
         for hname, info in (doc or {}).items():
             if not isinstance(info, dict) or info.get('status') != 'unsupported':
                 continue
-            for cand in (hname, hname + '-native', hname.replace('-theta', '-native')):
+            for cand in (hname, hname + '-native'):
                 if cand in pmap:
                     out.add(pmap[cand])
             for p, d in (self.pools or {}).items():
@@ -1781,17 +1775,17 @@ class Relay:
         return out
 
     def do_env(self, job):
-        """把 tools/envs/build_env.sh 与 tools/envs/<tag>/ 送到 DST 的 $XP_DATA/_xk_envsrc，再跑
-        build_env.sh <tag> <XP_DATA>；契约：退出 0 且打印 'ENV_OK <tag> <sha>'。"""
+        """Ship envs/build_env.sh and envs/<tag>/ to destination $XP_DATA/_xk_envsrc and run build_env.sh.
+        Contract: exits 0 and prints 'ENV_OK <tag> <sha>'."""
         tag, dst = job['tag'], job['dst']
         data = self.base(dst, 'data')
         if not data or not self.reachable(dst):
             return dict(ok=False, err=f'{dst} not reachable or has no XP_DATA')
         if not self.env_buildable(tag):
-            return dict(ok=False, err=f'tools/envs/{tag} or build_env.sh missing on relay host')
+            return dict(ok=False, err=f'env recipe {tag} or build_env.sh missing on relay host')
         da = self.pools[dst]['ssh']
         stage = os.path.join(data, '_xk_envsrc')
-        repo = os.path.dirname(os.path.dirname(self.envs_src))        # tools/envs → 仓库根
+        repo = os.path.dirname(os.path.dirname(self.envs_src))        # Parent repo root of envs_src
         rel = os.path.relpath(self.envs_src, repo)
         s_cmd = f'cd {shlex.quote(repo)} && tar -cf - -- {shlex.quote(rel + "/build_env.sh")} {shlex.quote(rel + "/" + tag)}'
         d_cmd = f'mkdir -p {shlex.quote(stage)} && cd {shlex.quote(stage)} && tar -xf -'
@@ -1848,9 +1842,9 @@ class Relay:
             self.runner.run(self.runner.argv(da, f'rm -f {part}'), timeout=60)
         return rc, err
 
-    # -------------------------------------------------------------- pool:drive 源（rclone）
+    # -------------------------------------------------------------- pool:drive source (rclone)
     def do_drive(self, job):
-        """job: path（可带 @挂载名）、name（落到 $XP_DATA/<name>；root=='work' 时直接解回 $XP_WORK）、dst。"""
+        """Download a Drive replica to $XP_DATA/<name> (or unpack directly into $XP_WORK when root=='work')."""
         dst, name = job['dst'], job['name']
         path = job['path'].partition('@')[0]
         is_work = job.get('root') == 'work'
@@ -1926,7 +1920,7 @@ class Relay:
                     return dict(ok=False, err=f'rclone on {dst}: {self.summarize_rclone_err(err)}')
             if rc:
                 if not packed:
-                    return dict(ok=False, err=f'Drive 目录副本经 hub-host 中转需先落盘；{dst} 没配 rclone，改登记打包副本（.tar.zst）')
+                    return dict(ok=False, err=f'directory Drive replica requires rclone on {dst}; configure rclone or register a packed .tar.zst archive')
                 env = self._local_drive_env()
                 d_cmd = f'set -o pipefail; mkdir -p {q(tmp)} && {dec} tar -xf - -C {q(tmp)} && ( {fin} ) || {{ r=$?; rm -rf {q(tmp)}; exit $r; }}'
                 rc, n, secs, err = self.runner.pipe([self.drive['rclone'], '--config', self.drive['conf'], 'cat', remote],

@@ -1,5 +1,5 @@
-"""可移植作业：relay 中转（假 ssh 执行器：每个“主机”是一个临时目录，命令在本机 bash 里跑，真 tar/sha256）、
-产物登记与回 home、输入解析、env→XP_PY、解钉迁移、钉子准入（pin_policy 唯一真相源）。不碰生产目录、不起 HTTP。"""
+"""Portable jobs: relay transfer (fake SSH runner mapping hosts to temp dirs with real tar/sha256),
+artifact registration and home sync, input inference, env->XP_PY, unpin migration, and pin admission (pin_policy)."""
 import json
 import os
 import secrets
@@ -16,7 +16,7 @@ from x_sched.kernel.schema import Artifact, Attempt, Decision, Slot  # noqa: E40
 
 
 class FakeSSH(R.Runner):
-    """假 ssh：别名只记账，命令在本机 bash 里跑（主机目录是临时目录）。记录每次调用，可注入传输后篡改。"""
+    """Fake SSH runner: records aliases and runs commands locally in bash against temp host dirs, with optional tamper hook."""
     def __init__(self):
         self.calls, self.corrupt = [], None
 
@@ -49,14 +49,14 @@ class Inference(unittest.TestCase):
 
     def test_outputs_inputs(self):
         self.assertEqual(R.outputs_of(self.EVAL), ['ng/exports/m3/mcd/f0'])
-        self.assertEqual(R.outputs_of(self.EVAL, ['a/b', '../x', '/abs']), ['a/b'])          # 声明优先；不安全路径丢掉
+        self.assertEqual(R.outputs_of(self.EVAL, ['a/b', '../x', '/abs']), ['a/b'])          # Declared wins; unsafe paths dropped
         allr, inp = R.inputs_of(self.EVAL, ['ng/exports/m3/mcd/f0'], ['ng'])
         self.assertIn('ng/source', allr)
         self.assertEqual(inp, ['ng/checkpoints/m3-f0/train-v1/last_model.pth', 'ng/source', 'ng/readout.json', 'frozen/score'])
         _, inp2 = R.inputs_of(self.EVAL + '--nextgen-dir "$XP_WORK/ng"\n', ['ng/exports/m3/mcd/f0'], ['ng'])
-        self.assertNotIn('ng', inp2, '根目录参数（其他引用的上级）不搬')
+        self.assertNotIn('ng', inp2, 'root-dir arg (parent of other refs) should not be staged')
         s3 = '#!/bin/bash\ncat > ng/score-configs/x.json <<EOF\n{}\nEOF\nexec "$XP_PY" score.py --config "$XP_WORK/ng/score-configs/x.json" --refs "$XP_WORK/frozen/score"\n'
-        self.assertEqual(R.inputs_of(s3, R.outputs_of(s3), ['ng'])[1], ['frozen/score'], '脚本自己 heredoc 写的配置不当输入')
+        self.assertEqual(R.inputs_of(s3, R.outputs_of(s3), ['ng'])[1], ['frozen/score'], 'heredoc config written by script is not an input')
 
     def test_norm(self):
         self.assertEqual(R.norm('a/b/'), 'a/b')
@@ -65,7 +65,7 @@ class Inference(unittest.TestCase):
 
 
 class Base(unittest.TestCase):
-    """两个池：pool:a = 线 rl 的 home；pool:b = 别的机器。目录都在临时目录里。"""
+    """Two pools: pool:a = home for line rl; pool:b = remote host. All dirs live under temp dir."""
     def setUp(self):
         self._td = tempfile.TemporaryDirectory()
         td = self.td = self._td.name
@@ -126,11 +126,11 @@ class RelayCopy(Base):
         self.assertTrue(res['ok'], res)
         self.assertEqual(open(os.path.join(B, 'x/out/f.txt')).read(), 'new\n')
         aside = [n for n in os.listdir(os.path.join(B, 'x')) if n.startswith('out.pre-xk-')]
-        self.assertEqual(len(aside), 1, '旧内容挪开保留，不删')
+        self.assertEqual(len(aside), 1, 'old content moved aside and preserved, not deleted')
         self.assertEqual(open(os.path.join(B, 'x', aside[0], 'f.txt')).read(), 'stale\n')
         pipes = [c for c in self.fake.calls if c[0] == 'pipe']
-        self.assertEqual(pipes, [('pipe', 'host-a', 'host-b', 400000.0)], '经中转站，链路限速按 vol 那一端')
-        self.assertTrue(self.hub.relay.do_copy(job).get('skipped'), '内容一致不再传')
+        self.assertEqual(pipes, [('pipe', 'host-a', 'host-b', 400000.0)], 'relayed via hub with link rate limit on pool:a end')
+        self.assertTrue(self.hub.relay.do_copy(job).get('skipped'), 'identical content skipped without retransfer')
 
     def test_sha_mismatch_detected(self):
         A, B = self.dirs['pool:a']['work'], self.dirs['pool:b']['work']
@@ -145,19 +145,19 @@ class RelayCopy(Base):
         A, B = self.dirs['pool:a']['work'], self.dirs['pool:b']['work']
         write(os.path.join(A, 'z/f.txt'), 'new\n')
         write(os.path.join(A, 'z/g.txt'), 'add\n')
-        write(os.path.join(B, 'z/f.txt'), 'new\n')                # 已存在且内容相同：跳过，补齐缺失
+        write(os.path.join(B, 'z/f.txt'), 'new\n')                # Existing identical file: skipped, missing files filled
         sha = self.hub.relay.measure('pool:a', [('k', 'work', ['z'])])['k']['sha']
         res = self.hub.relay.do_copy(dict(kind='copy', key=1, aid='z', src='pool:a', dst='pool:b', root='work', rels=['z'], sha=sha, add_only=True))
         self.assertTrue(res['ok'], res)
-        self.assertEqual(open(os.path.join(B, 'z/g.txt')).read(), 'add\n', '缺失文件补齐')
-        write(os.path.join(B, 'z/f.txt'), 'old-keep\n')           # 内容不同的已存在文件：add-only 保留，sha 报 mismatch（不覆盖）
+        self.assertEqual(open(os.path.join(B, 'z/g.txt')).read(), 'add\n', 'missing file filled')
+        write(os.path.join(B, 'z/f.txt'), 'old-keep\n')           # Existing differing file: add-only preserves it and flags sha mismatch
         res = self.hub.relay.do_copy(dict(kind='copy', key=2, aid='z', src='pool:a', dst='pool:b', root='work', rels=['z'], sha=sha, add_only=True))
         self.assertFalse(res['ok'])
         self.assertIn('add-only', res['err'])
-        self.assertEqual(open(os.path.join(B, 'z/f.txt')).read(), 'old-keep\n', '绝不覆盖已存在文件')
+        self.assertEqual(open(os.path.join(B, 'z/f.txt')).read(), 'old-keep\n', 'never overwrite existing file')
 
     def test_source_changed_after_register_is_resealed(self):
-        """登记后源目录又被写入，DST 拷到的与源端现状一致 → 按现状重封，不再 sha mismatch 无限重试。"""
+        """If source is modified after registration and destination matches current source, reseal instead of retrying sha mismatch forever."""
         A = self.dirs['pool:a']['work']
         write(os.path.join(A, 'r/f.txt'), 'v1\n')
         old = self.hub.relay.measure('pool:a', [('k', 'work', ['r'])])['k']['sha']
@@ -174,19 +174,19 @@ class RelayCopy(Base):
         for i in range(3):
             rl.submit(dict(kind='copy', key=('copy', f'w{i}', 'pool:a'), aid=f'w{i}', src='pool:b', dst='pool:a'))
         rl.submit(dict(kind='copy', key=('copy', 'z', 'pool:b'), aid='z', src='pool:c', dst='pool:b'))
-        self.assertEqual(rl.pump(), 2, 'pool:a 链路上限 1 + 另一条链路 1')
+        self.assertEqual(rl.pump(), 2, 'pool:a link cap 1 + other link 1')
         self.assertEqual(sorted(k[1] for k in rl.running), ['w0', 'z'])
         gate.set()
 
     def test_bw_recorded(self):
         self.hub.relay.observe_bw('pool:a', 'pool:b', 4e6, 2.0)
         self.assertEqual(self.hub.relay.bw_table()['pool:a->pool:b'], 2e6)
-        self.assertEqual(self.hub.relay.bw_table()['pool:b->pool:a'], 400000.0, '未实测按限速上限')
+        self.assertEqual(self.hub.relay.bw_table()['pool:b->pool:a'], 400000.0, 'unmeasured link uses configured rate cap')
 
 
 class SyncRecover(Base):
     def test_lost_relay_jobs_are_requeued_after_restart(self):
-        """hub 重启后中转队列丢失，停在 syncing/measuring 的作业由 sync_recover 补排。"""
+        """After hub restart loses in-memory relay queue, sync_recover re-enqueues tasks stuck in syncing/measuring."""
         t = self.submit('rl-train-m3-f0', self.TRAIN)
         Bw = self.dirs['pool:b']['work']
         write(os.path.join(Bw, 'ng/ck/m3-f0/train-v1/last_model.pth'), 'weights')
@@ -194,15 +194,15 @@ class SyncRecover(Base):
         self.finish_on(t, 'b')
         self.assertEqual(t.hdr['sync']['state'], 'synced')
         now = time.time()
-        t.hdr['sync'] = dict(state='syncing', pool='pool:a', src='pool:b', ts=now - 600)   # 假装重启前在回 home、队列已丢
+        t.hdr['sync'] = dict(state='syncing', pool='pool:a', src='pool:b', ts=now - 600)   # Simulate lost relay queue during home sync
         os.remove(os.path.join(self.dirs['pool:a']['work'], 'ng/ck/m3-f0/train-v1/last_model.pth'))
         self.hub.replicas['work:rl-train-m3-f0'].pop('pool:a', None)
         self.assertEqual(self.hub.sync_recover(now), 1)
-        self.assertTrue(self.hub.relay.busy(('copy', 'work:rl-train-m3-f0', 'pool:a')), '已重新排队')
+        self.assertTrue(self.hub.relay.busy(('copy', 'work:rl-train-m3-f0', 'pool:a')), 're-enqueued')
         self.hub.relay.pump()
-        self.assertEqual(t.hdr['sync']['state'], 'synced', 'inline relay 跑完即回 home')
+        self.assertEqual(t.hdr['sync']['state'], 'synced', 'inline relay completes sync to home')
         t.hdr['sync'] = dict(state='syncing', pool='pool:a', src='pool:b', ts=now - 10)
-        self.assertEqual(self.hub.sync_recover(now), 0, '刚进入 syncing 的不动')
+        self.assertEqual(self.hub.sync_recover(now), 0, 'fresh syncing task untouched')
 
 
 class WorkArtifacts(Base):
@@ -242,17 +242,17 @@ class WorkArtifacts(Base):
         self.hub.op_portable(dict(env_register=dict(tag='env-x', pool='pool:a', path='/opt/env-x')), self.now)
         ids = [x[0] for x in self.hub.work_inputs(c)]
         self.assertEqual(ids, ['work:rl-train-m3-f0', 'work-static:rl:frozen/score'])
-        snap = self.hub.build_snapshot(self.now)                # 第一轮：静态输入还没登记 → 先限定 home
+        snap = self.hub.build_snapshot(self.now)                # Round 1: static input unregistered -> restricted to home
         tv = next(x for x in snap.tasks if x.id == c.id)
         self.assertEqual(tv.pools, frozenset({'pool:a'}))
         self.hub.relay.pump()
         self.assertIn('work-static:rl:frozen/score', self.hub.artifacts)
         snap = self.hub.build_snapshot(self.now)
         tv = next(x for x in snap.tasks if x.id == c.id)
-        self.assertEqual(tv.pools, frozenset({'pool:a', 'pool:b'}), '登记完：中转站够得着的池都可去')
+        self.assertEqual(tv.pools, frozenset({'pool:a', 'pool:b'}), 'after registration: all relay-reachable pools eligible')
         self.assertEqual(set(tv.artifacts_in), {'env:env-x', 'work:rl-train-m3-f0', 'work-static:rl:frozen/score'})
-        self.assertTrue(snap.artifacts['work-static:rl:frozen/score'][3], '可搬')
-        self.assertTrue(snap.artifacts['env:env-x'][3], 'tools/envs/env-x 在：可建')
+        self.assertTrue(snap.artifacts['work-static:rl:frozen/score'][3], 'stageable')
+        self.assertTrue(snap.artifacts['env:env-x'][3], 'env spec present: auto-buildable')
 
     def test_run_withheld_until_staged(self):
         p = self.submit('rl-train-m3-f0', self.TRAIN)
@@ -261,17 +261,17 @@ class WorkArtifacts(Base):
         self.finish_on(p, 'a')
         c = self.submit('rl-child', '#!/bin/bash\n# line=rl\ncat "$XP_WORK/ng/ck/m3-f0/train-v1/last_model.pth"\n', after=[p.id], env='')
         c.hdr['portable'] = '1'
-        self.hub.relay.inline = False                         # 让搬运停在队列里
+        self.hub.relay.inline = False                         # Hold staging job in queue
         self.hub.relay._exec = lambda job: None
         self.hub.apply(Decision('stage', task=c.id, slot='b/0', artifact='work:' + p.id, src='pool:a', dst='pool:b'), self.now)
         self.hub.apply(Decision('run', c.id, 'b/0', deps=('work:' + p.id,)), self.now)
-        self.assertFalse(any(a.task == c.id for a in self.hub.attempts.values()), '副本没到不派')
+        self.assertFalse(any(a.task == c.id for a in self.hub.attempts.values()), 'do not dispatch before replica arrives')
         self.assertIn(('work:' + p.id, 'pool:b'), self.hub.staging)
         self.hub.replicas['work:' + p.id]['pool:b'] = '$XP_WORK'
         self.hub.apply(Decision('run', c.id, 'b/0', deps=('work:' + p.id,)), self.now)
         self.assertTrue(any(a.task == c.id for a in self.hub.attempts.values()))
         cmd = [x for x in self.hub.cmds['b'] if x['cmd'] == 'run'][-1]
-        self.assertEqual(cmd['wait_stage'], [], 'relay 模式不让目标机等 stage')
+        self.assertEqual(cmd['wait_stage'], [], 'relay mode does not make target host wait_stage')
 
     def test_solver_plans_stage_for_portable_child(self):
         p = self.submit('rl-train-m3-f0', self.TRAIN)
@@ -280,7 +280,7 @@ class WorkArtifacts(Base):
         self.finish_on(p, 'a')
         c = self.submit('rl-child', '#!/bin/bash\n# line=rl\n# gpu_gib=4\ncat "$XP_WORK/ng/ck/m3-f0/train-v1/last_model.pth"\n', after=[p.id])
         c.hdr['portable'] = '1'
-        self.hub.slots['a/0'].state = 'down'                  # home 没卡
+        self.hub.slots['a/0'].state = 'down'                  # No GPU on home pool
         snap = self.hub.build_snapshot(self.now)
         ds = solver.solve(snap, self.now)
         kinds = [(d.kind, d.slot, d.artifact) for d in ds if d.task == c.id]
@@ -288,7 +288,7 @@ class WorkArtifacts(Base):
 
 
 class TaskHome(Base):
-    """作业头 # home=<池> 按作业覆盖 line_home。"""
+    """Task header # home=<pool> overrides line_home per task."""
     def test_home_header_overrides_line_home(self):
         t = self.submit('rl-train-hb', self.TRAIN.replace('m3-f0', 'hb').replace('# line=rl\n', '# line=rl\n# home=b\n'))
         self.assertEqual(self.hub.task_home(t), 'pool:b')
@@ -296,7 +296,7 @@ class TaskHome(Base):
         write(os.path.join(Bw, 'ng/ck/hb/train-v1/last_model.pth'), 'w')
         write(os.path.join(Bw, 'ng/ck/hb/train-v1/complete.json'), '{}')
         self.finish_on(t, 'b')
-        self.assertEqual(t.hdr['sync']['state'], 'home', '在自己的 home 上跑完，不回 line_home')
+        self.assertEqual(t.hdr['sync']['state'], 'home', 'finished on own home pool, no sync to line_home')
         self.assertEqual(sorted(self.hub.replicas['work:rl-train-hb']), ['pool:b'])
 
     def test_unknown_home_falls_back_to_line_home(self):
@@ -344,7 +344,7 @@ class EnvPy(Base):
         ag = A.Agent.__new__(A.Agent)
         data = self.dirs['pool:b']['data']
         ag.cfg, ag.root = dict(env=dict(XP_DATA=data)), self.td
-        self.assertEqual(ag.env_python(dict(env='e1')), '', '没有就不回落')
+        self.assertEqual(ag.env_python(dict(env='e1')), '', 'no fallback when env is absent')
         write(os.path.join(data, 'e1', 'bin', 'python'), '#!/bin/sh\n')
         os.chmod(os.path.join(data, 'e1', 'bin', 'python'), 0o755)
         self.assertEqual(ag.env_python(dict(env='e1')), os.path.join(data, 'e1', 'bin', 'python'))
@@ -355,16 +355,16 @@ class RegisterAndBackfill(Base):
     def test_register_sealed_moves_within_compute_not_drive(self):
         aid = 'work-static:vision:vision-std-xd/score'
         r = self.hub.register_work([dict(aid=aid, kind='work-static', rels=['vision-std-xd/score'], bytes=100, sha256='a' * 64, sealed=True,
-                                         replicas=[dict(pool='pool:vol', path='$XP_WORK')])], self.now)
+                                         replicas=[dict(pool='pool:a', path='$XP_WORK')])], self.now)
         self.assertEqual(r, [aid])
         a = self.hub.artifacts[aid]
         self.assertEqual(a.privacy_tier, 'restricted')
         self.assertNotIn('pool:drive', a.whitelist)
-        self.assertIn('pool:vol', a.whitelist)
-        self.assertIn('pool:4v', a.whitelist)
-        self.assertTrue(self.hub.stageable(aid, a), '白名单池内可搬')
-        self.assertFalse(self.hub.relay_copy(aid, 'pool:vol', 'pool:drive', self.now), '永不上 drive')
-        self.assertTrue(self.hub.relay_copy(aid, 'pool:vol', 'pool:4v', self.now), '计算池之间可搬')
+        self.assertIn('pool:a', a.whitelist)
+        self.assertIn('pool:b', a.whitelist)
+        self.assertTrue(self.hub.stageable(aid, a), 'stageable within whitelisted compute pools')
+        self.assertFalse(self.hub.relay_copy(aid, 'pool:a', 'pool:drive', self.now), 'never uploads to drive')
+        self.assertTrue(self.hub.relay_copy(aid, 'pool:a', 'pool:b', self.now), 'can move between compute pools')
 
     def test_backfill_syncs_historical_done_to_home(self):
         t = self.submit('rl-train-m3-f0', self.TRAIN)
@@ -376,25 +376,25 @@ class RegisterAndBackfill(Base):
         self.hub.tasks[t.id].state = 'running'
         a = Attempt(f'{t.id}~1', t.id, 'b', 'b/0', '0', t.req, 'running', self.now, self.now)
         self.hub.attempts[a.id] = a
-        self.hub.end_attempt(a, 0, self.now + 1, '')          # done → on_task_done 排队测量 + 回 home
-        self.hub.relay.pump(); self.hub.relay.pump()          # inline：同步跑完测量与同步
+        self.hub.end_attempt(a, 0, self.now + 1, '')          # done -> on_task_done queues measure + sync to home
+        self.hub.relay.pump(); self.hub.relay.pump()          # inline: runs measure and sync synchronously
         self.assertEqual(t.hdr['sync']['state'], 'synced')
         self.assertIn('pool:a', self.hub.replicas['work:' + t.id])
-        # 再手动删掉 home 副本，模拟历史欠账，backfill 应补回
+        # Delete home replica to simulate historical gap; backfill must restore it
         self.hub.replicas['work:' + t.id].pop('pool:a')
         self.hub.db.del_replica('work:' + t.id, 'pool:a')
         self.hub.backfill_ts = 0
         n = self.hub.backfill(self.now + 100)
         self.assertGreaterEqual(n, 1)
         self.hub.relay.pump(); self.hub.relay.pump()
-        self.assertIn('pool:a', self.hub.replicas['work:' + t.id], 'backfill 补回 home 副本')
+        self.assertIn('pool:a', self.hub.replicas['work:' + t.id], 'backfill restored home replica')
 
 
 class Unpin(Base):
     PR = '# pin_reason=data_local_only: checkpoints local to a\n'
 
     def legacy(self, name, script, **kw):
-        """旧作业（准入改之前进队列的）：直接放进 hub，不走准入。"""
+        """Legacy task queued before admission change: inserted directly into hub."""
         from x_sched.kernel.schema import header, task_from_header
         h = header(script)
         h.update(kw)
@@ -416,17 +416,17 @@ class Unpin(Base):
         other = self.legacy('rl-other', '#!/bin/bash\n# line=rl\n# machines=a\n' + self.PR + 'true\n')
         hw = self.legacy('rl-timing', '#!/bin/bash\n# line=rl\n# machines=a\n# pin_reason=hw_timing_fairness: same card\ntrue\n')
         r = self.hub.op_portable(dict(rollout=['rl-eval-']), self.now)
-        self.assertEqual(r['unpinned_now'], 0, '静态输入先登记')
+        self.assertEqual(r['unpinned_now'], 0, 'static inputs register first')
         self.hub.relay.pump()
         self.hub.portable_migrate(self.now, force=True)
         self.assertIsNone(ev.pools)
         self.assertEqual(ev.prefer, ['pool:a'])
         self.assertEqual(ev.hdr['pin_auto_dropped']['pools'], ['pool:a'])
         self.assertEqual((ev.hdr['dep_local'], ev.hdr['dep_prefer'], ev.hdr['env']), ('0', '1', 'env-x'))
-        self.assertEqual(other.pools, ['pool:a'], '不在试点前缀里')
+        self.assertEqual(other.pools, ['pool:a'], 'outside rollout prefix')
         self.hub.op_portable(dict(rollout='all'), self.now)
         self.assertIsNone(other.pools)
-        self.assertEqual(hw.pools, ['pool:a'], 'hw_timing_fairness 永不自动解钉')
+        self.assertEqual(hw.pools, ['pool:a'], 'hw_timing_fairness never auto-unpins')
         snap = self.hub.build_snapshot(self.now)
         tv = next(x for x in snap.tasks if x.id == ev.id)
         self.assertIn('pool:a', tv.prefer)
@@ -445,10 +445,10 @@ class Unpin(Base):
         for t in (sealed, absp, noenv, unreg, run):
             self.assertEqual(t.pools, ['pool:a'], t.id)
         self.assertIn('privacy', self.hub.port_block['rl-s'])
-        self.assertIn('绝对路径', self.hub.port_block['rl-abs'])
+        self.assertIn('host absolute path', self.hub.port_block['rl-abs'])
         self.assertIn('env env-x not built yet', self.hub.port_block['rl-eval-noenv'])
         self.assertIn('ghost', self.hub.port_block['rl-unreg'])
-        self.assertNotIn('rl-run', self.hub.port_block, '在跑的不动')
+        self.assertNotIn('rl-run', self.hub.port_block, 'running task untouched')
 
 
 class Update(unittest.TestCase):
@@ -473,26 +473,26 @@ class Gate(Base):
     def test_hub_gate(self):
         msg = self.rej('g1', '#!/bin/bash\n# machines=a\n# pin_reason=data_local_only: ckpt\ntrue\n')
         self.assertIn('# needs=', msg[0])
-        self.assertIn('调度器会自动搬运检查点、数据和环境', msg[0])
+        self.assertIn('stages checkpoints, data, and environments automatically', msg[0])
         self.assertIn('PIN_REASON_REQUIRED', self.rej('g2', '#!/bin/bash\n# pools=pool:a\ntrue\n')[0])
         self.assertIn('PIN_REASON_ENUM', self.rej('g3', '#!/bin/bash\n# machines=a\n# pin=hard\n# pin_reason=because\ntrue\n')[0])
         self.assertIsNone(self.rej('g4', '#!/bin/bash\n# machines=a\n# pin_reason=hw_timing_fairness: same card\ntrue\n'))
-        self.assertIsNone(self.rej('g5', '#!/bin/bash\n# machines=a\ntrue\n'), '不带理由的 machines= 照旧（30 分钟自动解）')
+        self.assertIsNone(self.rej('g5', '#!/bin/bash\n# machines=a\ntrue\n'), 'unreasoned machines= allowed (auto-unpins after 30 min)')
         self.assertIsNone(self.rej('g6', '#!/bin/bash\n# env=x\n# outputs=o\ntrue\n'))
-        self.assertIn('RETIRED', self.rej('g7', '#!/bin/bash\n# pin_reason=data_local_only\ntrue\n')[0], '不钉也不许写退役理由')
+        self.assertIn('RETIRED', self.rej('g7', '#!/bin/bash\n# pin_reason=data_local_only\ntrue\n')[0], 'retired reason rejected even without pin')
         self.assertIsNone(self.rej('g8', '#!/bin/bash\n# machines=a\n# pin_reason=sealed_data: frozen test\ntrue\n'))
 
     def test_huge_data_threshold(self):
         self.hub.artifacts['big'] = Artifact('big', bytes=310 * 10**9)
         self.hub.artifacts['small'] = Artifact('small', bytes=10**9)
         self.assertIsNone(self.rej('h1', '#!/bin/bash\n# machines=a\n# needs=big\n# pin_reason=huge_data: 310 GB\ntrue\n'))
-        self.assertIn('≥300 GB', self.rej('h2', '#!/bin/bash\n# machines=a\n# needs=small\n# pin_reason=huge_data: big\ntrue\n')[0])
+        self.assertIn('>=300 GB', self.rej('h2', '#!/bin/bash\n# machines=a\n# needs=small\n# pin_reason=huge_data: big\ntrue\n')[0])
 
     def test_xctl_gate(self):
         from x_sched.kernel import xctl
         with self.assertRaises(SystemExit) as cm:
             xctl.pin_check([dict(name='x', script='#!/bin/bash\n# machines=gpu-node-a\n# pin_reason=data_local_only: c\ntrue\n', header={})])
-        self.assertIn('data_local_only 已退役', str(cm.exception.code))
+        self.assertIn('PIN_REASON_RETIRED', str(cm.exception.code))
         xctl.pin_check([dict(name='y', script='#!/bin/bash\n# machines=gpu-node-a\n# pin_reason=hw_timing_fairness: t\ntrue\n', header={})])
         xctl.pin_check([dict(name='z', script='#!/bin/bash\n# env=vol-venv-vision\n# outputs=a\ntrue\n', header={})])
 
@@ -549,7 +549,7 @@ class VerifyOutputsGuards(Base):
         self.finish_on(t, 'b')
         self.assertEqual(t.hdr['sync']['state'], 'synced', t.hdr['sync'])
         self.assertIn('work:rl-resume-s0', self.hub.artifacts)
-        # 正常 done+synced 仍不可 retry
+        # Normal done+synced task remains non-retryable
         with self.assertRaises(ValueError):
             self.hub.op_retry('rl-resume-s0', self.now + 10)
 

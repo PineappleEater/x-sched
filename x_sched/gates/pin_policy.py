@@ -1,37 +1,36 @@
-"""2026-11-15 默认放开：硬限定机器或独占整卡必须给出枚举理由（波次 1+4）。
+"""Hard-pin and exclusive-GPU admission policy.
 
-纯函数，无 I/O。只作用于新提交（submission.prepare）；已在队列中的作业不重新校验。
-pin_reason 写成 `<枚举>[,<枚举>...][: 说明]`，例如
-`vllm_whole_card: vLLM gpu_memory_utilization=0.9 起服务` 或
-`hw_timing_fairness,data_local_only: 计时对比 + 帧缓存只在 4v`。
+Pure functions with no I/O; applied to new submissions only.
+Format: `<enum>[,<enum>...][: note]`, for example:
+`vllm_whole_card: vLLM server using gpu_memory_utilization=0.9` or
+`hw_timing_fairness,huge_data: latency benchmark on gpu-node-a`.
 """
 from __future__ import annotations
 
 import re
 
 PIN_REASONS = {
-    'hw_timing_fairness': '计时/吞吐对比要求同一型号硬件',
-    'vram_physical_min': '单卡物理显存下限，小卡放不下且不能分片',
-    'vllm_whole_card': 'vLLM/SGLang 按整卡 gpu_memory_utilization 起服务，必须独占整卡',
-    'debug_single_host': '调试/复现只在一台机器上做',
-    'checkpoint_resume': '接着某台机器上的断点续跑',
-    'data_local_only': '数据或上游产物只在这些机器上，且不能登记标签/预热',
-    # 11-20 可移植作业（调度总指挥）：data_local_only 退役（只为已在队列里的旧作业保留解析），新增两类
-    'huge_data': '输入数据合计 ≥300 GB，搬运不划算（按 needs 标签登记的大小核对）',
-    'sealed_data': '封存/冻结 test 或临床原件，必须留在所在主机，永不搬运',
-    'eval_holdout': '封存评测集（防泄漏到训练/公网 Colab，允许在全校内私有池间自由调度）',
-    'shared_fs_pool': '作业读写同存储池共享文件系统路径（须留在所在共享存储池内，允许池内多节点自由调度，不软化到池外或 Colab）',
-    'host_credentials': '作业依赖所在主机独有的 API 凭据/密钥文件或本地账本（不跨机分发，不因 no_privacy_rules 软化）',
+    'hw_timing_fairness': 'Latency/throughput comparison requires identical GPU hardware',
+    'vram_physical_min': 'Minimum physical VRAM per GPU; smaller GPUs cannot fit or shard the workload',
+    'vllm_whole_card': 'vLLM/SGLang reserves gpu_memory_utilization across the whole card and requires exclusive access',
+    'debug_single_host': 'Single-host debugging or reproduction only',
+    'checkpoint_resume': 'Resuming from a checkpoint stored on a specific host',
+    'data_local_only': 'Data or upstream artifacts only exist on these hosts and cannot be registered/staged',
+    'huge_data': 'Input datasets total >=300 GB, making cross-host staging impractical (verified against registered needs sizes)',
+    'sealed_data': 'Frozen test split or restricted raw data that must remain on its host and never be copied',
+    'eval_holdout': 'Held-out evaluation split restricted to private cluster pools (never softened to external/ephemeral pools)',
+    'shared_fs_pool': 'Workload reads/writes a shared filesystem pool (free to schedule across nodes within the same storage pool)',
+    'host_credentials': 'Workload relies on host-local API credentials/keys or local ledger files (never redistributed)',
 }
-# 11-20：已退役的枚举——新提交（xctl submit / plan validate / hub 准入）一律拒收；已在队列里的作业不受影响。
+# Retired enum tokens: rejected on new submissions while remaining parseable for existing queued jobs.
 RETIRED = {
-    'data_local_only': 'data_local_only 已退役：改为声明 # needs=<数据标签> / # outputs=<产物相对路径> / # env=<环境标签>，'
-                       '调度器会自动搬运检查点、数据和环境（见 docs/architecture.md）',
+    'data_local_only': 'data_local_only is retired: declare # needs=<data_tag> / # outputs=<rel_path> / # env=<env_tag> '
+                       'so the scheduler stages checkpoints, data, and environments automatically (see docs/architecture.md)',
 }
-HUGE_DATA_MIN_BYTES = 300 * 10**9      # huge_data 门槛：引用的数据标签合计 ≥300 GB
-# 硬钉（xkernel：显式 pools= 或 pin=hard，或 machines= 带了理由）可用的理由
+HUGE_DATA_MIN_BYTES = 300 * 10**9  # Minimum registered needs size for huge_data (>=300 GB)
+# Allowed reasons for hard-pinned submissions (explicit pools=, pin=hard, or hard machines=).
 HARD_PIN_REASONS = frozenset(k for k in PIN_REASONS if k not in RETIRED)
-# 独占整卡只认这四类：断点和数据位置是“去哪台”的理由，不是“要整卡”的理由。
+# Exclusive whole-GPU access only accepts reasons tied to card/hardware requirements, not data locality.
 EXCLUSIVE_REASONS = frozenset(('vllm_whole_card', 'hw_timing_fairness', 'vram_physical_min',
                                'debug_single_host'))
 MACHINE_REASONS = frozenset(PIN_REASONS)
@@ -55,34 +54,37 @@ def _choices(allowed):
 
 
 def admit(pin_reason, *, hard, label_bytes=None):
-    """11-20 xkernel 准入（xctl submit / plan validate 与 hub op_submit 共用，唯一真相源）。返回拒收原因列表（空 = 收下）。
-    hard：作业是否硬钉（显式 pools= / pin=hard / machines= 带理由）；label_bytes：needs 标签合计字节（hub 才知道；None = 不核对）。
-    规则：写了 pin_reason 就必须以枚举开头且不能含退役枚举；硬钉必须有枚举理由；huge_data 只在标签合计 ≥300 GB 时成立。"""
+    """Validate pin_reason on submission (shared by CLI and hub admission). Returns rejection reasons ([] = accepted).
+
+    `hard` indicates whether the job has a hard pin (pools=/pin=hard/hard machines=).
+    `label_bytes` is the total registered byte size of `needs` tags (None skips the huge_data threshold check).
+    """
     text = str(pin_reason or '').strip()
     toks = parse(text)
     head = re.match(r'^\s*([a-z_]+)', text.lower())
     why = []
     retired = [t for t in toks if t in RETIRED] or ([head.group(1)] if head and head.group(1) in RETIRED else [])
     if retired:
-        return [f'PIN_REASON_RETIRED: pin_reason={text[:80]!r}。' + RETIRED[retired[0]]]
+        return [f'PIN_REASON_RETIRED: pin_reason={text[:80]!r}. ' + RETIRED[retired[0]]]
     if text and not toks:
-        why.append(f'PIN_REASON_ENUM: pin_reason={text[:80]!r} 不以枚举开头；写成 <枚举>[: 说明]，枚举 ∈ {{{_choices(HARD_PIN_REASONS)}}}')
+        why.append(f'PIN_REASON_ENUM: pin_reason={text[:80]!r} must start with a valid enum token; '
+                   f'format: <enum>[: note], enum in {{{_choices(HARD_PIN_REASONS)}}}')
     elif hard and not text:
-        why.append(f'PIN_REASON_REQUIRED: 硬钉（pools= / pin=hard）需要 pin_reason ∈ {{{_choices(HARD_PIN_REASONS)}}}；'
-                   '只是数据/检查点/环境在那台机器上的，改为声明 # needs= / # outputs= / # env=，调度器会自动搬运')
+        why.append(f'PIN_REASON_REQUIRED: hard pin (pools= / pin=hard) requires pin_reason in {{{_choices(HARD_PIN_REASONS)}}}; '
+                   'if you only need data/checkpoints/env from that host, declare # needs= / # outputs= / # env= for automatic staging')
     if 'huge_data' in toks and label_bytes is not None and label_bytes < HUGE_DATA_MIN_BYTES:
-        why.append(f'PIN_REASON_HUGE_DATA: huge_data 要求引用的 needs 标签合计 ≥300 GB，实际登记 {label_bytes / 1e9:.1f} GB；'
-                   '小于门槛的数据由调度器搬运，去掉钉子')
+        why.append(f'PIN_REASON_HUGE_DATA: huge_data requires total registered needs >=300 GB, got {label_bytes / 1e9:.1f} GB; '
+                   'smaller datasets are staged automatically—remove the hard pin')
     return why
 
 
 def requirements(*, exclusive, hard_machines, gpu_class):
-    """List (what, allowed-set) a submission needs a reason for."""
+    """List (what, allowed-set) pairs that a submission must justify with pin_reason."""
     needs = []
     if exclusive:
         needs.append(('exclusive_gpu=1', EXCLUSIVE_REASONS))
     if hard_machines:
-        needs.append(('硬限定机器 ' + ','.join(sorted(hard_machines)), MACHINE_REASONS))
+        needs.append(('hard-pinned machines ' + ','.join(sorted(hard_machines)), MACHINE_REASONS))
     if gpu_class:
         needs.append(('gpu_class=' + gpu_class, CLASS_REASONS))
     return needs
@@ -105,18 +107,18 @@ def check(name, combined, *, exclusive, hard_machines, gpu_class, checkpoint):
             missing.append((what, allowed))
     if missing:
         given = str(combined.get('pin_reason') or '').strip()
-        parts = ['；'.join(what + ' 需要 pin_reason ∈ {' + _choices(allowed) + '}' for what, allowed in missing)]
-        parts.append('当前 pin_reason=' + (repr(given[:80]) if given else '空'))
-        parts.append('写法：# pin_reason=<枚举>[: 说明]（plan 里是 pin_reason 字段，CLI 用 --pin-reason）')
+        parts = ['; '.join(what + ' requires pin_reason in {' + _choices(allowed) + '}' for what, allowed in missing)]
+        parts.append('current pin_reason=' + (repr(given[:80]) if given else 'empty'))
+        parts.append('syntax: # pin_reason=<enum>[: note] (plan key: pin_reason; CLI: --pin-reason)')
         hints = []
         if any(w.startswith('exclusive_gpu') for w, _ in missing):
-            hints.append('不需要整卡就去掉 exclusive_gpu，调度器按实测峰值自动同卡拼跑；'
-                         'vLLM 按整卡 gpu_memory_utilization 起服务的必须写 vllm_whole_card，不能去掉独占')
-        if any(w.startswith('硬限定') for w, _ in missing):
-            hints.append('只是偏好就别写 pin=hard，只写 machines= 即软偏好（空等 5 分钟放宽）；'
-                         '数据位置用 needs=<标签>，调度器只放到有这份数据的机器')
+            hints.append('Drop exclusive_gpu if whole-card isolation is unnecessary so the scheduler can co-locate by peak VRAM; '
+                         'vLLM services reserving whole-card gpu_memory_utilization must specify vllm_whole_card')
+        if any(w.startswith('hard-pinned') for w, _ in missing):
+            hints.append('For a soft preference, omit pin=hard and pass machines= only (relaxes after waiting); '
+                         'for data locality, use needs=<tag> so the scheduler places on hosts with that data')
         if any(w.startswith('gpu_class') for w, _ in missing):
-            hints.append('不要求型号就去掉 gpu_class，显存需求用 gpu_gib/tiers 表达')
+            hints.append('Drop gpu_class unless a specific GPU model is required; express VRAM needs via gpu_gib/tiers')
         from .store import StateConflict
-        raise StateConflict('PIN_REASON_REQUIRED: ' + name + ': ' + '。'.join(parts + hints))
+        raise StateConflict('PIN_REASON_REQUIRED: ' + name + ': ' + '. '.join(parts + hints))
     return tokens

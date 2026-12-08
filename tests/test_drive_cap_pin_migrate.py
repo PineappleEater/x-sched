@@ -219,7 +219,7 @@ class DriveCapPinMigrateTests(unittest.TestCase):
         t2 = self.hub.tasks['api-sec-ref']
         self.assertEqual(t2.pools, ['pool:shared'])
         self.assertNotIn('pin_softened', t2.hdr)
-        self.assertIn('本机凭据', t2.hdr.get('pin_kept_why', ''))
+        self.assertIn('host-local credential/secret path', t2.hdr.get('pin_kept_why', ''))
 
         soft_script = (
             '#!/usr/bin/env bash\n'

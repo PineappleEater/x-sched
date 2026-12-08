@@ -100,17 +100,17 @@ def _write_receipt(root, rel, gpu_busy_line='0.92 (K=5 chunk=240)'):
             'n1_step_s: 0.55 clip/s @ gpu-shared/A800-80G',
             'top_ops: aten::mm 52%, cudnn_conv 31%; cpu_gap 6%',
             'fusion: no — cuBLAS/cuDNN 83%, cpu_gap 6%',
-            'equiv_test: 不适用 — 未改算子',
+            'equiv_test: n/a -- no custom kernels',
             'amp: on',
             'tf32: on',
             'num_workers: on',
             'pin_memory: on',
             'prefetch: on',
             'batch_fill: on',
-            'compile: off — 动态变长视频段',
+            'compile: off -- dynamic variable-length clips',
             'no_thread_pin: on',
             'preprocess_parallel: on',
-            'request_concurrency: n/a — 本地推理非 API',
+            'request_concurrency: n/a -- local inference, not API',
         ]) + '\n')
     return full
 

@@ -1,4 +1,4 @@
-"""solver 单元测试 + 单轮求解基准（50 卡 / 1,000 任务 < 10 ms；11-19 用户放宽）。"""
+"""Solver unit tests + single-round solve benchmark (50 cards / 1,000 tasks < 10 ms)."""
 import dataclasses, os, random, statistics, sys, time, unittest
 
 from x_sched.kernel.schema import Req, SlotV, HostV, TaskV, RunV, Snapshot, Task  # noqa: E402
@@ -37,14 +37,14 @@ def kinds(ds):
 
 class SolverTests(unittest.TestCase):
     def test_places_ready_task_and_is_deterministic(self):
-        light = {'t1': 0.1, 't2': 0.1}       # 11-19 叠放闸门只管重训练；这里测的是装箱，两个作业标成实测轻作业
+        light = {'t1': 0.1, 't2': 0.1}       # Stack gate only governs heavy training; mark both tasks light for packing test
         s = snap([gpu('a', 0), gpu('a', 1)], [host('a', 'pool:a')], [task('t1'), task('t2', vram=12)], fam_sm=light)
         d = solver.solve(s, NOW)
         self.assertEqual(sorted(x.kind for x in d), ['run', 'run'])
-        self.assertEqual({x.slot for x in d}, {'a/0'}, '11-19 用户：同机先叠已在用的卡（4+12 GiB 放得进一张 20 GiB 卡），空卡留着让出')
+        self.assertEqual({x.slot for x in d}, {'a/0'}, 'pack onto active card first (4+12 GiB fits on 20 GiB card) to keep empty card free')
         self.assertEqual(d, solver.solve(s, NOW))
         s = snap([gpu('a', 0), gpu('a', 1)], [host('a', 'pool:a')], [task('t1'), task('t2', vram=12)])
-        self.assertEqual({x.slot for x in solver.solve(s, NOW)}, {'a/0', 'a/1'}, '未实测 = 重训练：同一轮每卡最多加一个')
+        self.assertEqual({x.slot for x in solver.solve(s, NOW)}, {'a/0', 'a/1'}, 'unmeasured = heavy training: at most 1 added per card per round')
 
     def test_packing_rule_085_and_exclusive(self):
         r = run('r1', 'x', 'a/0', vram=10)
@@ -71,9 +71,9 @@ class SolverTests(unittest.TestCase):
         self.assertEqual(d, [], 'Colab only takes opt-in tasks (requires_cap=colab)')
         hs2 = [host('a', 'pool:a', caps=cc), hs[1]]
         d = solver.solve(snap(sl, hs2, [task('t', prefer=frozenset({'pool:drive'}), requires_cap=cc)]), NOW)
-        self.assertEqual(d[0].slot, 'a/0', '本地有空卡：Colab 达不到 10 分钟收益，偏好也不上 Colab')
+        self.assertEqual(d[0].slot, 'a/0', 'local card is free: Colab cannot achieve 10m gain even when preferred')
         d = solver.solve(snap([gpu('a', 0), gpu('colab', 0, vram=40, state='acquirable')], hs, [task('t', requires_cap=cc)]), NOW)
-        self.assertEqual(d[0].slot, 'a/0', '11-18：requires_cap=colab 是“Colab 兼容”，本地机器没有 colab 能力也能放')
+        self.assertEqual(d[0].slot, 'a/0', 'requires_cap=colab means Colab-compatible; local host without colab cap still eligible')
         s = snap(sl, hs, [task('t', artifacts_in=('priv',))], artifacts={'priv': (0, 'restricted', None)},
                  replicas={'priv': frozenset({'pool:a', 'pool:drive'})})
         self.assertEqual([x.slot for x in solver.solve(s, NOW)], ['a/0'])
@@ -96,7 +96,7 @@ class SolverTests(unittest.TestCase):
 
     def test_preempt_cost_waits_for_nearly_done_nonresumable(self):
         hs = [host('a', 'pool:a')]
-        victim = run('v', 'old', 'a/0', vram=15, prio=5, started=NOW - 3000, est_s=3300)       # 跑了 50 分钟还剩 5 分钟
+        victim = run('v', 'old', 'a/0', vram=15, prio=5, started=NOW - 3000, est_s=3300)       # Ran 50 min with 5 min left
         s = snap([gpu('a', 0)], hs, [task('hot', vram=15, prio=4)], [victim])
         self.assertEqual(solver.solve(s, NOW), [])
         s = snap([gpu('a', 0)], hs, [task('hot', vram=15, prio=0)], [victim])
@@ -118,86 +118,86 @@ class SolverTests(unittest.TestCase):
     def test_cpu_jobs_leave_reserved_cores_for_gpus(self):
         hs = [host('a', 'pool:a', cpu=10)]
         sl = [gpu('a', 0), gpu('a', 1), cpu('a')]
-        cpu_runs = [run(f'c{i}', f'cj{i}', 'a/cpu', vram=0) for i in range(2)]          # 2 核已被 CPU 作业占
+        cpu_runs = [run(f'c{i}', f'cj{i}', 'a/cpu', vram=0) for i in range(2)]          # 2 cores used by CPU jobs
         s = snap(sl, hs, [task('cnew', vram=0, prio=0)], cpu_runs)
-        self.assertEqual(solver.solve(s, NOW), [], '10 核 - 2 卡×4 预留 = 2 核给纯 CPU 作业，已满')
+        self.assertEqual(solver.solve(s, NOW), [], '10 cores - 2 GPUs * 4 reserved = 2 cores for CPU-only jobs, full')
         s = snap(sl, hs, [task('g', vram=4, prio=5)], cpu_runs)
-        self.assertEqual(kinds(solver.solve(s, NOW))[0][0], 'run', 'GPU 作业仍可用预留核')
+        self.assertEqual(kinds(solver.solve(s, NOW))[0][0], 'run', 'GPU jobs can still use reserved cores')
 
     def test_host_priority_and_baseline(self):
-        """用户用卡优先：4v/win 先；共享机保底（gpu-node-b 3 张）内次之；超出保底只在别处放不下时开新卡。"""
+        """Host priority: dedicated hosts first; shared host baseline next; overflow cards only when elsewhere is full."""
         hs = [host('cloud-4gpu', 'pool:4v'), host('gpu-node-b', 'pool:qian')]
         sl = [gpu('cloud-4gpu', 0), gpu('gpu-node-b', 0), gpu('gpu-node-b', 1), gpu('gpu-node-b', 2), gpu('gpu-node-b', 3)]
-        self.assertEqual(solver.solve(snap(sl, hs, [task('t', vram=8)]), NOW)[0].slot, 'cloud-4gpu/0', '包月机优先')
+        self.assertEqual(solver.solve(snap(sl, hs, [task('t', vram=8)]), NOW)[0].slot, 'cloud-4gpu/0', 'dedicated host preferred')
         busy4v = [run('r4', 'x4', 'cloud-4gpu/0', vram=19)]
         q3 = [run(f'q{i}', f'xq{i}', f'gpu-node-b/{i}', vram=19) for i in range(3)]
         d = solver.solve(snap(sl, hs, [task('t', vram=8)], busy4v + q3[:2]), NOW)
-        self.assertEqual(d[0].slot, 'gpu-node-b/2', '保底 3 张内可以开第 3 张')
+        self.assertEqual(d[0].slot, 'gpu-node-b/2', 'can open 3rd card within baseline=3')
         d = solver.solve(snap(sl, hs, [task('t', vram=8)], busy4v + q3), NOW)
-        self.assertEqual(d[0].slot, 'gpu-node-b/3', '别处都满时才用超出保底的卡')
+        self.assertEqual(d[0].slot, 'gpu-node-b/3', 'only use above-baseline card when elsewhere is full')
 
     def test_resumable_only_slot_rejects_non_resumable(self):
         hs = [host('a', 'pool:a')]
         sl = [gpu('a', 0, 8.0, resumable_only=True)]
-        self.assertEqual(solver.solve(snap(sl, hs, [task('n', vram=4)]), NOW), [], '不可续跑作业不能上只接可续跑的卡')
+        self.assertEqual(solver.solve(snap(sl, hs, [task('n', vram=4)]), NOW), [], 'non-resumable task rejected on resumable-only slot')
         self.assertEqual(kinds(solver.solve(snap(sl, hs, [task('r', vram=4, resumable=True)]), NOW))[0][0], 'run')
-        self.assertEqual(solver.solve(snap(sl, hs, [task('big', vram=10, resumable=True)]), NOW), [], '超过 8 GiB 上限')
+        self.assertEqual(solver.solve(snap(sl, hs, [task('big', vram=10, resumable=True)]), NOW), [], 'exceeds 8 GiB limit')
 
     def test_cpu_jobs_leave_host_ram_for_gpus(self):
-        """纯 CPU 作业的主机内存记账给每张在线 GPU 留 12 GiB 余量，避免挤爆主机内存导致 GPU 作业放不进。"""
+        """CPU-only host RAM booking reserves 12 GiB per online GPU so GPU jobs are never starved of host RAM."""
         hs = [host('a', 'pool:a', cpu=512, ram=100.0)]
         sl = [gpu('a', 0), gpu('a', 1), cpu('a')]
         cpu_runs = [RunV(f'c{i}', f'cj{i}', 'a/cpu', 'a', 'sm', 5, Req(0, 0, 1.0, 2.0), NOW - 600) for i in range(38)]   # 76 GiB
         newc = TaskV('cnew', 'sm', 0, Req(0, 0, 1.0, 2.0), 0.0)
-        self.assertEqual(solver.solve(snap(sl, hs, [newc], cpu_runs), NOW), [], '100 − 2 卡×12 = 76 GiB 给纯 CPU 作业，已满')
+        self.assertEqual(solver.solve(snap(sl, hs, [newc], cpu_runs), NOW), [], '100 - 2 GPUs * 12 = 76 GiB for CPU-only jobs, full')
         g = TaskV('g', 'sm', 5, Req(4, 0, 1.0, 8.0), 0.0)
-        self.assertEqual(kinds(solver.solve(snap(sl, hs, [g], cpu_runs), NOW))[0][0], 'run', 'GPU 作业仍可用预留内存')
+        self.assertEqual(kinds(solver.solve(snap(sl, hs, [g], cpu_runs), NOW))[0][0], 'run', 'GPU jobs can still use reserved host RAM')
 
     def test_colab_a100_opens_only_for_big_or_enough_small_work(self):
-        """用户定案：Colab 卡和本地卡一样可叠；A100 只在单作业 >22 GiB、或排队小作业合计 ≥20 GiB、或声明 a100 时开机。"""
+        """Colab cards stack like local cards; A100 only acquires for >22 GiB task, >=20 GiB queued small work, or explicit a100."""
         cc = frozenset({'colab'})
         hs = [host('colab', 'pool:drive', cpu=36, caps=cc)]
-        full = [run(f'r{i}', f'x{i}', f'colab/{i % 2}', vram=10) for i in range(4)]          # 两张 L4 各叠 2 个，已满
+        full = [run(f'r{i}', f'x{i}', f'colab/{i % 2}', vram=10) for i in range(4)]          # Two L4 cards each holding 2 jobs, full
         sl = [gpu('colab', 0, 22, 'l4', state='up'), gpu('colab', 1, 22, 'l4', state='up'), gpu('colab', 2, 38, 'a100', state='acquirable')]
         P = dict(colab_burn=True)
-        self.assertEqual(solver.solve(snap(sl, hs, [task('small', vram=5, requires_cap=cc)], full, params=P), NOW), [], '只剩一个小尾巴：不开 A100')
-        many = [task(f's{i}', vram=6, requires_cap=cc) for i in range(4)]                   # 合计 24 GiB ≥ 20
+        self.assertEqual(solver.solve(snap(sl, hs, [task('small', vram=5, requires_cap=cc)], full, params=P), NOW), [], 'single small tail: do not acquire A100')
+        many = [task(f's{i}', vram=6, requires_cap=cc) for i in range(4)]                   # Total 24 GiB >= 20
         self.assertIn('colab/2', [x.slot for x in solver.solve(snap(sl, hs, many, full, params=P), NOW)])
         self.assertIn('colab/2', [x.slot for x in solver.solve(snap(sl, hs, [task('big', vram=24, requires_cap=cc)], full, params=P), NOW)])
         one = [run('r0', 'x0', 'colab/0', vram=5)]
         d = solver.solve(snap(sl[:2], hs, [task('s', vram=5, requires_cap=cc)], one, params=P), NOW)
-        self.assertTrue(d and d[0].slot in ('colab/0', 'colab/1'), 'Colab L4 可以叠或用另一张')
+        self.assertTrue(d and d[0].slot in ('colab/0', 'colab/1'), 'Colab L4 may stack or use the other card')
 
     def test_big_job_reserves_card_against_small_backfill(self):
-        """28 GiB 关键作业等满 20 分钟仍放不下时预留一张卡，别的线的 16 GiB 小作业不再往上叠，腾出后由它接手。"""
+        """A 28 GiB job waiting >=20 min reserves a card so smaller 16 GiB backfill jobs cannot keep starving it."""
         hs = [host('v', 'pool:v', cpu=200)]
         sl = [gpu('v', 0, 80, '80g'), gpu('v', 1, 80, '80g')]
         busy = [run(f'a{i}', f'x{i}', 'v/0', vram=16, line='vision') for i in range(4)] + [run(f'b{i}', f'y{i}', 'v/1', vram=16, line='vision') for i in range(3)]
         big = task('big', vram=28, line='sm', submit=NOW - 1500)
         small = task('small', vram=16, line='vision', submit=NOW - 100)
         d = solver.solve(snap(sl, hs, [big, small], busy), NOW)
-        self.assertNotIn('v/1', [x.slot for x in d if x.task == 'small'], '预留给 big 的卡不再叠小作业')
+        self.assertNotIn('v/1', [x.slot for x in d if x.task == 'small'], 'card reserved for big must not take small backfill')
         fresh = task('big', vram=28, line='sm', submit=NOW - 60)
         d = solver.solve(snap(sl, hs, [fresh, small], busy), NOW)
-        self.assertIn('v/1', [x.slot for x in d if x.task == 'small'], '没等满 20 分钟不预留')
+        self.assertIn('v/1', [x.slot for x in d if x.task == 'small'], 'no reservation before waiting 20 min')
 
     def test_cpu_jobs_capped_by_physical_cores(self):
-        """vol 动态上限涨到 218（物理 109），纯 CPU 作业不许超过 物理核 − 每卡 8 核。"""
+        """Even when dynamic CPU cap reaches 218 (109 physical cores), CPU-only jobs cannot exceed phys_cores - 8 per GPU."""
         hs = [host('a', 'pool:a', cpu=218, cpu_phys=109)]
         sl = [gpu('a', i) for i in range(6)] + [cpu('a')]
-        cpu_runs = [run(f'c{i}', f'cj{i}', 'a/cpu', vram=0) for i in range(61)]       # 109 − 6×8 = 61 已用满
+        cpu_runs = [run(f'c{i}', f'cj{i}', 'a/cpu', vram=0) for i in range(61)]       # 109 - 6*8 = 61 saturated
         self.assertEqual(solver.solve(snap(sl, hs, [task('cnew', vram=0, prio=0)], cpu_runs), NOW), [])
         self.assertEqual(kinds(solver.solve(snap(sl, hs, [task('cnew', vram=0, prio=0)], cpu_runs[:60]), NOW))[0][0], 'run')
 
     def test_prefers_empty_slower_card_over_crowded_fast_card(self):
-        """vol A800 每卡叠 5–6 个、单作业慢 5 倍，同时 4v 有空卡。有空卡先用空卡。"""
+        """Prefer an idle slower card over a heavily stacked fast card; when both are idle, pick the faster card."""
         hs = [host('vol', 'pool:a', cpu=200), host('4v', 'pool:a', cpu=64)]
         sl = [gpu('vol', 0, 80, '80g'), gpu('4v', 0, 24, '24g')]
         busy = [run(f'r{i}', f'x{i}', 'vol/0', vram=12) for i in range(4)]
         s = snap(sl, hs, [task('new', vram=12, est_s=3600)], busy, tier_speed={'80g': 0.7, '24g': 1.0})
         self.assertEqual(kinds(solver.solve(s, NOW)), [('run', 'new', '4v/0')])
         s = snap(sl, hs, [task('new', vram=12, est_s=3600)], [], tier_speed={'80g': 0.7, '24g': 1.0})
-        self.assertEqual(kinds(solver.solve(s, NOW)), [('run', 'new', 'vol/0')], '都空时仍选快卡')
+        self.assertEqual(kinds(solver.solve(s, NOW)), [('run', 'new', 'vol/0')], 'pick faster card when both idle')
 
     def test_pair_slowdown_changes_finish_estimate_with_single_matching_peer(self):
         hs = [host('a', 'pool:a', cpu=64)]
@@ -212,49 +212,49 @@ class SolverTests(unittest.TestCase):
         self.assertEqual(with_measurement._sharing_factor(new, slot, 0.5), 3)
 
     def test_stops_stacking_when_throughput_saturates(self):
-        """用户“每张卡的吞吐要压榨到最高”：同族实测叠 3 个时整卡吞吐比叠 2 个只高 5%（<15%），不再往这张卡叠；
-        增幅够大或没有 k+1 样本（且最近一个已跑满 10 分钟）时照常叠；11-19 起卡上混了别的族也照样拦。"""
+        """Stop stacking when 2->3 whole-card throughput gain is +5% (<15%); continue when gain is large or k+1 sample is missing;
+        also gate mixed families using the candidate task's throughput table."""
         hs = [host('a', 'pool:a', cpu=64)]
         sl = [gpu('a', 0, 80, '80g')]
         two = [run(f'r{i}', f'exp-f{i}', 'a/0', vram=4, family='exp') for i in range(2)]
         new = task('exp-f9', vram=4, family='exp')
-        sat = {('exp', '80g'): {1: 1.0, 2: 0.70, 3: 0.49}}          # 整卡 1.0 → 1.40 → 1.47
-        self.assertEqual(solver.solve(snap(sl, hs, [new], two, thru=sat), NOW), [], '再叠一个只多 5%：不叠')
-        good = {('exp', '80g'): {1: 1.0, 2: 0.70, 3: 0.60}}         # 1.40 → 1.80（+29%）
+        sat = {('exp', '80g'): {1: 1.0, 2: 0.70, 3: 0.49}}          # Whole card 1.0 -> 1.40 -> 1.47
+        self.assertEqual(solver.solve(snap(sl, hs, [new], two, thru=sat), NOW), [], 'only +5% gain: do not stack')
+        good = {('exp', '80g'): {1: 1.0, 2: 0.70, 3: 0.60}}         # 1.40 -> 1.80 (+29%)
         self.assertEqual(kinds(solver.solve(snap(sl, hs, [new], two, thru=good), NOW)), [('run', 'exp-f9', 'a/0')])
-        unk = {('exp', '80g'): {1: 1.0, 2: 0.70}}                   # 没有“叠 3 个”的样本：继续探索
+        unk = {('exp', '80g'): {1: 1.0, 2: 0.70}}                   # Missing k=3 sample: continue probing
         self.assertEqual(kinds(solver.solve(snap(sl, hs, [new], two, thru=unk), NOW)), [('run', 'exp-f9', 'a/0')])
         mixed = [run('r0', 'exp-f0', 'a/0', vram=4, family='exp'), run('r1', 'oth', 'a/0', vram=4, family='oth')]
-        self.assertEqual(solver.solve(snap(sl, hs, [new], mixed, thru=sat), NOW), [], '11-19：混族也拦（按待放作业的族查吞吐表）')
+        self.assertEqual(solver.solve(snap(sl, hs, [new], mixed, thru=sat), NOW), [], 'mixed family also gated by candidate throughput table')
         sl2 = sl + [gpu('a', 1, 80, '80g')]
-        self.assertEqual(kinds(solver.solve(snap(sl2, hs, [new], two, thru=sat), NOW)), [('run', 'exp-f9', 'a/1')], '有空卡去空卡')
+        self.assertEqual(kinds(solver.solve(snap(sl2, hs, [new], two, thru=sat), NOW)), [('run', 'exp-f9', 'a/1')], 'use idle card when available')
 
-    # ---------------------------------------------------------------- 11-19 重训练叠放闸门 + 关键路径
+    # ---------------------------------------------------------------- Heavy training stack gate + critical path
     def test_stackgate_a800_no_baseline_one_per_round_then_wait_10min(self):
-        """A800 实测：单个 2.49 step/s，叠 4 个合计 2.40。没有吞吐样本：空卡一轮只加一个；10 分钟内不加第二个；满 10 分钟再探 +1。"""
+        """Without throughput samples: add at most 1 heavy job per round; wait 10m before probing +1."""
         hs = [host('vol', 'pool:vol', cpu=96)]
         sl = [gpu('vol', 0, 79.5, '80g')]
         jobs = [task(f'ng-f{i}', vram=8, family='ng', submit=i) for i in range(4)]
         d = solver.solve(snap(sl, hs, jobs), NOW)
-        self.assertEqual(kinds(d), [('run', 'ng-f0', 'vol/0')], '空卡一轮只加一个重训练')
+        self.assertEqual(kinds(d), [('run', 'ng-f0', 'vol/0')], 'empty card takes at most 1 heavy job per round')
         one = [run('r0', 'ng-f0', 'vol/0', vram=8, family='ng', started=NOW - 300)]
         s = snap(sl, hs, jobs[1:], one)
-        self.assertEqual(solver.solve(s, NOW), [], '最近一个才跑 5 分钟：不叠')
+        self.assertEqual(solver.solve(s, NOW), [], 'latest ran only 5 min: do not stack')
         why = solver.explain(s, 'ng-f1', NOW)['hosts'][0]['slots'][0]
-        self.assertIn('等满 10 分钟测速后再叠', why)
+        self.assertIn('waiting 10m to measure throughput', why)
         one = [run('r0', 'ng-f0', 'vol/0', vram=8, family='ng', started=NOW - 601)]
-        self.assertEqual(kinds(solver.solve(snap(sl, hs, jobs[1:], one), NOW)), [('run', 'ng-f1', 'vol/0')], '满 10 分钟：只探 +1')
-        # 测到了：叠 1→2 合计 2.49→2.46（−1%），停在 1 个
+        self.assertEqual(kinds(solver.solve(snap(sl, hs, jobs[1:], one), NOW)), [('run', 'ng-f1', 'vol/0')], 'after 10 min: probe +1')
+        # Measured: 1->2 total throughput 2.49->2.46 (-1%), stop at 1
         thru = {('ng', '80g'): {1: 2.49, 2: 1.23}}
         s = snap(sl, hs, jobs[1:], one, thru=thru)
         self.assertEqual(solver.solve(s, NOW), [])
-        self.assertIn('实测叠加增益', solver.explain(s, 'ng-f1', NOW)['hosts'][0]['slots'][0])
+        self.assertIn('measured stacking gain', solver.explain(s, 'ng-f1', NOW)['hosts'][0]['slots'][0])
 
     def test_stackgate_h200_stops_at_4(self):
-        """H200 实测：4 个合计 4.60，7 个 4.71。增幅 ≥15% 才叠：1→2→3→4 都够，4→5 只 +3%，停在 4。"""
+        """Require >=15% gain to stack: 1->2->3->4 qualify, 4->5 only +3%, so stop at 4."""
         hs = [host('h', 'pool:h', cpu=200)]
         sl = [gpu('h', 0, 136, '141g')]
-        thru = {('ng', '141g'): {1: 2.2, 2: 1.5, 3: 1.25, 4: 1.15, 5: 0.95}}   # 合计 2.2→3.0→3.75→4.6→4.75
+        thru = {('ng', '141g'): {1: 2.2, 2: 1.5, 3: 1.25, 4: 1.15, 5: 0.95}}   # Total 2.2->3.0->3.75->4.6->4.75
         new = task('ng-f9', vram=8, family='ng')
         for k, ok in ((1, True), (2, True), (3, True), (4, False), (5, False)):
             rs = [run(f'r{i}', f'ng-f{i}', 'h/0', vram=8, family='ng', started=NOW - 60) for i in range(k)]
@@ -262,16 +262,16 @@ class SolverTests(unittest.TestCase):
             self.assertEqual(bool(d), ok, f'k={k}')
 
     def test_stackgate_light_jobs_keep_filling(self):
-        """实测忙碌率 < 0.35 的轻作业不受闸门限制：一轮里照样按显存塞满一张卡。"""
+        """Light jobs (measured busy < 0.35) bypass stack gate and fill remaining card VRAM in one round."""
         hs = [host('a', 'pool:a', cpu=64)]
         sl = [gpu('a', 0, 80, '80g')]
-        rs = [run(f'r{i}', f'ng-f{i}', 'a/0', vram=8, family='ng', started=NOW - 30) for i in range(3)]   # 3 个重训练刚起
+        rs = [run(f'r{i}', f'ng-f{i}', 'a/0', vram=8, family='ng', started=NOW - 30) for i in range(3)]   # 3 newly started heavy jobs
         evals = [task(f'ev-{i}', vram=4, family='ev', submit=i) for i in range(6)]
         d = solver.solve(snap(sl, hs, evals, rs, fam_sm={'ev': 0.2, 'ng': 0.9}), NOW)
         self.assertEqual(len(d), 6)
         self.assertEqual({x.slot for x in d}, {'a/0'})
         d = solver.solve(snap(sl, hs, evals, rs, fam_sm={'ev': 0.5, 'ng': 0.9}), NOW)
-        self.assertEqual(d, [], '同样的作业实测 0.5 = 重训练：被拦')
+        self.assertEqual(d, [], 'same jobs with measured 0.5 SM are heavy and gated')
 
     def test_stackgate_mixed_families_still_gated(self):
         hs = [host('a', 'pool:a', cpu=64)]
@@ -279,15 +279,15 @@ class SolverTests(unittest.TestCase):
         rs = [run('r0', 'x-f0', 'a/0', vram=8, family='x', started=NOW - 60),
               run('r1', 'y-f0', 'a/0', vram=8, family='y', started=NOW - 60)]
         new = task('z-f0', vram=8, family='z')
-        self.assertEqual(solver.solve(snap(sl, hs, [new], rs), NOW), [], '混族、无样本、最近一个才 1 分钟：不叠')
-        thru = {('z', '80g'): {2: 1.0, 3: 0.70}}            # 待放作业的族：2→3 合计 2.0→2.1（+5%）
+        self.assertEqual(solver.solve(snap(sl, hs, [new], rs), NOW), [], 'mixed family without samples and 1m age: blocked')
+        thru = {('z', '80g'): {2: 1.0, 3: 0.70}}            # Candidate family: 2->3 total 2.0->2.1 (+5%)
         rs = [dataclasses.replace(r, started_ts=NOW - 3600) for r in rs]
-        self.assertEqual(solver.solve(snap(sl, hs, [new], rs, thru=thru), NOW), [], '混族也按待放作业族的吞吐表拦')
+        self.assertEqual(solver.solve(snap(sl, hs, [new], rs, thru=thru), NOW), [], 'mixed family gated by candidate family throughput')
         thru = {('z', '80g'): {2: 1.0, 3: 0.80}}            # +20%
         self.assertEqual(len(solver.solve(snap(sl, hs, [new], rs, thru=thru), NOW)), 1)
         rs2 = rs + [run('r2', 'w-f0', 'a/0', vram=8, family='w', started=NOW - 3600)]
         self.assertEqual(solver.solve(snap(sl, hs, [new], rs2, fam_sm={'w': 0.1}, thru={('z', '80g'): {2: 1.0, 3: 0.70}}), NOW), [],
-                         '轻作业不计入 k（k=2，按 2→3 的样本拦）')
+                         'light job excluded from k (k=2 gated by 2->3 sample)')
 
     def test_stackgate_card_util_below_80_allows(self):
         hs = [host('a', 'pool:a', cpu=64)]
@@ -295,54 +295,53 @@ class SolverTests(unittest.TestCase):
         rs = [run('r0', 'ng-f0', 'a/0', vram=8, family='ng', started=NOW - 240)]
         new = task('ng-f1', vram=8, family='ng')
         sat = {('ng', '80g'): {1: 2.0, 2: 1.0}}
-        self.assertEqual(len(solver.solve(snap(sl, hs, [new], rs, thru=sat, slot_util={'a/0': 0.55}), NOW)), 1, 'util 55% < 80%：真有余量就叠')
-        self.assertEqual(solver.solve(snap(sl, hs, [new], rs, thru=sat, slot_util={'a/0': 0.95}), NOW), [], 'util 95%：按吞吐表拦')
+        self.assertEqual(len(solver.solve(snap(sl, hs, [new], rs, thru=sat, slot_util={'a/0': 0.55}), NOW)), 1, 'util 55% < 80%: headroom allows stacking')
+        self.assertEqual(solver.solve(snap(sl, hs, [new], rs, thru=sat, slot_util={'a/0': 0.95}), NOW), [], 'util 95%: gated by throughput table')
         young = [run('r0', 'ng-f0', 'a/0', vram=8, family='ng', started=NOW - 60)]
-        self.assertEqual(solver.solve(snap(sl, hs, [new], young, slot_util={'a/0': 0.2}), NOW), [], '最新作业才 1 分钟（加载期 util 偏低）不算数')
+        self.assertEqual(solver.solve(snap(sl, hs, [new], young, slot_util={'a/0': 0.2}), NOW), [], 'latest job < settle window (loading phase) ignored')
         two = [task('ng-f1', vram=8, family='ng'), task('ng-f2', vram=8, family='ng', submit=1)]
         d = solver.solve(snap(sl, hs, two, rs, slot_util={'a/0': 0.3}), NOW)
-        self.assertEqual(len(d), 1, 'util 低也每轮每卡只加一个')
+        self.assertEqual(len(d), 1, 'even with low util, add at most 1 heavy job per card per round')
 
     def test_foreign_occupancy_penalised_on_idle_looking_card(self):
-        """本池在这张卡上没有作业、但卡 util 高（全是外部进程）→
-        先放实测空闲的那张卡；两张都看着“空”时不再一视同仁。"""
+        """When a card has no own jobs but high external util, prefer the truly idle card."""
         hs = [host('a', 'pool:a', cpu=64)]
         sl = [gpu('a', 0, 80, '80g'), gpu('a', 1, 80, '80g')]
         new = task('x-f0', vram=4)
         d = solver.solve(snap(sl, hs, [new], (), slot_util={'a/0': 0.9}) if False else
                          snap(sl, hs, [new], (), slot_util={'a/0': 0.9}), NOW)
         self.assertEqual(len(d), 1)
-        self.assertEqual(d[0].slot, 'a/1', '避开外部占用高的 a/0')
+        self.assertEqual(d[0].slot, 'a/1', 'avoid externally busy a/0')
         d2 = solver.solve(snap(sl, hs, [task('y-f0', vram=4)], (), slot_util={'a/0': 0.0, 'a/1': 0.0}), NOW)
-        self.assertEqual(d2[0].slot, 'a/0', '都空闲时按原规则选 a/0')
+        self.assertEqual(d2[0].slot, 'a/0', 'pick a/0 when both are idle')
 
     def test_critical_path_ordering_and_solo(self):
-        """后代多的先出队：同优先级、提交更晚但有 24 个后代的训练先拿到唯一的卡；后代 ≥5 的重训练不与其他重训练同卡。"""
+        """Tasks with more descendants dequeue first; heavy training with >=5 descendants avoids sharing with other heavy training."""
         hs = [host('a', 'pool:a', cpu=64)]
         sl = [gpu('a', 0, 20)]
         early, crit = task('leaf', vram=12, submit=0), task('trunk', vram=12, submit=5)
         d = solver.solve(snap(sl, hs, [early, crit], desc={'trunk': 24}), NOW)
         self.assertEqual(kinds(d), [('run', 'trunk', 'a/0')])
         d = solver.solve(snap(sl, hs, [early, crit], desc={'trunk': 24}, params={'crit_w': 0.0}), NOW)
-        self.assertEqual(kinds(d), [('run', 'leaf', 'a/0')], 'crit_w=0 关掉')
+        self.assertEqual(kinds(d), [('run', 'leaf', 'a/0')], 'disabled when crit_w=0')
         sl = [gpu('a', 0, 80, '80g')]
         old = [run('r0', 'trunk0', 'a/0', vram=8, started=NOW - 3600)]
         new = task('other', vram=8)
-        self.assertEqual(len(solver.solve(snap(sl, hs, [new], old), NOW)), 1, '对照：探索期满可叠')
+        self.assertEqual(len(solver.solve(snap(sl, hs, [new], old), NOW)), 1, 'control: stackable after probe window')
         big_old = [run('r0', 'trunk0', 'a/0', vram=20, started=NOW - 3600)]
-        self.assertEqual(solver.solve(snap(sl, hs, [task('other', vram=20)], big_old, desc={'trunk0': 5}), NOW), [], '卡上有关键路径重训练：不叠重训练')
-        self.assertEqual(solver.solve(snap(sl, hs, [task('other', vram=20)], big_old, desc={'other': 6}), NOW), [], '待放的是关键路径重训练：不去有重训练的卡')
-        # 11-20 小作业例外：80G 卡、都 ≤16 GiB → 关键路径也可叠到每卡 3 个
-        self.assertEqual(len(solver.solve(snap(sl, hs, [new], old, desc={'trunk0': 5}), NOW)), 1, '小作业：卡上关键路径训练也可叠')
-        self.assertEqual(len(solver.solve(snap(sl, hs, [task('other', vram=14)], old, desc={'other': 6}), NOW)), 1, '小作业：关键路径训练可去有小训练的卡')
+        self.assertEqual(solver.solve(snap(sl, hs, [task('other', vram=20)], big_old, desc={'trunk0': 5}), NOW), [], 'critical-path heavy job on card blocks heavy stacking')
+        self.assertEqual(solver.solve(snap(sl, hs, [task('other', vram=20)], big_old, desc={'other': 6}), NOW), [], 'critical-path heavy candidate avoids card with heavy job')
+        # Small-job exception on 80G card: all <=16 GiB allows up to 3 per card even on critical path
+        self.assertEqual(len(solver.solve(snap(sl, hs, [new], old, desc={'trunk0': 5}), NOW)), 1, 'small-job exception allows stacking with critical-path job')
+        self.assertEqual(len(solver.solve(snap(sl, hs, [task('other', vram=14)], old, desc={'other': 6}), NOW)), 1, 'small critical-path job can share with small job')
         three = [run(f'r{i}', f'trunk{i}', 'a/0', vram=14, started=NOW - 3600) for i in range(3)]
-        self.assertEqual(solver.solve(snap(sl, hs, [task('other', vram=14)], three, desc={'trunk0': 5}), NOW), [], '小作业例外最多 3 个')
-        self.assertEqual(solver.solve(snap(sl, hs, [task('other', vram=14)], big_old, desc={'trunk0': 5}), NOW), [], '卡上已有大作业：不适用小作业例外')
+        self.assertEqual(solver.solve(snap(sl, hs, [task('other', vram=14)], three, desc={'trunk0': 5}), NOW), [], 'small-job exception caps at 3')
+        self.assertEqual(solver.solve(snap(sl, hs, [task('other', vram=14)], big_old, desc={'trunk0': 5}), NOW), [], 'large job on card disables small-job exception')
         sl24 = [gpu('a', 0, 40, '40g')]
-        self.assertEqual(solver.solve(snap(sl24, hs, [task('other', vram=8)], old, desc={'trunk0': 5}), NOW), [], '小卡不适用小作业例外')
+        self.assertEqual(solver.solve(snap(sl24, hs, [task('other', vram=8)], old, desc={'trunk0': 5}), NOW), [], 'small card does not qualify for small-job exception')
         sl = [gpu('a', 0, 80, '80g')]
         self.assertEqual(len(solver.solve(snap(sl, hs, [task('ev', vram=4, family='ev')], old, desc={'trunk0': 5}, fam_sm={'ev': 0.1}), NOW)), 1,
-                         '轻作业照样可以上')
+                         'light jobs still allowed')
 
     def test_array_expands_and_drains_at_item_boundary(self):
         hs = [host('a', 'pool:a')]
@@ -378,37 +377,37 @@ class SolverTests(unittest.TestCase):
         cc = frozenset({'colab'})
         ch = host('colab', 'pool:drive', caps=cc)
         acq = [gpu('colab', i, 22, 'l4', state='acquirable', acquire_cost=1.6, boot_s=90, release_idle_s=60) for i in range(2)]
-        # 只开一台：同一时刻最多一台 Colab 在开机，且同族首个没稳定前不扇出
+        # Acquire at most 1 Colab VM at a time; do not fan out before first family member settles
         ts = [task(f'fam-f{i}', vram=10, submit=i, requires_cap=cc, family='fam', est_s=600) for i in range(2)]
         d = solver.solve(snap(acq, [ch], ts), NOW)
         self.assertEqual([x.kind for x in d], ['acquire'])
-        # 另一台正在开机：不再开第二台
+        # Another VM is booting: do not acquire a second
         boot = [gpu('colab', 0, 22, 'l4', state='booting', acquire_cost=1.6, boot_s=90), acq[1]]
         self.assertEqual(solver.solve(snap(boot, [ch], [task('other', vram=10, requires_cap=cc, family='o')]), NOW), [])
-        # 同族首个刚跑 30 s：已开机的空卡也不派第二个；跑满 60 s 后可以
+        # First family task ran 30s: wait before fanning out; allowed after 60s
         up = [gpu('colab', 0, 22, 'l4', acquire_cost=1.6, boot_s=90), gpu('colab', 1, 22, 'l4', acquire_cost=1.6, boot_s=90)]
         r = run('r', 'fam-f0', 'colab/0', vram=10, started=NOW - 30, family='fam')
         t1 = task('fam-f1', vram=10, requires_cap=cc, family='fam', est_s=600)
         self.assertEqual(solver.solve(snap(up, [ch], [t1], [r]), NOW), [])
         r = run('r', 'fam-f0', 'colab/0', vram=10, started=NOW - 61, family='fam')
         self.assertEqual(kinds(solver.solve(snap(up, [ch], [t1], [r]), NOW)), [('run', 'fam-f1', 'colab/1')])
-        # > 6 h 且不可续跑：不上 Colab；可续跑则可以
+        # > 6h and non-resumable: blocked from Colab; resumable allowed
         long = task('long', vram=10, requires_cap=cc, est_s=7 * 3600)
         self.assertEqual(solver.solve(snap(up, [ch], [long]), NOW), [])
         self.assertIn('6 h', solver.explain(snap(up, [ch], [long]), 'long', NOW)['hosts'][0]['reason'])
         longr = task('long', vram=10, requires_cap=cc, est_s=7 * 3600, resumable=True)
         self.assertEqual(len(solver.solve(snap(up, [ch], [longr]), NOW)), 1)
-        # 开机代价逐卡：放得下时先开便宜的 L4，而不是显存更大的 A100
+        # Per-card acquire cost: prefer cheaper L4 when task fits rather than larger A100
         mix = [gpu('colab', 0, 22, 'l4', state='acquirable', acquire_cost=1.0, boot_s=90),
                gpu('colab', 2, 38, 'a100', state='acquirable', acquire_cost=3.5, boot_s=90)]
         self.assertEqual(kinds(solver.solve(snap(mix, [ch], [task('s', vram=4, requires_cap=cc)]), NOW)), [('acquire', 'colab/0', 'colab/0')])
         self.assertEqual(kinds(solver.solve(snap(mix, [ch], [task('b', vram=30, requires_cap=cc)]), NOW)), [('acquire', 'colab/2', 'colab/2')])
-        # 纯 CPU 作业不上 Colab
+        # CPU-only tasks never run on Colab
         self.assertEqual(solver.solve(snap(up + [cpu('colab')], [ch], [task('c', vram=0, requires_cap=cc)]), NOW), [])
-        # 空闲 60 s 释放
+        # Release after 60s idle
         idle = [gpu('colab', 0, 22, 'l4', state='up', acquire_cost=1.6, boot_s=90, idle_since=NOW - 60, release_idle_s=60)]
         cslot = SlotV('colab/cpu', 'colab', None, 'cpu', acquire_cost=1.6, idle_since=NOW - 600, release_idle_s=60)
-        self.assertEqual(kinds(solver.solve(snap(idle + [cslot], [ch]), NOW)), [('release', 'colab/0', 'colab/0')], 'CPU 槽不开关机')
+        self.assertEqual(kinds(solver.solve(snap(idle + [cslot], [ch]), NOW)), [('release', 'colab/0', 'colab/0')], 'CPU slots never acquire/release')
         idle = [gpu('colab', 0, 22, 'l4', state='up', acquire_cost=1.6, boot_s=90, idle_since=NOW - 30, release_idle_s=60)]
         self.assertEqual(solver.solve(snap(idle, [ch]), NOW), [])
 
@@ -416,25 +415,25 @@ class SolverTests(unittest.TestCase):
         cc = frozenset({'colab'})
         hs = [host('a', 'pool:a', caps=cc), host('colab', 'pool:drive', caps=cc)]
         cl = gpu('colab', 0, 22, 'l4', state='acquirable', acquire_cost=1.0, boot_s=90)
-        t = task('t', vram=20, requires_cap=cc, est_s=600)           # Colab L4：90 + 60 + 600/0.5 = 1350 s
+        t = task('t', vram=20, requires_cap=cc, est_s=600)           # Colab L4: 90 + 60 + 600/0.5 = 1350 s
         busy = lambda left, known=True: run('r', 'x', 'a/0', vram=20, started=NOW - (3600 - left), est_s=3600, est_known=known)
-        # 本地还要 30 分钟才空（2400 s 完成）：早 1050 s ≥ 600 → 开 Colab
+        # Local free in 30m (2400s total): Colab saves 1050s >= 600s -> acquire Colab
         d = solver.solve(snap([gpu('a', 0), cl], hs, [t], [busy(1800)]), NOW)
         self.assertEqual(kinds(d), [('acquire', 'colab/0', 'colab/0')])
-        # 本地 10 分钟后空（1200 s 完成）：不开 Colab，why 写清楚
+        # Local free in 10m (1200s total): do not acquire Colab; explain reason
         s = snap([gpu('a', 0), cl], hs, [t], [busy(600)])
         self.assertEqual(solver.solve(s, NOW), [])
         why = {r['host']: r['reason'] for r in solver.explain(s, 't', NOW)['hosts']}
-        self.assertIn('未达 10 分钟收益', why['colab'])
-        self.assertIn('本地预计 20 分钟', why['colab'])
-        # 本地作业没自报 est：估不出剩余，保守不溢出
+        self.assertIn('below 10m min gain', why['colab'])
+        self.assertIn('local ETA 20m', why['colab'])
+        # Local job has no declared est: cannot estimate remaining time, do not spill
         self.assertEqual(solver.solve(snap([gpu('a', 0), cl], hs, [t], [busy(1800, known=False)]), NOW), [])
-        # 已超时的本地作业同样估不出
+        # Overdue local job also cannot estimate remaining time
         self.assertEqual(solver.solve(snap([gpu('a', 0), cl], hs, [t], [busy(-100)]), NOW), [])
-        # 收益门槛与速度系数可配置（compute_policy.json colab.min_gain_s / speed）
+        # Min gain and speed factor configurable via colab.min_gain_s / speed
         s = snap([gpu('a', 0), cl], hs, [t], [busy(600)], params={'colab_min_gain_s': 0, 'colab_speed': {'l4': 1.0}})
         self.assertEqual(kinds(solver.solve(s, NOW)), [('acquire', 'colab/0', 'colab/0')])
-        # 只能去 Colab（pools=pool:drive）：没有本地可比，直接开
+        # Colab-only (pools=pool:drive): no local alternative, acquire directly
         only = task('o', vram=20, requires_cap=cc, est_s=600, pools=frozenset({'pool:drive'}))
         self.assertEqual(kinds(solver.solve(snap([gpu('a', 0), cl], hs, [only], [busy(60)]), NOW)), [('acquire', 'colab/0', 'colab/0')])
 
@@ -443,12 +442,12 @@ class SolverTests(unittest.TestCase):
         hs = [host('a', 'pool:a', caps=cc), host('colab', 'pool:drive', caps=cc)]
         cl = gpu('colab', 0, 22, 'l4', state='acquirable', acquire_cost=1.0, boot_s=90)
         t = task('t', vram=20, requires_cap=cc, est_s=600)
-        # 本地卡空着：平时留在本地
+        # Local card idle: normally stay local
         self.assertEqual(kinds(solver.solve(snap([gpu('a', 0), cl], hs, [t], []), NOW))[0][0], 'run')
-        # 消耗模式：Colab-ready 作业优先去 Colab
+        # Burn mode: Colab-ready jobs prefer Colab
         s = snap([gpu('a', 0), cl], hs, [t], [], params={'colab_burn': True})
         self.assertEqual(kinds(solver.solve(s, NOW)), [('acquire', 'colab/0', 'colab/0')])
-        # 没声明 colab 的作业不受影响
+        # Jobs without colab cap unaffected
         u = task('u', vram=20, est_s=600)
         self.assertEqual(kinds(solver.solve(snap([gpu('a', 0), cl], hs, [u], [], params={'colab_burn': True}), NOW))[0][0], 'run')
 
@@ -463,7 +462,7 @@ class SolverTests(unittest.TestCase):
         hs = [host('a', 'pool:a'), host('v', 'pool:vol')]
         sl = [gpu('a', 0), gpu('v', 0, 79.5, '80g'), gpu('v', 1, 79.5, '80g')]
         s = snap(sl, hs, [task('g2', fairness_group='cmp')], [run('g1', 'g1t', 'v/0', fairness_group='cmp')])
-        self.assertIn(solver.solve(s, NOW)[0].slot, ('v/0', 'v/1'), 'group stays on the 80g tier（11-19 起同机先叠在用卡，v/0 也对）')
+        self.assertIn(solver.solve(s, NOW)[0].slot, ('v/0', 'v/1'), 'group stays on 80g tier (packing onto active v/0 is valid)')
         s = snap([gpu('a', 0, 4)], [host('a', 'pool:a')], [task('heavy', vram=4, line='sm', submit=0), task('light', vram=4, line='vision', submit=1)],
                  [run('r', 'x', 'a/9', vram=40, line='sm')], line_weights={'sm': 1, 'vision': 1})
         self.assertEqual(solver.solve(s, NOW)[0].task, 'light', 'line under its share goes first')
@@ -493,9 +492,9 @@ class SolverTests(unittest.TestCase):
         self.assertEqual(solver.admit(ok, known_tasks={}), [])
         bad = Task('t', script='python tools/test/leak.py\n')
         self.assertIn("'test'", solver.admit(bad, known_tasks={})[0])
-        # 11-21 18:4x：test-* 只在像数据位置时挡（代码路径与卡目录名不算）
+        # test-* only blocks when used like a data path (code paths and card dir names are allowed)
         for ok_script in ('python $T/test_equiv_v1.py --out $XP_DATA/o\n',
-                          'cd topics/info-budget/signal-memory/paper/test-parity-audit && python run.py\n',
+                          'cd projects/demo/paper/test-parity-audit && python run.py\n',
                           'python scripts/test_fbz.py\n'):
             self.assertEqual(solver.admit(Task('t', script=ok_script, req=Req(4, 0, 1, 0)), known_tasks={}), [], ok_script)
         for bad_script in ('python run.py --split $XP_DATA/x/test-split/ids.json\n',
@@ -511,58 +510,58 @@ class SolverTests(unittest.TestCase):
         self.assertTrue(any('cycle' in w for w in solver.admit(a, known_tasks={}, batch=[a, b])))
 
     def test_best_fit_h200_soft_penalty_and_overflow(self):
-        """Best-Fit 软惩罚：小作业（≤60G）在 40G 卡有空时优先 40G、不抢 H200；别处满时仍可溢出到 H200 不造空卡。"""
+        """Best-fit soft penalty: small jobs (<=60G) prefer idle 40G over H200, but overflow to H200 when 40G is full."""
         hs = [host('gpu-cluster', 'pool:gpu-cluster'), host('gpu-node-c', 'pool:gpu-cluster')]
         sl = [gpu('gpu-cluster', 0, vram=40, tier='40g'), gpu('gpu-node-c', 0, vram=136, tier='141g')]
         ts = {'40g': 1.0, '141g': 0.55}
-        # 1. 两卡都空：30G 作业选 40G 卡而不抢更快的 H200
+        # 1. Both idle: 30G picks 40G instead of taking faster H200
         d1 = solver.solve(snap(sl, hs, [task('small30', vram=30)], tier_speed=ts), NOW)
         self.assertEqual(kinds(d1), [('run', 'small30', 'gpu-cluster/0')])
-        # 2. 120G 大作业照常上 H200
+        # 2. Large 120G job goes to H200 as usual
         d2 = solver.solve(snap(sl, hs, [task('big120', vram=120)], tier_speed=ts), NOW)
         self.assertEqual(kinds(d2), [('run', 'big120', 'gpu-node-c/0')])
-        # 3. 40G 卡已满、只有 H200 空：30G 作业仍可溢出到 H200，绝不造空卡
+        # 3. 40G full, H200 idle: 30G overflows to H200 rather than leaving it idle
         busy_booked = [run('r0', 'occ', 'gpu-cluster/0', vram=36, exclusive=True)]
         d3 = solver.solve(snap(sl, hs, [task('small30', vram=30)], busy_booked, tier_speed=ts), NOW)
         self.assertEqual(kinds(d3), [('run', 'small30', 'gpu-node-c/0')])
 
     def test_h200_only_big_job_fast_reserves_after_60s(self):
-        """>78G 只能去超大卡的排队作业等满 60s 即预留一张 H200，挡住新来的小作业反复抢跑。"""
+        """>78G jobs that require XL cards reserve an H200 after waiting 60s to prevent small jobs from jumping ahead."""
         hs = [host('gpu-node-c', 'pool:gpu-cluster')]
         sl = [gpu('gpu-node-c', 0, vram=136, tier='141g')]
-        # H200/0 上已有 1 个 30G 轻作业，剩余 106G 放不下 120G 但放得下新来的 20G
+        # H200/0 has a 30G light job; remaining 106G cannot fit 120G but could fit a 20G job
         r0 = run('r0', 'occ', 'gpu-node-c/0', vram=30, started=NOW - 300, est_s=1800)
-        big = task('big120', vram=120, prio=4, submit=NOW - 90)     # 等了 90s（≥60s，<1200s）
+        big = task('big120', vram=120, prio=4, submit=NOW - 90)     # Waited 90s (>=60s, <1200s)
         small = task('small20', vram=20, prio=5, submit=NOW - 10)
         d = solver.solve(snap(sl, hs, [big, small], [r0], fam_sm={'occ': 0.1, 'small20': 0.1}), NOW)
-        self.assertEqual(d, [], 'H200 已被等满 60s 的 120G 作业预留，小作业不得再往上叠')
+        self.assertEqual(d, [], 'H200 reserved for 120G job after 60s wait; small job must not stack')
         self.assertEqual(solver.LAST_STARVE.get('gpu-node-c/0'), 'big120')
 
     def test_card_cpu_stack_cap_spreads_heavy_cpu_jobs_and_allows_light(self):
-        """vol 形态（128 物理核 / 8 卡 → 单卡叠放 CPU 上限 24 核）拦住多个 16 核高核作业叠在同一张卡上，
-        强制散开到空卡；轻作业（cpu_lent 后 D.cpu=2）仍可照常同卡叠放。"""
+        """8-GPU host (128 phys cores -> 24-core per-card stack cap) spreads 16-core jobs across idle cards;
+        light jobs (D.cpu=2 after cpu_lend) still stack normally."""
         hs = [HostV('gpu-node-a', 'pool:vol', 218.0, 1880.0, False, frozenset(), frozenset({'pool:vol'}), 128.0)]
         sl = [gpu('gpu-node-a', i, vram=79.5, tier='80g') for i in range(8)]
-        # 卡 0 已有 1 个 16 核 eval（rawpng-f0），再放 1 个 16 核 eval（rawpng-f1）：16+16=32 > 24，不得叠在卡 0，须放到空卡
+        # Card 0 runs a 16-core eval; second 16-core eval (16+16=32 > 24) must spread to an idle card
         r0 = run('r0', 'rawpng-f0', 'gpu-node-a/0', vram=17, cpu=16, kind='eval')
         t1 = task('rawpng-f1', vram=12, cpu=16, kind='eval')
         d1 = solver.solve(snap(sl, hs, [t1], [r0], fam_sm={'rawpng-f0': 0.1, 'rawpng-f1': 0.1}), NOW)
         self.assertEqual(len(d1), 1)
-        self.assertNotEqual(d1[0].slot, 'gpu-node-a/0', '高核作业不得叠满单卡 CPU 上限')
-        # 只有卡 0 可用时：卡 0 有 16 核作业 → 新 16 核作业放不下且 explain 报单卡 CPU 上限；卡 0 若是借出后 2 核轻作业 → 可叠
+        self.assertNotEqual(d1[0].slot, 'gpu-node-a/0', 'high-CPU job must not exceed per-card CPU stack cap')
+        # With only card 0 available: 16+16 blocked and explain reports per-card CPU cap; 2-core lent job allows stacking
         sl1 = [gpu('gpu-node-a', 0, vram=79.5, tier='80g')]
         hs1 = [HostV('gpu-node-a', 'pool:vol', 218.0, 1880.0, False, frozenset(), frozenset({'pool:vol'}), 16.0)]
         d_blk = solver.solve(snap(sl1, hs1, [t1], [r0], fam_sm={'rawpng-f0': 0.1, 'rawpng-f1': 0.1}), NOW)
         self.assertEqual(d_blk, [])
         ex = solver.explain(snap(sl1, hs1, [t1], [r0], fam_sm={'rawpng-f0': 0.1, 'rawpng-f1': 0.1}), 'rawpng-f1', NOW)
-        self.assertTrue(any('同卡叠放 CPU 记账' in s for s in ex['hosts'][0]['slots']), ex)
+        self.assertTrue(any('co-located CPU booking' in s for s in ex['hosts'][0]['slots']), ex)
         r_light = run('r_l', 'exp', 'gpu-node-a/0', vram=25, cpu=2, kind='eval')
         d_ok = solver.solve(snap(sl1, hs1, [t1], [r_light], fam_sm={'exp': 0.1, 'rawpng-f1': 0.1}), NOW)
         self.assertEqual(kinds(d_ok), [('run', 'rawpng-f1', 'gpu-node-a/0')])
 
 
 def bench_snapshot(seed=7):
-    """50 卡 / 10 台主机（现有 7 台机型按比例扩到 50 卡）、40 卡上已有作业、1,000 个就绪任务（约 2/9 纯 CPU）。"""
+    """50 cards / 10 hosts, 40 occupied cards, 1,000 ready tasks (~2/9 CPU-only)."""
     rng = random.Random(seed)
     spec = [('hub-host', 'pool:hub-host', 1, 21, '24g', 16), ('cloud-4gpu', 'pool:4v', 4, 22, '24g', 60), ('vol', 'pool:vol', 8, 79.5, '80g', 96),
             ('gpu-node-b', 'pool:qian', 6, 22, '24g', 99), ('gpu-cluster', 'pool:gpu-node-c', 8, 32, '32g', 226), ('gpu-node-c', 'pool:gpu-node-c', 2, 136, '141g', 231),
@@ -588,8 +587,7 @@ class SolverBench(unittest.TestCase):
     def test_single_round_50_cards_1000_tasks_under_10ms(self):
         s = bench_snapshot()
         solver.solve(s, NOW)
-        # 11-19：笔记本负载高（load 10）时单批中位数抖动 ±0.1 ms，部署门被噪声卡住。改为 5 批×60 次、取各批中位数的最小值：
-        # 算法回退会让每一批都变慢，照样拦得住；只有外部负载造成的偶发慢批被排除。
+        # Take min of 5 x 60-run batch medians to filter host load jitter while still catching algorithmic regressions.
         ts, meds = [], []
         for _ in range(5):
             b = []
@@ -602,7 +600,7 @@ class SolverBench(unittest.TestCase):
         med = min(meds) * 1e3
         print(f'\n[bench] solve 50 cards / 1000 tasks / 40 running: median {med:.2f} ms, p95 {sorted(ts)[int(len(ts) * 0.95)] * 1e3:.2f} ms, '
               f'{len(d)} decisions ({sum(x.kind == "run" for x in d)} runs)')
-        # 11-19 用户：本机调度延迟 10 ms 以内；共享 CI 虚拟机允许 25 ms 抖动余量
+        # Target < 10 ms locally; allow 25 ms headroom on shared CI runners
         limit_ms = 25.0 if os.environ.get('CI') else 10.0
         self.assertLess(med, limit_ms)
 
@@ -824,13 +822,13 @@ class ElasticVramAndThreeTierPolicyTests(unittest.TestCase):
         ex = solver.explain(s2, 'q-0', NOW)['hosts'][0]['slots']
         g0_note = next(n for n in ex if n.startswith('gpu-node-a/0:'))
         self.assertNotIn('fits now', g0_note)
-        self.assertIn('有效 SM', g0_note)
+        self.assertIn('effective SM load', g0_note)
 
         s_sat = snap([sl[0]], hs, [queued[0]], [runs_full[0]], slot_util={'gpu-node-a/0': 0.95}, params=params)
         self.assertEqual(solver.solve(s_sat, NOW), [])
         ex_sat = solver.explain(s_sat, 'q-0', NOW)['hosts'][0]['slots'][0]
         self.assertNotIn('fits now', ex_sat)
-        self.assertIn('满载', ex_sat)
+        self.assertIn('saturated', ex_sat)
 
         s3 = snap(sl, hs, queued, runs_full[:4], slot_util={'gpu-node-a/0': 0.95, 'gpu-node-a/2': 0.95}, params=params)
         d3 = solver.solve(s3, NOW)

@@ -95,7 +95,7 @@ def demo_policy_template(cfg):
         g_prio = {str(i): 5 for i in range(n)}
         if m != "cloud-pool":
             ga[m] = g_acc
-        mode = "激进" if m == "workstation" else "正常"
+        mode = "greedy" if m == "workstation" else "balanced"
         pmach[m] = {"mode": mode, "gpu_priority": g_prio, "max_cards": None, "note": notes.get(m, ""), "base_cards": bases.get(m, 1)}
         params[m] = {
             "mode": mode, "role": role_of.get(m, "shared_queue"), "gpu_cap_gib": caps.get(m, 24),
@@ -108,7 +108,7 @@ def demo_policy_template(cfg):
             "base_cards": bases.get(m, 1), "yield_mem_frac": 0.75 if m == "gpu-node-a" else None,
             "note": notes.get(m, ""),
         }
-        presets[m] = {"收敛": {"share_util_pct": 30}, "正常": {"share_util_pct": 50}, "激进": {"share_util_pct": 80}}
+        presets[m] = {"gentle": {"share_util_pct": 30}, "balanced": {"share_util_pct": 50}, "greedy": {"share_util_pct": 80}}
     return {
         "policy": {
             "revision": 12,
@@ -202,10 +202,8 @@ class DemoHub:
             self.mode = "storm"
             n_gpu = len({d.slot for d in decs if d.kind == "run" and not d.slot.endswith("/cpu")})
             n_cpu = len({d.slot for d in decs if d.kind == "run" and d.slot.endswith("/cpu")})
-            banner = {
-                "en": f"x-kernel solved 18 mixed jobs in {self.last_solve_ms:.2f} ms -> placed {n_gpu} GPUs + {n_cpu} CPU pools · 2 hard pins softened · CPU burst routed away from workstation",
-                "zh": f"x-kernel 耗时 {self.last_solve_ms:.2f} ms 求解 18 个混合作业 -> 落位 {n_gpu} 张 GPU + {n_cpu} 个 CPU 节点 · 2 个硬钉自动软化 · CPU 洪峰绕开控制机",
-            }
+            msg = f"x-kernel solved 18 mixed jobs in {self.last_solve_ms:.2f} ms -> placed {n_gpu} GPUs + {n_cpu} CPU pools · 2 hard pins softened · CPU burst routed away from workstation"
+            banner = {"en": msg, "zh": msg}
             level = "good"
         elif action == "lend":
             self.mode = "lend"
@@ -213,40 +211,30 @@ class DemoHub:
             self.policy["gpu_access"]["gpu-node-a"]["7"] = {"state": "lent", "note": "Shared with teammate until 22:00", "since": time.strftime("%F %T"), "by": "demo-user"}
             self.policy["revision"] = int(self.policy.get("revision", 12)) + 1
             self.policy["updated"] = time.strftime("%F %T")
-            banner = {
-                "en": f"Policy v{self.policy['revision']} applied: Shared A800 GPU 6 & 7 marked LENT — scheduler drained excess work to idle GPUs with 0 failures",
-                "zh": f"规则 v{self.policy['revision']} 已生效：A800 GPU 6/7 标记为「借出给别人」— 调度器自动重排作业到其他空卡，0 失败",
-            }
+            msg = f"Policy v{self.policy['revision']} applied: Shared A800 GPU 6 & 7 marked LENT — scheduler drained excess work to idle GPUs with 0 failures"
+            banner = {"en": msg, "zh": msg}
             level = "info"
         elif action == "guard":
             self.mode = "guard"
-            banner = {
-                "en": "4m Waste Guard triggered: bad-decode-f0..f1 running at 9% GPU / 16 cores CPU -> auto family-hold (kind=perf) paused 6 queued siblings; 0 running jobs killed",
-                "zh": "4 分钟低效守卫触发：bad-decode-f0..f1 仅 9% GPU 却占满 16 核 CPU -> 自动 family hold (kind=perf) 暂停 6 个排队兄弟；在跑作业未中断",
-            }
+            msg = "4m Waste Guard triggered: bad-decode-f0..f1 running at 9% GPU / 16 cores CPU -> auto family-hold (kind=perf) paused 6 queued siblings; 0 running jobs killed"
+            banner = {"en": msg, "zh": msg}
             level = "warn"
         elif action == "fix":
             self.mode = "fixed"
-            banner = {
-                "en": "perf_kit fix verified: bad-decode-perfkit-v2 reached 94.2% GPU util -> guard auto-cleared mark and resumed all 6 queued siblings",
-                "zh": "perf_kit 修复验证通过：bad-decode-perfkit-v2 实测 GPU 忙碌 94.2% -> 守卫自动解除标记并恢复全部 6 个排队兄弟",
-            }
+            msg = "perf_kit fix verified: bad-decode-perfkit-v2 reached 94.2% GPU util -> guard auto-cleared mark and resumed all 6 queued siblings"
+            banner = {"en": msg, "zh": msg}
             level = "good"
         elif action == "fast":
             self.clock_offset += 900.0
-            banner = {
-                "en": "Simulated clock +15m: trend curves and Gantt job bars advanced",
-                "zh": "模拟时间快进 +15 分钟：趋势曲线与甘特图已推进",
-            }
+            msg = "Simulated clock +15m: trend curves and Gantt job bars advanced"
+            banner = {"en": msg, "zh": msg}
             level = "info"
         else:
             self.mode = "baseline"
             self.clock_offset = 0.0
             self.policy = self._initial_policy()
-            banner = {
-                "en": "Lab reset to baseline state (4 nodes online · 38% avg GPU util · ready for next scenario)",
-                "zh": "集群已重置为初始基线态（4 节点在线 · 平均 GPU 38% · 可随时触发新剧本）",
-            }
+            msg = "Lab reset to baseline state (4 nodes online · 38% avg GPU util · ready for next scenario)"
+            banner = {"en": msg, "zh": msg}
             level = "info"
         if st is not None:
             st.policy = copy.deepcopy(self.policy)

@@ -1,10 +1,10 @@
-"""零解码顺序二进制分片读写器（memmap + manifest）。
+"""Zero-decode sequential binary shard reader/writer (memmap + manifest).
 
-适用场景：vision 原始 PNG/AVI、multimodal 深度图/mmWave/IMU、sm 多通道生理波形。
-设计原则：
-1. 纯 CPU 作业一次性解码/预处理，写入 64 字节对齐的连续 `.bin` 分片 + `index.json`（含 sha256）。
-2. 训练与评测按 `mmap` 只读打开（fork 后惰性重开，DataLoader 多 worker 零拷贝、安全无锁）。
-3. 零外部硬依赖：无 numpy/torch 时可读写 bytes/memoryview；有 numpy/torch 时自动提供零拷贝数组与张量视图。
+Use cases: raw image/video datasets, depth/radar/IMU streams, multi-channel biosignal waveforms.
+Design:
+1. A CPU-only job decodes/preprocesses once into 64-byte-aligned `.bin` shards + `index.json` (with sha256).
+2. Training and evaluation open shards read-only via `mmap` (lazily reopened after fork for lock-free zero-copy DataLoader workers).
+3. Zero hard external dependencies: works with bytes/memoryview without numpy/torch, and returns zero-copy array/tensor views when installed.
 """
 from __future__ import annotations
 
@@ -31,7 +31,7 @@ def _pad_len(offset: int, align: int = ALIGN) -> int:
 
 
 class PackedShardWriter:
-    """将样本顺序写入定长上限的二进制分片，关闭时原子落盘 `index.json`。"""
+    """Write samples sequentially into size-bounded binary shards and atomically commit `index.json` on close."""
 
     def __init__(self, out_dir: str, shard_max_bytes: int = 2 * 1024**3, compute_sha256: bool = True):
         if shard_max_bytes < ALIGN:
@@ -80,7 +80,7 @@ class PackedShardWriter:
         dtype: str = "bytes",
         meta: dict[str, Any] | None = None,
     ) -> int:
-        """写入一条样本（64 字节对齐），返回样本整数下标。"""
+        """Append one 64-byte-aligned sample and return its integer index."""
         if self._closed:
             raise RuntimeError("PackedShardWriter is already closed")
         mv = memoryview(payload)
@@ -114,7 +114,7 @@ class PackedShardWriter:
         return idx
 
     def add_array(self, key: str, arr: Any, *, meta: dict[str, Any] | None = None) -> int:
-        """写入 numpy.ndarray 或 torch.Tensor（自动连续化、保留 shape 与 dtype）。"""
+        """Write a `numpy.ndarray` or `torch.Tensor` (made contiguous, preserving shape and dtype)."""
         mod = type(arr).__module__.split(".")[0]
         if mod == "torch":
             arr = arr.detach().cpu().contiguous()
@@ -123,7 +123,7 @@ class PackedShardWriter:
             try:
                 raw = arr.numpy().tobytes()
             except Exception:
-                # bfloat16 无法直接 .numpy()，按 uint16 视图无损存原始字节
+                # bfloat16 cannot convert directly via .numpy(); store raw bytes through a uint16 view
                 raw = arr.view(arr.new_empty((), dtype=getattr(__import__("torch"), "uint16")).dtype).numpy().tobytes()
             return self.add_bytes(key, raw, shape=shape, dtype=dtype, meta=meta)
         # numpy array or buffer-like with shape/dtype
@@ -135,7 +135,7 @@ class PackedShardWriter:
         raise TypeError(f"Unsupported array type: {type(arr)!r}")
 
     def close(self) -> dict[str, Any]:
-        """落盘并原子写入 `index.json`，返回摘要字典。"""
+        """Flush shards, atomically write `index.json`, and return a summary dict."""
         if self._closed:
             return self._summary()
         self._close_fh()
@@ -166,7 +166,7 @@ class PackedShardWriter:
 
 
 class PackedShardReader:
-    """只读零拷贝 mmap 分片读取器（跨 fork 安全：进程 PID 变化时自动重开 mmap）。"""
+    """Read-only zero-copy mmap shard reader (fork-safe: automatically reopens mmaps when PID changes)."""
 
     def __init__(self, data_dir: str):
         self.data_dir = os.path.abspath(data_dir)
@@ -210,7 +210,7 @@ class PackedShardReader:
         return mm
 
     def get_view(self, idx_or_key: int | str) -> memoryview:
-        """返回零拷贝只读 `memoryview`（调用方使用完若需释放 mmap 请 del 视图）。"""
+        """Return a zero-copy read-only `memoryview` (delete the view before closing the mmap if needed)."""
         rec = self.meta(idx_or_key)
         mm = self._ensure_mmap(rec["shard"])
         off, nb = rec["offset"], rec["nbytes"]
@@ -223,7 +223,7 @@ class PackedShardReader:
         return mm[off : off + nb]
 
     def get_array(self, idx_or_key: int | str, *, copy: bool = False) -> Any:
-        """返回零拷贝只读 `numpy.ndarray`（bfloat16 回退 uint16；copy=True 返回可写副本）。"""
+        """Return a zero-copy read-only `numpy.ndarray` (bfloat16 falls back to uint16; `copy=True` returns a writable copy)."""
         import numpy as np  # type: ignore
 
         rec = self.meta(idx_or_key)
@@ -236,7 +236,7 @@ class PackedShardReader:
         return arr.copy() if copy else arr
 
     def get_tensor(self, idx_or_key: int | str, *, copy: bool = False) -> Any:
-        """返回 `torch.Tensor`（零拷贝或可写副本，原生支持 bfloat16）。"""
+        """Return a `torch.Tensor` (zero-copy or writable copy, natively supporting bfloat16)."""
         import torch  # type: ignore
 
         rec = self.meta(idx_or_key)
@@ -253,7 +253,7 @@ class PackedShardReader:
             yield it["key"]
 
     def verify(self, sample_n: int | None = None) -> dict[str, Any]:
-        """校验分片存在、尺寸足够以及 sha256 哈希（sample_n=None 校验全量）。"""
+        """Verify shard existence, byte sizes, and sha256 hashes (`sample_n=None` checks all items)."""
         checked = bad = 0
         errors: list[str] = []
         step = 1 if not sample_n or sample_n >= len(self.items) else max(1, len(self.items) // sample_n)
@@ -302,7 +302,7 @@ class PackedShardReader:
 
 
 class PackedTorchDataset:
-    """直接喂给 `torch.utils.data.DataLoader(ds, num_workers=$XP_CPU, pin_memory=True, persistent_workers=True)`。"""
+    """Dataset wrapper ready for `torch.utils.data.DataLoader(ds, num_workers=$XP_CPU, pin_memory=True, persistent_workers=True)`."""
 
     def __init__(self, data_dir: str, transform=None, as_tensor: bool = True, copy: bool = True):
         self.data_dir = os.path.abspath(data_dir)
@@ -310,7 +310,7 @@ class PackedTorchDataset:
         self.as_tensor = as_tensor
         self.copy = copy
         self._reader: PackedShardReader | None = None
-        # 主进程先读一次长度与索引元数据，worker 内惰性建 mmap
+        # Read dataset length once in the main process; workers open mmaps lazily
         r = PackedShardReader(self.data_dir)
         self._len = len(r)
         r.close()
@@ -335,7 +335,7 @@ DELTA_STREAM_MAGIC = b"XKTDS\x01"
 
 
 def encode_shard_delta(shard_bytes: bytes | bytearray | memoryview, shard_items: list[dict[str, Any]]) -> bytes:
-    """对单个 shard-XXXXX.bin 执行无损时域差分 + 多字节位平面转置（保留对齐填充字节，解码后 sha256 100% 逐位一致）。"""
+    """Apply lossless temporal delta + multi-byte bit-plane transpose to a single shard (preserving alignment padding for bit-exact sha256)."""
     import math
     import numpy as np  # type: ignore
 
@@ -368,7 +368,7 @@ def encode_shard_delta(shard_bytes: bytes | bytearray | memoryview, shard_items:
 
 
 def decode_shard_delta(blob: bytes | bytearray | memoryview) -> bytes:
-    """逆变换还原原始 shard-XXXXX.bin 字节流（与源端 100% 比特级一致）。"""
+    """Invert `encode_shard_delta` to restore the original shard bytes bit-identically."""
     import numpy as np  # type: ignore
 
     mv = memoryview(blob)
@@ -392,7 +392,7 @@ def decode_shard_delta(blob: bytes | bytearray | memoryview) -> bytes:
 
 
 def dump_delta_stream(src_dir: str, out_stream: Any, *, compress: bool = True) -> dict[str, Any]:
-    """将整套 PackedShard 目录（含额外附属文件）编码为无损时域差分 + zstd/zlib 单流，适合跨机直灌 `/dev/shm`。"""
+    """Encode a PackedShard directory (including auxiliary files) into a lossless delta + zstd/zlib stream for fast cross-node staging."""
     import shutil
     import subprocess
     import zlib
@@ -446,7 +446,7 @@ def dump_delta_stream(src_dir: str, out_stream: Any, *, compress: bool = True) -
 
 
 def load_delta_stream(in_stream: Any, dst_dir: str, *, verify: bool = True) -> dict[str, Any]:
-    """从 `dump_delta_stream` 字节流无损还原 PackedShard 目录（可直接指向 `/dev/shm/<name>`）并核验 sha256。"""
+    """Restore a PackedShard directory from a `dump_delta_stream` byte stream (e.g. into `/dev/shm/<name>`) and verify sha256."""
     import subprocess
     import zlib
 
@@ -514,12 +514,12 @@ def _cli(argv: list[str] | None = None) -> int:
 
     ap = argparse.ArgumentParser(prog=f"python3 -m {__package__ or 'perf_kit'}.packed_dataset")
     sub = ap.add_subparsers(dest="cmd", required=True)
-    p_enc = sub.add_parser("pack-delta", help="将 PackedShard 目录编码为时域差分压缩流")
+    p_enc = sub.add_parser("pack-delta", help="Encode a PackedShard directory into a delta-compressed stream")
     p_enc.add_argument("src_dir")
-    p_enc.add_argument("out_file", nargs="?", default="-", help="输出文件路径，默认 '-' 写 stdout")
+    p_enc.add_argument("out_file", nargs="?", default="-", help="Output file path, or '-' for stdout")
     p_enc.add_argument("--no-compress", action="store_true")
-    p_dec = sub.add_parser("unpack-delta", help="从时域差分压缩流还原 PackedShard 目录并校验 sha256")
-    p_dec.add_argument("in_file", help="输入文件路径，或 '-' 从 stdin 读取")
+    p_dec = sub.add_parser("unpack-delta", help="Restore a PackedShard directory from a delta stream and verify sha256")
+    p_dec.add_argument("in_file", help="Input file path, or '-' to read from stdin")
     p_dec.add_argument("dst_dir")
     p_dec.add_argument("--no-verify", action="store_true")
     args = ap.parse_args(argv)

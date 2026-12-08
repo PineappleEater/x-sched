@@ -104,7 +104,7 @@ def pool_for_host(host: str, hub_cfg: dict | None = None, fallback_map: dict | N
         return poh[host]
     if fallback_map and host in fallback_map:
         return fallback_map[host]
-    stem = re.sub(r"-(theta|native|direct)$", "", host)
+    stem = re.sub(r"-(native|direct)$", "", host)
     return f"pool:{stem}"
 
 

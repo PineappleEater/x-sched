@@ -363,18 +363,20 @@ def batched_clustered_partial_spearman_ci(
     device: str = "auto",
     higher_is_better: bool = True,
 ) -> list[dict[str, Any]]:
-    """批量受试者/聚类级秩残差偏 Spearman 相关与 Bootstrap CI 原语。
+    """Batched subject/cluster-level rank-residual partial Spearman correlation and bootstrap CI.
 
-    利用同一聚类内所有样本在每次 Bootstrap 重采样中共享相同重数 $W_{b,g}$ 的代数性质，预先按 $G$ 个受试者
-    聚合秩设计矩阵充分统计量（$S_{ZZ}, S_{ZU}, S_{ZV}, S_{UU}, S_{VV}, S_{UV}$），一次张量乘法 + 小矩阵线性求解
-    同时算出全部 `M_arms × R_refs × B_boot` 个聚类偏 Spearman 相关系数及可选配对差值 CI（将 433s 串行循环压至毫秒级）。
+    Exploits the fact that all samples in a cluster share the same bootstrap multiplicity W_{b,g}:
+    sufficient statistics of the rank design matrix (S_ZZ, S_ZU, S_ZV, S_UU, S_VV, S_UV) are
+    pre-aggregated once across G clusters, then a single matrix multiply and small linear solve
+    computes all `M_arms x R_refs x B_boot` clustered partial Spearman correlations (plus optional
+    paired delta CIs against `baseline_idx`).
 
-    参数：
-    - `candidates`: 形状 `(M_arms, N)` 或 `(N,)` 的候选预测值；
-    - `references`: 形状 `(R_refs, N)` 或 `(N,)` 的参照真值；
-    - `covariates`: 形状 `(N, P)` 或 `(N,)` 的控制协变量（传 `None` 时退化为普通聚类 Spearman）；
-    - `clusters`: 长度 `N` 的受试者/聚类 ID 序列；
-    - `baseline_idx`: 若指定（`0 <= baseline_idx < M_arms`），额外在同一组 Bootstrap 抽样上计算相对该基线臂的配对 `delta` CI。
+    Args:
+    - `candidates`: candidate predictions of shape `(M_arms, N)` or `(N,)`.
+    - `references`: reference targets of shape `(R_refs, N)` or `(N,)`.
+    - `covariates`: control covariates of shape `(N, P)` or `(N,)` (`None` gives standard clustered Spearman).
+    - `clusters`: sequence of length `N` of subject/cluster IDs.
+    - `baseline_idx`: if set (`0 <= baseline_idx < M_arms`), also computes paired `delta` CIs on the same draws.
     """
     if not (0.0 < alpha < 1.0):
         raise ValueError(f"alpha must be in (0, 1), got {alpha!r}")

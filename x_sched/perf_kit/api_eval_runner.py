@@ -1,9 +1,13 @@
-"""受试者保序滑动窗口并发 + `fcntl` 锁预算账本 + 近闸门并发渐缩与排空长尾 ETA 原语。
+"""Order-preserving sliding-window concurrency, fcntl-locked budget ledger, and tapered-concurrency ETA primitives.
 
-覆盖复盘工单：
-- 跨受试者有界窗口并发 + 带锁预算预留/结算（`LockedBudgetLedger`）+ 仅完整受试者落盘提交（防半截受试者污染与并发冲穿预算上限）。
-- 接近预算闸门时自动渐缩并发窗口（`tapered_concurrency_limit`）+ 纳入在途请求 P95 排空长尾计算 ETA。
-- 结构化区分 `settled_usd / reserved_usd / draining` 状态与全程有效速率（`compute_api_eta`），防止把瞬时完成尖峰或排空等待误读为停滞或乐观秒完。
+Provides:
+- Bounded cross-subject sliding-window concurrency with locked budget reserve/settle
+  (`LockedBudgetLedger`) and whole-subject atomic commits (preventing partial-subject corruption
+  and concurrent budget overruns).
+- Automatic concurrency tapering near the budget gate (`tapered_concurrency_limit`) with
+  P95 in-flight drain tail included in ETA estimation.
+- Structured separation of `settled_usd / reserved_usd / draining` state and effective end-to-end
+  rate (`compute_api_eta`) so completion spikes or draining waits are not misread as stalls.
 """
 from __future__ import annotations
 
@@ -20,7 +24,7 @@ T = TypeVar("T")
 
 
 class LockedBudgetLedger:
-    """进程/线程双安全（`threading.Lock` + `fcntl.flock`）的预留-结算式 API 预算账本。"""
+    """Process- and thread-safe (`threading.Lock` + `fcntl.flock`) reserve/settle API budget ledger."""
 
     def __init__(self, ledger_path: str, *, cap_usd: float) -> None:
         if cap_usd <= 0:
@@ -76,7 +80,7 @@ class LockedBudgetLedger:
         return self._Ctx(self, write=write)
 
     def reserve(self, token_id: str, est_usd: float) -> bool:
-        """发起单次 API 调用前原子预留 `est_usd`；若 `settled + reserved + est > cap` 返回 False。"""
+        """Atomically reserve `est_usd` before an API call; returns False if `settled + reserved + est > cap`."""
         est = max(0.0, float(est_usd))
         with self._locked_state(write=True) as st:
             res = st["reservations"]
@@ -89,7 +93,7 @@ class LockedBudgetLedger:
             return True
 
     def settle(self, token_id: str, actual_usd: float) -> dict[str, Any]:
-        """调用完成后将预留转为真实结算金额 `actual_usd`。"""
+        """Convert a reservation into settled spend `actual_usd` after the call completes."""
         act = max(0.0, float(actual_usd))
         with self._locked_state(write=True) as st:
             st["reservations"].pop(str(token_id), None)
@@ -98,7 +102,7 @@ class LockedBudgetLedger:
             return self._format_snapshot(st)
 
     def release(self, token_id: str) -> dict[str, Any]:
-        """调用取消或未扣费失败时释放预留额度。"""
+        """Release a reservation when a call is cancelled or fails without billing."""
         with self._locked_state(write=True) as st:
             st["reservations"].pop(str(token_id), None)
             return self._format_snapshot(st)
@@ -130,10 +134,11 @@ def tapered_concurrency_limit(
     *,
     safety_factor: float = 1.25,
 ) -> int:
-    """近预算闸门并发渐缩：
+    """Taper concurrency near the budget gate.
 
-    当可用预算充足时放满 `max_concurrency`；接近上限时按 `available_usd / (est_unit_usd * safety_factor)`
-    线性收窄窗口至 `1`，不足 1 个完整单元时返回 `0`（进入纯排空阶段）。
+    Uses full `max_concurrency` when budget is ample; narrows linearly via
+    `available_usd / (est_unit_usd * safety_factor)` down to `1` near the cap,
+    and returns `0` (drain-only) when remaining budget is below one full unit.
     """
     mx = max(1, int(max_concurrency))
     unit = max(1e-9, float(est_unit_usd))
@@ -165,14 +170,14 @@ def compute_api_eta(
     current_window: int | None = None,
     max_window: int | None = None,
 ) -> dict[str, Any]:
-    """区分全程有效速率、预留占额与 P95 排空长尾的 API 评测进度/ETA 估算器。"""
+    """API evaluation progress/ETA estimator separating effective rate, reserved budget, and P95 drain tail."""
     el = max(1e-6, float(elapsed_s))
     done = max(0, int(completed_units))
     rem = max(0, int(remaining_units))
     eff_per_s = (done / el) if done > 0 else 0.0
     steady_rem_s = (rem / eff_per_s) if (rem > 0 and eff_per_s > 0) else (0.0 if rem == 0 else float("inf"))
 
-    # P95 单请求耗时（结合历史已完成请求与当前在途已耗时下界）
+    # P95 per-request latency (combining completed call history and elapsed in-flight lower bound)
     p95_hist = _percentile(historical_call_s, 0.95)
     p95_inflight = _percentile(inflight_latencies_s, 0.95)
     drain_tail_s = max(p95_hist, p95_inflight) if inflight_latencies_s else 0.0
@@ -235,13 +240,13 @@ def run_subject_window_eval(
     resume: bool = True,
     safety_factor: float = 1.25,
 ) -> dict[str, Any]:
-    """受试者保序滑动窗口并发 API 评测器：
+    """Order-preserving sliding-window concurrent API evaluator by subject.
 
-    1. 每次仅在受试者序列前缀开 `tapered_concurrency_limit` 个受试者并发，受试者内部条目经线程池受
-       `max_item_concurrency` 限流；
-    2. 每条请求前向 `ledger.reserve` 申请预留，完成后 `ledger.settle`；
-    3. **仅 100% 完成的受试者按原始受试者顺序原子追加 + fsync 写入 `out_jsonl`**，触及预算上限时干净排空在途请求，
-       绝不写入半截受试者记录。
+    1. Opens up to `tapered_concurrency_limit` subjects from the prefix at a time, with per-item
+       concurrency capped by `max_item_concurrency`.
+    2. Reserves budget via `ledger.reserve` before each call and settles via `ledger.settle` on completion.
+    3. Atomically appends and fsyncs only 100%-complete subjects in original order to `out_jsonl`,
+       draining cleanly at the budget cap without writing partial subjects.
     """
     os.makedirs(os.path.dirname(os.path.abspath(out_jsonl)) or ".", exist_ok=True)
     subj_counts = {str(sid): len(items) for sid, items in subjects}
@@ -259,7 +264,7 @@ def run_subject_window_eval(
         n_items = len(items)
         if n_items == 0:
             return True, []
-        # 整名受试者一次性预留所有条目预算，确保不会跑到一半因预算不足产生半截受试者
+        # Reserve all items for the subject upfront so budget exhaustion never produces a partial subject
         tokens = [f"{sid}:{idx}:{os.getpid()}:{time.monotonic_ns()}" for idx in range(n_items)]
         reserved_idx: list[int] = []
         for idx, tok in enumerate(tokens):

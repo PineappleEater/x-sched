@@ -186,8 +186,9 @@ class HubArrayMixin:
             if rc0_n >= 2:
                 t.hdr['repeat_rc0_stopped'] = dict(count=rc0_n, host=host, ts=round(now))
                 self.log('REPEAT_RC0_GUARD', task=t.id, rc0_attempts=rc0_n, host=host, state=t.state)
-                msg = (f'【紧急·连续 rc=0 熔断 · {t.id}】同一任务已出现 {rc0_n} 次 rc=0 成功尝试，'
-                       f'已停止继续派发以防重复计费/覆盖产物（当前状态 {t.state}）；请核查产出核验与归档状态。')
+                msg = (f'[REPEAT_RC0_GUARD: {t.id}] task has already exited rc=0 {rc0_n} times; '
+                       f'stopped further dispatches to prevent duplicate runs/overwrites (state={t.state}); '
+                       f'check output verification and archival status.')
                 if hasattr(self, 'alert'):
                     self.alert(msg, host)
                 if hasattr(self, 'alert_line') and t.line and t.line != 'scheduler':

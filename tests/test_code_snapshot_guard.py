@@ -117,8 +117,8 @@ class CodeSnapshotAndStageEnvLintTests(unittest.TestCase):
             hub.attempts[a.id] = a
             hub.end_attempt(a, 1, self.now + i, f'CODE_MISSING_FILE: {work_rel} | FileNotFoundError')
         self.assertEqual(hub.fam_hold[t.family].get('kind'), 'code_missing')
-        self.assertIn(f'代码快照缺文件 {work_rel}', alerts[-1][1])
-        self.assertIn('非 NAS IO', alerts[-1][1])
+        self.assertIn(f'code snapshot missing {work_rel}', alerts[-1][1])
+        self.assertIn('not a storage I/O issue', alerts[-1][1])
 
         r = GIG.tick(
             {

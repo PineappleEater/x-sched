@@ -4,10 +4,10 @@ import json, os, re, sqlite3, time
 from dataclasses import dataclass, field, asdict, fields
 from typing import NamedTuple
 
-# ---------------------------------------------------------------- 快照与决策（不可变，solver 只读这些）
+# ---------------------------------------------------------------- Snapshots & decisions (immutable, read-only for solver)
 @dataclass(frozen=True, slots=True)
 class Req:
-    """4D 资源向量：显存 GiB、SM 忙比例（0..1）、CPU 核、主机内存 GiB。"""
+    """4D resource vector: VRAM (GiB), SM busy ratio (0..1), CPU cores, host RAM (GiB)."""
     vram: float = 0.0
     sm: float = 0.0
     cpu: float = 1.0
@@ -16,18 +16,18 @@ class Req:
 
 @dataclass(frozen=True, slots=True)
 class SlotV:
-    id: str                      # "host/index"，CPU Slot 为 "host/cpu"
+    id: str                      # "host/index", or "host/cpu" for CPU slots
     host: str
-    index: str | None            # None = 纯 CPU 容量
-    tier: str                    # 卡型 24g/32g/80g/141g/cpu
-    vram: float = 0.0            # 可用显存上限 GiB
+    index: str | None            # None = CPU-only capacity
+    tier: str                    # GPU tier, e.g. 24g/32g/80g/141g/cpu
+    vram: float = 0.0            # Usable VRAM limit (GiB)
     state: str = 'up'            # up | acquirable | booting | reclaim | down
     acquire_cost: float = 0.0
     boot_s: float = 0.0
     quota_group: str = ''
     idle_since: float | None = None
     release_idle_s: float = 600.0
-    resumable_only: bool = False # 11-19 用户：gpu-node-b GPU4/5 放开但只接可续跑作业
+    resumable_only: bool = False # Only accept resumable jobs on this slot
 
 
 @dataclass(frozen=True, slots=True)
@@ -36,11 +36,11 @@ class HostV:
     pool: str
     cpu: float
     ram: float = 0.0
-    paused: bool = False         # PAUSE 文件、心跳超时、内存/磁盘低
+    paused: bool = False         # PAUSE file, stale heartbeat, or low RAM/disk
     caps: frozenset = frozenset()
-    pools: frozenset = frozenset()   # 本机能直接读到的全部池（本机池 + 共享池，如 pool:gpu-node-c）
-    cpu_phys: float = 0.0            # 物理核数（容器按配额）；纯 CPU 作业的记账上限按它算，0 = 未知（用 cpu）
-    load1m: float = 0.0              # 2026-11-23：主机 1 分钟实测负载，用于 CPU 作业智能分流
+    pools: frozenset = frozenset()   # All directly readable pools (local + shared pools, e.g. pool:shared-fs)
+    cpu_phys: float = 0.0            # Physical core count (container quota); caps CPU-only booking; 0 = unknown (use cpu)
+    load1m: float = 0.0              # Host 1-minute load average for CPU-only routing
 
 
 @dataclass(frozen=True, slots=True)
@@ -54,21 +54,21 @@ class TaskV:
     exclusive: bool = False
     resumable: bool = False
     fairness_group: str = ''
-    pools: frozenset | None = None       # None = 任意池（硬白名单）
-    prefer: frozenset = frozenset()      # 软偏好池（--machines 不带 --pin-reason）
+    pools: frozenset | None = None       # None = any pool (hard whitelist)
+    prefer: frozenset = frozenset()      # Soft preferred pools (--machines without --pin-reason)
     requires_cap: frozenset = frozenset()
     artifacts_in: tuple = ()
     est_s: float = 3600.0
     privacy_tier: str = 'normal'
     array: bool = False
-    todo: int = 1                        # 待领片数（单作业=1）
+    todo: int = 1                        # Pending items to lease (single job = 1)
     leased: int = 0
-    workers: int = 0                     # 未 drain 的 Worker 数
-    max_workers: int = 0                 # 0 = 不限
-    family: str = ''                     # 作业族（Colab 扇出护栏：同族首个在 Colab 稳定 60 s 前不开第二个）
-    kind: str = ''                       # 11-19 作业类型（# kind=，见 solver.KINDS）；'' = 未声明，按旧规则
-    hosts: frozenset | None = None       # 可选机器级白名单（None = 池内任意主机；migrate --to <机器> --replace 设置）
-    avoid_slots: frozenset = frozenset() # 软避让卡槽（同卡撞车 CO_LOCATION_OOM 后优先换他卡，不饿死单卡池）
+    workers: int = 0                     # Non-draining worker count
+    max_workers: int = 0                 # 0 = unlimited
+    family: str = ''                     # Job family (used for Colab fan-out guard and throughput stats)
+    kind: str = ''                       # Job kind (# kind=, see solver.KINDS); '' = undeclared
+    hosts: frozenset | None = None       # Optional host whitelist (None = any host in pool; set by migrate --to --replace)
+    avoid_slots: frozenset = frozenset() # Soft slot avoidance (e.g. after CO_LOCATION_OOM; never starves single-card pools)
 
 
 @dataclass(frozen=True, slots=True)
@@ -91,29 +91,29 @@ class RunV:
     stopping: bool = False
     fairness_group: str = ''
     family: str = ''
-    est_known: bool = True               # est_s 是作业自报的（False = 缺省 1 h，估不出剩余时间）
-    kind: str = ''                       # 11-19 作业类型（同 TaskV.kind）
+    est_known: bool = True               # True if est_s was explicitly declared (False = default 1h, remaining time unknown)
+    kind: str = ''                       # Job kind (same as TaskV.kind)
 
 
 @dataclass(frozen=True, slots=True)
 class Snapshot:
     slots: tuple
     hosts: dict                      # name -> HostV
-    tasks: tuple                     # 就绪任务（依赖已满足、还有活）
+    tasks: tuple                     # Ready tasks (dependencies satisfied, work remaining)
     running: tuple
-    quotas: dict = field(default_factory=dict)          # quota_group -> 卡数
+    quotas: dict = field(default_factory=dict)          # quota_group -> card count
     line_weights: dict = field(default_factory=dict)
     artifacts: dict = field(default_factory=dict)       # id -> (bytes, privacy_tier, whitelist frozenset|None)
     replicas: dict = field(default_factory=dict)        # id -> frozenset(pool)
-    staging: frozenset = frozenset()                    # {(artifact, dst_pool)} 传输中
+    staging: frozenset = frozenset()                    # {(artifact, dst_pool)} currently in transit
     bw: dict = field(default_factory=dict)              # "src->dst" -> bytes/s
-    tier_speed: dict = field(default_factory=dict)      # tier -> 运行时长系数
+    tier_speed: dict = field(default_factory=dict)      # tier -> runtime multiplier
     params: dict = field(default_factory=dict)
-    thru: dict = field(default_factory=dict)           # (family, tier) -> {同卡同族作业数 n: 单作业速率中位数}（吞吐实测）
-    # 11-19 重训练叠放闸门 + 关键路径（solver.stack_gate / crit_w）：
-    fam_sm: dict = field(default_factory=dict)         # family -> 实测平均 GPU 忙碌率 0..1（独占卡窗口；没有 = 未测，按重训练）
-    slot_util: dict = field(default_factory=dict)      # slot id -> 卡实测 util 0..1（近 2 分钟心跳均值；没有 = 未知）
-    desc: dict = field(default_factory=dict)           # task id -> 未结束的传递后代数（经 after）；只列 >0 的
+    thru: dict = field(default_factory=dict)            # (family, tier) -> {co-located count n: median per-job rate}
+    # Heavy-job stacking gate and critical-path scheduling (solver.stack_gate / crit_w):
+    fam_sm: dict = field(default_factory=dict)          # family -> measured mean GPU busy ratio 0..1 (exclusive window; missing = treat as heavy)
+    slot_util: dict = field(default_factory=dict)       # slot id -> measured card util 0..1 (recent 2m heartbeat mean; missing = unknown)
+    desc: dict = field(default_factory=dict)            # task id -> unfinished transitive descendant count via `after` (>0 only)
     paired_slowdown: dict = field(default_factory=dict)  # tier -> job family -> co-tenant family -> measured factor
 
 
@@ -129,7 +129,7 @@ class Decision(NamedTuple):
     deps: tuple = ()
 
 
-# ---------------------------------------------------------------- 持久记录（hub 内存热状态 + SQLite）
+# ---------------------------------------------------------------- Persistent records (hub in-memory state + SQLite)
 @dataclass(slots=True)
 class Task:
     id: str
@@ -209,12 +209,12 @@ class Artifact:
     bytes: int = 0
     privacy_tier: str = 'normal'     # normal | restricted
     kind: str = 'dataset'            # dataset | weights | thin | checkpoint
-    whitelist: list | None = None    # restricted 时允许的池
-    # 11-20 可移植作业（relay.py）：work:<task> / work-static:<线>:<相对路径> / env:<标签>
-    rels: list | None = None         # 相对 root 的路径（已展开通配）；数据集为 None（副本路径即目录）
-    root: str = ''                   # work（$XP_WORK）| data（$XP_DATA）| env（build_env.sh 构建）
-    ts: float = 0.0                  # 上次在源池测量 sha/字节的时间
-    rep_sha: dict = field(default_factory=dict)   # pool -> 该副本核对过的 sha（与 sha256 不同 = 过期副本）
+    whitelist: list | None = None    # Allowed pools when privacy_tier == 'restricted'
+    # Portable artifacts (relay.py): work:<task> / work-static:<line>:<rel_path> / env:<tag>
+    rels: list | None = None         # Expanded relative paths under root; None for datasets (replica path is the directory)
+    root: str = ''                   # work ($XP_WORK) | data ($XP_DATA) | env (built by build_env.sh)
+    ts: float = 0.0                  # Timestamp of last sha/size measurement on source pool
+    rep_sha: dict = field(default_factory=dict)   # pool -> verified sha for that replica (mismatch with sha256 = stale)
 
 
 def to_doc(obj) -> dict:
@@ -235,7 +235,7 @@ _FAM_TAIL = re.compile(r'(?:-(?:f|s|p|v|r|seed|fold|rep)\d+)+$')
 
 
 def family(name: str) -> str:
-    """去掉末尾 -(f|s|p|v|r|seed|fold|rep)\\d+，中间纯数字段换成 N。"""
+    """Strip trailing -(f|s|p|v|r|seed|fold|rep)\\d+ suffixes and replace numeric segments with N."""
     base = _FAM_TAIL.sub('', name)
     return '-'.join('N' if p.isdigit() else p for p in base.split('-'))
 
@@ -287,11 +287,11 @@ def header(text: str) -> dict:
     return h
 
 
-GPU_CPU_MIN = 4.0      # 11-19 用户钉死：每个 GPU 作业最少记 4 核（agent 启动时平时给 8 核）
+GPU_CPU_MIN = 4.0      # Minimum booked CPU cores per GPU job
 
 
 def norm_pool_token(tok: str, pools_of_host=None) -> str:
-    """统一规范化池名/主机别名为 'pool:<id>'（对齐 compute_eta.py 与 migrate）。"""
+    """Normalize a pool name or host alias to 'pool:<id>'."""
     s = str(tok or '').strip()
     if not s:
         return ''
@@ -345,14 +345,13 @@ def _unit_float(v):
 
 
 def task_from_header(name: str, script: str, h: dict, now: float, pools_of_host=None) -> Task:
-    """Script header -> Task.machines= 旧硬钉换算成存储池（pools_of_host: host -> pool）；pools= 自动补全 pool: 前缀。"""
+    """Build a Task from parsed script headers; maps legacy `machines=` to pools and normalizes `pools=`."""
     pools, prefer = norm_pools(h.get('pools'), pools_of_host) or None, []
     mach = sorted({(pools_of_host or {}).get(m, m) for m in h['machines']})
-    # --machines is a hard whitelist——各线脚本依赖该机本地数据；
-    # 只有显式 --anywhere 才降为软偏好。（上线首小时按软偏好导入，数百作业被派到缺数据的机器 rc=2。）
+    # `--machines` is a hard whitelist unless `--anywhere` downgrades it to a soft preference.
     if mach and not h.get('anywhere'):
         pools = sorted(set(mach) | set(pools or []))
-        if 'colab' in h['requires_cap']:           # 2026-11-18：声明 Colab 兼容的作业，白名单自动加上 Colab（pool:drive）
+        if 'colab' in h['requires_cap']:           # Auto-include pool:drive for Colab-compatible tasks
             pools = sorted(set(pools) | {'pool:drive'})
     else:
         prefer = mach
@@ -372,21 +371,21 @@ def task_from_header(name: str, script: str, h: dict, now: float, pools_of_host=
                 hdr=dict({k: h[k] for k in ('card', 'checkpoint_files', 'needs_files', 'why', 'output_key', 'pin_reason', 'code', 'code_sha',
                                        'vram_strict', 'ram_strict', 'cpu_strict', 'packed', 'halving', 'kind', 'perf_receipt', 'pin', 'env', 'home',
                                        'issuer_session', 'issuer_label', 'submitted_via')},
-                         outputs=clean_outs,             # 11-20：$XP_WORK 下的产物相对路径（# outputs=），完成后登记 work:<task>
+                         outputs=clean_outs,             # Relative paths under $XP_WORK (# outputs=), registered as work:<task> on completion
                          **({'receipt_gpu_busy': _rgb} if _rgb is not None else {}),
                          **({'outputs_none': True} if outs_none else {}),
                          **({'inherit_after_outputs': h['inherit_after_outputs']} if str(h.get('inherit_after_outputs') or '').strip() else {}),
                          **({'after_outputs_exempt': h['after_outputs_exempt']} if str(h.get('after_outputs_exempt') or '').strip() else {}),
-                         **({'perf_probe': 1} if str(h.get('perf_probe') or '').strip().lower() in ('1', 'yes', 'true', 'on') else {}),   # 11-21 性能探针（闸门按同卡同族根计数）
-                         # dependency locality (default: has --after parents and no --anywhere) -> run in the parents' storage pool
+                         **({'perf_probe': 1} if str(h.get('perf_probe') or '').strip().lower() in ('1', 'yes', 'true', 'on') else {}),   # Performance probe (counted by family root per card)
+                         # Dependency locality (default: has --after parents and no --anywhere) -> run in parents' storage pool
                          dep_local=h['dep_local'] if h['dep_local'] in ('0', '1') else
                          ('1' if h['after'] and not h['anywhere'] else '0'),
                          **({'dep_local_explicit': h['dep_local']} if h['dep_local'] in ('0', '1') else {}),
-                         # 11-19：池限定的来源。machines = 由 --machines 换算（未写 pin_reason 时 hub 等 30 分钟可自动降为软偏好）；pools = 显式 --pools（不自动解）
+                         # Origin of pool pin: 'machines' (may auto-relax if no pin_reason) vs explicit 'pools'
                          pin_src='pools' if h['pools'] else 'machines' if pools else ''))
 
 
-# ---------------------------------------------------------------- SQLite（6 张表）与 JSONL 归档
+# ---------------------------------------------------------------- SQLite tables and JSONL archive
 DDL = """
 CREATE TABLE IF NOT EXISTS tasks(id TEXT PRIMARY KEY, state TEXT, finished_ts REAL, doc TEXT);
 CREATE TABLE IF NOT EXISTS items(task TEXT, i INTEGER, state TEXT, worker TEXT, tries INTEGER, rc INTEGER, PRIMARY KEY(task, i));
@@ -437,7 +436,7 @@ class DB:
         else:
             self.con.execute('DELETE FROM replicas WHERE artifact=?', (artifact,))
 
-    # 11-19 测量样本跨重启保留（吞吐 thru / 同族 fam / 卡 util）：kind+key 唯一，ts 用来剪枝（保留 14 天）
+    # Persist telemetry samples across restarts (thru / fam_sm / slot_util); pruned by ts (14-day retention)
     def put_samples(self, rows):
         self.con.executemany('REPLACE INTO samples VALUES(?,?,?,?)', [(k, key, ts, json.dumps(doc)) for k, key, ts, doc in rows])
 
@@ -472,7 +471,7 @@ class DB:
                 f.write(json.dumps(r, ensure_ascii=False) + '\n')
 
     def archive(self, now: float, age_s: float = 86400.0) -> list:
-        """完成超过 age_s 的任务连同片和尝试移到 JSONL，从热库删除。返回被移走的任务 id。"""
+        """Move tasks finished more than age_s ago (with items and attempts) to JSONL and delete from SQLite."""
         q = self.con.execute
         ids = [r[0] for r in q('SELECT id FROM tasks WHERE state IN (?,?,?) AND finished_ts < ?', (*ARCHIVABLE, now - age_s))]
         rows = []
@@ -493,7 +492,7 @@ class DB:
                 pc = self.con.execute('PRAGMA page_count').fetchone()[0]
                 ps = self.con.execute('PRAGMA page_size').fetchone()[0]
                 fc = self.con.execute('PRAGMA freelist_count').fetchone()[0]
-                # 2026-11-23：归档删行后自动回收大比例空页（曾出现 131 MB 库中 88.4% 为 freelist 空洞 + 40 MB WAL）
+                # Reclaim excess free pages after bulk archival deletes
                 if pc * ps >= 20 * 1024 * 1024 and fc > 0.35 * pc:
                     self.con.execute('VACUUM')
                     self.con.execute('PRAGMA wal_checkpoint(TRUNCATE)')

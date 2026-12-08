@@ -1,15 +1,14 @@
-"""防 CUDA 上下文泄漏与 BLAS 线程自旋的 CPU→GPU 生产消费管线。
+"""CPU-to-GPU producer-consumer pipeline preventing CUDA context leaks and BLAS thread spinning.
 
-根治两类高频生产事故：
-1. vision rawpng-f0..f4（2026-11-21）：ProcessPoolExecutor worker 直接跑 device='cuda'，导致 16 个 worker 各建
-   一个 CUDA 上下文（单作业白占 ~15 GiB，3 作业叠卡拉起 48 个 CUDA 进程）。
-2. exp-batch-cmp-d1f（2026-11-21）：子进程在 import torch/numpy 之后才设 OMP_NUM_THREADS=1，触发 libgomp 自旋吃爆 21 核。
+Prevents two common production failure modes:
+1. ProcessPoolExecutor workers touching `device='cuda'`, creating one CUDA context per worker.
+2. Child processes setting `OMP_NUM_THREADS=1` after importing torch/numpy, causing libgomp thread oversubscription.
 
-用法：
+Usage:
     results, stats = run_cpu_gpu_pipeline(
         items=records,
-        cpu_fn=decode_and_crop_cpu,       # 保证在 CUDA_VISIBLE_DEVICES="" + OMP=1 的纯 CPU worker 中运行
-        gpu_batch_fn=forward_batch_gpu,   # 仅在主进程（唯一 1 个 CUDA 上下文）中按批调用
+        cpu_fn=decode_and_crop_cpu,       # runs in pure-CPU workers with CUDA_VISIBLE_DEVICES="" + OMP=1
+        gpu_batch_fn=forward_batch_gpu,   # invoked in batches on the main process (single CUDA context)
         batch_size=32,
         prefetch_batches=3,
     )
@@ -34,7 +33,7 @@ _THREAD_ENV_KEYS = (
 
 
 def default_cpu_workers(max_cap: int | None = None, reserve_main: int = 1) -> int:
-    """返回推荐 CPU worker 数：优先读 `$XP_CPU`，否则读 sched_getaffinity / cpu_count；≥4 核时给主进程 GPU 消费留 1 核。"""
+    """Return recommended CPU worker count: prefers `$XP_CPU`, else sched_getaffinity/cpu_count; reserves 1 core for GPU main process when >= 4 cores."""
     n = None
     raw = os.environ.get("XP_CPU")
     if raw:
@@ -55,13 +54,13 @@ def default_cpu_workers(max_cap: int | None = None, reserve_main: int = 1) -> in
 
 
 def _safe_cpu_worker_init() -> None:
-    """Worker 初始化铁律：屏蔽所有 GPU、锁死单线程 BLAS/OMP、关闭 tokenizer 多线程。"""
+    """Worker initializer: hide all GPUs, pin single-threaded BLAS/OMP, disable tokenizer parallelism."""
     os.environ["CUDA_VISIBLE_DEVICES"] = ""
     os.environ["HIP_VISIBLE_DEVICES"] = ""
     os.environ["TOKENIZERS_PARALLELISM"] = "false"
     for k in _THREAD_ENV_KEYS:
         os.environ[k] = "1"
-    # 如果父进程（fork 场景）已经导入 torch，显式限制其 CPU 线程数为 1
+    # If the parent process (fork mode) already imported torch, explicitly limit CPU threads to 1
     import sys
 
     if "torch" in sys.modules:
@@ -83,12 +82,12 @@ def run_cpu_gpu_pipeline(
     mp_start_method: str = "spawn",
     on_progress: Callable[[int, int], None] | None = None,
 ) -> tuple[list[Any], dict[str, Any]]:
-    """有界预取 CPU 预处理 → 单主进程 GPU 批量推理。
+    """Bounded-prefetch CPU preprocessing feeding single-process batched GPU inference.
 
-    - `workers=0` 时在当前进程内串行执行（方便调试或极小输入）。
-    - 默认 `mp_start_method='spawn'`：彻底杜绝父进程已初始化 CUDA 后 fork 子进程继承 CUDA 上下文或死锁。
-    - `max_in_flight = batch_size * prefetch_batches` 严格限制内存驻留，不会把 40 GB 数据一次性全解进内存。
-    - 返回 `(results, stats)`，stats 自带 `wall_s`、`cpu_wait_s`、`gpu_s`、`gpu_fraction`、`items_per_s`。
+    - `workers=0` runs serially in the current process (for debugging or tiny inputs).
+    - Defaults to `mp_start_method='spawn'` so child processes never inherit a parent CUDA context or deadlock.
+    - `max_in_flight = batch_size * prefetch_batches` caps resident memory.
+    - Returns `(results, stats)` with `wall_s`, `cpu_wait_s`, `gpu_s`, `gpu_fraction`, and `items_per_s`.
     """
     item_list = list(items)
     total = len(item_list)

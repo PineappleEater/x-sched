@@ -1,11 +1,10 @@
-"""PyTorch 快路径模板、批处理向量化信号算子与数值等价核验器。
+"""PyTorch fast-path helpers, batched vectorized signal operators, and numerical equivalence verification.
 
-适用：vision（带通滤波/PSD 心率提取）、sm（ECG/PPG/呼吸/IMU 多通道频域分析）、multimodal（震颤 3–12 Hz 频谱）。
-设计原则：
-1. 一行开启 TF32 / cuDNN benchmark / bf16 autocast / 安全 torch.compile。
-2. 频域带通滤波与 Welch PSD 直接在 (..., T) 批量张量上向量化执行（支持 PyTorch GPU 与 NumPy CPU），
-   取代 Python for 循环逐窗调 SciPy。
-3. 每次性能优化必须通过 `verify_numerical_equiv()` 校验数值等价。
+Design:
+1. One-line enablement for TF32, cuDNN benchmark, bf16 autocast, and safe `torch.compile`.
+2. Vectorized frequency-domain bandpass filtering and Welch PSD over `(..., T)` tensors (PyTorch GPU/CPU or NumPy),
+   replacing per-window Python loops over SciPy.
+3. `verify_numerical_equiv()` to validate numerical equivalence after every optimization.
 """
 from __future__ import annotations
 
@@ -16,7 +15,7 @@ from typing import Any, Callable, Sequence
 
 
 def enable_fast_torch(*, cudnn_benchmark: bool = True, tf32: bool = True) -> dict[str, bool]:
-    """统一开启 PyTorch 常规算力快路径；无 torch/CUDA 时安全返回状态字典。"""
+    """Enable standard PyTorch fast-path flags; safely returns status dict when torch/CUDA is unavailable."""
     st = {"torch": False, "cuda": False, "tf32": False, "cudnn_benchmark": False}
     try:
         import torch  # type: ignore
@@ -41,7 +40,7 @@ def enable_fast_torch(*, cudnn_benchmark: bool = True, tf32: bool = True) -> dic
 
 
 def autocast_ctx(device: str = "cuda", dtype: str = "bf16", enabled: bool = True):
-    """安全混合精度上下文（bf16 不可用时自动退回 fp16；无 CUDA 时返回 nullcontext）。"""
+    """Safe mixed-precision autocast context (falls back to fp16 if bf16 is unsupported; nullcontext without CUDA)."""
     if not enabled:
         return contextlib.nullcontext()
     try:
@@ -64,7 +63,7 @@ def autocast_ctx(device: str = "cuda", dtype: str = "bf16", enabled: bool = True
 
 
 def safe_compile(model: Any, *, mode: str = "default", dynamic: bool = False, enabled: bool = True) -> tuple[Any, bool]:
-    """包装 `torch.compile`，编译不可用或环境受限时平稳回退原模型并返回 `(model, compiled_ok)`。"""
+    """Wrap `torch.compile` with graceful fallback to the eager model, returning `(model, compiled_ok)`."""
     if not enabled:
         return model, False
     try:
@@ -78,7 +77,7 @@ def safe_compile(model: Any, *, mode: str = "default", dynamic: bool = False, en
 
 
 def batched_fft_bandpass(x: Any, fs: float, low_hz: float, high_hz: float, *, detrend: bool = True) -> Any:
-    """零相位批量频域带通滤波，支持 `(..., T)` 任意前导维的 `torch.Tensor`（GPU/CPU）或 `numpy.ndarray`。"""
+    """Zero-phase batched FFT bandpass filter over `(..., T)` `torch.Tensor` (GPU/CPU) or `numpy.ndarray`."""
     if low_hz < 0 or high_hz <= low_hz:
         raise ValueError(f"invalid band [{low_hz}, {high_hz}] Hz")
     mod = type(x).__module__.split(".")[0]
@@ -107,7 +106,7 @@ def batched_fft_bandpass(x: Any, fs: float, low_hz: float, high_hz: float, *, de
 
 
 def batched_welch_psd(x: Any, fs: float, win_len: int, hop_len: int | None = None) -> tuple[Any, Any]:
-    """向量化批量 Welch 功率谱密度（Hann 窗，单边谱），输入 `(..., T)`，返回 `(freqs, psd)`。"""
+    """Vectorized batched one-sided Welch PSD (Hann window) over `(..., T)`, returning `(freqs, psd)`."""
     w = int(win_len)
     hop = max(1, w // 2 if hop_len is None else int(hop_len))
     mod = type(x).__module__.split(".")[0]
@@ -394,9 +393,10 @@ def verify_numerical_equiv(
     rtol: float = 1e-3,
     atol: float = 1e-4,
 ) -> dict[str, Any]:
-    """对照原实现与优化实现，校验全量输入上的最大绝对/相对误差。
+    """Compare reference and optimized implementations across all inputs for max absolute/relative error.
 
-    `inputs` 每项可为 `(args_tuple, kwargs_dict)` 或单个位置参数。返回 `{ok, cases, max_abs, max_rel, failed_case}`。
+    Each entry in `inputs` may be `(args_tuple, kwargs_dict)` or a single positional argument.
+    Returns `{ok, cases, max_abs, max_rel, failed_case}`.
     """
     max_abs = 0.0
     max_rel = 0.0

@@ -49,9 +49,9 @@ class BuildStats(unittest.TestCase):
             att("vision-a-s3~1", "vision-a-s3", dur=5400, vram=20, host="node-b-native", slot="node-b-native/0"),
             att("vision-a-s4~1", "vision-a-s4", state="failed", dur=60, vram=None),
             att("vision-a-s4~2", "vision-a-s4", state="lost", dur=None, vram=None),
-            att("vision-a-s1~1", "vision-a-s1", dur=3600, vram=10, slot="node-a/0"),           # 热库与归档重复
-            att("old-s1~1", "old-s1", start=NOW - 90 * DAY),                               # 窗口外
-            att("short~1", "vision-a-s1", dur=5),                                            # 秒退，不进时长
+            att("vision-a-s1~1", "vision-a-s1", dur=3600, vram=10, slot="node-a/0"),           # Duplicate across hot DB and archive
+            att("old-s1~1", "old-s1", start=NOW - 90 * DAY),                               # Outside window
+            att("short~1", "vision-a-s1", dur=5),                                            # Instant exit, excluded from duration stats
         ]
         self.tiers = {"node-a/0": "l40s", "node-a/1": "l40s", "node-b-native/0": "a800"}
 
@@ -98,7 +98,7 @@ class BuildStats(unittest.TestCase):
         self.assertEqual(f["recommend"]["gpu_gib"], 24.0)            # P95(10,12,20,12?)=20 ×1.2
         self.assertEqual(set(f["by_tier"]), {"l40s", "a800"})
         self.assertEqual(f["fail_rate"], round(2 / 6, 3))
-        self.assertEqual(f["examples"][0]["task"], "vision-a-s2")     # 最近结束的在前
+        self.assertEqual(f["examples"][0]["task"], "vision-a-s2")     # Most recently finished first
 
     def test_links_and_nodes(self):
         ev = [dict(ev="relay_done", ts=NOW - DAY, src="pool:node-a", dst="pool:vol", secs=20, bytes=20e6, route="drive"),
@@ -122,11 +122,11 @@ class BuildStats(unittest.TestCase):
         self.assertIn("pool:a->pool:b", st["links"])
         self.assertEqual(st["links"]["hub-host->node-a"]["n_failed"], 1)
         self.assertEqual(st["links"]["mac->node-a"]["n_done"], 1)
-        # 12-02：大包超时记带宽上界；小包超时（多半是连不上）不算
+        # Large-bundle timeout records bandwidth upper bound; tiny-bundle timeout (connectivity) does not
         self.assertEqual(st["links"]["hub-host->node-b"]["timeout_mb_per_s_max"], 0.046)
         self.assertIsNone(st["links"]["hub-host->node-b"]["mb_per_s_p50"])
         self.assertIsNone(st["links"]["hub-host->node-c"]["timeout_mb_per_s_max"])
-        self.assertIsNone(st["links"]["mac->node-a"]["mb_per_s_p50"])          # 5.3 KB 增量包不算带宽
+        self.assertIsNone(st["links"]["mac->node-a"]["mb_per_s_p50"])          # 5.3 KB delta bundle excluded from bandwidth stats
         n = st["nodes"]["node-a"]
         self.assertEqual((n["lost"], n["online_ratio"], n["online_samples"]), (1, 0.5, 2))
         self.assertEqual(n["lost_by"], {"disconnect": 1})
@@ -138,7 +138,7 @@ class BuildStats(unittest.TestCase):
                                         finished_ts=NOW, reason=r))
                 for i, r in enumerate(["lost: needs_files missing on host", "lost: code snapshot unsafe path", "lost", "lost: needs_files x"])]
         ev = [dict(ev="relay_failed", ts=NOW - 10, src="pool:node-a", dst="pool:vol", artifact="work:a",
-                   err="sha 1855 != 4d30（add-only：DST 已有且内容不同的文件）") for _ in range(5)]
+                   err="sha 1855 != 4d30 (add-only: existing differing files on destination were preserved)") for _ in range(5)]
         ev.append(dict(ev="relay_failed", ts=NOW - 5, src="pool:node-a", dst="pool:vol", artifact="work:b", err="OSError(7, 'Argument list too long')"))
         st = RS.build_stats(self.tasks, atts, ev, {}, {}, [], [], NOW)
         n = st["nodes"]["node-a"]
@@ -152,7 +152,7 @@ class BuildStats(unittest.TestCase):
         self.assertEqual(RS.match_family(st, "vision-a-s9")[0], ("exact", "vision-a"))
         self.assertEqual(RS.match_family(st, "vision-a")[0], ("exact", "vision-a"))
         self.assertEqual(RS.match_family(st, "nothing-like-it"), [])
-        self.assertIn("建议申请 24.0 GiB", RS.fmt_family("vision-a", st["families"]["vision-a"]))
+        self.assertIn("recommended 24.0 GiB", RS.fmt_family("vision-a", st["families"]["vision-a"]))
 
     def test_exact_family_keeps_model_sizes_apart_with_coarse_fallback(self):
         tasks = {t["id"]: t for t in (
@@ -166,11 +166,11 @@ class BuildStats(unittest.TestCase):
         self.assertEqual(st["families"]["sm795-raw20-main-q35-9b"]["recommend"]["gpu_gib"], 37.2)
         self.assertEqual(st["coarse"]["sm#-raw#-main-q#-#b"]["n_done"], 3)
         self.assertEqual(RS.match_family(st, "sm795-raw20-main-q35-9b-s7")[0], ("exact", "sm795-raw20-main-q35-9b"))
-        # 27b 精确族只有 1 次 done：退到样本更多的粗族，同时把精确族留在候选里
+        # 27b exact family has only 1 done run: fall back to denser coarse family while retaining exact candidate
         m = RS.match_family(st, "sm795-raw20-main-q38-27b-s1")
         self.assertEqual(m[0], ("coarse", "sm#-raw#-main-q#-#b"))
         self.assertIn(("exact", "sm795-raw20-main-q38-27b"), m)
-        self.assertIn("粗族", RS.fmt_family(m[0][1], RS.family_entry(st, *m[0]), m[0][0]))
+        self.assertIn("coarse", RS.fmt_family(m[0][1], RS.family_entry(st, *m[0]), m[0][0]))
 
 
 class ArchiveCache(unittest.TestCase):

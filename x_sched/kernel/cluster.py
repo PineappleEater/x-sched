@@ -546,7 +546,7 @@ def render_cluster(doc_or_path: dict | str | os.PathLike[str], dry_run: bool = F
         own_whole = str(ncfg.get("slot_mode") or defaults.get("slot_mode") or "") == "owned"
         cur_m = dict(machines_pol.get(h) or {})
         cur_m.setdefault("label", str(ncfg.get("label") or h))
-        cur_m.setdefault("mode", str(ncfg.get("mode") or "正常"))
+        cur_m.setdefault("mode", str(ncfg.get("mode") or "balanced"))
         if "base_cards" not in cur_m and h in host_baseline:
             cur_m["base_cards"] = host_baseline[h]
         cur_m.setdefault("own_whole", own_whole)

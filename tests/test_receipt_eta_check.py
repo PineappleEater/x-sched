@@ -34,7 +34,7 @@ def _full_receipt_text(step_line: str, extra_lines: str = '') -> str:
 class ReceiptEtaCrossCheckTests(unittest.TestCase):
     def test_parse_receipt_timing_formats(self):
         t = PG.parse_receipt_timing(
-            'step_s: 4.454 s/step（K=10 开检查点；正式训练拆 4 卡 x K=5 关重算）\n'
+            'step_s: 4.454 s/step (K=10 with ckpt; production splits 4 GPUs x K=5 without recompute)\n'
         )
         self.assertIsNotNone(t)
         self.assertAlmostEqual(t['sec_per_unit'], 4.454, places=3)
@@ -81,7 +81,7 @@ class ReceiptEtaCrossCheckTests(unittest.TestCase):
             rec_rel = 'receipt.txt'
             rec_abs = os.path.join(td, rec_rel)
             with open(rec_abs, 'w', encoding='utf-8') as f:
-                f.write(_full_receipt_text('step_s: 4.454 s/step（K=10 开检查点；正式训练拆 4 卡 x K=5）'))
+                f.write(_full_receipt_text('step_s: 4.454 s/step (K=10 with ckpt; production splits 4 GPUs x K=5)'))
 
             mk_script = lambda rec=rec_rel, extra='': (
                 '#!/usr/bin/env bash\n'
@@ -128,11 +128,11 @@ class ReceiptEtaCrossCheckTests(unittest.TestCase):
             warns = XC.check_plan_eta_scale(specs, raw={}, root=td)
             by_job = {w['job']: w for w in warns if w.get('kind') == 'receipt_eta_mismatch'}
             self.assertEqual(sorted(by_job.keys()), ['demo-a0-under', 'demo-a3-under', 'demo-over'])
-            self.assertEqual(by_job['demo-a0-under']['direction'], '低估')
+            self.assertEqual(by_job['demo-a0-under']['direction'], 'underestimate')
             self.assertAlmostEqual(by_job['demo-a0-under']['receipt_est_h'], 0.99, places=2)
             self.assertGreater(by_job['demo-a0-under']['ratio'], 2.5)
             self.assertAlmostEqual(by_job['demo-a3-under']['receipt_est_h'], 1.237, places=2)
-            self.assertEqual(by_job['demo-over']['direction'], '高估')
+            self.assertEqual(by_job['demo-over']['direction'], 'overestimate')
 
             res = PG.check(specs, S.header, td)
             self.assertEqual(res['problems'], [])
@@ -153,7 +153,7 @@ class ReceiptEtaCrossCheckTests(unittest.TestCase):
             self.assertIsNone(PG.receipt_eta_mismatch('j-run-ok', 1.0, 'run_rec.txt', td, steps=1600))
             mm = PG.receipt_eta_mismatch('j-run-under', 0.05, 'run_rec.txt', td, steps=1600)
             self.assertIsNotNone(mm)
-            self.assertEqual(mm['direction'], '低估')
+            self.assertEqual(mm['direction'], 'underestimate')
 
             rec_clip = os.path.join(td, 'clip_rec.txt')
             with open(rec_clip, 'w', encoding='utf-8') as f:

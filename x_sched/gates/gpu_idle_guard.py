@@ -1,16 +1,19 @@
 #!/usr/bin/env python3
-"""运行中 GPU 空转守卫（用户 2026-11-21 03:4x 批准“三个都做”）。compute_watch.py 每轮（cron 每 5 分钟）调用 tick()。
+"""Runtime GPU idle and inefficiency guard (invoked periodically via tick()).
 
-1. 判空转：在跑的 GPU 作业，hub 运行回执（attempts[*].receipt）窗口 window_s ≥ 600、已跑 ≥ 15 分钟，且
-   gpu_busy_ratio < 0.15、cpu_cores_avg < 2、cpu_granted ≥ 8 → 记进 _xpool/perf/idle_families.json（键 = 族根，
-   见 fam_root），并按告警路由（alert_routing.json kind=job，只发所属线）通知，正文带数字和尽力而为的 py-spy 调用栈。
-   同一族根 60 分钟内只发一次。GPU 忙碌 0.46 / 1 核这类（如请求串行）不触发——阈值 0.15 是有意的。
-2. 被标记的族根，perf_gate 在提交时要求带改后实测的性能收据（见 perf_gate.idle_family_problems）。
-3. 自动解除：同族根有在跑作业回执 window_s ≥ 600 且 gpu_busy_ratio ≥ 0.5 → 去掉标记、写调度日志。
-4. 超核告警（11-21 16:5x，sm 建议）：在跑作业回执窗口 ≥ 600 s、cpu_cores_avg > OVER_FRAC × cpu_granted 且多出 ≥ OVER_MIN_EXTRA 核
-   → 发所属线（kind=job，同族根 60 分钟一次），只告警不标记。exp-batch-cmp-d1f 的 worker 在 torch import 之后才设 OMP_NUM_THREADS=1，
-   libgomp 自旋，每个作业约 21 核/申报 16 核，单晚 CPU 是单独跑时的约 100 倍，1 小时后才被人发现。
-只读 hub；不杀、不改任何作业。用法：x-sched guard [tick|list|clear <族根>] [--dry-run]
+1. Idle GPU detection: running GPU attempts with sufficient receipt window and runtime whose
+   gpu_busy_ratio < 0.15, cpu_cores_avg < 2, and cpu_granted >= 8 are recorded in
+   `_xpool/perf/idle_families.json` (keyed by `fam_root`), with per-line alerts (rate-limited
+   to once per 60 min per family) and best-effort py-spy stack dumps.
+2. Marked families must attach an updated performance receipt (`gpu_busy >= 0.5`) on resubmission.
+3. Auto-clear: once any running attempt in the family reaches `gpu_busy_ratio >= 0.5`, the mark
+   and any automatic pending-sibling holds are lifted automatically.
+4. Additional runtime guards: over-core CPU usage, CPU-bound GPU (high CPU + low GPU), CUDA
+   context bloat, kernel D-state / shared-storage IO stalls (excluded from idle marking),
+   short-job batch inefficiency, and automatic family hold of pending siblings (never kills
+   running jobs).
+
+Read-only with respect to running processes; usage: x-sched guard [tick|list|clear <family>] [--dry-run]
 """
 import json
 import os
@@ -25,7 +28,7 @@ WS = os.environ.get('PHD_WS') or os.path.abspath(os.path.join(HERE, '..', '..'))
 IDLE_BUSY, IDLE_CORES, IDLE_GRANTED = 0.15, 2.0, 8.0
 MIN_WINDOW_S, MIN_AGE_S = 180, 240
 DEFAULT_GPU_STARTUP_S = 600
-VLLM_WARMUP_AGE_S, VLLM_MIN_WINDOW_S = 900, 600   # 12-02（SF-0143-6218）：vLLM/大模型冷启动权重加载期豁免（满 15m 且窗口 ≥10m 或显存/吞吐已就绪才判空转）
+VLLM_WARMUP_AGE_S, VLLM_MIN_WINDOW_S = 900, 600  # Grace window for LLM/large-model weight loading before idle detection
 COLD_CUDA_VRAM_GIB = 1.5
 PREHEAT_MAX_AGE_S = VLLM_WARMUP_AGE_S
 _LLM_COLDSTART_RE = re.compile(
@@ -35,26 +38,27 @@ _LLM_COLDSTART_RE = re.compile(
 CLEAR_BUSY = 0.5
 ALERT_COOLDOWN_MIN = 60
 OVER_FRAC, OVER_MIN_EXTRA = 1.2, 2.0
-# 11-21 用户批准：抓“高 CPU + 低 GPU（GPU 在等 CPU，噪声邻居）”与“单卡作业多进程 CUDA 上下文泄漏”
+# Thresholds for CPU-bound GPU (noisy neighbor) and multi-process CUDA context bloat.
 CPU_BOUND_GPU_MAX = 0.25
 CPU_BOUND_FRAC = 0.7
 CPU_BOUND_MIN_CORES = 4.0
 CUDA_PROCS_MAX = 4
 CUDA_BLOAT_MIN_AGE_S = 120
-# 11-23 用户批准（4 分钟快检 + 短作业批次检测 + 自动熔断排队兄弟，绝不杀在跑）：
+# Thresholds for short-job batch detection and automatic pending-sibling holds.
 CUDA_HOLD_PROCS = 8
 SHORT_DONE_MIN_N = 3
 SHORT_DONE_BUSY_MAX = 0.25
 SHORT_DONE_WINDOW_S = 3600
 SHORT_DONE_MIN_WIN_S = 30
 AUTO_HOLD_MIN_TASKS = 2
-# 2026-12-03：进程长时间处于内核 D 态（如 NFS/NAS 读取卡死 folio_wait_bit_common）或宿主机 NAS 探活已卡死，
-# 改报【IO 卡死】，绝不记成代码空转，也不给族加 perf_receipt 门槛或触发低效 family hold。
+# Kernel D-state or shared-storage stall thresholds; reported as IO stall rather than code idle.
 IO_STALL_D_STREAK_S = 120.0
 IO_STALL_D_FRAC = 0.35
-# IO 卡死告警前，(a) 日志/进度/检查点 N 分钟内有推进则不报；(b) 需连续两次巡检样本都命中才报。
+# Require no recent log/progress/checkpoint movement and consecutive samples before alerting IO stall.
 IO_STALL_PROGRESS_MIN = float(os.environ.get('XK_IO_STALL_PROGRESS_MIN', '10'))
 IO_STALL_CONSECUTIVE = 2
+
+
 def _xk_mod(mod_name, ws=None):
     """Lazily import a kernel module (x_sched.kernel.<mod_name>); `ws` is accepted for backward compatibility."""
     import importlib
@@ -71,7 +75,7 @@ def _load_ssh_aliases():
             return {}
 
 
-# hub 的 slot 主机名 → ssh 别名（同一台物理机多个入口）。没有的按原名试。
+# Map hub slot hostnames to SSH aliases; unmapped hosts fall back to their raw name.
 SSH_ALIAS = _load_ssh_aliases()
 PYSPY_CANDIDATES = ('py-spy', '/root/miniconda3/bin/py-spy', '$HOME/.local/bin/py-spy', '/root/.local/bin/py-spy',
                     '$HOME/miniconda3/bin/py-spy')
@@ -79,8 +83,10 @@ _VER_TAIL = re.compile(r'(?:-(?:v|r|c)\d+[a-z]?)+$')
 
 
 def fam_root(name):
-    """族根：去掉末尾版本后缀（-v14、-r2、-c4-v4、-r30b …），再按 hub 的 family 规则（末尾 -f/-s/-p/-seed… 数字段、中间纯数字段→N）。
-    11-21：定义只在 perf_gate.fam_root 一处（标记与拦截必须同口径），这里优先调用它；导入失败才用下面的本地兜底。"""
+    """Normalize a task name to its family root (strip version tails, then apply schema family normalization).
+
+    Delegates to `perf_gate.fam_root` so runtime marking and submission gating stay identical.
+    """
     try:
         from .perf_gate import fam_root as _pg_fam_root
         return _pg_fam_root(name)
@@ -129,12 +135,7 @@ def _write(p, d):
 
 
 def _in_model_coldstart(a, t, r, age, win):
-    """12-02（SF-0143-6218）：识别 vLLM / 大模型冷启动加载权重阶段，避免 safetensors 读盘与图编译期被误判为 GPU 空转。
-    满足任一即处于加载宽限期：
-    1) 回执/进度显式标记 health_ready=False 或 stage='loading'（且未超时 15 分钟）；
-    2) 属于 llm-serve / vLLM / SGLang / 30B+ 大模型族，且尚未同时跑满 VLLM_WARMUP_AGE_S(900s) 与采样窗口 VLLM_MIN_WINDOW_S(600s)
-       （除非健康探针 health_ready=True 且已有正吞吐 rate_per_s>0 且窗口已满 MIN_WINDOW_S）；
-    3) 大显存 GPU 作业（gpu_gib ≥ 20G）实测显存峰值尚未达到申报值 35%（权重仍在从共享盘往显存搬运），且 age < VLLM_WARMUP_AGE_S。"""
+    """Return True while a large/LLM job is still in its weight-loading or warmup grace window."""
     if age >= VLLM_WARMUP_AGE_S and win >= VLLM_MIN_WINDOW_S:
         return False
     hv = r.get('halving') if isinstance(r.get('halving'), dict) else {}
@@ -161,10 +162,10 @@ def _in_model_coldstart(a, t, r, age, win):
 
 
 def io_stalled_info(a, t, hosts, now):
-    """判别在跑 GPU 作业是否因内核 D 态 / 共享 NAS 读盘卡死导致 0% GPU，避免误判为代码空转。"""
+    """Detect whether a running GPU job is blocked on kernel D-state or shared-storage IO rather than idle code."""
     if (a.get('state') != 'running') or not float((t or {}).get('gpu_gib') or 0) > 0:
         return None
-    # 代码快照缺模块/缺文件绝不误归因为 NAS IO
+    # Never misattribute code-snapshot import or missing-file failures to storage IO stalls.
     if str(a.get('reason') or '').startswith(('IMPORT_ERR', 'CODE_MISSING_FILE')):
         return None
     r = a.get('receipt') or {}
@@ -207,7 +208,7 @@ def io_stalled_info(a, t, hosts, now):
 
 
 def io_progress_recent(a, now, win_min=None):
-    """作业日志 mtime / 进度文件 / 检查点 / 进度速率在最近 win_min 分钟内有推进 → True（此时 D 态/NAS 探活命中也属误报）。"""
+    """Return True if logs, progress files, or checkpoints advanced within the last `win_min` minutes."""
     lim = float(IO_STALL_PROGRESS_MIN if win_min is None else win_min) * 60.0
     r = a.get('receipt') or {}
     for k in ('log_age_s', 'progress_age_s'):
@@ -221,7 +222,7 @@ def io_progress_recent(a, now, win_min=None):
 
 
 def _recent_half_p50(a, r, key='recent_gpu_busy_p50', fallback_sm=True):
-    """返回最近半程/稳态窗口的 GPU 忙碌率中位数（若回执未提供则回退读 a['samples']['sm'] 后半段）。"""
+    """Return median GPU busy ratio over the recent half/steady window (falling back to samples['sm'])."""
     v = r.get(key)
     if isinstance(v, (int, float)):
         return float(v)
@@ -235,8 +236,7 @@ def _recent_half_p50(a, r, key='recent_gpu_busy_p50', fallback_sm=True):
 
 
 def _in_ram_preheat(a, t, r, age, now):
-    """2026-12-05：对齐 44887576 的 cold CUDA 判定（<1.5 GiB）——
-    一次性 CPU/RAM 预热阶段（尚未实质分配 CUDA 显存，或首次实质分配显存后稳态窗口未满 MIN_WINDOW_S）不判空转。"""
+    """Skip idle classification during one-shot CPU/RAM preheating before substantial CUDA allocation settles."""
     gpu_gib = float((t or {}).get('gpu_gib') or 0.0)
     vpeak = r.get('vram_peak_gib')
     if gpu_gib >= 4.0 and isinstance(vpeak, (int, float)) and vpeak < COLD_CUDA_VRAM_GIB and age < PREHEAT_MAX_AGE_S:
@@ -262,7 +262,7 @@ def _startup_window(task, stats):
 
 
 def classify(a, t, now, startup_s=0):
-    """一个在跑尝试 → 'idle' | 'good' | None（数据不够或不是 GPU 作业）。"""
+    """Classify a running GPU attempt -> 'idle' | 'good' | None (insufficient data or non-GPU job)."""
     if (a.get('state') != 'running') or not float((t or {}).get('gpu_gib') or 0) > 0:
         return None
     r = a.get('receipt') or {}
@@ -290,7 +290,7 @@ def classify(a, t, now, startup_s=0):
 
 
 def over_cores(a, now):
-    """在跑尝试实际平均用核超过分到的 OVER_FRAC 倍（且至少多 OVER_MIN_EXTRA 核）→ (平均核, 分到)，否则 None。GPU/CPU 作业都看。"""
+    """Return (avg_cores, granted) when a running job exceeds OVER_FRAC * granted by >= OVER_MIN_EXTRA cores."""
     if a.get('state') != 'running':
         return None
     r = a.get('receipt') or {}
@@ -305,8 +305,7 @@ def over_cores(a, now):
 
 
 def cpu_bound_gpu(a, t, now):
-    """11-21 用户批准：GPU 作业所在卡持续低忙碌（<25%，叠卡用整卡 card_util_avg 作严格上界）而作业吃满核
-    （≥max(4, 0.7×分到核)）→ 判“GPU 在等 CPU”（噪声邻居：既闲 GPU 又挤爆同机 CPU）。返回证据 dict，否则 None。"""
+    """Detect GPU jobs saturating CPU cores while leaving the GPU underutilized (<25%); return evidence dict or None."""
     if (a.get('state') != 'running') or not float((t or {}).get('gpu_gib') or 0) > 0:
         return None
     age = now - float(a.get('started_ts') or now)
@@ -342,8 +341,7 @@ def cpu_bound_gpu(a, t, now):
 
 
 def cuda_ctx_bloat(a, t, now):
-    """11-21 用户批准：单卡作业拉起过多 CUDA 进程（如 16 个 DataLoader worker 各建一个 CUDA 上下文，白吃几十 G 显存与核）。
-    优先用单作业 cuda_procs（裸机 nvidia-smi 或容器 torch_mem）；容器机缺失时用卡级 card_own_procs > 4×同卡作业数兜底。"""
+    """Detect single-GPU jobs spawning excessive CUDA processes (e.g. DataLoader workers initializing CUDA)."""
     if (a.get('state') != 'running') or not float((t or {}).get('gpu_gib') or 0) > 0:
         return None
     if now - float(a.get('started_ts') or now) < CUDA_BLOAT_MIN_AGE_S:
@@ -366,7 +364,7 @@ def _ssh_alias(host):
 
 
 def pyspy_dump(slot, attempt_task, timeout=40):
-    """尽力而为：到作业所在机器按 XK_ATTEMPT 找 CPU 最高的进程，py-spy dump 前 25 行。拿不到返回 ''。"""
+    """Best-effort py-spy stack dump (top 20 lines) for the highest-CPU process matching XK_ATTEMPT."""
     alias = _ssh_alias(slot)
     pys = ' '.join(PYSPY_CANDIDATES)
     marker = shlex.quote(f'XK_ATTEMPT={attempt_task}')
@@ -402,7 +400,7 @@ def _post(line, text, kind='job', **meta):
 
 
 def _hub_family(family, action, reason=None, kind=None):
-    """调用 hub /v1/family（hold/resume）。失败返回 False，不拖垮守卫巡检。"""
+    """Call hub `/v1/family` (hold/resume). Returns False on failure so guard ticks keep running."""
     try:
         xctl = _xk_mod('xctl')
         body = dict(family=family, action=action)
@@ -417,8 +415,7 @@ def _hub_family(family, action, reason=None, kind=None):
 
 
 def short_done_idle(atts, tasks, now):
-    """2026-11-23：短作业（1–4 分钟即 done）躲过在跑守卫时的批次兜底——1 小时内同族根 ≥3 个已结束 GPU 作业
-    实测忙碌均值 < 25% 且最高 < 50% → 判为短作业批次低效，纳入标记、告警与排队自动暂停。"""
+    """Catch short completed GPU batches (>=3 jobs in 1h averaging <25% busy and max <50%) that finish before live checks."""
     by_root = {}
     for a in atts.values():
         if a.get('state') != 'done':
@@ -463,7 +460,7 @@ def short_done_idle(atts, tasks, now):
 
 
 def tick(snap=None, ws=None, now=None, post=None, dump=pyspy_dump, dry=False, hold_fn=None, startup_stats=None):
-    """一轮：标记新空转族、短作业批次检出、严重低效自动暂停排队兄弟（绝不杀在跑）、发告警、自动解除。"""
+    """Run one guard cycle: mark idle families, detect short-batch waste, hold pending siblings, alert, and auto-clear."""
     ws, now = ws or WS, now or time.time()
     if snap is None:
         view = _xk_mod('view', ws)
@@ -486,7 +483,7 @@ def tick(snap=None, ws=None, now=None, post=None, dump=pyspy_dump, dry=False, ho
     io_path = os.path.join(perf_dir, 'io_stall_alerts.json')
     holds_path = os.path.join(perf_dir, 'perf_auto_holds.json')
     iop_path = os.path.join(perf_dir, 'io_prev_samples.json')
-    io_prev, io_cur = _read(iop_path), {}      # 上一轮各作业的 IO 卡死连续命中数；本轮未命中的自然清零
+    io_prev, io_cur = _read(iop_path), {}  # Consecutive IO-stall hits per task; tasks not hit this tick reset automatically
     over_seen, bound_seen, bloat_seen, io_seen, auto_holds = (
         _read(over_path), _read(bound_path), _read(bloat_path), _read(io_path), _read(holds_path)
     )
@@ -510,12 +507,12 @@ def tick(snap=None, ws=None, now=None, post=None, dump=pyspy_dump, dry=False, ho
             oroot = fam_root(a.get('task'))
             if now - float(over_seen.get(oroot) or 0) >= ALERT_COOLDOWN_MIN * 60:
                 stack = '' if dry else dump(a.get('slot'), a.get('task'))
-                txt = (f'【超核】{a.get("task")}（{a.get("slot")}，已跑 {round((now - float(a.get("started_ts") or now)) / 60)} 分钟）运行回执：'
-                       f'平均 {ov[0]:.1f} 核，分到 {ov[1]:g} 核（>{OVER_FRAC:g} 倍）。多出来的核在挤同机其他作业，常见是线程失控：'
-                       f'OMP/MKL 线程数在 import torch/numpy 之后才设（不生效）、ProcessPool 子进程各开满线程、libgomp 自旋等待。'
-                       f'修法：在任何 import 之前设 OMP_NUM_THREADS/MKL_NUM_THREADS，子进程里再 torch.set_num_threads(1)，必要时 OMP_WAIT_POLICY=PASSIVE；'
-                       f'或者如实申报核数。'
-                       + (f'\npy-spy（CPU 最高的进程）：\n{stack}' if stack else ''))
+                txt = (f'[CPU_OVER_CORES] {a.get("task")} ({a.get("slot")}, running {round((now - float(a.get("started_ts") or now)) / 60)}m): '
+                       f'avg {ov[0]:.1f} cores vs granted {ov[1]:g} (>{OVER_FRAC:g}x). Excess threads starve co-located jobs; '
+                       f'common causes are setting OMP/MKL env vars after importing torch/numpy, ProcessPool workers spawning full thread pools, or libgomp spin-wait. '
+                       f'Fix: set OMP_NUM_THREADS/MKL_NUM_THREADS before imports, call torch.set_num_threads(1) in workers, '
+                       f'optionally set OMP_WAIT_POLICY=PASSIVE, or request accurate --cpu.'
+                       + (f'\npy-spy (highest-CPU process):\n{stack}' if stack else ''))
                 if not dry:
                     post(line, txt, dedup=f'cpu-over:{oroot}', cooldown_min=ALERT_COOLDOWN_MIN, kind='job')
                     over_seen[oroot] = round(now)
@@ -527,14 +524,14 @@ def tick(snap=None, ws=None, now=None, post=None, dump=pyspy_dump, dry=False, ho
             _note_severe(broot, a.get('task'), f'cpu_bound({cb["util"]:.0%})', line)
             if now - float(bound_seen.get(broot) or 0) >= ALERT_COOLDOWN_MIN * 60:
                 stack = '' if dry else dump(a.get('slot'), a.get('task'))
-                where = (f'整卡忙碌均值 {cb["util"]:.1%}（同卡 {cb["card_jobs"]} 个作业，单作业上界 ≤{cb["util"]:.1%}）'
-                         if cb['stacked'] else f'GPU 忙碌 {cb["util"]:.1%}')
-                txt = (f'【GPU 等 CPU】{a.get("task")}（{a.get("slot")}，已跑 {round((now - float(a.get("started_ts") or now)) / 60)} 分钟）运行回执：'
-                       f'{where}，但 CPU 平均占 {cb["cores"]:.1f} 核 / 分到 {cb["granted"]:g} 核（窗口 {cb["window_s"]} 秒）。'
-                       f'这类高 CPU + 低 GPU 作业既浪费本卡又会把同机其他卡拖死。'
-                       f'建议改法：① 在线解码/重预处理（如 PNG/视频解码）先用纯 CPU 作业预解码落缓存（三段式剥离）或改用 GPU 硬解；'
-                       f'② LLM+沙箱类作业提高推理请求并发或把沙箱解耦到纯 CPU 槽/共享 vLLM 服务。'
-                       + (f'\npy-spy（CPU 最高的进程）：\n{stack}' if stack else ''))
+                where = (f'card busy avg {cb["util"]:.1%} ({cb["card_jobs"]} jobs on card, per-job upper bound <={cb["util"]:.1%})'
+                         if cb['stacked'] else f'GPU busy {cb["util"]:.1%}')
+                txt = (f'[GPU_WAITING_ON_CPU] {a.get("task")} ({a.get("slot")}, running {round((now - float(a.get("started_ts") or now)) / 60)}m): '
+                       f'{where}, while CPU averages {cb["cores"]:.1f}/{cb["granted"]:g} cores (window {cb["window_s"]}s). '
+                       f'High-CPU / low-GPU jobs waste GPU capacity and starve sibling cards. '
+                       f'Fix: (1) move heavy decoding/preprocessing (e.g. PNG/video) to a CPU-only pre-decode stage or GPU hardware decode; '
+                       f'(2) for LLM+sandbox workloads, increase inference concurrency or decouple sandbox execution onto CPU slots / shared vLLM.'
+                       + (f'\npy-spy (highest-CPU process):\n{stack}' if stack else ''))
                 if not dry:
                     post(line, txt, dedup=f'cpu-bound:{broot}', cooldown_min=ALERT_COOLDOWN_MIN, kind='job')
                     bound_seen[broot] = round(now)
@@ -546,43 +543,43 @@ def tick(snap=None, ws=None, now=None, post=None, dump=pyspy_dump, dry=False, ho
                 _note_severe(bl_root, a.get('task'), f'cuda_bloat({bl["procs"]})', line)
             kroot = bl_root if bl['scope'] == 'job' else f'{a.get("slot")}:{bl_root}'
             if now - float(bloat_seen.get(kroot) or 0) >= ALERT_COOLDOWN_MIN * 60:
-                who = (f'本作业在卡上拉起 {bl["procs"]} 个 CUDA 进程（单卡作业正常 ≤{bl["limit"]}）'
+                who = (f'job spawned {bl["procs"]} CUDA processes (expected <={bl["limit"]} for single-GPU job)'
                        if bl['scope'] == 'job' else
-                       f'所在卡 {a.get("slot")} 上本系统 {bl["card_jobs"]} 个作业合计拉起 {bl["procs"]} 个 CUDA 进程（正常 ≤{bl["limit"]}）')
-                txt = (f'【CUDA 上下文泄漏】{a.get("task")}（{a.get("slot")}）：{who}。'
-                       f'每个多余进程各占 0.5–1 GiB 显存并剧烈竞争 CPU/上下文。'
-                       f'常见 bug：DataLoader worker 或子进程触碰 CUDA（在 fork 之前初始化 CUDA，或在 Dataset.__getitem__ 里调 .cuda()）。'
-                       f'修法：确保 worker 全程纯 CPU（pin_memory=True、主进程再 .to(device)），且在 fork/创建 DataLoader 前不碰 CUDA。')
+                       f'card {a.get("slot")} has {bl["procs"]} CUDA processes across {bl["card_jobs"]} managed jobs (expected <={bl["limit"]})')
+                txt = (f'[CUDA_CTX_BLOAT] {a.get("task")} ({a.get("slot")}): {who}. '
+                       f'Each extra process consumes 0.5-1 GiB VRAM and causes heavy context contention. '
+                       f'Common bug: DataLoader workers touching CUDA (initializing CUDA before fork or calling .cuda() in Dataset.__getitem__). '
+                       f'Fix: keep workers strictly CPU-only (use pin_memory=True and move tensors to GPU in the main process) and avoid CUDA init before fork.')
                 if not dry:
                     post(line, txt, dedup=f'cuda-bloat:{kroot}', cooldown_min=ALERT_COOLDOWN_MIN, kind='job')
                     bloat_seen[kroot] = round(now)
                 out['cuda_bloat'].append(bl_root)
         ios = None if a.get('task') in code_fail_tasks else io_stalled_info(a, t, hosts, now)
         if ios and io_progress_recent(a, now):
-            continue                          # 日志/进度仍在推进：健康作业，不报 IO 卡死（也不记空转），连续计数随之清零
-        # 连续命中计数（按作业，持久化在 io_prev_samples.json）：未命中的作业清零
+            continue  # Recent log/progress advancement: healthy job, do not flag IO stall or idle
+        # Track consecutive IO-stall samples per task in io_prev_samples.json.
         _ipk = str(a.get('task'))
         if ios:
             io_cur[_ipk] = int(io_prev.get(_ipk) or 0) + 1
         if ios and io_cur[_ipk] < IO_STALL_CONSECUTIVE:
-            continue                          # 首次命中只记样本，下一轮仍命中才告警（非 GPU 空转，不落入 classify）
+            continue  # First hit only records a sample; alert only on consecutive hits (never falls through to classify)
         if ios:
             iroot = fam_root(a.get('task'))
             out['io_stall'].append(iroot)
             ikey = f'{ios["host"]}:{iroot}'
             if line and now - float(io_seen.get(ikey) or 0) >= ALERT_COOLDOWN_MIN * 60:
-                d_desc = (f'进程持续处于内核 D 态 {round(ios["d_state_streak_s"] / 60, 1)} 分钟'
-                          + (f'（wchan={ios["wchan"]}）' if ios['wchan'] else '')) if ios['d_state_streak_s'] >= IO_STALL_D_STREAK_S else ''
-                nas_desc = (f'宿主机 {ios["host"]} NAS 读盘探活异常（{ios["io_path"] or "NAS"}：{ios["io_mb_s"]} MB/s'
-                            f'{("，" + ios["io_err"]) if ios["io_err"] else ""}）') if ios['host_io_stalled'] else ''
-                detail = '；'.join(x for x in (d_desc, nas_desc) if x) or '内核 IO 阻塞'
-                txt = (f'【IO 卡死】{a.get("task")}（{a.get("slot")}，已跑 {round((now - float(a.get("started_ts") or now)) / 60)} 分钟）：'
-                       f'{detail}。这是存储/NAS IO 阻塞导致的 GPU 0%，**未记入代码空转，未给族 {iroot} 加 perf_receipt 门槛，也未暂停排队兄弟**。'
-                       f'节点侧已触发 NAS 探活保护（若持续卡死会自动暂停派发并分流到其他正常机器）；已确认最近 10 分钟日志/进度无推进；请先看日志是否仍在走再决定是否迁移，勿直接迁移重跑。')
+                d_desc = (f'process stuck in kernel D-state for {round(ios["d_state_streak_s"] / 60, 1)}m'
+                          + (f' (wchan={ios["wchan"]})' if ios['wchan'] else '')) if ios['d_state_streak_s'] >= IO_STALL_D_STREAK_S else ''
+                nas_desc = (f'host {ios["host"]} shared-storage probe unhealthy ({ios["io_path"] or "NAS"}: {ios["io_mb_s"]} MB/s'
+                            f'{(", " + ios["io_err"]) if ios["io_err"] else ""})') if ios['host_io_stalled'] else ''
+                detail = '; '.join(x for x in (d_desc, nas_desc) if x) or 'kernel IO wait'
+                txt = (f'[IO_STALL] {a.get("task")} ({a.get("slot")}, running {round((now - float(a.get("started_ts") or now)) / 60)}m): '
+                       f'{detail}. GPU 0% is caused by storage/NAS IO blocking; NOT marked as code idle, no perf_receipt gate added for {iroot}, and pending siblings NOT held. '
+                       f'No log/progress movement in the last {int(IO_STALL_PROGRESS_MIN)}m; inspect logs before deciding whether to migrate.')
                 if not dry:
                     post(line, txt, dedup=f'io-stall:{ikey}', cooldown_min=ALERT_COOLDOWN_MIN, kind='job')
                     io_seen[ikey] = round(now)
-                    _log_op(f'IO 卡死免误判 {iroot}：{a.get("task")} @{a.get("slot")}（{detail}；未记空转）', ws)
+                    _log_op(f'IO stall excluded from idle mark for {iroot}: {a.get("task")} @{a.get("slot")} ({detail})', ws)
             continue
         c = classify(a, t, now, startup_s)
         if not c:
@@ -601,24 +598,24 @@ def tick(snap=None, ws=None, now=None, post=None, dump=pyspy_dump, dry=False, ho
                                 first_ts=round(now), last_alert_ts=0, evidence=[])
             out['marked'].append(root)
             if not dry:
-                _log_op(f'GPU 空转标记 {root}：{ev["task"]} @{ev["slot"]} GPU 忙碌 {ev["gpu_busy"]}、平均 {ev["cores"]} 核/分到 {ev["granted"]}；'
-                        f'同族再提交需带改后实测收据（gpu_busy ≥ {CLEAR_BUSY}）', ws)
+                _log_op(f'Marked GPU family idle {root}: {ev["task"]} @{ev["slot"]} gpu_busy={ev["gpu_busy"]}, '
+                        f'cpu={ev["cores"]}/{ev["granted"]}; resubmission requires updated receipt (gpu_busy >= {CLEAR_BUSY})', ws)
         e['evidence'] = ([x for x in e.get('evidence', []) if x.get('task') != ev['task']] + [ev])[-5:]
         e['last_seen_ts'] = round(now)
         if now - float(e.get('last_alert_ts') or 0) >= ALERT_COOLDOWN_MIN * 60 and e.get('line'):
             stack = '' if dry else dump(a.get('slot'), a.get('task'))
-            txt = (f'【GPU 空转】{ev["task"]}（{ev["slot"]}，已跑 {round((now - float(a.get("started_ts") or now)) / 60)} 分钟）运行回执：'
-                   f'GPU 忙碌 {ev["gpu_busy"]:.1%}，平均 {ev["cores"]} 核 / 分到 {ev["granted"]} 核（窗口 {int(ev["window_s"] or 0)} 秒）。'
-                   f'已把族根 {root} 记为空转：同族再提交要在作业头带 `# perf_receipt=<改后实测收据>`，收据写 `gpu_busy: ≥{CLEAR_BUSY}`'
-                   f'（模板 tools/skills/task-cards/perf-receipt-template.md），否则闸门拒收；同族有作业实测 GPU 忙碌 ≥{CLEAR_BUSY:.0%} 会自动解除。'
-                   f'常见原因：单线程读帧/解码/预处理、逐块 numpy 运算（不吃 OMP 线程）、DataLoader num_workers=0、推理请求串行。'
-                   + (f'\npy-spy（CPU 最高的进程）：\n{stack}' if stack else '（py-spy 未取到调用栈）'))
+            txt = (f'[GPU_IDLE] {ev["task"]} ({ev["slot"]}, running {round((now - float(a.get("started_ts") or now)) / 60)}m): '
+                   f'GPU busy {ev["gpu_busy"]:.1%}, avg {ev["cores"]}/{ev["granted"]} cores (window {int(ev["window_s"] or 0)}s). '
+                   f'Marked family {root} idle: resubmissions must include `# perf_receipt=<updated receipt>` with `gpu_busy >= {CLEAR_BUSY}`; '
+                   f'auto-clears once a running job reaches GPU busy >= {CLEAR_BUSY:.0%}. '
+                   f'Common causes: single-threaded decode/preprocessing, unvectorized numpy loops, DataLoader num_workers=0, or serial inference requests.'
+                   + (f'\npy-spy (highest-CPU process):\n{stack}' if stack else ' (py-spy stack unavailable)'))
             if not dry:
                 post(e['line'], txt, dedup=f'gpu-idle:{root}', cooldown_min=ALERT_COOLDOWN_MIN, kind='job')
                 e['last_alert_ts'] = round(now)
             out['alerted'].append(root)
 
-    # 2026-11-23：短作业（1–4 分钟即 done）批次低效兜底检测
+    # Catch short-running completed GPU batches that finished before live idle checks.
     for root, info in short_done_idle(atts, tasks, now).items():
         if root in good:
             continue
@@ -634,20 +631,20 @@ def tick(snap=None, ws=None, now=None, post=None, dump=pyspy_dump, dry=False, ho
                                 first_ts=round(now), last_alert_ts=0, evidence=[])
             out['marked'].append(root)
             if not dry:
-                _log_op(f'GPU 短作业批次空转标记 {root}：近 1h {info["n"]} 个 GPU 作业均忙 {info["avg_busy"]:.1%}（例 {last["task"]}）', ws)
+                _log_op(f'Marked short-batch GPU family idle {root}: {info["n"]} jobs in 1h averaged {info["avg_busy"]:.1%} busy (e.g. {last["task"]})', ws)
         e['evidence'] = ([x for x in e.get('evidence', []) if x.get('task') != ev['task']] + [ev])[-5:]
         e['last_seen_ts'] = round(now)
         if now - float(e.get('last_alert_ts') or 0) >= ALERT_COOLDOWN_MIN * 60 and e.get('line'):
             names = ', '.join(x['task'] for x in info['rows'][-3:])
-            txt = (f'【短作业批次 GPU 空转】族根 {root} 近 1 小时内 {info["n"]} 个已结束 GPU 作业平均忙碌仅 {info["avg_busy"]:.1%}'
-                   f'（例：{names}）。单作业跑得短躲过了在跑检查，但整批在低效空跑。'
-                   f'已标记该族根；建议把多个小 run 打包进单进程（# packed=8–16）或预加载/共享数据后重提。')
+            txt = (f'[SHORT_BATCH_GPU_IDLE] family {root}: {info["n"]} completed GPU jobs in the last hour averaged {info["avg_busy"]:.1%} GPU busy '
+                   f'(e.g. {names}). Individual runs finished too quickly for live checks, but the batch underutilized GPUs. '
+                   f'Marked family idle; pack multiple small runs per process (`# packed=8-16`) or preload/share data before resubmitting.')
             if not dry:
                 post(e['line'], txt, dedup=f'gpu-short-idle:{root}', cooldown_min=ALERT_COOLDOWN_MIN, kind='job')
                 e['last_alert_ts'] = round(now)
             out['alerted'].append(root)
 
-    # 2026-11-23：同族 ≥2 个不同任务确认严重低效且队列中仍有 pending 兄弟 → 自动暂停排队兄弟（绝不杀在跑）
+    # Hold pending siblings when >= AUTO_HOLD_MIN_TASKS distinct jobs confirm severe inefficiency (never kills running jobs).
     pending_fams = {}
     for tname, t in tasks.items():
         if t.get('state') == 'pending' and float(t.get('gpu_gib') or 0) > 0:
@@ -676,12 +673,12 @@ def tick(snap=None, ws=None, now=None, post=None, dump=pyspy_dump, dry=False, ho
             rec['families'] = sorted(already | set(held_ok))
             rec['reasons'] = sorted(set(rec.get('reasons') or []) | sv['reasons'])
             rec['since'] = round(now)
-            _log_op(f'严重低效自动暂停排队兄弟 {root} → family hold {",".join(held_ok)}（{hreason}；在跑作业未中断）', ws)
+            _log_op(f'Auto-held pending siblings for {root} -> family hold {",".join(held_ok)} ({hreason}; running jobs untouched)', ws)
             if sv['line']:
                 post(sv['line'],
-                     f'【自动止损·暂停排队】族根 {root} 已有 {len(sv["tasks"])} 个不同 GPU 作业确认严重低效（{why_s}）。'
-                     f'已自动暂停同族尚未开跑的排队作业（family hold：{", ".join(held_ok)}，**未杀任何在跑作业**），避免继续吞噬整池 GPU。'
-                     f'请修复代码/数据管线后运行 `xpool.py family resume <族名>`，或提交修复后作业实测 GPU 忙碌 ≥{CLEAR_BUSY:.0%} 后将自动解除。',
+                     f'[AUTO_HOLD] family {root} has {len(sv["tasks"])} distinct severely inefficient GPU jobs ({why_s}). '
+                     f'Held pending siblings (family hold: {", ".join(held_ok)}; running jobs were NOT killed) to prevent further GPU waste. '
+                     f'Fix the pipeline then run `xctl family resume <family>`, or submit a fixed job achieving GPU busy >= {CLEAR_BUSY:.0%} to auto-resume.',
                      dedup=f'perf-hold:{root}', cooldown_min=ALERT_COOLDOWN_MIN, kind='job')
 
     for seen in (over_seen, bound_seen, bloat_seen, io_seen):
@@ -692,8 +689,8 @@ def tick(snap=None, ws=None, now=None, post=None, dump=pyspy_dump, dry=False, ho
             e = st.pop(root)
             out['cleared'].append(root)
             if not dry:
-                _log_op(f'GPU 空转解除 {root}：{task} 实测 GPU 忙碌 {busy:.1%}（窗口 {int(win or 0)} 秒）≥ {CLEAR_BUSY:.0%}；'
-                        f'标记于 {time.strftime("%m-%d %H:%M", time.localtime(e.get("first_ts") or now))}', ws)
+                _log_op(f'Cleared idle GPU mark for {root}: {task} measured gpu_busy={busy:.1%} (window {int(win or 0)}s) >= {CLEAR_BUSY:.0%}; '
+                        f'marked since {time.strftime("%m-%d %H:%M", time.localtime(e.get("first_ts") or now))}', ws)
         if root in auto_holds:
             rec = auto_holds.pop(root)
             for fam in rec.get('families') or []:
@@ -701,7 +698,7 @@ def tick(snap=None, ws=None, now=None, post=None, dump=pyspy_dump, dry=False, ho
                 if ok:
                     out['resumed'].append(fam)
             if not dry:
-                _log_op(f'GPU 效率恢复自动解除排队暂停 {root} → family resume {",".join(rec.get("families") or [])}（{task} 忙碌 {busy:.1%}）', ws)
+                _log_op(f'Auto-resumed family hold for {root} -> family resume {",".join(rec.get("families") or [])} ({task} busy {busy:.1%})', ws)
     if not dry:
         save(st, ws)
         _write(over_path, over_seen)
@@ -723,7 +720,7 @@ def main(argv):
         st = load()
         print('cleared' if st.pop(args[1], None) else 'not marked')
         save(st)
-        _log_op(f'手动解除 GPU 空转标记 {args[1]}', WS)
+        _log_op(f'Manually cleared idle GPU mark for {args[1]}', WS)
     else:
         print(json.dumps(tick(dry=dry), ensure_ascii=False))
     return 0

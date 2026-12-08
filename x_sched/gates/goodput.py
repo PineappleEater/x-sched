@@ -1,49 +1,43 @@
-"""算力效率口径（2026-11-20 调度总指挥；用户 11-19 批准“效率永远第一”）。纯标准库、无副作用。
+"""Compute efficiency and waste metrics (stdlib-only, pure functions).
 
-xkernel hub、xcluster hub、面板与周报（waste_report.py）共用这一份口径，避免各算各的：
+Shared by the scheduler hub, web dashboard, and reports so all surfaces use identical definitions:
 
-1. goodput 效率 = 作业实测速率 ÷ 同族在最佳卡型上实测的 n=1（独占一卡）速率。
-   速率 = agent 按作业进度文件 done 计数算的近 10 分钟斜率（receipt.rate_per_s，作业自己的条/步每秒）。
-   n=1 参照来自：hub 吞吐表 thru_stats 的 by_n['1']（近 6 h、≥2 个样本的中位数）+ 尝试记录里整段独占一卡的作业
-   （每个 (族, 卡型) ≥2 个样本取中位数）+ hub 持久化的近 7 天参照；同一 (族, 卡型) 取最大。没有参照就不算（显示 —）。
-2. MFU = flops_per_step × 步/秒 ÷ 该卡 BF16 稠密峰值。只在作业脚本头声明 `# flops_per_step=<数>`（或收据里有
-   flops_per_step）时计算；flops_per_step 指进度文件 done 每 +1 对应的浮点运算数。没声明显示 —，不编数。
-3. 浪费卡时（按族、按时间窗）：
-   a) 失败/丢失：state ∈ {failed, lost}，不含内存熔断让出（reason 含 HOST_OOM）与抢占（preempted）；
-   b) 取消/淘汰：reason 以 “逐轮淘汰” / “halving” / “cancel” 开头，或作业 hdr 有 halving_elim（逐轮淘汰、手动取消、别的 agent 同时在建而撤掉）；
-   c) 叠放争用损失 = 实际卡时 × (1 − 实际速率 / 同族同卡型 n=1 速率)，只在有该参照、且作业确实与别的作业同卡时算；
-   d) 空闲卡：面板已有“今日空闲卡时”，这里不重算。
-   “实际卡时”= 作业占卡的时间按同卡同时在跑的作业数均分（同卡 n 个就各记 1/n），所以各族卡时相加 = 真实的卡忙碌时间，不重复计。
+1. Goodput efficiency = measured job rate / best n=1 (solo GPU) reference rate for the same family.
+   Rate comes from the 10-minute progress-file slope (receipt.rate_per_s).
+   n=1 references combine live throughput stats, solo attempts (>=30 min, >=2 samples), and persisted 7-day refs.
+2. MFU = flops_per_step * rate_per_s / dense BF16 peak TFLOPS for the GPU.
+   Computed only when `# flops_per_step=<n>` (or receipt.flops_per_step) is explicitly provided.
+3. Wasted GPU-hours (per family, per time window):
+   a) fail: state in {failed, lost}, excluding HOST_OOM backoffs and preemptions;
+   b) cancel: reason starts with 'halving' or 'cancel', or hdr has halving_elim;
+   c) stack contention loss = shared GPU-hours * (1 - rate / same-tier n=1 ref) when co-located.
+   Shared GPU-hours split each GPU's active interval evenly across the n concurrent jobs on that card.
 """
 from __future__ import annotations
 
 import re
 import time
 
-# BF16 稠密峰值（Tensor Core、FP32 累加、不计 2:4 稀疏），每卡 TFLOPS。与 compute_dashboard.html 的 GPU_PEAK 同一张表。
-# 来源：NVIDIA 数据手册/架构白皮书——A100/A800 312；H100/H200 SXM 989.5；H200 NVL 835.5（官方 1671 为稀疏值）；
-# L40S 362.05；L40 181.05；L4 121（官方 242 为稀疏值）；Ada 白皮书 RTX 4090 165.2；
-# RTX 4090 D 147.1（估计：按 114/128 SM 同频折算）；Blackwell 白皮书 RTX 5090 209.5（FP32 累加；FP16 累加为 419）；
-# RTX 5090 Laptop 约 114（估计：随 TGP 变化，取最高功耗档）。
+# Dense BF16 Tensor Core peak TFLOPS (FP32 accumulate, no 2:4 sparsity) per GPU, from NVIDIA datasheets/whitepapers.
 PEAKS = [
     (r'H200.*NVL|NVL.*H200', 835.5, 'H200 NVL', ''), (r'H200', 989.5, 'H200 SXM', ''),
     (r'H800.*PCIE', 756.0, 'H800 PCIe', ''), (r'H800', 989.5, 'H800 SXM', ''),
     (r'H100.*PCIE', 756.0, 'H100 PCIe', ''), (r'H100.*NVL', 835.5, 'H100 NVL', ''), (r'H100', 989.5, 'H100 SXM', ''),
     (r'A800', 312.0, 'A800', ''), (r'A100', 312.0, 'A100', ''),
     (r'L40S', 362.05, 'L40S', ''), (r'L40\b', 181.05, 'L40', ''), (r'\bL4\b', 121.0, 'L4', ''),
-    (r'4090\s*D\b', 147.1, 'RTX 4090 D', '估计'), (r'4090.*LAPTOP', None, 'RTX 4090 Laptop', ''), (r'4090', 165.2, 'RTX 4090', ''),
-    (r'5090.*LAPTOP', 114.0, 'RTX 5090 Laptop', '估计'), (r'5090', 209.5, 'RTX 5090', ''),
+    (r'4090\s*D\b', 147.1, 'RTX 4090 D', 'estimated'), (r'4090.*LAPTOP', None, 'RTX 4090 Laptop', ''), (r'4090', 165.2, 'RTX 4090', ''),
+    (r'5090.*LAPTOP', 114.0, 'RTX 5090 Laptop', 'estimated'), (r'5090', 209.5, 'RTX 5090', ''),
 ]
-TIER_NAME = {'a100': 'A100', 'l4': 'L4', '141g': 'H200 NVL', '80g': 'A800', '32g': 'L40S'}   # 无遥测卡名时（Colab 等）按卡型兜底
+TIER_NAME = {'a100': 'A100', 'l4': 'L4', '141g': 'H200 NVL', '80g': 'A800', '32g': 'L40S'}  # Fallback GPU model when telemetry name is absent
 _FLOPS = re.compile(r'^\s*#\s*flops_per_step\s*=\s*([0-9][0-9.eE+-]*)', re.M)
-WINDOW_STACK_MIN = 1.05     # 时间平均同卡作业数 > 1.05 才算“叠放”
-SOLO_MAX = 1.02             # ≤ 1.02 算整段独占（可作 n=1 样本）
-SOLO_MIN_RUN_S = 1800.0     # n=1 样本至少跑满 30 分钟
-EFF_MAX = 1.5               # 速率超过参照 1.5 倍：参照与该作业不可比（进度单位/阶段不同，或参照不在最佳卡型），不出效率
+WINDOW_STACK_MIN = 1.05     # Time-averaged jobs on the same card > 1.05 counts as co-located/stacked
+SOLO_MAX = 1.02             # <= 1.02 counts as solo execution eligible for n=1 reference
+SOLO_MIN_RUN_S = 1800.0     # Minimum duration (30 min) for a solo n=1 reference sample
+EFF_MAX = 1.5               # Ratios above 1.5x indicate incomparable units/phases; omit efficiency
 
 
 def peak_tflops(name='', total_gib=None, tier=''):
-    """(TFLOPS, 型号, 备注) 或 None。"""
+    """Return (tflops, model, note) or None."""
     n = str(name or '').upper().strip()
     if not n or n in ('GPU', 'NVIDIA', 'UNKNOWN'):
         n = TIER_NAME.get(str(tier or '').lower(), '').upper()
@@ -67,10 +61,10 @@ def flops_per_step(script='', receipt=None):
 
 
 def kind(row):
-    """fail | cancel | preempt | done | running —— 浪费分类用。"""
+    """Classify an attempt for waste accounting: fail | cancel | preempt | done | running."""
     st, why = row.get('state'), str(row.get('reason') or '')
     tw = str(row.get('task_reason') or '')
-    if why.startswith(('逐轮淘汰', 'halving', 'cancel')) or tw.startswith('逐轮淘汰'):
+    if why.startswith(('halving', 'cancel')) or tw.startswith('halving'):
         return 'cancel'
     if st in ('failed', 'lost'):
         return 'preempt' if 'HOST_OOM' in why else 'fail'
@@ -80,8 +74,10 @@ def kind(row):
 
 
 def share(rows, t0, t1):
-    """按卡扫描：给每行补 gpu_h（[t0,t1] 内按同卡在跑数均分的卡时）、n_avg（整段运行的时间平均同卡作业数）、
-    mixed（是否与别的族同卡过）。行需要 id、slot、start、end（None = 仍在跑，按 t1 截止）、family。"""
+    """Sweep per-GPU intervals to populate gpu_h (shared within [t0, t1]), n_avg, mixed, and run_s.
+
+    Each row needs id, slot, start, end (None if still running, capped at t1), and family.
+    """
     by = {}
     for r in rows:
         r.update(gpu_h=0.0, n_avg=None, mixed=False, _t=0.0, _n=0.0)
@@ -112,9 +108,11 @@ def share(rows, t0, t1):
 
 
 def refs(rows, extra=None):
-    """(族, 卡型) -> n=1 单作业速率。rows 需已过 share()；extra = {(族, 卡型): 速率}（hub 吞吐表 / 持久化参照），同键取最大。
-    尝试记录里的速率是结束前最后 10 分钟的斜率：续跑的尾段、收尾评估阶段会低一两个数量级（11-19 实测 0.004 对 0.37），
-    所以只收整段独占、跑满 30 分钟、且不低于同族同卡型全部样本中位数 1/4 的样本。"""
+    """Build (family, tier) -> solo n=1 reference rate from share()-processed rows plus optional extra refs.
+
+    Only retains solo attempts (>=30 min) whose rate is at least 1/4 of the (family, tier) median so
+    slow tail/eval segments do not pollute the n=1 baseline.
+    """
     g, allr = {}, {}
     for r in rows:
         if r.get('rate') and r['rate'] > 0 and r.get('tier'):
@@ -132,7 +130,7 @@ def refs(rows, extra=None):
 
 
 def best(ref):
-    """族 -> (最佳 n=1 速率, 卡型)。"""
+    """Map family -> (best n=1 rate, tier)."""
     out = {}
     for (fam, tier), v in ref.items():
         if v > out.get(fam, (0.0, ''))[0]:
@@ -141,7 +139,7 @@ def best(ref):
 
 
 def metrics(row, ref, bst=None):
-    """单个尝试：eff（相对本族最佳 n=1）、ref/ref_tier、stack_eff（相对同卡型 n=1）、mfu。缺参照的字段为 None。"""
+    """Compute per-attempt goodput metrics: eff, ref, ref_tier, stack_eff, mfu, and n."""
     bst = bst if bst is not None else best(ref)
     rate, fam = row.get('rate'), row.get('family')
     out = dict(eff=None, ref=None, ref_tier=None, stack_eff=None, mfu=None, n=row.get('n_avg'))
@@ -158,7 +156,7 @@ def metrics(row, ref, bst=None):
 
 
 def waste(rows, ref, t0, t1):
-    """按族汇总 [t0,t1] 的卡时与浪费（单位：卡时）。rows 需已过 share(rows, t0, t1)。"""
+    """Aggregate GPU-hours and waste per family over [t0, t1] (rows must already be processed by share())."""
     bst = best(ref)
     fams = {}
     for r in rows:
@@ -208,13 +206,11 @@ def midnight(now=None):
 def task_reason(t):
     h = (t.get('hdr') if isinstance(t, dict) else getattr(t, 'hdr', None)) or {}
     el = h.get('halving_elim')
-    return ('逐轮淘汰 ' + str(el.get('reason', '') if isinstance(el, dict) else el)) if el else h.get('cancel_reason', '')
+    return ('halving ' + str(el.get('reason', '') if isinstance(el, dict) else el)) if el else h.get('cancel_reason', '')
 
 
 def annotate(view, attempts, tasks, now, st):
-    """xcluster hub 用（core 行数预算只够调一行）：在已发布的 view 上补 attempts[*].goodput、waste、n1_ref。
-    attempts = Attempt 对象（id/task/slot/started_ts/finished_ts/state/reason/receipt）；tasks = {id: Task}；
-    卡型/卡名取 view['slots']；st = 调用方保存的缓存 dict（每 60 s 重算一次参照与浪费）。出错只丢这些附加字段。"""
+    """Attach attempts[*].goodput, view['waste'], and view['n1_ref'] in-place (recomputed every 60s via `st` cache)."""
     try:
         slots = view.get('slots') or {}
         if now - st.get('ts', 0) > 60:
@@ -240,7 +236,7 @@ def annotate(view, attempts, tasks, now, st):
 
 
 def live_metrics(atts, rows, ref, bst):
-    """在跑尝试补 goodput = {eff, ref, ref_tier, stack_eff, mfu, n（同卡在跑数）, card_eff（同卡 n 个全是本族时的合计）}。"""
+    """Attach live goodput dict (eff, ref, ref_tier, stack_eff, mfu, n, card_eff) to active attempts."""
     live, card, cnt = {}, {}, {}
     alive = [(aid, v) for aid, v in atts.items() if v.get('state') in ('starting', 'running')]
     for aid, v in alive:
@@ -255,6 +251,6 @@ def live_metrics(atts, rows, ref, bst):
         v = atts[aid]
         n = sum(1 for _, x in alive if x.get('slot') == v.get('slot'))
         k = (v.get('slot'), rows[aid]['family'])
-        # 同卡 n 个全是本族且都有效率时才给整卡合计（混族时各族速率单位不同，不能相加）
+        # Only sum card-level efficiency when all n co-located jobs share the same family (rates are comparable).
         v['goodput'] = dict(m, n=n, card_eff=round(card[k], 4) if m['eff'] is not None and n > 1 and cnt.get(k) == n else None)
     return atts

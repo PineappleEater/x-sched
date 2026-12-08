@@ -194,7 +194,7 @@ class FullPoolPortabilityHubTests(unittest.TestCase):
         t5 = submit(self.hub, 'env-missing', self.now, line='line-missing', gpu_gib=10.0)
         self.assertEqual(t5.hdr.get('env'), '')
 
-        # 6. 12-03 验收补丁：脚本写死解释器或自行激活环境时不注入（避免为不用的环境搬运/限机）
+        # 6. Skip default env injection when script hardcodes an interpreter or activates its own env
         for i, body in enumerate(['/scratch/my-stack-t280/bin/python train.py', 'source /opt/venv/bin/activate && python x.py',
                                   'conda activate foo; python x.py', '/opt/envs/x/bin/python3.11 -u run.py']):
             res6 = self.hub.op_submit([{'name': f'env-hard-{i}', 'script': f'#!/bin/bash\n# line=line-a\n# gpu_gib=10\n{body}\n'}], self.now)
