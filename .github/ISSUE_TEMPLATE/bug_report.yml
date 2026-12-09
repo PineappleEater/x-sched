@@ -1,0 +1,77 @@
+name: Bug report
+description: Report a bug in x-sched (hub, agent, solver, gates, xctl, panel, or perf_kit)
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug!
+        **Security issues:** please do not file a public issue; see `SECURITY.md`.
+        **Sanitize logs:** replace private hostnames, IP addresses, paths, and keys with neutral placeholders (e.g. `gpu-node-a`, `line-a`).
+
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      description: Which subsystem is affected?
+      options:
+        - kernel/hub
+        - kernel/agent
+        - kernel/solver
+        - kernel/xctl
+        - kernel/portable & relay
+        - gates (perf_gate / gpu_idle_guard / audit)
+        - panel (web dashboard)
+        - perf_kit
+        - packaging / CLI
+        - other
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: x-sched and Python versions
+      description: Output of `x-sched --version` and `python3 --version`
+      placeholder: "x-sched 3.0.0.dev0, Python 3.11.9"
+    validations:
+      required: true
+
+  - type: input
+    id: environment
+    attributes:
+      label: OS and environment
+      description: Operating system, optional extras installed (none / stats / dev), GPU/CPU setup
+      placeholder: "Ubuntu 22.04, stdlib-only, 2x GPU node"
+    validations:
+      required: false
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      description: Minimal commands, job directives, or config snippet to reproduce the issue
+      placeholder: |
+        1. Run `...`
+        2. Submit job with `# vram_gib=8`
+        3. Observe error
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected_actual
+    attributes:
+      label: Expected vs. actual behavior
+      description: What did you expect to happen, and what happened instead?
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Sanitized logs or traceback
+      description: Relevant log lines or `xctl why <task>` output (remove any private hosts, paths, or secrets)
+      render: shell
+    validations:
+      required: false

@@ -31,6 +31,8 @@ import time
 import urllib.request
 from pathlib import Path
 
+from ..gates import profiles as policy_profiles
+
 HERE = Path(__file__).resolve().parent
 _CACHE: dict[str, object] = {"key": None, "doc": {}}
 _EMPTY_LINES = frozenset({"", "other", "xkernel", "none", "unknown"})
@@ -141,20 +143,25 @@ def normalize_line(
     return l or "other"
 
 
-def perf_gate_mode(profile: dict | None = None, hub_cfg: dict | None = None) -> str:
-    """Return `'enforce' | 'warn' | 'off'` for submit-time `perf_gate` checks."""
-    env_m = (os.environ.get("XK_PERF_GATE_MODE") or "").strip().lower()
-    if env_m in ("enforce", "warn", "off"):
-        return env_m
-    if isinstance(hub_cfg, dict):
-        hm = str(hub_cfg.get("perf_gate_mode") or "").strip().lower()
-        if hm in ("enforce", "warn", "off"):
-            return hm
+def policy_settings(profile: dict | None = None, hub_cfg: dict | None = None) -> dict[str, str]:
+    """Return resolved ``{'policy_profile', 'perf_gate_mode', 'pin_gate_mode'}`` (defaults to ``default``/``off``)."""
     prof = load_cluster_profile() if profile is None else profile
-    dm = str(((prof.get("defaults") or {}).get("perf_gate_mode")) or "").strip().lower()
-    if dm in ("enforce", "warn", "off"):
-        return dm
-    return "enforce"
+    return policy_profiles.resolve_policy(cluster_profile=prof, hub_cfg=hub_cfg)
+
+
+def policy_profile_name(profile: dict | None = None, hub_cfg: dict | None = None) -> str:
+    """Return the active policy profile name (``'default' | 'warn' | 'strict-lab'``)."""
+    return policy_settings(profile=profile, hub_cfg=hub_cfg)["policy_profile"]
+
+
+def perf_gate_mode(profile: dict | None = None, hub_cfg: dict | None = None) -> str:
+    """Return ``'off' | 'warn' | 'enforce'`` for submit-time ``perf_gate`` checks (default: ``'off'``)."""
+    return policy_settings(profile=profile, hub_cfg=hub_cfg)["perf_gate_mode"]
+
+
+def pin_gate_mode(profile: dict | None = None, hub_cfg: dict | None = None) -> str:
+    """Return ``'off' | 'warn' | 'enforce'`` for submit-time ``pin_policy`` checks (default: ``'off'``)."""
+    return policy_settings(profile=profile, hub_cfg=hub_cfg)["pin_gate_mode"]
 
 
 def stats_remote(profile: dict | None = None) -> str:
@@ -320,6 +327,11 @@ def colab_settings(profile: dict | None = None) -> dict[str, object]:
         "rclone_remote": str(c.get("rclone_remote") or "gdrive-own"),
         "drive_exclude_restricted_lines": frozenset(str(x).lower() for x in (c.get("drive_exclude_restricted_lines") or ())),
         "drive_sealed_subdir": str(c.get("drive_sealed_subdir") or "sealed/runs"),
+        # Deployment-provided helper modules (importable via PYTHONPATH): Colab CLI bridge and Drive token renewal.
+        "bridge_module": str(c.get("bridge_module") or "colab_bridge"),
+        "token_renew_module": str(c.get("token_renew_module") or "source_drive"),
+        # Workspace-relative helper scripts (e.g. a torch startup hook) bundled with every Colab job.
+        "helpers": tuple(str(x) for x in (c.get("helpers") or ())),
     }
 
 
@@ -355,11 +367,23 @@ def scaffold_cluster_doc(
     panel_port: int = 8791,
     state_dir: str = "~/.xkernel",
     cluster_name: str = "my-lab",
-    gate_mode: str = "warn",
+    policy_profile: str = "default",
+    gate_mode: str | None = None,
+    pin_gate_mode: str | None = None,
 ) -> dict:
     """Create a clean, self-explanatory `cluster.json` starter document."""
     host = (host or "workstation").strip()
     extra = [n.strip() for n in nodes if n and n.strip() and n.strip() != host]
+    prof = policy_profiles.get_profile(policy_profile)
+    defaults_doc: dict[str, object] = {
+        "slot_mode": "shared",
+        "auto_update": True,
+        "policy_profile": prof["name"],
+    }
+    if gate_mode is not None and str(gate_mode).strip():
+        defaults_doc["perf_gate_mode"] = policy_profiles.normalize_gate_mode(gate_mode, strict=True)
+    if pin_gate_mode is not None and str(pin_gate_mode).strip():
+        defaults_doc["pin_gate_mode"] = policy_profiles.normalize_gate_mode(pin_gate_mode, strict=True)
     nodes_doc: dict[str, dict] = {
         host: {
             "ssh": "",
@@ -391,11 +415,7 @@ def scaffold_cluster_doc(
             "panel_port": panel_port,
             "work": work,
         },
-        "defaults": {
-            "slot_mode": "shared",
-            "auto_update": True,
-            "perf_gate_mode": gate_mode,
-        },
+        "defaults": defaults_doc,
         "nodes": nodes_doc,
         "lines": {"default": 1.0},
         "line_prefixes": {},
@@ -541,7 +561,7 @@ def render_cluster(doc_or_path: dict | str | os.PathLike[str], dry_run: bool = F
         own_whole = str(ncfg.get("slot_mode") or defaults.get("slot_mode") or "") == "owned"
         cur_m = dict(machines_pol.get(h) or {})
         cur_m.setdefault("label", str(ncfg.get("label") or h))
-        cur_m.setdefault("mode", str(ncfg.get("mode") or "正常"))
+        cur_m.setdefault("mode", str(ncfg.get("mode") or "balanced"))
         if "base_cards" not in cur_m and h in host_baseline:
             cur_m["base_cards"] = host_baseline[h]
         cur_m.setdefault("own_whole", own_whole)
@@ -560,9 +580,10 @@ def render_cluster(doc_or_path: dict | str | os.PathLike[str], dry_run: bool = F
     policy_doc["line_weights"] = line_weights
     policy_doc["machines"] = machines_pol
 
-    gate_mode = str(defaults.get("perf_gate_mode") or "warn").strip().lower()
-    if gate_mode not in ("enforce", "warn", "off"):
-        gate_mode = "warn"
+    resolved_policy = policy_profiles.resolve_policy(cluster_profile=doc, env={})
+    policy_name = resolved_policy["policy_profile"]
+    gate_mode = resolved_policy["perf_gate_mode"]
+    pin_mode = resolved_policy["pin_gate_mode"]
 
     hub_cfg: dict[str, object] = {
         "listen": f"{bind_host}:{hub_port}",
@@ -571,7 +592,9 @@ def render_cluster(doc_or_path: dict | str | os.PathLike[str], dry_run: bool = F
         "policy_path": str(policy_path),
         "control_host": ctrl_host,
         "colab_relay_pool": ctrl_pool,
+        "policy_profile": policy_name,
         "perf_gate_mode": gate_mode,
+        "pin_gate_mode": pin_mode,
         "admins": ["admin", "panel"],
         "keys": {who: str(keys_dir / f"{who}.key") for who in key_principals},
         "pools_of_host": pools_of_host,
@@ -603,6 +626,8 @@ def render_cluster(doc_or_path: dict | str | os.PathLike[str], dry_run: bool = F
         hub_cfg["booking_quota_group"] = str(doc["booking_quota_group"])
     if doc.get("colab_deny_inputs"):
         hub_cfg["colab_deny_inputs"] = list(doc["colab_deny_inputs"])
+    if doc.get("gates") or defaults.get("gates"):
+        hub_cfg["gates"] = list(doc.get("gates") or defaults.get("gates") or [])
     if isinstance(doc.get("hub_extra"), dict):
         hub_cfg.update(doc["hub_extra"])
 
@@ -615,7 +640,9 @@ def render_cluster(doc_or_path: dict | str | os.PathLike[str], dry_run: bool = F
         f"export XK_CLUSTER_CONFIG={shlex.quote(str(cluster_out))}\n"
         f"export XK_HUB={shlex.quote(hub_url_client)}\n"
         f"export XK_KEY_FILE={shlex.quote(str(keys_dir / 'admin.key'))}\n"
+        f"export XK_POLICY_PROFILE={shlex.quote(policy_name)}\n"
         f"export XK_PERF_GATE_MODE={shlex.quote(gate_mode)}\n"
+        f"export XK_PIN_GATE_MODE={shlex.quote(pin_mode)}\n"
     )
 
     written: list[str] = []
@@ -663,6 +690,9 @@ def render_cluster(doc_or_path: dict | str | os.PathLike[str], dry_run: bool = F
         "env_sh": str(env_sh_path),
         "hub_url": hub_url_client,
         "panel_port": panel_port,
+        "policy_profile": policy_name,
+        "perf_gate_mode": gate_mode,
+        "pin_gate_mode": pin_mode,
         "hosts": all_hosts,
         "written": written,
     }
@@ -977,15 +1007,17 @@ def deploy_cluster(
     child_env["XK_CLUSTER_CONFIG"] = str(state_dir / "cluster.json")
     child_env["XK_HUB"] = hub_url
     child_env["XK_KEY_FILE"] = str(admin_key)
+    # Child daemons are started with `python -m x_sched...`: make the package importable from a plain checkout too.
+    pkg_root = str(HERE.parent.parent)
+    child_env["PYTHONPATH"] = os.pathsep.join([pkg_root] + [x for x in child_env.get("PYTHONPATH", "").split(os.pathsep) if x and x != pkg_root])
 
     # 1. Start Hub idempotently
     snap = _hub_get_snapshot(hub_url, admin_key, timeout=0.8)
     hub_status = "already_running"
     hub_pid = _read_pid(pids_dir / "hub.pid")
     if snap is None:
-        hub_py = HERE / "hub.py"
         hub_pid = _spawn_daemon(
-            [sys.executable, str(hub_py), str(state_dir / "hub.json")],
+            [sys.executable, "-m", "x_sched.kernel.hub", str(state_dir / "hub.json")],
             logs_dir / "hub.log",
             pids_dir / "hub.pid",
             env=child_env,

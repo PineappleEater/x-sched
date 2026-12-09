@@ -9,20 +9,14 @@ import tempfile
 import time
 import unittest
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-XK = os.path.join(ROOT, 'x_sched', 'kernel')
-GATES = os.path.join(ROOT, 'x_sched', 'gates')
-for _p in (ROOT, XK, GATES):
-    if _p not in sys.path:
-        sys.path.insert(0, _p)
 
-import agent as A  # noqa: E402
-import hub as H  # noqa: E402
-import hub_http as HH  # noqa: E402
-import perf_gate as PG  # noqa: E402
-import relay as R  # noqa: E402
-import resumable_transfer as RT  # noqa: E402
-from schema import Artifact, Attempt, Req, Slot  # noqa: E402
+from x_sched.kernel import agent as A  # noqa: E402
+from x_sched.kernel import hub as H  # noqa: E402
+from x_sched.kernel import hub_http as HH  # noqa: E402
+from x_sched.gates import perf_gate as PG  # noqa: E402
+from x_sched.kernel import relay as R  # noqa: E402
+from x_sched.kernel import resumable_transfer as RT  # noqa: E402
+from x_sched.kernel.schema import Artifact, Attempt, Req, Slot  # noqa: E402
 from test_portable import FakeSSH  # noqa: E402
 
 
@@ -43,7 +37,7 @@ def _write_proc_entry(proc_dir, pid, *, comm, state, ppid, start_ticks, wchan='0
         fh.write(wchan + '\n')
 
 
-class Retro1208KernelTests(unittest.TestCase):
+class OutputVerificationTransferTests(unittest.TestCase):
     def setUp(self):
         self._td = tempfile.TemporaryDirectory()
         td = self.td = self._td.name
@@ -103,7 +97,7 @@ class Retro1208KernelTests(unittest.TestCase):
         self.assertEqual(t.state, 'outputs_missing')
         self.assertIn('dst_conflict', t.hdr['sync']['detail'])
         self.assertIn(rel, t.hdr['sync']['detail'])
-        self.assertNotIn('核对旧基名', alerts[-1][1])
+        self.assertNotIn('check base task id', alerts[-1][1])
 
         t_tmo = self._sub('ml-tmo-check', line='ml', gpu_gib=4.0, home='a', outputs=['runs/ml-tmo-check/out.json'])
         t_tmo.state = 'verifying_outputs'
@@ -181,7 +175,7 @@ request_concurrency: on
 """)
         sp_low = dict(name='bench-phi4', script='export DTYPE=bf16 MAX_LEN=8192\npython3 run.py\n', header={'gpu_gib': 22, 'kind': 'eval', 'perf_receipt': 'perf-multi.md'})
         probs_low, _, _ = PG.all_gpu_problems([sp_low], [sp_low['header']], [{'perf_receipt': 'perf-multi.md', 'kind': 'eval'}], self.td, now=self.now)
-        self.assertTrue(any('权重本身超限' in x for x in probs_low), probs_low)
+        self.assertTrue(any('model weights exceed request' in x for x in probs_low), probs_low)
 
     def test_dz_sustained_d_state_and_transient_daemon_filter(self):
         proc = os.path.join(self.td, 'fake_proc')

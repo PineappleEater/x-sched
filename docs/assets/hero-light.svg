@@ -44,24 +44,24 @@
     <g transform="translate(328, 22)">
       <rect width="164" height="28" rx="14" fill="#e0edff" stroke="#93c5fd" stroke-width="1"/>
       <circle cx="15" cy="14" r="4" fill="#16a34a"/>
-      <text x="27" y="18.5" fill="#1d4ed8" font-family="'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="12.5" font-weight="700">x-kernel · v2.2</text>
+      <text x="27" y="18.5" fill="#1d4ed8" font-family="'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="12.5" font-weight="700">x-kernel · v3.0</text>
     </g>
 
     <text x="2" y="116" fill="#1e293b" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="19" font-weight="600">Microkernel GPU/CPU scheduler, perf kit &amp; live panel</text>
-    <text x="2" y="144" fill="#475569" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="14.5">Zero deps · Sub-4 ms pure-function solver · Built for AI labs</text>
+    <text x="2" y="144" fill="#475569" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="14.5">Zero-root · Python 3.10+ stdlib · Pure-function solver</text>
 
     <g transform="translate(0, 168)" font-family="'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="12">
       <rect x="0" y="0" width="128" height="28" rx="6" fill="#ffffff" stroke="#cbd5e1"/>
       <text x="14" y="18" fill="#16a34a">●</text><text x="28" y="18" fill="#1e293b">0 stdlib deps</text>
 
       <rect x="138" y="0" width="130" height="28" rx="6" fill="#ffffff" stroke="#cbd5e1"/>
-      <text x="152" y="18" fill="#2563eb">◆</text><text x="166" y="18" fill="#1e293b">&lt;4ms solver</text>
+      <text x="152" y="18" fill="#2563eb">◆</text><text x="166" y="18" fill="#1e293b">~6.6ms solve</text>
 
       <rect x="278" y="0" width="144" height="28" rx="6" fill="#ffffff" stroke="#cbd5e1"/>
       <text x="292" y="18" fill="#d97706">▲</text><text x="306" y="18" fill="#1e293b">4m waste guard</text>
 
       <rect x="432" y="0" width="114" height="28" rx="6" fill="#ffffff" stroke="#cbd5e1"/>
-      <text x="446" y="18" fill="#7c3aed">⇄</text><text x="460" y="18" fill="#1e293b">EN / 中文</text>
+      <text x="446" y="18" fill="#7c3aed">⇄</text><text x="460" y="18" fill="#1e293b">EN / ZH</text>
     </g>
   </g>
 
@@ -70,7 +70,7 @@
     <circle cx="18" cy="18" r="4" fill="#16a34a"/>
     <text x="30" y="22" fill="#475569" font-family="'JetBrains Mono', ui-monospace, monospace" font-size="11.5" font-weight="600">x-kernel · LIVE DISPATCH GRAPH</text>
     <rect x="412" y="9" width="76" height="19" rx="9.5" fill="#dcfce7" stroke="#86efac"/>
-    <text x="450" y="22" text-anchor="middle" fill="#15803d" font-family="'JetBrains Mono', ui-monospace, monospace" font-size="11" font-weight="700">0.38 ms</text>
+    <text x="450" y="22" text-anchor="middle" fill="#15803d" font-family="'JetBrains Mono', ui-monospace, monospace" font-size="11" font-weight="700">0.13 ms</text>
     <line x1="0" y1="36" x2="504" y2="36" stroke="#e2e8f0"/>
 
     <g transform="translate(20, 74)">

@@ -1,0 +1,137 @@
+# Job Script Header Reference
+
+Job scripts submitted via `xctl submit --script <file>` (or generated from `--cmd` / `xctl plan`) declare scheduling requirements using `# key=value` comments.
+
+Parsing rules (`x_sched/kernel/schema.py:header()`):
+- Leading `#` characters and surrounding whitespace are stripped.
+- Comma-separated list fields accept optional spaces after commas (for example `# after=prep-1, prep-2`).
+- Text fields preserve spaces to end of line; scalar numeric/token fields take the first whitespace-delimited token.
+- CLI flags passed to `xctl submit` override script header comments when both are present.
+
+## 1. Resource Directives
+
+| Directive | Type | Default | Description |
+|---|---|---|---|
+| `# gpu_gib=` | `float` | `0.0` | Per-GPU VRAM request in GiB. `0` means a CPU-only job. |
+| `# gpus=` | `int` | `1` | Number of GPUs requested on a single host (`N >= 1`). `N > 1` enables atomic single-host gang scheduling and sets `CUDA_VISIBLE_DEVICES`, `XP_GPUS`, `XP_GPU_INDICES`, `MASTER_ADDR`, and `MASTER_PORT`. |
+| `# cpu=` | `int` | `1` | Host CPU cores requested. GPU jobs (`gpu_gib > 0`) are floored at `GPU_CPU_MIN = 4` cores. |
+| `# host_mem_gib=` | `float` | `0.0` | Host RAM request in GiB (`0` defers to family calibration or solver defaults). |
+| `# sm=` | `float` | `0.0` | Expected per-GPU SM busy ratio (`0.0`–`1.0`). Defaults to `1.0` when `exclusive_gpu=1`. |
+| `# exclusive_gpu=` | `0 \| 1` | `0` | Request whole-card exclusive access (`1` sets `sm=1.0` and prevents co-location on the assigned GPU). |
+| `# est_h=` | `float` | `0.0` | Estimated wall runtime in hours (used when `est_s` is unset; fallback default is `3600 s`). |
+| `# est_s=` | `float` | `0.0` | Estimated wall runtime in seconds (takes precedence over `est_h`). |
+| `# vram_strict=` | `text` | `""` | Opt out of downward family VRAM calibration when set. |
+| `# ram_strict=` | `text` | `""` | Opt out of downward family host RAM calibration when set. |
+| `# cpu_strict=` | `text` | `""` | Opt out of automatic family CPU calibration when set. |
+
+## 2. Classification, Priority, and Preemption
+
+| Directive | Type | Default | Description |
+|---|---|---|---|
+| `# line=` | `str` | `"unassigned"` | Project line for fair-share weights and `line_home` routing. |
+| `# card=` | `str` | `""` | Optional experiment or tracking tag displayed in the dashboard and alerts. |
+| `# kind=` | `str` | `""` | Workload class: `train-small`, `train-large`, `eval`, `llm-serve`, `cpu`, or `api`. Optional under `policy_profile="default"`; required under `strict-lab`. |
+| `# priority=` | `int` | `5` | Integer priority (lower number = higher priority; typical range `0`–`10`). |
+| `# filler=` | `0 \| 1` | `0` | Marks a low-priority backfill job eligible for preemption by non-filler work. |
+| `# resumable=` | `0 \| 1` | `0` | Declares that the script checkpoints and safely resumes after preemption or migration. Required for `resumable_only` slots and `> 6h` Colab jobs. |
+| `# max_retries=` | `int` | `2` | Maximum retry attempts on non-zero exit before entering `failed`. |
+| `# fairness_group=` | `str` | `""` | Locks all tasks in the group to the same GPU hardware tier for fair timing comparisons. |
+| `# halving=` | `str` | `""` | Successive halving specification: `group:metric:min\|max:rungs:keep[:min_members[:timeout_x]]` (see `x_sched/gates/halving.py`). |
+| `# why=` | `text` | `""` | Free-text submission reason recorded in Hub audit logs. |
+
+## 3. Placement, Pools, and Pins
+
+| Directive | Type | Default | Description |
+|---|---|---|---|
+| `# pools=` | `list[str]` | `[]` | Hard pool whitelist (normalized to `pool:<id>`, e.g., `# pools=pool:a800,pool:h200`). |
+| `# machines=` | `list[str]` | `[]` | Host or pool list. Acts as a hard whitelist unless `# anywhere=1` downgrades it to soft preference (`prefer`). |
+| `# anywhere=` | `text` | `""` | When non-empty (e.g., `1`), treats `# machines=` as a soft preference and relaxes `# after=` locality. |
+| `# pin=` | `str` | `""` | Explicit pin mode (e.g., `hard` or `compliance`). |
+| `# pin_reason=` | `text` | `""` | Structured justification for hard pins or `exclusive_gpu=1`: `<enum>[: note]`. Enforced under `strict-lab`, warned under `warn`, optional under `default`. Valid enums: `hw_timing_fairness`, `vram_physical_min`, `vllm_whole_card`, `debug_single_host`, `checkpoint_resume`, `huge_data`, `sealed_data`, `eval_holdout`, `shared_fs_pool`, `host_credentials`. |
+| `# requires_cap=` | `list[str]` | `[]` | Required host capabilities (for example `colab`, `a100`, `bwrap`). |
+| `# privacy=` | `str` | `"normal"` | Privacy tier: `normal` or `restricted` (restricted tasks never run on external/Colab pools). |
+
+## 4. Dependencies, Data, Code, and Outputs
+
+| Directive | Type | Default | Description |
+|---|---|---|---|
+| `# after=` | `list[str]` | `[]` | Upstream task IDs that must finish (`done`) before this task enters the ready queue. |
+| `# dep_local=` | `0 \| 1` | auto | Whether to prefer the parent task's storage pool (`1` by default when `# after=` is set without `# anywhere=`, except for automatically detected pure logic-gate parents). |
+| `# needs=` | `list[str]` | `[]` | Registered dataset or artifact IDs required before launch (staged across pools if missing locally). |
+| `# needs_files=` | `list[str]` | `[]` | Relative paths under `$XP_WORK` required before launch (must not start with `/` or contain `..`). |
+| `# checkpoint_files=` | `list[str]` | `[]` | Relative checkpoint paths under `$XP_WORK` required for resume (must not start with `/` or contain `..`). |
+| `# code=` | `list[str]` | `[]` | Relative source paths bundled into a `code:<sha256>` snapshot by `xctl submit`. |
+| `# code_sha=` | `str` | `""` | SHA-256 of an already-uploaded code tarball (usually populated by `xctl submit`). |
+| `# git_commit=` | `str` | `""` | Git commit SHA for mirror-based fast code checkout on synced nodes. |
+| `# git_diff_sha=` | `str` | `""` | SHA-256 of uncommitted Git patch applied on top of `git_commit`. |
+| `# env=` | `str` | `""` | Locked Python environment tag under `envs/<tag>/` (rebuilt or staged automatically as `env:<tag>`). |
+| `# outputs=` | `list[str]` | `[]` | Relative output file/directory paths under `$XP_WORK` verified after `rc=0`, registered as `work:<task>`, and synced back to `# home=`. Set `# outputs=none` to explicitly skip output verification. |
+| `# output_key=` | `str` | `""` | Optional logical artifact key for task outputs when `# outputs=` is empty. |
+| `# home=` | `str` | `""` | Target home pool for output sync (defaults to `line_home[line]`). |
+| `# expect_files=` | `int` | `0` | Minimum expected output file count verified during `verifying_outputs`. |
+| `# outputs_verify_exempt=` | `text` | `""` | Exempts declared outputs from strict post-run verification with a recorded reason. |
+| `# inherit_after_outputs=` | `text` | `""` | Controls automatic inheritance of upstream `# outputs=` artifacts. |
+| `# after_outputs_exempt=` | `text` | `""` | Exempts a task from automatic upstream output inheritance. |
+
+## 5. Task Arrays (Dynamic Work-Stealing)
+
+| Directive | Type | Default | Description |
+|---|---|---|---|
+| `# items=` | `int` | `0` | Number of work items (`0..N-1`) leased dynamically via `/v1/items/<task>`. Setting `items > 0` turns the task into a TaskArray. |
+| `# item_proto=` | `str` | `"env"` | How item indices are passed to workers: `env` (runs script once per leased item with `$XK_ITEM`) or `stdin` (long-lived worker reads item IDs from stdin). |
+| `# max_workers=` | `int` | `0` | Maximum concurrent TaskArray workers (`0` = unlimited). |
+
+## 6. Performance Gate Directives (`strict-lab` / `warn`)
+
+These headers are parsed by `x_sched/gates/perf_gate.py` (and honored by the solver when present even under `policy_profile="default"`):
+
+| Directive | Description |
+|---|---|
+| `# perf_receipt=<path>` | Path to a `key: value` receipt file (generated via `xctl receipt <probe-task>`). Parsed `gpu_busy` is propagated to the solver (`receipt_gpu_busy`) to classify heavy vs. light workloads accurately. |
+| `# perf_probe=1` | Marks a short (`<= 0.5 GPU-h`) probe run used to collect measurements for a receipt (capped at 2 probes per family per 24 h under `strict-lab`). |
+| `# packed=<K>` | Number of independent small runs packed inside one process (`train-small`: `8 <= K <= 16` under `strict-lab`). Appends `:packK` to the calibration key. |
+| `# pack_rng=per-run \| init-only` | RNG seeding strategy for packed runs (`train-small`). |
+| `# ckpts=<N>` | Number of checkpoints evaluated per process (`eval`: `N >= 4` for multi-checkpoint batches under `strict-lab`). |
+| `# workers=<N>` | Worker process count for `cpu` jobs (should match `# cpu=` or `$XP_CPU`). |
+| `# concurrency=<N>` | Concurrent request count for `api` jobs (`N >= 8` under `strict-lab`). |
+| `# stream_predictions=<val>` | Declares streaming prediction output handling for evaluation pipelines. |
+| `# <rule>_exempt=<reason>` | Escape hatches (`kind_exempt`, `pack_exempt`, `ckpt_exempt`, `concurrency_exempt`, `perf_exempt`, `vram_exempt`, `probe_exempt`, `perf_lint_exempt`, `measured_estimates_exempt`) that record an audit entry when a rule does not apply. |
+
+## 7. Runtime Environment Variables Injected by `agent.py`
+
+When `agent.py` launches an attempt, it exports the following environment variables to the job process:
+
+| Variable | Example | Description |
+|---|---|---|
+| `CUDA_VISIBLE_DEVICES` | `"2"` or `"0,1"` | Assigned GPU index or comma-separated indices for multi-GPU gang jobs (empty for CPU-only jobs). |
+| `XP_GPUS` | `"1"` or `"2"` | Number of assigned GPUs (set for GPU jobs). |
+| `XP_GPU_INDICES` | `"2"` or `"0,1"` | Assigned GPU index list matching `CUDA_VISIBLE_DEVICES`. |
+| `MASTER_ADDR`, `MASTER_PORT` | `"127.0.0.1"`, `"43127"` | Exported automatically for multi-GPU gang jobs (`gpus >= 2`) for PyTorch DDP / `torchrun`. |
+| `XP_GPU_GIB`, `XP_GPU_BURST_GIB`, `XP_GPU_FRACTION` | `"20"`, `"24"`, `"0.3000"` | Declared VRAM, effective burst cap, and card fraction. |
+| `XP_CPU`, `XP_CPU_DECLARED` | `"8"`, `"8"` | Effective granted CPU cores and originally declared cores (also sets `OMP_NUM_THREADS`, `MKL_NUM_THREADS`, `OPENBLAS_NUM_THREADS`, `TORCH_NUM_THREADS`, `OMP_WAIT_POLICY=PASSIVE`, `TOKENIZERS_PARALLELISM=false`). |
+| `XP_WORK`, `XP_MACHINE`, `XP_JOB`, `XP_JOB_BASE` | `"/data/ws"`, `"gpu01"`, `"train-f0"`, `"train-f0"` | Workspace root, host identity, task name, and base job name. |
+| `XK_TASK`, `XK_ATTEMPT` | `"train-f0"`, `"train-f0~1"` | Task ID and current attempt ID. |
+| `JOB_PROGRESS`, `XK_CHECKPOINT_FILE`, `XP_PEAK_FILE` | `~/.xkernel/agent-.../progress/...json` | Paths for optional structured progress, checkpoint, and peak-memory reporting. |
+
+## Example Script
+
+```bash
+#!/usr/bin/env bash
+# line=vision
+# kind=train-large
+# gpus=2
+# gpu_gib=24
+# cpu=8
+# host_mem_gib=48
+# est_h=3.0
+# resumable=1
+# needs=imagenet-subset
+# outputs=runs/vit-ddp-s0/metrics.json,runs/vit-ddp-s0/best.pt
+# code=src/,configs/vit.yaml
+
+set -euo pipefail
+torchrun --nproc_per_node="${XP_GPUS}" \
+  --master_addr="${MASTER_ADDR}" \
+  --master_port="${MASTER_PORT}" \
+  src/train.py --config configs/vit.yaml --out runs/vit-ddp-s0
+```

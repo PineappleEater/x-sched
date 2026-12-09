@@ -203,6 +203,44 @@ class PanelDemoTests(unittest.TestCase):
         self.assertIn(b"retry: 1000", buf)
         self.assertNotIn(b"event: changed", buf)
 
+    def test_demo_clean_sigint_shutdown_no_traceback(self):
+        import signal
+        import socket as _sock
+        import subprocess
+        import sys
+        import time
+
+        with _sock.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            free_port = s.getsockname()[1]
+
+        proc = subprocess.Popen(
+            [sys.executable, "-m", "x_sched", "demo", "--port", str(free_port)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        try:
+            ready = False
+            for _ in range(40):
+                try:
+                    with urllib.request.urlopen(f"http://127.0.0.1:{free_port}/", timeout=1) as r:
+                        if r.status == 200:
+                            ready = True
+                            break
+                except Exception:
+                    time.sleep(0.15)
+            self.assertTrue(ready, "x-sched demo did not become ready")
+            proc.send_signal(signal.SIGINT)
+            out, _ = proc.communicate(timeout=5)
+            self.assertEqual(proc.returncode, 0, msg=f"rc={proc.returncode}\n{out}")
+            self.assertNotIn("Traceback", out)
+            self.assertNotIn("KeyboardInterrupt", out)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+
 
 if __name__ == "__main__":
     unittest.main()

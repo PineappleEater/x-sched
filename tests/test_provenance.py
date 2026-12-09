@@ -5,13 +5,10 @@ import tempfile
 import time
 import unittest
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-sys.path.insert(0, os.path.join(ROOT, 'x_sched', 'kernel'))
-sys.path.insert(0, os.path.join(ROOT, 'tests'))
 
-import provenance as P  # noqa: E402
-import xctl  # noqa: E402
-import view as V  # noqa: E402
+from x_sched.kernel import provenance as P  # noqa: E402
+from x_sched.kernel import xctl  # noqa: E402
+from x_sched.kernel import view as V  # noqa: E402
 from test_calib_pin import mk_hub, add_host, submit, run_att, round_  # noqa: E402
 
 

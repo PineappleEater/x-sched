@@ -25,7 +25,7 @@ ssh -o ConnectTimeout=10 "${CS_TARGET_HOST}" "python3 - << 'PY'
 import os, signal, subprocess, time
 cfg = os.path.expanduser('${CS_HUB_CONFIG}')
 repo = os.path.expanduser('${CS_TARGET_DIR}')
-old = [int(x) for x in subprocess.run(['pgrep', '-f', f'hub.py {cfg}'], capture_output=True, text=True).stdout.split() if x.isdigit()]
+old = [int(x) for x in subprocess.run(['pgrep', '-f', f'(hub.py|x_sched hub|x_sched.kernel.hub) {cfg}'], capture_output=True, text=True).stdout.split() if x.isdigit()]
 for pid in old:
     try: os.kill(pid, signal.SIGTERM)
     except ProcessLookupError: pass

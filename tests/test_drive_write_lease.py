@@ -15,15 +15,10 @@ import unittest
 import urllib.request
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
-KERNEL = ROOT / "x_sched" / "kernel"
-for p in (str(ROOT), str(KERNEL)):
-    if p not in sys.path:
-        sys.path.insert(0, p)
 
-import hub as H  # noqa: E402
-import hub_http as HH  # noqa: E402
-import relay as R  # noqa: E402
+from x_sched.kernel import hub as H  # noqa: E402
+from x_sched.kernel import hub_http as HH  # noqa: E402
+from x_sched.kernel import relay as R  # noqa: E402
 
 
 def _sign(key: bytes, method: str, path: str, body: bytes, ts: str) -> str:

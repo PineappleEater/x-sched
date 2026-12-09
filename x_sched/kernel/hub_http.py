@@ -5,13 +5,14 @@ import dataclasses
 import json
 import os
 import re
+import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlparse
 
-import solver
-from schema import to_doc
+from . import solver
+from .schema import to_doc
 
 ALIVE = ('starting', 'running')
 
@@ -38,8 +39,8 @@ def make_handler(hub):
             self.route('POST')
 
         def route(self, method):
-            # Principle B (functional-health): loopback-only /v1/health verifying hub main-loop liveness
-            # and exposing read-only per-host running attempt counts for Windows watchdog safety checks.
+            # Loopback-only /v1/health verifying hub main-loop liveness
+            # and exposing read-only per-host running attempt counts for watchdog safety checks.
             if method == 'GET' and self.path.split('?', 1)[0] == '/v1/health':
                 peer_ip = (self.client_address[0] if self.client_address else '')
                 if peer_ip in ('127.0.0.1', '::1'):
@@ -124,6 +125,8 @@ def make_handler(hub):
                     return self.reply(200, {k: v for k, v in fe.items() if not want or k.startswith(want)})
                 if method == 'GET' and parts == ['v1', 'advice']:
                     return self.reply(200, hub.call(hub.advice))
+                if method == 'GET' and parts == ['v1', 'metrics']:
+                    return self.reply(200, hub.call(hub.metrics_snapshot, now))
                 if method == 'GET' and parts == ['v1', 'drive', 'leases']:
                     return self.reply(200, hub.call(hub.drive_lease_snapshot, now))
                 if method == 'POST' and parts == ['v1', 'drive', 'lease']:
@@ -158,22 +161,22 @@ def show(hub, name):
 
 
 def why(hub, name, unpin=False):
-    import runstats
+    from . import runstats
     t = hub.view.get('tasks', {}).get(name)
     if t is None:
         return dict(task=name, error='unknown task (or archived)')
     out = dict(task=name, state=t['state'])
     cw = hub.colab_why.get(name)
     if cw is not None:
-        out['colab_auto'] = '可自动派 Colab（pool:drive 是候选池）' if not cw else '不自动派 Colab：' + cw
+        out['colab_auto'] = 'eligible for auto-Colab (pool:drive is a candidate pool)' if not cw else 'auto-Colab disabled: ' + cw
     if t.get('pin_no_reason'):
-        out['pin_warning'] = (f"未写钉住理由：钉在 {','.join(t['pins'])}。需要钉就在作业头补 # pin_reason=<为什么只能在这里>；"
-                              f"不需要就去掉 --machines 或加 --anywhere（needs 标签都已登记的，等满 30 分钟 hub 会自动降为软偏好）")
+        out['pin_warning'] = (f"missing pin_reason for pin {','.join(t['pins'])}. Add # pin_reason=<reason> if a hard pin is required, "
+                              f"or drop --machines / pass --anywhere (tasks with registered needs tags auto-soften after 30 min)")
     if t.get('auto_unpinned'):
-        out['auto_unpinned'] = f"原钉在 {','.join(t['auto_unpinned'])}，未写钉住理由、等满 30 分钟，已自动降为软偏好"
+        out['auto_unpinned'] = f"pin {','.join(t['auto_unpinned'])} had no pin_reason and waited 30 min; auto-softened to soft preference"
     if t.get('pin_softened'):
         ps = t['pin_softened']
-        out['pin_softened'] = f"原硬钉 {','.join(ps.get('orig') or [])} 已软化为软偏好（{ps.get('why', '')}）"
+        out['pin_softened'] = f"hard pin {','.join(ps.get('orig') or [])} softened to soft preference ({ps.get('why', '')})"
     ht = hub.tasks.get(name)
     try:
         hv = hub.hv.why(ht) if ht is not None else None
@@ -203,24 +206,27 @@ def why(hub, name, unpin=False):
         v_src = []
         if ht.hdr.get('gpu_oom_sibling_from'):
             sf = ht.hdr['gpu_oom_sibling_from']
-            v_src.append(f"同族 OOM 联动抬升 {sf.get('old')}G→{sf.get('new')}G（来源作业 {sf.get('task')}）")
+            v_src.append(f"sibling OOM escalation {sf.get('old')}G->{sf.get('new')}G (from task {sf.get('task')})")
         if ht.hdr.get('gpu_oom'):
             last_o = ht.hdr['gpu_oom'][-1]
-            v_src.append(f"自身 GPU_OOM 自动升档 {last_o.get('old')}G→{last_o.get('new')}G（峰值 {last_o.get('peak')}G @ {last_o.get('slot')}）")
+            v_src.append(f"GPU_OOM auto-escalation {last_o.get('old')}G->{last_o.get('new')}G (peak {last_o.get('peak')}G @ {last_o.get('slot')})")
         if t.get('calib') and t['calib'].get('vram') != t.get('gpu_gib'):
             k = int((ht.hdr or {}).get('packed') or 0)
             fk = f'{ht.family}:pack{k}' if k > 1 else ht.family
-            v_src.append(f"同族校准 {t.get('gpu_gib')}G→{t['calib'].get('vram')}G（calib_key={runstats.calib_key(fk)}）")
+            v_src.append(f"family calibration {t.get('gpu_gib')}G->{t['calib'].get('vram')}G (calib_key={runstats.calib_key(fk)})")
         if v_src:
-            out['vram_adjusted'] = '；'.join(v_src)
+            out['vram_adjusted'] = '; '.join(v_src)
     if hub.snap is not None:
         out.update(solver.explain(hub.snap, name, time.time()))
         exc = (ht.hdr.get('excluded') or {}) if ht is not None else {}
         if exc:
-            out['auto_excluded'] = {h: f'启动即失败已自动排除：{r}（修好后 xctl retry 恢复原白名单 {ht.hdr.get("pools0") or "（不限机器）"}）' for h, r in exc.items()}
+            out['auto_excluded'] = {
+                h: f"auto-excluded after startup failure: {r} (run xctl retry after fixing to restore pools {ht.hdr.get('pools0') or '(any)'})"
+                for h, r in exc.items()
+            }
             for r in out.get('hosts') or []:
                 if r.get('host') in exc and str(r.get('reason', '')).startswith('pool '):
-                    r['reason'] = f"启动即失败已自动排除（{exc[r['host']][:120]}）；修好后 xctl retry 恢复"
+                    r['reason'] = f"auto-excluded after startup failure ({exc[r['host']][:120]}); run xctl retry after fixing"
         tv = next((x for x in hub.snap.tasks if x.id == name), None)
         if unpin and tv is not None and (tv.pools is not None or tv.hosts is not None):
             s2 = dataclasses.replace(hub.snap, tasks=tuple(dataclasses.replace(x, pools=None, hosts=None) if x.id == name else x for x in hub.snap.tasks))
@@ -265,12 +271,18 @@ def why(hub, name, unpin=False):
                 out['ready'] = False
     rs = [k for k, v in solver.LAST_STARVE.items() if v == name]
     if rs:
-        out['reserved_slot'] = rs[0] + '（防饿死预留：不再往上叠新作业，腾出后由本作业接手）'
+        out['reserved_slot'] = rs[0] + ' (anti-starvation reservation: no new tasks stacked here until this task starts)'
     return out
 
 
 class _ReusableHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
+
+    def handle_error(self, request, client_address):
+        _, exc, _ = sys.exc_info()
+        if isinstance(exc, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)):
+            return
+        super().handle_error(request, client_address)
 
 
 class _InheritedLockFD:

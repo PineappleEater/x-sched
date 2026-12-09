@@ -1,28 +1,35 @@
-"""xkernel 可移植作业（11-20 用户：“数据+代码+环境作为一个整体”，任何空卡都能跑任何作业）——hub 侧逻辑。
+"""Portable task support (data + code + env as a single unit) -- hub-side mixin.
 
-Hub 继承 PortableHub；本模块只读写 hub 的内存状态（tasks/artifacts/replicas/staging），全部在 hub 单写线程里执行。
-  * 产物登记：作业 done → 在它跑的那台机器上测 # outputs=（旧作业按 --out*/--output-dir "$XP_WORK/…" 推断）的 sha256/字节，
-    登记 work:<task>，副本 = 那个池；线配了 home（hub.json line_home）而作业不在 home 跑 → 中转回 home 并核 sha，记 hdr['sync']。
-  * 输入解析：可移植作业（声明 # env=，或经 portable_rollout 解钉的旧作业）读的 $XP_WORK 路径 → 按路径前缀找上游 work:<作业>；
-    找不到上游的 → work-static:<线>:<路径>，第一次用到时在 home 池测量登记。环境 env:<tag>：副本 = 登记过的 env 副本 ∪ 同名数据标签。
-    输入都解析好之前，作业只能去数据所在的池；声明的环境一份副本都没有 → 不派（advice：env <tag> not built yet），绝不回落主机默认 XP_PY。
-  * 搬运：求解器 stage 决策 → relay.py 在 hub-host 上中转（不再给目标机发 stage 指令）；副本到位前 hub 不下发 run。
-  * 解钉迁移：pin_reason 以 data_local_only 开头的待放作业，按 portable_rollout（作业名前缀列表或 "all"）逐批转成软偏好，
-    原值记 hdr['pin_auto_dropped']；dep_local=1 变成“优先父作业所在池”。不动在跑作业。"""
+Hub inherits PortableHub; all methods run on the hub's single writer thread and only
+mutate in-memory hub state (tasks, artifacts, replicas, staging).
+  * Output registration: when a task finishes, measure sha256/bytes of `# outputs=`
+    (or inferred `--out*` `$XP_WORK/...` paths) on its execution pool, register
+    `work:<task>`, and sync back to the line/task home pool with checksum verification.
+  * Input resolution: resolve `$XP_WORK` paths read by portable tasks to upstream
+    `work:<producer>` artifacts or `work-static:<line>:<path>` artifacts measured on
+    the home pool. Resolve `env:<tag>` replicas from registered env replicas and
+    matching dataset tags; block dispatch if a declared env has no replicas.
+  * Staging: solver stage decisions are executed by `relay.py` on the hub host;
+    tasks are held until required replicas arrive.
+  * Unpin migration: pending tasks with `pin_reason` starting with `data_local_only`
+    matching `portable_rollout` are converted to soft preferences (original values
+    saved in `hdr['pin_auto_dropped']`), without touching running tasks.
+"""
 from __future__ import annotations
 import json, os, re, time
 
-import relay as R
+from . import relay as R
+from .lifecycle import transition_task
 
 try:
-    from runstats import DETERMINISTIC_ERRS, err_kind
+    from .runstats import DETERMINISTIC_ERRS, err_kind
 except Exception:  # noqa: BLE001
     DETERMINISTIC_ERRS = ('dst_conflict', 'arg_too_long', 'src_missing')
     
     
     def err_kind(err: str) -> str:
         e = (err or '').lower()
-        if 'add-only' in e or '内容不同' in (err or ''):
+        if 'add-only' in e or 'differing files' in e:
             return 'dst_conflict'
         if 'argument list too long' in e or 'e2big' in e:
             return 'arg_too_long'
@@ -38,9 +45,9 @@ except Exception:  # noqa: BLE001
 
 
 DETERMINISTIC_ACTIONS = {
-    'dst_conflict': '目标池已有同名且内容不同的文件（add-only 保护不覆盖）：请将新作业输出路径改名保留，或人工核验后执行 xctl portable sync 裁决',
-    'src_missing': '源池产物文件缺失或已被清理：不再自动重试；若仍需该产物请重跑上游作业或补齐源目录',
-    'arg_too_long': '单次打包路径参数超长（E2BIG）：请改为按父目录声明 # outputs= 而非逐文件枚举',
+    'dst_conflict': 'destination pool already has differing files at the same path (protected by add-only): rename the new output path or resolve manually and run `xctl portable sync`',
+    'src_missing': 'source output files are missing or were cleaned up: auto-retry stopped; rerun the upstream task or restore the source directory if needed',
+    'arg_too_long': 'archive path list exceeded OS argument limit (E2BIG): declare parent directories in `# outputs=` instead of enumerating individual files',
 }
 
 LEGACY_RETIRED = 'data_local_only'
@@ -57,7 +64,7 @@ DRIVE = frozenset({'pool:drive'})
 
 
 class PortableHub:
-    # -------------------------------------------------------------- 初始化与持久状态
+    # -------------------------------------------------------------- Initialization and state
     def portable_init(self, p):
         self.relay = R.Relay(self.cfg, deliver=self.relay_deliver, xk_dir=os.path.dirname(os.path.abspath(__file__)))
         self.port_path = p(self.cfg.get('portable_state', os.path.join(os.path.dirname(p(self.cfg.get('db', 'xkernel.db'))), 'portable.json')))
@@ -69,8 +76,8 @@ class PortableHub:
         self.port.setdefault('rollout', self.cfg.get('portable_rollout', []))
         self.port_ts, self.port_block, self.port_cool, self.port_err, self.port_det_fail, self._outs = 0.0, {}, {}, {}, {}, {}
         self.port_measure_err = {}            # artifact -> {pool, rc, missing, err, ts}
-        self.port_inputs = {}                 # task -> 本轮解析出的输入（why 用）
-        self.port_wait = {}                   # task -> 不能派的原因（环境没建、输入分散）：why / advice 用
+        self.port_inputs = {}                 # task -> inputs resolved in the current round (for why)
+        self.port_wait = {}                   # task -> dispatch block reason (for why / advice)
 
     def save_port(self):
         tmp = self.port_path + '.tmp'
@@ -79,7 +86,7 @@ class PortableHub:
         os.replace(tmp, self.port_path)
 
     def relay_deliver(self, job):
-        """relay 线程结束一项：排进 hub 单写线程处理（测试 inline 模式直接处理）。"""
+        """Enqueue a completed relay job onto the hub writer thread (or run inline in tests)."""
         if self.relay.inline:
             return self.on_relay(job)
         import threading
@@ -130,21 +137,19 @@ class PortableHub:
         return out
 
     def task_home(self, t):
-        """11-21（vision）：作业头 # home=<池> 按作业覆盖 line_home（大扫描产出回 gpu-node-c、不回 vol）。
-        写 gpu-cluster 或 pool:gpu-cluster 都行；gpu-node-c（共享数据池、没有 work 目录）按别名换成 pool:gpu-cluster（hub.json relay.home_alias 可加）。
-        池名不在中转配置里或没有 work 目录就忽略、退回 line_home（并记一次日志）。"""
+        """Resolve per-task `# home=<pool>` override; falls back to line_home if unknown or lacking a work dir."""
         if t is None:
             return None
         h = str(((t.hdr or {}).get('home')) or '').strip()
         if h:
             try:
-                import cluster as _cl
+                from . import cluster as _cl
                 base_alias = _cl.home_aliases()
             except ImportError:
                 base_alias = {}
             pool = h if h.startswith('pool:') else 'pool:' + h
             alias = dict({'pool:gpu-node-c': 'pool:gpu-cluster'}, **base_alias, **((self.cfg.get('relay') or {}).get('home_alias') or {}))
-            pool = alias.get(pool, pool)          # 共享数据池没有 work 目录：gpu-node-c → gpu-cluster（work 在同一块 NAS 上）
+            pool = alias.get(pool, pool)          # Map shared data-only pools to their sibling pool that defines a work dir
             pools = getattr(getattr(self, 'relay', None), 'pools', None) or {}
             if not pools or (pool in pools and (pools[pool] or {}).get('work')):
                 return pool
@@ -158,16 +163,16 @@ class PortableHub:
                     pass
         return self.line_home(t.line)
 
-    # -------------------------------------------------------------- 产物与输入
+    # -------------------------------------------------------------- Outputs and inputs
     def task_outputs(self, t):
         if (t.hdr or {}).get('outputs_none'):
             return []
         k = (t.id, len(t.script or ''))
         if k not in self._outs:
             decl = (t.hdr or {}).get('outputs')
-            if decl is None:                  # 11-20 前提交的作业：hdr 里没存，从脚本头重读 # outputs=
+            if decl is None:                  # Legacy tasks without stored hdr['outputs']: re-parse # outputs= from script header
                 try:
-                    from schema import header
+                    from .schema import header
                     decl = header(t.script or '').get('outputs') or []
                 except ValueError:
                     decl = []
@@ -179,7 +184,7 @@ class PortableHub:
         return bool(h.get('env') or h.get('portable'))
 
     def producer_of(self, t, rel):
-        """rel 落在哪个作业的产物下：先找父作业，再找全局（未失败/取消的）。"""
+        """Find the task producing `rel`, checking direct parents first then all non-failed/cancelled tasks."""
         for pid in list(t.after):
             p = self.tasks.get(pid)
             if p and R.under(rel, self.task_outputs(p)):
@@ -204,14 +209,14 @@ class PortableHub:
         return h.get('env') or ''
 
     def env_reps(self, tag):
-        """env:<tag> 的副本：登记过的 env 副本 + 同名数据标签（如 vision-stack-t280-cu128-cudnn91002 在 xpool_machines.json）。"""
+        """Return replicas for `env:<tag>`, merging registered env replicas with matching dataset tags."""
         reps = dict(self.replicas.get('env:' + tag) or {})
         for pool, path in (self.replicas.get(tag) or {}).items():
             reps.setdefault(pool, path)
         return reps
 
     def unbundled_needs_files(self, t):
-        """筛出未随代码快照（code_sha / git_commit）分发的 needs_files（不含作业运行期写出的 checkpoint_files）。"""
+        """Return `needs_files` not bundled in the code snapshot (`code_sha` / `git_commit`)."""
         h = t.hdr or {}
         if h.get('nf_gate_expired'):
             return []
@@ -243,11 +248,11 @@ class PortableHub:
         return out
 
     def work_inputs(self, t):
-        """[(artifact id, kind, rels, producer)]：产物来自上游的 work:<p>，没有上游的 work-static:<线>:<rel>。"""
+        """Return [(artifact_id, kind, rels, producer)] for `$XP_WORK` inputs (`work:<p>` or `work-static:<line>:<rel>`)."""
         h = t.hdr or {}
         outs = self.task_outputs(t)
         _all, refs = R.inputs_of(t.script, outs, h.get('code') or [])
-        refs = [r for r in refs if not r.endswith(('.py', '.sh'))]            # 代码走代码快照/needs_files，不当数据搬
+        refs = [r for r in refs if not r.endswith(('.py', '.sh'))]            # Scripts travel via code snapshot / needs_files, not data staging
         for r in self.unbundled_needs_files(t):
             if r not in refs:
                 refs.append(r)
@@ -256,7 +261,7 @@ class PortableHub:
                 refs += [r for r in (R.norm(x) for x in extra) if r and r not in refs]
         out, seen = [], set()
         dep = h.get('dep_prefer') == '1' or (h.get('pin_auto_dropped') or {}).get('dep_local') == '1'
-        if dep:                                       # 旧 dep_local：上游产物都算输入（脚本里不一定写 $XP_WORK）
+        if dep:                                       # Legacy dep_local: treat all parent outputs as inputs even if not referenced via $XP_WORK
             for pid in t.after:
                 p = self.tasks.get(pid)
                 if p and self.task_outputs(p) and ('work:' + pid) not in seen:
@@ -284,13 +289,13 @@ class PortableHub:
         return out
 
     def resolve_inputs(self, t, now):
-        """(额外 artifact id, 池限制 set|None, 阻塞原因)。顺带为缺登记的输入排队测量。"""
+        """Return (extra_artifact_ids, pool_restriction, block_reason) and queue measurement for unregistered inputs."""
         ids, restrict, notes = [], None, []
         tag = self.env_tag(t)
         if tag:
             reps = self.env_reps(tag)
             if not reps:
-                return ids, None, f'env {tag} not built yet（没有任何池有这个环境；tools/envs/{tag} 建好后 xctl portable env-build {tag} --pool <池>）'
+                return ids, None, f'env {tag} not built yet (no pool has this env; build with: xctl portable env-build {tag} --pool <pool>)'
             self.ensure_env_artifact(tag, reps)
             ids.append('env:' + tag)
             unsup = self.relay.env_unsupported_pools(tag, self.pool_of) if self.relay.enabled else set()
@@ -307,7 +312,7 @@ class PortableHub:
             if kind == 'work':
                 p = self.tasks.get(pid)
                 if p is None or p.state != 'done':
-                    pool = self.task_home(p) if p is not None else self.line_home(t.line)   # 上游不在热库/没完成：数据只可能在上游的 home
+                    pool = self.task_home(p) if p is not None else self.line_home(t.line)   # Upstream missing or unfinished: expect outputs at its home pool
                 else:
                     pool = self.out_pool(self.done_host.get(pid)) or self.task_home(p)
                 if pool and p is not None and p.state == 'done':
@@ -317,18 +322,18 @@ class PortableHub:
                 if pool:
                     self.request_measure(aid, pool, rels, kind='work-static', now=now)
             if not pool:
-                return ids, None, f'输入 {aid} 无法定位（线 {t.line} 没配 line_home）'
+                return ids, None, f'cannot locate input {aid} (line {t.line} has no line_home configured)'
             if from_nf and self.relay.enabled:
                 me = self.port_measure_err.get(aid)
                 if me:
                     miss = ', '.join((me.get('missing') or rels)[:4])
                     return ids, None, f"needs_files missing on {me.get('pool') or pool}: {miss} (measure rc={me.get('rc')}; {me.get('err') or 'file not found'})"
-                return ids, None, f'needs_files 输入 {aid} 未在 hub replicas 登记，已在 {pool} 触发测量预热'
-            notes.append(f'{aid} 登记中 → 先限定 {pool}')
+                return ids, None, f'needs_files input {aid} not yet registered in hub replicas; queued measurement on {pool}'
+            notes.append(f'{aid} registering -> restricted to {pool}')
             restrict = {pool} if restrict is None else restrict & {pool}
         self.port_inputs[t.id] = dict(ids=list(ids), pending=notes)
         if restrict is not None and not restrict:
-            return ids, None, '输入分散在不同池且尚未登记：' + '；'.join(notes)
+            return ids, None, 'unregistered inputs span multiple pools: ' + '; '.join(notes)
         return ids, restrict, ''
 
     def nf_gate_expired(self, t, now, why):
@@ -345,7 +350,7 @@ class PortableHub:
             self.db.put_task(t)
             waited = round(now - float(since))
             self.log('needs_files_gate_timeout', task=t.id, waited_s=waited, why=str(why)[:200])
-            self.alert(f"{t.id} needs_files 就绪门已挡 {waited // 60} 分钟仍未登记副本（{str(why)[:120]}），按旧做法放行派发",
+            self.alert(f"{t.id} needs_files readiness gate blocked for {waited // 60}m without registered replicas ({str(why)[:120]}); releasing for dispatch",
                        self.cfg.get('control_host', 'hub'))
         return True
 
@@ -362,19 +367,19 @@ class PortableHub:
         if not since:
             h['code_gate_since'] = round(now)
             self.db.put_task(t)
-            return f'代码快照 {csha[:12]} 未在 hub 就绪'
+            return f'code snapshot {csha[:12]} not ready on hub'
         waited = round(now - float(since))
         if waited >= max_s and not h.get('code_gate_alerted'):
             h['code_gate_alerted'] = round(now)
             self.db.put_task(t)
             self.log('code_snapshot_gate_timeout', task=t.id, line=t.line, code_sha=csha[:16], waited_s=waited)
-            msg = (f"{t.id} 代码快照 {csha[:12]} 在 hub 及全池均缺失已超 {max(1, waited // 60)} 分钟，保持拦截不放行"
-                   f"（放行亦无法启动）；请重提作业重新上传代码快照或取消该作业")
+            msg = (f"{t.id} code snapshot {csha[:12]} missing on hub and all pools for >{max(1, waited // 60)}m; keeping task held "
+                   f"(resubmit to re-upload the snapshot or cancel the task)")
             if hasattr(self, 'alert_line'):
                 self.alert_line(t.line, msg, where=ctrl, dedup=f'code-gate-{t.id}')
             else:
                 self.alert(f'[{t.line}] {msg}', ctrl)
-        return f'代码快照 {csha[:12]} 未在 hub 就绪（已等待 {waited // 60}m）'
+        return f'code snapshot {csha[:12]} not ready on hub (waited {waited // 60}m)'
 
     def code_gate_clear(self, t):
         h = t.hdr or {}
@@ -440,7 +445,7 @@ class PortableHub:
         return tuple(extra_ids), (frozenset(local_pools) if local_pools else None), prefer_pools
 
     def resolve_needs_files(self, t, now):
-        """非 portable 作业在放置前校验未随包分发的 needs_files 在 hub.replicas 已就绪。"""
+        """For non-portable tasks, verify that unbundled needs_files have registered replicas before placement."""
         unb = self.unbundled_needs_files(t)
         if not unb or not self.relay.enabled:
             return (), None, ''
@@ -468,16 +473,16 @@ class PortableHub:
                 if pool:
                     self.request_measure(aid, pool, rels, kind='work-static', now=now)
             if not pool:
-                return tuple(ids), None, f'needs_files {r} 未登记副本且无法定位源池'
+                return tuple(ids), None, f'needs_files {r} has no registered replica and no resolvable source pool'
             me = self.port_measure_err.get(aid)
             if me:
                 miss = ', '.join((me.get('missing') or rels)[:4])
                 return tuple(ids), None, f"needs_files missing on {me.get('pool') or pool}: {miss} (measure rc={me.get('rc')}; {me.get('err') or 'file not found'})"
-            return tuple(ids), None, f'needs_files {r} 未登记副本，已在 {pool} 触发测量预热'
+            return tuple(ids), None, f'needs_files {r} not yet registered; queued measurement on {pool}'
         return tuple(ids), None, ''
 
     def env_path(self, t, s):
-        """run 指令里的环境目录：该卡所在主机能读的池里的 env 副本路径（agent 用 <路径>/bin/python 作 XP_PY）；'' = agent 用 $XP_DATA/<tag>。"""
+        """Return the env directory path readable by slot `s` (agent uses `<path>/bin/python`), or '' for `$XP_DATA/<tag>`."""
         tag = self.env_tag(t)
         if not tag:
             return ''
@@ -485,7 +490,7 @@ class PortableHub:
         return next((reps[p] for p in [s.pool] + list(self.pools_of.get(s.host, [])) if p in reps), '')
 
     def ensure_env_artifact(self, tag, reps):
-        from schema import Artifact
+        from .schema import Artifact
         aid = 'env:' + tag
         a = self.artifacts.get(aid)
         if a is None:
@@ -494,7 +499,7 @@ class PortableHub:
         cur = self.replicas.setdefault(aid, {})
         for pool, path in reps.items():
             if pool not in cur:
-                cur[pool] = path                      # 数据标签镜像（只在内存，与 import_machines 一样每次重建）
+                cur[pool] = path                      # Mirror dataset-tag entry in memory
 
     def request_measure(self, aid, pool, rels, kind, now, task=None, allow_partial=False, min_mtime=0,
                         strict_after=0, verify_mtime=True):
@@ -509,17 +514,17 @@ class PortableHub:
         return self.relay.submit(dict(kind='measure', pool=pool, items=[item]))
 
     def stageable(self, aid, a):
-        """求解器能否计划搬运它（Snapshot.artifacts 第 4 项）。"""
+        """Return whether the solver may plan staging for artifact `aid`."""
         if not self.relay.enabled:
-            return True                       # 没配 relay：旧行为（allow_stage 决定，目标机 agent 自己拉）
+            return True                       # Without relay enabled, fall back to allow_stage agent-side pulls
         hard_ex = bool(hasattr(self, 'is_hard_excluded_artifact') and self.is_hard_excluded_artifact(aid, a))
         no_priv = bool(hasattr(self, 'no_privacy_rules') and self.no_privacy_rules()) and not hard_ex
-        if hard_ex or (not no_priv and a.privacy_tier == 'restricted'):        # 硬排除或受限输入：只在其白名单池内搬，永不上 drive
+        if hard_ex or (not no_priv and a.privacy_tier == 'restricted'):        # Restricted/hard-excluded artifacts stay within whitelist pools, never on Drive
             wl = set(a.whitelist or [])
             return bool(wl) and not (wl <= DRIVE)
         if a.kind in ('work', 'work-static'):
             return bool(a.rels)
-        if a.kind == 'env':                   # 求解器自动建环境要 relay.env_auto_build 打开
+        if a.kind == 'env':                   # Automatic env builds require relay.env_auto_build
             return bool(self.relay.rc.get('env_auto_build')) and self.relay.env_buildable(aid[4:])
         if not self.relay.rc.get('stage_datasets'):
             return False
@@ -527,14 +532,14 @@ class PortableHub:
         cap = self.relay.max_dataset_bytes
         return (a.bytes > 0 or has_drive) and (cap <= 0 or a.bytes <= cap)
 
-    # -------------------------------------------------------------- 作业完成 → 登记产物 / 回 home
+    # -------------------------------------------------------------- Task completion -> register outputs / sync home
     def out_pool(self, host):
-        """作业产物落在哪个池：Colab（pool:drive）的产物由 colab.py 解回 hub-host 的 XP_WORK → 记 hub-host 副本（11-20）。"""
+        """Return the pool holding a task's outputs (Colab outputs unpack onto colab_relay_pool)."""
         p = self.pool_of.get(host) if host else None
         return self.cfg.get('colab_relay_pool', 'pool:hub') if p in DRIVE else p
 
     def colab_outputs(self, tid):
-        """colab.py 取回产物后写的清单（没写 # outputs= 时 VM 自动收集的顶层新目录/文件）：~/.xkernel/colab/outputs/<task>.json。"""
+        """Read outputs manifest collected by colab.py (~/.xkernel/colab/outputs/<task>.json) when `# outputs=` is omitted."""
         d = os.path.expanduser(self.cfg.get('colab_state', '~/.xkernel/colab'))
         try:
             with open(os.path.join(d, 'outputs', tid + '.json')) as f:
@@ -554,7 +559,7 @@ class PortableHub:
 
     def on_task_done(self, t, host, now, started_ts=None):
         outs = self.task_outputs(t)
-        if not outs and self.pool_of.get(host) in DRIVE:      # 11-20：Colab 自动收集的产物
+        if not outs and self.pool_of.get(host) in DRIVE:      # Auto-collected Colab outputs
             outs = self.colab_outputs(t.id)
             if outs:
                 t.hdr['outputs'] = outs
@@ -608,19 +613,19 @@ class PortableHub:
         t.hdr['sync'] = dict(state='outputs_missing', reason=reason, pool=pool, detail=detail,
                              missing=missing, stale=stale, ts=round(now))
         self._annotate_done_attempt_reason(t.id, f'pre_register_failed({reason}): {detail}')
-        self.finish_task(t, 'outputs_missing', now)
+        self.finish_task(t, 'outputs_missing', now, reason=reason)
         self.log('outputs_missing', task=t.id, line=t.line, pool=pool, reason=reason, detail=detail)
         base = re.sub(r'-r\d+$', '', t.id)
         hint = (
-            f'（核对旧基名 {base}）'
+            f' (check base task id {base})'
             if base != t.id and any(
                 t.id not in p and re.search(r'(?:^|/)' + re.escape(base) + r'(?:/|$)', p)
                 for p in self.task_outputs(t)
             )
             else ''
         )
-        self.alert_line(t.line, f'【产出核验失败 · {t.id}】{detail}{hint}。'
-                        f'补齐后执行 xctl portable sync {t.id}，或执行 xctl retry {t.id} 重跑。',
+        self.alert_line(t.line, f'[OUTPUTS_MISSING · {t.id}] {detail}{hint}. '
+                        f'After fixing outputs run `xctl portable sync {t.id}`, or rerun with `xctl retry {t.id}`.',
                         where=pool or '', dedup=f'outputs_missing:{t.id}')
 
     def output_measure_passed(self, t, r, pool, now, expected_sha=None):
@@ -662,7 +667,7 @@ class PortableHub:
             self.db.put_task(t)
 
     def on_relay(self, job):
-        from schema import Artifact
+        from .schema import Artifact
         now, res = time.time(), job.get('result') or {}
         if job['kind'] == 'measure':
             for it in job['items'].values():
@@ -744,7 +749,7 @@ class PortableHub:
                                rels=r['rels'], root='work', ts=now, rep_sha=dict((old.rep_sha if old else {}) or {}))
                 art.rep_sha[pool] = r['sha']
                 reps = self.replicas.setdefault(aid, {})
-                for p in [p for p, s in art.rep_sha.items() if s != r['sha']]:      # 内容变了：旧副本作废（数据不删）
+                for p in [p for p, s in art.rep_sha.items() if s != r['sha']]:      # Content changed: invalidate stale replicas without deleting files
                     art.rep_sha.pop(p, None)
                     reps.pop(p, None)
                     self.db.del_replica(aid, p)
@@ -822,7 +827,7 @@ class PortableHub:
                 err_s = res.get('err') or ''
                 ek = err_kind(err_s)
                 if ek in DETERMINISTIC_ERRS:
-                    act = DETERMINISTIC_ACTIONS.get(ek, '确定性传输错误，需人工裁决，不再自动重试')
+                    act = DETERMINISTIC_ACTIONS.get(ek, 'deterministic transfer error; manual intervention required, auto-retry stopped')
                     self.port_det_fail[(aid, dst)] = dict(
                         err_kind=ek, err=err_s[:200], action=act,
                         sha=art.sha256 if art is not None else '', ts=round(now),
@@ -832,11 +837,11 @@ class PortableHub:
                     self.port_err[(aid, dst)] = f'[{ek}] {err_s[:140]}'
                     self.log('relay_failed', artifact=aid, src=job.get('src'), dst=dst, purpose=job.get('purpose'),
                              err=err_s[:300], err_kind=ek, deterministic=True, n=1)
-                    self.alert(f"中转 {aid} {job.get('src')}→{dst} 确定性失败[{ek}]，已停止重试：{act}；原错误：{err_s[:120]}",
+                    self.alert(f"relay {aid} {job.get('src')}->{dst} deterministic failure [{ek}], retries stopped: {act}; error: {err_s[:120]}",
                                self.cfg.get('control_host', 'hub'))
                     if t is not None and job.get('purpose') == 'sync':
                         if t.state == 'verifying_outputs':
-                            self.fail_output_verification(t, now, dst, f'{ek}: {err_s[:220]}；{act}')
+                            self.fail_output_verification(t, now, dst, f'{ek}: {err_s[:220]}; {act}')
                         else:
                             t.hdr['sync'] = dict(state='sync_failed', deterministic=True, err_kind=ek, action=act,
                                                  pool=dst, src=job.get('src'), err=err_s[:200], n=1, ts=round(now))
@@ -871,7 +876,7 @@ class PortableHub:
                                                       err=err_s[:200], n=n, ts=round(now))
                         self.db.put_task(t)
                     if n == 3:
-                        self.alert(f"中转 {aid} {job.get('src')}→{dst} 连续 3 次失败：{err_s[:160]}", self.cfg.get('control_host', 'hub'))
+                        self.alert(f"relay {aid} {job.get('src')}->{dst} failed 3 consecutive times: {err_s[:160]}", self.cfg.get('control_host', 'hub'))
         self.dirty = True
 
     def queue_drive_archive(self, t, art, pool, now):
@@ -918,7 +923,7 @@ class PortableHub:
         t.hdr['sync'] = sync
         self._annotate_done_attempt_reason(t.id, '', resolve_only=True)
         if t.state == 'verifying_outputs':
-            self.finish_task(t, 'done', now)
+            self.finish_task(t, 'done', now, reason='outputs_verified')
             if art:
                 self.queue_drive_archive(t, art, pool, now)
         else:
@@ -976,10 +981,9 @@ class PortableHub:
         return False
 
     def sync_recover(self, now, stale_s=300.0, limit=20):
-        """11-20 08:3x：中转队列只在内存里，hub 重启后排队/在跑的测量与回 home 全丢，作业停在 measuring/syncing（当时 175 个 syncing），
-        下游打分因此读不到 npz（M7 s2、M11 s1 两次）。状态停留超过 stale_s 且队列里没有对应任务的，重新排队；每轮最多 limit 个。"""
+        """Requeue measuring/syncing/verifying_home tasks stalled longer than stale_s (e.g. after hub restart)."""
         n = 0
-        # 11-20 13:5x：先补测量（便宜，且挡着下游开跑），再补回 home 的复制；否则 127 个 syncing 每轮占满 limit，测量 10 分钟排不上
+        # Prioritize cheap measurements (which unblock downstream tasks) ahead of home-sync copies
         order = sorted(self.tasks.values(), key=lambda t: (((t.hdr or {}).get('sync') or {}).get('state') != 'measuring'))
         for t in order:
             s = (t.hdr or {}).get('sync') or {}
@@ -1015,12 +1019,12 @@ class PortableHub:
         return n
 
     def sync_tick(self, now):
-        """回 home 失败的、冷却到期的重试一次（最多每轮一次扫描）；另每 60 s 补排重启后丢掉的测量/回 home（sync_recover）。"""
+        """Retry cooled-down failed home syncs and periodically recover stale in-flight syncs."""
         if now - getattr(self, '_sync_recover_ts', 0.0) >= 60:
             self._sync_recover_ts = now
             try:
                 self.sync_recover(now)
-            except Exception:  # noqa: BLE001 — 补排出错不能拖垮派发
+            except Exception:  # noqa: BLE001 -- recovery errors must not stall dispatch
                 import traceback; traceback.print_exc()
         v_tmo = float(self.relay.rc.get('verify_timeout_s', 1200.0)) if getattr(self, 'relay', None) else 1200.0
         for t in self.tasks.values():
@@ -1054,7 +1058,7 @@ class PortableHub:
                         t.hdr['sync'] = dict(s, state='syncing')
                         self.relay_copy(art.id, src, s['pool'], now, purpose='sync', task=t.id)
 
-    # -------------------------------------------------------------- 搬运入口（替代 send_stage）
+    # -------------------------------------------------------------- Relay staging entry point
     def relay_copy(self, aid, src, dst, now, purpose='stage', task=None, src_base=None, dst_base=None, delta=False, force=False):
         a = self.artifacts.get(aid)
         if a is None or (not force and now < self.port_cool.get((aid, dst), 0)):
@@ -1091,7 +1095,7 @@ class PortableHub:
                 job['src_base'] = src_base
             if delta:
                 job['delta'] = True
-        else:                                          # 小数据集：副本路径的目录名原样落到 DST 的 $XP_DATA（或显式 dst_base 如 /dev/shm）
+        else:                                          # Small dataset: land the directory basename under destination $XP_DATA (or explicit dst_base)
             sp = (reps.get(src) or '').replace('$XP_DATA', self.relay.base(src, 'data') or '$XP_DATA')
             if not sp.startswith('/'):
                 return False
@@ -1101,7 +1105,7 @@ class PortableHub:
                 job['dst_base'] = os.path.normpath(dst_base)
             if delta:
                 job['delta'] = True
-        job['bytes'] = int(a.bytes or 0)               # 11-20 08:2x：给中转排序用（小件、急用的先走）
+        job['bytes'] = int(a.bytes or 0)               # Used for relay queue prioritization (small/urgent first)
         if job['kind'] == 'copy':
             job['no_drive'] = hard_ex or (not no_priv and a.privacy_tier == 'restricted')
             if purpose == 'sync':
@@ -1116,11 +1120,11 @@ class PortableHub:
 
     def deps_ready(self, deps, pool, host):
         near = set(self.pools_of.get(host, [pool])) | {pool}
-        if pool in DRIVE:                 # 11-20：Colab 的 work:/work-static: 输入从 hub-host 随包带上
+        if pool in DRIVE:                 # Colab work/work-static inputs are packaged from colab_relay_pool
             near.add(self.cfg.get('colab_relay_pool', 'pool:hub'))
         return all(near & set(self.replicas.get(x) or {}) for x in deps)
 
-    # -------------------------------------------------------------- 解钉迁移
+    # -------------------------------------------------------------- Unpin migration
     def rollout_match(self, tid):
         r = self.port.get('rollout') or []
         return r == 'all' or (isinstance(r, list) and any(tid.startswith(p) for p in r))
@@ -1132,30 +1136,30 @@ class PortableHub:
         return ''
 
     def portable_check(self, t, now):
-        """'' = 可以解钉，否则返回挡住的原因。"""
+        """Return '' if the task can be unpinned, otherwise the blocking reason."""
         h = t.hdr or {}
         reason = str(h.get('pin_reason') or '')
         toks = [x.strip() for x in re.split(r'[,+:]', reason.split(':')[0]) if x.strip()]
         hard_ex = bool(hasattr(self, 'is_hard_excluded_task') and self.is_hard_excluded_task(t))
         no_priv = bool(hasattr(self, 'no_privacy_rules') and self.no_privacy_rules()) and not hard_ex
         if hard_ex:
-            return '硬排除原件（privacy_hard_exclude）'
+            return 'hard-excluded artifact (privacy_hard_exclude)'
         if not no_priv and (t.privacy_tier != 'normal' or re.search(r'sealed|test', reason, re.I)):
-            return '封存/test 数据（privacy）'
+            return 'sealed/test data (privacy)'
         if any(x in HW_TOKENS for x in toks) or 'hw_timing_fairness' in reason:
-            return '有硬件/计时要求'
+            return 'hardware/timing pin requirement'
         if set(t.requires_cap or []) - {'colab'}:
-            return f'需要能力 {sorted(t.requires_cap)}'
+            return f'requires capabilities {sorted(t.requires_cap)}'
         if t.fairness_group:
             return f'fairness_group={t.fairness_group}'
         m = _ABS.search(R.body(t.script))
         if m:
-            return f'脚本引用主机绝对路径 {m.group(0)}'
+            return f'script references host absolute path {m.group(0)}'
         if not self.task_home(t):
-            return f'线 {t.line} 没配 line_home、作业也没写 # home=（产物没有回收地）'
+            return f'line {t.line} has no line_home and task has no # home= (no output destination)'
         for x in t.artifacts_in:
             if x not in self.artifacts or not self.replicas.get(x):
-                return f'needs 标签 {x} 未登记或没有副本'
+                return f'needs tag {x} is unregistered or has no replicas'
         tag = h.get('env') or self.legacy_env(t)
         if tag and not self.env_reps(tag):
             return f'env {tag} not built yet'
@@ -1163,10 +1167,10 @@ class PortableHub:
             if kind == 'work':
                 p = self.tasks.get(pid)
                 if p is None or p.state in ('failed', 'cancelled'):
-                    return f'上游 {pid} 不在或已失败'
+                    return f'upstream {pid} is missing or failed'
             elif aid not in self.artifacts:
                 self.request_measure(aid, self.task_home(t), rels, kind='work-static', now=now)
-                return f'{aid} 登记中'
+                return f'{aid} measurement in progress'
         return ''
 
     def portable_migrate(self, now, force=False):
@@ -1224,14 +1228,14 @@ class PortableHub:
         self.portable_migrate(now)
         self.sync_tick(now)
         try:
-            self.backfill(now)                         # 11-20：历史 done 作业的产物回 home（节流在 backfill 内）
-        except Exception:  # noqa: BLE001 — 回填出错不能拖垮派发
+            self.backfill(now)                         # Sync outputs of historical done tasks back to home (throttled inside backfill)
+        except Exception:  # noqa: BLE001 -- backfill errors must not stall dispatch
             import traceback; traceback.print_exc()
         self.relay.pump()
 
-    # -------------------------------------------------------------- 操作入口 / 只读视图
+    # -------------------------------------------------------------- Operations and read-only views
     def op_portable(self, body, now):
-        from schema import Artifact
+        from .schema import Artifact
         if 'rollout' in body:
             r = body['rollout']
             self.port['rollout'] = 'all' if r == 'all' else [x for x in (r or []) if x]
@@ -1270,7 +1274,7 @@ class PortableHub:
             ok = self.relay_copy(r['aid'], r.get('src') or next(iter(sorted(self.replicas.get(r['aid'], {}))), self.cfg.get('colab_relay_pool', 'pool:hub')),
                                  r['dst'], now, purpose=r.get('purpose', 'manual'), src_base=r.get('src_base'))
             return dict(queued=ok)
-        if body.get('sync'):                           # 手动补回 home：xctl portable sync <作业>
+        if body.get('sync'):                           # Manual home sync: xctl portable sync <task>
             t = self.tasks[body['sync']]
             gated_array = bool(t.hdr.get('_verify_outputs') and self.items.get(t.id))
             a = max((x for x in self.attempts.values() if x.task == t.id and x.state == 'done'),
@@ -1278,7 +1282,7 @@ class PortableHub:
             if t.state not in ('done', 'outputs_missing') or (not gated_array and a is None):
                 raise ValueError(f'{t.id} is {t.state}')
             if t.state == 'outputs_missing':
-                t.state, t.finished_ts = 'verifying_outputs', None
+                transition_task(t, 'verifying_outputs', now=now, reason='manual_resync')
             for k_df in [k for k in list(self.port_det_fail) if k[0] == 'work:' + t.id]:
                 self.port_det_fail.pop(k_df, None)
             self.on_task_done(t, self.array_output_host(t) if gated_array else a.host, now)
@@ -1286,19 +1290,31 @@ class PortableHub:
         return self.portable_status()
 
     def register_work(self, entries, now):
-        """批量登记 work / work-static 工件（含预计算的 sha/bytes/rels）。sealed 的（含 dataset-a 保留 7 人 test 参照）
-        记 restricted + 白名单=全部计算池（不含 pool:drive），永不解包上 Drive；仅在各计算池之间中转。"""
-        from schema import Artifact
-        WLC = ['pool:vol', 'pool:4v', 'pool:qian', 'pool:gpu-cluster', 'pool:gpu-node-c', self.cfg.get('colab_relay_pool', 'pool:hub')]
+        """Batch-register work/work-static artifacts with precomputed sha/bytes/rels.
+        Sealed entries are marked restricted and whitelisted to compute pools only (never pool:drive)."""
+        from .schema import Artifact
+        wlc_cfg = self.cfg.get('restricted_compute_pools')
+        if wlc_cfg:
+            WLC = [p for p in wlc_cfg if p and p != 'pool:drive']
+        else:
+            pools = set((self.cfg.get('pools') or {}).keys())
+            pools.update(getattr(self, 'pool_of', {}).values())
+            pools.update((self.cfg.get('pools_of_host') or {}).values())
+            pools.add(self.cfg.get('colab_relay_pool', 'pool:hub'))
+            pools.discard('pool:drive')
+            WLC = sorted(p for p in pools if p)
         ok = []
         for e in entries:
             aid = e['aid']
             rels = [r for r in (e.get('rels') or []) if r]
             sealed = bool(e.get('sealed'))
             priv = 'restricted' if sealed else 'normal'
+            wl = e.get('whitelist')
+            if sealed and not wl:
+                wl = WLC
             old = self.artifacts.get(aid)
             art = Artifact(aid, e.get('sha256') or '', int(e.get('bytes') or 0), priv, e.get('kind', 'work'),
-                           WLC if sealed else None, rels=rels, root='work', ts=now,     # ts=now：sha 是预计算/已核对的，搬运时据此核验
+                           wl if sealed else wl, rels=rels, root='work', ts=now,     # ts=now marks precomputed/verified sha for transfer checks
                            rep_sha=dict((old.rep_sha if old else {}) or {}))
             self.artifacts[aid] = art
             self.db.put_artifact(art)
@@ -1313,8 +1329,8 @@ class PortableHub:
         return ok
 
     def backfill(self, now, prefix='', force=False):
-        """历史回填：部署前就 done 的作业，其 work:<task> 在 home 池没有副本 → 在 done_host 测量 → 回 home。
-        prefix 可为单个前缀或前缀列表（xctl portable adopt 传多个）。force=True（显式 adopt）跳过节流与单轮上限。"""
+        """Backfill outputs of historical done tasks that lack a replica on their home pool.
+        prefix may be a string or list of prefixes; force=True bypasses throttling and the per-round cap."""
         if not force:
             if now - getattr(self, 'backfill_ts', 0.0) < BACKFILL_EVERY_S:
                 return 0
@@ -1350,9 +1366,9 @@ class PortableHub:
                 continue
             art = self.artifacts.get(aid)
             if art and (self.replicas.get(aid) or {}):
-                self.after_register(t, art, pool, now)          # 已登记但没回 home：补一次同步
+                self.after_register(t, art, pool, now)          # Registered but not yet synced to home
             elif now >= self.port_cool.get(aid, 0):
-                self.on_task_done(t, host, now)                 # 没登记：在 done_host 测量 → 回 home（11-20 修：原来误传池名当主机名，永远 unreachable）
+                self.on_task_done(t, host, now)                 # Unregistered: measure on done_host and sync to home
             n += 1
         return n
 
@@ -1382,12 +1398,12 @@ class PortableHub:
         h = t.hdr or {}
         out = {}
         if h.get('pin_auto_dropped'):
-            out['unpinned'] = f"原钉在 {','.join(h['pin_auto_dropped']['pools'])}（{(h['pin_auto_dropped'].get('pin_reason') or '')[:60]}），已转为软偏好"
+            out['unpinned'] = f"originally pinned to {','.join(h['pin_auto_dropped']['pools'])} ({(h['pin_auto_dropped'].get('pin_reason') or '')[:60]}), converted to soft preference"
         if t.id in self.port_block:
             out['unpin_blocked'] = self.port_block[t.id]
         aids = set(t.artifacts_in or ())
         if self.is_portable(t):
-            out['env'] = self.env_tag(t) or '(主机默认 XP_PY)'
+            out['env'] = self.env_tag(t) or '(host default XP_PY)'
             wis = self.work_inputs(t)
             out['inputs'] = {aid: sorted(self.replicas.get(aid) or {}) for aid, *_ in wis}
             if t.id in self.port_inputs and self.port_inputs[t.id].get('pending'):

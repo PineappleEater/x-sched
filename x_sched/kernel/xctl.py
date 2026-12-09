@@ -1,22 +1,23 @@
 #!/usr/bin/env python3
-"""xkernel CLI（兼容 v3 xpool.py 子命令与参数）。连接：XK_HUB（默认 http://127.0.0.1:18800）、XK_ID（默认 admin）、
-XK_KEY_FILE（默认 ~/.xkernel/keys/admin.key）。提交者自报身份：XP_ACTOR 环境变量或 --why。
+"""x-sched CLI (xctl). Connection: XK_HUB (default http://127.0.0.1:18800), XK_ID (default admin),
+XK_KEY_FILE (default ~/.xkernel/keys/admin.key). Actor identity: XP_ACTOR env var or --why.
 
-  submit  --name N (--script F | --cmd C) [v3 参数…] [--array N --item-proto stdin|env --fairness-group G --privacy restricted --pools a,b]
-          --kind train-small|train-large|eval|llm-serve|cpu|api（或脚本头 # kind=，必填）[--packed K --pack-rng per-run|init-only --ckpts N
-          --workers N --concurrency N --perf-receipt 收据 | --<规则>-exempt 理由]（闸门规则见 tools/scripts/perf_gate.py KIND_RULES）
-          [--halving group:metric:min|max:rungs:keep[:min_members[:timeout_x]]]（逐轮淘汰，见 tools/scripts/halving.py）
-  import-v3 --db <v3 state.db> --blobs <dir> [--dry-run]   一次性导入 v3 的 PENDING/BLOCKED_DAG 队列（幂等）
-  plan FILE.json | status | list | show N | why N | eta [族前缀] | cancel N | retry N [--cascade] | set-priority N P | set-gpu N GIB | set-ram N GIB | family list|hold|resume|colab-reset [FAMILY]
-  gpu-access HOST IDX STATE [--evict now --confirmed] | max-cards HOST N | backlog add … | backlog list | advice
-  stage register ID PATH --pool P [--privacy restricted --whitelist a,b] | stage copy ID --to POOL [--from POOL] | stage unregister ID [--pool P]
-  portable status | rollout PREFIX…|all|none | revert PREFIX | env-register TAG PATH --pool P | env-build TAG --pool P | sync NAME | adopt PREFIX…
-          （11-20 可移植作业：检查点/中间产物/环境由 hub 经 hub-host 中转搬运；钉子只认 pin_policy 枚举，data_local_only 已退役；
-            adopt 回溯登记 done 作业的产物并 add-only 回 home，home 已有文件绝不覆盖）"""
+  submit  --name N (--script F | --cmd C) [header options...] [--array N --item-proto stdin|env --fairness-group G --privacy restricted --pools a,b]
+          --kind train-small|train-large|eval|llm-serve|cpu|api (or # kind= in script; optional in default profile, required under strict-lab)
+          [--packed K --pack-rng per-run|init-only --ckpts N --workers N --concurrency N --perf-receipt FILE | --<rule>-exempt REASON]
+          (gate rules in x_sched/gates/perf_gate.py KIND_RULES)
+          [--halving group:metric:min|max:rungs:keep[:min_members[:timeout_x]]] (see x_sched/gates/halving.py)
+  plan [validate|apply] FILE.json | status | list | show N | why N | receipt N | eta [FAMILY_PREFIX]
+  cancel N | retry N [--cascade] | migrate N... --to POOLS [--replace] | set-priority N P | set-gpu N GIB | set-ram N GIB
+  family list|hold|resume|colab-reset [FAMILY] | gpu-access HOST IDX STATE [--evict now --confirmed] | max-cards HOST N
+  backlog add ... | backlog list | advice
+  stage register ID PATH [--pool P] [--privacy restricted --whitelist a,b] | stage copy ID --to POOL [--from POOL] | stage unregister ID [--pool P] | stage pull-run TASK
+  portable status | rollout PREFIX...|all|none | revert PREFIX | env-register TAG PATH --pool P | env-build TAG --pool P | sync NAME | adopt PREFIX...
+          (portable jobs transfer checkpoints, artifacts, and envs via the hub; hard pins require a valid pin_reason
+           under strict-lab (x_sched/gates/pin_policy.py); adopt registers done-job artifacts and copies them add-only back to home)"""
 import argparse, base64, gzip, hashlib, io, json, os, re, sys, tarfile, time
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from agent import Client, tree_sha256
+from .agent import Client, tree_sha256
 
 
 def client():
@@ -69,19 +70,19 @@ def _resolve_stage_pool(a, snap_fn=get):
                 raw = pl
                 break
         if raw in ('', 'auto'):
-            raise SystemExit(f"无法自动推断数据池，请显式指定 --pool（已知池：{sorted(known)}）")
+            raise SystemExit(f"cannot infer data pool automatically; pass --pool explicitly (known pools: {sorted(known)})")
     elif raw in host_pool:
         raw = host_pool[raw]
     if host_pool and not getattr(a, 'allow_unknown_pool', False) and raw not in known:
         close = difflib.get_close_matches(raw, sorted(known), n=1, cutoff=0.5)
-        hint = f"（若是笔误，可能想写 {close[0]}）" if close else ''
-        print(f"提示：'{raw}' 不在在线主机的本机池里{hint}；交给 hub 按完整池表校验。", file=sys.stderr)
+        hint = f" (did you mean {close[0]}?)" if close else ''
+        print(f"note: '{raw}' is not in online hosts' local pools{hint}; forwarding to hub for validation.", file=sys.stderr)
     return raw
 
 
 
-# ---------------------------------------------------------------- 代码随作业下发（2026-11-18 用户：多机不再靠 rsync 同步代码）
-CODE_MAX_FILE = 20 * 2**20          # 单文件 >20 MiB 视为数据，不随作业打包（仍按 needs_files 检查目标机是否已有）
+# ---------------------------------------------------------------- Code shipping with jobs
+CODE_MAX_FILE = 20 * 2**20          # Files >20 MiB are treated as data and excluded from code snapshots
 CODE_MAX_TOTAL = 64 * 2**20
 CODE_DENY = re.compile(r'(^|/)(tests?|sealed[^/]*|private|keys|\.ssh|\.git|__pycache__|\.venv[^/]*|venv[^/]*)(/|$)|'
                        r'(^|/)\.env|token|credential|id_ed25519|mimic|'
@@ -135,7 +136,7 @@ def git_snapshot_info(root):
 
 
 def _norm_code_rel(rel: str) -> str | None:
-    """规范化代码快照内的相对路径；绝对路径、含 '..' 越界或空路径一律返回 None（防 unsafe path）。"""
+    """Normalize a relative path inside a code snapshot; return None for empty, absolute, or '..' traversal paths."""
     raw = str(rel or '').replace('\\', '/').strip()
     while raw.startswith('./'):
         raw = raw[2:]
@@ -149,7 +150,7 @@ def _norm_code_rel(rel: str) -> str | None:
 
 
 def pack_code(paths, root):
-    """作业代码快照：paths（相对 root 的文件或目录）→ (sha256, 字节)。确定性 tar.gz（排序、mtime=0、uid=0），跳过数据/敏感路径。"""
+    """Pack job code paths (relative to root) into a deterministic tar.gz (sorted, mtime=0, uid=0) -> (sha256, bytes)."""
     root_abs = os.path.abspath(root)
     files = []
     for raw_rel in paths:
@@ -185,7 +186,7 @@ def pack_code(paths, root):
                     tf.addfile(ti, fh)
     data = buf.getvalue()
     if len(data) > CODE_MAX_TOTAL:
-        raise SystemExit(f'代码快照 {len(data) / 2**20:.0f} MiB 超过 {CODE_MAX_TOTAL / 2**20:.0f} MiB：把 # code= / # needs_files= 收窄到代码目录')
+        raise SystemExit(f'code snapshot {len(data) / 2**20:.0f} MiB exceeds {CODE_MAX_TOTAL / 2**20:.0f} MiB limit: narrow # code= / # needs_files= to code directories')
     return hashlib.sha256(data).hexdigest(), data
 
 
@@ -210,7 +211,7 @@ _STDLIB_NAMES = getattr(sys, 'stdlib_module_names', frozenset({
 
 
 def _ast_eval_path(node, env, cur_file_abs):
-    """静态求值常见 Python 路径表达式（Path(__file__).resolve().parents[k] / 'sub'、os.path.join/dirname、列表拼接）。"""
+    """Statically evaluate common Python path expressions (Path(__file__).resolve().parents[k] / 'sub', os.path.join/dirname, list concat)."""
     import ast
     if node is None:
         return None
@@ -328,7 +329,7 @@ def _in_root_rel(path_abs, root_abs):
 
 
 def _inspect_py_ast(file_abs, root_abs):
-    """解析单个 .py 的 sys.path 兄弟目录、静态文本/协议文件引用及全部 import 语句。"""
+    """Parse a .py file for sys.path sibling directories, static text/config file references, and import statements."""
     import ast
     try:
         with open(file_abs, encoding='utf-8', errors='replace') as fh:
@@ -436,7 +437,7 @@ def _inspect_py_ast(file_abs, root_abs):
 
 
 def _resolve_mod_in_dirs(mod_name, names, search_dirs, root_abs):
-    """按 search_dirs 解析模块路径，返回 (resolved_rels, in_tools_bool)。"""
+    """Resolve a module import against search_dirs; return (resolved_rels, in_tools_bool)."""
     parts = [p for p in str(mod_name or '').split('.') if p]
     if not parts and not names:
         return [], False
@@ -466,7 +467,7 @@ def _resolve_mod_in_dirs(mod_name, names, search_dirs, root_abs):
                         continue
                     if rel not in found:
                         found.append(rel)
-                    # 若命中包内模块，顺带收集各级 __init__.py
+                    # Also include parent __init__.py files for package modules.
                     cur_d = os.path.dirname(target)
                     while cur_d.startswith(sd) and len(cur_d) >= len(sd):
                         init_f = os.path.join(cur_d, '__init__.py')
@@ -484,7 +485,7 @@ def _resolve_mod_in_dirs(mod_name, names, search_dirs, root_abs):
 
 
 def _index_local_modules(seed_rels, root_abs, max_files=2000):
-    """扫描入口所属 topic 子树里的 .py 模块名 -> 相对路径（用于识别解析不了的本地 import，绝不误报第三方包）。"""
+    """Index .py module names -> relative paths in the entry project subtree to detect unresolved local imports without flagging third-party packages."""
     scan_roots = set()
     for rel in seed_rels:
         parts = rel.split('/')
@@ -538,8 +539,8 @@ def _path_covered_by(rel, declared_code):
 
 
 def analyze_code_imports(script, root, declared_code=None, max_files=256):
-    """SF-20261203-2036-bae3：用 AST 递归解析入口及同目录模块的 import 与 sys.path 兄弟目录模块（含静态协议/配置小文件）；
-    返回 dict(paths=[...], unresolved=[dict(src, module, candidate, hint), ...])。"""
+    """Recursively analyze imports, sys.path sibling directories, and small static config files via AST;
+    returns dict(paths=[...], unresolved=[dict(src, module, candidate, hint), ...])."""
     root_abs = os.path.abspath(root or os.getcwd())
     out = set()
     queue = []
@@ -561,7 +562,7 @@ def analyze_code_imports(script, root, declared_code=None, max_files=256):
     for tok in re.findall(r'[\w./-]+\.(?:py|sh)\b', script or ''):
         tok = tok.lstrip('./')
         p = os.path.join(root_abs, tok)
-        if tok and not tok.startswith(('tools/', '/')) and os.path.isfile(p):     # tools/ 由节点同步脚本管，不自动带
+        if tok and not tok.startswith(('tools/', '/')) and os.path.isfile(p):     # tools/ is managed separately by node sync
             nr = _norm_code_rel(tok)
             if not nr or CODE_DENY.search(nr):
                 continue
@@ -639,7 +640,7 @@ def analyze_code_imports(script, root, declared_code=None, max_files=256):
 
     warnings = []
     seen_warn = set()
-    # 1) 显式 # code= 漏了 AST 解析出的本地依赖模块/协议文件
+    # 1) Explicit # code= omitted a local module or config file discovered by AST
     if declared_code:
         for src_rel, mod_name, tgt_rel in resolved_edges:
             if not _path_covered_by(tgt_rel, declared_code):
@@ -648,20 +649,20 @@ def analyze_code_imports(script, root, declared_code=None, max_files=256):
                     seen_warn.add(key)
                     warnings.append(dict(
                         src=src_rel, module=mod_name, candidate=tgt_rel,
-                        hint=f"LINT_CODE_IMPORT_UNRESOLVED: {src_rel} 引用了本地文件 {tgt_rel}（{mod_name}），但未包含在 # code= 中，请补 # code={tgt_rel}",
+                        hint=f"LINT_CODE_IMPORT_UNRESOLVED: {src_rel} references local file {tgt_rel} ({mod_name}), which is not covered by # code=; add # code={tgt_rel}",
                     ))
 
-    # 2) sys.path.insert 指向工作区内不存在的目录（多半路径拼写错误）
+    # 2) Static sys.path entries in the job script pointing at a nonexistent workspace directory
     for src_rel, bd in broken_sys:
         key = ('broken_sys', bd)
         if key not in seen_warn:
             seen_warn.add(key)
             warnings.append(dict(
                 src=src_rel, module=bd, candidate=bd,
-                hint=f"LINT_CODE_IMPORT_UNRESOLVED: {src_rel} 的 sys.path 指向工作区内不存在的目录 {bd}，请核对路径或补 # code=",
+                hint=f"LINT_CODE_IMPORT_UNRESOLVED: {src_rel} adds nonexistent workspace directory {bd} to sys.path; verify the path or add # code=",
             ))
 
-    # 3) 相对导入解析失败，或未解析的绝对导入命中本地 topic 目录中的工作区模块（不误报第三方 pip 包）
+    # 3) Unresolved relative imports, or unresolved absolute imports matching a local workspace module (ignore third-party packages)
     local_mod_index = None
     for src_rel, mod_name, kind in unresolved_raw:
         if kind == 'relative':
@@ -670,7 +671,7 @@ def analyze_code_imports(script, root, declared_code=None, max_files=256):
                 seen_warn.add(key)
                 warnings.append(dict(
                     src=src_rel, module=mod_name, candidate='',
-                    hint=f"LINT_CODE_IMPORT_UNRESOLVED: {src_rel} 的相对导入 '{mod_name}' 在工作区无法解析，跨机可能报 IMPORT_ERR，请核对或补 # code=",
+                    hint=f"LINT_CODE_IMPORT_UNRESOLVED: relative import '{mod_name}' in {src_rel} could not be resolved in workspace and may fail with IMPORT_ERR on remote nodes; verify or add # code=",
                 ))
             continue
         if local_mod_index is None:
@@ -683,20 +684,20 @@ def analyze_code_imports(script, root, declared_code=None, max_files=256):
                 seen_warn.add(key)
                 warnings.append(dict(
                     src=src_rel, module=mod_name, candidate=cand,
-                    hint=f"LINT_CODE_IMPORT_UNRESOLVED: {src_rel} 导入 '{mod_name}' 未能经静态 sys.path 自动打包（工作区发现 {cand}），请补 # code={cand}",
+                    hint=f"LINT_CODE_IMPORT_UNRESOLVED: {src_rel} imports '{mod_name}', which was not packed via static sys.path (found {cand} in workspace); add # code={cand}",
                 ))
 
     return dict(paths=sorted(out), unresolved=warnings)
 
 
 def auto_code(script, root):
-    """没声明 # code= / # needs_files= 时：AST 递归解析入口及同目录 .py 的 import、sys.path 兄弟目录模块与静态协议/配置小文件。"""
+    """Infer code paths via recursive AST analysis when neither # code= nor # needs_files= is declared."""
     return analyze_code_imports(script, root)['paths']
 
 
 def check_code_imports(specs, root=None):
-    """提交/plan 校验前检查每个作业是否有未能自动解析或漏在 # code= 外的本地 import，返回结构化警告列表。"""
-    from schema import header
+    """Check job specs for unresolved local imports or modules omitted from # code=; return structured warnings."""
+    from .schema import header
     root_abs = os.path.abspath(root or os.environ.get('XK_CODE_ROOT') or os.getcwd())
     warns = []
     for sp in specs:
@@ -714,7 +715,7 @@ def check_code_imports(specs, root=None):
 
 
 def _uses_perf_kit(script, paths, root):
-    """2026-11-23：作业脚本或其打包的本地 .py 引用了 perf_kit 时，自动随代码快照携带 tools/perf_kit（避免跨机缺模块）。"""
+    """Return True if the job script or any packed .py file references perf_kit, so tools/perf_kit is bundled automatically."""
     if 'perf_kit' in (script or ''):
         return True
     checked = 0
@@ -748,7 +749,7 @@ def _uses_perf_kit(script, paths, root):
 
 def ship_code(specs, root=None):
     """Attach Git HEAD commit + uncommitted diff (git_commit / git_diff_sha), plus # code= tarball fallback."""
-    from schema import header
+    from .schema import header
     root = root or os.environ.get('XK_CODE_ROOT') or os.getcwd()
     if os.environ.get('XK_NO_CODE_SHIP'):
         return specs
@@ -789,34 +790,18 @@ def ship_code(specs, root=None):
 PLAN_META_KEYS = ('issuer', 'watch_eta', 'on_timeout')
 GATE_FLAGS = ('kind', 'kind_exempt', 'packed', 'pack_rng', 'pack_exempt', 'ckpts', 'parent_ckpts', 'ckpt_exempt', 'workers',
               'concurrency', 'concurrency_exempt', 'perf_receipt', 'perf_exempt', 'perf_probe', 'vram_exempt', 'probe_exempt',
-              'perf_lint_exempt', 'stream_predictions')       # 与 perf_gate.GATE_KEYS 一致（测试核对）
+              'perf_lint_exempt', 'stream_predictions')       # Must match perf_gate.GATE_KEYS
 
 
 def _gate_mod(name):
+    """Import an efficiency-gate module from the x_sched.gates package (perf_gate, pin_policy, halving, ...)."""
     import importlib
-    if name in sys.modules:
-        return sys.modules[name]
-    try:
-        return importlib.import_module(f'x_sched.gates.{name}')
-    except ImportError:
-        pass
-    parent = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    for sub in (('gates',), ('scripts',), ('scripts', 'xpool_pkg')):
-        sdir = os.path.join(parent, *sub)
-        if os.path.isfile(os.path.join(sdir, f'{name}.py')):
-            if sdir not in sys.path:
-                sys.path.insert(0, sdir)
-            return importlib.import_module(name)
-    raise ImportError(f'cannot locate gate module: {name}')
+    return importlib.import_module(f'..gates.{name}', __package__)
 
 
 def _cluster_mod():
-    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-    try:
-        import cluster
-        return cluster
-    except ImportError:
-        return None
+    from . import cluster
+    return cluster
 
 
 def _attach_receipt_busy(specs, hs, perf_gate, root):
@@ -835,69 +820,59 @@ def _attach_receipt_busy(specs, hs, perf_gate, root):
 
 
 def perf_check(specs, extra=None, dry=False):
-    """性能闸门（用户 11-19：“必须写死，以后效率永远是第一位”“一个进程打包训练 8–16 个 run 必须用”；规则 executor-rules §1.9，
-    实现 tools/scripts/perf_gate.py）：每个作业要 # kind= 并过该类规则；一次提交 GPU 作业合计 ≥15 GPU·h（同卡在池的也算）
-    要 # perf_receipt=；各 *_exempt= 放行但记日志并告警。通过后 spec['kind'] / header 带上 kind。"""
-    from schema import header
+    """Run the performance gate (x_sched/gates/perf_gate.py via the gate registry): validate # kind=,
+    per-kind rules, and # perf_receipt= according to the active policy profile; always stamps optional
+    # kind= and receipt_gpu_busy onto each spec so scheduling honors them even under the default profile."""
+    from .schema import header
     perf_gate = _gate_mod('perf_gate')
+    reg = _gate_mod('registry')
     hs = perf_gate.merged_headers(specs, header)
     root = os.environ.get('XK_CODE_ROOT') or os.getcwd()
     _cl = _cluster_mod()
-    mode = _cl.perf_gate_mode() if _cl else 'enforce'
-    if mode == 'off':
-        for sp, h in zip(specs, hs):
-            if h.get('kind'):
-                sp['kind'] = h['kind']
-                sp.setdefault('header', {})['kind'] = h['kind']
-        _attach_receipt_busy(specs, hs, perf_gate, root)
-        return 'off'
-    gpu_h, cards, prior = sum(perf_gate.job_gpu_h(h) for h in hs), {h.get('card') for h in hs} - {'', None}, 0.0
-    tasks, free_cards = None, None
-    if gpu_h > 0:                                # 11-21：同卡累计卡时 + 同卡同族探针计数 + 空卡弹性拆包计数
-        try:
-            snap = get('/v1/snapshot')
-            tasks = snap.get('tasks')
-            busy_slots = {a.get('slot') for a in (snap.get('attempts') or {}).values()
-                          if a.get('state') in ('starting', 'running') and a.get('slot')}
-            free_cards = sum(1 for sid, s in (snap.get('slots') or {}).items()
-                             if s.get('state') == 'up' and sid not in busy_slots and float(s.get('vram') or 0) >= 8.0)
-        except (Exception, SystemExit):          # noqa: BLE001  hub 不通时提交本身也会失败，这里不另报
-            tasks, free_cards = None, None
-    if 0 < gpu_h < perf_gate.GATE_GPU_H and cards and tasks is not None:
-        prior = perf_gate.prior_card_gpu_h(tasks, cards)
-    import inspect
-    params = inspect.signature(perf_gate.enforce).parameters
-
-    def _run_enforce():
-        if 'free_cards' in params:
-            return perf_gate.enforce(specs, header, root, extra, prior, dry=dry, tasks=tasks, free_cards=free_cards)
-        if 'tasks' in params:
-            return perf_gate.enforce(specs, header, root, extra, prior, dry=dry, tasks=tasks)
-        if 'dry' in params:      # 11-20：兼容尚未升级的 perf_gate（另一工作流部署）
-            return perf_gate.enforce(specs, header, root, extra, prior, dry=dry)
-        if not dry:
-            return perf_gate.enforce(specs, header, root, extra, prior)
-        verdict, _, detail = perf_gate.evaluate(specs, header, root, extra, prior)
-        if verdict == 'reject':
-            raise SystemExit(detail)
-        return verdict
-
-    if mode == 'warn':
-        try:
-            res = _run_enforce()
-            _attach_receipt_busy(specs, hs, perf_gate, root)
-            return res
-        except SystemExit as e:
-            for sp, h in zip(specs, hs):
-                if h.get('kind'):
-                    sp['kind'] = h['kind']
-                    sp.setdefault('header', {})['kind'] = h['kind']
-            _attach_receipt_busy(specs, hs, perf_gate, root)
-            sys.stderr.write(f"[perf_gate warn] {e}\n")
-            return 'warn'
-    res = _run_enforce()
+    mode = _cl.perf_gate_mode() if _cl else 'off'
+    prior, tasks, free_cards = 0.0, None, None
+    if mode != 'off':
+        gpu_h = sum(perf_gate.job_gpu_h(h) for h in hs)
+        cards = {h.get('card') for h in hs} - {'', None}
+        if gpu_h > 0:                            # Query hub snapshot for prior card GPU-h, probe counts, and free cards
+            try:
+                snap = get('/v1/snapshot')
+                tasks = snap.get('tasks')
+                busy_slots = {a.get('slot') for a in (snap.get('attempts') or {}).values()
+                              if a.get('state') in ('starting', 'running') and a.get('slot')}
+                free_cards = sum(1 for sid, s in (snap.get('slots') or {}).items()
+                                 if s.get('state') == 'up' and sid not in busy_slots and float(s.get('vram') or 0) >= 8.0)
+            except (Exception, SystemExit):      # noqa: BLE001  Submit itself will fail if hub is unreachable
+                tasks, free_cards = None, None
+        if 0 < gpu_h < perf_gate.GATE_GPU_H and cards and tasks is not None:
+            prior = perf_gate.prior_card_gpu_h(tasks, cards)
+    ctx = dict(
+        header_fn=header,
+        root=root,
+        extra=extra,
+        dry=dry,
+        perf_gate_mode=mode,
+        prior_gpu_h=prior,
+        tasks=tasks,
+        free_cards=free_cards,
+    )
+    gate = reg.default_registry().get('perf_gate') or reg.PerfGate()
+    res = gate.check(specs, ctx)
     _attach_receipt_busy(specs, hs, perf_gate, root)
-    return res
+    if mode == 'off':
+        return 'off'
+    if mode == 'warn':
+        if res.verdict == 'warn' and res.warnings:
+            sys.stderr.write('[perf_gate warn] Performance gate rejected submission:\n  ' + '\n  '.join(res.warnings) + '\n')
+            return 'warn'
+        for w in res.warnings:
+            print('Warning: ' + w, file=sys.stderr)
+        return res.verdict or 'ok'
+    if not res.ok:
+        raise SystemExit('Performance gate rejected submission:\n  ' + '\n  '.join(res.errors))
+    for w in res.warnings:
+        print('Warning: ' + w, file=sys.stderr)
+    return res.verdict or 'ok'
 
 
 def pin_policy():
@@ -905,24 +880,43 @@ def pin_policy():
 
 
 def pin_check(specs):
-    """11-20 钉子准入（与 hub 同一份 tools/scripts/xpool_pkg/pin_policy.py）：硬钉（pools= / pin=hard / machines= 带理由）要
-    pin_reason 枚举；data_local_only 已退役——改声明 # needs= / # outputs= / # env=，调度器搬检查点、数据和环境。
-    huge_data 的 ≥300 GB 核对在 hub（只有 hub 知道标签大小）。"""
-    from schema import header
-    pp, bad = pin_policy(), []
-    for sp in specs:
-        h = header(sp.get('script') or '')
-        h.update({k: v for k, v in (sp.get('header') or {}).items() if v is not None})
-        reason = str(h.get('pin_reason') or '').strip()
-        pinned = bool(h.get('pools')) or (bool(h.get('machines')) and not h.get('anywhere')) or str(h.get('exclusive_gpu')) == '1'
-        hard = bool(h.get('pools')) or (bool(h.get('machines')) and not h.get('anywhere')
-                                        and (str(h.get('pin') or '').lower() in ('hard', 'compliance') or bool(reason)))
-        why = pp.admit(reason, hard=hard)
-        why = why if pinned else [w for w in why if w.startswith('PIN_REASON_RETIRED')]
-        bad += [f"{sp['name']}: {w}" for w in why]
-    if bad:
-        raise SystemExit('钉子准入拒收（tools/scripts/xpool_pkg/pin_policy.py）：\n' + '\n'.join(bad[:20]) +
-                         (f'\n… 另有 {len(bad) - 20} 条' if len(bad) > 20 else ''))
+    """Validate placement pin policies via x_sched/gates/pin_policy.py according to pin_gate_mode/policy_profile."""
+    from .schema import header
+    reg = _gate_mod('registry')
+    _cl = _cluster_mod()
+    mode = _cl.pin_gate_mode() if _cl else 'off'
+    gate = reg.default_registry().get('pin_policy') or reg.PinPolicyGate()
+    res = gate.check(specs, dict(header_fn=header, pin_gate_mode=mode))
+    if res.warnings:
+        sys.stderr.write(
+            '[pin_policy warn] ' + '; '.join(res.warnings[:20])
+            + (f' ... and {len(res.warnings) - 20} more' if len(res.warnings) > 20 else '') + '\n'
+        )
+    if not res.ok or res.errors:
+        bad = res.errors or ['rejected']
+        raise SystemExit('pin policy rejected (x_sched/gates/pin_policy.py):\n' + '\n'.join(bad[:20]) +
+                         (f'\n... and {len(bad) - 20} more' if len(bad) > 20 else ''))
+    return res.verdict or 'ok'
+
+
+def custom_gates_check(specs, extra=None, dry=False):
+    """Run any custom submission gates registered programmatically, via cluster.json/XK_GATES, or entry points."""
+    from .schema import header
+    reg = _gate_mod('registry')
+    _cl = _cluster_mod()
+    prof = _cl.load_cluster_profile() if _cl else {}
+    pol = _cl.policy_settings(profile=prof) if _cl else {'policy_profile': 'default', 'perf_gate_mode': 'off', 'pin_gate_mode': 'off'}
+    r = reg.load_configured_gates(profile=prof)
+    root = os.environ.get('XK_CODE_ROOT') or os.getcwd()
+    ctx = dict(header_fn=header, root=root, extra=extra, dry=dry, policy=pol, cluster_profile=prof, **pol)
+    results = r.run(specs, ctx, skip=('pin_policy', 'perf_gate'))
+    for res in results:
+        for w in res.warnings:
+            sys.stderr.write(f'[gate:{res.gate} warn] {w}\n')
+        if not res.ok or res.errors:
+            errs = res.errors or ['rejected']
+            raise SystemExit(f'gate {res.gate} rejected submission:\n  ' + '\n  '.join(errs))
+    return results
 
 
 def submit_args(p):
@@ -933,7 +927,7 @@ def submit_args(p):
               '--item-proto', '--fairness-group', '--privacy', '--pools', '--requires-cap', '--outputs', '--code', '--needs-files',
               '--halving', '--issuer', '--watch-eta', '--on-timeout') + tuple('--' + g.replace('_', '-') for g in GATE_FLAGS):
         p.add_argument(k)
-    for k in ('--priority', '--cpu', '--cpu-max', '--max-retries', '--array', '--max-workers', '--smoked'):
+    for k in ('--priority', '--cpu', '--cpu-max', '--max-retries', '--array', '--max-workers', '--smoked', '--gpus'):
         p.add_argument(k, type=int)
     for k in ('--gpu-gib', '--est-h', '--host-mem-gib', '--smoke-util', '--sm'):
         p.add_argument(k, type=float)
@@ -942,12 +936,12 @@ def submit_args(p):
 
 
 def spec_from_args(a, filler=False):
-    """v3 参数 → 提交规格。--machines 是硬白名单（加 --anywhere 才降为软偏好；声明 requires_cap=colab 时自动加上 Colab）；
-    有 --after 且未 --anywhere 时跟前置作业在同一存储池跑；--probe/--smoke-util/--util-waiver 接受但忽略（宿主机收据代替）。"""
+    """Build a submit spec from CLI options (--machines is a hard whitelist unless --anywhere is set;
+    --probe/--smoke-util/--util-waiver are accepted as no-ops for backwards compatibility)."""
     if bool(a.script) == bool(a.cmd):
         raise SystemExit('submit: give exactly one of --script / --cmd')
     script = open(a.script).read() if a.script else f'#!/usr/bin/env bash\nset -e\ncd "$XP_WORK"\n{a.cmd}\n'
-    h = dict(gpu_gib=a.gpu_gib, cpu=a.cpu, priority=a.priority, line=a.line, card=a.card, est_h=a.est_h, host_mem_gib=a.host_mem_gib,
+    h = dict(gpu_gib=a.gpu_gib, gpus=a.gpus, cpu=a.cpu, priority=a.priority, line=a.line, card=a.card, est_h=a.est_h, host_mem_gib=a.host_mem_gib,
              max_retries=a.max_retries, why=a.why, pin_reason=a.pin_reason, items=a.array, item_proto=a.item_proto,
              fairness_group=a.fairness_group, privacy=a.privacy, max_workers=a.max_workers, sm=a.sm)
     for k in ('needs', 'machines', 'after', 'pools', 'requires_cap', 'outputs', 'code', 'needs_files'):
@@ -955,7 +949,7 @@ def spec_from_args(a, filler=False):
         if v is not None:
             vals = [x.strip() for x in v.split(',') if x.strip()]
             if k == 'pools':
-                from schema import norm_pools
+                from .schema import norm_pools
                 vals = norm_pools(vals)
             h[k] = vals
     if a.resumable:
@@ -969,7 +963,7 @@ def spec_from_args(a, filler=False):
         h.setdefault('priority', None)
         h['priority'] = a.priority if a.priority is not None else 9
     if a.gpu_gib and a.cpu is None and '# cpu=' not in script:
-        h['cpu'] = 2                       # 与 v3 节点一致：GPU 作业未写 cpu= 时按 2 核
+        h['cpu'] = 2                       # GPU jobs without cpu= default to 2 cores
     if getattr(a, 'halving', None):
         h['halving'] = halving_spec(a.halving, 'submit')
     if getattr(a, 'issuer', None):
@@ -979,7 +973,7 @@ def spec_from_args(a, filler=False):
 
 def stamp_provenance(specs, explicit_issuer=None, env=None):
     """Auto-attach immutable provenance fields (issuer_session/issuer_label/submitted_via) without rejecting."""
-    import provenance as _prov
+    from . import provenance as _prov
     first_actor = None
     for sp in specs:
         h = sp.setdefault('header', {})
@@ -1003,7 +997,7 @@ def stamp_provenance(specs, explicit_issuer=None, env=None):
 
 
 def halving_spec(v, where):
-    """11-20 逐轮淘汰声明 → 规范串（不合法当场报错，不等 hub 拒收）。"""
+    """Parse and canonicalize a successive-halving spec, exiting immediately on syntax errors."""
     halving = _gate_mod('halving')
     try:
         return halving.canon(halving.parse(v))
@@ -1012,8 +1006,7 @@ def halving_spec(v, where):
 
 
 def plan_halving(raw):
-    """计划顶层 "halving"（对象或 group:metric:… 串）对全部作业生效；作业里 "halving": false 退出（如汇总作业），写对象/串则覆盖。
-    v3 normalize 不认这个字段：先摘掉，返回按展开后作业顺序的声明列表（expand_folds 展开的作业继承同一声明）。"""
+    """Pop top-level and per-job 'halving' specs (job 'halving': false opts out), returning one canonical spec per expanded job."""
     top, dflt, out = raw.pop('halving', None), raw.get('defaults') or {}, []
     for j in raw.get('jobs') or []:
         v = j.pop('halving', top) if isinstance(j, dict) else top
@@ -1022,71 +1015,79 @@ def plan_halving(raw):
     return out
 
 
+PLAN_HEADER = ('gpu_gib', 'gpus', 'cpu', 'priority', 'line', 'card', 'est_h', 'est_s', 'host_mem_gib', 'after', 'needs', 'needs_files',
+               'checkpoint_files', 'machines', 'max_retries', 'why', 'output_key', 'pin_reason', 'fairness_group',
+               'pools', 'requires_cap', 'outputs', 'sm', 'issuer_session', 'issuer_label', 'submitted_via')
+PLAN_LISTS = ('after', 'needs', 'needs_files', 'checkpoint_files', 'machines', 'pools', 'requires_cap', 'outputs')
+
+
+def _expand_plan_jobs(raw):
+    """Apply plan `defaults` to every job and expand `expand_folds` ([0, 1, ...] with `name_tpl` containing {fold},
+    optional `fold_tpl`) into one job per fold."""
+    defaults = raw.get('defaults') or {}
+    if not isinstance(defaults, dict):
+        raise ValueError('plan defaults must be an object')
+    jobs = []
+    for raw_job in raw['jobs']:
+        if not isinstance(raw_job, dict):
+            raise ValueError('plan job must be an object')
+        job = {**defaults, **raw_job}
+        folds = job.pop('expand_folds', None)
+        if folds is None:
+            jobs.append(job)
+            continue
+        if (not isinstance(folds, list) or not folds or len(folds) > 128
+                or any(type(f) is not int or f < 0 for f in folds) or len(set(folds)) != len(folds)):
+            raise ValueError('expand_folds must contain distinct nonnegative integers')
+        tpl, fold_tpl = job.pop('name_tpl', ''), job.pop('fold_tpl', '{fold}')
+        if not isinstance(tpl, str) or '{fold}' not in tpl or not isinstance(fold_tpl, str):
+            raise ValueError('expand_folds requires name_tpl containing {fold}')
+        for fold in folds:
+            try:
+                jobs.append({**job, 'name': tpl.format(fold=fold), 'fold': fold_tpl.format(fold=fold)})
+            except (KeyError, ValueError, IndexError) as e:
+                raise ValueError(f'invalid fold template: {e}') from e
+    return jobs
+
+
 def plan_specs(path):
-    """v3 计划 JSON：{version, name, line, card, retry:{max_attempts}, jobs:[{name, cmd|script, est_h, gpu_gib, after, …}]}。"""
+    """Plan JSON -> submit specs. Format: {version, name, line, card, retry: {max_attempts}, defaults: {...},
+    halving, jobs: [{name, cmd | script, est_h, gpu_gib, after, pools, ..., expand_folds, name_tpl}]}.
+    Top-level perf-gate flags and issuer/watch_eta/on_timeout are read by the `plan` command from the raw file."""
     with open(path) as f:
         plan = json.load(f)
-    retries = (plan.get('retry') or {}).get('max_attempts')
-    out = []
-    for j in plan['jobs']:
-        script = open(j['script']).read() if j.get('script') else f'#!/usr/bin/env bash\nset -e\ncd "$XP_WORK"\n{j["cmd"]}\n'
-        h = {k: j[k] for k in ('gpu_gib', 'cpu', 'priority', 'est_h', 'host_mem_gib', 'card', 'line', 'why', 'pin_reason') if j.get(k) is not None}
-        h.setdefault('line', plan.get('line'))
-        h.setdefault('card', plan.get('card'))
-        for k in ('after', 'needs', 'machines', 'pools'):
-            if j.get(k):
-                vals = j[k] if isinstance(j[k], list) else [x.strip() for x in str(j[k]).split(',') if x.strip()]
-                if k == 'pools':
-                    from schema import norm_pools
-                    vals = norm_pools(vals)
-                h[k] = vals
-        for k in ('resumable', 'exclusive_gpu'):
-            if j.get(k):
-                h[k] = '1'
-        if j.get('filler'):
-            h['filler'] = 1
-        if retries is not None:
-            h['max_retries'] = max(0, int(retries) - 1)
-        if h.get('gpu_gib') and 'cpu' not in h:
-            h['cpu'] = 2
-        out.append(dict(name=j['name'], script=script, header={k: v for k, v in h.items() if v is not None}))
-    return out
-
-
-V3_HEADER = ('gpu_gib', 'cpu', 'priority', 'line', 'card', 'est_h', 'est_s', 'host_mem_gib', 'after', 'needs', 'needs_files',
-             'checkpoint_files', 'machines', 'max_retries', 'why', 'output_key', 'pin_reason', 'fairness_group',
-             'pools', 'requires_cap', 'outputs', 'sm', 'issuer_session', 'issuer_label', 'submitted_via',
-             'measured_estimates_exempt', 'outputs_verify_exempt')
-
-
-def v3_plan_specs(path):
-    """2026-11-18：用 v3 自己的 plans.normalize 展开计划（expand_folds、defaults、模板与 v3 完全一致），再映射成提交规格。
-    xpool_plan.py validate/apply → xpool.py plan → 这里。metric gate 暂不支持：明确拒收，不静默丢弃。"""
-    scripts = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'scripts')
-    sys.path.insert(0, scripts)
-    from xpool_pkg.plans import normalize
-    # 性能闸门字段（plan 顶层）由 perf_check 读；issuer/watch_eta/on_timeout 由 cmd_plan 读原始文件（SF-20261203-1942-36ef），不进 normalize
-    raw = {k: v for k, v in json.load(open(path)).items() if k not in GATE_FLAGS and k not in PLAN_META_KEYS}
+    if not isinstance(plan, dict) or not isinstance(plan.get('jobs'), list):
+        raise ValueError('plan must be an object with a "jobs" list')
+    raw = {k: v for k, v in plan.items() if k not in GATE_FLAGS and k not in PLAN_META_KEYS}
     hv = plan_halving(raw)
-    plan = normalize(raw, os.path.dirname(os.path.abspath(path)))
-    if len(hv) != len(plan['jobs']):
-        raise SystemExit(f"plan: halving 声明 {len(hv)} 条与展开后作业 {len(plan['jobs'])} 个对不上（expand_folds 写在 defaults 之外？）")
+    jobs = _expand_plan_jobs(raw)
+    if len(hv) != len(jobs):
+        raise SystemExit(f"plan: {len(hv)} halving declarations do not match {len(jobs)} expanded jobs "
+                         f"(expand_folds outside defaults?)")
+    base = os.path.dirname(os.path.abspath(path))
     retries = (raw.get('retry') or {}).get('max_attempts')
     out = []
-    for j in plan['jobs']:
+    for j in jobs:
+        if not j.get('name'):
+            raise ValueError('every plan job needs a name')
         if j.get('gate'):
-            raise SystemExit(f"plan: job {j['name']} uses a metric gate, not supported by xkernel yet; split it into a separate CPU job")
+            raise SystemExit(f"plan: job {j['name']} uses a metric gate, which is not supported; split it into a separate CPU job")
         if j.get('script'):
-            sp = j['script'] if os.path.isabs(j['script']) else os.path.join(os.path.dirname(os.path.abspath(path)), j['script'])
+            sp = j['script'] if os.path.isabs(j['script']) else os.path.join(base, j['script'])
             script = open(sp).read()
-        else:
+        elif j.get('cmd'):
             script = f'#!/usr/bin/env bash\nset -e\ncd "$XP_WORK"\n{j["cmd"]}\n'
-        h = {k: j[k] for k in V3_HEADER if j.get(k) not in (None, '', [])}
-        for k in ('after', 'needs', 'needs_files', 'checkpoint_files', 'machines', 'pools', 'requires_cap', 'outputs'):
+        else:
+            raise ValueError(f"plan job {j['name']} needs cmd or script")
+        h = {k: j[k] for k in PLAN_HEADER if j.get(k) not in (None, '', [])}
+        for k in ('line', 'card'):
+            if not h.get(k) and raw.get(k):
+                h[k] = raw[k]
+        for k in PLAN_LISTS:
             if isinstance(h.get(k), str):
                 h[k] = [x.strip() for x in h[k].split(',') if x.strip()]
         if h.get('pools'):
-            from schema import norm_pools
+            from .schema import norm_pools
             h['pools'] = norm_pools(h['pools'])
         for k in ('resumable', 'exclusive_gpu', 'anywhere'):
             if j.get(k) in (True, 1, '1', 'true'):
@@ -1095,86 +1096,14 @@ def v3_plan_specs(path):
             h['filler'] = 1
         if 'max_retries' not in h and retries is not None:
             h['max_retries'] = max(0, int(retries) - 1)
+        if h.get('gpu_gib') and 'cpu' not in h:
+            h['cpu'] = 2
         if j.get('pin_mode', 'none') != 'none' and h.get('machines') and not h.get('pin_reason'):
-            h['pin_reason'] = 'v3 plan pin_mode=' + j['pin_mode']
+            h['pin_reason'] = 'plan pin_mode=' + str(j['pin_mode'])
         if hv[len(out)]:
             h['halving'] = hv[len(out)]
         out.append(dict(name=j['name'], script=script, header=h))
     return out
-
-
-def v3_specs(db, blobs, existing=()):
-    """只读打开 v3 库，取 PENDING/BLOCKED_DAG 作业 → 提交规格。父作业：v3 已 DONE 视为满足；也在导入范围内的转成内部依赖；
-    RUNNING/DISPATCHING 记为外部父（hub 只读轮询 v3 库）；其他状态（FAILED/CANCELLED/找不到）连同其后代都不导入。"""
-    import sqlite3
-    con = sqlite3.connect(f'file:{os.path.abspath(db)}?mode=ro', uri=True, timeout=60)
-    con.row_factory = sqlite3.Row
-    col = lambda t, names: next(c for c in (r[1] for r in con.execute(f'PRAGMA table_info({t})')) if c in names)
-    jobs = {r['name']: dict(r) for r in con.execute('SELECT * FROM jobs')}
-    kc = col('job_contracts', ('job_name', 'name', 'job'))
-    legacy = {r[0]: json.loads(r[1] or '{}') for r in con.execute(f'SELECT {kc}, legacy_json FROM job_contracts')}
-    pc, cc = col('dag_edges', ('parent', 'parent_name', 'parent_job')), col('dag_edges', ('child', 'child_name', 'child_job'))
-    parents = {}
-    for p, c in con.execute(f'SELECT {pc}, {cc} FROM dag_edges'):
-        parents.setdefault(c, []).append(p)
-    con.close()
-    todo = {n for n, j in jobs.items() if j['state'] in ('PENDING', 'BLOCKED_DAG')}
-    skipped = {n: 'already imported' for n in todo if n in existing}
-    changed = True
-    while changed:
-        changed = False
-        for n in sorted(todo - set(skipped)):
-            for p in parents.get(n, []):
-                st = (jobs.get(p) or {}).get('state')
-                why = (f'parent {p} not imported: {skipped[p]}' if p in skipped and skipped[p] != 'already imported' else
-                       None if p in todo or st in ('DONE', 'RUNNING', 'DISPATCHING') else f'parent {p} is {st or "missing"} in v3')
-                if why:
-                    skipped[n], changed = why, True
-                    break
-    specs = []
-    for n in sorted(todo - set(skipped)):
-        j, lg = jobs[n], legacy.get(n, {})
-        sub = lg.get('submission') or {}
-        try:
-            script = open(os.path.join(blobs, j['blob_sha256'] + '.sh')).read()
-        except (OSError, TypeError) as e:
-            skipped[n] = f'script blob unreadable: {e}'
-            continue
-        h = dict(line=j['line'], card=j.get('card_id') or lg.get('card') or '', priority=j['priority'], filler=int(j['filler'] or 0),
-                 gpu_gib=float(j['gpu_gib_req'] or 0), cpu=int(j['cpu_cores'] or 1), est_s=float(j['est_s'] or 0) or None,
-                 max_retries=int(j['max_retries'] if j['max_retries'] is not None else 2), needs=list(sub.get('needs') or []),
-                 host_mem_gib=float(sub.get('host_mem_gib') or 0), checkpoint_files=list(sub.get('checkpoint_files') or []),
-                 needs_files=sorted(set(sub.get('needs_files') or []) | set(str((lg.get('header') or {}).get('needs_files') or '').split(',')) - {''}),
-                 output_key=j.get('output_key') or '', why=sub.get('why') or '',
-                 after=[p for p in parents.get(n, []) if p in todo],
-                 ext_after=[p for p in parents.get(n, []) if p not in todo and jobs[p]['state'] in ('RUNNING', 'DISPATCHING')],
-                 v3_parents=[p for p in parents.get(n, []) if p not in todo and jobs.get(p, {}).get('state') == 'DONE'],
-                 dep_local='1' if lg.get('dependency_locality', 'local') == 'local' else '0')
-        if j['resumable']:
-            h['resumable'] = '1'
-        if j['exclusive_gpu']:
-            h['exclusive_gpu'] = '1'
-        allowed = json.loads(j.get('allowed_hosts_json') or '[]')
-        if allowed:
-            h['machines'] = allowed
-            if (j.get('pin_mode') or 'none') != 'none':
-                h['pin_reason'] = sub.get('pin_reason') or (lg.get('header') or {}).get('pin_reason') or f"v3 pin_mode={j['pin_mode']}"
-        specs.append(dict(name=n, script=script, header={k: v for k, v in h.items() if v is not None}))
-    return specs, skipped
-
-
-def cmd_import_v3(a):
-    existing = set() if a.dry_run else set(get('/v1/snapshot').get('tasks', {}))
-    specs, skipped = v3_specs(a.db, a.blobs, existing)
-    out = dict(imported={}, v3_cancel=[], skipped=skipped, rejected={}, dry_run=a.dry_run, planned=[s['name'] for s in specs])
-    for i in range(0, 0 if a.dry_run else len(specs), 200):
-        r = post('/v1/submit', dict(tasks=specs[i:i + 200]), actor='import-v3')
-        out['rejected'].update(r['rejected'])
-        out['imported'].update({n: n for n in r['accepted']})
-    out['v3_cancel'] = sorted(out['imported']) + sorted(n for n, w in skipped.items() if w == 'already imported')
-    print(json.dumps(out, ensure_ascii=False, indent=1))
-    if out['rejected']:
-        raise SystemExit(2)
 
 
 def show_submit(r, as_json):
@@ -1207,15 +1136,15 @@ def cmd_status(a):
         flag = ' STALE' if hv['stale'] else ' paused' if hv['paused'] else ''
         hr = [x for x in run if x['host'] == h]
         ram = sum((x.get('booked') or {}).get('ram', 0) for x in hr)
-        # 11-19：记账 = 求解器眼里的占用（申报值经同族实测校准、跑满 3 分钟后按自身实测 P95×1.15）
-        acct = f" · 主机内存记账 {ram:.0f}/{hv['ram']:.0f}G" if hv.get('ram') else ''
+        # Booked resources reflect solver accounting (calibrated from family stats and live P95*1.15 after warmup)
+        acct = f" · host RAM booked {ram:.0f}/{hv['ram']:.0f}G" if hv.get('ram') else ''
         print(f"{h:12s} {hv['pool']:14s} heartbeat {fmt_age(hv['last'])}{flag}{acct}")
         for sid, s in sorted(v['slots'].items()):
             if s['host'] == h:
                 on = [x for x in run if x['slot'] == sid]
-                jobs = [x['task'] + ('(drain)' if x['draining'] else '') + (f"[内存×{x['ram_over']:.1f}]" if x.get('ram_over') else '') for x in on]
+                jobs = [x['task'] + ('(drain)' if x['draining'] else '') + (f"[RAMx{x['ram_over']:.1f}]" if x.get('ram_over') else '') for x in on]
                 bk = sum((x.get('booked') or {}).get('vram', 0) for x in on)
-                bk = f" 记账 {bk:5.1f}G" if on and s['index'] is not None else ''
+                bk = f" booked {bk:5.1f}G" if on and s['index'] is not None else ''
                 print(f"  {sid:16s} {s['tier']:5s} {s['vram']:6.1f}G {s['state']:10s}{bk} {', '.join(jobs) or ('idle ' + fmt_age(s['idle_since']))}")
     c = {}
     for t in v['tasks'].values():
@@ -1223,16 +1152,16 @@ def cmd_status(a):
     print('tasks: ' + ', '.join(f'{k}={n}' for k, n in sorted(c.items())))
     pin = [t for t in v['tasks'].values() if t['state'] == 'pending' and t.get('pin_no_reason')]
     if pin:
-        print(f"未写钉住理由的待放作业：{len(pin)} 个 / {len({t.get('family') for t in pin})} 个族（xctl why <作业> 看详情）")
+        print(f"pending jobs pinned without reason: {len(pin)} across {len({t.get('family') for t in pin})} families (run `xctl why <job>` for details)")
     un = [t for t in v['tasks'].values() if t['state'] == 'pending' and t.get('auto_unpinned')]
     if un:
-        print(f"已自动降为软偏好的待放作业：{len(un)} 个")
-    print('注：down = 这张卡此刻不给本池用（共享机上被别人的进程占着显存/算力、gpu-access 关、或 agent 没上报）；'
-          'paused = agent 的 PAUSE 文件/磁盘/内存/温度保护。旧 v3 节点（xpool.py nodes 以前读的）已全部停用，不代表新系统。')
+        print(f"pending jobs auto-softened to soft preference: {len(un)}")
+    print('note: down = slot unavailable (occupied by external process, gpu-access off, or not reported); '
+          'paused = agent PAUSE file or disk/memory/temperature guard active.')
 
 
 def build_receipt_text(doc):
-    """2026-11-23：把 hub /v1/task/<name> 的实测运行回执整理为 perf_gate 兼容的性能收据草稿（所有宿主机实测项自动填真值）。"""
+    """Build a perf_gate-compatible performance receipt draft from a measured hub /v1/task/<name> document."""
     import math
     t = doc.get('task') or {}
     atts = doc.get('attempts') or []
@@ -1248,36 +1177,36 @@ def build_receipt_text(doc):
     aid = (pick or {}).get('id') or t.get('id') or '?'
     slot = (pick or {}).get('slot') or '?'
     req = t.get('req') or {}
-    # 实测 GPU 忙碌度（优先单作业独卡 gpu_busy_ratio，其次整卡 card_util_avg）
+    # Measured GPU busy ratio (prefer solo gpu_busy_ratio, fall back to card_util_avg)
     busy, bwin, bnote = r.get('gpu_busy_ratio'), float(r.get('window_s') or 0), ''
     if busy is None and r.get('card_util_avg') is not None:
         busy = r.get('card_util_avg')
         bwin = float(r.get('card_util_window_s') or 0)
         bnote = f', card_util_avg, card_jobs={r.get("card_jobs", "?")}'
-    busy_s = (f"{float(busy):.3f} @ xkernel 运行回执 {aid} (slot={slot}, window={int(bwin)}s{bnote})"
-              if busy is not None else f"<待测: {aid} 尚无 GPU 忙碌样本>")
-    # 实测峰值显存与推荐 --gpu-gib
+    busy_s = (f"{float(busy):.3f} @ xkernel receipt {aid} (slot={slot}, window={int(bwin)}s{bnote})"
+              if busy is not None else f"<TBD: no GPU busy samples for {aid}>")
+    # Measured peak VRAM and recommended --gpu-gib
     v_samples = [float(x) for x in (samples.get('vram') or []) if isinstance(x, (int, float)) and x > 0]
     vpeak = max([float(r.get('vram_peak_gib') or 0), max(v_samples) if v_samples else 0.0])
     if vpeak <= 0:
         vpeak = float(req.get('vram') or 0)
-        vsrc = 'req(尚无实测峰值)'
+        vsrc = 'req (no peak sample yet)'
     else:
-        vsrc = f'xkernel 实测峰值 {aid}'
+        vsrc = f'xkernel measured peak {aid}'
     rec_vram = None
     if vpeak > 0:
         try:
             rec_vram = _gate_mod('perf_gate').recommend_vram_gib(vpeak)
         except Exception:                        # noqa: BLE001
             rec_vram = float(math.ceil(vpeak * 1.15))
-    vram_s = f"{vpeak:.2f} GiB ({vsrc})" if vpeak > 0 else "<待测>"
-    # 实测 CPU 利用率
+    vram_s = f"{vpeak:.2f} GiB ({vsrc})" if vpeak > 0 else "<TBD>"
+    # Measured CPU utilization
     cores, granted = r.get('cpu_cores_avg'), r.get('cpu_granted') or req.get('cpu')
     if cores is not None and granted and float(granted) > 0:
         cpu_s = f"{float(cores):.2f}/{float(granted):g} ({min(1.0, float(cores) / float(granted)):.0%}, window={int(r.get('cpu_window_s') or bwin)}s)"
     else:
-        cpu_s = f"<待测: {aid} 尚无 CPU 核数样本>"
-    # 步速 / 单次耗时
+        cpu_s = f"<TBD: no CPU core samples for {aid}>"
+    # Step rate / per-run elapsed time
     rate = float(r.get('rate_per_s') or 0)
     elapsed = float(r.get('elapsed_s') or 0)
     if elapsed <= 0 and (pick or {}).get('started_ts'):
@@ -1289,26 +1218,26 @@ def build_receipt_text(doc):
         step_s = f"{elapsed:.1f} s/run (elapsed @ {slot})"
         n1_s = f"{elapsed:.1f} s/run @ {slot}, vram={vpeak:.2f}GiB"
     else:
-        step_s, n1_s = "<待测>", "<待测>"
+        step_s, n1_s = "<TBD>", "<TBD>"
     lines = [
-        f"# 自动生成自 xkernel 作业 {t.get('id', '?')}（尝试 {aid}，状态 {(pick or {}).get('state', '?')}，卡 {slot}）",
-        f"# 建议提交显存：--gpu-gib {rec_vram:g}" if rec_vram else "# 建议提交显存：按实测峰值 × 1.15",
+        f"# Auto-generated from xkernel task {t.get('id', '?')} (attempt {aid}, state {(pick or {}).get('state', '?')}, slot {slot})",
+        f"# Recommended VRAM request: --gpu-gib {rec_vram:g}" if rec_vram else "# Recommended VRAM request: measured peak * 1.15",
         f"gpu_busy: {busy_s}",
         f"vram_peak: {vram_s}",
         f"cpu_util: {cpu_s}",
         f"step_s: {step_s}",
         f"n1_step_s: {n1_s}",
-        f"tf32: on — agent TORCH_STARTUP 自动启用",
-        f"no_thread_pin: on — agent 自动注入 OMP/MKL/OPENBLAS 线程数与 PASSIVE",
-        "# 以下脚本级优化项请按代码实际启用情况改为 on 或 off — <理由>（≥15 GPU·h 还需补 top_ops / fusion / equiv_test）：",
-        "amp: <待确认: on 或 off — 理由>",
-        "num_workers: <待确认: on 或 off — 理由>",
-        "pin_memory: <待确认: on 或 off — 理由>",
-        "prefetch: <待确认: on 或 off — 理由>",
-        "batch_fill: <待确认: on 或 off — 理由>",
-        "compile: <待确认: on 或 off — 理由>",
-        "preprocess_parallel: <待确认: on 或 off — 理由>",
-        "request_concurrency: <待确认: on 或 off — 理由>",
+        "tf32: on — enabled automatically by agent TORCH_STARTUP",
+        "no_thread_pin: on — agent injects OMP/MKL/OPENBLAS thread limits and PASSIVE",
+        "# Fill each script-level optimization below with `on` or `off — <reason>` (>=15 GPU-h also requires top_ops / fusion / equiv_test):",
+        "amp: <TODO: on or off — reason>",
+        "num_workers: <TODO: on or off — reason>",
+        "pin_memory: <TODO: on or off — reason>",
+        "prefetch: <TODO: on or off — reason>",
+        "batch_fill: <TODO: on or off — reason>",
+        "compile: <TODO: on or off — reason>",
+        "preprocess_parallel: <TODO: on or off — reason>",
+        "request_concurrency: <TODO: on or off — reason>",
     ]
     return '\n'.join(lines) + '\n', dict(task=t.get('id'), attempt=aid, slot=slot, gpu_busy=busy,
                                          vram_peak_gib=round(vpeak, 2) if vpeak else None,
@@ -1328,14 +1257,14 @@ def cmd_list(a):
 
 
 def _auto_watch_eta(specs, eta, on_timeout=None):
-    """提交时支持 --watch-eta 一键按向用户承诺的 ETA 登记 xwatch（若本地装有 scripts/xwatch.py）。"""
+    """Register an ETA watch via scripts/xwatch.py on submit when --watch-eta is given and the script is present."""
     if not eta or not specs:
         return None
     xw = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'scripts', 'xwatch.py')
     if not os.path.isfile(xw):
         return None
     import subprocess
-    import provenance as _prov
+    from . import provenance as _prov
     line = next((sp.get('header', {}).get('line') for sp in specs if sp.get('header', {}).get('line')), '')
     sess = os.environ.get('MIRASIM_SESSION_KEY') or _prov.detect_provenance().get('issuer_session') or ''
     if not line and not sess:
@@ -1343,8 +1272,8 @@ def _auto_watch_eta(specs, eta, on_timeout=None):
     jobs = ','.join(sp['name'] for sp in specs[:12]) if len(specs) <= 8 else (os.path.commonprefix([sp['name'] for sp in specs]).rstrip('-_') + '*')
     if jobs == '*':
         jobs = ','.join(sp['name'] for sp in specs[:12])
-    act = (on_timeout or '').strip() or '查 xctl status/why 向用户解释剩余进度与卡点，并续挂下一段 xwatch'
-    what = f"追踪提交批次 {specs[0]['name']}" + (f" 等 {len(specs)} 个作业" if len(specs) > 1 else '')
+    act = (on_timeout or '').strip() or 'check `xctl status`/`xctl why` to report remaining progress and blockers'
+    what = f"track batch {specs[0]['name']}" + (f" ({len(specs)} jobs)" if len(specs) > 1 else '')
     cmd = [sys.executable, xw, 'add', '--what', what, '--job', jobs, '--deadline', str(eta), '--on-timeout', act]
     if line:
         cmd += ['--line', line]
@@ -1361,10 +1290,10 @@ def _auto_watch_eta(specs, eta, on_timeout=None):
 
 
 def check_perf_exempt_eval_hints(specs, raw=None):
-    """SF-20261203-0703-b476：perf_exempt 的 eval 作业 est_h 疑似低估 → 非阻断复核提示列表（永不拒收）。"""
+    """Return non-blocking review hints when a perf_exempt eval job appears to underestimate est_h."""
     try:
         pg = _gate_mod('perf_gate')
-        from schema import header as _hdr
+        from .schema import header as _hdr
         hs = pg.merged_headers(specs, _hdr)
     except Exception:  # noqa: BLE001
         return []
@@ -1382,8 +1311,7 @@ def check_perf_exempt_eval_hints(specs, raw=None):
 
 
 def check_plan_eta_scale(specs, raw=None, root=None):
-    """SF-20261203-0202-bd7b / SF-20261203-0624-b403 / SF-20261203-1420-af31:
-    detect under-scaled est_h vs manifest clips / packed / epochs AND >2x discrepancy vs perf_receipt step_s."""
+    """detect under-scaled est_h vs manifest clips / packed / epochs AND >2x discrepancy vs perf_receipt step_s."""
     raw = raw if isinstance(raw, dict) else {}
     raw_jobs = {j.get('name'): j for j in (raw.get('jobs') or []) if isinstance(j, dict) and j.get('name')}
     root = root or os.environ.get('XK_CODE_ROOT') or os.getcwd()
@@ -1437,7 +1365,7 @@ def check_plan_eta_scale(specs, raw=None, root=None):
             warnings.append(dict(
                 job=name, declared_est_h=round(est_h, 3), recommended_est_h=rec_h,
                 scale_factor=round(factor, 2), basis=' × '.join(ratios),
-                hint=f'{name}: est_h={est_h:g}h 未按 {" × ".join(ratios)} 放大，建议调至 {rec_h}h（或先跑 compute_eta.py --family {name} 折算）',
+                hint=f'{name}: est_h={est_h:g}h is not scaled by {" * ".join(ratios)}; consider raising to {rec_h}h (or check `xctl eta {name}`)',
             ))
         if pg and rec_p and not pg.is_probe(name, d):
             eta_mm = pg.receipt_eta_mismatch(
@@ -1462,10 +1390,10 @@ def main(argv=None):
     sub = p.add_subparsers(dest='op', required=True)
     submit_args(sub.add_parser('submit'))
     pl = sub.add_parser('plan')
-    pl.add_argument('args', nargs='*', help='[validate|apply] FILE（v3 xpool.py plan 与 xpool_plan.py 的调用方式都认）')
+    pl.add_argument('args', nargs='*', help='[validate|apply] FILE (plan JSON; default action: apply)')
     pl.add_argument('--line')
-    pl.add_argument('--watch-eta', dest='watch_eta', help='提交成功后自动按承诺 ETA 登记 xwatch（如 45m / 1.5h）')
-    pl.add_argument('--on-timeout', dest='on_timeout', help='配合 --watch-eta 的超时默认动作')
+    pl.add_argument('--watch-eta', dest='watch_eta', help='register an ETA watch after submit (e.g. 45m / 1.5h) if xwatch is installed')
+    pl.add_argument('--on-timeout', dest='on_timeout', help='fallback action on --watch-eta timeout')
     pl.add_argument('--json', action='store_true', dest='plan_json')
     sub.add_parser('status').add_argument('-v', '--verbose', action='store_true')
     ls = sub.add_parser('list')
@@ -1473,18 +1401,18 @@ def main(argv=None):
     ls.add_argument('--line')
     for c in ('show', 'why', 'cancel'):
         sub.add_parser(c).add_argument('name')
-    rc = sub.add_parser('receipt', help='从实测运行回执自动生成 perf_gate 收据草稿（2026-11-23）')
+    rc = sub.add_parser('receipt', help='generate a perf_gate receipt draft from a measured task run')
     rc.add_argument('name')
-    rc.add_argument('--out', help='写入收据文件路径（不给则输出到 stdout）')
+    rc.add_argument('--out', help='write receipt draft to file (default: stdout)')
     rt = sub.add_parser('retry')
     rt.add_argument('name')
     rt.add_argument('--cascade', action='store_true')
-    mg = sub.add_parser('migrate')                 # 作业名不变，给 pending 作业加/设可去的机器或池
+    mg = sub.add_parser('migrate')                 # Add or replace allowed pools/hosts on pending jobs
     mg.add_argument('names', nargs='+')
-    mg.add_argument('--to', required=True, help='逗号分隔的池名（pool:xxx）或机器名（如 host-a / host:host-a）')
-    mg.add_argument('--replace', action='store_true', help='替换原池/机器白名单（默认在原配置上追加）')
+    mg.add_argument('--to', required=True, help='comma-separated pool names (pool:xxx) or host names (e.g. gpu-node-a / host:gpu-node-a)')
+    mg.add_argument('--replace', action='store_true', help='replace existing pool/host whitelist (default: append)')
     fm = sub.add_parser('family')
-    fm.add_argument('action', choices=['list', 'hold', 'resume', 'colab-reset'])   # colab-reset：清掉该族“自动派 Colab 失败过”的记忆
+    fm.add_argument('action', choices=['list', 'hold', 'resume', 'colab-reset'])   # colab-reset clears per-family Colab failure backoff
     fm.add_argument('family', nargs='?', default='')
     for c in ('set-gpu', 'set-ram'):
         g = sub.add_parser(c)
@@ -1509,40 +1437,36 @@ def main(argv=None):
     submit_args(bl.add_parser('add'))
     bl.add_parser('list')
     sub.add_parser('advice')
-    sub.add_parser('eta').add_argument('family', nargs='?', default='', help='作业族前缀；省略 = 全部在排/在跑的族（11-20：面板同源）')
-    iv = sub.add_parser('import-v3')
-    iv.add_argument('--db', required=True)
-    iv.add_argument('--blobs', required=True)
-    iv.add_argument('--dry-run', action='store_true')
+    sub.add_parser('eta').add_argument('family', nargs='?', default='', help='job family prefix; omit for all active/pending families')
     st = sub.add_parser('stage').add_subparsers(dest='scmd', required=True)
     su = st.add_parser('unregister')
     su.add_argument('id')
-    su.add_argument('--pool', help='只撤这个池的副本；不给则撤全部')
+    su.add_argument('--pool', help='unregister replica from this pool only (default: all pools)')
     sr = st.add_parser('register')
     sr.add_argument('id')
     sr.add_argument('path')
-    sr.add_argument('--pool', default=None, help='所在数据池（省略或写 auto 时按路径/本机 agent.json/集群主机名自动推断）')
+    sr.add_argument('--pool', default=None, help='data pool (omit or pass auto to infer from path, local agent.json, or hostname)')
     sr.add_argument('--privacy', default='normal')
     sr.add_argument('--whitelist')
     sr.add_argument('--kind', default='dataset')
-    sr.add_argument('--remote', help='路径在另一台机器上（ssh 别名）：在那台机器上算大小与 sha256，从这里登记（11-19：gpu-node-b /data 副本）')
-    sr.add_argument('--force', action='store_true', help='sha 与已登记的不一致时仍替换（11-20：默认拒绝，防残缺副本改坏标签）')
-    sr.add_argument('--allow-unknown-pool', action='store_true', help='允许登记当前尚未入池的新池名')
+    sr.add_argument('--remote', help='SSH alias where PATH resides; computes size and sha256 remotely')
+    sr.add_argument('--force', action='store_true', help='overwrite existing replica even if sha256 differs (default: reject)')
+    sr.add_argument('--allow-unknown-pool', action='store_true', help='allow registering a pool not yet online in the cluster')
     sc = st.add_parser('copy')
     sc.add_argument('id')
-    sc.add_argument('--to', required=True, help='目标池（逗号分隔多池，或 all 铺开到全部在线计算池）')
+    sc.add_argument('--to', required=True, help='target pool(s) (comma-separated, or `all` for all online compute pools)')
     sc.add_argument('--from', dest='from_pool')
-    sc.add_argument('--delta', action='store_true', help='对 PackedShard 二进制分片启用无损时域差分 + zstd 流式镜像')
-    sc.add_argument('--to-shm', action='store_true', help='直接落地到各目标机 /dev/shm/<目录名> 并按内存盘路径登记副本')
-    sc.add_argument('--dst-base', dest='dst_base', help='自定义目标机落地父目录（如 /dev/shm）')
-    spr = st.add_parser('pull-run', help='从 rclone 远端结果湖按作业名一键拉取历史实验产物到本地目录')
+    sc.add_argument('--delta', action='store_true', help='enable lossless temporal delta + zstd streaming for PackedShard binaries')
+    sc.add_argument('--to-shm', action='store_true', help='stage directly to /dev/shm/<dir> on target hosts and register that replica')
+    sc.add_argument('--dst-base', dest='dst_base', help='custom target parent directory (e.g. /dev/shm)')
+    spr = st.add_parser('pull-run', help='download archived job outputs from the remote rclone store into a local directory')
     spr.add_argument('task')
-    spr.add_argument('--out', default='.', help='解压目标目录（默认当前目录）')
-    spr.add_argument('--rclone-conf', dest='rclone_conf', help='可选 rclone 配置文件路径')
-    po = sub.add_parser('portable').add_subparsers(dest='pcmd', required=True)     # 11-20 可移植作业
+    spr.add_argument('--out', default='.', help='destination directory for extraction (default: current directory)')
+    spr.add_argument('--rclone-conf', dest='rclone_conf', help='optional path to rclone config file')
+    po = sub.add_parser('portable').add_subparsers(dest='pcmd', required=True)
     po.add_parser('status')
     pr = po.add_parser('rollout')
-    pr.add_argument('prefixes', nargs='+', help='作业名前缀；写 all = 全部；写 none = 停止')
+    pr.add_argument('prefixes', nargs='+', help='job name prefixes; `all` enables all, `none` disables')
     pv = po.add_parser('revert')
     pv.add_argument('prefix')
     pe = po.add_parser('env-register')
@@ -1555,8 +1479,8 @@ def main(argv=None):
     pb.add_argument('--pool', required=True)
     ps = po.add_parser('sync')
     ps.add_argument('name')
-    pa = po.add_parser('adopt')                       # 11-20：回溯登记 done 作业的产物并回 home（按作业名前缀）
-    pa.add_argument('pattern', nargs='+', help='作业名前缀（一个或多个）')
+    pa = po.add_parser('adopt')                       # Backfill done-job artifacts and sync add-only to home
+    pa.add_argument('pattern', nargs='+', help='one or more job name prefixes')
     a, rest = p.parse_known_args(argv)
     if rest:
         if '--json' in rest:
@@ -1568,9 +1492,11 @@ def main(argv=None):
     if a.op == 'submit' or (a.op == 'backlog' and a.bcmd == 'add'):
         specs = [spec_from_args(a, filler=a.op == 'backlog')]
         prov_actor = stamp_provenance(specs, explicit_issuer=getattr(a, 'issuer', None))
+        extra_flags = {g: getattr(a, g, None) for g in GATE_FLAGS}
         pin_check(specs)
-        perf_check(specs, {g: getattr(a, g, None) for g in GATE_FLAGS})
-        for hint in check_perf_exempt_eval_hints(specs, {g: getattr(a, g, None) for g in GATE_FLAGS}):
+        perf_check(specs, extra_flags)
+        custom_gates_check(specs, extra_flags)
+        for hint in check_perf_exempt_eval_hints(specs, extra_flags):
             sys.stderr.write('[xctl perf-hint] ' + hint['hint'] + '\n')
         for cw in check_code_imports(specs)[:8]:
             sys.stderr.write('[xctl code-lint] ' + cw['hint'] + '\n')
@@ -1578,8 +1504,6 @@ def main(argv=None):
         if getattr(a, 'watch_eta', None) and res.get('accepted'):
             _auto_watch_eta(specs, a.watch_eta, getattr(a, 'on_timeout', None))
         return show_submit(res, a.json)
-    if a.op == 'import-v3':
-        return cmd_import_v3(a)
     if a.op == 'plan':
         act = a.args[0] if a.args and a.args[0] in ('validate', 'apply') else 'apply'
         files = [x for x in a.args if x not in ('validate', 'apply')]
@@ -1587,7 +1511,7 @@ def main(argv=None):
             return cmd_list(argparse.Namespace(state='pending', line=None, json=a.json))
         want_json = bool(a.json or getattr(a, 'plan_json', False))
         try:
-            specs = v3_plan_specs(files[0])
+            specs = plan_specs(files[0])
         except Exception as e:  # noqa: BLE001
             if want_json:
                 print(json.dumps(dict(ok=False, error=str(e)), ensure_ascii=False))
@@ -1597,8 +1521,10 @@ def main(argv=None):
             raise SystemExit('plan: --line does not match the plan line')
         raw = json.load(open(files[0]))
         prov_actor = stamp_provenance(specs, explicit_issuer=raw.get('issuer'))
+        extra_flags = {k: raw.get(k) for k in GATE_FLAGS}
         pin_check(specs)
-        gate = perf_check(specs, {k: raw.get(k) for k in GATE_FLAGS}, dry=act == 'validate')
+        gate = perf_check(specs, extra_flags, dry=act == 'validate')
+        custom_res = custom_gates_check(specs, extra_flags, dry=act == 'validate')
         eta_warn = check_plan_eta_scale(specs, raw)
         code_warn = check_code_imports(specs)
         exempt_hints = check_perf_exempt_eval_hints(specs, raw)
@@ -1606,6 +1532,9 @@ def main(argv=None):
             sys.stderr.write('[xctl perf-hint] ' + eh['hint'] + '\n')
         if act == 'validate':
             out_v = dict(ok=True, action='validate', jobs=[sp['name'] for sp in specs], perf_gate=gate)
+            custom_warns = [f"{r.gate}: {w}" for r in custom_res for w in r.warnings]
+            if custom_warns:
+                out_v['custom_gate_warnings'] = custom_warns
             if exempt_hints:
                 out_v['perf_exempt_hints'] = exempt_hints
             if eta_warn:
@@ -1644,7 +1573,7 @@ def main(argv=None):
         if a.out:
             os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
             open(a.out, 'w', encoding='utf-8').write(txt)
-            return j(meta | {'written': a.out}) if a.json else print(f"已写入 {a.out}（建议 --gpu-gib {meta.get('recommended_gpu_gib')}）")
+            return j(meta | {'written': a.out}) if a.json else print(f"wrote {a.out} (recommended --gpu-gib {meta.get('recommended_gpu_gib')})")
         return j(meta | {'text': txt}) if a.json else print(txt, end='')
     if a.op == 'why':
         return j(get('/v1/why/' + a.name))
@@ -1657,9 +1586,9 @@ def main(argv=None):
             return j(r)
         fmt = lambda x: time.strftime('%m-%d %H:%M', time.localtime(x))
         for f, e in sorted(r.items(), key=lambda kv: kv[1]['eta_hi']):
-            src = f"实测 {e['n_samples']} 个" if e['measured'] else '未实测（按 est_s）'
-            print(f"{f:<48} {e['line'] or '-':<8} 待跑 {e['pending']:>3} 在跑 {e['running']:>3}  并行 {e['par']:>2} × {e['waves']} 波 × {e['run_h']:.2f} h（{src}）"
-                  f" → {fmt(e['eta_lo'])} – {fmt(e['eta_hi'])}")
+            src = f"measured n={e['n_samples']}" if e['measured'] else 'unmeasured (est_s)'
+            print(f"{f:<48} {e['line'] or '-':<8} pend {e['pending']:>3} run {e['running']:>3}  par {e['par']:>2} x {e['waves']} waves x {e['run_h']:.2f}h ({src})"
+                  f" -> {fmt(e['eta_lo'])} - {fmt(e['eta_hi'])}")
         return 0
     if a.op == 'cancel':
         return j(post('/v1/cancel', dict(task=a.name)))
@@ -1682,9 +1611,9 @@ def main(argv=None):
         for n in a.names:
             try:
                 res = post('/v1/update', dict(task=n, fields={k: [x.strip() for x in a.to.split(',') if x.strip()]}))
-                hosts = (res.get('hdr') or {}).get('target_hosts')
+                hosts = (res.get('status') or {}).get('target_hosts') or (res.get('hdr') or {}).get('target_hosts')
                 out[n] = dict(pools=res.get('pools'), hosts=hosts) if hosts else res.get('pools')
-            except Exception as e:                 # noqa: BLE001  逐个报错，不中断整批
+            except Exception as e:                 # noqa: BLE001  report per-job errors without aborting the batch
                 out[n] = f'error: {e}'
         return j(out)
     if a.op == 'family':
@@ -1710,16 +1639,16 @@ def main(argv=None):
     if a.op == 'stage' and a.scmd == 'register':
         a.pool = _resolve_stage_pool(a)
     if a.op == 'stage' and a.scmd == 'register' and a.pool == 'pool:drive':
-        # 2026-11-18：Drive 副本按 phd-data/... 原样登记；大小和 sha 由 colab.py 下载时按 Drive 记录逐文件核对
+        # Drive replicas are registered by path; size and sha256 are verified on download.
         if not a.path.startswith('phd-data/'):
-            raise SystemExit('pool:drive 的路径须是 phd-data/...')
+            raise SystemExit('pool:drive path must start with phd-data/...')
         return j(post('/v1/stage', dict(register=dict(id=a.id, sha256='', bytes=0, privacy_tier=a.privacy, kind=a.kind, pool=a.pool,
                                                       path=a.path.rstrip('/'), whitelist=a.whitelist.split(',') if a.whitelist else None,
                                                       allow_unknown_pool=getattr(a, 'allow_unknown_pool', False)))))
     if a.op == 'stage' and a.scmd == 'register' and a.remote:
         import inspect, shlex
-        import agent as _agent
-        import relay as _relay
+        from . import agent as _agent
+        from . import relay as _relay
         code = ('import hashlib, json, os, sys\n' + inspect.getsource(_agent.tree_sha256) +
                 'p = sys.argv[1]\n'
                 'size = sum(os.path.getsize(os.path.join(d, f)) for d, _, fs in os.walk(p) for f in fs) if os.path.isdir(p) else os.path.getsize(p)\n'
@@ -1727,7 +1656,7 @@ def main(argv=None):
         runner = _relay.Runner()
         rc, out_s, err_s = runner.run(runner.argv(a.remote, f'python3 - {shlex.quote(a.path)}'), input=code, timeout=3600)
         if rc:
-            raise SystemExit(f'{a.remote} 上计算失败：{err_s[-400:]}')
+            raise SystemExit(f'remote checksum failed on {a.remote}: {err_s[-400:]}')
         m = json.loads(out_s.strip().splitlines()[-1])
         reg = dict(id=a.id, sha256=m['sha'], bytes=m['size'], privacy_tier=a.privacy, kind=a.kind, pool=a.pool,
                    path=m['path'], whitelist=a.whitelist.split(',') if a.whitelist else None, force=a.force,
@@ -1766,12 +1695,12 @@ def main(argv=None):
     if a.op == 'stage' and a.scmd == 'pull-run':
         import shlex, shutil, subprocess
         tdoc = get('/v1/task/' + a.task)
-        arc = (((tdoc.get('hdr') or {}).get('drive_archive') or {}).get('path') or '').partition('@')[0]
+        arc = ((((tdoc.get('status') or {}).get('drive_archive') or (tdoc.get('hdr') or {}).get('drive_archive')) or {}).get('path') or '').partition('@')[0]
         if not arc:
             snap = get('/v1/snapshot')
             arc = (((snap.get('artifacts') or {}).get('work:' + a.task) or {}).get('replicas', {}).get('pool:drive') or '').partition('@')[0]
         if not arc:
-            raise SystemExit(f'{a.task} 尚未在远端结果湖登记归档副本（hdr.drive_archive 为空）')
+            raise SystemExit(f'{a.task} has no archived replica in the remote store (hdr.drive_archive is empty)')
         _cl = _cluster_mod()
         cs = _cl.colab_settings() if _cl else {'rclone': '~/.local/bin/rclone', 'rclone_conf_candidates': ('~/.config/rclone/own-client.conf', '~/.config/rclone/rclone.conf'), 'rclone_remote': 'gdrive-own'}
         conf = a.rclone_conf or os.environ.get('XK_RCLONE_CONF') or next(
@@ -1786,7 +1715,7 @@ def main(argv=None):
         cmd = f'set -o pipefail; {shlex.quote(rcl)} {cfg_arg}cat {shlex.quote(remote_name + ":" + arc)} | {dec} tar -xf - -C {shlex.quote(a.out)}'
         r = subprocess.run(['bash', '-c', cmd], capture_output=True, text=True)
         if r.returncode:
-            raise SystemExit(f'拉取 {arc} 失败：{r.stderr[-300:]}')
+            raise SystemExit(f'failed to pull {arc}: {r.stderr[-300:]}')
         return j(dict(task=a.task, archive=arc, out=os.path.abspath(a.out), ok=True))
     if a.op == 'portable':
         if a.pcmd == 'rollout':

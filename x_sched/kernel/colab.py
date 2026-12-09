@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
-"""Colab 作为 xkernel 的按需虚拟机器（主机 colab，pool:drive），2026-11-18 调度负责人 fb72fe6d。
+"""Colab on-demand virtual GPU worker backend (host `colab`, `pool:drive`).
 
-在 hub-host 上运行；Colab CLI 凭据只在本机 CLI 私有目录，不进日志、不上 VM。
-  acquire IDX  hub 预约命令：底线（compute_policy.json colab.cu_floor，用户定 100 CU）与并发上限检查 → colab new →
-               核对会话清单 → 登记 sessions.json / up.json（colab agent 的 gpus_file）/ v3 认领文件（面板显示、v3 看门狗不误停）
-  release IDX  停会话并核对已从清单消失 → 记账 ledger.jsonl（估算 CU + 前后实测余额）→ 撤登记
-  run SCRIPT   作业驱动（colab agent 的 exec_wrapper）：脚本 + needs_files 打包（≤ max_stage_gib，逐文件 sha256 清单）→
-               分块上传 → VM 上核对后执行 → 取回声明的 outputs（sha256 核对）→ 以作业退出码退出
-  reap         安全网（cron 每 5 分钟）：停掉不在登记表里的 xk-colab-* 会话，以及无驱动进程且 15 分钟没活的登记会话
-  status       打印会话与余额（不含凭据）
-护栏在 solver.py（只接 requires_cap=colab 的 GPU 作业、>6 h 且不可续跑不上、同族 60 s 稳定前不扇出、同时只开一台）。
+Runs on the hub host; Colab CLI credentials stay in the local CLI directory and are never logged or uploaded to VMs.
+  acquire IDX  Check CU floor (`colab.cu_floor` in policy.json) and concurrency caps -> `colab new` ->
+               verify session list -> register sessions.json / up.json / claim file
+  release IDX  Stop session and verify removal -> record ledger.jsonl (estimated CU + balance before/after) -> clear state
+  run SCRIPT   Job driver (`exec_wrapper` for colab agent): pack script + needs_files (<= max_stage_gib, per-file sha256) ->
+               chunked upload -> verify & run on VM -> fetch outputs (sha256 verified) -> exit with job code
+  reap         Safety net (cron every 5 min): stop untracked xk-colab-* sessions and idle sessions without live drivers
+  status       Print active sessions and CU gate status (no credentials)
+Placement guardrails live in solver.py (requires_cap=colab, <=6h unless resumable, family stability before fanout).
 """
 from __future__ import annotations
 import argparse, contextlib, fcntl, fnmatch, hashlib, json, os, re, shutil, signal, subprocess, sys, tarfile, tempfile, time
@@ -18,49 +18,38 @@ from pathlib import Path, PurePosixPath
 HERE = Path(__file__).resolve().parent
 WS = HERE.parents[1]
 STATE = Path(os.environ.get('XK_COLAB_DIR', os.path.expanduser('~/.xkernel/colab')))
-POLICY = WS / 'tools/scripts/compute_policy.json'
+POLICY = Path(os.path.expanduser(os.environ.get('XK_POLICY_FILE')
+                                 or os.path.join(os.environ.get('XK_STATE_DIR') or '~/.xkernel', 'policy.json')))
 BALANCE = WS / '_dashboard/colab-tranches.json'
 CLAIMS = WS / '_xpool/colab-claims'
-# 卡槽：index -> (Colab 加速器, 可用显存 GiB, CU/小时)。速率来自 2026-11-05 实测（A100 6.73）与 v3 记账（L4 1.94）。
+# Slot table: index -> (accelerator, usable VRAM GiB, CU/hour).
 SLOTS = {'0': ('L4', 22.0, 1.94), '1': ('L4', 22.0, 1.94), '2': ('A100', 38.0, 6.73)}
 HIGH = ('A100', 'G4', 'H100')
-PART = 2 * 1024**2                      # 单次 CLI 上传块（0.7.5 一次发整文件 base64）。11-19：32 MiB 块在 hub-host 上行慢时 150 s 超时，改 8 MiB + 每块重试 3 次
-RC_ENV = 79                             # 11-20：VM 上按 # env=<tag> 建/恢复环境或探针失败（清楚的独立退出码，不混进 76；hub 走退避并告警）
-ENV_CACHE = 'phd-data/xk-envs'          # 11-20：环境缓存 phd-data/xk-envs/<tag>/<tag>-<lock sha 前 16 位>.tar.zst（venv + uv python，VM 首次建好后上传）
-RC_STAGE = 76                           # 11-19：上传/准备失败（代码包没传完、Drive 拉取失败、闲置回收打断）。hub 记入同族 Colab 失败，连续 2 次停派 Colab
-UP_BPS = 0.2 * 2**20                    # 11-19 17:11 NET 告警：两槽同时直传 22 MiB 代码包打满 hub-host 上行（约 1 MB/s），DNS/ssh/hub 跟着断；限速 + 跨进程串行，compute_policy colab.upload_mbps 覆盖
-MAX_UPLOAD_MIB = 100                    # 11-19：代码包（不含 Drive 输入）上限，compute_policy colab.max_upload_mib 覆盖；exp-batch 184 MiB（多为结果 json/png）传不完
-IDLE_RELEASE_S = 600                    # 11-19：VM 上 10 分钟没有作业真正在执行（远端作业进程不在、GPU≈0）就释放，挂着作业也不例外
-STAGE_GRACE_S = 1200                    # 远端从 Drive 拉取/解包阶段至少算 20 分钟“在忙”
-STAGE_BPS = 20 * 2**20                  # 并按 Drive 输入量 ÷ 20 MiB/s 放宽（vision w2 一次拉 58 GiB，约 30 分钟；VM 在 Google 内网实测 ~35 MB/s）
+PART = 2 * 1024**2                      # Per-chunk CLI upload size (retried 3x per chunk for slow uplinks)
+RC_ENV = 79                             # Exit code when VM env build/restore/probe fails (distinct from RC_STAGE)
+ENV_CACHE = 'phd-data/xk-envs'          # Drive env cache path: <ENV_CACHE>/<tag>/<tag>-<lock_sha[:16]>.tar.zst
+RC_STAGE = 76                           # Exit code for staging/upload/Drive failure (triggers per-family Colab backoff)
+UP_BPS = 0.2 * 2**20                    # Default uplink rate limit (overridable via policy colab.upload_mbps)
+MAX_UPLOAD_MIB = 100                    # Max direct code bundle size in MiB (overridable via policy colab.max_upload_mib)
+IDLE_RELEASE_S = 600                    # Release VM after 10 min with no active job or GPU load
+STAGE_GRACE_S = 1200                    # Minimum 20 min grace window while VM stages inputs from Drive
+STAGE_BPS = 20 * 2**20                  # Additional staging grace scaled by Drive input bytes / 20 MiB/s
 RESULT_MAX = 2 * 1024**3
 DENIED = re.compile(r'(^|/)(tests?|private|keys|\.ssh|\.config|\.git)(/|$)|(^|/)\.env|token|credential|id_ed25519|mimic', re.I)
 DENIED_CRED_ONLY = re.compile(r'(^|/)(\.ssh|\.git|\.secrets)(/|$)|(^|/)\.env(\.|$)|id_ed25519|rclone[^/]*\.conf$', re.I)
 REMOTE = '/content/xk'
-# Drive 通道（2026-11-18 用户授权：所有数据都可以放 Google Drive 给 Colab 用）。国内各机上行 Drive 约 1 MB/s，
-# 所以大文件只传一次：按 sha256 内容寻址放 phd-data/xk-cache/sha256/<sha>（去重），VM 在 Google 内网按文件 ID 拉取并核 sha256。
-sys.path.insert(0, str(HERE))
-try:
-    import cluster as _cluster_mod  # noqa: E402
-    _COLAB_CFG = _cluster_mod.colab_settings()
-except ImportError:
-    _cluster_mod = None
-    _local_rc = os.path.expanduser('~/.local/bin/rclone')
-    _COLAB_CFG = {
-        'rclone': '~/.local/bin/rclone' if os.path.isfile(_local_rc) else 'rclone',
-        'rclone_conf': '~/.config/rclone/own-client.conf',
-        'rclone_conf_candidates': ('~/.config/rclone/own-client.conf', '~/.config/rclone/rclone.conf'),
-        'rclone_remote': 'gdrive-own',
-        'deny_inputs': (),
-        'extra_red_patterns': (),
-    }
+# Drive staging channel: large files are uploaded once content-addressed by sha256
+# under CACHE so VMs pull directly from Google Drive and verify sha256.
+from . import cluster as _cluster_mod  # noqa: E402
+from . import hooks  # noqa: E402
+_COLAB_CFG = _cluster_mod.colab_settings()
 
 RCLONE = os.path.expanduser(os.environ.get('XK_RCLONE') or str(_COLAB_CFG['rclone']))
 RCLONE_CONF = os.path.expanduser('~/.config/rclone/own-client.conf')
-TOKEN_CONF = os.path.expanduser(os.environ.get('XK_RCLONE_CONF') or str(_COLAB_CFG['rclone_conf']))     # 只含 access token、≤1 h，source_drive.py 每 10 分钟续
+TOKEN_CONF = os.path.expanduser(os.environ.get('XK_RCLONE_CONF') or str(_COLAB_CFG['rclone_conf']))  # Short-lived access token config
 CACHE = 'phd-data/xk-cache/sha256'
-BIG = 16 * 1024**2                     # needs_files 中 ≥ 16 MiB 的文件走 Drive，其余随代码包直传
-PREWARM_IN_SESSION_MAX = 512 * 1024**2  # 开着会话时最多现场预热这么多（约 1 MB/s）；更多先跑 colab.py prewarm，免得空烧 CU
+BIG = 16 * 1024**2                      # Files >= 16 MiB stage via Drive; smaller files upload with the code bundle
+PREWARM_IN_SESSION_MAX = 512 * 1024**2  # Max bytes to prewarm during an active session; run `colab prewarm` for larger sets
 
 
 def now():
@@ -97,7 +86,7 @@ def locked():
 
 @contextlib.contextmanager
 def cli_lock(idx):
-    """同一台 Colab VM 的 CLI 调用串行（一台 VM 只有一个 Jupyter 内核；2026-11-18 起一台 VM 可叠多个作业）。"""
+    """Serialize CLI calls to the same Colab VM (a single VM shares one Jupyter kernel across stacked jobs)."""
     STATE.mkdir(parents=True, exist_ok=True)
     with open(STATE / f'cli-{idx}.lock', 'a') as h:
         fcntl.flock(h, fcntl.LOCK_EX)
@@ -108,7 +97,7 @@ def cli_lock(idx):
 
 
 def drivers_alive(ent):
-    """该会话上还活着的驱动进程（drivers: {attempt: pid}；兼容旧的 driver_pid）。"""
+    """Return live driver processes for this session ({attempt: pid}, supporting legacy driver_pid)."""
     ds = dict(ent.get('drivers') or {})
     if ent.get('driver_pid'):
         ds['_legacy'] = ent['driver_pid']
@@ -120,7 +109,7 @@ def sessions():
 
 
 def write_gpu_status(s, hb_idx=None, hb=None):
-    """2026-11-23：把远端 Colab VM 实测 GPU 读数写入 ~/.xkernel/colab/gpu-status.json，供 colab agent 上报面板遥测与回执。"""
+    """Write measured Colab VM GPU metrics to ~/.xkernel/colab/gpu-status.json for agent telemetry and receipts."""
     p = STATE / 'gpu-status.json'
     cur = (read_json(p, {}) or {}).get('gpus') or {}
     gpus = {}
@@ -155,19 +144,26 @@ def policy():
 
 
 def log_op(what, gpu='', job=''):
-    try:
-        subprocess.run([str(WS / 'tools/scripts/log_op.sh'), 'xkernel-colab', what, 'colab', str(gpu), job],
-                       capture_output=True, timeout=30)
-    except (OSError, subprocess.SubprocessError):
-        pass
+    """Operations-log entry through the pluggable audit hook."""
+    hooks.audit_log('xkernel-colab', what, where='colab', gpu=str(gpu), job=job)
+
+
+_MODULE_NAME = re.compile(r'[A-Za-z_][\w.]*')
+
+
+def _deployment_module(key, default):
+    """Import a deployment-provided helper module named in cluster.json `colab.<key>` (must be on PYTHONPATH)."""
+    import importlib
+    name = str(_COLAB_CFG.get(key) or default)
+    if not _MODULE_NAME.fullmatch(name):
+        raise ImportError(f'invalid colab.{key} module name: {name!r}')
+    return importlib.import_module(name)
 
 
 class Backend:
-    """官方 CLI 0.7.5 的薄封装：复用 tools/colab/colab_bridge.py 的 --internal-cli（限启动超时、关掉 CLI 日志），输出不落日志。"""
+    """Thin wrapper around the deployment-provided Colab CLI bridge module (cluster.json colab.bridge_module, default colab_bridge)."""
     def __init__(self):
-        sys.path[:0] = [str(WS / 'tools/colab'), str(WS / 'tools/scripts')]
-        from colab_bridge import ColabBackend
-        self.b = ColabBackend(WS)
+        self.b = _deployment_module('bridge_module', 'colab_bridge').ColabBackend(WS)
 
     def sessions(self):
         return self.b.sessions()
@@ -196,7 +192,7 @@ class Backend:
                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, env=env)
 
 
-# ------------------------------------------------------------------ 底线
+# ------------------------------------------------------------------ CU floor & concurrency gate
 def _no_privacy_enabled():
     cp_all = read_json(POLICY, {}) or {}
     return bool(cp_all.get('no_privacy_rules') or (cp_all.get('colab') or {}).get('no_privacy_rules'))
@@ -208,11 +204,11 @@ def _hard_exclude_patterns():
 
 
 def gate(idx, live_balance=None, s=None, t=None):
-    """返回 (ok, 说明)。余额 − 已开会话各预留 1 h − 新会话 1 h ≥ cu_floor 才可开；同型并发不超过 l4_max / high_max。
-    临期桶距过期前 10 天红线 ≤ 14 天时自动将有效底线降至 0，防止临期 CU 被底线截留浪费。"""
+    """Return (ok, reason). Allows launch when balance - held - new_rate >= cu_floor and concurrency is under caps.
+    Lowers the effective floor to 0 when an expiring CU tranche is within 14 days of its exhaust deadline."""
     p, s, t = policy(), sessions() if s is None else s, now() if t is None else t
     if p.get('enabled') is False:
-        return False, 'compute_policy.json colab.enabled=false'
+        return False, 'policy.json colab.enabled=false'
     floor = float(p.get('cu_floor', 100))
     lead_days = float(p.get('exhaust_lead_days', 10.0))
     gpu, _, rate = SLOTS[idx]
@@ -237,19 +233,19 @@ def gate(idx, live_balance=None, s=None, t=None):
     if bal is None:
         bal = st.get('balance_cu')
     if not isinstance(bal, (int, float)):
-        return False, '读不到 Colab 余额'
+        return False, 'Colab CU balance unavailable'
     held = sum(SLOTS.get(k, ('', 0, 10))[2] for k in s)
     left = bal - held - rate
     if left < floor:
-        return False, f'余额 {bal:.1f} − 在开预留 {held:.1f} − 新会话 {rate:.2f} = {left:.1f} < 底线 {floor:.0f} CU'
+        return False, f'balance {bal:.1f} - held {held:.1f} - new {rate:.2f} = {left:.1f} < floor {floor:.0f} CU'
     l4 = sum(SLOTS.get(k, ('',))[0] == 'L4' for k in s)
     hi = sum(SLOTS.get(k, ('',))[0] in HIGH for k in s)
     if gpu == 'L4' and l4 >= int(p.get('l4_max', 2)) or gpu in HIGH and hi >= int(p.get('high_max', 1)):
-        return False, f'{gpu} 并发已满'
-    return True, f'余额 {bal:.1f}，开后剩 {left:.1f} ≥ 底线 {floor:.0f}'
+        return False, f'{gpu} concurrency limit reached'
+    return True, f'balance {bal:.1f}, remaining {left:.1f} >= floor {floor:.0f} CU'
 
 
-def claim_write(ent, line='xkernel', job='（空闲，等派作业）', est_h=12.0, hb=None):
+def claim_write(ent, line='xkernel', job='(idle, awaiting dispatch)', est_h=12.0, hb=None):
     if not ent.get('endpoint'):
         return
     p = CLAIMS / (ent['endpoint'] + '.json')
@@ -272,7 +268,7 @@ def claim_write(ent, line='xkernel', job='（空闲，等派作业）', est_h=12
         job_str = job
     write_json(p, dict(
         endpoint=ent['endpoint'], session=ent['session'], line=line, job=job_str, jobs=alive_jobs,
-        contact='调度 xkernel（colab.py）', start=ent['started'], est_h=max(est_h, float(old.get('est_h') or 0)),
+        contact='xkernel (colab.py)', start=ent['started'], est_h=max(est_h, float(old.get('est_h') or 0)),
         source='xkernel', gpu=ent['gpu'], heartbeat=merged_hb))
 
 
@@ -303,14 +299,14 @@ def acquire(idx, be=None):
         ok, why = gate(idx, u.get('balance_cu'), {k: v for k, v in s.items() if k != idx})
         if not ok:
             print('gate:', why)
-            log_op(f'Colab 槽 {idx} 不开：{why}', idx)
+            log_op(f'Colab slot {idx} blocked: {why}', idx)
             return 3
         name = f'xk-colab-{idx}-{int(now())}'
         s[idx] = dict(session=name, gpu=gpu, rate=rate, stage='allocating', started=now(), balance_before=u.get('balance_cu'))
         save_sessions(s)
     try:
         endpoint = be.new(name, gpu)
-    except Exception as e:  # noqa: BLE001 — 超时也可能实际分配成功：按名字查清单，有就停
+    except Exception as e:  # noqa: BLE001 — allocation may succeed despite timeout; stop if present in session list
         err = type(e).__name__ + ':' + str(e)[:80]
         stopped = True
         try:
@@ -325,10 +321,10 @@ def acquire(idx, be=None):
             else:
                 s[idx]['stage'] = 'stop-failed'
             save_sessions(s)
-        log_op(f'Colab 槽 {idx} 开 {gpu} 失败（{err}）；残留会话{"已停" if stopped else "停止未核实，reap 会重试"}', idx)
+        log_op(f'Colab slot {idx} failed to start {gpu} ({err}); residual session {"stopped" if stopped else "stop unverified, reap will retry"}', idx)
         print('new failed:', err)
         return 1
-    # 11-18 冒烟：new 返回时内核可能还没起来，紧接着的第一个 exec 失败。就绪探测通过才算开机，同时起单实例 _gpu_daemon.py 即使空转也有遥测。
+    # Wait until the kernel executes a readiness probe and launches _gpu_daemon.py for idle telemetry.
     probe = STATE / f'probe-{idx}.py'
     probe.write_text("import subprocess,sys\nfrom pathlib import Path\nPath('/content/xk').mkdir(parents=True,exist_ok=True)\n"
                      "subprocess.run(['nvidia-smi','-L'],check=True,capture_output=True,timeout=30)\n"
@@ -365,14 +361,14 @@ def acquire(idx, be=None):
             else:
                 s[idx].update(stage='stop-failed', endpoint=endpoint)
             save_sessions(s)
-        log_op(f'Colab 槽 {idx} {gpu} 开机后 2 分钟内核未就绪，已{"停" if ok else "尝试停（未核实，reap 重试）"}', idx)
+        log_op(f'Colab slot {idx} {gpu} kernel not ready within 2 min; {"stopped" if ok else "stop unverified, reap will retry"}', idx)
         return 1
     with locked():
         s = sessions()
         s[idx].update(stage='up', endpoint=endpoint, up_ts=now(), last_busy=now())
         save_sessions(s)
         claim_write(s[idx])
-    log_op(f'Colab 槽 {idx} 开机 {gpu}（{name}），{why}', idx)
+    log_op(f'Colab slot {idx} started {gpu} ({name}), {why}', idx)
     return 0
 
 
@@ -390,7 +386,7 @@ def release(idx, be=None, reason='idle'):
     except Exception:  # noqa: BLE001
         ok = False
     if not ok:
-        log_op(f'Colab 槽 {idx} 停 {ent["session"]} 未核实（{reason}），下一轮重试', idx)
+        log_op(f'Colab slot {idx} stop {ent["session"]} unverified ({reason}), will retry', idx)
         return 1
     t = now()
     try:
@@ -408,12 +404,12 @@ def release(idx, be=None, reason='idle'):
         s.pop(idx, None)
         save_sessions(s)
     claim_drop(ent)
-    log_op(f'Colab 槽 {idx} 已停 {ent["session"]}（{reason}），{row["hours"]:.3f} h，估算 {est:.3f} CU，余额 {ent.get("balance_before")}→{after}', idx)
+    log_op(f'Colab slot {idx} stopped {ent["session"]} ({reason}), {row["hours"]:.3f}h, est {est:.3f} CU, balance {ent.get("balance_before")}->{after}', idx)
     return 0
 
 
 def mark_active(idx, name, stage_until=None):
-    """记一次“VM 上有作业真正在执行”（reap 的闲置判据）；stage_until：远端拉取输入的宽限截止时刻。"""
+    """Record active job execution on the VM for idle tracking; stage_until extends grace during Drive pulls."""
     with locked():
         s = sessions()
         if idx in s and s[idx].get('session') == name:
@@ -424,13 +420,13 @@ def mark_active(idx, name, stage_until=None):
 
 
 def idle_s(ent, t=None):
-    """会话闲置秒数：距最近一次“作业真正在执行”（没有就从开机算）。只挂着作业、卡在上传的不算在忙。"""
+    """Return idle seconds since last active execution (or session start); stalled uploads do not count as active."""
     t = now() if t is None else t
     return t - max(ent.get('active_ts') or 0, ent.get('started') or 0, min(ent.get('stage_until') or 0, t))
 
 
 def reap(be=None):
-    """hub/agent 挂掉时的安全网：不在登记表的 xk-colab-* 会话、或 15 分钟无驱动且没动静的登记会话，一律停。"""
+    """Safety net when hub/agent stops: terminate untracked xk-colab-* sessions and idle or driverless sessions."""
     be = be or Backend()
     live = be.sessions()
     s, t, out = sessions(), now(), []
@@ -442,17 +438,17 @@ def reap(be=None):
         alive = drivers_alive(ent)
         stale = t - max(ent.get('last_busy') or 0, ent.get('started') or 0) > 900
         if ent.get('stage') == 'stop-failed' or (stale and not alive):
-            out.append((ent['session'], release(idx, be, reason='reap: 无驱动且 15 分钟无活动') == 0))
+            out.append((ent['session'], release(idx, be, reason='reap: no driver and idle >15 min') == 0))
         elif ent.get('stage') == 'up' and idle_s(ent, t) > IDLE_RELEASE_S:
-            # 11-19 事故：作业卡在上传，VM 开了 1 小时没跑任何东西。挂着作业也照样释放：先停驱动（退出码 76 记同族 Colab 失败）再停会话
+            # Release VMs stuck in upload or idle beyond IDLE_RELEASE_S: stop drivers first (RC_STAGE), then stop session.
             for pid in alive.values():
                 try:
                     os.kill(pid, signal.SIGTERM)
                 except (ProcessLookupError, PermissionError):
                     pass
-            out.append((ent['session'], release(idx, be, reason=f'reap: {idle_s(ent, t) / 60:.0f} 分钟没有作业真正在执行（挂着 {len(alive)} 个驱动）') == 0))
+            out.append((ent['session'], release(idx, be, reason=f'reap: no active job for {idle_s(ent, t) / 60:.0f} min ({len(alive)} driver(s) attached)') == 0))
     if out:
-        log_op('Colab 安全网 reap：' + '；'.join(f'{n} {"已停" if ok else "停止失败"}' for n, ok in out))
+        log_op('Colab reap: ' + '; '.join(f'{n} {"stopped" if ok else "stop-failed"}' for n, ok in out))
     print(json.dumps(dict(stopped=out), ensure_ascii=False))
     return 0
 
@@ -463,7 +459,7 @@ def rclone(args, timeout=600):
     p = subprocess.run([RCLONE] + args + ['--retries', '2', '--low-level-retries', '3', '--timeout', '60s'],
                        capture_output=True, text=True, timeout=timeout, env=env)
     if p.returncode:
-        raise RuntimeError(f'rclone {args[0]} failed')      # 不打印 rclone 输出（可能含路径以外的敏感信息）
+        raise RuntimeError(f'rclone {args[0]} failed')      # Suppress rclone output to avoid leaking sensitive details
     return p.stdout
 
 
@@ -477,8 +473,8 @@ def catalog():
 
 
 def prewarm_files(files, budget=None, log=print):
-    """[(相对路径, 本地路径)] → Drive 条目 [{id, path, sha256, bytes}]；已在 Drive 的按 sha256 去重跳过。
-    budget：本次最多现场上传的字节数，超出抛 ValueError（不在开着会话时长时间上传）。"""
+    """Upload [(rel_path, local_path)] -> Drive entries [{id, path, sha256, bytes}], deduplicating by sha256.
+    Raises ValueError if upload size exceeds budget (avoid burning session CU on large uploads)."""
     cat, items, todo = catalog(), [], []
     for rel, p in files:
         sha, size = sha256(p), p.stat().st_size
@@ -487,7 +483,7 @@ def prewarm_files(files, budget=None, log=print):
             try:
                 got = [x for x in drive_ls(f'{CACHE}/{sha[:2]}', recursive=False) if x.get('Name') == sha]
             except RuntimeError:
-                got = []                 # 目录还不存在
+                got = []                 # Directory does not exist yet
             if got and (got[0].get('Hashes') or {}).get('sha256') == sha:
                 ent = cat[sha] = dict(id=got[0]['ID'], bytes=got[0]['Size'])
         if ent:
@@ -496,25 +492,24 @@ def prewarm_files(files, budget=None, log=print):
             todo.append((rel, p, sha, size))
     need = sum(x[3] for x in todo)
     if budget is not None and need > budget:
-        raise ValueError(f'{need / 2**20:.0f} MiB 输入还没预热到 Drive（> {budget / 2**20:.0f} MiB）；先在 hub-host 运行 '
-                         f'python3 tools/xkernel/colab.py prewarm <作业脚本>，或改用 # drive_inputs=')
+        raise ValueError(f'{need / 2**20:.0f} MiB of inputs not prewarmed to Drive (> {budget / 2**20:.0f} MiB); run '
+                         f'`python -m x_sched.kernel.colab prewarm <script>` first, or use # drive_inputs=')
     for rel, p, sha, size in todo:
         t0 = now()
         rclone(['copyto', str(p), f'gdrive-own:{CACHE}/{sha[:2]}/{sha}'], timeout=max(600, size // (256 * 1024)))
         got = [x for x in drive_ls(f'{CACHE}/{sha[:2]}', recursive=False) if x.get('Name') == sha]
         if not got or (got[0].get('Hashes') or {}).get('sha256') != sha:
-            raise RuntimeError(f'Drive 上 {rel} 的 sha256 与本地不符')
+            raise RuntimeError(f'Drive sha256 mismatch for {rel}')
         cat[sha] = dict(id=got[0]['ID'], bytes=size, first=rel, ts=now())
         write_json(STATE / 'drive-catalog.json', cat)
         items.append(dict(id=got[0]['ID'], path=rel, sha256=sha, bytes=size))
-        log(f'[colab] 预热 {rel} {size / 2**20:.1f} MiB → Drive，{now() - t0:.0f} s')
+        log(f'[colab] prewarmed {rel} {size / 2**20:.1f} MiB -> Drive in {now() - t0:.0f}s')
     write_json(STATE / 'drive-catalog.json', cat)
     return items
 
 
 def drive_inputs(text):
-    """脚本头 # drive_inputs=phd-data/<线>/<目录或文件>:<目标相对路径>[,...] → Drive 条目（以 Drive 记录的 sha256 为准）。
-    另加 hub 下发的 XK_DRIVE_INPUTS（--needs 标签在 pool:drive 的登记副本 → data/<标签>，2026-11-18）。"""
+    """Parse `# drive_inputs=phd-data/<line>/<path>:<dest_rel>[,...]` and hub-supplied XK_DRIVE_INPUTS into Drive entries."""
     labels = [x for x in (os.environ.get('XK_DRIVE_INPUTS') or '').split(',') if x.strip()]
     specs = list(labels)
     for m in re.finditer(r'^\s*#\s*drive_inputs=(\S+)', text, re.M):
@@ -525,22 +520,22 @@ def drive_inputs(text):
             src, _, dst = spec.partition(':')
             src, dst = src.strip().strip('/'), dst.strip().rstrip('/')
             if not src.startswith('phd-data/') or not safe_rel(src.replace('phd-data/', '', 1)) or not safe_rel(dst):
-                raise ValueError(f'drive_inputs 路径不合规：{spec}')
+                raise ValueError(f'invalid drive_inputs path: {spec}')
             stat = json.loads(rclone(['lsjson', '--stat', '--hash', 'gdrive-own:' + src], timeout=120) or '{}')
             rows = drive_ls(src) if stat.get('IsDir') else [dict(stat, Path='')]
             for r in rows:
                 sha = (r.get('Hashes') or {}).get('sha256')
                 rel = dst + ('/' + r['Path'] if r['Path'] else '')
                 if not sha or not safe_rel(rel):
-                    raise ValueError(f'Drive 文件没有 sha256 或路径不合规：{src}/{r["Path"]}')
+                    raise ValueError(f'Drive file missing sha256 or unsafe path: {src}/{r["Path"]}')
                 items.append(dict(id=r['ID'], path=rel, sha256=sha, bytes=r['Size'],
-                                  # 标签副本是 drive_queue/drive-mirror 打的包：VM 上核完 sha 后解包到 $XP_DATA/<标签>
+                                  # Labeled dataset archives are unpacked into $XP_DATA/<label> on the VM after sha256 check
                                   unpack=spec in labels and rel.endswith(('.tar', '.tar.zst'))))
     return items
 
 
 def access_token():
-    """短期 access token（不含 refresh token）。剩余 < 25 分钟先在本机续发。不打印。"""
+    """Return a short-lived Drive access token (no refresh token), renewing locally if <25 min remains. Never log."""
     import configparser
     from datetime import datetime
     def read():
@@ -553,20 +548,21 @@ def access_token():
     except (KeyError, OSError, ValueError):
         tok, exp = None, 0
     if exp - now() < 1500:
-        subprocess.run([sys.executable, '-c', 'import sys;sys.path.insert(0,"tools/colab");import source_drive;'
-                        'source_drive.renew([],local=True,log=False)'], cwd=str(WS), capture_output=True, timeout=120)
+        mod = str(_COLAB_CFG.get('token_renew_module') or 'source_drive')
+        if _MODULE_NAME.fullmatch(mod):
+            subprocess.run([sys.executable, '-c', f'import {mod}; {mod}.renew([], local=True, log=False)'],
+                           cwd=str(WS), capture_output=True, timeout=120)
         tok, exp = read()
     if exp - now() < 600:
-        raise RuntimeError('Drive 访问令牌续发失败')
+        raise RuntimeError('Drive access token renewal failed')
     return tok
 
 
 def prewarm_cmd(script):
-    """预热一个作业脚本的大输入（在会话开机前跑，避免开着 Colab 等上传）。"""
-    sys.path.insert(0, str(HERE))
-    import schema
+    """Prewarm large inputs for a job script to Drive before acquiring a Colab session."""
+    from . import schema
     text = Path(script).read_text()
-    work = os.environ.get('XP_WORK') or os.path.expanduser(_cluster_mod.hub_work_default() if _cluster_mod else '~/workspace')
+    work = os.environ.get('XP_WORK') or os.path.expanduser(_cluster_mod.hub_work_default())
     files = [(r, p) for r, p in collect_inputs(work, schema.header(text)['needs_files']) if p.stat().st_size >= BIG]
     items = prewarm_files(files)
     di = drive_inputs(text)
@@ -575,7 +571,7 @@ def prewarm_cmd(script):
     return 0
 
 
-# ------------------------------------------------------------------ 作业驱动
+# ------------------------------------------------------------------ Job driver
 RUNNER = r'''
 import hashlib,json,os,signal,subprocess,sys,tarfile,time
 from pathlib import Path
@@ -632,7 +628,7 @@ if dr:
  t1=time.time();done=[0]
  C=Path('/content/xk/_cache');C.mkdir(parents=True,exist_ok=True)
  def get(it):
-  # 同一台 VM 上叠的作业共用一份：按 sha256 存 _cache，作业目录里放软链接（第二个作业起 0 秒复用、不多占盘）
+  # Cache files by sha256 in _cache so stacked jobs on the same VM reuse them without extra disk
   q=w/it['path'];q.parent.mkdir(parents=True,exist_ok=True);c=C/it['sha256'];err=None
   if not c.exists():
    for k in range(4):
@@ -647,7 +643,7 @@ if dr:
      err=e;time.sleep(5*(k+1))
    if err:raise err
   if q.is_symlink() or q.exists():q.unlink()
-  try:os.link(c,q)              # 硬链接：只存一份，作业看来是普通文件（软链接会被作业的“输入不得指向外部”检查拒掉）
+  try:os.link(c,q)              # Hardlink avoids duplicate storage while appearing as a regular file inside the job workspace
   except OSError:shutil.copy2(c,q)
  try:
   st(state='staging',files=len(dr),bytes=sum(x['bytes'] for x in dr))
@@ -656,7 +652,7 @@ if dr:
    if not it.get('unpack'):continue
    q=w/it['path'];dst=q.parent;u=C/'u'/it['sha256'];st(state='unpacking',file=it['path'])
    (C/'u').mkdir(exist_ok=True);lk=Path(str(u)+'.lock')
-   while not (u/'.xk-done').exists():          # 一台 VM 只解一次：拿到锁的解包，其他作业等它
+   while not (u/'.xk-done').exists():          # Unpack once per VM: first job acquires the lock dir, others wait
     try:
      lk.mkdir()
     except FileExistsError:
@@ -673,7 +669,7 @@ if dr:
     finally:
      lk.rmdir()
    q.unlink()
-   subprocess.run(['cp','-al',str(u)+'/.',str(dst)+'/'],check=True)   # 硬链接整棵树
+   subprocess.run(['cp','-al',str(u)+'/.',str(dst)+'/'],check=True)   # Hardlink the unpacked tree into dst
    (dst/'.xk-done').unlink(missing_ok=True)
   (d/'staged.json').write_text(json.dumps(dict(files=len(dr),bytes=done[0],seconds=round(time.time()-t1,1))))
  except Exception as e:
@@ -683,7 +679,7 @@ exec(__COLLECT__)
 _up=None
 ev=m.get('envspec')
 if ev:
- # 11-20 # env=<tag>：按 tools/envs/<tag> 的锁建/恢复到 /content/envs/<tag>（会话内复用 .env_ok；Drive 缓存 phd-data/xk-envs/<tag>/）
+ # Restore or build # env=<tag> into /content/envs/<tag> (reusing .env_ok or Drive cache)
  st(state='env',tag=ev['tag'])
  try:
   py,einfo=xk_env(ev,tok,d)
@@ -695,7 +691,7 @@ if ev:
 tk.unlink(missing_ok=True)
 pre_dirs=xk_dirs(w)
 t0=time.time()
-env['MPLBACKEND']='Agg'   # 11-20 冒烟：Colab 内核自带 MPLBACKEND=module://matplotlib_inline...，setdefault 不覆盖，作业里 import matplotlib 即报错
+env['MPLBACKEND']='Agg'   # Override Colab's inline matplotlib backend so headless scripts do not fail on import
 p=subprocess.Popen(['bash','job.sh'],cwd=w,env=env,stdin=subprocess.DEVNULL,stdout=open(d/'job.log','ab'),stderr=subprocess.STDOUT,start_new_session=True)
 (d/'job.pid').write_text(str(p.pid))
 while p.poll() is None:
@@ -708,7 +704,7 @@ while p.poll() is None:
  Path('/content/.keepalive').touch();time.sleep(10)
 rc=p.returncode;res=None;t_end=time.time()
 try:
- if m['outputs']:            # 声明了 # outputs=：支持 glob 通配符，部分缺失不丢弃已产出文件
+ if m['outputs']:            # Declared # outputs=: support glob patterns without discarding partial outputs
   matched=[];miss=[]
   for o in m['outputs']:
    if any(ch in o for ch in '*?['):
@@ -730,7 +726,7 @@ try:
     for r in files:t.add(w/r,arcname=r,recursive=False)
   else:
    raise FileNotFoundError('missing outputs: '+','.join(miss[:5]))
- else:                       # 11-20：没声明 → 自动收集作业目录里 t0 之后新建/改过的文件（不含 data/、上传的输入、缓存、*.tmp）
+ else:                       # Undeclared outputs: auto-collect files created or modified after t0
   files,roots=xk_collect(w,t0,{f['path'] for f in m['files']},m['result_max'],pre_dirs)
   with tarfile.open(d/'result.tar','w') as t:
    for r in files:t.add(w/r,arcname=r,recursive=False)
@@ -739,10 +735,10 @@ try:
 except Exception as e:
  res=dict(error=type(e).__name__+': '+str(e)[:300])
 if _up is not None:
- st(state='env-upload',rc=rc,t0=t0,end=t_end);_up.join(900)     # 首次建好的环境传 Drive 缓存（最多再等 15 分钟）
+ st(state='env-upload',rc=rc,t0=t0,end=t_end);_up.join(900)     # Wait up to 15 min for newly built env cache upload to Drive
 st(state='done',rc=rc,t0=t0,end=t_end,result=res)
 '''
-# 11-20：VM 侧函数（以源码嵌进 SUP，测试里直接 exec 验证）
+# VM-side helpers embedded into SUP (also exec'd directly in unit tests)
 COLLECT = r"""
 def xk_dirs(w):
  import os
@@ -790,7 +786,7 @@ def xk_env(ev,tok,d):
  spec=Path('/content/xk/_envspec');spec.mkdir(parents=True,exist_ok=True)
  shutil.copytree(d/'work'/'_xkenv',spec,dirs_exist_ok=True)
  ix=spec/tag/'index.txt'
- if ix.exists():            # Colab 在 Google 内网：先试 PyPI 官方源（同一份锁，只换下载源顺序，不换版本）
+ if ix.exists():            # Prefer official PyPI first inside Google's network (same lockfile versions)
   lines=ix.read_text().splitlines();ix.write_text('\n'.join(['index-url https://pypi.org/simple']+[x for x in lines if x.strip()!='index-url https://pypi.org/simple'])+'\n')
  c=ev.get('cache')
  if not ok() and c and tok:
@@ -814,13 +810,13 @@ def xk_env(ev,tok,d):
   finally:
    lk.rmdir()
  mk=Path('/content/xk/.uv_ok')
- if not mk.exists():        # build_env.sh 用到 uv python install --no-bin（uv ≥ 0.8）；Colab 自带的 uv 可能更旧
+ if not mk.exists():        # build_env.sh requires uv >= 0.8 for 'uv python install --no-bin'
   subprocess.run([sys.executable,'-m','pip','install','-q','-U','uv>=0.8'],check=False,capture_output=True)
   if shutil.which('uv'):mk.write_text('ok')
  ve=dict(os.environ,XP_MACHINE='colab',MPLBACKEND='Agg',ENV_MIN_FREE_GB='10',ENV_PROBE_GPU='0',CUDA_VISIBLE_DEVICES='0')
  ve.pop('XP_PY',None)
  if shutil.which('uv'):ve['UV']=shutil.which('uv')
- if info['how']=='drive-cache':ve['ENV_FORCE_PROBE']='1'      # 恢复来的环境在本卡上重跑核对与探针
+ if info['how']=='drive-cache':ve['ENV_FORCE_PROBE']='1'      # Re-run verification probe on this GPU after cache restore
  fresh=not ok()
  with open(d/'env.log','ab') as lg:
   r=subprocess.run(['bash',str(spec/'build_env.sh'),tag,str(root)],env=ve,stdout=subprocess.PIPE,stderr=lg,text=True,timeout=5400)
@@ -891,7 +887,7 @@ def safe_rel(p):
 
 
 def collect_inputs(work, needs):
-    """needs_files（相对工作区）→ [(相对路径, 绝对路径)]。fail-closed：越界、敏感路径、缺失一律拒绝。"""
+    """Resolve needs_files (workspace-relative) -> [(rel_path, abs_path)]. Fail-closed on missing or denied paths."""
     files = []
     for n in needs:
         if not safe_rel(n):
@@ -938,7 +934,7 @@ class EnvSpecError(Exception):
 
 
 def code_snapshot(sha, dst):
-    """hub 存的代码快照 <sha>.tgz（~/.xkernel/code 或 colab agent 的缓存）→ 解到 dst，返回 [(相对路径, 本地路径)]；找不到/校验不过返回 None。"""
+    """Extract a hub code snapshot <sha>.tgz into dst and return [(rel_path, local_path)], or None if absent/invalid."""
     for c in (Path(os.path.expanduser('~/.xkernel/code')) / f'{sha}.tgz', WS / '_xk_colab' / 'code' / f'{sha}.tgz'):
         if not c.is_file() or sha256(c) != sha:
             continue
@@ -953,12 +949,12 @@ def code_snapshot(sha, dst):
 
 
 def env_spec(tag):
-    """# env=<tag> → (manifest 段, 随包文件)。规格取本仓库 tools/envs/<tag>/（lock.txt、python_version、index.txt、probe.py）+ build_env.sh；
-    Drive 缓存 phd-data/xk-envs/<tag>/<tag>-<lock 前 16 位>.tar.zst 有就给 VM 恢复，没有就给目录 ID 让 VM 建好后上传。"""
+    """Build manifest entry and bundle files for # env=<tag> from tools/envs/<tag>/ + build_env.sh,
+    attaching existing Drive cache metadata or target upload folder ID when available."""
     sd = WS / 'tools' / 'envs'
     if not re.fullmatch(r'[\w.+-]+', tag) or not all((sd / tag / f).is_file() for f in ('lock.txt', 'python_version', 'probe.py')) \
             or not (sd / 'build_env.sh').is_file():
-        raise EnvSpecError(f'tools/envs/{tag}/ 规格不全（要 lock.txt、python_version、probe.py 与 build_env.sh）')
+        raise EnvSpecError(f'incomplete env spec in tools/envs/{tag}/ (requires lock.txt, python_version, probe.py, and build_env.sh)')
     files = [('_xkenv/build_env.sh', sd / 'build_env.sh')] + [(f'_xkenv/{tag}/{p.name}', p) for p in sorted((sd / tag).iterdir()) if p.is_file()]
     lsha = sha256(sd / tag / 'lock.txt')
     name = f'{tag}-{lsha[:16]}.tar.zst'
@@ -984,13 +980,12 @@ def env_spec(tag):
     return spec, files
 
 
-COMMON_HELPERS = ('tools/scripts/xpool_torch.py', 'tools/scripts/job_progress.py')
+COMMON_HELPERS = tuple(_COLAB_CFG.get('helpers') or ())   # cluster.json colab.helpers: shared helper scripts shipped with every bundle
 
 
 def run(script, be=None, poll_s=15):
-    """agent 以 bash 包装调用；返回值即作业退出码。stdout 进 agent 的作业日志。"""
-    sys.path.insert(0, str(HERE))
-    import schema
+    """Invoked by the agent as an exec wrapper; returns the job exit code while streaming stdout to the job log."""
+    from . import schema
     idx = os.environ.get('CUDA_VISIBLE_DEVICES', '')
     attempt = re.sub(r'[^A-Za-z0-9_.~-]', '_', os.environ.get('XK_ATTEMPT') or os.environ.get('XP_ATTEMPT_ID') or str(int(now())))
     task = os.environ.get('XK_TASK', attempt)
@@ -998,11 +993,11 @@ def run(script, be=None, poll_s=15):
     text = Path(script).read_text()
     h = schema.header(text)
     needs = json.loads(os.environ.get('XK_NEEDS_FILES') or 'null') or h['needs_files']
-    # 本地节点工作区里都有的公共小工具（可续跑检查点、进度上报），Colab VM 是空盘：一律随包带上并进 PYTHONPATH（2026-11-18）
+    # Ship configured common workspace helper scripts into the empty Colab VM.
     needs = list(needs) + [x for x in COMMON_HELPERS if x not in needs and (Path(work) / x).is_file()]
-    outputs = h['outputs']                 # 11-20：可以不写（VM 自动收集 t0 之后新建/改过的文件）；写了就只取这些
+    outputs = h['outputs']                 # Optional; if omitted, VM auto-collects files modified after t0
     if not all(safe_rel(o) for o in outputs):
-        print('[colab] 拒绝：# outputs= 路径不合规（须相对工作区）'); return 2
+        print('[colab] rejected: invalid # outputs= path (must be workspace-relative)'); return 2
     m_code = re.search(r'^\s*#\s*xk_code=(\S+)', text, re.M)
     m_sha = re.search(r'^\s*#\s*xk_code_sha=([0-9a-f]{64})\s*$', text, re.M)
     code_roots = [c.strip('/') for c in (m_code[1].split(',') if m_code else []) if c.strip('/')]
@@ -1010,12 +1005,12 @@ def run(script, be=None, poll_s=15):
     with locked():
         ent = sessions().get(idx)
     if not ent or ent.get('stage') != 'up':
-        print(f'[colab] 槽 {idx} 没有在开的会话'); return 75
+        print(f'[colab] slot {idx} has no active session'); return 75
     be = be or Backend()
     name, d = ent['session'], f'{REMOTE}/{attempt}'
     be_raw = be
 
-    class _Locked:                     # 仅内核执行串行（upload/download 走 HTTP Contents API，不堵内核与状态轮询）
+    class _Locked:                     # Serialize kernel execute calls only; HTTP upload/download stays concurrent
         def __getattr__(self, k):
             f = getattr(be_raw, k)
             if k != 'execute':
@@ -1037,7 +1032,7 @@ def run(script, be=None, poll_s=15):
         try:
             tb = now()
             snap = code_snapshot(m_sha[1], tmp / 'code') if (m_sha and code_roots) else None
-            if snap is not None:           # 11-20：代码部分用 hub 的代码快照（已滤掉权重/结果），其余输入从 hub-host XP_WORK 取
+            if snap is not None:           # Use hub code snapshot (already filtered) plus remaining inputs from XP_WORK
                 rest = [n for n in needs if n.strip('/') not in code_roots]
                 files = collect_inputs(work, rest)
                 have = {r for r, _ in files}
@@ -1050,8 +1045,8 @@ def run(script, be=None, poll_s=15):
             cap_mib = float(policy().get('max_upload_mib', MAX_UPLOAD_MIB))
             up_mib = sum(p.stat().st_size for _, p in small) / 2**20
             if up_mib > cap_mib:
-                print(f'[colab] 代码包 {up_mib:.0f} MiB > 上限 {cap_mib:.0f} MiB（多半把结果目录当代码带上了；收窄 # code= / # needs_files=，'
-                      f'大文件登记成 needs 标签放 Drive），退出码 {RC_STAGE}'); return RC_STAGE
+                print(f'[colab] code bundle {up_mib:.0f} MiB > limit {cap_mib:.0f} MiB (narrow # code= / # needs_files= '
+                      f'and stage large files via Drive needs labels), rc={RC_STAGE}'); return RC_STAGE
             tar, man = build_bundle(work, script, needs, outputs, env, tmp, int(float(policy().get('max_stage_gib', 5)) * 2**30),
                                     files=small + envfiles)
             man['envspec'] = envspec
@@ -1059,16 +1054,16 @@ def run(script, be=None, poll_s=15):
             drive = prewarm_files(big, budget=PREWARM_IN_SESSION_MAX) + drive_inputs(text)
             cap = float(policy().get('max_drive_gib', 100)) * 2**30
             if sum(x['bytes'] for x in drive) > cap:
-                raise ValueError(f'Drive 输入超过 {cap / 2**30:.0f} GiB 上限')
+                raise ValueError(f'Drive inputs exceed {cap / 2**30:.0f} GiB limit')
             man['drive'] = drive
-            from agent import TORCH_STARTUP      # 与本地节点同一份显存/线程硬限额钩子（叠放时各作业锁在自己的 XP_GPU_FRACTION 内）
+            from .agent import TORCH_STARTUP      # Same GPU memory/thread cap startup hook used on local nodes
             man['sitecustomize'] = TORCH_STARTUP
         except EnvSpecError as e:
-            print(f'[colab] 环境规格不可用（退出码 {RC_ENV}）：', e); return RC_ENV
-        except RuntimeError as e:          # Drive/rclone 不可用：准备失败（hub 记同族退避）
-            print(f'[colab] Drive 不可用，准备失败（退出码 {RC_STAGE}）：', e); return RC_STAGE
+            print(f'[colab] env spec unavailable (rc={RC_ENV}):', e); return RC_ENV
+        except RuntimeError as e:          # Drive/rclone failure -> staging error (triggers per-family backoff)
+            print(f'[colab] Drive unavailable, staging failed (rc={RC_STAGE}):', e); return RC_STAGE
         except (ValueError, OSError) as e:
-            print('[colab] 输入不合规，拒绝上 Colab：', e); return 2
+            print('[colab] invalid inputs, rejecting Colab run:', e); return 2
         with locked():
             s = sessions()
             if idx in s:
@@ -1087,15 +1082,14 @@ def run(script, be=None, poll_s=15):
                     break
                 except Exception as e:  # noqa: BLE001
                     if k == 2:
-                        # 11-19：VM 已死（WSL 死锁期间 A100 会话被拖死，之后 3 个作业在第一条命令就失败、被扣重试并排除 Colab）。
-                        # 判定会话不可用：登记为 dead 让下一轮释放/重开，退出码 75 → agent 报 lost，不算作业失败。
+                        # Remote VM is dead: mark slot for cleanup and exit 75 so agent reports lost instead of job failure.
                         with locked():
                             s = sessions()
                             if idx in s and s[idx].get('session') == name:
                                 s[idx]['stage'] = 'stop-failed'
                                 save_sessions(s)
-                        log_op(f'Colab 槽 {idx} 会话 {name} 首条命令连续失败（{type(e).__name__}: {e}），判定 VM 不可用，标记待回收；作业 {task} 按 lost 退回队列', idx)
-                        print('[colab] 远端会话不可用，作业退回队列：', e)
+                        log_op(f'Colab slot {idx} session {name} failed initial exec ({type(e).__name__}: {e}); marking for reap and returning {task} as lost', idx)
+                        print('[colab] remote session unavailable, requeuing job:', e)
                         return 75
                     time.sleep(15)
             try:
@@ -1105,18 +1099,18 @@ def run(script, be=None, poll_s=15):
                     tf = tmp / 'drive.token'
                     tf.touch(mode=0o600)
                     tf.write_text(access_token())
-                    be.upload(name, tf, d + '/drive.token')       # 只含 ≤1 h 的 access token；VM 拉完即删
+                    be.upload(name, tf, d + '/drive.token')       # Short-lived access token; deleted on VM after staging
                     tf.unlink()
-                    print(f'[colab] Drive 输入 {len(man["drive"])} 个文件 {sum(x["bytes"] for x in man["drive"]) / 2**30:.2f} GiB，VM 侧直接拉取并核 sha256')
+                    print(f'[colab] staging {len(man["drive"])} Drive file(s) ({sum(x["bytes"] for x in man["drive"]) / 2**30:.2f} GiB) on VM with sha256 verification')
                 with open(tar, 'rb') as f:
                     for i in range(man['parts']):
                         if stop['v']:
-                            raise RuntimeError('上传中收到停止信号（闲置回收或取消）')
+                            raise RuntimeError('stop signal received during upload (idle reap or cancel)')
                         part = tmp / 'part'
                         part.write_bytes(f.read(PART))
                         bps = float(policy().get('upload_mbps') or 0) * 2**20 or UP_BPS
                         with open(STATE / 'uplink.lock', 'a') as lk:
-                            fcntl.flock(lk, fcntl.LOCK_EX)      # 各槽上传串行：同一时刻只有一路占 hub-host 上行
+                            fcntl.flock(lk, fcntl.LOCK_EX)      # Serialize uploads across slots to avoid saturating hub uplink
                             for k in range(3):
                                 t1 = time.time()
                                 try:
@@ -1127,19 +1121,19 @@ def run(script, be=None, poll_s=15):
                                     if k == 2 or stop['v']:
                                         raise
                                     time.sleep(10)
-                print(f'[colab] {name} 上传 {len(man["files"])} 个文件 {tar.stat().st_size / 2**20:.1f} MiB，{now() - t0:.0f} s')
+                print(f'[colab] {name} uploaded {len(man["files"])} file(s) ({tar.stat().st_size / 2**20:.1f} MiB) in {now() - t0:.0f}s')
                 D = repr(d)
                 sup = SUP.replace('__D__', D).replace('__ENVFN__', repr(ENVFN)).replace('__COLLECT__', repr(COLLECT))
                 (tmp / 'runner.py').write_text(RUNNER.replace('__D__', D).replace('__SUP__', repr(sup)))
                 be.execute(name, tmp / 'runner.py', timeout=600)
-            except Exception as e:  # noqa: BLE001 — 11-19：上传/启动失败不再抛出 traceback 退出 1（曾按普通失败无限重派，VM 一直开着）
-                print(f'[colab] 上传/启动远端作业失败（{type(e).__name__}: {str(e)[:200]}），已传 {now() - t0:.0f} s，退出码 {RC_STAGE}')
+            except Exception as e:  # noqa: BLE001 — report upload/start error as RC_STAGE rather than generic exit 1
+                print(f'[colab] upload/start failed ({type(e).__name__}: {str(e)[:200]}) after {now() - t0:.0f}s, rc={RC_STAGE}')
                 return RC_STAGE
             runner_ts = now()
             t_upload = runner_ts - t0
             grace = max(STAGE_GRACE_S, sum(x['bytes'] for x in man['drive']) / STAGE_BPS) + (2400 if envspec else 0)
             mark_active(idx, name, stage_until=runner_ts + grace)
-            # SUP 后台线程每 8 秒在 VM 本地 touch /content/.keepalive 并采样 GPU，无需再从驱动端发 exec 保活抢占内核
+            # SUP's background thread touches /content/.keepalive and samples GPU every 8s locally.
             st, last = {}, now()
             while True:
                 if stop['v']:
@@ -1147,13 +1141,13 @@ def run(script, be=None, poll_s=15):
                     try:
                         be.execute(name, tmp / 'kill.py', timeout=60)
                     finally:
-                        print('[colab] 收到停止信号，已结束远端作业')
+                        print('[colab] stop signal received; terminated remote job')
                     return 143
                 time.sleep(poll_s)
                 if be.download(name, d + '/status.json', tmp / 'status.json', optional=True):
                     st = read_json(tmp / 'status.json', {}) or {}
                     last = now()
-                    # 11-19：只有远端作业进程在跑 / GPU 有负载 / Drive 拉取解包（≤20 分钟）才算“在忙”，reap 按它判闲置
+                    # Only active job execution, GPU load, or bounded staging counts as busy for idle reaping.
                     if (st.get('state') == 'running' or (st.get('util_pct') or 0) > 1
                             or (st.get('state') in ('staging', 'unpacking', 'env', 'env-upload') and now() - runner_ts < grace)):
                         mark_active(idx, name)
@@ -1171,15 +1165,15 @@ def run(script, be=None, poll_s=15):
                 if st.get('state') == 'done':
                     break
                 if now() - last > 600:
-                    print('[colab] 10 分钟拿不到远端状态，按失败退出'); return 75
+                    print('[colab] no remote status for 10 min; exiting as lost'); return 75
                 if now() - t0 > est_h * 2 * 3600 + 1800:
                     stop['v'] = True
-                    print('[colab] 超过 2× 预计时长')
+                    print('[colab] exceeded 2x estimated runtime')
             if man['drive'] and be.download(name, d + '/staged.json', tmp / 'staged.json', optional=True):
                 sj = read_json(tmp / 'staged.json', {}) or {}
-                print(f'[colab] VM 从 Drive 拉取 {sj.get("files")} 个文件 {(sj.get("bytes") or 0) / 2**30:.2f} GiB，{sj.get("seconds")} s，sha256 全部核对')
+                print(f'[colab] VM staged {sj.get("files")} Drive file(s) ({(sj.get("bytes") or 0) / 2**30:.2f} GiB) in {sj.get("seconds")}s, sha256 verified')
             if be.download(name, d + '/job.log', tmp / 'job.log', optional=True):
-                print('[colab] —— 远端日志末尾 ——')
+                print('[colab] --- remote job log tail ---')
                 print(''.join((tmp / 'job.log').read_text(errors='replace').splitlines(True)[-200:]))
             res, rc = st.get('result') or {}, st.get('rc', 1)
             tim = dict(task=task, attempt=attempt, session=name, gpu=SLOTS.get(idx, ('?',))[0], bundle_s=round(t_bundle, 1),
@@ -1190,32 +1184,32 @@ def run(script, be=None, poll_s=15):
             if envspec and be.download(name, d + '/env.json', tmp / 'env.json', optional=True):
                 ej = read_json(tmp / 'env.json', {}) or {}
                 tim.update(env_how=ej.get('how'), env_s=ej.get('seconds'), env_probe=(ej.get('probe') or '')[:300])
-                print(f"[colab] 环境 {envspec['tag']}：{ej.get('how')}，{ej.get('seconds')} s；{(ej.get('probe') or '')[:200]}")
+                print(f"[colab] env {envspec['tag']}: {ej.get('how')}, {ej.get('seconds')}s; {(ej.get('probe') or '')[:200]}")
             if envspec and be.download(name, d + '/env_upload.json', tmp / 'env_upload.json', optional=True):
                 tim['env_upload'] = read_json(tmp / 'env_upload.json', {})
             if st.get('t0') and st.get('end'):
                 tim['run_s'] = round(st['end'] - st['t0'], 1)
             if str(res.get('error') or '').startswith('drive staging'):
-                print(f'[colab] VM 从 Drive 拉取输入失败：{res["error"]}，退出码 {RC_STAGE}')
+                print(f'[colab] VM Drive staging failed: {res["error"]}, rc={RC_STAGE}')
                 return RC_STAGE
             if str(res.get('error') or '').startswith('env:'):
                 if be.download(name, d + '/env.log', tmp / 'env.log', optional=True):
-                    print('[colab] —— 环境构建日志末尾 ——')
+                    print('[colab] --- env build log tail ---')
                     print(''.join((tmp / 'env.log').read_text(errors='replace').splitlines(True)[-60:]))
-                print(f'[colab] VM 上建/恢复环境 {tag} 失败（不替换版本、不回落 python3）：{res["error"][:300]}，退出码 {RC_ENV}')
+                print(f'[colab] VM env {tag} build/restore failed (no fallback to system python3): {res["error"][:300]}, rc={RC_ENV}')
                 return RC_ENV
             if res.get('sha256'):
                 tr = now()
                 ok = be.download(name, d + '/result.tar', tmp / 'result.tar')
                 if not ok or sha256(tmp / 'result.tar') != res['sha256']:
-                    print('[colab] 产物取回失败或 sha256 不符'); return rc or 1
+                    print('[colab] failed to fetch outputs or sha256 mismatch'); return rc or 1
                 inputs = {f['path'] for f in man['files']}
                 with tarfile.open(tmp / 'result.tar') as t:
                     if outputs:
                         members = [m for m in t.getmembers() if safe_rel(m.name) and (m.isfile() or m.isdir())
                                    and any(m.name == o or m.name.startswith(o.rstrip('/') + '/')
-                                           or (any(ch in o for ch in '*?[') and fnmatch.fnmatchcase(m.name, o)) for o in outputs)]   # 11-20：VM 侧按 glob 打包，取回侧也要按 glob 认
-                    else:                  # 自动收集：不许覆盖上传的输入、不落 data/ 与环境规格
+                                           or (any(ch in o for ch in '*?[') and fnmatch.fnmatchcase(m.name, o)) for o in outputs)]   # Match glob patterns on extraction to mirror VM-side packing
+                    else:                  # Auto-collected outputs: never overwrite uploaded inputs, data/, or _xkenv/
                         members = [m for m in t.getmembers() if safe_rel(m.name) and m.isfile() and m.name not in inputs
                                    and not m.name.startswith(('data/', '_xkenv/'))]
                     t.extractall(work, members=members, filter='data')
@@ -1223,13 +1217,13 @@ def run(script, be=None, poll_s=15):
                 write_json(STATE / 'outputs' / f'{task}.json', dict(task=task, attempt=attempt, outputs=roots, files=len(members),
                                                                    bytes=res['bytes'], auto=not outputs, ts=now()))
                 tim.update(return_s=round(now() - tr, 1), result_mib=round(res['bytes'] / 2**20, 2), outputs=roots[:20])
-                print(f'[colab] 取回 {len(members)} 项产物（{res["bytes"] / 2**20:.1f} MiB，sha256 已核对'
-                      f'{"，自动收集" if not outputs else ""}）→ {", ".join(roots[:5])}，用时 {now() - t0:.0f} s')
+                print(f'[colab] fetched {len(members)} output item(s) ({res["bytes"] / 2**20:.1f} MiB, sha256 verified'
+                      f'{", auto-collected" if not outputs else ""}) -> {", ".join(roots[:5])} in {now() - t0:.0f}s')
             else:
-                print('[colab] 未取回产物：', res.get('error'))
+                print('[colab] outputs not retrieved:', res.get('error'))
                 rc = rc or 1
             tim['rc'] = rc
-            print('[colab] 计时 ' + json.dumps(tim, ensure_ascii=False))
+            print('[colab] timing ' + json.dumps(tim, ensure_ascii=False))
             with open(STATE / 'timings.jsonl', 'a') as f:
                 f.write(json.dumps(dict(tim, ts=now()), ensure_ascii=False) + '\n')
             return rc

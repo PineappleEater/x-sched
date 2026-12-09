@@ -1,0 +1,56 @@
+# Changelog
+
+All notable changes to `x-sched` are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [3.0.0] - Unreleased
+
+### Added
+
+- **Single-host multi-GPU gang scheduling (`--gpus N` / `# gpus=N`)**: atomic multi-slot reservation on a single host (`Req.gpus`, `Decision.slots`, `RunV.slots`, `Attempt.slots`), simulator gang-slot support, and automatic agent launch environment injection (`CUDA_VISIBLE_DEVICES`, `XP_GPUS`, `XP_GPU_INDICES`, `MASTER_ADDR`, `MASTER_PORT`).
+- **Unified seconds-based cost model (`scoring='cost'`) and Hub shadow mode**: `cost_score` in `x_sched/kernel/solver_plugins.py` expresses finish time, co-location contention, opportunity cost, and host-baseline policy penalties in seconds (`docs/cost-model.md`). Hub `"solver_shadow"` evaluates an alternate scorer in isolation on every round without affecting live dispatch and exposes rolling diff counters (`rounds`, `diff_rounds`, `diff_rate`, `recent_diffs`) at `GET /v1/metrics`.
+- **Named policy profiles and pluggable submission gates**: `x_sched/gates/profiles.py` introduces permissive `default` (alias `open`, `off`/`off`), advisory `warn`, and `strict-lab` (`enforce`/`enforce`) presets; `x_sched/gates/registry.py` provides the `Gate` protocol and `GateRegistry` loadable via config (`gates`), `XK_GATES`, Python entry points (`x_sched.gates`), or programmatic registration.
+- **Explicit Task lifecycle FSM and spec/status separation**: `x_sched/kernel/lifecycle.py` validates every Hub state transition via `transition_task()` (`VALID_TRANSITIONS`, `InvalidTransitionError`) and separates immutable user headers (`Task.hdr`) from mutable runtime state (`Task.status: TaskStatus`) with transparent SQLite migration.
+- **Elastic compute Provider plugin interface**: `x_sched/providers/` (`Provider`, `ProviderRegistry`, `ColabProvider`, `ShellProvider`) extracts backend eligibility, expiry/urgency planning, run payload preparation, and quota-locked `acquire_cmd` / `release_cmd` lifecycle hooks out of `hub.py`.
+- **Modular agent source and deterministic single-file builder**: decomposed the node agent into six modules under `x_sched/agent_src/` (`_header.py`, `telemetry.py`, `protect.py`, `code_sync.py`, `runner.py`, `core.py`) with `scripts/build_agent.py` (and `--check` parity verification) generating the standalone stdlib-only `x_sched/kernel/agent.py`.
+- **Explicit Filter/Score placement pipeline**: `x_sched/kernel/solver_plugins.py` unifies `HOST_FILTERS` and `SLOT_FILTERS` across `solver.solve()` and `solver.explain()`, backed by 300-seed stdlib property-based tests (`tests/test_solver_properties.py`).
+- **Offline trace-driven discrete-event simulator (`x_sched/sim/`, `x-sched sim`)**: deterministic replay of synthetic workloads and `.jsonl`/`.jsonl.gz` traces, multi-GPU gang accounting, pluggable co-location slowdown models, `--compare` parameter sweeps, and JSON/Markdown reports (`docs/simulator.md`).
+- **Pluggable notification and audit hooks (`x_sched/kernel/hooks.py`)**: programmatic registration (`hooks.register(...)`), `$XK_HOOKS_MODULE` lazy loading, and optional JSONL sinks (`notify.jsonl`, `audit.jsonl`).
+- **Configuration-driven site policy rules**: `privacy_hard_exclude`, `colab.red_patterns`, `restricted_compute_pools`, and agent `protected_processes` with unit coverage in `tests/test_config_rules.py`, `tests/test_hooks.py`, and `tests/test_plan_specs.py`.
+- **Reference documentation and MkDocs site config**: added `docs/concepts.md`, `docs/job-headers.md`, `docs/api.md`, `docs/cost-model.md`, `docs/simulator.md`, and `mkdocs.yml`, and rewrote `README.md`, `README.zh.md`, `docs/architecture.md`, `docs/configuration.md`, and `docs/operations.md` with measured benchmarks.
+- **Open-source community, CI, and release tooling**: `SECURITY.md`, `CODE_OF_CONDUCT.md`, `CHANGELOG.md`, GitHub issue/PR templates, optional-dependencies CI job (`optional-deps`), `.github/workflows/release.yml`, `scripts/release/check_release.py`, and `scripts/release/export_public.sh`.
+
+### Changed
+
+- Decomposed Hub subsystems into focused modules: `hub_breaker.py` (`FamilyBreaker`), `hub_drive.py` (`DriveLeaseCoordinator`), `hub_array.py` (`HubArrayMixin`), `hub_metrics.py` (`HubMetricsMixin`), and `hub_http.py`.
+- Changed default cluster initialization (`x-sched init`) to `policy_profile: "default"` (permissive out of the box), with `--policy-profile strict-lab` or `--policy-profile warn` as opt-in governance modes.
+- Standardized internal imports across `x_sched/` to package-relative imports and updated `tests/` to package imports (`from x_sched...`), eliminating `sys.path.insert` path manipulation.
+- Standardized Python source code, docstrings, logs, error messages, test names, and fixtures to English with neutral example identifiers (`gpu-node-a`, `line-a`), keeping all Chinese strings isolated to `README.zh.md` and panel i18n resources (`x_sched/panel/i18n.json`, `i18n-runtime.js`).
+- Renamed ticket-numbered test modules to behavior-oriented names (including `test_checkpoint_contract_and_why.py`, `test_high_sm_spread.py`, `test_pool_normalization.py`, `test_output_verification_and_transfer.py`, `test_outputs_home_sync_and_accounting.py`, `test_quota_release_drain_and_transfer.py`, `test_relay_oom_breaker_and_staging.py`, and `test_remote_timeout_and_zombie_scan.py`).
+- Made `perf_gate` active immediately when enabled without hardcoded rollout timestamps.
+- Switched `pyproject.toml` to dynamic version sourcing from `x_sched.__version__` (`3.0.0.dev0`).
+
+### Removed
+
+- Removed the legacy migration path and hardcoded internal deployment rules/defaults from the core scheduler, agent, and gates.
+- Removed `tests/conftest.py` and `sys.path.insert` shims from `x_sched/kernel/__init__.py`.
+
+## [2.2.0] - 2026-11-24
+
+### Changed
+
+- Visual updates for the dashboard and documentation: dark/light SVG branding, architecture diagrams, synthetic demo recordings, and refined dashboard CSS.
+
+## [2.1.0] - 2026-11-23
+
+### Fixed
+
+- Relaxed solver microbenchmark timing margin for shared CI runners.
+
+## [2.0.0] - 2026-11-23
+
+### Added
+
+- Microkernel GPU/CPU compute scheduler (`x_sched.kernel`), performance toolkit (`x_sched.perf_kit`), GPU waste guard and efficiency gates (`x_sched.gates`), and single-process Hub-direct bilingual web dashboard (`x_sched.panel`).

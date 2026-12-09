@@ -34,7 +34,7 @@
     <rect y="106" width="4" height="84" rx="2" fill="#16a34a"/>
     <text x="18" y="134" fill="#0f172a" font-size="14.5" font-weight="700">Bilingual Web Panel</text>
     <text x="18" y="154" fill="#475569" font-size="12">Live SSE · Trends · 24h Gantt · Rules</text>
-    <text x="18" y="174" fill="#15803d" font-family="'JetBrains Mono', monospace" font-size="11">Default EN · 1-click EN / 中文</text>
+    <text x="18" y="174" fill="#15803d" font-family="'JetBrains Mono', monospace" font-size="11">Default EN · EN / ZH toggle</text>
 
     <rect y="212" width="256" height="84" rx="10" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.2"/>
     <rect y="212" width="4" height="84" rx="2" fill="#d97706"/>
@@ -52,7 +52,7 @@
     <rect x="16" y="64" width="336" height="122" rx="9" fill="#ffffff" stroke="#bfdbfe" stroke-width="1.2"/>
     <text x="30" y="88" fill="#1d4ed8" font-family="'JetBrains Mono', monospace" font-size="13" font-weight="700">x-kernel Pure-Function Solver</text>
     <rect x="272" y="73" width="66" height="20" rx="10" fill="#dcfce7" stroke="#86efac"/>
-    <text x="281" y="87" fill="#15803d" font-family="'JetBrains Mono', monospace" font-size="10.5" font-weight="700">3.7 ms</text>
+    <text x="281" y="87" fill="#15803d" font-family="'JetBrains Mono', monospace" font-size="10.5" font-weight="700">6.6 ms</text>
     <text x="28" y="112" fill="#334155" font-size="11.4">• Heavy-to-empty GPU &amp; Best-Fit H200 protection</text>
     <text x="28" y="132" fill="#334155" font-size="11.4">• External-user awareness &amp; fair-share line weights</text>
     <text x="28" y="152" fill="#334155" font-size="11.4">• Smart CPU routing (load1m, RAM, control shield)</text>

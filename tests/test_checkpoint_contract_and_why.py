@@ -14,16 +14,10 @@ import tempfile
 import time
 import unittest
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-XK = os.path.join(ROOT, 'x_sched', 'kernel')
-if ROOT not in sys.path:
-    sys.path.insert(0, ROOT)
-if XK not in sys.path:
-    sys.path.insert(0, XK)
-import hub as H  # noqa: E402
-import hub_http as HH  # noqa: E402
-import solver as S  # noqa: E402
-from schema import Artifact, Req, Slot, Task  # noqa: E402
+from x_sched.kernel import hub as H  # noqa: E402
+from x_sched.kernel import hub_http as HH  # noqa: E402
+from x_sched.kernel import solver as S  # noqa: E402
+from x_sched.kernel.schema import Artifact, Req, Slot, Task  # noqa: E402
 from test_portable import FakeSSH  # noqa: E402
 
 
@@ -33,7 +27,7 @@ def _write(path, text):
         f.write(text)
 
 
-class RetroCkptWhyTest(unittest.TestCase):
+class CheckpointContractWhyTest(unittest.TestCase):
     def setUp(self):
         self._td = tempfile.TemporaryDirectory()
         td = self.td = self._td.name

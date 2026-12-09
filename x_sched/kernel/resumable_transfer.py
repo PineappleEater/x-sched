@@ -104,7 +104,7 @@ def pool_for_host(host: str, hub_cfg: dict | None = None, fallback_map: dict | N
         return poh[host]
     if fallback_map and host in fallback_map:
         return fallback_map[host]
-    stem = re.sub(r"-(theta|native|direct)$", "", host)
+    stem = re.sub(r"-(native|direct)$", "", host)
     return f"pool:{stem}"
 
 
@@ -201,7 +201,7 @@ def _default_ssh_run(host: str, script: str, stdin_bytes: bytes | None = None, t
     if host in ("", "local"):
         argv = ["bash", "-c", script]
         return subprocess.run(argv, input=stdin_bytes, capture_output=True, timeout=timeout)
-    import relay as _relay
+    from . import relay as _relay
     tag = "xkr-" + os.urandom(6).hex()
     rcmd = _relay.remote_wrap_cmd("bash -c " + shlex.quote(script), timeout, tag)
     argv = ["ssh", *DEFAULT_SSH_OPTS, host, rcmd]

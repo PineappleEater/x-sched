@@ -1,4 +1,4 @@
-"""Regression tests for 24h retro fixes:
+"""Relay, OOM escalation, failure breaker and staging regression tests:
 1) HTTP CONNECT proxy health check (_proxy_can_connect / _local_drive_env)
 2) Same-path re-run add-only sync preservation stops infinite sync_tick retry loop
 3) Sibling VRAM escalation on GPU_OOM (OOM_QUOTA) prevents sibling cascades
@@ -18,15 +18,9 @@ import unittest
 import importlib.util
 _HAS_NUMPY = importlib.util.find_spec("numpy") is not None
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-XK = os.path.join(ROOT, 'x_sched', 'kernel')
-if ROOT not in sys.path:
-    sys.path.insert(0, ROOT)
-if XK not in sys.path:
-    sys.path.insert(0, XK)
-import hub as H  # noqa: E402
-import relay as R  # noqa: E402
-from schema import Artifact, Attempt, Slot  # noqa: E402
+from x_sched.kernel import hub as H  # noqa: E402
+from x_sched.kernel import relay as R  # noqa: E402
+from x_sched.kernel.schema import Artifact, Attempt, Slot  # noqa: E402
 from x_sched.perf_kit import batched_clustered_partial_spearman_ci  # noqa: E402
 
 
@@ -36,7 +30,7 @@ def _write(path, text):
         f.write(text)
 
 
-class RetroFixesTest(unittest.TestCase):
+class RelayOomBreakerStagingTest(unittest.TestCase):
     def setUp(self):
         self._td = tempfile.TemporaryDirectory()
         td = self.td = self._td.name
@@ -97,7 +91,7 @@ class RetroFixesTest(unittest.TestCase):
 
     def test_deterministic_relay_errors_stop_immediately_while_network_retries(self):
         cases = [
-            ('run792-r0', 'dst_conflict', 'sha256 mismatch on pool:a: 111122223333 != aaaa1111bbbb（add-only：DST 已有且内容不同的文件被保留）'),
+            ('run792-r0', 'dst_conflict', 'sha256 mismatch on pool:a: 111122223333 != aaaa1111bbbb (add-only: existing differing files on destination were preserved)'),
             ('run792-r1', 'src_missing', 'transfer pool:b->pool:a: tar: runs/r792/out.json: Cannot stat: No such file or directory'),
             ('run792-r2', 'arg_too_long', 'OSError: [Errno 7] Argument list too long'),
         ]
@@ -201,7 +195,7 @@ class RetroFixesTest(unittest.TestCase):
 
     def test_pack_code_zeroes_gzip_mtime_and_dedupes_shards(self):
         from unittest import mock
-        import xctl
+        from x_sched.kernel import xctl
         src = tempfile.mkdtemp()
         os.makedirs(os.path.join(src, 'proj'))
         _write(os.path.join(src, 'proj', 'main.py'), 'print(42)\n')
@@ -222,8 +216,8 @@ class RetroFixesTest(unittest.TestCase):
     def test_bwrap_mounts_and_debug_single_host_guard(self):
         import io
         from contextlib import redirect_stderr
-        import xctl
-        from schema import header
+        from x_sched.kernel import xctl
+        from x_sched.kernel.schema import header
         from x_sched.gates import perf_gate
         from x_sched.perf_kit import bwrap_mounts, bwrap_ro_bind_args
 
@@ -275,10 +269,10 @@ class RetroFixesTest(unittest.TestCase):
     def test_stage_register_pool_validation_and_job_env_stage_paths(self):
         import argparse
         import json
-        import agent as A
-        import xctl
+        from x_sched.kernel import agent as A
+        from x_sched.kernel import xctl
 
-        with self.assertRaisesRegex(ValueError, r"未知的数据池 'pool:aa'.*pool:a"):
+        with self.assertRaisesRegex(ValueError, r"unknown pool 'pool:aa'.*pool:a"):
             self.hub.op_stage(dict(register=dict(id='sots-d3-resp', sha256='ab' * 32, bytes=1024,
                                                  pool='pool:aa', path='/data/sots-d3')), self.now)
         self.assertNotIn('sots-d3-resp', self.hub.artifacts)
@@ -368,9 +362,9 @@ class RetroFixesTest(unittest.TestCase):
         import io
         import json
         import tarfile
-        import agent as A
-        import xctl
-        from schema import Attempt, Req
+        from x_sched.kernel import agent as A
+        from x_sched.kernel import xctl
+        from x_sched.kernel.schema import Attempt, Req
         from test_portable import FakeSSH
 
         self.hub.relay.runner = FakeSSH()
@@ -480,24 +474,24 @@ class RetroFixesTest(unittest.TestCase):
         self.assertIn('unsafe path', err_esc or '')
 
     def test_op_stage_copy_and_unregister_unregistered_artifact_raises_value_error(self):
-        with self.assertRaisesRegex(ValueError, r"artifact 'gitbundle-015084ae' 未登记.*xctl stage register"):
+        with self.assertRaisesRegex(ValueError, r"artifact 'gitbundle-015084ae' is not registered.*xctl stage register"):
             self.hub.op_stage(dict(artifact='gitbundle-015084ae', to_pool='pool:b'), self.now)
 
         orig_enabled = self.hub.relay.enabled
         self.hub.relay.enabled = False
         try:
-            with self.assertRaisesRegex(ValueError, r"artifact 'gitbundle-015084ae' 未登记"):
+            with self.assertRaisesRegex(ValueError, r"artifact 'gitbundle-015084ae' is not registered"):
                 self.hub.op_stage(dict(artifact='gitbundle-015084ae', to_pool='pool:b'), self.now)
-            with self.assertRaisesRegex(ValueError, r"artifact 'gitbundle-015084ae' 未登记"):
+            with self.assertRaisesRegex(ValueError, r"artifact 'gitbundle-015084ae' is not registered"):
                 self.hub.send_stage('gitbundle-015084ae', 'pool:b', 'b', self.now)
         finally:
             self.hub.relay.enabled = orig_enabled
 
         self.hub.op_stage(dict(register=dict(id='empty-art', sha256='cd' * 32, bytes=512)), self.now)
-        with self.assertRaisesRegex(ValueError, r"artifact 'empty-art' 尚无已登记副本"):
+        with self.assertRaisesRegex(ValueError, r"artifact 'empty-art' has no registered replica"):
             self.hub.op_stage(dict(artifact='empty-art', to_pool='pool:b'), self.now)
 
-        with self.assertRaisesRegex(ValueError, r"artifact 'gitbundle-015084ae' 未登记"):
+        with self.assertRaisesRegex(ValueError, r"artifact 'gitbundle-015084ae' is not registered"):
             self.hub.op_stage(dict(unregister=dict(id='gitbundle-015084ae')), self.now)
 
     def test_missing_code_snapshot_gate_alerts_line_on_timeout_without_releasing(self):
@@ -539,7 +533,7 @@ class RetroFixesTest(unittest.TestCase):
         self.assertEqual(t.state, 'pending')
         self.assertEqual(len(sent_alerts), 1)
         self.assertEqual(sent_alerts[0][0], 'sm')
-        self.assertIn('保持拦截不放行', sent_alerts[0][1])
+        self.assertIn('keeping task held', sent_alerts[0][1])
         self.assertEqual([a for a in self.hub.attempts if a.startswith('sm-missing-code~')], [])
 
         _beat(self.now + 4000)

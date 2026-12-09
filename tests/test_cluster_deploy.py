@@ -13,19 +13,10 @@ import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 
+from x_sched import cli as xcli
+from x_sched.kernel import cluster, view, xctl
+
 ROOT = Path(__file__).resolve().parents[1]
-if (ROOT / "x_sched").is_dir():
-    sys.path.insert(0, str(ROOT))
-    from x_sched import cli as xcli
-    from x_sched.kernel import cluster, view, xctl
-else:
-    # Running inside standalone `tools/xkernel/tests`
-    XK_DIR = Path(__file__).resolve().parents[1]
-    sys.path.insert(0, str(XK_DIR))
-    import cluster  # type: ignore[no-redef]
-    import view  # type: ignore[no-redef]
-    import xctl  # type: ignore[no-redef]
-    xcli = None
 
 
 def _free_port() -> int:
@@ -243,8 +234,6 @@ class ClusterConfigAndDeployTests(unittest.TestCase):
                         pass
 
     def test_cli_install_skill(self):
-        if xcli is None:
-            self.skipTest("x_sched.cli only present in full x-sched package")
         with tempfile.TemporaryDirectory() as td:
             buf = io.StringIO()
             with redirect_stdout(buf):
@@ -289,19 +278,17 @@ class ClusterConfigAndDeployTests(unittest.TestCase):
             self.assertEqual(cluster.hub_work_default(profile=explicit), "/opt/lab-work")
             self.assertEqual(cluster.home_aliases(profile=explicit), {"pool:shared-nas": "pool:node-a"})
 
-    def test_modules_fail_safe_when_cluster_absent(self):
-        import shutil
+    def test_modules_use_generic_defaults_without_cluster_profile(self):
         import subprocess
-        kdir = str(Path(cluster.__file__).resolve().parent)
         probe = (
-            "import sys, types\n"
-            f"sys.path.insert(0, {kdir!r})\n"
-            "sys.modules['cluster'] = None\n"
-            "import colab, runstats, xctl, portable\n"
+            "import types\n"
+            "from x_sched.kernel import colab, portable, runstats, view, xctl\n"
             "assert isinstance(colab.RCLONE, str) and colab.RCLONE\n"
             "assert isinstance(colab.TOKEN_CONF, str) and colab.TOKEN_CONF\n"
             "assert runstats._default_stats_remote() == ''\n"
-            "assert xctl._cluster_mod() is None\n"
+            "assert xctl._cluster_mod() is not None\n"
+            "assert view.PANEL_TO_XK == {}\n"
+            "assert view.line_tag('ml', 'ml-1') == 'ml'\n"
             "class DummyHub(portable.PortableHub):\n"
             "    def __init__(self):\n"
             "        self.cfg = {'relay': {'home_alias': {'pool:shared': 'pool:main'}}}\n"
@@ -309,65 +296,13 @@ class ClusterConfigAndDeployTests(unittest.TestCase):
             "    def line_home(self, line): return 'pool:fallback'\n"
             "t = types.SimpleNamespace(id='j1', line='ml', hdr={'home': 'pool:shared'})\n"
             "assert DummyHub().task_home(t) == 'pool:main'\n"
-            "print('FAILSAFE_OK')\n"
+            "print('DEFAULTS_OK')\n"
         )
-        r = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, check=False)
+        env = dict(os.environ, XK_CLUSTER_CONFIG="none",
+                   PYTHONPATH=os.pathsep.join([str(ROOT)] + [p for p in os.environ.get("PYTHONPATH", "").split(os.pathsep) if p]))
+        r = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, check=False, env=env)
         self.assertEqual(r.returncode, 0, msg=f"stdout={r.stdout}\nstderr={r.stderr}")
-        self.assertIn("FAILSAFE_OK", r.stdout)
-
-        # Also verify view.py works when cluster.py is not present in the same directory
-        with tempfile.TemporaryDirectory() as td:
-            shutil.copy2(Path(view.__file__), Path(td) / "view.py")
-            vprobe = (
-                "import sys\n"
-                f"sys.path.insert(0, {td!r})\n"
-                "import view\n"
-                "assert view._cluster() is None\n"
-                "assert view.PANEL_TO_XK == {}\n"
-                "assert view.line_tag('ml', 'ml-1') == 'ml'\n"
-                "print('VIEW_OK')\n"
-            )
-            r2 = subprocess.run([sys.executable, "-c", vprobe], capture_output=True, text=True, check=False)
-            self.assertEqual(r2.returncode, 0, msg=f"stdout={r2.stdout}\nstderr={r2.stderr}")
-            self.assertIn("VIEW_OK", r2.stdout)
-
-    def test_git_mirror_mac_excludes_prod_code_dirs(self):
-        import subprocess
-        mirror_sh = Path(__file__).resolve().parents[3] / "tools" / "scripts" / "git_mirror.sh"
-        if not mirror_sh.is_file():
-            self.skipTest("git_mirror.sh only present in workspace repo")
-        with tempfile.TemporaryDirectory() as td:
-            repo = Path(td)
-            def _git(*args):
-                return subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, check=True)
-            _git("init", "-q")
-            _git("config", "user.name", "Test")
-            _git("config", "user.email", "test@example.com")
-            (repo / "tools" / "xkernel").mkdir(parents=True)
-            (repo / "tools" / "scripts").mkdir(parents=True)
-            (repo / "notes").mkdir(parents=True)
-            (repo / ".gitignore").write_text("_xpool/\n", encoding="utf-8")
-            (repo / "tools" / "xkernel" / "portable.py").write_text("v1\n", encoding="utf-8")
-            (repo / "notes" / "doc.md").write_text("v1\n", encoding="utf-8")
-            _git("add", "-A")
-            _git("commit", "-qm", "init")
-
-            # Dirty prod code (modified + untracked) alongside a normal doc edit
-            (repo / "tools" / "xkernel" / "portable.py").write_text("v2-draft\n", encoding="utf-8")
-            (repo / "tools" / "xkernel" / "cluster.py").write_text("unreviewed\n", encoding="utf-8")
-            (repo / "tools" / "scripts" / "draft_tool.py").write_text("draft\n", encoding="utf-8")
-            (repo / "notes" / "doc.md").write_text("v2-doc\n", encoding="utf-8")
-
-            env = dict(os.environ, XK_GIT_MIRROR_WS=str(repo), XK_GIT_MIRROR_NO_PUSH="1")
-            res = subprocess.run(["bash", str(mirror_sh), "mac"], env=env, capture_output=True, text=True, check=False)
-            self.assertEqual(res.returncode, 0, msg=f"stdout={res.stdout}\nstderr={res.stderr}")
-
-            committed = _git("diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD").stdout.splitlines()
-            self.assertEqual(committed, ["notes/doc.md"])
-            status = _git("status", "--short", "-uall").stdout
-            self.assertIn("tools/xkernel/portable.py", status)
-            self.assertIn("tools/xkernel/cluster.py", status)
-            self.assertIn("tools/scripts/draft_tool.py", status)
+        self.assertIn("DEFAULTS_OK", r.stdout)
 
 
 if __name__ == "__main__":

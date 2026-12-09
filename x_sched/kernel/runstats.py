@@ -1,16 +1,19 @@
 #!/usr/bin/env python3
-"""运行统计库（用户 2026-12-02 拍板“统计库现在就开始做”；原则 measured-estimates / transfer / limits 的参数层）。
+"""Read-only empirical runtime statistics builder and query CLI.
 
-只读汇总调度已有的测量，不改 hub：
-- 作业族：hub 热库 attempts/tasks + 归档 archive-*.jsonl（11-18 起全部尝试，含回执里的显存峰值、GPU 忙比、CPU、主机内存）
-  → 每族运行时长 P50/P90、显存峰值 P95、GPU 忙比、失败/掉线率、按卡型拆分、示例作业（引用实测作业名用）。
-- 链路：归档 events-*.jsonl 的 relay_done / relay_failed + relay_bw.json 带宽滑动估计 + transfers.jsonl（git 分发等工具自报）
-  → 每条 源->目的 的成功率、耗时、最近错误、带宽。
-- 节点：尝试的 lost/failed 比例 + 每次构建时对 /v1/snapshot 的在线采样（runstats_nodes.jsonl）→ 掉线率、在线率。
+Aggregates existing scheduler measurements without modifying the hub:
+- Families: hot hub DB (attempts/tasks) + archived archive-*.jsonl -> per-family
+  duration P50/P90, peak VRAM P95, GPU busy ratio, failure/disconnect rate,
+  per-tier breakdown, and recent example tasks.
+- Links: archived events-*.jsonl (relay_done / relay_failed) + relay_bw.json
+  EWMA bandwidth + transfers.jsonl -> per-link success rate, duration, errors,
+  and throughput.
+- Nodes: attempt lost/failed ratios + periodic /v1/snapshot readiness samples
+  (runstats_nodes.jsonl) -> disconnect rate and online ratio.
 
-在编排机 hub-host 上由 cron 每 30 分钟 `runstats.py build`，输出 ~/.xkernel/runstats.json；
-查询：`runstats.py family <作业名或族名>` / `link [src] [dst]` / `node [host]`（不在编排机时自动经 ssh 取）。
-族键口径与 hub.calib_key(fam_key(t)) 一致（数字换 #，打包作业加 :packK），单测保证两边不分叉。
+Run `runstats.py build` periodically on the hub host to write ~/.xkernel/runstats.json.
+Query via `runstats.py family <task-or-family>` / `link [src] [dst]` / `node [host]`.
+Family keys match hub.calib_key(fam_key(t)) (digits -> #, packed jobs add :packK).
 """
 from __future__ import annotations
 
@@ -25,14 +28,8 @@ import subprocess
 import sys
 import time
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, HERE)
-from schema import family as task_family  # noqa: E402
-try:
-    from cluster import stats_remote as _default_stats_remote  # noqa: E402
-except ImportError:
-    def _default_stats_remote():
-        return ""
+from .schema import family as task_family
+from .cluster import stats_remote as _default_stats_remote
 
 XK = os.path.expanduser(os.environ.get("XK_STATE_DIR", "~/.xkernel"))
 OUT_DEFAULT = os.path.join(XK, "runstats.json")
@@ -40,12 +37,12 @@ CACHE_DEFAULT = os.path.join(XK, "runstats_cache.json")
 NODES_LEDGER = os.path.join(XK, "runstats_nodes.jsonl")
 TRANSFERS_LEDGER = os.path.join(XK, "transfers.jsonl")
 WINDOWS = dict(family_days=60.0, link_days=30.0, node_days=14.0)
-MIN_DUR_S = 30.0          # 短于此的 done 不进时长统计（冒烟/秒退）
+MIN_DUR_S = 30.0          # Exclude done attempts shorter than this from duration stats (smoke tests / quick exits)
 KEEP_EVENTS = ("relay_done", "relay_failed", "lost")
-CACHE_VERSION = 4          # 4：过滤 vram_unattributed 共享卡噪点，并记录同卡叠放密度 n_avg 供 compute_eta 折算
+CACHE_VERSION = 4          # Filter vram_unattributed noise and record coloc_n_avg
 
 
-# ---------------------------------------------------------------- 口径（与 hub.calib_key / fam_key 保持一致，见单测）
+# ---------------------------------------------------------------- Family key normalization (kept in sync with hub.calib_key / fam_key)
 _CALIB_TOK = re.compile(r'((?:^|(?<=-))(?:p\d+r\d+|v\d+(?:\.\d+)?|r\d+)(?=-|$))|\d+', re.I)
 
 
@@ -64,14 +61,14 @@ def pctl(xs, q):
     xs = sorted(x for x in xs if isinstance(x, (int, float)))
     if not xs:
         return None
-    return xs[int(q * (len(xs) - 1) + 0.5)]      # 四舍五入取下标（避免 Python 银行家舍入）
+    return xs[int(q * (len(xs) - 1) + 0.5)]      # Round half-up index selection
 
 
 def _r(x, nd=2):
     return None if x is None else round(float(x), nd)
 
 
-# ---------------------------------------------------------------- 原始记录 → 紧凑行
+# ---------------------------------------------------------------- Raw records -> compact rows
 def lost_category(reason: str) -> str:
     r = reason.lower()
     if "needs_files" in r:
@@ -86,9 +83,9 @@ def lost_category(reason: str) -> str:
 
 
 def err_kind(err: str) -> str:
-    """传输错误归类：确定性错误（重试不会好）与网络/临时错误分开。"""
+    """Classify transfer errors into deterministic (non-retryable) vs. transient/network categories."""
     e = (err or "").lower()
-    if "add-only" in e or "内容不同" in (err or ""):
+    if "add-only" in e or "differing files" in e:
         return "dst_conflict"
     if "argument list too long" in e or "e2big" in e:
         return "arg_too_long"
@@ -103,7 +100,7 @@ def err_kind(err: str) -> str:
     return "other" if e else "unknown"
 
 
-TIMEOUT_BW_MIN_BYTES = 2 ** 20      # 带宽只用 ≥1 MiB 的样本估计：小包耗时是连接延迟；小包超时多半是连不上
+TIMEOUT_BW_MIN_BYTES = 2 ** 20      # Only samples >= 1 MiB estimate bandwidth; smaller transfers reflect connection latency
 DETERMINISTIC_ERRS = ("dst_conflict", "arg_too_long", "src_missing")
 
 
@@ -172,7 +169,7 @@ def parse_archive_file(path: str) -> dict:
 
 
 def load_archive(archive_dir: str, cache_path: str | None, since_ts: float) -> dict:
-    """解析 archive-*.jsonl 与 events-*.jsonl；按 (size, mtime) 缓存紧凑结果，只重读变过的文件。"""
+    """Parse archive-*.jsonl and events-*.jsonl, caching compact records by (size, mtime)."""
     cache = {}
     if cache_path and os.path.isfile(cache_path):
         try:
@@ -245,9 +242,9 @@ def read_jsonl(path: str, since_ts: float = 0.0) -> list[dict]:
     return rows
 
 
-# ---------------------------------------------------------------- 汇总
+# ---------------------------------------------------------------- Aggregation
 def attempt_counts_for_duration(a: dict) -> bool:
-    """该尝试能否进时长统计：state==done、rc 为 0（或缺失）、started/finished 齐全且 dur ≥ MIN_DUR_S。"""
+    """Return True if an attempt counts toward duration stats (done, rc 0/None, timestamps set, dur >= MIN_DUR_S)."""
     if a.get("state") != "done" or a.get("rc") not in (0, None):
         return False
     return bool(a.get("started") and a.get("finished")) and (a.get("dur") or 0) >= MIN_DUR_S
@@ -255,8 +252,8 @@ def attempt_counts_for_duration(a: dict) -> bool:
 
 def _family_stats(rows, tiers, windows):
 
-    # SF-20261203-0703-b476 / SF-20261203-1835-a7e7：时长统计只认成功完成（rc==0，缺 rc 的旧归档按 done 算）的尝试，
-    # 取该次尝试自己的 started->finished；rc=-1（掉线/卡死，如 195 分钟挂死后 13–22 分钟重试成功）和其他失败不进 P50/P90。
+    # Count only successful attempts (rc==0 or legacy archive without rc) using their own started->finished span;
+    # failed/lost attempts (e.g. hangs before retry) are excluded from duration P50/P90.
     done = [a for a, _ in rows if attempt_counts_for_duration(a)]
     outcome = collections.Counter(a["state"] for a, _ in rows)
     vr = [a["vram"] for a, _ in rows if isinstance(a.get("vram"), (int, float)) and a["vram"] > 0.1]
@@ -296,8 +293,8 @@ def _family_stats(rows, tiers, windows):
         recommend=dict(
             run_h_p50=_r(dur_p50 / 3600, 2) if dur_p50 else None,
             run_h_p90=_r(dur_p90 / 3600, 2) if dur_p90 else None,
-            gpu_gib=_r(vram_p95 * 1.2, 1) if vram_p95 else None,       # AGENTS.md：显存按实测峰值×1.2 申请
-            basis=f"实测 done {len(done)} 次、显存样本 {len(vr)} 个（近 {windows['family_days']:g} 天）",
+            gpu_gib=_r(vram_p95 * 1.2, 1) if vram_p95 else None,       # Request 1.2x measured peak VRAM
+            basis=f"measured {len(done)} done runs, {len(vr)} VRAM samples (last {windows['family_days']:g}d)",
         ),
     )
 
@@ -385,7 +382,7 @@ def build_stats(tasks: dict, attempts: list, events: list, tiers: dict, relay_bw
     link_cut = now - windows["link_days"] * 86400
     node_cut = now - windows["node_days"] * 86400
 
-    # 去重：同一尝试可能既在热库又在归档（归档前后），以结束时间较新的为准
+    # Deduplicate attempts present in both hot DB and archives, preferring the newer finished timestamp
     by_id = {}
     for a in attempts:
         if a.get("id") and (a["id"] not in by_id or (a.get("finished") or 0) >= (by_id[a["id"]].get("finished") or 0)):
@@ -397,12 +394,12 @@ def build_stats(tasks: dict, attempts: list, events: list, tiers: dict, relay_bw
         t = tasks.get(a.get("task"))
         if not t or (a.get("finished") or a.get("started") or 0) < fam_cut:
             continue
-        exact[t.get("fkey") or t["family"]].append((a, t))     # 精确族（保留模型规模等数字），时长/显存首选
-        coarse[t["fam"]].append((a, t))                        # 粗族（数字换 #，与 hub 校准口径一致），精确族样本不足时兜底
+        exact[t.get("fkey") or t["family"]].append((a, t))     # Exact family (preserves model size digits), preferred
+        coarse[t["fam"]].append((a, t))                        # Coarse family (digits -> #), fallback when exact samples are scarce
     families = {f: _family_stats(rows, tiers, windows) for f, rows in exact.items()}
     coarse_out = {f: _family_stats(rows, tiers, windows) for f, rows in coarse.items()}
 
-    # 链路
+    # Links
     links = collections.defaultdict(lambda: dict(n_done=0, n_failed=0, secs=[], routes=collections.Counter(),
                                                  last_err="", last_fail_ts=None, last_ok_ts=None, tools=collections.Counter(),
                                                  mb_per_s=[], timeout_bw=[], fail_arts=collections.Counter(), err_kinds=collections.Counter()))
@@ -434,14 +431,14 @@ def build_stats(tasks: dict, attempts: list, events: list, tiers: dict, relay_bw
             L["n_done"] += 1
             if isinstance(r.get("secs"), (int, float)):
                 L["secs"].append(r["secs"])
-            if float(r.get("bytes") or 0) >= TIMEOUT_BW_MIN_BYTES and r.get("secs"):    # 小包耗时是连接延迟，不是带宽
+            if float(r.get("bytes") or 0) >= TIMEOUT_BW_MIN_BYTES and r.get("secs"):    # Small packets reflect latency, not bandwidth
                 L["mb_per_s"].append(r["bytes"] / r["secs"] / 1e6)
             L["last_ok_ts"] = max(L["last_ok_ts"] or 0, float(r["ts"]))
         else:
             L["n_failed"] += 1
             ek = err_kind(r.get("err") or "")
             L["err_kinds"][ek] += 1
-            # 12-02：≥1 MiB 的包超时 = 带宽上界（字节/耗时）；只算成功样本会把“106 MiB 传 40 分钟超时”的链路当成没数据
+            # Timeouts on >=1 MiB transfers provide an upper bound on link bandwidth
             if ek == "network" and float(r.get("bytes") or 0) >= TIMEOUT_BW_MIN_BYTES and float(r.get("secs") or 0) > 0:
                 L["timeout_bw"].append(float(r["bytes"]) / float(r["secs"]) / 1e6)
             if float(r["ts"]) >= (L["last_fail_ts"] or 0):
@@ -461,11 +458,11 @@ def build_stats(tasks: dict, attempts: list, events: list, tiers: dict, relay_bw
                            err_kinds=dict(L["err_kinds"]),
                            deterministic_fails=sum(v for k, v in L["err_kinds"].items() if k in DETERMINISTIC_ERRS),
                            last_ok_ts=_r(L["last_ok_ts"], 0), last_fail_ts=_r(L["last_fail_ts"], 0), last_err=L["last_err"])
-    for k, v in relay_bw.items():          # 只有带宽估计、窗口内没有事件的链路也列出来
+    for k, v in relay_bw.items():          # Include links that only have an EWMA bandwidth estimate
         if k not in link_out and isinstance(v, (int, float)):
             link_out[k] = dict(n_done=0, n_failed=0, fail_rate=None, relay_ewma_mb_per_s=_r(v / 1e6, 3))
 
-    # 节点
+    # Nodes
     nodes = collections.defaultdict(lambda: dict(attempts=0, done=0, failed=0, lost=0, preempted=0,
                                                  lost_by=collections.Counter()))
     for a in atts:
@@ -493,7 +490,7 @@ def build_stats(tasks: dict, attempts: list, events: list, tiers: dict, relay_bw
         lb = dict(N["lost_by"])
         not_ready_n = lb.get("needs_files", 0) + lb.get("code_snapshot", 0) + lb.get("env_missing", 0)
         node_out[h] = dict({k: v for k, v in N.items() if k != "lost_by"}, lost_by=lb,
-                           # 掉线率只算真正失联（agent 失去联系）；“数据未就绪/代码快照失败/环境缺失”是放置问题，单列
+                           # Track true agent disconnects separately from placement readiness issues (needs_files/code_snapshot/env_missing)
                            disconnect_rate=_r(lb.get("disconnect", 0) / ended, 3) if ended else None,
                            not_ready_rate=_r(not_ready_n / ended, 3) if ended else None,
                            online_ratio=_r(ok / tot, 3) if tot else None, online_samples=tot)
@@ -508,10 +505,12 @@ def build_stats(tasks: dict, attempts: list, events: list, tiers: dict, relay_bw
     )
 
 
-# ---------------------------------------------------------------- 节点在线采样
-def sample_nodes(xctl_path: str, ledger: str, now: float) -> bool:
+# ---------------------------------------------------------------- Node readiness sampling
+def sample_nodes(ledger: str, now: float, cmd: list | None = None) -> bool:
+    """Append one host readiness sample (stale/paused per host) from `xctl status --json` to the ledger."""
+    cmd = list(cmd) if cmd else [sys.executable, "-m", "x_sched.kernel.xctl", "status", "--json"]
     try:
-        r = subprocess.run([sys.executable, xctl_path, "status", "--json"], capture_output=True, text=True, timeout=60)
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
         snap = json.loads(r.stdout)
     except (subprocess.TimeoutExpired, OSError, ValueError):
         return False
@@ -523,7 +522,7 @@ def sample_nodes(xctl_path: str, ledger: str, now: float) -> bool:
 
 def record_transfer(src: str, dst: str, ok: bool, nbytes: float = 0, secs: float = 0, err: str = "", tool: str = "tool",
                     ledger: str = TRANSFERS_LEDGER, now: float | None = None) -> dict:
-    """供 git_sync_nodes 等工具自报一次跨机传输（成功或失败）；不在编排机时由调用方另行转发。"""
+    """Append a cross-host transfer record from external sync tools (callers off the hub host forward separately)."""
     rec = dict(ts=round(time.time() if now is None else now, 2), tool=tool, src=src, dst=dst, ok=bool(ok),
                bytes=int(nbytes or 0), secs=round(float(secs or 0), 2), err=(err or "")[:200])
     os.makedirs(os.path.dirname(os.path.abspath(ledger)), exist_ok=True)
@@ -532,7 +531,7 @@ def record_transfer(src: str, dst: str, ok: bool, nbytes: float = 0, secs: float
     return rec
 
 
-# ---------------------------------------------------------------- 查询
+# ---------------------------------------------------------------- Queries
 def load_stats(path: str = OUT_DEFAULT, remote: str | None = None) -> dict:
     if os.path.isfile(path):
         with open(path, encoding="utf-8") as fh:
@@ -541,7 +540,7 @@ def load_stats(path: str = OUT_DEFAULT, remote: str | None = None) -> dict:
         remote = _default_stats_remote()
     if remote in ("", "local", "none"):
         raise FileNotFoundError(path)
-    from remote_exec import ssh_argv
+    from .remote_exec import ssh_argv
     r = subprocess.run(ssh_argv(remote, "cat ~/.xkernel/runstats.json", 80,
                                 options=("-o", "ControlPath=none")),
                        capture_output=True, text=True, timeout=90)
@@ -551,8 +550,8 @@ def load_stats(path: str = OUT_DEFAULT, remote: str | None = None) -> dict:
 
 
 def match_family(stats: dict, query: str) -> list[tuple[str, str]]:
-    """按作业名或族名找族，返回 [(层级, 族键)]，层级 exact=精确族（保留模型规模等数字）、coarse=粗族（数字换 #）。
-    精确族有 >=2 次 done 时优先；否则用样本更多的粗族兜底；再不行按前缀找。最多 8 个候选。"""
+    """Find matching families for a task or family query, returning up to 8 (level, key) pairs.
+    Prefers exact matches with >=2 done runs, falls back to higher-sample coarse matches or prefix matches."""
     ex, co = stats.get("families") or {}, stats.get("coarse") or {}
     q = (query or "").strip()
     if not q:
@@ -583,25 +582,25 @@ def family_entry(stats: dict, level: str, key: str) -> dict:
 
 def fmt_family(name: str, d: dict, level: str = "exact") -> str:
     rec = d.get("recommend") or {}
-    ex = "；".join(f"{e['task']}@{e['host']} {e['dur_h']} h" for e in d.get("examples") or [])
-    tiers = "，".join(f"{k}:{v['n']}次/{(v['dur_p50'] or 0) / 3600:.2f}h" for k, v in (d.get("by_tier") or {}).items())
-    lv = "精确族" if level == "exact" else "粗族（数字合并，含不同规模）"
-    return (f"{name}  [{lv}]（线 {','.join(d.get('lines') or []) or '?'}）\n"
-            f"  done {d['n_done']}/{d['n']}，失败+掉线率 {d.get('fail_rate')}；时长 P50 {rec.get('run_h_p50')} h、P90 {rec.get('run_h_p90')} h；"
-            f"显存 P95 {d['vram_gib'].get('p95')} GiB → 建议申请 {rec.get('gpu_gib')} GiB；GPU 忙比 P50 {d['gpu_busy'].get('p50')}\n"
-            f"  按卡型：{tiers or '—'}\n  最近实测：{ex or '—'}\n  依据：{rec.get('basis')}")
+    ex = "; ".join(f"{e['task']}@{e['host']} {e['dur_h']} h" for e in d.get("examples") or [])
+    tiers = ", ".join(f"{k}:{v['n']}x/{(v['dur_p50'] or 0) / 3600:.2f}h" for k, v in (d.get("by_tier") or {}).items())
+    lv = "exact" if level == "exact" else "coarse (digits collapsed)"
+    return (f"{name}  [{lv}] (lines {','.join(d.get('lines') or []) or '?'})\n"
+            f"  done {d['n_done']}/{d['n']}, fail+lost rate {d.get('fail_rate')}; dur P50 {rec.get('run_h_p50')} h, P90 {rec.get('run_h_p90')} h; "
+            f"VRAM P95 {d['vram_gib'].get('p95')} GiB -> recommended {rec.get('gpu_gib')} GiB; GPU busy P50 {d['gpu_busy'].get('p50')}\n"
+            f"  by tier: {tiers or '-'}\n  recent: {ex or '-'}\n  basis: {rec.get('basis')}")
 
 
 def main(argv=None) -> int:
-    ap = argparse.ArgumentParser(description="运行统计库：作业族/链路/节点实测统计")
+    ap = argparse.ArgumentParser(description="Empirical runtime statistics for job families, links, and nodes")
     sp = ap.add_subparsers(dest="op", required=True)
-    b = sp.add_parser("build", help="在编排机上重建 runstats.json")
+    b = sp.add_parser("build", help="Rebuild runstats.json on the hub host")
     b.add_argument("--db", default=os.path.join(XK, "hub.db"))
     b.add_argument("--archive", default=os.path.join(XK, "archive"))
     b.add_argument("--relay-bw", default=os.path.join(XK, "relay_bw.json"))
     b.add_argument("--out", default=OUT_DEFAULT)
     b.add_argument("--cache", default=CACHE_DEFAULT)
-    b.add_argument("--no-sample", action="store_true", help="不做本轮节点在线采样")
+    b.add_argument("--no-sample", action="store_true", help="Skip node readiness sampling in this build")
     for name in ("family", "link", "node"):
         q = sp.add_parser(name)
         q.add_argument("args", nargs="*")
@@ -613,7 +612,7 @@ def main(argv=None) -> int:
     if a.op == "build":
         now = time.time()
         if not a.no_sample:
-            sample_nodes(os.path.join(HERE, "xctl.py"), NODES_LEDGER, now)
+            sample_nodes(NODES_LEDGER, now)
         since = now - max(WINDOWS.values()) * 86400
         arc = load_archive(a.archive, a.cache, since)
         hot = load_hot_db(a.db)
@@ -642,13 +641,13 @@ def main(argv=None) -> int:
         if a.json:
             print(json.dumps({f"{lv}:{n}": family_entry(st, lv, n) for lv, n in names}, ensure_ascii=False, indent=1))
         elif not names:
-            print("没有匹配的作业族（统计窗口内没有实测）；按申报值估计并写明“未实测”。")
+            print("No matching job family found in the stats window; estimate from declared resources and mark as unmeasured.")
             return 1
         else:
             for lv, n in names[:3]:
                 print(fmt_family(n, family_entry(st, lv, n), lv))
             if len(names) > 3:
-                print(f"（另有 {len(names) - 3} 个候选：{', '.join(n for _, n in names[3:])}）")
+                print(f"({len(names) - 3} more candidates: {', '.join(n for _, n in names[3:])})")
         return 0
     if a.op == "link":
         src, dst = (a.args + ["", ""])[:2]
@@ -658,9 +657,9 @@ def main(argv=None) -> int:
             return 0
         for k, v in sorted(rows.items(), key=lambda kv: -((kv[1].get("n_done") or 0) + (kv[1].get("n_failed") or 0))):
             ek = ",".join(f"{k2}:{n}" for k2, n in sorted((v.get("err_kinds") or {}).items(), key=lambda x: -x[1])[:3])
-            print(f"{k:34s} 成功 {v.get('n_done', 0):4d} 失败 {v.get('n_failed', 0):4d}（{v.get('fail_artifacts', 0)} 个产物，单个最多重试 {v.get('max_retries_one_artifact', 0)} 次）"
-                  f" 失败率 {v.get('fail_rate')}  耗时P50 {v.get('secs_p50')} s  带宽 {v.get('mb_per_s_p50') or v.get('relay_ewma_mb_per_s')} MB/s"
-                  + (f"  错误类型 {ek}" if ek else "") + (f"（确定性 {v.get('deterministic_fails')} 次，重试无用）" if v.get("deterministic_fails") else ""))
+            print(f"{k:34s} ok {v.get('n_done', 0):4d} fail {v.get('n_failed', 0):4d} ({v.get('fail_artifacts', 0)} artifacts, max {v.get('max_retries_one_artifact', 0)} retries/artifact)"
+                  f" fail_rate {v.get('fail_rate')}  dur_p50 {v.get('secs_p50')}s  bw {v.get('mb_per_s_p50') or v.get('relay_ewma_mb_per_s')} MB/s"
+                  + (f"  errors {ek}" if ek else "") + (f" ({v.get('deterministic_fails')} deterministic, non-retryable)" if v.get("deterministic_fails") else ""))
         return 0
     if a.op == "node":
         rows = {k: v for k, v in st["nodes"].items() if not a.args or a.args[0] in k}
@@ -670,9 +669,9 @@ def main(argv=None) -> int:
         for h, v in sorted(rows.items()):
             lb = v.get("lost_by") or {}
             nr = lb.get("needs_files", 0) + lb.get("code_snapshot", 0) + lb.get("env_missing", 0)
-            print(f"{h:14s} 尝试 {v['attempts']:5d} 完成 {v['done']:5d} 失败 {v['failed']:5d}  失联 {lb.get('disconnect', 0):4d}（失联率 {v.get('disconnect_rate')}）"
-                  f"  数据/代码未就绪 {nr:5d}（{v.get('not_ready_rate')}）"
-                  f"  在线率 {v.get('online_ratio')}（{v.get('online_samples')} 次采样）")
+            print(f"{h:14s} attempts {v['attempts']:5d} done {v['done']:5d} fail {v['failed']:5d}  disconnect {lb.get('disconnect', 0):4d} (rate {v.get('disconnect_rate')})"
+                  f"  not_ready {nr:5d} ({v.get('not_ready_rate')})"
+                  f"  online {v.get('online_ratio')} ({v.get('online_samples')} samples)")
         return 0
     return 1
 

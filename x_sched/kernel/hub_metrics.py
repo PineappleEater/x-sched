@@ -2,31 +2,17 @@
 from __future__ import annotations
 
 import collections
+import dataclasses
 import json
 import math
 import os
+import time
 import traceback
 
-import runstats
-from schema import GPU_CPU_MIN, Req, TERMINAL
+from . import runstats, solver
+from .schema import GPU_CPU_MIN, Req, TERMINAL
 
-try:
-    from x_sched.gates import goodput as GP
-except ImportError:
-    GP = None
-    import importlib.util as _ilu
-    _here = os.path.dirname(os.path.abspath(__file__))
-    for _cand in (os.path.join(_here, '..', 'gates', 'goodput.py'),
-                  os.path.join(_here, '..', 'scripts', 'goodput.py')):
-        if os.path.isfile(_cand):
-            try:
-                _gs = _ilu.spec_from_file_location('xk_goodput', _cand)
-                _mod = _ilu.module_from_spec(_gs)
-                _gs.loader.exec_module(_mod)
-                GP = _mod
-                break
-            except Exception:  # noqa: BLE001
-                GP = None
+from ..gates import goodput as GP
 
 ALIVE = ('starting', 'running')
 FAM_MIN_RUN_S = 600.0
@@ -35,6 +21,16 @@ FAM_CPU_MARGIN = 1.5
 CARD_UTIL_S = 120.0
 SAMPLES_KEEP_S = 14 * 86400.0
 SAMPLES_FLUSH_S = 60.0
+SHADOW_DIFF_CAP = 50
+
+
+def _dispatched_runs(decisions):
+    """Extract dispatched `(task, slot, slots)` tuples from solver `run` decisions."""
+    return {
+        (d.task, d.slot, tuple(d.slots) if d.slots else (d.slot,))
+        for d in decisions
+        if d.kind == 'run'
+    }
 
 
 def _fam_key(t):
@@ -120,7 +116,7 @@ class HubMetricsMixin:
             r = fr
         if fc and rq.vram > 0 and GPU_CPU_MIN <= fc < c and not t.exclusive and not on('cpu_strict'):
             c = fc
-        return rq if (v, r, c) == (rq.vram, rq.ram, rq.cpu) else Req(round(v, 3), rq.sm, round(c, 2), round(r, 3))
+        return rq if (v, r, c) == (rq.vram, rq.ram, rq.cpu) else Req(round(v, 3), rq.sm, round(c, 2), round(r, 3), rq.gpus)
 
     def gp_rows(self):
         names = {(h, str(g.get('i'))): (g.get('name'), (g.get('total') or 0) / 1024) for h, T in self.tele.items() for g in (T or {}).get('gpus') or []}
@@ -201,3 +197,101 @@ class HubMetricsMixin:
             if unknown and t.state not in TERMINAL:
                 out.append(dict(task=t.id, kind='unregistered_artifact', labels=unknown))
         return out + self.portable_advice()
+
+    # ------------------------------------------------------------ Solver shadow-mode comparison & /v1/metrics
+    def _shadow_state(self) -> dict:
+        st = getattr(self, '_shadow', None)
+        if st is None:
+            st = dict(
+                rounds=0,
+                diff_rounds=0,
+                error_rounds=0,
+                active_ms_sum=0.0,
+                shadow_ms_sum=0.0,
+                recent_diffs=collections.deque(maxlen=SHADOW_DIFF_CAP),
+                active_scoring='',
+                shadow_scoring='',
+            )
+            self._shadow = st
+        return st
+
+    def run_solver_shadow(self, snap, now: float, active_decisions, active_ms: float) -> None:
+        """Run an alternate scoring mode in shadow without mutating live state or applying shadow decisions."""
+        shadow_mode = str(self.cfg.get('solver_shadow') or '').strip()
+        active_mode = str((snap.params or {}).get('scoring') or solver.DEFAULTS['scoring']).strip()
+        if not shadow_mode or shadow_mode == active_mode:
+            return
+        st = self._shadow_state()
+        st['active_scoring'] = active_mode
+        st['shadow_scoring'] = shadow_mode
+        saved_starve = dict(solver.LAST_STARVE)
+        try:
+            shadow_snap = dataclasses.replace(snap, params={**(snap.params or {}), 'scoring': shadow_mode})
+            t0 = time.perf_counter()
+            shadow_decisions = solver.solve(shadow_snap, now)
+            shadow_ms = (time.perf_counter() - t0) * 1e3
+            st['rounds'] += 1
+            st['active_ms_sum'] += float(active_ms)
+            st['shadow_ms_sum'] += float(shadow_ms)
+            act_set = _dispatched_runs(active_decisions)
+            shd_set = _dispatched_runs(shadow_decisions)
+            if act_set != shd_set:
+                st['diff_rounds'] += 1
+                entry = dict(
+                    ts=round(float(now), 3),
+                    active_scoring=active_mode,
+                    shadow_scoring=shadow_mode,
+                    active_only=[[t, sl, list(sls)] for t, sl, sls in sorted(act_set - shd_set)],
+                    shadow_only=[[t, sl, list(sls)] for t, sl, sls in sorted(shd_set - act_set)],
+                    active_ms=round(float(active_ms), 3),
+                    shadow_ms=round(float(shadow_ms), 3),
+                )
+                st['recent_diffs'].append(entry)
+                self.log(
+                    'SOLVER_SHADOW_DIFF',
+                    active_scoring=active_mode,
+                    shadow_scoring=shadow_mode,
+                    active_only=entry['active_only'],
+                    shadow_only=entry['shadow_only'],
+                    active_ms=entry['active_ms'],
+                    shadow_ms=entry['shadow_ms'],
+                )
+        except Exception as exc:  # noqa: BLE001 — shadow errors must never disrupt live scheduling
+            st['error_rounds'] += 1
+            self.log('SOLVER_SHADOW_ERROR', active_scoring=active_mode, shadow_scoring=shadow_mode,
+                     error=f'{type(exc).__name__}: {exc}')
+        finally:
+            solver.LAST_STARVE.clear()
+            solver.LAST_STARVE.update(saved_starve)
+
+    def shadow_stats(self) -> dict:
+        """Return rolling solver shadow-mode counters and up to 50 recent dispatch diffs."""
+        st = self._shadow_state()
+        shadow_cfg = str(self.cfg.get('solver_shadow') or '').strip()
+        active_cfg = st['active_scoring'] or str((self.cfg.get('solver') or {}).get('scoring') or solver.DEFAULTS['scoring'])
+        rounds = int(st['rounds'])
+        return dict(
+            enabled=bool(shadow_cfg),
+            active_scoring=active_cfg,
+            shadow_scoring=shadow_cfg,
+            rounds=rounds,
+            diff_rounds=int(st['diff_rounds']),
+            error_rounds=int(st['error_rounds']),
+            diff_rate=round(st['diff_rounds'] / rounds, 4) if rounds else 0.0,
+            active_ms_sum=round(float(st['active_ms_sum']), 3),
+            shadow_ms_sum=round(float(st['shadow_ms_sum']), 3),
+            active_ms_avg=round(float(st['active_ms_sum']) / rounds, 3) if rounds else 0.0,
+            shadow_ms_avg=round(float(st['shadow_ms_sum']) / rounds, 3) if rounds else 0.0,
+            recent_diffs=list(st['recent_diffs']),
+        )
+
+    def metrics_snapshot(self, now=None) -> dict:
+        """Return structured runtime metrics for `/v1/metrics`, including solver shadow statistics."""
+        tnow = time.time() if now is None else now
+        return dict(
+            ts=round(float(tnow), 3),
+            solve_ms=self.view.get('solve_ms', 0.0),
+            decisions=self.view.get('decisions', 0),
+            solver_shadow=self.shadow_stats(),
+            waste=self.view.get('waste'),
+        )

@@ -1,4 +1,4 @@
-"""Regression tests for SF-20261204-0341-a747:
+"""Drive capability routing, pin guards and host migration regression tests:
 1. Drive reachability capability probe (`drive` / `no_drive`) in agent.py + auto-routing
    `rclone` / Drive jobs away from `no_drive` hosts in hub.py / solver.py.
 2. `soften_pin` & `auto_unpin` shared-FS hardcoded absolute-path guard (even under
@@ -17,16 +17,12 @@ import time
 import unittest
 from unittest import mock
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-XK = os.path.dirname(HERE) if os.path.isfile(os.path.join(os.path.dirname(HERE), 'hub.py')) else os.path.join(os.path.dirname(HERE), 'x_sched', 'kernel')
-sys.path.insert(0, XK)
-sys.path.insert(0, HERE)
 
-import agent as A  # noqa: E402
-import hub as H  # noqa: E402
-import solver  # noqa: E402
-import xctl  # noqa: E402
-from schema import Req, SlotV, TaskV  # noqa: E402
+from x_sched.kernel import agent as A  # noqa: E402
+from x_sched.kernel import hub as H  # noqa: E402
+from x_sched.kernel import solver  # noqa: E402
+from x_sched.kernel import xctl  # noqa: E402
+from x_sched.kernel.schema import Req, SlotV, TaskV  # noqa: E402
 
 
 def mk_hub(td: str) -> H.Hub:
@@ -193,7 +189,7 @@ class DriveCapPinMigrateTests(unittest.TestCase):
         self.assertIn('pin_softened', t3.hdr)
 
     def test_host_credentials_pin_and_secret_script_never_soften_under_no_privacy_rules(self):
-        """SF-20261206-2000-1528: host_credentials enum + local secret refs stay hard-pinned; softened API/sealed job restores pin on first off-pool failure."""
+        """host_credentials enum + local secret refs stay hard-pinned; softened API/sealed job restores pin on first off-pool failure."""
         self.hub.cfg['no_privacy_rules'] = True
         self.hub.policy = {'no_privacy_rules': True, 'colab': {'enabled': True}}
         add_host(self.hub, 'node-1', 'pool:shared', self.now, cards={'0': 80.0})
@@ -223,7 +219,7 @@ class DriveCapPinMigrateTests(unittest.TestCase):
         t2 = self.hub.tasks['api-sec-ref']
         self.assertEqual(t2.pools, ['pool:shared'])
         self.assertNotIn('pin_softened', t2.hdr)
-        self.assertIn('本机凭据', t2.hdr.get('pin_kept_why', ''))
+        self.assertIn('host-local credential/secret path', t2.hdr.get('pin_kept_why', ''))
 
         soft_script = (
             '#!/usr/bin/env bash\n'

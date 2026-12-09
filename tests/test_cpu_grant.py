@@ -1,4 +1,4 @@
-"""弹性核数（2026-11-18）：声明是下限，空闲核分一半，封顶 16，近期已加的扣掉。"""
+"""Elastic CPU grants: declared value is the floor, half of free cores granted up to cap 16, minus recent bursts."""
 import os
 import sys
 import threading
@@ -6,8 +6,7 @@ import time
 import unittest
 import unittest.mock
 
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'x_sched', 'kernel'))
-import agent as A  # noqa: E402
+from x_sched.kernel import agent as A  # noqa: E402
 
 
 def mk(busy, cores, cfg=None, jobs=None):
@@ -19,18 +18,18 @@ def mk(busy, cores, cfg=None, jobs=None):
 
 class CpuGrant(unittest.TestCase):
     def test_idle_host_gives_half_of_free_capped(self):
-        self.assertEqual(mk(10, 64).cpu_grant(dict(cpu=2)), 16.0)          # 空闲 ~53 核 → 一半 26 → 封顶 16
-        self.assertEqual(mk(80, 64).cpu_grant(dict(cpu=2)), 4.0)           # 空闲 12.8−4 → 一半 4
-        self.assertEqual(mk(99, 64).cpu_grant(dict(cpu=6)), 6.0)           # 满载：不低于声明
+        self.assertEqual(mk(10, 64).cpu_grant(dict(cpu=2)), 16.0)          # ~53 free cores -> half 26 -> capped at 16
+        self.assertEqual(mk(80, 64).cpu_grant(dict(cpu=2)), 4.0)           # 12.8 - 4 free -> half 4
+        self.assertEqual(mk(99, 64).cpu_grant(dict(cpu=6)), 6.0)           # Saturated: never below declared
 
     def test_recent_grants_are_reserved_and_switch_off(self):
         j = dict(t0=time.time(), cpu_extra=40)
-        self.assertEqual(mk(10, 64, jobs={'x': j}).cpu_grant(dict(cpu=2)), 6.0)   # 57.6−4−40=13.6 → 一半 6
+        self.assertEqual(mk(10, 64, jobs={'x': j}).cpu_grant(dict(cpu=2)), 6.0)   # 57.6 - 4 - 40 = 13.6 -> half 6
         self.assertEqual(mk(10, 64, cfg=dict(cpu_burst=False)).cpu_grant(dict(cpu=2)), 2.0)
         self.assertEqual(mk(None, None).cpu_grant(dict(cpu=3)), 3.0)
 
     def test_stacked_gpu_splits_per_card_burst_cap_and_load_brake(self):
-        # vol 形态：128 核 / 8 卡 → 每卡 16 核；叠 2 个封顶 8，叠 3 个封顶 5，叠 4 个保底 4
+        # 8-GPU host shape: 128 cores / 8 cards -> 16/card; 2 stacked cap 8, 3 cap 5, 4 floor 4
         gpus = {str(i): dict(total_gib=80, limit_gib=79.5, tier='80g') for i in range(8)}
         a = mk(10, 128)
         a.gpus = gpus
@@ -41,9 +40,9 @@ class CpuGrant(unittest.TestCase):
         self.assertEqual(a.cpu_grant(dict(cpu=4, gpu='0', gpu_gib=12)), 5.0)
         a.jobs['j3'] = dict(t0=0, gpu='0', cpu=4, cpu_extra=0)
         self.assertEqual(a.cpu_grant(dict(cpu=4, gpu='0', gpu_gib=12)), 4.0)
-        # 显式申报 --cpu 16 不被静默压低
+        # Explicit --cpu 16 is never silently lowered
         self.assertEqual(a.cpu_grant(dict(cpu=16, gpu='0', gpu_gib=12)), 16.0)
-        # 1 分钟负载 ≥ 0.75 × 128（96）熔断弹性加核，回落到声明值
+        # 1-min load >= 0.75 * 128 (96) trips elastic burst back to declared value
         a_hi = mk(10, 128)
         a_hi.gpus = gpus
         a_hi.host_load1m = 100.0
@@ -52,9 +51,9 @@ class CpuGrant(unittest.TestCase):
     def test_cpu_cap_overload_soft_brake(self):
         a = mk(50, 128, cfg=dict(cpu=218, cpu_auto=False),
                jobs={'j1': dict(cpu=16, cpu_cores=13.0), 'j2': dict(cpu=16, cpu_cores=20.0)})
-        a.host_load1m = 120.0                                              # < 1.35 × 128 (172.8)：保持 218
+        a.host_load1m = 120.0                                              # < 1.35 * 128 (172.8): keep 218
         self.assertEqual(a.cpu_cap(), 218.0)
-        a.host_load1m = 193.0                                              # ≥ 172.8：刹车到当前在跑核数 16+20=36
+        a.host_load1m = 193.0                                              # >= 172.8: brake to running cores 16 + 20 = 36
         self.assertEqual(a.cpu_cap(), 36.0)
 
     def test_stacked_receipt_records_card_util_and_cuda_procs(self):
@@ -73,7 +72,7 @@ class CpuGrant(unittest.TestCase):
             for k in range(7):
                 a.sample(t0 + 200 + k * 60)
         rc = a.receipt(j1)
-        self.assertNotIn('gpu_busy_ratio', rc, '叠卡时不伪造独占 gpu_busy_ratio')
+        self.assertNotIn('gpu_busy_ratio', rc, 'do not fabricate exclusive gpu_busy_ratio when card is stacked')
         self.assertAlmostEqual(rc['card_util_avg'], 0.14, places=3)
         self.assertEqual(rc['card_jobs'], 2)
         self.assertEqual(rc['cuda_procs'], 16)

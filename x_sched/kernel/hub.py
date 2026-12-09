@@ -1,93 +1,77 @@
 #!/usr/bin/env python3
-"""xkernel hub：单进程。内存热状态 + SQLite + JSONL 归档；每轮 收心跳 → 快照 → solver.solve → 应用决策 → 推给 agent。
-所有写操作只在 hub 线程执行（HTTP 线程把操作排队等结果）；只读接口读最近一次快照副本。用法：python3 hub.py hub.json"""
+"""x_sched hub: single-process scheduler daemon.
+
+Maintains hot in-memory state backed by SQLite and JSONL event archives. Each round
+collects heartbeats, builds a Snapshot, runs solver.solve, applies decisions, and pushes
+commands to agents. All mutations run on the hub main thread; read endpoints serve the
+latest published snapshot. Usage: python -m x_sched.kernel.hub hub.json
+"""
 from __future__ import annotations
 import collections, copy, dataclasses, hashlib, hmac, json, math, os, queue, re, statistics, subprocess, sys, threading, time, traceback
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse, parse_qs, unquote
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from schema import (GPU_CPU_MIN, Req, SlotV, HostV, TaskV, RunV, Snapshot, Task, Attempt, Slot, Artifact, DB, TERMINAL,
+from .lifecycle import transition_task
+from .schema import (GPU_CPU_MIN, Req, SlotV, HostV, TaskV, RunV, Snapshot, Task, Attempt, Slot, Artifact, DB, TERMINAL,
                     header, task_from_header, to_doc)
-import runstats
-import solver
-import policy_limits
-from portable import PortableHub     # 11-20 可移植作业：产物登记、回 home、输入解析、解钉迁移、经 hub-host 中转（relay.py）
-from hub_array import HubArrayMixin
-from hub_metrics import HubMetricsMixin
-from hub_http import _ReusableHTTPServer, make_handler, run_hub_main, show, why
-try:
-    from x_sched.gates import halving, goodput as GP, pin_policy as PIN
-except ImportError:
-    sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'gates'))
-    import halving, goodput as GP, pin_policy as PIN
+from . import runstats
+from . import solver
+from . import policy_limits
+from .portable import PortableHub     # Portable task output registration, input resolution, and relay transfers
+from .hub_array import HubArrayMixin
+from .hub_breaker import FamilyBreaker
+from .hub_drive import DriveLeaseCoordinator
+from .hub_metrics import HubMetricsMixin
+from .hub_http import _ReusableHTTPServer, make_handler, run_hub_main, show, why
+from ..gates import halving, goodput as GP, pin_policy as PIN, profiles as policy_profiles
+from ..providers import Provider, ProviderRegistry, ColabProvider, ShellProvider, build_shell_providers
+from ..providers.colab import (
+    COLAB_POOL, COLAB_AUTO, COLAB_HELPERS, RC_STAGE, RC_ENV, COLAB_STAGE_MAX,
+    COLAB_BACKOFF_S, COLAB_BACKOFF_MAX, COLAB_RELAY_POOL, COLAB_DENY_INPUTS,
+    COLAB_MAX_UPLOAD_MIB, COLAB_BIG, _CA_VLLM, _CA_VLLM_INSTALL, _CA_ENV,
+    _CA_RED, _CA_CRED_ONLY, _CA_SEG, _CA_ABS, _CA_PATH, _CA_WORK, _CA_DATA,
+    _CA_BLOB, _ENV_FALLBACK_RE, _match_red_patterns, script_unaliased_abs_paths,
+    _ca_bad_path, colab_static_block, colab_work_reads, colab_denied, script_data_mounts,
+)
 
-DOOM_AFTER_S = 3600.0     # 11-20 #4：就绪满 60 分钟仍被纯配置原因挡住 → 判失败
-DOOM_STATIC = ('pool ', 'missing capability', 'Colab 只接收', 'needed artifact has no replica anywhere')
-GPU_OOM_MAX = 2           # 11-20 #3：GPU 显存不足自动加量换卡的最多次数
+DOOM_AFTER_S = 3600.0     # Fail ready tasks blocked purely by static config issues after 60 min
+DOOM_STATIC = ('pool ', 'missing capability', 'Colab only', 'Colab requires', 'needed artifact has no replica anywhere')
+GPU_OOM_MAX = 2           # Max automatic VRAM escalations on genuine GPU OOM
 CO_LOC_OOM_MAX = 3        # Co-location GPU OOM free re-schedule cap (keeps original VRAM quota, avoids congested slot)
-FAM_MIN_RUN_S = 600.0     # 未结束/失败尝试的同族样本门槛（10 分钟，避开秒退 0 峰值）
-FAM_MIN_DONE_S = 45.0     # 2026-11-23：正常 done 的短评测作业（中位 73s）满 45s 且有有效峰值即入样本库，打通校准与叠放闭环
-FAM_RAM_MARGIN = 1.2      # 11-19：同族主机内存估计 = 各作业 PSS 峰值的 P95 × 1.2
-FAM_CPU_MARGIN = 1.5      # 2026-11-23：同族 CPU 实测校准余量（P95 × 1.5，下限 GPU_CPU_MIN=4 核，治理 88% 作业 16 核虚报）
-QUOTA_COOLDOWN_S = 180.0  # 2026-11-23：gpu-cluster+h200 撞账号额度上限（rc=2）时整组冷却，不再 2s 后轮番撞同组其余卡
-CODE_GC_KEEP_S = 3 * 86400.0  # 2026-11-23：~/.xkernel/code 快照 3 天 TTL 清理（绝不删热库中任何任务引用的快照）
+FAM_MIN_RUN_S = 600.0     # Min runtime for incomplete/failed attempts to enter family calibration (avoids 0-peak fast fails)
+FAM_MIN_DONE_S = 45.0     # Min runtime for successful short tasks with valid peaks to enter family calibration
+FAM_RAM_MARGIN = 1.2      # Family host RAM estimate = P95 PSS peak * 1.2
+FAM_CPU_MARGIN = 1.5      # Family CPU calibration margin (P95 * 1.5, floored at GPU_CPU_MIN)
+QUOTA_COOLDOWN_S = 180.0  # Group-wide cooldown when an acquirable quota_group hits its account cap (rc=2)
+CODE_GC_KEEP_S = 3 * 86400.0  # Code snapshot TTL for unreferenced archives in ~/.xkernel/code
 STATIC_LOST_PREFIXES = ('lost: code snapshot unsafe path', 'lost: code snapshot sha256 mismatch')
-RAM_OVER_X = 1.5          # 11-19：在跑作业主机内存实测（P95）超过声明 1.5 倍 → status/snapshot 标 ram_over
-CARD_UTIL_S = 120.0       # 11-19 叠放闸门：卡 util 取近 2 分钟心跳均值（nvidia-smi 瞬时值抖动大）
-CPU_LEND_WINDOW_S, CPU_LEND_FRAC, CPU_LEND_RESTORE = 900.0, 0.25, 0.8    # 11-21 GPU 作业用不上的 CPU 借出（cfg cpu_lend 可覆盖/关闭）
-SAMPLES_KEEP_S, SAMPLES_FLUSH_S = 14 * 86400.0, 60.0    # 11-19：测量样本（吞吐/同族/卡 util）落 hub.db samples 表，最多每 60 s 写一次，保留 14 天
-PIN_UNPIN_S = 1800.0      # 11-19：--machines 钉住、未写 pin_reason、数据标签都已登记的作业，等满 30 分钟自动降为软偏好
-from agent import sign
-import cluster as _cluster_mod
+RAM_OVER_X = 1.5          # Flag ram_over when running attempt P95 host RAM exceeds 1.5x declared RAM
+CARD_UTIL_S = 120.0       # Rolling window for slot GPU utilization average (smooths transient spikes)
+CPU_LEND_WINDOW_S, CPU_LEND_FRAC, CPU_LEND_RESTORE = 900.0, 0.25, 0.8    # Idle CPU lending defaults (overridable via cfg.cpu_lend)
+SAMPLES_KEEP_S, SAMPLES_FLUSH_S = 14 * 86400.0, 60.0    # Persist calibration/throughput/util samples to SQLite (<=1/min, 14d retention)
+PIN_UNPIN_S = 1800.0      # Auto-soften legacy --machines pins without pin_reason after 30 min ready wait
+from .agent import sign
+from . import hooks
+from . import cluster as _cluster_mod
 
 ALIVE = ('starting', 'running')
 POLICY_HOST, POLICY_TWINS = _cluster_mod.policy_host_maps()
-MODE_RANK = {'收敛': 0, '正常': 1, '激进': 2}
+MODE_RANK = {'gentle': 0, 'balanced': 1, 'greedy': 2}
 MODE_TABLE = {
-    '收敛': dict(share_util_pct=20.0, gpu_margin_gib=4.0, pack=0.88, stack_heavy=False, stack_probe_s=900.0, tier_over=6.0),
-    '正常': dict(share_util_pct=50.0, gpu_margin_gib=2.0, pack=0.92, stack_heavy=True, stack_probe_s=600.0, tier_over=3.0),
-    '激进': dict(share_util_pct=75.0, gpu_margin_gib=1.0, pack=0.96, stack_heavy=True, stack_probe_s=180.0, tier_over=1.0),
+    'gentle': dict(share_util_pct=20.0, gpu_margin_gib=4.0, pack=0.88, stack_heavy=False, stack_probe_s=900.0, tier_over=6.0),
+    'balanced': dict(share_util_pct=50.0, gpu_margin_gib=2.0, pack=0.92, stack_heavy=True, stack_probe_s=600.0, tier_over=3.0),
+    'greedy': dict(share_util_pct=75.0, gpu_margin_gib=1.0, pack=0.96, stack_heavy=True, stack_probe_s=180.0, tier_over=1.0),
 }
-V3_DEAD = ('FAILED', 'CANCELLED', 'SUPERSEDED')
+_MODE_ALIASES = {
+    'gentle': 'gentle', 'conservative': 'gentle', '\u6536\u655b': 'gentle',
+    'balanced': 'balanced', 'normal': 'balanced', '\u6b63\u5e38': 'balanced',
+    'greedy': 'greedy', 'aggressive': 'greedy', '\u6fc0\u8fdb': 'greedy',
+}
 
-# ------------------------------------------------------------ 11-19 自动 Colab 资格（用户：“有任务在排队，按理应该自动用 colab 算力”）
-# 没声明 requires_cap=colab 的作业，满足下列全部条件时 hub 在 build_snapshot 里给它补上 colab 能力（TaskV.requires_cap 加
-# colab + colab_auto），求解器就把 Colab（pool:drive）当成可去的池；判定在 hub 预计算，不进求解器热循环。
-# 隐私判定是保守白名单：拿不准就不去。工作区红线：Colab 绝不引用 sealed 路径、冻结 test 数据不解包、MIMIC 绝不进 Colab。
-COLAB_POOL = 'pool:drive'
-COLAB_AUTO = 'colab_auto'                 # TaskV.requires_cap 里的标记：自动资格（不享受 burn 模式的 Colab 优先，只溢出排队）
-COLAB_HELPERS = ('tools/scripts/xpool_torch.py', 'tools/scripts/job_progress.py')   # colab.py 自动随包带的公共小工具
-RC_STAGE = 76                             # colab.py：上传/准备失败的退出码
-RC_ENV = 79                               # 11-20 colab.py：VM 上按 # env=<tag> 建/恢复环境或探针失败（不是作业代码的错，也不是 76）
-COLAB_STAGE_MAX = 2                       # 同族连续 2 次准备失败 → 退避停派 Colab（含声明 colab 的作业）并告警
-COLAB_BACKOFF_S, COLAB_BACKOFF_MAX = 600.0, 6 * 3600.0   # 11-20 用户“colab 当普通算力池”：rc 76/75 是暂时的 → 指数退避 10 min×2^(n−1)，封顶 6 h，首次成功清零
-COLAB_RELAY_POOL = _cluster_mod.colab_relay_pool()
-# 11-20 封存/冻结参照输入（含 dataset-a held-out-7 参照）：无论登记成什么，一律不进 Colab/Drive（hub.json colab_deny_inputs 可追加）
-COLAB_DENY_INPUTS = _cluster_mod.colab_settings()['deny_inputs']
-COLAB_MAX_UPLOAD_MIB = 100.0              # 代码包上限（compute_policy colab.max_upload_mib 覆盖），与 colab.py MAX_UPLOAD_MIB 一致
-COLAB_BIG = 16 * 2**20                    # colab.py BIG：≥16 MiB 的文件走 Drive 预热，不进代码包
-_CA_VLLM = re.compile(r'vllm', re.I)
-_CA_VLLM_INSTALL = re.compile(r'pip3?\s+install[^\n]*vllm', re.I)
-_CA_ENV = re.compile(r'^\s*#\s*colab_env=\S+', re.M)
-# 全文红线：脚本任何位置出现即不去（no_privacy_rules=True 时仅保留凭据/SSH 私钥安全与 privacy_hard_exclude 永久排除路径）
-_CA_RED = re.compile(r'sealed|mimic|physionet|id_ed25519|\.ssh/|credential', re.I)
-_CA_CRED_ONLY = re.compile(r'id_ed25519|\.ssh/|\.secrets/|rclone[^/\s]*\.conf|(?:^|[\s"\'/=])\.env(?:\.|$|[\s"\'/])', re.I)
 DEFAULT_HARD_EXCLUDE = ()
-# 路径/标签红线（按段匹配）：test 集、私有目录、密钥
-_CA_SEG = re.compile(r'^(tests?|test[-_.].*|.*[-_]tests?|holdout|held-?out|private|keys?|secrets?|\.env.*|.*token.*)$', re.I)
-# 主机绝对路径：Colab VM 上不存在（作业只能用 $XP_WORK / $XP_DATA / 相对路径）
-_CA_ABS = re.compile(r'(?<![\w$}.~-])/(data|storage|home|root|mnt|nfs|opt|srv|scratch|Users|media|public|share|workspace)(/|\b)')
-_CA_PATH = re.compile(r'[\w.$/{}~-]*/[\w.$/{}~-]*')
-# $XP_WORK/<相对路径>：Colab VM 上只有代码快照（# code=）+ 公共小工具 + 作业自己写的 outputs；权重/数据类文件代码快照不带
-_CA_WORK = re.compile(r'\$\{?XP_WORK\}?/([\w./-]+)')
-_CA_DATA = re.compile(r'\$\{?XP_DATA\}?/([\w.-]+)')
-_CA_BLOB = re.compile(r'\.(pt|pth|ckpt|safetensors|bin|npy|npz|h5|parquet|tar|zst|zip|gz|pkl|joblib|onnx)$', re.I)
 # Detect scripts directly invoking rclone / Google Drive remotes or configs
 _DRIVE_SCRIPT_RE = re.compile(r'\brclone\b|gdrive[-_a-z0-9]*:|--rclone[-_]conf|rclone[^/\s]*\.conf|googleapis\.com/drive', re.I)
-# Portable env fallback expressions (${XK_STAGE_...:-/storage/...}) are not hardcoded host paths
-_ENV_FALLBACK_RE = re.compile(r'\$\{(?:XK_STAGE_[A-Za-z0-9_]+|XP_STAGE_[A-Za-z0-9_]+|XP_DATA|XP_WORK|XP_PY):-[^}]+\}')
-# 2026-12-07 (SF-20261206-2000-1528): Keep hard pin when script references host-local API credentials/secrets.
+# Keep hard pin when script references host-local API credentials/secrets.
 _LOCAL_CRED_SCRIPT_RE = re.compile(
     r'(?:\$HOME|\$\{HOME\}|~|/home/[^/\s]+)/[^\s"\']*(?:\.secrets/|credentials?|\.env\b)'
     r'|(?:^|[\s"\'/=])\.secrets/'
@@ -106,118 +90,10 @@ def script_local_cred_refs(script):
     return [m.group(0).strip() for m in _LOCAL_CRED_SCRIPT_RE.finditer(body)]
 
 
-def script_unaliased_abs_paths(script, path_aliases=None):
-    """Return unaliased host/shared-FS absolute path prefixes in executable script lines."""
-    body = '\n'.join(x for x in (script or '').splitlines() if not x.lstrip().startswith('#'))
-    body = _ENV_FALLBACK_RE.sub('$XP_DATA/_env_fallback', body)
-    for phys in sorted((path_aliases or {}).keys(), key=len, reverse=True):
-        if phys:
-            body = re.sub(r'(?<![A-Za-z0-9_.\-/])' + re.escape(phys) + r'(?=$|[\s"\'/,:;)\]}])', '$XP_DATA/_aliased', body)
-    seen = []
-    for m in _CA_ABS.finditer(body):
-        tok = m.group(0)
-        if tok not in seen:
-            seen.append(tok)
-    return seen
-
-
 def script_needs_drive(script):
     """Return True if executable script lines invoke rclone or Google Drive remotes/configs."""
     body = '\n'.join(x for x in (script or '').splitlines() if not x.lstrip().startswith('#'))
     return bool(_DRIVE_SCRIPT_RE.search(body))
-
-
-def _ca_bad_path(p):
-    return next((seg for seg in str(p).replace('\\', '/').split('/') if seg and _CA_SEG.match(seg)), None)
-
-
-def colab_static_block(t, no_privacy=False, hard_exclude=()):
-    """作业自身（脚本/头/代码）的自动 Colab 资格；'' = 通过，否则返回第一条不满足的原因。结果只依赖作业本身，可按作业缓存。
-    no_privacy=True 时取消一般数据/作业隐私红线，但永久保留凭据/SSH 私钥安全与 hard_exclude 硬拦截；
-    已由 path_aliases 映射的物理路径不触发绝对路径拦截。"""
-    if not no_privacy and t.privacy_tier != 'normal':
-        return f'privacy_tier={t.privacy_tier}（只有 normal 自动上 Colab）'
-    if t.items:
-        return 'TaskArray 暂不上 Colab'
-    text = t.script or ''
-    m = (_CA_CRED_ONLY if no_privacy else _CA_RED).search(text)
-    if m:
-        return f'脚本出现红线词 {m.group(0)!r}（{"凭据/SSH 密钥不进 Colab" if no_privacy else "sealed/MIMIC/密钥不进 Colab"}）'
-    if hard_exclude:
-        tl = text.lower()
-        for pat in hard_exclude:
-            if pat and pat in tl:
-                return f'脚本命中永久排除路径 {pat!r}（严禁上 Colab/Drive）'
-    try:
-        h = header(text)
-    except ValueError as e:
-        return f'脚本头解析失败：{e}'
-    outs = h.get('outputs') or []       # 11-20：不再强制 # outputs=（没写时 VM 自动收集作业目录里 t0 之后新建/改过的文件）
-    for o in outs:
-        if o.startswith('/') or '..' in o.split('/') or (not no_privacy and _ca_bad_path(o)):
-            return f'outputs 路径不合规：{o}'
-    hdr = t.hdr or {}
-    code = [c.rstrip('/') for c in (hdr.get('code') or []) if c]
-    nf = [n.rstrip('/') for n in (hdr.get('needs_files') or []) if n]
-    if not hdr.get('code_sha') or not code:
-        return '没有代码快照（提交时 xctl 打的 code_sha）：代码无法随包分发到 Colab'
-    for n in nf:
-        if n not in COLAB_HELPERS and not any(n == c or n.startswith(c + '/') for c in code):
-            return f'needs_files {n} 不在代码快照（# code=）里：Colab 侧拿不到'
-    if hard_exclude:
-        for p in list(t.artifacts_in) + code + nf + outs:
-            pl = str(p or '').lower()
-            for pat in hard_exclude:
-                if pat and pat in pl:
-                    return f'路径/标签 {p} 命中永久排除路径 {pat!r}（严禁上 Colab/Drive）'
-    if not no_privacy:
-        for p in list(t.artifacts_in) + code + nf + outs:
-            bad = _ca_bad_path(p) or (_CA_RED.search(p) and p)
-            if bad:
-                return f'needs/代码路径 {p} 命中隐私红线（{bad}）'
-        for tok in _CA_PATH.findall(text):
-            if tok.startswith('#!'):
-                continue
-            bad = _ca_bad_path(tok)
-            if bad:
-                return f'脚本路径 {tok} 命中隐私红线段 {bad!r}'
-    unaliased_abs = script_unaliased_abs_paths(text, hdr.get('path_aliases'))
-    if unaliased_abs:
-        return f'脚本引用主机绝对路径 {unaliased_abs[0]}…（Colab VM 上没有；改用 $XP_WORK/$XP_DATA）'
-    # 11-20：脚本读的 $XP_WORK 路径（检查点、source/、readout…）不再静态拒绝：colab_auto_check 按 hub-host 副本/可中转判定，
-    # colab.py 从 hub-host 的 XP_WORK 随包带上（≥16 MiB 的走 Drive 内容寻址缓存）
-    return ''
-
-
-def colab_work_reads(t):
-    """作业读的 $XP_WORK 相对路径（不含自己的产物、根目录参数）：Colab 侧要从 hub-host 随包带上的输入。"""
-    import relay as _R
-    hdr = t.hdr or {}
-    try:
-        decl = hdr.get('outputs') if hdr.get('outputs') is not None else (header(t.script or '').get('outputs') or [])
-    except ValueError:
-        decl = []
-    outs = _R.outputs_of(t.script, decl)
-    return [r for r in _R.inputs_of(t.script, outs, hdr.get('code') or [])[1] if r not in COLAB_HELPERS]
-
-
-def colab_denied(rel, extra=()):
-    """输入路径是否命中 Colab 红线（隐私段、红线词、封存参照清单）；返回命中的说明或 ''。"""
-    rel = str(rel)
-    bad = _ca_bad_path(rel) or (_CA_RED.search(rel) and _CA_RED.search(rel).group(0))
-    if bad:
-        return f'隐私红线（{bad}）'
-    for d in tuple(COLAB_DENY_INPUTS) + tuple(extra or ()):
-        d = d.strip('/')
-        if d and (rel == d or rel.startswith(d + '/') or d.startswith(rel.rstrip('/') + '/')):
-            return f'封存/冻结参照 {d}（不进 Colab/Drive）'
-    return ''
-
-
-def script_data_mounts(text):
-    """脚本里引用的 $XP_DATA/<目录名>（Colab 上必须都由 needs 标签的 Drive 副本挂出来）。"""
-    body = '\n'.join(x for x in (text or '').splitlines() if not x.lstrip().startswith('#'))
-    return frozenset(_CA_DATA.findall(body))
 
 
 _CALIB_TOK = re.compile(r'((?:^|(?<=-))(?:p\d+r\d+|v\d+(?:\.\d+)?|r\d+)(?=-|$))|\d+', re.I)
@@ -230,21 +106,19 @@ def calib_key(fam):
 
 
 def fam_key(t):
-    """11-20 打包作业（# packed=K>1）：显存约 K 倍激活，不能借单 run 族的 P95 校准和轻重判定 → 校准/叠放用的族键加 :packK；
-    自己的实测样本出来前按申报值记账、按重训练不叠放（solver.heavy：没有样本即重）。作业族熔断、family hold 仍用 t.family。"""
+    """Calibration/stacking family key; appends :packK for packed tasks (# packed=K>1) so they do not reuse single-run estimates."""
     k = int((t.hdr or {}).get('packed') or 0)
     return f'{t.family}:pack{k}' if k > 1 else t.family
 
 
 def task_kind(t):
-    """11-19 作业类型（# kind=，存 hdr['kind']）；不认识的值或没声明返回 ''（solver 按旧规则）。"""
+    """Return normalized task kind (# kind=), or '' if undeclared or unrecognized."""
     k = str((t.hdr or {}).get('kind') or '').strip().lower()
     return k if k in solver.KINDS else ''
 
 
 def robust_peak(v, margin):
-    """同族显存估计：先去掉超过中位数 2.5 倍的离群值（容器机整卡反推会误把别人的显存算进来，如 64.7 GiB）；
-    样本 ≥5 取 P90×1.2，否则取剩余最大值×margin。"""
+    """Estimate family VRAM demand after dropping >2.5x median outliers (P90*1.2 for >=5 samples, else max*margin)."""
     v = sorted(v)
     med = v[len(v) // 2]
     v = [x for x in v if x <= 2.5 * med] or v
@@ -252,14 +126,12 @@ def robust_peak(v, margin):
 
 
 
-SYNC_WAIT_STATES = ('measuring',)   # 11-20 13:5x：只等产物测量登记；回 home 的复制（syncing/sync_failed）不挡下游——输入可从上游所在池直接中转，回 vol 走 0.4 MB/s 链路曾挡住 16 个 GPU 作业、全池空转
-SYNC_WAIT_MAX_S = 3600   # 11-20 #1：等待门默认超时 60 分钟（AGENTS.md），超时放行
+SYNC_WAIT_STATES = ('measuring',)   # Wait only for output measurement/registration; background home sync does not block downstream
+SYNC_WAIT_MAX_S = 3600   # Default sync gate timeout (60 min) to avoid indefinite waits
 
 
 def sync_gate(parents, now, limit_s=SYNC_WAIT_MAX_S):
-    """11-20 07:5x（vision：M7 s2、M11 s1 打分两次报 missing npz）：上游作业 done 只代表跑完，可移植作业的产出还要中转回 line home。
-    返回产出仍在回 home 路上（measuring / syncing / sync_failed 重试中）的上游 id；上游结束超过 limit_s 仍没回来就不再挡（防死等，
-    hub 日志与面板会显示 sync_failed）。没有 sync 记录、已 synced / home / restricted / too_big 的不挡。"""
+    """Return parent task IDs whose outputs are still in SYNC_WAIT_STATES within limit_s of completion."""
     out = []
     for p in parents:
         if p is None:
@@ -279,7 +151,7 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
         self.db = DB(p(cfg.get('db', 'xkernel.db')), p(cfg['archive_dir']) if cfg.get('archive_dir') else None)
         st = self.db.load()
         self.tasks, self.items, self.attempts, self.slots, self.artifacts = st['tasks'], st['items'], st['attempts'], st['slots'], st['artifacts']
-        for t in self.tasks.values():                 # 11-19：老作业补上 GPU 作业最少 4 核的记账
+        for t in self.tasks.values():                 # Enforce minimum GPU CPU core accounting for active tasks
             if t.req.vram > 0 and t.req.cpu < GPU_CPU_MIN and t.state not in TERMINAL:
                 t.req = dataclasses.replace(t.req, cpu=GPU_CPU_MIN)
                 self.db.put_task(t)
@@ -287,80 +159,75 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
         for r in st['replicas']:
             self.replicas.setdefault(r['artifact'], {})[r['pool']] = r['path']
         pools = {h: [v] if isinstance(v, str) else list(v) for h, v in cfg.get('pools_of_host', {}).items()}
-        self.pool_of = {h: v[0] for h, v in pools.items()}            # 本机池（工作区）
-        self.pools_of = pools                                          # 本机池 + 共享池（如 gpu-cluster 的 pool:gpu-node-c）
-        from schema import norm_pools
-        for t in self.tasks.values():                                  # 12-02（SF-1156-b3e1）：重启时自愈历史未带 pool: 前缀的待跑作业
+        self.pool_of = {h: v[0] for h, v in pools.items()}            # Primary host-local pool
+        self.pools_of = pools                                          # Primary pool plus shared pools (e.g. shared NFS pool)
+        from .schema import norm_pools
+        for t in self.tasks.values():                                  # Normalize legacy pool names missing the pool: prefix on restart
             if t.pools and t.state not in TERMINAL:
                 fixed_p = norm_pools(t.pools, self.pool_of)
                 if fixed_p and fixed_p != list(t.pools):
                     t.pools = fixed_p
                     self.db.put_task(t)
-        self.v3_states, self.v3_polled, self.cool, self.host_missing_files = {}, 0.0, {}, {}
-        self.done_host, self.v3_hosts = {}, {}
+        self.cool, self.host_missing_files = {}, {}
+        self.done_host = {}
         for a in sorted(self.attempts.values(), key=lambda a: a.finished_ts or 0):
             if a.state == 'done':
                 self.done_host[a.task] = a.host
         self.hosts, self.cmds, self.wake, self.cmd_lock = {}, {}, {}, threading.Lock()
-        self._acquire_locks, self._acquire_mu = {}, threading.Lock()   # 2026-11-23：按 quota_group 串行化外部预约/释放，防并发竞态超订
+        self._acquire_locks, self._acquire_mu = {}, threading.Lock()   # Serialize external acquire/release per quota_group to prevent overbooking
         self._mirror_sem, self._mirror_inflight, self._mirror_lock, self._mirror_runner = threading.Semaphore(2), set(), threading.Lock(), None
-        self._colab_expiry_cache = (0.0, None)
-        self.tele = {}                     # host -> 最近一次遥测（agent 每 2 s 推）
+        self.tele = {}                     # host -> latest telemetry payload pushed by agent
         self.staging, self.seen, self.log_rows, self.actor = {}, collections.OrderedDict(), [], None
         self.fam = {}                      # (family, tier) -> {'vram':[], 'sm':[], 'ram':[]}
-        self.fam_new = {}                  # 11-19：待落库的同族样本 attempt -> (ts, doc)（flush_samples 写 samples 表）
-        for a in self.attempts.values():   # 11-19：重启（每次部署）后从热库里近 24 h 结束的尝试重建同族样本，校准不用从零攒
+        self.fam_new = {}                  # Pending family samples attempt -> (ts, doc) flushed to SQLite
+        for a in self.attempts.values():   # Rebuild family calibration samples from recent finished attempts on restart
             if a.state not in ALIVE:
                 self.fam_add(a, a.finished_ts or 0.0)
-        self.calib, self.booked, self.ram_over = {}, {}, {}   # 每轮 build_snapshot 算：task -> 校准后 Req；attempt -> 记账 D；attempt -> 实测/声明
-        self.cpu_lend_back = {}            # 11-21：attempt -> 上次恢复时刻（恢复后 cooldown_s 内不再借出，防来回抖动）
-        self.cpu_lend = {}                 # 11-21：attempt -> dict(orig, lent, since, avg)（GPU 作业用不上的 CPU 借出，名下不变；见 cpu_lend_adjust）
-        # 11-19 family 熔断（vision 请求 3）：1 小时内同族同原因失败 ≥ breaker_n 个 → 整族暂停、不再自动重试；compute_watch 读文件告警卡主
-        self.fam_fail = {}                 # (family, reason) -> [ts]
-        self.fam_auto = {}                 # family -> [自动解除熔断的时间戳]（防抖）
-        self.hold_path = p(cfg.get('family_hold', os.path.join(os.path.dirname(p(cfg.get('db', 'xkernel.db'))), 'family_hold.json')))
-        try:
-            self.fam_hold = json.load(open(self.hold_path))
-        except (OSError, ValueError):
-            self.fam_hold = {}
-        # 11-19 自动 Colab：自动派去 Colab 后失败过的作业族（family -> {ts, task, attempt, reason}），不再自动派；持久化到 ~/.xkernel
-        self.colab_fail_path = p(cfg.get('colab_auto_fail', os.path.join(os.path.dirname(p(cfg.get('db', 'xkernel.db'))), 'colab_auto_fail.json')))
-        try:
-            with open(self.colab_fail_path) as f:
-                self.colab_fail = json.load(f)
-        except (OSError, ValueError):
-            self.colab_fail = {}
-        # 11-20 逐轮淘汰：组状态（保留线、红线封禁）持久化到 ~/.xkernel/halving.json；成员上报与结论在作业 hdr
-        self.hv_path = p(cfg.get('halving_state', os.path.join(os.path.dirname(p(cfg.get('db', 'xkernel.db'))), 'halving.json')))
+        self.calib, self.booked, self.ram_over = {}, {}, {}   # Per-round snapshots: task -> calibrated Req; attempt -> booked Req; attempt -> RAM ratio
+        self.cpu_lend_back = {}            # attempt -> last restore timestamp (enforces cooldown before lending again)
+        self.cpu_lend = {}                 # attempt -> dict(orig, lent, since, avg) for idle CPU accounting loans
+        db_dir = os.path.dirname(p(cfg.get('db', 'xkernel.db')))
+        # Composed subsystems: family circuit breaker, Drive write-lease coordinator, and elastic provider registry
+        _log_cb = lambda ev, **kw: self.log(ev, **kw)
+        _alert_cb = lambda msg, where='colab': self.alert(msg, where)
+        hold_path = p(cfg.get('family_hold', os.path.join(db_dir, 'family_hold.json')))
+        self.breaker = FamilyBreaker(self.cfg, hold_path, log_fn=_log_cb, alert_fn=_alert_cb, mark_dirty=self._mark_dirty)
+        self.drive = DriveLeaseCoordinator(self.cfg, log_fn=_log_cb, mark_dirty=self._mark_dirty)
+        shell_provs = build_shell_providers(self.cfg)
+        self.shell_provider = next(prov for prov in shell_provs if prov.name == 'shell')
+        colab_fail_path = p(cfg.get('colab_auto_fail', os.path.join(db_dir, 'colab_auto_fail.json')))
+        self.colab = ColabProvider(self, fail_path=colab_fail_path, shell=self.shell_provider)
+        self.providers = ProviderRegistry([self.colab, *shell_provs])
+        # Successive halving state persisted to halving.json; per-task reports live in task.hdr
+        self.hv_path = p(cfg.get('halving_state', os.path.join(db_dir, 'halving.json')))
         try:
             with open(self.hv_path) as f:
                 self.hv = halving.Engine(json.load(f))
         except (OSError, ValueError):
             self.hv = halving.Engine()
         self.hv_ts = 0.0
-        self.colab_auto, self.colab_why, self._colab_static, self._colab_pkg = frozenset(), {}, {}, {}   # 本轮有自动资格的作业；task -> 原因（'' = 有资格）；静态判定缓存
-        self.rate_obs = {}                # attempt -> (family, tier, 同卡同族数 n, 速率/s, ts)：吞吐实测（11-18）
-        self.n1_path = p(cfg.get('n1_ref', os.path.join(os.path.dirname(p(cfg.get('db', 'xkernel.db'))), 'n1_ref.json')))
-        try:                              # 11-20：各族 n=1 速率参照 {"族|卡型": [速率, ts]}，近 7 天，跨重启保留
+        self.rate_obs = {}                # attempt -> (family, tier, co-located count n, rate/s, ts)
+        self.n1_path = p(cfg.get('n1_ref', os.path.join(db_dir, 'n1_ref.json')))
+        try:                              # Per-(family, tier) solo throughput reference {"family|tier": [rate, ts]}
             with open(self.n1_path) as f:
                 self.n1 = json.load(f)
         except (OSError, ValueError):
             self.n1 = {}
-        self.gp, self.gp_ts, self.n1_saved = {}, 0.0, 0.0     # 每 60 s 重算一次：{ref, best, waste, live}
-        self.card_util = {}               # slot -> [(ts, util 0..1)]：心跳里的卡 util，叠放闸门“卡还有余量”用（11-19）
-        self.samples_ts, self.samples_pruned = time.time(), 0.0     # 启动后第一次落库就剪一次 14 天前的
-        self.load_samples(time.time())    # 11-19：重启后接上吞吐 k→k+1 样本、同族 vram/sm/ram（含 :packK）、卡 util
+        self.gp, self.gp_ts, self.n1_saved = {}, 0.0, 0.0     # Recomputed every 60s: {ref, best, waste, live}
+        self._shadow_state()                                  # Rolling solver shadow-mode counters
+        self.card_util = {}               # slot -> [(ts, util 0..1)] rolling slot utilization samples
+        self.samples_ts, self.samples_pruned = time.time(), 0.0
+        self.load_samples(time.time())    # Reload persisted throughput, calibration, and slot-util samples
         self.q, self.dirty, self.seq = queue.Queue(), True, int(time.time() * 1000)
         self.last_loop_ts = time.time()
-        self._drive_leases = {}
-        self.dispatch_hold = {}           # task -> {host, pool, slot, missing, detail, ts}：apply() 阻断派发原因（why 用）
-        self._drive_backoff = {'until': 0.0, 'level': 0, 'last_hit': 0.0, 'hits': 0, 'reason': '', 'by': ''}
-        self._drive_host_backoff = {}     # host -> {until, level, last_hit, hits, reason, by}（per-host 429 egress backoff）
+        self.dispatch_hold = {}           # task -> {host, pool, slot, missing, detail, ts}: apply() hold reasons for why()
         self.portable_init(p)
         if hasattr(self, 'relay') and self.relay is not None:
             self.relay.drive_gate = self._relay_drive_gate
             self.relay.on_drive_rate_limit = self._relay_drive_rate_limit
         self.policy_path = p(cfg['policy_path']) if cfg.get('policy_path') else None
+        if self.policy_path:                       # production hub: default alert/audit sinks live next to hub.json
+            hooks.configure(state_dir=os.path.abspath(base))
         self.policy = json.load(open(self.policy_path)) if self.policy_path and os.path.exists(self.policy_path) else {}
         agent_path = p(cfg.get('agent_path', os.path.join(os.path.dirname(os.path.abspath(__file__)), 'agent.py')))
         self.agent_code = open(agent_path, 'rb').read()
@@ -375,7 +242,26 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
         if cfg.get('import_machines'):
             self.import_machines(p(cfg['import_machines']))
 
-    # ------------------------------------------------------------ 线程模型
+    def _mark_dirty(self):
+        self.dirty = True
+
+    # Compatibility properties forwarding to composed subsystems (`breaker`, `colab`, `drive`)
+    fam_hold = property(lambda self: self.breaker.fam_hold, lambda self, v: setattr(self.breaker, 'fam_hold', v))
+    fam_fail = property(lambda self: self.breaker.fam_fail, lambda self, v: setattr(self.breaker, 'fam_fail', v))
+    fam_auto = property(lambda self: self.breaker.fam_auto, lambda self, v: setattr(self.breaker, 'fam_auto', v))
+    hold_path = property(lambda self: self.breaker.hold_path, lambda self, v: setattr(self.breaker, 'hold_path', v))
+    colab_fail = property(lambda self: self.colab.fail, lambda self, v: setattr(self.colab, 'fail', v))
+    colab_fail_path = property(lambda self: self.colab.fail_path, lambda self, v: setattr(self.colab, 'fail_path', v))
+    colab_auto = property(lambda self: self.colab.auto, lambda self, v: setattr(self.colab, 'auto', v))
+    colab_why = property(lambda self: self.colab.why, lambda self, v: setattr(self.colab, 'why', v))
+    _colab_static = property(lambda self: self.colab._static, lambda self, v: setattr(self.colab, '_static', v))
+    _colab_pkg = property(lambda self: self.colab._pkg, lambda self, v: setattr(self.colab, '_pkg', v))
+    _colab_expiry_cache = property(lambda self: self.colab._expiry_cache, lambda self, v: setattr(self.colab, '_expiry_cache', v))
+    _drive_leases = property(lambda self: self.drive.leases, lambda self, v: setattr(self.drive, 'leases', v))
+    _drive_backoff = property(lambda self: self.drive.backoff, lambda self, v: setattr(self.drive, 'backoff', v))
+    _drive_host_backoff = property(lambda self: self.drive.host_backoff, lambda self, v: setattr(self.drive, 'host_backoff', v))
+
+    # ------------------------------------------------------------ Threading model
     def call(self, fn, *args):
         box, ev = {}, threading.Event()
         self.q.put((fn, args, box, ev))
@@ -398,7 +284,7 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
             for fn, args, box, ev in ops:
                 try:
                     box['ok'] = fn(*args)
-                except Exception as e:  # noqa: BLE001 — 把异常交还给请求线程
+                except Exception as e:  # noqa: BLE001 — forward exception to calling HTTP thread
                     box['err'] = e
                     traceback.print_exc()
                 ev.set()
@@ -415,12 +301,12 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
             if now - getattr(self, 'last_doom', 0) > 120:
                 self.last_doom = now
                 try:
-                    self.doom_tick(now)          # 11-20 #4：配置缺失、注定跑不了的就绪作业直接判失败
+                    self.doom_tick(now)          # Fail ready tasks permanently blocked by static config errors
                 except Exception:  # noqa: BLE001
                     traceback.print_exc()
             try:
-                self.flush_samples(now)          # 11-19：测量样本有界落库（≤每 60 s）
-            except Exception:  # noqa: BLE001 — 样本落库失败不能拖垮调度
+                self.flush_samples(now)          # Bounded persistence of calibration samples (<=1/min)
+            except Exception:  # noqa: BLE001 — sample flush failure must not stall scheduling
                 traceback.print_exc()
             self.db.commit()
             if now - self.last_archive > 3600:
@@ -431,12 +317,9 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
                         del self.attempts[aid]
                 try:
                     self.gc_code_snapshots(now)
-                except Exception:  # noqa: BLE001 — 快照 GC 失败不影响主循环
+                except Exception:  # noqa: BLE001 — snapshot GC failure must not stall main loop
                     traceback.print_exc()
             self.revive(now)
-            if self.cfg.get('v3_db') and now - self.v3_polled >= self.cfg.get('v3_poll_s', 30):
-                self.v3_polled = now
-                self.poll_v3()
 
     def log(self, ev, **kw):
         row = dict(ts=round(time.time(), 3), event=ev, **kw)
@@ -447,7 +330,7 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
             print(json.dumps(row, ensure_ascii=False), flush=True)
 
     def as_actor(self, actor, op, fn):
-        """写操作记在签名身份（如 admin）名下，并保留请求自报的 actor（v3 --why / XP_ACTOR），便于追溯是哪条线。"""
+        """Attribute write operations to the signed principal and client-reported actor label."""
         self.actor = actor
         try:
             self.log('request', op=op)
@@ -455,7 +338,7 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
         finally:
             self.actor = None
 
-    # ------------------------------------------------------------ 认证
+    # ------------------------------------------------------------ Authentication
     def auth(self, method, path, body, headers):
         who, ts, sig = headers.get('X-XK-Id', ''), headers.get('X-XK-Ts', ''), headers.get('X-XK-Sig', '')
         key = self.keys.get(who)
@@ -467,7 +350,7 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
             return None
         return who
 
-    # ------------------------------------------------------------ 命令通道
+    # ------------------------------------------------------------ Command queue
     def push(self, host, cmd):
         self.seq += 1
         cmd['id'] = self.seq
@@ -479,14 +362,14 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
         with self.cmd_lock:
             return list(self.cmds.get(host, []))
 
-    # ------------------------------------------------------------ 导入与提交
+    # ------------------------------------------------------------ Import and submission
     def import_machines(self, path):
-        """v3 xpool_machines.json 的 data 标签 → Artifact + 副本（同池机器共享）。文件变了就重建（各线自助登记即时生效）。"""
+        """Import dataset labels from machines config ({machines: {host: {data: [labels]}}}) as pool-level replicas."""
         for label, pool in getattr(self, 'mreps', set()):
             (self.replicas.get(label) or {}).pop(pool, None)
         self.mreps = set()
         for host, m in json.load(open(path)).get('machines', {}).items():
-            pool = (self.pools_of.get(host) or [None])[-1]      # 数据标签落在该主机的数据池（有共享池时是共享池）
+            pool = (self.pools_of.get(host) or [None])[-1]      # Attach labels to the host's data pool (shared pool if present)
             for label in m.get('data', []) if pool else []:
                 self.artifacts.setdefault(label, Artifact(label, kind='dataset'))
                 if pool not in self.replicas.setdefault(label, {}):
@@ -510,9 +393,19 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
                 caps[s.pool] = max(caps.get(s.pool, 0.0), s.vram)
         return caps
 
+    def host_gpu_counts(self):
+        counts = {}
+        for s in self.slots.values():
+            if s.index is not None:
+                counts[(s.host, s.pool)] = counts.get((s.host, s.pool), 0) + 1
+        by_pool = {}
+        for (_h, pool), n in counts.items():
+            by_pool[pool] = max(by_pool.get(pool, 0), n)
+        return by_pool
+
     def op_submit(self, specs, now):
-        """specs: [{name, script, header:{覆盖脚本头的字段}}]；返回 {accepted, rejected{name: [原因]}}。"""
-        batch, rejected = [], {}
+        """Submit task specs ([{name, script, header}]) and return {accepted, rejected, warnings?}."""
+        batch, rejected, pin_warns = [], {}, {}
         for sp in specs:
             name = sp['name']
             if not re.fullmatch(r'[\w.@+-]{1,160}', name or ''):
@@ -522,7 +415,7 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
             try:
                 h = header(sp.get('script') or '')
                 h.update({k: v for k, v in (sp.get('header') or {}).items() if v is not None})
-                for k in ('kind', 'perf_receipt', 'receipt_gpu_busy'):             # 11-19：xctl 放在 spec 顶层的作业类型 / 性能收据也收进作业头
+                for k in ('kind', 'perf_receipt', 'receipt_gpu_busy'):             # Fold top-level spec metadata into task header
                     if sp.get(k) not in (None, '') and not h.get(k):
                         h[k] = sp[k] if k == 'receipt_gpu_busy' else str(sp[k]).strip()
                 t = task_from_header(name, sp.get('script') or '', h, now, self.pool_of)
@@ -557,9 +450,9 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
                     for bp in bad_p:
                         cl = difflib.get_close_matches(bp, sorted(known_p), n=1, cutoff=0.5)
                         if cl:
-                            hints.append(f'{bp} -> 是否想写 {cl[0]}？')
-                    hint_s = f'（{"; ".join(hints)}）' if hints else ''
-                    why_p = [f'UNKNOWN_POOL: 未知池 {bad_p}{hint_s}；已知池：{sorted(known_p)}']
+                            hints.append(f'{bp} -> did you mean {cl[0]}?')
+                    hint_s = f' ({"; ".join(hints)})' if hints else ''
+                    why_p = [f'UNKNOWN_POOL: unknown pool(s) {bad_p}{hint_s}; known pools: {sorted(known_p)}']
                     rejected[name] = why_p
                     self.log('rejected', task=name, why=why_p)
                     continue
@@ -568,6 +461,10 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
                 rejected[name] = bad
                 self.log('rejected', task=name, why=bad)
                 continue
+            if self.pin_gate_mode() == 'warn':
+                pw = [w for w in self._pin_gate_issues(t, h) if not w.startswith('PIN_REASON_RETIRED')]
+                if pw:
+                    pin_warns[name] = pw
             self.soften_pin(t, h, batch, now)
             old = self.tasks.get(name)
             if old and old.state not in TERMINAL:
@@ -580,9 +477,11 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
             batch.append((t, raw))
         tasks = [t for t, _ in batch]
         caps = self.slot_caps()
+        gpu_caps = self.host_gpu_counts()
         for t, raw in batch:
-            why = solver.admit(t, known_tasks=self.tasks, batch=tasks, slot_caps=caps, artifacts=self.artifacts,
-                               script_bytes=raw, no_privacy_rules=(self.no_privacy_rules() and not self.is_hard_excluded_task(t)))
+            why = solver.admit(t, known_tasks=self.tasks, batch=tasks, slot_caps=caps, host_gpu_caps=gpu_caps,
+                               artifacts=self.artifacts, script_bytes=raw,
+                               no_privacy_rules=(self.no_privacy_rules() and not self.is_hard_excluded_task(t)))
             if why:
                 rejected[t.id] = why
                 self.log('rejected', task=t.id, why=why)
@@ -596,12 +495,12 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
                 self.items[t.id] = [dict(state='todo', worker=None, tries=0, rc=None) for _ in range(t.items)]
                 self.db.put_items(t.id, self.items[t.id])
             self.log('submit', task=t.id, line=t.line, items=t.items)
-            tw = []
+            tw = list(pin_warns.get(t.id) or ())
             ps_info = (t.hdr or {}).get('pin_softened')
             if ps_info:
                 tw.append(
-                    f"PIN_SOFTENED: 硬钉 pools={ps_info.get('orig')} 已自动降为软偏好 prefer"
-                    f"（原因：{ps_info.get('why')}），作业可能跨池派发；若确需硬钉请改用受保护枚举"
+                    f"PIN_SOFTENED: hard pin pools={ps_info.get('orig')} softened to soft prefer "
+                    f"(reason: {ps_info.get('why')}); task may run across pools; use a protected pin_reason if a hard pin is required"
                 )
             sc = t.script or ''
             aliased_aids = set((t.hdr or {}).get('path_aliases', {}).values())
@@ -653,9 +552,11 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
             res['warnings'] = warnings
         return res
 
-    def pin_gate(self, t, h):
-        """11-20 钉子准入：硬钉（显式 pools= / pin=hard / machines= 带理由）要 pin_reason 枚举；data_local_only 退役拒收；
-        huge_data 只在 needs 标签合计 ≥300 GB 时成立。不带理由的 machines= 照旧（30 分钟后自动降为软偏好）。"""
+    def pin_gate_mode(self):
+        """Return active pin_policy gate mode ('off' | 'warn' | 'enforce') from env / hub.json policy_profile."""
+        return policy_profiles.resolve_policy(cluster_profile={}, hub_cfg=self.cfg)['pin_gate_mode']
+
+    def _pin_gate_issues(self, t, h):
         reason = str(h.get('pin_reason') or '').strip()
         pinned = t.pools is not None or t.exclusive
         if not (pinned or reason):
@@ -664,6 +565,21 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
         lb = sum(self.artifacts[x].bytes for x in t.artifacts_in if x in self.artifacts) if 'huge_data' in reason else None
         bad = PIN.admit(reason, hard=hard, label_bytes=lb)
         return bad if pinned else [b for b in bad if b.startswith('PIN_REASON_RETIRED')]
+
+    def pin_gate(self, t, h):
+        """Validate hard pool/exclusive pins against pin_policy enums according to pin_gate_mode/policy_profile.
+
+        When pin_gate_mode is 'off' (default/open profile), hard pins work without pin_reason and
+        retired tokens are not rejected. When 'warn', retired tokens are rejected while other issues
+        surface as warnings. When 'enforce' (strict-lab), all violations are rejected.
+        """
+        mode = self.pin_gate_mode()
+        if mode == 'off':
+            return []
+        issues = self._pin_gate_issues(t, h)
+        if mode == 'warn':
+            return [b for b in issues if b.startswith('PIN_REASON_RETIRED')]
+        return issues
 
     def no_privacy_rules(self):
         """When True, disable general job/data privacy gates so datasets and jobs may run on any reachable machine,
@@ -686,6 +602,9 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
                 if s and s not in pats:
                     pats.append(s)
         return tuple(pats)
+
+    def colab_red_patterns(self):
+        return self.colab.colab_red_patterns()
 
     def is_hard_excluded_text(self, text):
         tl = str(text or '').lower()
@@ -720,87 +639,7 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
         return False
 
     def colab_expiry_plan(self, now=None):
-        """Compute FIFO expiry-driven urgency and weight: every tranche must be exhausted `lead_days` (default 10d) before expiry."""
-        tnow = time.time() if now is None else float(now)
-        cp = (self.policy or {}).get('colab') or {}
-        lead = max(0.0, float(cp.get('exhaust_lead_days', self.cfg.get('colab_exhaust_lead_days', 10.0))))
-        cap = max(0.1, float(cp.get('max_cu_h', self.cfg.get('colab_max_cu_h', 10.61))))
-        tranches = cp.get('tranches')
-        if tranches is None:
-            cached_ts, cached_plan = getattr(self, '_colab_expiry_cache', (0.0, None))
-            if cached_plan is not None and abs(tnow - cached_ts) < 30.0:
-                return cached_plan
-            tpath = self.cfg.get('colab_tranches_path') or cp.get('tranches_file')
-            if not tpath and self.cfg.get('policy_path'):
-                pp = os.path.expanduser(str(self.cfg['policy_path']))
-                tpath = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(pp))), '_dashboard', 'colab-tranches.json')
-            if tpath:
-                try:
-                    with open(os.path.expanduser(str(tpath))) as f:
-                        tranches = (json.load(f) or {}).get('tranches') or []
-                except (OSError, ValueError):
-                    tranches = []
-            else:
-                tranches = []
-        from datetime import datetime, timezone, timedelta
-        active = []
-        for b in tranches or ():
-            try:
-                rem = float(b.get('remaining_cu') or 0.0)
-                exp_s = str(b.get('expires_at') or '')
-                if rem <= 1e-6 or not exp_s:
-                    continue
-                dt = datetime.fromisoformat(exp_s.replace('Z', '+00:00'))
-                if dt.tzinfo is None:
-                    dt = dt.replace(tzinfo=timezone(timedelta(hours=8)))
-                active.append((dt.timestamp(), rem, b))
-            except (ValueError, TypeError):
-                continue
-        active.sort(key=lambda x: x[0])
-        if not active:
-            plan = dict(lead_days=lead, max_cu_h=cap, total_remaining_cu=0.0, required_cu_h=0.0,
-                        pressure=0.0, urgency=0.0, score_mult=1.0, burn=False, open_a100=False,
-                        ignore_cu_floor=False, nearest_tranche=None, nearest_deadline=None, days_to_deadline=None)
-        else:
-            cum_cu, max_req, min_days, nearest_id, nearest_dl = 0.0, 0.0, None, None, None
-            for exp_ts, rem, b in active:
-                cum_cu += rem
-                dl_ts = exp_ts - lead * 86400.0
-                days_dl = (dl_ts - tnow) / 86400.0
-                req_h = cum_cu / max((dl_ts - tnow) / 3600.0, 1.0)
-                if req_h > max_req:
-                    max_req = req_h
-                if min_days is None or days_dl < min_days:
-                    min_days = days_dl
-                    nearest_id = b.get('id')
-                    nearest_dl = datetime.fromtimestamp(dl_ts, timezone(timedelta(hours=8))).date().isoformat()
-            pressure = max_req / cap
-            if min_days <= 0.0:
-                tf = 1.0
-            elif min_days <= 7.0:
-                tf = 0.70 + 0.30 * (1.0 - min_days / 7.0)
-            elif min_days <= 30.0:
-                tf = 0.25 + 0.45 * (1.0 - (min_days - 7.0) / 23.0)
-            else:
-                tf = max(0.05, 0.25 * (30.0 / min_days))
-            urg = round(max(min(pressure, 2.0), tf), 4)
-            if urg >= 0.85:
-                mult = 0.005
-            elif urg >= 0.35:
-                mult = round(min(0.20, 0.05 / urg), 4)
-            elif urg >= 0.12:
-                mult = round(max(0.25, 1.0 - 2.0 * urg), 4)
-            else:
-                mult = 1.0
-            plan = dict(lead_days=lead, max_cu_h=cap, total_remaining_cu=round(cum_cu, 4),
-                        required_cu_h=round(max_req, 3), pressure=round(pressure, 4), urgency=urg,
-                        score_mult=mult, burn=(urg >= 0.35), open_a100=((urg >= 0.50) or (max_req > 3.88)),
-                        ignore_cu_floor=((min_days <= 14.0) or (pressure >= 0.35)),
-                        nearest_tranche=nearest_id, nearest_deadline=nearest_dl,
-                        days_to_deadline=round(min_days, 2))
-        if cp.get('tranches') is None:
-            self._colab_expiry_cache = (tnow, plan)
-        return plan
+        return self.colab.expiry_plan(policy=self.policy, now=now)
 
     def _inject_default_env(self, t, h):
         """Auto-inject per-line locked environment (line_default_env) for GPU tasks without explicit # env=."""
@@ -931,9 +770,9 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
         threading.Thread(target=_worker, name=f'mirror-{aid[:24]}', daemon=True).start()
 
     def soften_pin(self, t, h, batch, now):
-        """2026-11-23 智能解钉（cfg.pin_soften.enabled=true 生效）：堵住 debug_single_host / 低显存 vram_physical_min /
-        hw_timing_fairness / eval_holdout（私有全池可跑、严禁公网 Colab）把大批作业锁死单机、他机空卡的漏洞。绝不软化 sealed_data /
-        checkpoint_resume / vllm_whole_card / huge_data / 非 normal 隐私分级 / exclusive_gpu。"""
+        """Soften non-essential hard pins (debug_single_host, low-VRAM vram_physical_min, hw_timing_fairness,
+        eval_holdout) into soft preferences when cfg.pin_soften.enabled is true. Protected pin reasons
+        (host_credentials, shared_fs_pool, sealed_data, checkpoint_resume, vllm_whole_card, huge_data) stay hard-pinned."""
         ps = self.cfg.get('pin_soften') or {}
         no_priv = self.no_privacy_rules() and not self.is_hard_excluded_task(t)
         if not ps.get('enabled') or t.pools is None or t.exclusive or (not no_priv and t.privacy_tier != 'normal'):
@@ -949,12 +788,12 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
             return
         cred_refs = script_local_cred_refs(t.script)
         if cred_refs:
-            t.hdr['pin_kept_why'] = f'脚本引用本机凭据/密钥路径 {cred_refs[0]}（保留硬钉，不因 no_privacy_rules 软化）'
+            t.hdr['pin_kept_why'] = f'script references host-local credential/secret path {cred_refs[0]} (hard pin kept)'
             return
         # Never soften pool pins when executable script lines hardcode unaliased shared-FS/host paths
         unaliased_abs = script_unaliased_abs_paths(t.script, (t.hdr or {}).get('path_aliases'))
         if unaliased_abs:
-            t.hdr['pin_kept_why'] = f'脚本包含未映射的主机/共享盘绝对路径 {unaliased_abs[0]}…（保留硬钉，不软化到池外或 Colab）'
+            t.hdr['pin_kept_why'] = f'script contains unaliased host/shared-FS absolute path {unaliased_abs[0]} (hard pin kept)'
             return
         if any(x not in self.artifacts or not self.replicas.get(x) for x in t.artifacts_in):
             return
@@ -1006,10 +845,9 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
                  **({'fairness_group': t.fairness_group} if t.fairness_group else {}))
 
     def is_pure_gate_after(self, t, parents):
-        """2026-11-23：识别纯逻辑门禁型 --after（如 preflight/smoke/probe -> 独立并行分片）：
-        未显式写 # dep_local=1、无跨 v3 依赖、全部父作业为门禁/探针类且子脚本不引用任何父作业名或其声明的 outputs →
-        不再把并行子作业硬锁到父作业单池，而是降级为软偏好，放开全网并行。"""
-        if not parents or any(p is None for p in parents) or t.ext_after or (t.hdr or {}).get('v3_parents'):
+        """Return True when --after dependencies are purely logical gate/smoke/probe tasks whose outputs
+        are not referenced by the child script, allowing parallel child shards to run across any pool."""
+        if not parents or any(p is None for p in parents):
             return False
         if (t.hdr or {}).get('dep_local_explicit') == '1':
             return False
@@ -1028,15 +866,7 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
         return True
 
     def _maybe_clear_orphan_hold_on_cancel(self, fam):
-        h = self.fam_hold.get(fam) if fam else None
-        if not h or h.get('reason') == 'manual':
-            return
-        if not any(x.state not in TERMINAL for x in self.tasks.values() if x.family == fam):
-            self.fam_hold.pop(fam, None)
-            for k in [k for k in self.fam_fail if k[0] == fam]:
-                self.fam_fail.pop(k)
-            self.save_hold()
-            self.log('FAMILY_HOLD_PRUNED', family=fam, reason='cancelled_no_active_tasks')
+        self.breaker.clear_orphan_on_cancel(fam, self.tasks)
 
     def op_cancel(self, name, now):
         t = self.tasks.get(name)
@@ -1058,25 +888,26 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
 
     def op_retry(self, name, now):
         t = self.tasks[name]
-        sync_missing = t.state == 'done' and ((t.hdr or {}).get('sync') or {}).get('state') == 'outputs_missing'
+        sync_missing = t.state == 'done' and (t.status.sync or {}).get('state') == 'outputs_missing'
         verify_failed = t.state == 'outputs_missing'
         if t.state not in ('failed', 'cancelled') and not (verify_failed or sync_missing):
             raise ValueError(f'task {name} is {t.state}; retry requires failed, cancelled or outputs_missing')
-        t.state, t.tries, t.finished_ts = 'pending', 0, None
+        transition_task(t, 'pending', now=now, reason='retry', retry=True)
+        t.tries = 0
         self.port_wait.pop(name, None)
         self.dispatch_hold.pop(name, None)
-        t.hdr.pop('bad_attempts', None)
-        t.hdr.pop('rc0_attempts', None)
-        t.hdr.pop('api_dispatches', None)
-        t.hdr.pop('repeat_rc0_stopped', None)
-        t.hdr.pop('sync', None)
-        t.hdr.pop('partial_sync', None)
-        if t.hdr.pop('halving_elim', None):          # 11-20：手动重试被逐轮淘汰的作业 = 人工推翻淘汰，之后的 rung 照常参加
-            t.hdr.pop('cancel_reason', None)
+        t.status.clear_field('bad_attempts')
+        t.status.clear_field('rc0_attempts')
+        t.status.clear_field('api_dispatches')
+        t.status.clear_field('repeat_rc0_stopped')
+        t.status.clear_field('sync')
+        t.status.clear_field('partial_sync')
+        if t.status.clear_field('halving_elim'):    # Manual retry overrides halving elimination for subsequent rungs
+            t.status.clear_field('cancel_reason')
             self.log('halving_override', task=name)
-        if 'pools0' in t.hdr:                       # 恢复被 exclude_host 收窄前的池（修好代码/环境后重试应重新全网可去）
-            t.pools = t.hdr.pop('pools0')
-            t.hdr.pop('excluded', None)
+        if t.status.has('pools0'):                  # Restore original allowed pools cleared by exclude_host
+            t.pools = t.status.clear_field('pools0')
+            t.status.clear_field('excluded')
         for i, it in enumerate(self.items.get(name, [])):
             if verify_failed or it['state'] in ('failed', 'cancelled', 'leased'):
                 it.update(state='todo', worker=None, tries=0)
@@ -1087,33 +918,16 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
 
     def op_family(self, family, action, reason=None, kind=None):
         if action == 'resume':
-            gone = self.fam_hold.pop(family, None)
-            for k in [k for k in self.fam_fail if k[0] == family]:
-                self.fam_fail.pop(k)
-            self.save_hold()
-            self.dirty = True
-            self.log('FAMILY_RESUME', family=family)
-            return dict(family=family, resumed=bool(gone))
-        if action == 'colab-reset':          # 11-19：修好后允许该族重新自动派 Colab（family 留空 = 列出记忆）
-            gone = self.colab_fail.pop(family, None) if family else None
-            if gone:
-                self.save_colab_fail()
-                self.dirty = True
-                self.log('COLAB_AUTO_RESET', family=family)
-            return dict(family=family, reset=bool(gone), colab_fail=self.colab_fail)
+            return self.breaker.resume(family)
+        if action == 'colab-reset':          # Clear Colab auto-block/backoff for family (empty family lists records)
+            return self.colab.reset_family(family)
         if action == 'hold':
-            rec = dict(since=time.time(), reason=str(reason or 'manual')[:200], n=0)
-            if kind:
-                rec['kind'] = str(kind)[:32]
-            self.fam_hold[family] = rec
-            self.save_hold()
-            self.log('FAMILY_HOLD', family=family, reason=rec['reason'], **({'kind': rec['kind']} if kind else {}))
-            return dict(family=family, held=True, **({'kind': rec['kind']} if kind else {}))
+            return self.breaker.hold(family, reason=reason, kind=kind)
         return dict(holds=self.fam_hold)
 
     def _resolve_migrate_targets(self, raw_vals):
         """Resolve migrate targets distinguishing host names (host:<name> or known host) from pool names (pool:<id>)."""
-        from schema import norm_pool_token
+        from .schema import norm_pool_token
         seq = raw_vals.split(',') if isinstance(raw_vals, str) else list(raw_vals or ())
         tokens = []
         for item in seq:
@@ -1162,19 +976,19 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
 
     def op_update(self, name, fields):
         t = self.tasks[name]
-        if t.state in TERMINAL:                            # 11-20：对已结束作业的 update（compute_watch 对 failed 作业的 migrate 等）返回良性 ack，不抛
+        if t.state in TERMINAL:                            # Return a benign ack when updating already-terminal tasks
             return dict(task=name, state=t.state, updated=False)
         for k, v in fields.items():
             if k in ('priority', 'max_workers', 'max_retries'):
                 setattr(t, k, int(v))
             elif k == 'filler':
                 t.filler = bool(v)
-            elif k in ('vram', 'ram'):                    # 11-19 set-gpu / set-ram：改预约；在跑作业每轮按 t.req 重算占用，立即生效
+            elif k in ('vram', 'ram'):                    # Update resource reservation; takes effect on the next round
                 v = float(v)
                 if not 0 < v <= 2000:
                     raise ValueError(f'{k} must be in (0, 2000] GiB')
                 t.req = dataclasses.replace(t.req, **{k: v})
-            elif k in ('pools_add', 'pools_set'):        # 11-19 migrate：作业名不变改可去的池或机器（--after 链不断）
+            elif k in ('pools_add', 'pools_set'):        # Migrate task pools/hosts in place while preserving --after links
                 all_pools, pure_pools, host_targets, host_of_pool = self._resolve_migrate_targets(v)
                 if k == 'pools_set':
                     t.pools = sorted(all_pools)
@@ -1234,18 +1048,18 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
 
     def op_stage(self, body, now):
         if body.get('unregister'):
-            # 11-19：撤销登记（只删 hub 的副本记录，不动数据）。仍有未结束作业依赖该标签时拒绝。
+            # Remove replica metadata from hub without deleting data; refuse removing the last replica in active use.
             u = body['unregister']
             aid, pool = u['id'], u.get('pool') or None
             if aid not in self.artifacts and aid not in self.replicas:
-                raise ValueError(f"artifact '{aid}' 未登记（先执行 xctl stage register {aid} <路径> --pool <池>）")
+                raise ValueError(f"artifact '{aid}' is not registered (run: xctl stage register {aid} <path> --pool <pool>)")
             if aid not in self.replicas:
                 raise ValueError(f'no such artifact replica: {aid}')
             pools = [pool] if pool else sorted(self.replicas[aid])
             left = set(self.replicas[aid]) - set(pools)
             users = [t.id for t in self.tasks.values() if aid in t.artifacts_in and t.state not in TERMINAL]
-            if users and not left:      # 11-20 09:2x：只删某池的坏副本（还有别的副本）不拦；删最后一份才要求先处理作业
-                raise ValueError(f'{aid} 仍被 {len(users)} 个未结束作业使用（如 {users[0]}），且这是最后的副本，先取消或改作业')
+            if users and not left:      # Allow removing a broken replica if another survives; block removing the last active one
+                raise ValueError(f"artifact '{aid}' is still used by {len(users)} active task(s) (e.g. {users[0]}) and has no other replica")
             for p in pools:
                 self.replicas[aid].pop(p, None)
                 self.db.del_replica(aid, p)
@@ -1266,13 +1080,13 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
                     if eff_pool not in known:
                         import difflib
                         close = difflib.get_close_matches(str(eff_pool), sorted(known), n=1, cutoff=0.5)
-                        hint = f"（是否想写 {close[0]}？）" if close else ''
-                        raise ValueError(f"未知的数据池 '{r['pool']}'{hint}；当前集群已知池：{sorted(known)}")
+                        hint = f" (did you mean {close[0]}?)" if close else ''
+                        raise ValueError(f"unknown pool '{r['pool']}'{hint}; known pools: {sorted(known)}")
             old = self.artifacts.get(r['id'])
             if old is not None and old.sha256 and r.get('sha256') and r['sha256'] != old.sha256 and not r.get('force'):
-                # 11-20 09:2x 事故：vol 上 7 个文件的残缺副本被登记，覆盖了 exp-batch-fx-public-val-v1 的 sha/大小，8B raw 作业连环 DATA_NOT_FOUND
-                raise ValueError(f"{r['id']} 的 sha 与已登记的不一致：本次 {r['sha256'][:12]}（{int(r.get('bytes', 0))} B）≠ 已登记 "
-                                 f"{old.sha256[:12]}（{old.bytes} B）。副本不完整或内容不同，拒绝登记；确认要替换加 --force")
+                # Reject mismatched checksums to prevent partial/corrupted replicas from overwriting good metadata
+                raise ValueError(f"sha256 mismatch for '{r['id']}': got {r['sha256'][:12]} ({int(r.get('bytes', 0))} B) != "
+                                 f"registered {old.sha256[:12]} ({old.bytes} B); pass --force to replace")
             a = Artifact(r['id'], r.get('sha256', ''), int(r.get('bytes', 0)), r.get('privacy_tier', 'normal'),
                          r.get('kind', 'dataset'), r.get('whitelist'))
             self.artifacts[a.id] = a
@@ -1286,12 +1100,12 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
             return to_doc(a)
         aid, dst = body['artifact'], body['to_pool']
         if aid not in self.artifacts:
-            raise ValueError(f"artifact '{aid}' 未登记（先执行 xctl stage register {aid} <路径> --pool <池>）")
-        if self.relay.enabled:      # 11-20：经 hub-host 中转（hosts 之间不能互 ssh）
+            raise ValueError(f"artifact '{aid}' is not registered (run: xctl stage register {aid} <path> --pool <pool>)")
+        if self.relay.enabled:      # Transfer via hub-host relay when worker hosts cannot SSH directly
             reps = self.replicas.get(aid) or {}
             src = body.get('from_pool') or next(iter(sorted(reps)), None)
             if not src:
-                raise ValueError(f"artifact '{aid}' 尚无已登记副本（先执行 xctl stage register {aid} <路径> --pool <池>）")
+                raise ValueError(f"artifact '{aid}' has no registered replica (run: xctl stage register {aid} <path> --pool <pool>)")
             return dict(artifact=aid, to_pool=dst, src=src,
                         queued=self.relay_copy(aid, src, dst, now, purpose='manual',
                                                dst_base=body.get('dst_base'), delta=bool(body.get('delta'))))
@@ -1328,13 +1142,13 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
         return out
 
     def pool_by_path(self, path, default):
-        """Artifact 按路径前缀落到共享池（如 /storage/data/hkust_data → pool:gpu-node-c），否则用给定的池。"""
+        """Map an artifact path to a shared pool by configured longest prefix, else return default."""
         return next((p for pre, p in sorted(self.cfg.get('pool_prefixes', {}).items(), key=lambda kv: -len(kv[0])) if path.startswith(pre)), default)
 
     def send_stage(self, aid, dst, host, now, src=None):
         a = self.artifacts.get(aid)
         if a is None:
-            raise ValueError(f"artifact '{aid}' 未登记（先执行 xctl stage register {aid} <路径> --pool <池>）")
+            raise ValueError(f"artifact '{aid}' is not registered (run: xctl stage register {aid} <path> --pool <pool>)")
         reps = self.replicas.get(aid, {})
         a_wl = set(a.whitelist or [])
         hard_ex = self.is_hard_excluded_artifact(aid, a)
@@ -1355,7 +1169,7 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
         self.log('stage', artifact=aid, src=src, dst=dst, host=host)
 
     def policy_refresh(self):
-        # 2026-11-18 调度负责人：规则文件与面板（v3 gpu-access）共用，文件变了就重读，写回前也先重读，避免覆盖面板的改动。
+        # Reload shared policy file when modified externally (e.g. from the web panel) before reading or writing back.
         try:
             m = os.stat(self.policy_path).st_mtime_ns if self.policy_path else None
             if m is not None and m != getattr(self, '_policy_m', None):
@@ -1367,13 +1181,36 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
         self.policy_refresh()
         return dict(self.policy)
 
+    @staticmethod
+    def _norm_mode(raw):
+        if raw is None:
+            return None
+        s = str(raw).strip()
+        return _MODE_ALIASES.get(s) or _MODE_ALIASES.get(s.lower())
+
+    @classmethod
+    def _lookup_mode_map(cls, mapping, mode):
+        if not isinstance(mapping, dict):
+            return {}
+        if mode in mapping and isinstance(mapping[mode], dict):
+            return mapping[mode]
+        for k, v in mapping.items():
+            if cls._norm_mode(k) == mode and isinstance(v, dict):
+                return v
+        return {}
+
     def _effective_host_mode(self, host):
         pmach = self.policy.get('machines') or {}
         twins_cfg = self.cfg.get('policy_twins') or POLICY_TWINS
         aliases = self.cfg.get('host_aliases') or POLICY_HOST
         twins = twins_cfg.get(host) or (aliases.get(host, host),)
-        modes = [pmach[k]['mode'] for k in twins if isinstance(pmach.get(k), dict) and pmach[k].get('mode') in MODE_RANK]
-        return min(modes, key=lambda m: MODE_RANK[m]) if modes else '正常'
+        modes = []
+        for k in twins:
+            if isinstance(pmach.get(k), dict):
+                m = self._norm_mode(pmach[k].get('mode'))
+                if m in MODE_RANK:
+                    modes.append(m)
+        return min(modes, key=lambda m: MODE_RANK[m]) if modes else 'balanced'
 
     def agent_policy_overrides(self, host):
         """Translate 3-tier mode + per-host tune/limits into hot agent overrides returned on /v1/poll."""
@@ -1381,12 +1218,13 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
         if not self.policy:
             return {}
         mode = self._effective_host_mode(host)
-        tpar = MODE_TABLE.get(mode, MODE_TABLE['正常'])
+        tpar = MODE_TABLE.get(mode, MODE_TABLE['balanced'])
         aliases = self.cfg.get('host_aliases') or POLICY_HOST
         pk = aliases.get(host, host)
         pm = (self.policy.get('machines') or {}).get(host) or (self.policy.get('machines') or {}).get(pk) or {}
-        mp = ((self.policy.get('mode_parameters') or {}).get(host) or (self.policy.get('mode_parameters') or {}).get(pk) or {}).get(mode) or {}
-        tune = (pm.get('tune') or {}).get(mode) or {}
+        mp_host = (self.policy.get('mode_parameters') or {}).get(host) or (self.policy.get('mode_parameters') or {}).get(pk) or {}
+        mp = self._lookup_mode_map(mp_host, mode)
+        tune = self._lookup_mode_map(pm.get('tune') or {}, mode)
         out = dict(
             mode=mode,
             share_util_pct=float(mp.get('share_util_pct', tpar['share_util_pct'])),
@@ -1468,9 +1306,9 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
         self.dirty = True
         return dict(revision=self.policy['revision'])
 
-    # ------------------------------------------------------------ 片（TaskArray）/ 代码快照 / 终态收尾 见 hub_array.py (HubArrayMixin)
+    # ------------------------------------------------------------ TaskArray / code snapshots / completion in hub_array.py (HubArrayMixin)
 
-    # ------------------------------------------------------------ agent 上行
+    # ------------------------------------------------------------ Agent uplink
     def op_poll(self, body, now):
         host = body['host']
         hb = body.get('hb') or {}
@@ -1489,18 +1327,18 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
                 io_alerted[host] = now
                 self.log('NAS_IO_STALL', host=host, status=ih.get('status') or 'IO_DEGRADED', mb_s=ih.get('mb_s'),
                          meta_ms=ih.get('meta_ms'), path=ih.get('path'), err=ih.get('err'), shared=list(h.get('shared') or ()))
-                meta_s = f'、meta={ih["meta_ms"]}ms' if ih.get('meta_ms') is not None else ''
+                meta_s = f', meta={ih["meta_ms"]}ms' if ih.get('meta_ms') is not None else ''
                 r_rounds = int(ih.get('resume_rounds') or 2)
                 r_mb = float(ih.get('min_mb_s') if ih.get('min_mb_s') is not None else 12.0)
                 r_meta = ih.get('meta_resume_ms')
                 if r_meta is None and (ih.get('meta_ms') is not None or ih.get('meta_max_ms') is not None):
                     r_meta = 400.0
-                meta_cond = f' 且元数据 ≤{float(r_meta):g}ms' if r_meta is not None else ''
+                meta_cond = f' and meta <= {float(r_meta):g}ms' if r_meta is not None else ''
                 self.alert_line(
                     'scheduler',
-                    f'【IO_DEGRADED · {host}】共享存储探活异常（{ih.get("path") or "NAS"}：{ih.get("mb_s")} MB/s{meta_s}'
-                    f'{("，" + ih["err"]) if ih.get("err") else ""}）；已自动暂停向 {host}'
-                    f'（及共享同池的未恢复节点）派发新作业，待连续 {r_rounds} 轮 ≥{r_mb:g} MB/s{meta_cond} 自动解封。',
+                    f'[IO_DEGRADED: {host}] shared storage probe failed ({ih.get("path") or "NAS"}: {ih.get("mb_s")} MB/s{meta_s}'
+                    f'{(", " + ih["err"]) if ih.get("err") else ""}); paused new dispatches to {host}'
+                    f' (and peers on the same shared pool) until {r_rounds} consecutive rounds >= {r_mb:g} MB/s{meta_cond}.',
                     where=host, dedup=f'nas_io_stall:{host}',
                 )
         elif isinstance(ih, dict) and not ih.get('paused') and host in io_alerted:
@@ -1546,7 +1384,7 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
                 self.seen.popitem(last=False)
             try:
                 self.on_event(host, ev, now)
-            except (KeyError, ValueError, TypeError) as e:      # 一条坏事件不能堵住整个上行通道
+            except (KeyError, ValueError, TypeError) as e:      # Isolate malformed events so one bad event cannot block the uplink
                 self.log('bad_event', host=host, error=repr(e)[:200], kind=ev.get('ev'))
         running = hb.get('running') or {}
         for aid, r in running.items():
@@ -1557,7 +1395,7 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
                 a.state, a.started_ts = 'running', r.get('t0') or now
             sm = a.samples
             for k, v in (('vram', r.get('vram_gib')), ('sm', r.get('busy')), ('cpu', r.get('cpu')), ('ram', r.get('pss_gib')),
-                         ('cpu_now', r.get('cpu_now'))):           # 11-21：作业此刻用了几个核（CPU 借出/恢复用；记账不读它）
+                         ('cpu_now', r.get('cpu_now'))):           # Instantaneous CPU cores for idle CPU lending/restore
                 if isinstance(v, (int, float)) and v >= 0:
                     sm.setdefault(k, []).append(round(float(v), 3))
                     sm[k] = sm[k][-120:]
@@ -1569,7 +1407,7 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
             if r.get('progress_age_s') is not None:
                 a.receipt['progress_age_s'] = r['progress_age_s']
             self.observe_rate(a, now)
-        fresh = int(hb.get('seq', 0)) > h.get('seq', -1) or int(hb.get('seq', 0)) <= 1     # 并发同步时旧心跳不做丢失判定
+        fresh = int(hb.get('seq', 0)) > h.get('seq', -1) or int(hb.get('seq', 0)) <= 1     # Ignore stale out-of-order heartbeats for lost detection
         h['seq'] = int(hb.get('seq', 0))
         if fresh:
             queued = {c.get('attempt') for c in self.pending_cmds(host) if c['cmd'] == 'run'}
@@ -1587,7 +1425,7 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
             sid = f'{host}/{idx if idx is not None else "cpu"}'
             seen.add(sid)
             s = self.slots.get(sid) or Slot(sid, host, None if idx is None else str(idx), c.get('tier', 'cpu'))
-            if idx is not None and isinstance(c.get('util'), (int, float)):      # 11-19 叠放闸门：近 2 分钟卡 util
+            if idx is not None and isinstance(c.get('util'), (int, float)):      # Rolling GPU utilization window for stacking gate
                 cu = self.card_util.setdefault(sid, [])
                 cu.append((now, min(max(float(c['util']), 0.0), 100.0) / 100))
                 while cu and now - cu[0][0] > CARD_UTIL_S:
@@ -1599,7 +1437,7 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
             if state == 'absent':
                 state = 'down'
             if s.state == 'booting' and state == 'acquirable':
-                state = 'booting'      # 预约中：agent 还没看到卡
+                state = 'booting'      # Acquisition in progress; card not yet visible to agent
             elif s.state == 'booting':
                 s.idle_since = None
             new['state'] = state
@@ -1623,7 +1461,7 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
                 a.receipt.update(ev['receipt'])
                 self.hv_report(a, ev['receipt'].get('halving'), now)
             self.end_attempt(a, ev.get('rc'), float(ev.get('ts') or now), ev.get('reason', ''))
-        elif kind == 'strays':           # 11-21：agent 清掉了脱离作业进程组的残留进程（setsid/nohup 起的 vLLM 等）
+        elif kind == 'strays':           # Agent cleaned up detached child processes (e.g. setsid/nohup workers)
             self.log('strays', host=host, attempt=ev.get('attempt'), n=ev.get('n'), pids=ev.get('pids'))
         elif kind == 'item':
             self.op_item(ev['task'], int(ev['i']), ev['worker'], ev.get('rc'), now, ev.get('elapsed'))
@@ -1642,190 +1480,45 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
                 s.state = 'acquirable'
                 self.db.put_slot(s)
 
+    # ------------------------------------------------------------ Family circuit breaker (hub_breaker.py)
     def family_breaker(self, t, a, now):
-        if not t or not t.family or t.family in self.fam_hold:
-            return
-        raw_reason = a.reason or ''
-        imp = raw_reason.startswith('IMPORT_ERR')
-        cmf = raw_reason.startswith('CODE_MISSING_FILE')
-        dur = (a.finished_ts or now) - a.started_ts if a.started_ts else 1e9
-        quick = (not imp and not cmf and 'HOST_OOM' not in raw_reason
-                 and 0 <= dur < float(self.cfg.get('quick_fail_s', 120)))
-        reason = raw_reason[:160] if (imp or cmf) else re.sub(r'\d+', '#', raw_reason)[:80]
-        k = (t.family, reason)
-        if imp or cmf:
-            win, need = 86400, int(self.cfg.get('import_breaker_n', 2))
-        elif quick:
-            win, need = 3600, min(int(self.cfg.get('breaker_n', 20)), int(self.cfg.get('quick_breaker_n', 3)))
-        else:
-            win, need = 3600, int(self.cfg.get('breaker_n', 20))
-        ts = [x for x in self.fam_fail.get(k, []) if now - x < win] + [now]
-        self.fam_fail[k] = ts
-        if len(ts) < need:
-            return
-        kind_kw = {'kind': 'import'} if imp else ({'kind': 'code_missing'} if cmf else ({'kind': 'quick'} if quick else {}))
-        self.fam_hold[t.family] = dict(since=now, reason=reason, n=len(ts), line=t.line, card=t.hdr.get('card', ''), example=a.id,
-                                       **kind_kw)
-        self.save_hold()
-        self.log('FAMILY_BREAKER', family=t.family, reason=reason, n=len(ts), line=t.line, card=t.hdr.get('card', ''),
-                 kind=kind_kw.get('kind', 'repeat'))
-        if cmf:
-            detail = reason.split(': ', 1)[-1]
-            missing_rel = detail.split(' | ', 1)[0].strip()
-            self.alert(f"作业族 {t.family}（{t.line}，卡 {t.hdr.get('card', '') or '?'}）连续 {len(ts)} 次失败（例 {a.id}）："
-                       f"代码快照缺文件 {missing_rel}，请补 # code={missing_rel}（非 NAS IO 故障，重试/迁移不会好）；"
-                       f"整族已暂停。修好后 xctl family resume {t.family}", 'all')
-        elif imp:
-            detail = reason.split(': ', 1)[-1]
-            m_mod = re.search(r"No module named ['\"]([^'\"]+)['\"]", detail)
-            mod_hint = f"模块 {m_mod.group(1)}" if m_mod else detail
-            self.alert(f"作业族 {t.family}（{t.line}，卡 {t.hdr.get('card', '') or '?'}）连续 {len(ts)} 次缺模块失败：{detail}（例 {a.id}）。"
-                       f"代码快照缺文件/{mod_hint}，请补 # code=（或核对 # env=；非 NAS IO 故障，重试/迁移不会好）；"
-                       f"整族已暂停。修好后 xpool.py family resume {t.family}", 'all')
-        elif quick:
-            self.alert(f"作业族 {t.family}（{t.line}，卡 {t.hdr.get('card', '') or '?'}）连续 {len(ts)} 次秒退（<120s，原因 {reason}，例 {a.id}），"
-                       f"整族已自动熔断止血。请核查 CLI 参数/路径/环境后执行 xctl family resume {t.family}", 'all')
+        return self.breaker.record_failure(t, a, now)
 
     def family_autoresume(self, t, a, now):
-        """11-21 用户批准：熔断期间同族有作业成功（rc=0，结束时间晚于熔断时刻）= 失败是暂时的，自动解除。
-        不自动解：缺模块/缺文件熔断（kind=import/code_missing，旧快照上的成功不代表修好了）、手动 hold（reason=manual）。
-        防抖：同族 24 h 内自动解除满 2 次就不再自动解（再熔断说明不是暂时性的，留给卡主 xctl family resume）。"""
-        h = self.fam_hold.get(t.family) if t and t.family else None
-        if not h or h.get('kind') in ('import', 'code_missing', 'perf') or h.get('reason') == 'manual' or now <= h.get('since', now):
-            return
-        hist = [x for x in self.fam_auto.get(t.family, []) if now - x < 86400]
-        if len(hist) >= 2:
-            return
-        self.fam_auto[t.family] = hist + [now]
-        self.fam_hold.pop(t.family, None)
-        for k in [k for k in self.fam_fail if k[0] == t.family]:
-            self.fam_fail.pop(k)
-        self.save_hold()
-        self.dirty = True
-        self.log('FAMILY_AUTO_RESUME', family=t.family, line=t.line, task=t.id, attempt=a.id, held_reason=h.get('reason', ''), held_n=h.get('n', 0))
-        self.alert(f"作业族 {t.family}（{t.line}）的熔断已自动解除：熔断后同族 {t.id} 成功结束（{a.id}），失败判为暂时性"
-                   f"（原因：{h.get('reason', '')[:60]}，熔断时 {h.get('n', 0)} 次）。24 h 内自动解除满 2 次后不再自动，需 xctl family resume", 'all')
+        return self.breaker.autoresume(t, a, now)
 
     def prune_stale_holds(self, now):
-        """12-02（SF-0114-aacc）：族内已无非终态（pending/running）作业时自动回收残留熔断记录：
-        优先核对熔断后的成功回执。全数取消立即回收，全数终态或热库已淘汰满 hold_orphan_ttl_s（默认 1800s）回收，不碰手动 hold。"""
-        if not self.fam_hold:
-            return 0
-        ttl_s = float(self.cfg.get('hold_orphan_ttl_s', 1800.0))
-        by_fam = collections.defaultdict(list)
-        for t in self.tasks.values():
-            if t.family:
-                by_fam[t.family].append(t)
-        newer_success = {}
-        for a in getattr(self, 'attempts', {}).values():
-            t = self.tasks.get(a.task)
-            h = self.fam_hold.get(t.family) if t else None
-            if (h and a.state == 'done' and a.rc == 0
-                    and float(a.finished_ts or 0) > float(h.get('since') or now)):
-                prior = newer_success.get(t.family)
-                if prior is None or a.finished_ts > prior[1].finished_ts:
-                    newer_success[t.family] = t, a
-        for t, a in newer_success.values():
-            self.family_autoresume(t, a, now)
-        pruned = []
-        for fam, h in list(self.fam_hold.items()):
-            if (h or {}).get('reason') == 'manual':
-                continue
-            ts = by_fam.get(fam, ())
-            if any(t.state not in TERMINAL for t in ts):
-                continue
-            if ts and all(t.state == 'cancelled' for t in ts):
-                pruned.append((fam, 'all_cancelled'))
-                continue
-            last_ts = max([float((h or {}).get('since') or 0.0)] + [
-                float(getattr(t, 'finished_ts', 0) or getattr(t, 'submit_ts', 0) or 0.0) for t in ts
-            ])
-            if now - last_ts >= ttl_s:
-                pruned.append((fam, 'orphan_ttl'))
-        if pruned:
-            for fam, why in pruned:
-                self.fam_hold.pop(fam, None)
-                for k in [k for k in self.fam_fail if k[0] == fam]:
-                    self.fam_fail.pop(k)
-                self.log('FAMILY_HOLD_PRUNED', family=fam, reason=why)
-            self.save_hold()
-        return len(pruned)
+        return self.breaker.prune_stale_holds(self.tasks, getattr(self, 'attempts', {}), now)
 
+    def save_hold(self):
+        return self.breaker.save_hold()
+
+    # ------------------------------------------------------------ Colab provider adapter (providers/colab.py)
     def colab_auto_failed(self, t, a, now):
-        """自动派去 Colab（没声明 requires_cap=colab）的作业在 Colab 上真正执行后失败（作业代码的错）：记住整个作业族，以后不再自动派。
-        计入：非 0 退出（76 准备失败 / 79 环境失败除外，它们走退避）；代码/needs_files 在 Colab 侧缺失（lost）。
-        不计入：会话不可用（rc 75）、被抢占/取消。这是唯一的永久封禁：写进 colab_auto_fail.json、告警，xctl family colab-reset 解除。"""
-        if (not t or self.pool_of.get(a.host) != COLAB_POOL or 'colab' in (t.requires_cap or []) or a.rc in (RC_STAGE, RC_ENV)
-                or not (a.state == 'failed' or (a.state == 'lost' and a.reason.startswith(('lost: needs_files', 'lost: code snapshot'))))):
-            return
-        fam = t.family or t.id
-        old = self.colab_fail.get(fam) or {}
-        if old and old.get('blocked', True) and old.get('kind') == 'auto':
-            return
-        self.colab_fail[fam] = dict(ts=round(now), task=t.id, attempt=a.id, line=t.line, reason=(a.reason or '')[:200],
-                                    kind='auto', blocked=True)
-        self.save_colab_fail()
-        self.log('COLAB_AUTO_FAIL', family=fam, task=t.id, reason=(a.reason or '')[:200])
-        self.alert(f"作业族 {fam}（{t.line}）自动派到 Colab 后作业本身失败（{a.id}：{(a.reason or '')[:80]}），"
-                   f"该族不再自动派 Colab（本地照常）；查明后 xctl family colab-reset {fam}")
+        return self.colab.colab_auto_failed(t, a, now)
 
     def colab_stage_result(self, t, a, now):
-        """Colab 上的上传/准备失败（colab.py 退出码 76）、会话不可用（rc 75 → lost）、VM 上建环境失败（79）都是暂时性的：
-        11-20 起不再永久停派，改为同族指数退避：第 n 次连续失败后 block_until = now + 10 min × 2^(n−1)（封顶 6 h），
-        期间该族（含声明 requires_cap=colab 的）不派 Colab、本地照常；远端真正执行过（rc≠75/76/79）立即清零。
-        返回 True = 这次是准备/环境失败。"""
-        if not t or self.pool_of.get(a.host) != COLAB_POOL or a.state not in ('failed', 'lost', 'done'):
-            return False
-        fam = t.family or t.id
-        rec = self.colab_fail.get(fam)
-        env = a.state == 'failed' and (a.rc in (RC_ENV, 42) or (a.reason or '').startswith('IMPORT_ERR'))
-        stage = env or (a.state == 'failed' and a.rc == RC_STAGE) or (a.state == 'lost' and 'remote session unavailable' in (a.reason or ''))
-        if not stage:
-            if rec and rec.get('kind') in ('stage', 'env'):     # 远端执行过：准备阶段没问题，退避清零
-                self.colab_fail.pop(fam)
-                self.save_colab_fail()
-            return False
-        if rec and rec.get('kind') == 'auto':
-            return True                                    # 已因作业本身失败永久封禁：不覆盖
-        rec = self.colab_fail.setdefault(fam, dict(kind='stage', blocked=False, stage_n=0))
-        rec['stage_n'] = n = int(rec.get('stage_n', 0)) + 1
-        rec.update(ts=round(now), task=t.id, attempt=a.id, line=t.line, reason=(a.reason or '')[:200], kind='env' if env else 'stage')
-        rec.pop('blocked', None)
-        back = min(COLAB_BACKOFF_S * 2 ** (n - 1), COLAB_BACKOFF_MAX)
-        rec['until'] = round(now + back)
-        what = 'VM 上建环境/探针失败' if env else '上传/准备失败或会话不可用'
-        msg = (f"作业族 {fam}（{t.line}）在 Colab 上连续 {n} 次{what}（最近 {a.id}：{rec['reason'][:80]}），"
-               f"退避 {back / 60:.0f} 分钟（至 {time.strftime('%H:%M', time.localtime(now + back))}）不派 Colab，本地照常；"
-               f"首次成功即清零，或 xctl family colab-reset {fam} 立即恢复")
-        self.log('COLAB_STAGE_BACKOFF', family=fam, line=t.line, n=n, task=t.id, reason=rec['reason'], until=rec['until'])
-        if n >= COLAB_STAGE_MAX or env:                 # 第 1 次准备失败只记日志；连续 ≥2 次或环境失败才告警
-            print(json.dumps(dict(event='COLAB_STAGE_BACKOFF', family=fam, msg=msg), ensure_ascii=False), flush=True)
-            self.alert(msg)
-        self.save_colab_fail()
-        return True
+        return self.colab.colab_stage_result(t, a, now)
 
     def alert(self, msg, where='colab'):
-        """告警进调度日志（只在生产：配置了 policy_path 时；测试不写真实日志）。后台线程执行，不阻塞 hub 轮次。"""
-        sh = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'scripts', 'log_op.sh')
-        if not self.cfg.get('policy_path') or not os.path.exists(sh):
+        """Operations-log entry via the pluggable audit hook (production only, i.e. when `policy_path` is configured;
+        tests never write real logs). Runs on a daemon thread so a slow deployment hook never blocks a hub round."""
+        if not self.cfg.get('policy_path'):
             return
-        threading.Thread(target=lambda: subprocess.run([sh, '调度xkernel', msg, where], capture_output=True, timeout=60),
-                         daemon=True).start()
+        threading.Thread(target=hooks.audit_log, args=('hub', msg), kwargs=dict(where=where), daemon=True).start()
 
     def alert_line(self, line, msg, where='hub', dedup=''):
+        """Per-line alert: audit entry plus an operator notification via the pluggable notify hook."""
         ln = str(line or 'scheduler').strip() or 'scheduler'
         self.alert(f'[{ln}] {msg}', where)
         if not self.cfg.get('policy_path'):
             return
-        outbox = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'scripts', 'alert_outbox.py')
-        if not os.path.exists(outbox):
-            return
-        cmd = [sys.executable, outbox, ln, msg]
+        meta = dict(line=ln, where=where)
         if dedup:
-            cmd += ['--dedup', dedup, '--cooldown-min', '360']
-        threading.Thread(target=lambda: subprocess.run(cmd, capture_output=True, timeout=30), daemon=True).start()
+            meta.update(dedup=dedup, cooldown_min=360)
+        threading.Thread(target=hooks.notify, args=('hub', msg), kwargs=meta, daemon=True).start()
 
-    # ------------------------------------------------------------ 11-20 逐轮淘汰（规则与判定在 tools/scripts/halving.py）
+    # ------------------------------------------------------------ Successive halving (rules in x_sched/gates/halving.py)
     def hv_report(self, a, rep, now):
         t = self.tasks.get(a.task)
         if not t or not t.hdr.get('halving') or rep is None:
@@ -1841,7 +1534,7 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
             self.alert(red, self.cfg.get('control_host', 'hub'))
 
     def hv_tick(self, now):
-        """有新上报/提交时，或每 30 s（超时判定）跑一次判定；被淘汰的成员取消（不是失败：不计重试、冷却、熔断）。"""
+        """Evaluate halving groups on updates or every 30s; eliminated members are cancelled without retry/breaker penalties."""
         if not (self.hv.dirty or now - self.hv_ts >= 30):
             return
         self.hv_ts = now
@@ -1855,20 +1548,20 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
         for e in acts:
             byg[e['group']].append(e)
         for g, es in byg.items():
-            self.alert(f"逐轮淘汰 {g}：取消 {len(es)} 个落后配置（rung {es[0]['rung']:g}）："
-                       + '；'.join(f"{e['task']} 排名 {e['rank']}/{e['n']}" for e in es[:8]) + ('…' if len(es) > 8 else ''), self.cfg.get('control_host', 'hub'))
+            self.alert(f"Halving {g}: cancelled {len(es)} trailing config(s) at rung {es[0]['rung']:g}: "
+                       + '; '.join(f"{e['task']} rank {e['rank']}/{e['n']}" for e in es[:8]) + ('...' if len(es) > 8 else ''), self.cfg.get('control_host', 'hub'))
 
     def hv_cancel(self, t, reason, now):
-        """取消被淘汰的成员（或连带的下游）：排队的直接取消，在跑的发 kill。"""
+        """Cancel an eliminated halving member (or its downstream task), killing any live attempts."""
         if t.state in TERMINAL:
             return
-        t.hdr['cancel_reason'] = '已淘汰：' + reason[:200]
-        self.finish_task(t, 'cancelled', now)       # finish_task 落库（含 hdr['halving_elim']）
+        t.hdr['cancel_reason'] = 'eliminated: ' + reason[:200]
+        self.finish_task(t, 'cancelled', now)       # Persists task state including hdr['halving_elim']
         self.port_wait.pop(t.id, None)
         self.dispatch_hold.pop(t.id, None)
         for a in self.attempts.values():
             if a.task == t.id and a.state in ALIVE and not a.stopping:
-                a.stopping = True                   # stopping → 退出记 preempted，不计重试与熔断
+                a.stopping = True                   # Mark stopping so exit records as preempted without breaker penalties
                 self.push(a.host, dict(cmd='kill', attempt=a.id, reason='halving: ' + reason[:160]))
                 self.db.put_attempt(a)
 
@@ -1879,122 +1572,25 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
         os.replace(tmp, self.hv_path)
 
     def colab_blocked(self, fam, auto=True, now=None):
-        """该族此刻是否停派 Colab。auto=True：自动资格（退避中 + 作业本身失败的永久封禁）；auto=False：声明 colab 的作业（只认退避）。
-        退避记录：until 未到期才算；老格式（blocked=True、没有 until）的准备失败记录按已封处理（colab-reset 解除）。"""
-        rec = self.colab_fail.get(fam)
-        if not rec:
-            return False
-        if rec.get('kind') == 'auto':
-            return auto and rec.get('blocked', True)
-        if 'until' in rec:
-            return (time.time() if now is None else now) < rec['until']
-        return bool(rec.get('blocked', False))
+        return self.colab.colab_blocked(fam, auto=auto, now=now)
 
     def colab_block_text(self, fam, now=None):
-        r = self.colab_fail.get(fam) or {}
-        if r.get('kind') == 'auto':
-            return f'同族 {fam} 自动派 Colab 后作业本身失败过（{r.get("reason", "")[:80]}），不再自动派；xctl family colab-reset {fam}'
-        left = (r.get('until') or 0) - (time.time() if now is None else now)
-        what = '建环境失败' if r.get('kind') == 'env' else '上传/准备失败或会话不可用'
-        return (f"同族在 Colab 连续 {r.get('stage_n', COLAB_STAGE_MAX)} 次{what}（{r.get('reason', '')[:60]}），"
-                + (f'退避中，还剩 {left / 60:.0f} 分钟' if left > 0 else '停派') + f'；xctl family colab-reset {fam} 立即恢复')
+        return self.colab.colab_block_text(fam, now=now)
 
     def colab_work(self):
-        return os.path.expanduser(self.cfg.get('colab_work', '~/workspace'))
+        return self.colab.colab_work()
 
     def colab_pkg_mib(self, t):
-        """Colab 代码包（不含 Drive 输入）大小估计 MiB。11-20 起 colab.py 的代码部分直接取 hub 存的代码快照（# code= 打的
-        <sha>.tgz：已滤掉权重/数据/结果大文件），其余是 needs_files 与作业读的 $XP_WORK 输入（<16 MiB 的随包直传）。
-        没有快照时按旧口径：hub-host 工作区里 # code= ∪ needs_files 的小文件。都没有返回 None。按作业代码签名缓存。"""
-        hdr = t.hdr or {}
-        code = sorted({x.strip().strip('/') for x in hdr.get('code') or [] if x and x.strip()})
-        extra = sorted({x.strip().strip('/') for x in list(hdr.get('needs_files') or []) + self.colab_needs(t, existing=False) if x and x.strip()})
-        key = (hdr.get('code_sha') or '', tuple(code), tuple(extra))
-        if key in self._colab_pkg:
-            return self._colab_pkg[key]
-        snap, work = None, self.colab_work()
-        if hdr.get('code_sha') and os.path.exists(self.code_path(hdr['code_sha'])):
-            import tarfile
-            try:
-                with tarfile.open(self.code_path(hdr['code_sha'])) as tf:
-                    snap = sum(m.size for m in tf.getmembers() if m.isfile())
-            except (OSError, tarfile.TarError):
-                snap = None
-
-        def small(paths):
-            tot = 0
-            for rel in paths:
-                q = os.path.join(work, rel)
-                walk = os.walk(q) if os.path.isdir(q) else [(os.path.dirname(q), [], [os.path.basename(q)])] if os.path.isfile(q) else []
-                for dpath, _ds, fs in walk:
-                    if '__pycache__' in dpath:
-                        continue
-                    for f in fs:
-                        try:
-                            sz = os.path.getsize(os.path.join(dpath, f))
-                        except OSError:
-                            continue
-                        if sz < COLAB_BIG:
-                            tot += sz
-            return tot
-        if snap is not None:
-            under = lambda r: any(r == c or r.startswith(c + '/') for c in code)
-            tot = snap + (small([x for x in extra if not under(x)]) if os.path.isdir(work) else 0)
-        elif os.path.isdir(work) and (code or extra):
-            tot = small(sorted(set(code) | set(extra)))
-        else:
-            tot = None
-        self._colab_pkg[key] = None if tot is None else round(tot / 2**20, 1)
-        return self._colab_pkg[key]
+        return self.colab.colab_pkg_mib(t)
 
     def colab_needs(self, t, existing=True):
-        """Colab 要从 hub-host XP_WORK 随包带上的输入（相对路径，除代码快照外）：脚本读的 $XP_WORK 输入（检查点、source/、readout…）
-        + 可移植作业的 work-static 输入。existing=True 只给 hub-host 上此刻存在的（agent 会逐个核对，缺了按 lost 退回）。"""
-        rels = list(colab_work_reads(t))
-        if self.is_portable(t):
-            for aid, kind, rr, _pid in self.work_inputs(t):
-                if kind == 'work-static':
-                    rels += [r for r in rr if r not in rels]
-        if self.no_privacy_rules():
-            rels = [r for r in dict.fromkeys(rels) if not self.is_hard_excluded_text(r) and not _CA_CRED_ONLY.search(str(r))]
-        else:
-            deny = tuple(self.cfg.get('colab_deny_inputs') or ())
-            rels = [r for r in dict.fromkeys(rels) if not colab_denied(r, deny)]
-        if existing:
-            w = self.colab_work()
-            rels = [r for r in rels if os.path.exists(os.path.join(w, r))]
-        return rels
+        return self.colab.colab_needs(t, existing=existing)
 
     def colab_script(self, t):
-        """派到 Colab 的脚本：在 shebang 后补 # env=<tag>（迁移时才写进 hdr 的旧作业脚本里没有）、# xk_code= / # xk_code_sha=
-        （colab.py 据此直接用代码快照打代码部分，不再把整个代码目录连结果一起传）。只影响这次下发，不改作业本身。"""
-        text, add = t.script or '', []
-        try:
-            h = header(text)
-        except ValueError:
-            h = {}
-        tag = self.env_tag(t)
-        if tag and h.get('env') != tag:
-            add.append(f'# env={tag}')
-        hdr = t.hdr or {}
-        aliases = hdr.get('path_aliases') or {}
-        for phys, aid in sorted(aliases.items(), key=lambda kv: -len(kv[0])):
-            rep = (self.replicas.get(aid) or {}).get(COLAB_POOL)
-            if phys and rep and phys in text:
-                mount = rep.partition('@')[2] or aid
-                text = re.sub(r'(?<![A-Za-z0-9_.\-/])' + re.escape(phys) + r'(?=$|[\s"\'/,:;)\]}])',
-                              lambda _, m=mount: f'$XP_DATA/{m}', text)
-        if hdr.get('code_sha') and hdr.get('code'):
-            add += [f"# xk_code={','.join(c.strip().strip('/') for c in hdr['code'] if c)}", f"# xk_code_sha={hdr['code_sha']}"]
-        if not add:
-            return text
-        lines = text.split('\n')
-        at = 1 if lines and lines[0].startswith('#!') else 0
-        return '\n'.join(lines[:at] + add + lines[at:])
+        return self.colab.colab_script(t)
 
     def env_lock_sha(self, tag):
-        """envs/<tag>/lock.txt 的 sha256（与 build_env.sh 的 LOCK_SHA 同算法），随派发下发为 env_sha，
-        agent 只认 .env_ok 里 lock_sha256 一致的本机镜像，锁文件一改旧镜像自动失效、回落 hub 副本。读不到锁返回 ''。"""
+        """Return sha256 of envs/<tag>/lock.txt (dispatched as env_sha so agents invalidate stale local env mirrors), or ''."""
         if not tag:
             return ''
         envs_root = (getattr(self, 'cfg', None) or {}).get('envs_dir') or os.path.join(
@@ -2020,52 +1616,16 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
         return cache[tag][1]
 
     def colab_env_block(self, tag):
-        """# env=<tag> 在 Colab 上能否建：tools/envs/<tag>/ 有 lock.txt/python_version/probe.py、有 build_env.sh、hosts.json 没把 colab 标 unsupported。"""
-        d = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'envs')
-        miss = [f for f in ('lock.txt', 'python_version', 'probe.py') if not os.path.isfile(os.path.join(d, tag, f))]
-        if miss or not os.path.isfile(os.path.join(d, 'build_env.sh')):
-            return f'环境 {tag} 的锁定规格不全（tools/envs/{tag}/ 缺 {",".join(miss) or "build_env.sh"}），Colab 上没法按锁重建'
-        try:
-            with open(os.path.join(d, tag, 'hosts.json')) as f:
-                hj = (json.load(f) or {}).get('colab') or {}
-            if hj.get('status') == 'unsupported':
-                return f'环境 {tag} 在 hosts.json 里标了 colab 不支持：{hj.get("reason", "")[:80]}'
-        except (OSError, ValueError):
-            pass
-        return ''
+        return self.colab.colab_env_block(tag)
 
     def colab_hard_block(self, t, cp, now=None):
-        """所有上 Colab 的作业（声明 colab 的和自动资格的）都要过的硬条件；'' = 可以。"""
-        if self.is_hard_excluded_task(t):
-            return '命中永久排除红线（严禁上 Colab/Drive）'
-        fam = t.family or t.id
-        if self.colab_blocked(fam, auto=False, now=now):
-            return self.colab_block_text(fam, now)
-        for x in t.artifacts_in:            # 数据集（needs 标签）只能从 Drive 副本挂出来；work:/env: 输入经 hub-host / VM 上建
-            art = self.artifacts.get(x)
-            if art is not None and art.kind not in ('work', 'work-static', 'env') and COLAB_POOL not in self.replicas.get(x, {}):
-                return f'needs 标签 {x} 没有 pool:drive 副本（在 {",".join(sorted(self.replicas.get(x, {}))) or "无"}）'
-        tag = self.env_tag(t)
-        if tag:
-            eb = self.colab_env_block(tag)
-            if eb:
-                return eb
-        mib, cap = self.colab_pkg_mib(t), float(cp.get('max_upload_mib', COLAB_MAX_UPLOAD_MIB))
-        if mib is not None and mib > cap:
-            return f'Colab 代码包约 {mib:.0f} MiB > 上限 {cap:.0f} MiB（# code= 里带了结果/数据目录；收窄到代码，大文件登记 needs 标签放 Drive）'
-        text = t.script or ''
-        if _CA_VLLM.search(text) and not (_CA_ENV.search(text) or _CA_VLLM_INSTALL.search(text) or tag):
-            return '作业用 vLLM，Colab 默认环境没有：需在脚本里装（pip install … vllm）或头里声明 # env=<tag> / # colab_env=<环境>'
-        return ''
+        return self.colab.colab_hard_block(t, cp, now=now)
 
     def save_colab_fail(self):
-        tmp = self.colab_fail_path + '.tmp'
-        with open(tmp, 'w') as f:
-            json.dump(self.colab_fail, f, ensure_ascii=False, indent=1)
-        os.replace(tmp, self.colab_fail_path)
+        return self.colab.save_colab_fail()
 
     def fam_has_success(self, fam):
-        """2026-11-23：判断作业族（或粗族）是否已有至少 1 次成功样本，供 Colab require_local_smoke 门禁使用。"""
+        """Return True if the family (or coarse calibration group) has at least one prior successful sample."""
         ck = calib_key(fam)
         for (f, _tier), st in self.fam.items():
             if (f == fam or calib_key(f) == ck) and any(st.get(k) for k in ('vram', 'ram', 'cpu', 'sm')):
@@ -2078,105 +1638,13 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
         return False
 
     def colab_auto_check(self, t, pools, rq, cp, slot_max, extra_in=(), now=None):
-        """自动 Colab 资格（每轮 build_snapshot 对就绪作业调用）：'' = 可以，否则返回第一条不满足的原因。
-        pools：已按 dep_local 收窄后的硬白名单；cp：compute_policy.json 的 colab 段；slot_max：Colab 卡最大可用显存；
-        extra_in：可移植作业解析出的 work:/work-static:/env: 输入（11-20：work 类只要在 hub-host 有副本或能经中转送到 hub-host 就算满足，
-        数据集才要 pool:drive 副本；env 在 VM 上按锁重建）。"""
-        if 'colab' in (t.requires_cap or []):
-            return '已声明 requires_cap=colab（不走自动资格）'
-        if cp.get('enabled') is False or cp.get('auto', True) is False:
-            return 'compute_policy.json colab.enabled/auto 关闭'
-        if (cp.get('auto_lines') or {}).get(t.line, True) is False:
-            return f'线 {t.line} 关闭了自动 Colab（compute_policy.json colab.auto_lines）'
-        if not slot_max:
-            return '没有 Colab 卡槽'
-        if pools is not None and COLAB_POOL not in pools:
-            return f'钉在 {sorted(pools)}，不含 pool:drive'
-        fam = t.family or t.id
-        if self.colab_blocked(fam, now=now):
-            return self.colab_block_text(fam, now)
-        plan = self.colab_expiry_plan(now)
-        if cp.get('require_local_smoke') and plan.get('urgency', 0.0) < 0.50 and not self.fam_has_success(fam):
-            return f'同族 {fam} 尚无本地成功样本（colab.require_local_smoke 门禁：先在本地跑通 1 次再自动溢出 Colab）'
-        if not (rq.vram > 0 or t.exclusive):
-            return 'Colab 只跑 GPU 作业'
-        if rq.vram > slot_max + 1e-9:
-            return f'显存需求 {rq.vram:g} GiB > Colab 最大卡 {slot_max:g} GiB'
-        if self.is_hard_excluded_task(t):
-            return '命中永久排除红线（严禁上 Colab/Drive）'
-        no_priv = self.no_privacy_rules()
-        hard_ex = self.privacy_hard_exclude()
-        for x in t.artifacts_in:
-            art = self.artifacts.get(x)
-            if art is None:
-                return f'needs 标签 {x} 未登记'
-            if self.is_hard_excluded_artifact(x, art):
-                return f'needs 标签 {x} 命中永久排除红线（严禁上 Colab/Drive）'
-            if not no_priv and art.privacy_tier != 'normal':
-                return f'needs 标签 {x} 是 {art.privacy_tier}'
-            if COLAB_POOL not in self.replicas.get(x, {}) and art.kind not in ('work', 'work-static', 'env'):
-                return f'needs 标签 {x} 没有 pool:drive 副本（在 {",".join(sorted(self.replicas.get(x, {}))) or "无"}）'
-        ckey = (t.id, no_priv, hard_ex)
-        r = self._colab_static.get(ckey)
-        if r is None:
-            r = self._colab_static[ckey] = (colab_static_block(t, no_privacy=no_priv, hard_exclude=hard_ex), script_data_mounts(t.script), tuple(colab_work_reads(t)))
-        if r[0]:
-            return r[0]
-        mounts = {(self.replicas[x][COLAB_POOL].partition('@')[2] or x) for x in t.artifacts_in if COLAB_POOL in self.replicas.get(x, {})}
-        miss = sorted(r[1] - mounts)
-        if miss:
-            return f'脚本读 $XP_DATA/{miss[0]}，但没有对应的 needs 标签 Drive 副本挂到这个名字'
-        deny = () if no_priv else tuple(self.cfg.get('colab_deny_inputs') or ())
-        ok_rels = []
-        for x in extra_in:
-            if x.startswith('env:'):
-                continue                                   # 环境在 VM 上按 tools/envs/<tag> 锁重建（colab_hard_block 查规格）
-            art = self.artifacts.get(x)
-            if art is None:
-                return f'输入 {x} 还没登记（测量中）'
-            if self.is_hard_excluded_artifact(x, art):
-                return f'输入 {x} 命中永久排除红线（严禁上 Colab/Drive）'
-            if not no_priv and art.privacy_tier != 'normal':
-                return f'输入 {x} 是 {art.privacy_tier}（封存/test 不进 Colab）'
-            if not no_priv:
-                for rel in list(art.rels or []) or [x.split(':', 2)[-1]]:
-                    d = colab_denied(rel, deny)
-                    if d:
-                        return f'输入 {x} 命中{d}'
-            reps = self.replicas.get(x) or {}
-            if COLAB_RELAY_POOL not in reps and not (self.stageable(x, art) and any(self.relay.reachable(p) for p in reps)):
-                return f'输入 {x} 不在 hub-host、也没法经中转送过去（副本在 {",".join(sorted(reps)) or "无"}）'
-            ok_rels += list(art.rels or [])
-        w = self.colab_work()
-        for rel in r[2]:
-            if not no_priv:
-                d = colab_denied(rel, deny)
-                if d:
-                    return f'脚本读 $XP_WORK/{rel}，命中{d}'
-            if not (any(rel == o or rel.startswith(o.rstrip('/') + '/') for o in ok_rels) or os.path.exists(os.path.join(w, rel))):
-                return f'脚本读 $XP_WORK/{rel}：hub-host 上没有，也没有登记的上游产物/静态输入可经中转带过去'
-        return self.colab_hard_block(t, cp, now)
+        return self.colab.colab_auto_check(t, pools, rq, cp, slot_max, extra_in=extra_in, now=now)
 
     def drive_manifest(self, t):
-        """Colab 侧输入清单：artifacts_in 每个标签的 pool:drive 副本 → 'phd-data/<路径>:data/<挂载名>'（colab.py 在 VM 上
-        拉到 $XP_DATA/<挂载名>，核 sha256）。登记路径可写 phd-data/...@<挂载名>，缺省挂载名 = 标签名。"""
-        out = []
-        for x in t.artifacts_in:
-            rep = self.replicas.get(x, {}).get(COLAB_POOL)
-            if rep:
-                path, _, mount = rep.partition('@')
-                out.append(f'{path}:data/{mount or x}')
-        return out
-
-    def save_hold(self):
-        tmp = self.hold_path + '.tmp'
-        json.dump(self.fam_hold, open(tmp, 'w'), ensure_ascii=False, indent=1)
-        os.replace(tmp, self.hold_path)
+        return self.colab.drive_manifest(t)
 
     def fam_eta(self, now):
-        """11-20 #2（用户批准）：按作业族估完成时间，口径同 AGENTS.md「时间预估先看调度」：
-        单 run 时长取本族已完成尝试的实测中位数（没有就用 est_s，标“未实测”）；并行槽 = 本族在跑数 + 现在空着且显存够的卡；
-        波数 = ceil(待跑 / 并行槽)；区间下限 = max(在跑剩余, 波数 × 单 run)，上限再 ×1.25（未实测 ×1.6，同卡多 run 减速未计）。"""
+        """Estimate per-family completion interval [eta_lo, eta_hi] from measured P50 duration, active/free slots, and upstream dependencies."""
         fams = {}
         for t in self.tasks.values():
             if t.state in ('pending', 'running'):
@@ -2194,17 +1662,17 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
         fam_of = {t.id: (t.family or t.id) for t in self.tasks.values() if t.state in ('pending', 'running')}
         deps = {f: {fam_of[p] for t in ts if t.state == 'pending' for p in t.after if p in fam_of and fam_of[p] != f} for f, ts in fams.items()}
         out = {}
-        # 上游族先算；有依赖的族起点 = 上游族预计完成（11-20：native-gpu 等 native-cpu 曾显示比上游还早完成）
+        # Compute upstream families first so dependent families start after upstream ETAs
         while len(out) < len(fams):
             todo = [f for f in fams if f not in out and all(d in out for d in deps[f] if d in fams)]
-            if not todo:                   # 依赖成环：剩下的按已算出的上游估
+            if not todo:                   # Break any dependency cycle using already-computed ETAs
                 todo = [f for f in fams if f not in out]
             for f in todo:
                 out[f] = self._fam_eta_one(f, fams[f], durs, free, now, out, deps[f])
         return out
 
     def _fam_eta_one(self, f, ts, durs, free, now, done_eta, deps):
-        if True:                           # 缩进沿用原循环体
+        if True:
             pend = [t for t in ts if t.state == 'pending']
             runs = [a for a in self.attempts.values() if a.state in ALIVE and self.tasks.get(a.task) in ts]
             d = sorted(durs.get(f, []))[-20:]
@@ -2228,9 +1696,7 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
                         par=par, waves=waves, after=sorted(deps)[:5], eta_lo=round(now + lo), eta_hi=round(now + max(hi, lo)))
 
     def doom_tick(self, now):
-        """11-20 #4（用户批准的硬约束）：就绪（上游都完成、不在等同步）满 DOOM_AFTER_S 的待放作业，若每台主机挡住它的
-        都是静态配置原因（钉的池没有机器、缺能力标签、Colab 不接、所需数据哪都没有副本），判失败并写明原因，不再一排几百分钟。
-        钉的池属于已知但暂时离线的机器时不判（等它回来）。"""
+        """Fail ready tasks blocked by static config errors on every host for >= DOOM_AFTER_S (skips temporarily offline known pools)."""
         if self.snap is None:
             return
         known_pools = set(self.pool_of.values())
@@ -2245,7 +1711,7 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
                 continue
             if t.pools is not None and set(t.pools) & known_pools and not any(
                     self.hosts.get(h) for h, p in self.pool_of.items() if p in t.pools):
-                continue                                  # 钉的池的机器都离线：等机器回来，不判
+                continue                                  # All hosts in pinned pool are currently offline; wait for reconnect
             ex = solver.explain(self.snap, t.id, now)
             rows = ex.get('hosts') or []
             if not rows or not all(str(r.get('reason') or '').startswith(DOOM_STATIC) for r in rows):
@@ -2254,8 +1720,8 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
             t.hdr['doomed'] = rs
             self.finish_task(t, 'failed', now)
             self.log('DOOMED', task=t.id, line=t.line, waited_min=round((now - ready_ts) / 60), reasons=rs)
-            self.alert(f"[{t.line}] {t.id} 就绪 {(now - ready_ts) / 60:.0f} 分钟，所有机器都因配置原因放不了，已判失败："
-                       + '；'.join(rs)[:300] + "。改好作业头（池/能力/数据登记）后 xctl retry。", self.cfg.get('control_host', 'hub'))
+            self.alert(f"[{t.line}] {t.id} waited {(now - ready_ts) / 60:.0f} min while blocked by static config on all hosts; marked failed: "
+                       + '; '.join(rs)[:300] + ". Fix task header (pools/caps/artifact registration) then run xctl retry.", self.cfg.get('control_host', 'hub'))
 
     def _detect_co_location_oom(self, t, a, now, card, peak, quota_need):
         """Detect shared-card co-location OOM (peer job or foreign process) to prevent false 1.5x VRAM escalation."""
@@ -2310,12 +1776,14 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
             if 'CO_LOCATION_OOM' not in prev_reason:
                 a.reason = f'CO_LOCATION_OOM (used {obs:g}G/{old:g}G, {coloc_why}; {prev_reason})'
                 self.db.put_attempt(a)
-            t.hdr['co_loc_oom_n'] = cn + 1
-            t.hdr.setdefault('co_loc_oom', []).append(dict(host=a.host, slot=a.slot, card=card, req=old, peak=obs, why=coloc_why, ts=round(now)))
-            av = dict(t.hdr.get('co_loc_avoid_slots') or {})
+            t.status.co_loc_oom_n = cn + 1
+            if t.status.co_loc_oom is None:
+                t.status.co_loc_oom = []
+            t.status.co_loc_oom.append(dict(host=a.host, slot=a.slot, card=card, req=old, peak=obs, why=coloc_why, ts=round(now)))
+            av = dict(t.status.co_loc_avoid_slots or {})
             av[a.slot] = round(now + 600.0)
-            t.hdr['co_loc_avoid_slots'] = av
-            t.state = 'pending'
+            t.status.co_loc_avoid_slots = av
+            transition_task(t, 'pending', now=now, reason='co_location_oom', allow_same=True)
             self.db.put_task(t)
             self.dirty = True
             self.log('GPU_CO_LOCATION_OOM', task=t.id, host=a.host, slot=a.slot, card=card, req=old, peak=obs,
@@ -2371,9 +1839,11 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
             return True
         new = round(min(new, biggest), 1)
         t.req = dataclasses.replace(t.req, vram=new)
-        t.hdr['gpu_oom_n'] = n + 1
-        t.hdr.setdefault('gpu_oom', []).append(dict(host=a.host, slot=a.slot, card=card, old=old, new=new, peak=peak, ts=round(now)))
-        t.state = 'pending'
+        t.status.gpu_oom_n = n + 1
+        if t.status.gpu_oom is None:
+            t.status.gpu_oom = []
+        t.status.gpu_oom.append(dict(host=a.host, slot=a.slot, card=card, old=old, new=new, peak=peak, ts=round(now)))
+        transition_task(t, 'pending', now=now, reason='gpu_oom_escalate', allow_same=True)
         self.db.put_task(t)
         sib_bumped = 0
         if t.family:
@@ -2402,13 +1872,13 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
         self.dirty = True
         self.log('GPU_OOM_ESCALATE', task=t.id, host=a.host, slot=a.slot, card=card, old=old, new=new,
                  n=n + 1, sib_bumped=sib_bumped, line=a.reason[:120])
-        sib_note = f"，并联动上调同族 {sib_bumped} 个待跑分片" if sib_bumped else ""
-        self.alert(f"[{t.line}] {t.id} 在 {a.slot}（{card:g} GiB 卡）显存不足，已自动把预约 {old:g}→{new:g} GiB 重排{sib_note}"
-                   f"（第 {n + 1}/{GPU_OOM_MAX} 次，不耗重试）：{a.reason[9:90]}", self.cfg.get('control_host', 'hub'))
+        sib_note = f", and raised {sib_bumped} pending sibling shard(s)" if sib_bumped else ""
+        self.alert(f"[{t.line}] {t.id} hit GPU OOM on {a.slot} ({card:g} GiB card); escalated VRAM {old:g}->{new:g} GiB and re-queued{sib_note} "
+                   f"({n + 1}/{GPU_OOM_MAX}, free retry): {a.reason[9:90]}", self.cfg.get('control_host', 'hub'))
         return True
 
     def oom_free(self, a):
-        """内存熔断结束的尝试不耗重试，但同一作业累计超过 3 次就照常计（作业自己吃内存时不能无限循环）。"""
+        """Do not consume retries on HOST_OOM protection kills up to 3 times per task (cap avoids infinite loops)."""
         if 'HOST_OOM' not in (a.reason or ''):
             return False
         return sum(1 for x in self.attempts.values() if x.task == a.task and 'HOST_OOM' in (x.reason or '')) <= 3
@@ -2434,29 +1904,29 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
             self.family_autoresume(t, a, now)
         if a.state == 'lost':
             self.log('lost', attempt=a.id, host=a.host)
-            if t and t.state not in TERMINAL and a.reason.startswith(STATIC_LOST_PREFIXES):
-                # 2026-11-23：全池静态致命错误（代码快照路径越界/sha 不匹配）与具体机器无关，直接终态失败，不再逐台 exclude_host 刷屏
-                self.finish_task(t, 'failed', now)
+            if t and t.state not in (*TERMINAL, 'verifying_outputs') and a.reason.startswith(STATIC_LOST_PREFIXES):
+                # Static archive errors (unsafe path / sha mismatch) are host-independent; fail immediately
+                self.finish_task(t, 'failed', now, reason='static_lost')
                 return
             if a.reason.startswith('lost: needs_files missing on host: '):
                 for _mf in a.reason.split(':', 2)[-1].strip().split(','):
                     _mf = _mf.strip()
                     if _mf:
                         self.host_missing_files[(a.host, _mf)] = now + 300
-            if t and a.reason.startswith(('lost: needs_files missing', 'lost: env ', 'lost: code snapshot')) and t.state not in TERMINAL:
+            if t and a.reason.startswith(('lost: needs_files missing', 'lost: env ', 'lost: code snapshot')) and t.state not in (*TERMINAL, 'verifying_outputs'):
                 if not self.exclude_host(t, a.host, a.reason, now):
                     return
         self.fam_add(a, now)
         if not t or t.state in TERMINAL:
             return
         if t.state == 'verifying_outputs' and a.state != 'done':
-            # SF-20261206-2000-6269：已进入产出核验态的任务，绝不被残留尝试的非 0/失联退出打回 pending
+            # Never revert a task already verifying outputs back to pending due to a stale attempt exit
             self.log('STALE_ATTEMPT_IGNORED_VERIFYING', task=t.id, attempt=a.id, state=a.state, reason=a.reason)
             return
         if a.array:
             for i, it in enumerate(self.items.get(t.id, [])):
                 if it['state'] == 'leased' and it['worker'] == a.id:
-                    if not preempted and a.state != 'lost' and not self.oom_free(a):   # 11-19：内存熔断结束的是我们主动让出，前 3 次不耗重试
+                    if not preempted and a.state != 'lost' and not self.oom_free(a):   # First 3 HOST_OOM yields do not consume item retries
                         it['tries'] += 1
                     it.update(worker=None, state='failed' if it['tries'] > t.max_retries else 'todo')
                     self.db.put_item(t.id, i, it)
@@ -2464,8 +1934,7 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
         elif a.state == 'done':
             self.finish_successful_task(t, a.host, now, started_ts=a.started_ts)
         else:
-            # 2026-12-06（SF-20261206-2000-6269）：kind=api 作业为计费外调，任何非抢占重派（含 quick fail / lost / stage_fail）
-            # 均须计入 tries / max_retries，禁止绕过 max_retries 反复重派造成倍增扣费。
+            # Billable kind=api tasks count every non-preempted retry against max_retries to prevent runaway API spend.
             is_api = task_kind(t) == 'api' and not a.array
             if is_api and not preempted:
                 t.tries += 1
@@ -2479,66 +1948,64 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
                         traceback.print_exc()
                     self.dirty = True
                     return
-            # 2026-11-18：启动后 120 s 内就非 0 退出，多半是这台机器的环境不兼容（缺代码、软链接越界、解释器不对），
-            # 排除该机器的池改派别处，不耗重试；所有池都排除完才真正判失败（上线时 gpu-cluster 环境问题曾级联拖垮数百作业）。
-            quick = a.state == 'failed' and 'HOST_OOM' not in a.reason and a.started_ts and (a.finished_ts or now) - a.started_ts < self.cfg.get('quick_fail_s', 120)   # 11-19：内存熔断让出不是环境不兼容，不排除机器
+            # Quick non-zero exit (<120s, excluding HOST_OOM) indicates host/env incompatibility: exclude host and re-queue.
+            quick = a.state == 'failed' and 'HOST_OOM' not in a.reason and a.started_ts and (a.finished_ts or now) - a.started_ts < self.cfg.get('quick_fail_s', 120)
             if stage_fail and a.state == 'failed':
-                # 11-20：Colab 上传/准备失败（76）、建环境失败（79）不是作业的错，也是暂时的：不耗重试、不永久排除 Colab；
-                # 同族退避（colab_stage_result）期间求解器自然改派本地，退避到期可再上 Colab
-                t.state = 'pending'
+                # Transient Colab stage/env errors (rc 76/79): re-queue without consuming retries; family backoff diverts to local hosts.
+                transition_task(t, 'pending', now=now, reason='colab_stage_fail', allow_same=True)
                 self.db.put_task(t)
                 self.dirty = True
                 return
             if a.state == 'failed' and a.reason.startswith(('GPU_OOM', 'CO_LOCATION_OOM')) and self.gpu_oom_escalate(t, a, now):
                 return
-            # 2026-11-23：全局硬熔断上限（持久化在 t.hdr['bad_attempts']，op_retry 清零），终结 lost / quick fail 不消耗 tries 导致的数百次风暴（绝不计入 preempted）
+            # Global hard cap on failed/lost attempts (excludes preemptions; reset by op_retry) to stop infinite retry storms.
             if a.state in ('failed', 'lost') and not self.oom_free(a):
-                bad_n = int((t.hdr or {}).get('bad_attempts') or 0) + 1
-                t.hdr['bad_attempts'] = bad_n
+                bad_n = int(t.status.bad_attempts or 0) + 1
+                t.status.bad_attempts = bad_n
                 cap = int(self.cfg.get('max_total_attempts', max(12, (t.max_retries + 1) * 4)))
                 if bad_n >= cap:
                     self.log('ATTEMPT_CAP_EXCEEDED', task=t.id, bad_attempts=bad_n, cap=cap, reason=(a.reason or '')[:160])
-                    self.finish_task(t, 'failed', now)
+                    self.finish_task(t, 'failed', now, reason='attempt_cap_exceeded')
                     try:
                         self.on_task_failed_partial(t, a.host, now)
                     except Exception:  # noqa: BLE001
                         traceback.print_exc()
                     return
-            ps_info = (t.hdr or {}).get('pin_softened')
+            ps_info = t.status.pin_softened
             if (a.state == 'failed' and t.pools is None and isinstance(ps_info, dict)
                     and ps_info.get('orig') and self.pool_of.get(a.host) not in ps_info['orig']
                     and (_CRED_FAIL_RE.search(a.reason or '')
                          or (quick and (is_api or 'sealed_data' in (ps_info.get('tokens') or []))))):
                 orig_pools = list(ps_info['orig'])
                 t.pools = orig_pools
-                t.hdr['pin_restored'] = dict(orig=orig_pools, failed_host=a.host,
+                t.status.pin_restored = dict(orig=orig_pools, failed_host=a.host,
                                              reason=(a.reason or '')[:160], ts=round(now))
-                t.hdr.pop('pin_softened', None)
+                t.status.clear_field('pin_softened')
                 self.log('PIN_SOFTEN_RESTORED', task=t.id, orig=orig_pools,
                          failed_host=a.host, reason=(a.reason or '')[:160])
-                t.state = 'pending'
+                transition_task(t, 'pending', now=now, reason='pin_soften_restored', allow_same=True)
                 self.db.put_task(t)
                 self.dirty = True
                 return
             if quick:
                 if self.exclude_host(t, a.host, 'quick fail ' + a.reason, now, fail_if_none=False):
-                    t.state = 'pending'
+                    transition_task(t, 'pending', now=now, reason='quick_fail_requeue', allow_same=True)
                     self.db.put_task(t)
                     return
-            if a.state == 'failed' and not self.oom_free(a) and not is_api:            # 11-19：内存熔断结束的前 3 次不耗重试
+            if a.state == 'failed' and not self.oom_free(a) and not is_api:            # First 3 HOST_OOM kills do not consume retries
                 t.tries += 1
             if t.tries > t.max_retries:
-                self.finish_task(t, 'failed', now)
+                self.finish_task(t, 'failed', now, reason='retries_exhausted')
                 try:
                     self.on_task_failed_partial(t, a.host, now)
                 except Exception:  # noqa: BLE001
                     traceback.print_exc()
             else:
-                t.state = 'pending'
+                transition_task(t, 'pending', now=now, reason=f'requeue:{a.state}', allow_same=True)
                 self.db.put_task(t)
         self.dirty = True
 
-    # ------------------------------------------------------------ 每轮求解
+    # ------------------------------------------------------------ Per-round solver loop
     def _runstats(self, now):
         checked, stats = getattr(self, '_runstats_cache', (float('-inf'), {}))
         if now - checked >= 60:
@@ -2606,7 +2073,7 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
                     seen[key] = declared, measured
                     self.log('MEASURED_ESTIMATE_OVERRIDE', task=t.id, family=fam_key(t), metric=metric,
                              declared=declared, measured=measured,
-                             hint='核对工作量与同族样本，确需固定申报值时设置 # measured_estimates_exempt=<原因>')
+                             hint='verify workload vs family history; set # measured_estimates_exempt=<reason> to keep declared values')
         return est_s, rq
 
     def build_snapshot(self, now):
@@ -2657,8 +2124,8 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
             if s.virtual and s.host not in hosts:
                 hosts[s.host] = HostV(s.host, s.pool, float(self.cfg.get('virtual_cpu', 8)), 0.0, False, frozenset())
         running = [a for a in self.attempts.values() if a.state in ALIVE]
-        self.eff_state = {}                # 11-22：求解器眼里的有效卡状态（含 gpu_access=借出/收回 → down），publish 用它，别让 status 显示成 up
-        busy = collections.Counter(a.slot for a in running)
+        self.eff_state = {}                # Effective slot state seen by solver (reflects policy gpu_access); exported in publish()
+        busy = collections.Counter(sid for a in running for sid in (a.slots or [a.slot]))
         slots = []
         for s in sorted(self.slots.values(), key=lambda s: s.id):
             if s.host not in hosts:
@@ -2670,20 +2137,21 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
             elif s.idle_since is None:
                 s.idle_since = now
             if s.state == 'booting' and s.idle_since is not None and now - s.idle_since > 3 * s.boot_s + 120:
-                s.state = 'acquirable'      # 预约/开机超时没等到卡：退回，派到这张卡上还没被领走的作业重排
+                s.state = 'acquirable'      # Acquisition timed out; return slot and re-queue unacked attempts
                 self.db.put_slot(s)
                 for a in running:
-                    if a.slot == s.id and a.state == 'starting' and not a.acked:
+                    if s.id in (a.slots or [a.slot]) and a.state == 'starting' and not a.acked:
                         self.end_attempt(a, None, now, 'lost: acquire timed out')
             state = 'down' if s.state == 'acquirable' and self.cool.get(s.id, 0) > now else s.state
-            pk = (self.cfg.get('host_aliases') or POLICY_HOST).get(s.host, s.host)        # 规则只有一份：按面板的物理机名（gpu-node-a → gpu-node-a）
+            pk = (self.cfg.get('host_aliases') or POLICY_HOST).get(s.host, s.host)        # Normalize host alias to canonical policy key
             setting = access.get(pk, {}).get(str(s.index), {}) if s.index is not None else {}
             if setting.get('state', 'use') != 'use':
                 state = 'reclaim' if setting.get('evict') == 'now' and setting.get('confirmed') is True else 'down'
             mc = ((active_policy.get('machines') or {}).get(pk) or {}).get('max_cards')
-            if mc is not None and s.index is not None and not busy[s.id] and len({a.slot for a in running if a.host == s.host and a.gpu is not None}) >= int(mc):
+            if (mc is not None and s.index is not None and not busy[s.id]
+                    and len({sid for a in running if a.host == s.host and a.gpu is not None for sid in (a.slots or [a.slot])}) >= int(mc)):
                 state = 'down'
-            ov = (self.cfg.get('slot_overrides') or {}).get(s.id) or {}      # 11-19 用户：gpu-node-b GPU4/5 只接可续跑、每卡 8 GiB
+            ov = (self.cfg.get('slot_overrides') or {}).get(s.id) or {}      # Optional per-slot VRAM cap / resumable-only override
             vr = min(s.vram, float(ov['vram'])) if ov.get('vram') is not None else s.vram
             self.eff_state[s.id] = state
             slots.append(SlotV(s.id, s.host, s.index, s.tier, vr, state, s.acquire_cost, s.boot_s, s.quota_group, s.idle_since, s.release_idle_s,
@@ -2695,8 +2163,7 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
             t = self.tasks.get(a.task)
             if not t:
                 continue
-            # 11-19：在跑作业的记账也用同族校准值打底（自己的实测样本仍优先，见 solver.demand）：
-            # 共享卡上没有逐进程显存的作业永远按申报值记账，被高估的旧预约腾不出来（4v ablseed 申报 16 实测 4–6）
+            # Use family-calibrated Req as baseline for live accounting (own telemetry samples still take precedence in solver.demand).
             age = now - (a.started_ts or now)
             ck = calib_key(fam_key(t))
             cal_rq = self.calibrated(t, fam_vram.get(ck), fam_ram.get(ck), fam_cpu.get(ck))
@@ -2706,11 +2173,11 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
             tkind = task_kind(t)
             has_gpu_compute = any(float(x) >= 0.05 for x in ((a.samples or {}).get('sm') or ()))
             if t.exclusive:
-                D = Req(max(t.req.vram, D.vram), 1.0, D.cpu, D.ram)
+                D = Req(max(t.req.vram, D.vram), 1.0, D.cpu, D.ram, D.gpus)
             elif cal_rq.vram > 0 and (vram_strict or packed_k > 1 or tkind in solver.HEAVY_KINDS or not has_gpu_compute):
                 floor_v = t.req.vram if vram_strict else cal_rq.vram
                 if D.vram < floor_v:
-                    D = Req(floor_v, D.sm, D.cpu, D.ram)
+                    D = Req(floor_v, D.sm, D.cpu, D.ram, D.gpus)
             D = self.cpu_upward_adjust(a, t, D, age, cpu_cal=cal_rq.cpu < t.req.cpu)
             D = self.cpu_lend_adjust(a, t, D, now)
             self.booked[a.id] = D
@@ -2723,9 +2190,9 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
             runs.append(RunV(a.id, a.task, a.slot, a.host, t.line, t.priority, D, a.started_ts or a.dispatched_ts, est_s,
                              t.filler, t.exclusive, t.resumable, a.ckpt_ts, a.array, a.draining, a.stopping, t.fairness_group,
                              family=fam_key(t), est_known=bool(est_s != t.est_s or (t.hdr or {}).get('est_s') or (t.hdr or {}).get('est_h')),
-                             kind=task_kind(t)))
+                             kind=task_kind(t), slots=tuple(a.slots) if a.slots else (a.slot,)))
         alive = {a.id for a in running}
-        for aid in [x for x in self.cpu_lend if x not in alive]:      # 作业结束：借出记录随之释放
+        for aid in [x for x in self.cpu_lend if x not in alive]:      # Release CPU loan entries once attempt ends
             self.cpu_lend.pop(aid, None)
         for aid in [x for x in self.cpu_lend_back if x not in alive]:
             self.cpu_lend_back.pop(aid, None)
@@ -2737,22 +2204,21 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
         any_drive_probed = any(('drive' in h.caps or 'no_drive' in h.caps) for h in hosts.values() if not h.paused and h.pool != COLAB_POOL)
         c_auto, c_why = set(), {}
         for t in self.tasks.values():
-            # SF-20261206-2000-6269：仅允许 pending（或阵列作业 running）进求解器；verifying_outputs 等后置态绝不重复派发
+            # Only pending tasks (or running TaskArrays) enter the solver; post-run states like verifying_outputs are never re-dispatched
             if t.state != 'pending' and not (t.state == 'running' and t.items):
                 self.port_wait.pop(t.id, None)
                 continue
             if t.family in self.fam_hold:
-                continue                                   # family 熔断中：不派发、不重试，等卡主修好后 xctl family-resume
+                continue                                   # Family held by circuit breaker; wait for xctl family resume
             parents = [self.tasks.get(p) for p in t.after]
-            if any(p is not None and p.hdr.get('halving_elim') for p in parents):     # 11-20：上游被逐轮淘汰
+            if any(p is not None and p.hdr.get('halving_elim') for p in parents):     # Parent eliminated by successive halving
                 cut, parents = self.hv.parent_gate(t, parents, self.tasks)
                 if cut:
                     self.hv_cancel(t, cut, now)
                     self.log('HALVING_ELIM', task=t.id, group=t.hdr['halving_elim'].get('group'),
                              cascade_of=t.hdr['halving_elim'].get('cascade_of'), reason=cut)
                     continue
-            ext = [self.v3_states.get(p) for p in t.ext_after]
-            if any(p is not None and p.state in ('failed', 'cancelled') for p in parents) or any(x in V3_DEAD for x in ext):
+            if any(p is not None and p.state in ('failed', 'cancelled') for p in parents):
                 t.tries = t.max_retries + 1
                 self.finish_task(t, 'failed', now)
                 continue
@@ -2760,9 +2226,9 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
             if output_wait and t.hdr.get('sync_wait') != output_wait[:5]:
                 t.hdr['sync_wait'] = output_wait[:5]
                 self.log('SYNC_GATE_WAIT', task=t.id, parents=output_wait[:5])
-            if not all(p is None or p.state == 'done' for p in parents) or any(x != 'DONE' for x in ext):
+            if not all(p is None or p.state == 'done' for p in parents):
                 continue
-            pend = sync_gate(parents, now)            # 11-20 07:5x：上游 done 但产出还没回 home（measuring/syncing）→ 下游不算就绪
+            pend = sync_gate(parents, now)            # Wait while upstream outputs are still being measured/registered
             if pend:
                 if t.hdr.get('sync_wait') != pend[:5]:
                     t.hdr['sync_wait'] = pend[:5]
@@ -2785,20 +2251,19 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
                 if not t.hdr.get('gate_dep_relaxed'):
                     t.hdr['gate_dep_relaxed'] = list(t.after)
                     self.log('DEP_LOCAL_GATE_RELAXED', task=t.id, parents=list(t.after))
-            if dep_local_active and not port and not gate_relaxed:          # 11-20：可移植作业的 dep_local 只是偏好（见下）
-                phosts = {self.done_host.get(p) for p in t.after} | {self.v3_hosts.get(p) for p in list(t.ext_after) + list(t.hdr.get('v3_parents') or [])}
+            if dep_local_active and not port and not gate_relaxed:          # Portable tasks treat dep_local as soft preference below
+                phosts = {self.done_host.get(p) for p in t.after}
                 local = {(self.pools_of.get(h) or [self.pool_of.get(h, 'pool:' + h)])[0] for h in phosts if h}
-                if COLAB_POOL in local:              # 11-20：Colab 跑的父作业产物在 hub-host 的 XP_WORK
+                if COLAB_POOL in local:              # Colab parent outputs land on hub-host XP_WORK
                     local.add(COLAB_RELAY_POOL)
-                if local:      # 前置产出所在池。硬钉（pools）优先：--machines/--pools 已明确说数据在钉住的机器上，
-                    # 父作业若落在别的池，不能据此把作业改派到没有数据的那台（11-19 vision-ngmain eval 被 dep_local
-                    # 改派到 gpu-node-c、那里没 M8 检查点/缓存，连环 rc=1 触发熔断）。只有没硬钉时才跟随父作业。
+                if local:
+                    # Explicit hard pool pins take precedence over parent locality so a pinned task is not diverted off its data pool.
                     if pools is None:
                         pools = frozenset(local)
                     elif local & pools:
                         pools = frozenset(local & pools)
             prefer, extra_in = frozenset(t.prefer), ()
-            if t.hdr.get('dep_prefer') == '1' or ((port or gate_relaxed) and dep_local_active):   # 11-20 可移植 / 11-23 纯门禁：父池只是软偏好
+            if t.hdr.get('dep_prefer') == '1' or ((port or gate_relaxed) and dep_local_active):   # Treat parent pool as soft preference
                 prefer = prefer | {(self.pools_of.get(h) or [self.pool_of.get(h, 'pool:' + h)])[0] for h in
                                    (self.done_host.get(p) for p in t.after) if h}
             csha_chk = str((t.hdr or {}).get('code_sha') or '').strip()
@@ -2811,7 +2276,7 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
                 pools = (pools if pools is not None else frozenset(self.pool_of.values())) & frozenset(known_cp)
             elif (t.hdr or {}).get('code_gate_since'):
                 self.code_gate_clear(t)
-            if port:                                      # 11-20 可移植作业：检查点/中间产物/环境当作输入，缺的经中转搬
+            if port:                                      # Portable task: resolve checkpoints/artifacts/envs as relayable inputs
                 ids, restrict, block = self.resolve_inputs(t, now)
                 if block and block.startswith('needs_files') and self.nf_gate_expired(t, now, block):
                     ids, restrict, block = self.resolve_inputs(t, now)
@@ -2822,11 +2287,10 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
                 self.port_wait.pop(t.id, None)
                 extra_in = tuple(x for x in ids if x not in t.artifacts_in)
                 allp = frozenset(self.pool_of.values())
-                if extra_in:                              # 要搬的只能去中转站够得着的池（或已有全部副本的池）
+                if extra_in:                              # Restrict to relay-reachable pools or pools holding all inputs
                     have = frozenset.intersection(*[frozenset(self.replicas.get(x) or {}) for x in extra_in])
                     reach = frozenset(p for p in allp if self.relay.reachable(p)) | have
-                    # 11-20：Colab 也算够得着——work 输入经 hub-host 随包、env 在 VM 上按锁建（能否真去由 colab_auto_check /
-                    # colab_hard_block 与求解器 stage_plan 判定；数据集仍只认 Drive 副本）
+                    # Colab can receive work inputs via hub-host and rebuild envs on VM (final check in colab_auto_check/colab_hard_block)
                     if COLAB_POOL in allp:
                         reach = reach | {COLAB_POOL}
                     pools = (pools if pools is not None else allp) & reach
@@ -2851,7 +2315,7 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
                         if COLAB_POOL in allp:
                             reach = reach | {COLAB_POOL}
                         pools = (pools if pools is not None else allp) & reach
-            if not port and t.after:                      # Principle A (artifact-locality): inherit parent declared # outputs=
+            if not port and t.after:                      # Inherit parent declared # outputs= for artifact locality
                 inh_ids, inh_pools, inh_pref = self.inherit_after_outputs(t, parents, now)
                 if inh_pref:
                     prefer = prefer | inh_pref
@@ -2874,7 +2338,7 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
             todo = sum(r['state'] == 'todo' for r in rows) if rows else 1
             leased = sum(r['state'] == 'leased' for r in rows) if rows else 0
             ck = calib_key(fam_key(t))
-            rq = self.calibrated(t, fam_vram.get(ck), fam_ram.get(ck), fam_cpu.get(ck))     # 同族实测校准（显存/内存/CPU，治理 16 核虚报）
+            rq = self.calibrated(t, fam_vram.get(ck), fam_ram.get(ck), fam_cpu.get(ck))     # Calibrate VRAM/RAM/CPU from family measurements
             rs_entry, rs_coarse = self._runstats_entry_with_level(stats, t)
             est_s, rq = self._measured_estimates(t, rq, rs_entry, adjust_vram=True, from_coarse=rs_coarse)
             if rq is not t.req:
@@ -2882,18 +2346,18 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
             caps = frozenset(t.requires_cap)
             if any_drive_probed and (script_needs_drive(t.script) or COLAB_POOL in (t.artifacts_in or ())):
                 caps = caps | {'drive'}
-            c_why[t.id] = why_c = self.colab_auto_check(t, pools, rq, cp, cmax, extra_in, now)     # 11-19 自动 Colab 资格（预计算，不进求解器热循环）
+            c_why[t.id] = why_c = self.colab_auto_check(t, pools, rq, cp, cmax, extra_in, now)     # Precompute auto-Colab eligibility outside solver loop
             if not why_c:
                 c_auto.add(t.id)
                 caps = caps | {'colab', COLAB_AUTO}
             elif 'colab' in caps:
-                hb = self.colab_hard_block(t, cp, now)     # 11-19 事故后：声明 colab 的作业也要过硬条件，不过就从可去池里拿掉 Colab
+                hb = self.colab_hard_block(t, cp, now)     # Enforce hard Colab checks for explicit colab tasks too
                 if hb:
-                    c_why[t.id] = '声明了 colab 但停派：' + hb
+                    c_why[t.id] = 'explicit colab blocked: ' + hb
                     caps = caps - {'colab'}
                     pools = frozenset((pools if pools is not None else set(self.pool_of.values())) - {COLAB_POOL})
             csha = t.hdr.get('code_sha')
-            if csha and self.code_bytes(csha) > 0:          # 11-20 23:1x：代码快照当作“只计代价”的输入（solver.stage_plan code:）
+            if csha and self.code_bytes(csha) > 0:          # Include code snapshot as a costed input for stage_plan
                 extra_in = extra_in + ('code:' + csha,)
             thosts = frozenset(t.hdr['target_hosts']) if (t.hdr or {}).get('target_hosts') else None
             av_map = (t.hdr or {}).get('co_loc_avoid_slots') or {}
@@ -2904,7 +2368,7 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
                                family=fam_key(t), kind=task_kind(t), hosts=thosts, avoid_slots=av_slots))
         self.colab_auto, self.colab_why = frozenset(c_auto), c_why
         self._colab_static = {k: v for k, v in self._colab_static.items() if k in c_why}
-        # 11-20：第 4 项 = 能否经中转搬运（work/work-static/env；数据集要登记了大小且 relay.stage_datasets 打开）
+        # 4th tuple element indicates whether the artifact can be staged via relay
         arts = {k: (a.bytes, a.privacy_tier, frozenset(a.whitelist) if a.whitelist else None, self.stageable(k, a)) for k, a in self.artifacts.items()}
         reps = {k: frozenset(v) for k, v in self.replicas.items()}
         cpools = self.code_pools()
@@ -2914,7 +2378,7 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
                     sha = x[5:]
                     arts[x] = (self.code_bytes(sha), 'normal', None, False)
                     reps[x] = frozenset({self.cfg.get('colab_relay_pool', COLAB_RELAY_POOL)} | cpools.get(sha, set()))
-        # 2026-11-23：实测带宽（relay.bw）与旁路（@direct/@shared）优先；hub.json['bw'] 仅作未实测路由的静态兜底
+        # Prefer measured relay bandwidth (and direct/shared bypasses); fall back to static hub.json['bw']
         bw = self.relay.bw_table() if self.relay.enabled else {}
         for k, v in (self.cfg.get('bw') or {}).items():
             if not self.relay.enabled or (k not in self.relay.bw and f'{k}@direct' not in bw and f'{k}@shared' not in bw):
@@ -2937,7 +2401,7 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
                         paired_slowdown=ps_merged)
 
     def code_bytes(self, sha):
-        """代码快照大小（字节，缓存）；hub 没存这份快照返回 0。"""
+        """Return cached size in bytes of code snapshot <sha>.tgz, or 0 if absent."""
         c = self.__dict__.setdefault('_code_bytes', {})
         if sha not in c:
             try:
@@ -2957,13 +2421,13 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
         return cm[sha]
 
     def code_pools(self):
-        """code_sha -> 已经拿到过这份快照的池（该池主机上有作业以它开跑过；agent 本机缓存，同池共享 NAS 不重复算）。"""
+        """Map code_sha -> pools that have already cached and started a task with that snapshot."""
         out = collections.defaultdict(set)
         for a in self.attempts.values():
             t = self.tasks.get(a.task)
             sha = t.hdr.get('code_sha') if t else None
             if sha and a.started_ts and not (a.reason or '').startswith('lost: code snapshot'):
-                p = self.pool_of.get(a.host)                 # 只算本机池：agent 缓存在各自 home，gpu-cluster 与 h200 不共享
+                p = self.pool_of.get(a.host)                 # Count host-local pool only (agents cache in local home)
                 if p:
                     out[sha].add(p)
         return out
@@ -2985,9 +2449,9 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
             with open(full, encoding='utf-8', errors='replace') as f:
                 for line in f:
                     s = line.strip()
-                    if s.startswith('#') or (':' not in s and '：' not in s):
+                    if s.startswith('#') or (':' not in s and '\uff1a' not in s):
                         continue
-                    k, _, v = s.replace('：', ':', 1).partition(':')
+                    k, _, v = s.replace('\uff1a', ':', 1).partition(':')
                     if k.strip().lower().replace('/', '_') == 'gpu_busy':
                         m = re.search(r'(\d+(?:\.\d+)?)\s*(%)?', v or '')
                         if m:
@@ -3001,9 +2465,11 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
         return val
 
     def family_sm(self, running):
-        """11-19 叠放闸门的轻/重判定：作业族 -> 实测平均 GPU 忙碌率（独占卡窗口内的卡 util 均值）。
-        来源：已结束尝试回执的 gpu_busy_ratio（self.fam，各卡型合并）+ 在跑尝试回执里已有的 gpu_busy_ratio；
-        证明轻量（< heavy_sm）至少需 2 个运行时样本，证明高 SM（>= heavy_sm）有 1 个实测样本或 perf_receipt gpu_busy 即生效。"""
+        """Estimate family average GPU busy ratio for stacking decisions.
+
+        Requires >=2 runtime samples to prove lightweight (< heavy_sm), while a single high-SM sample
+        or perf_receipt gpu_busy prior immediately marks a family heavy (>= heavy_sm).
+        """
         hsm = float((self.cfg.get('solver') or {}).get('heavy_sm', solver.DEFAULTS['heavy_sm']))
         vals = collections.defaultdict(list)
         for (f, _tier), st in self.fam.items():
@@ -3040,7 +2506,7 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
         return out
 
     def slot_util(self, now):
-        """slot -> 近 CARD_UTIL_S 秒心跳里的卡 util 均值（0..1）；没有新样本的卡不给（solver 视为未知）。"""
+        """Return rolling average GPU utilization (0..1) over CARD_UTIL_S per slot; omits slots without fresh samples."""
         out = {}
         for sid, cu in self.card_util.items():
             xs = [u for ts, u in cu if now - ts <= CARD_UTIL_S]
@@ -3049,7 +2515,7 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
         return out
 
     def descendants(self):
-        """11-19 关键路径：task -> 未结束的传递后代数（经 after），每轮建快照时算一次（8k 任务约 1 ms）；只列 >0 的。"""
+        """Count active transitive downstream tasks (via after) per task for critical-path priority."""
         ch = collections.defaultdict(list)
         for t in self.tasks.values():
             if t.state not in TERMINAL:
@@ -3059,7 +2525,7 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
         def walk(n):
             if n in memo:
                 return memo[n]
-            memo[n] = acc = set()          # 先占位：万一有环也不会无限递归（admit 已拒绝环）
+            memo[n] = acc = set()          # Guard against accidental cycles (admit already rejects cycles)
             for c in ch.get(n, ()):
                 acc.add(c)
                 acc |= walk(c)
@@ -3071,9 +2537,7 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
         return out
 
     def cpu_upward_adjust(self, a, t, D, age, cpu_cal=False):
-        """11-21 用户批准：打通实测用核与弹性借核的向上记账（修补 agent 送 16 核 / 作业超用到 20 核但 hub 只按申报 8–16 核记账的断链）。
-        2026-11-23 修正冲突：已按同族实测下调 CPU 的低核家族（cpu_cal=True）不再在预热期被投机性 cpu_granted 强行顶回；
-        跑满预热期后仅按实测 cpu_now P95×1.15 或 cpu_cores_avg×1.15 向上纠偏，无实测样本时不再把投机性 cpu_granted 永久锁成硬占用。"""
+        """Adjust CPU accounting upward to match actual usage (or initial cpu_granted if not calibrated downward)."""
         if (self.cfg.get('cpu_upward') or {}).get('enabled') is False:
             return D
         r = a.receipt or {}
@@ -3082,12 +2546,12 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
         P = solver.DEFAULTS
         if age < P['measure_after_s']:
             if not cpu_cal and len(samples) < 3 and granted > D.cpu:
-                return Req(D.vram, D.sm, round(granted, 2), D.ram)
+                return Req(D.vram, D.sm, round(granted, 2), D.ram, D.gpus)
             if len(samples) >= 3:
                 xs = sorted(samples[-40:])
                 actual = round(xs[min(len(xs) - 1, int(0.95 * len(xs)))] * P['margin'], 2)
                 if actual > D.cpu:
-                    return Req(D.vram, D.sm, actual, D.ram)
+                    return Req(D.vram, D.sm, actual, D.ram, D.gpus)
             return D
         if len(samples) >= 3:
             xs = sorted(samples[-40:])
@@ -3097,14 +2561,11 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
         else:
             return D
         if actual > D.cpu:
-            return Req(D.vram, D.sm, actual, D.ram)
+            return Req(D.vram, D.sm, actual, D.ram, D.gpus)
         return D
 
     def cpu_lend_adjust(self, a, t, D, now):
-        """11-21 03:4x 用户批准“把用不上的 CPU 还回去”：GPU 作业运行回执窗口 ≥ CPU_LEND_WINDOW_S（或已跑够同样久）、平均用核
-        < CPU_LEND_FRAC × 分到的核时，把它的 CPU 记账降到 max(2, ceil(2×平均用核))，腾出的核可放新作业；作业名下不变（agent 不收回
-        进程实际能用的核，只是记账借出）。之后实测用核（近期 cpu_now 样本 P95，没有就用回执均值）≥ CPU_LEND_RESTORE × 借后值 → 恢复原记账；
-        机器此刻没余量时，求解器自然先不放新作业，等下一个作业结束先补上（在跑作业不会被挤走）。"""
+        """Lend unused CPU accounting from steady-state GPU tasks (avg < frac * granted) and restore when usage rebounds."""
         P = self.cfg.get('cpu_lend') or {}
         if P.get('enabled') is False or not float(t.req.vram or 0) > 0:
             return D
@@ -3121,7 +2582,7 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
                 self.cpu_lend_back[a.id] = now
                 self.log('CPU_RESTORE', attempt=a.id, task=a.task, host=a.host, orig=st['orig'], lent=st['lent'], use=round(float(use), 2))
                 return D
-            return Req(D.vram, D.sm, min(D.cpu, st['lent']), D.ram)
+            return Req(D.vram, D.sm, min(D.cpu, st['lent']), D.ram, D.gpus)
         granted = float(r.get('cpu_granted') or D.cpu or 0)
         age = now - (a.started_ts or now)
         warmup_s = float(P.get('warmup_s', 300.0))
@@ -3135,13 +2596,11 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
                 return D
             self.cpu_lend[a.id] = dict(orig=round(D.cpu, 2), lent=lent, since=round(now), avg=avg)
             self.log('CPU_LEND', attempt=a.id, task=a.task, host=a.host, orig=round(D.cpu, 2), lent=lent, avg=avg, granted=granted)
-            return Req(D.vram, D.sm, lent, D.ram)
+            return Req(D.vram, D.sm, lent, D.ram, D.gpus)
         return D
 
     def family_vram(self, running, now):
-        """作业族 -> 显存需求估计（GiB）= 同族各作业实测峰值的最大值 × margin；至少 3 个作业的样本才给。
-        来源：在跑作业的遥测样本（跑满 measure_after_s 后）+ 已结束作业回执里的 vram_peak_gib（self.fam，各卡型合并）。
-        取最大值不取 P95：族名会把 m1…m5 等不同规模合到一族。作业头写 # vram_strict=1 可退出。"""
+        """Estimate family VRAM demand (GiB) from >=3 runtime/receipt peaks via robust_peak (opt out with # vram_strict=1)."""
         P = solver.DEFAULTS
         peaks = collections.defaultdict(list)
         for a in running:
@@ -3155,14 +2614,13 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
 
     @staticmethod
     def ram_peak(a):
-        """一次尝试的主机内存峰值（GiB）：遥测样本最大值与回执 host_pss_peak_gib 取大；≤0.05 视为没测到。"""
+        """Peak host RAM (GiB) for an attempt from telemetry samples and receipt host_pss_peak_gib (<=0.05 treated as unmeasured)."""
         vs = list((a.samples or {}).get('ram') or []) + [(a.receipt or {}).get('host_pss_peak_gib')]
         vs = [v for v in vs if isinstance(v, (int, float))]
         return max(vs) if vs and max(vs) > 0.05 else None
 
     def fam_add(self, a, now):
-        """结束的尝试并入同族样本。2026-11-23：正常 done 的短评测作业（中位 73s）跑满 fam_min_done_s（默认 45s）且有有效峰值即可收录；
-        失败/抢占/未完成尝试仍要求跑满 FAM_MIN_RUN_S（10 分钟）以防秒退 0 峰值拉低估计。同步收录 cpu_cores_avg 治理 16 核虚报。"""
+        """Record a finished attempt into family calibration samples (done tasks need >=fam_min_done_s with valid peaks; others >=FAM_MIN_RUN_S)."""
         if not (a.receipt and a.slot in self.slots):
             return
         dur = (a.finished_ts or now) - (a.started_ts or now)
@@ -3182,7 +2640,7 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
                    sm=a.receipt.get('gpu_busy_ratio'), ram=ram_pk,
                    cpu=round(float(cpu_avg), 3) if isinstance(cpu_avg, (int, float)) and cpu_avg > 0 else None)
         self.fam_merge(doc)
-        self.fam_new[a.id] = (a.finished_ts or now, doc)      # 11-19：跨重启保留（归档出热库后仍在 samples 表里，14 天）
+        self.fam_new[a.id] = (a.finished_ts or now, doc)      # Flushed to SQLite samples table (14d retention)
 
     def fam_merge(self, doc):
         f = self.fam.setdefault((doc['f'], doc['tier']), {})
@@ -3192,10 +2650,10 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
                 f.setdefault(k, []).append(v)
                 del f[k][:-500]
 
-    # ------------------------------------------------------------ 测量样本 / 同族校准 见 hub_metrics.py (HubMetricsMixin)
+    # ------------------------------------------------------------ Sample persistence / calibration in hub_metrics.py (HubMetricsMixin)
 
     def legacy_machines_pin(self, t):
-        """池限定是否由 --machines 换算而来（不是显式 --pools）。11-19 前提交的作业没有 pin_src：脚本头没写 pools= 就按 machines 算。"""
+        """Return True if pool restriction came from --machines rather than explicit --pools."""
         src = (t.hdr or {}).get('pin_src')
         if src is not None:
             return src == 'machines'
@@ -3229,22 +2687,17 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
             self.dirty = True
 
     def solver_params(self, now=None, active_policy=None):
-        """hub.json solver section + live 3-tier mode_parameters, host_baseline, line_gates, and colab policy."""
+        """hub.json solver section + live 3-tier mode_parameters, host_baseline, line_gates, and provider policies."""
         cp = self.policy.get('colab') or {}
         p = dict(self.cfg.get('solver', {}))
-        p['colab_min_gain_s'] = float(cp.get('min_gain_s', 600))
-        p['colab_upload_s'] = float(cp.get('upload_s', 60))
-        plan = self.colab_expiry_plan(now)
-        p['colab_urgency'] = plan['urgency']
-        p['colab_score_mult'] = plan['score_mult']
-        p['colab_open_a100'] = plan['open_a100']
-        p['colab_burn'] = bool(cp.get('burn_mode', False)) or bool(plan['burn'])
-        p['colab_expiry_plan'] = plan
+        for prov in self.providers:
+            pp = prov.solver_params(self.policy, now)
+            if pp:
+                p.update(pp)
         p['no_privacy_rules'] = self.no_privacy_rules()
         if p['no_privacy_rules']:
             p['hard_exclude_artifacts'] = frozenset(aid for aid, a in self.artifacts.items() if self.is_hard_excluded_artifact(aid, a))
             p['hard_exclude_tasks'] = frozenset(tid for tid, t in self.tasks.items() if t.state not in TERMINAL and self.is_hard_excluded_task(t))
-        p['colab_relay_pool'] = self.cfg.get('colab_relay_pool', COLAB_RELAY_POOL)
         p['colab_speed'] = dict(solver.DEFAULTS['colab_speed'], **(cp.get('speed') or {}))
         pmach = self.policy.get('machines') or {}
         if pmach:
@@ -3256,7 +2709,7 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
             hmodes = {}
             for hname in set(self.hosts) | set(pmach):
                 mode = self._effective_host_mode(hname)
-                tp = MODE_TABLE.get(mode, MODE_TABLE['正常'])
+                tp = MODE_TABLE.get(mode, MODE_TABLE['balanced'])
                 hmodes[hname] = dict(pack=tp['pack'], stack_heavy=tp['stack_heavy'],
                                      stack_probe_s=tp['stack_probe_s'], tier_over=tp['tier_over'])
             p['host_mode_params'] = hmodes
@@ -3297,16 +2750,17 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
         self.dirty, self.last_round = False, now
         try:
             self.hv_tick(now)
-        except Exception:      # noqa: BLE001 — 逐轮淘汰出错不能拖垮派发
+        except Exception:      # noqa: BLE001 — halving errors must not stall dispatch
             traceback.print_exc()
         try:
-            self.portable_round(now)           # 11-20：解钉迁移、回 home 重试、启动中转
-        except Exception:      # noqa: BLE001 — 可移植作业出错不能拖垮派发
+            self.portable_round(now)           # Handle unpinning, home sync retries, and relay transfers
+        except Exception:      # noqa: BLE001 — portable-task errors must not stall dispatch
             traceback.print_exc()
         snap = self.build_snapshot(now)
         t0 = time.perf_counter()
         decisions = solver.solve(snap, now)
         solve_ms = (time.perf_counter() - t0) * 1e3
+        self.run_solver_shadow(snap, now, decisions, solve_ms)
         self.dispatch_hold = {}
         for d in decisions:
             self.apply(d, now)
@@ -3317,32 +2771,32 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
         s = self.slots.get(d.slot)
         if d.kind == 'run':
             t = self.tasks[d.task]
-            # SF-20261206-2000-6269：派发前硬门禁——阻断 verifying_outputs/终态误派、连续 rc=0 重复派发与 kind=api 超限重派
+            # Pre-dispatch safety guards: block terminal/verifying states, duplicate rc=0 runs, and over-cap api retries
             if t.state != 'pending' and not (t.state == 'running' and t.items):
                 self.log('DISPATCH_BLOCKED_STATE', task=t.id, state=t.state, slot=s.id)
                 return
-            if not t.items and int((t.hdr or {}).get('rc0_attempts') or 0) >= 1:
-                rc0_n = int((t.hdr or {}).get('rc0_attempts') or 0)
+            if not t.items and int(t.status.rc0_attempts or 0) >= 1:
+                rc0_n = int(t.status.rc0_attempts or 0)
                 self.dispatch_hold[t.id] = dict(
                     host=s.host, pool=s.pool, slot=s.id, missing=[],
                     detail=f'duplicate rc=0 blocked (rc0_attempts={rc0_n})', ts=round(now),
                 )
                 self.log('DUPLICATE_RC0_DISPATCH_BLOCKED', task=t.id, state=t.state, rc0_attempts=rc0_n, slot=s.id)
-                msg = (f'【紧急·阻断重复派发 · {t.id}】任务本轮已有 {rc0_n} 次 rc=0 成功尝试，'
-                       f'已拦截再次派发（状态 {t.state}）；请核查产出核验/归档状态，确需重跑请显式 xctl retry {t.id}。')
+                msg = (f'[DUPLICATE_RC0_DISPATCH_BLOCKED: {t.id}] task already has {rc0_n} rc=0 attempt(s); '
+                       f'blocked duplicate dispatch (state={t.state}). Check output verification/archival, or run: xctl retry {t.id}')
                 self.alert(msg, s.host)
                 if hasattr(self, 'alert_line') and t.line and t.line != 'scheduler':
                     self.alert_line(t.line, msg, where=s.host, dedup=f'dup-rc0:{t.id}')
                 return
             if task_kind(t) == 'api' and not t.items:
-                api_n = int((t.hdr or {}).get('api_dispatches') or 0)
+                api_n = int(t.status.api_dispatches or 0)
                 max_d = max(1, int(t.max_retries) + 1)
                 if api_n >= max_d:
                     self.log('API_DISPATCH_CAP_BLOCKED', task=t.id, api_dispatches=api_n, max_retries=t.max_retries, slot=s.id)
-                    self.finish_task(t, 'failed', now)
-                    msg = (f'【紧急·API 作业重派熔断 · {t.id}】kind=api 作业本轮已派发 {api_n} 次'
-                           f'（达 max_retries={t.max_retries} 上限 {max_d} 次），已自动停派防重复扣费；'
-                           f'核对账本后如需重跑请显式 xctl retry {t.id}。')
+                    self.finish_task(t, 'failed', now, reason='api_dispatch_cap_blocked')
+                    msg = (f'[API_DISPATCH_CAP_BLOCKED: {t.id}] kind=api task reached {api_n}/{max_d} dispatches '
+                           f'(max_retries={t.max_retries}); stopped to prevent duplicate API spend. '
+                           f'Verify usage, then run explicitly if needed: xctl retry {t.id}')
                     self.alert(msg, s.host)
                     if hasattr(self, 'alert_line') and t.line and t.line != 'scheduler':
                         self.alert_line(t.line, msg, where=s.host, dedup=f'api-cap:{t.id}')
@@ -3366,48 +2820,49 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
                     host=s.host, pool=s.pool, slot=s.id,
                     missing=missing, detail='; '.join(parts), ts=round(now),
                 )
-                return                          # 11-20：输入还在中转（hub-host relay），副本登记后下一轮再派
+                return                          # Inputs still transferring via relay; retry dispatch next round
             self.dispatch_hold.pop(t.id, None)
             if task_kind(t) == 'api' and not t.items:
-                t.hdr['api_dispatches'] = int((t.hdr or {}).get('api_dispatches') or 0) + 1
+                t.status.api_dispatches = int(t.status.api_dispatches or 0) + 1
             n = sum(1 for a in self.attempts if a.startswith(t.id + '~')) + 1
-            # 2026-11-23：把 build_snapshot 同族校准后的 Req 贯通到 Attempt 与 agent 下发（显存给 torch 硬上限留 25% 缓冲防 OOM，CPU 严格下发并关掉回弹）
+            # Propagate calibrated Req into Attempt and agent dispatch (add 25% headroom on lowered VRAM for torch cap)
             rq = self.calib.get(t.id, t.req)
             cpu_cal = t.id in self.calib and rq.cpu < t.req.cpu
             push_vram = round(min(t.req.vram, rq.vram * 1.25), 3) if (rq.vram > 0 and rq.vram < t.req.vram) else rq.vram
-            a = Attempt(f'{t.id}~{n}', t.id, s.host, s.id, s.index, rq, 'starting', now, array=bool(t.items))
+            sids = list(d.slots) if d.slots else [d.slot]
+            s = self.slots[sids[0]]
+            gpu_indices = [self.slots[x].index for x in sids if x in self.slots and self.slots[x].index is not None]
+            a = Attempt(f'{t.id}~{n}', t.id, s.host, sids[0], s.index, rq, 'starting', now, array=bool(t.items), slots=sids)
             while a.id in self.attempts:
                 n += 1
                 a.id = f'{t.id}~{n}'
             self.attempts[a.id] = a
             if not t.items:
-                t.state = 'running'
+                transition_task(t, 'running', now=now, reason=f'dispatch:{a.id}')
                 self.db.put_task(t)
             self.db.put_attempt(a)
-            colab = s.pool == COLAB_POOL
-            nfiles = list(t.hdr.get('needs_files', []))
-            if colab:
-                nfiles += [r for r in self.colab_needs(t) if r not in nfiles]
-            self.push(s.host, dict(cmd='run', attempt=a.id, task=t.id, name=t.id, script=self.colab_script(t) if colab else t.script, array=bool(t.items),
-                                   item_proto=t.item_proto, gpu=s.index, gpu_gib=push_vram, cpu=rq.cpu, cpu_calibrated=cpu_cal, line=t.line,
-                                   resumable=t.resumable, filler=t.filler, priority=t.priority, exclusive=t.exclusive,
-                                   checkpoint_files=t.hdr.get('checkpoint_files', []), needs_files=nfiles, est_s=t.est_s,
-                                   code_sha=t.hdr.get('code_sha') or '', code=t.hdr.get('code') or [],
-                                   git_commit=t.hdr.get('git_commit') or '', git_diff_sha=t.hdr.get('git_diff_sha') or '',
-                                   wait_stage=[] if self.relay.enabled else list(d.deps),
-                                   stage_paths=self.task_stage_paths(t, s.host, s.pool),
-                                   path_aliases=dict((t.hdr or {}).get('path_aliases') or {}),
-                                   # 11-20 Colab：环境在 VM 上按锁建（agent 不查 hub-host 本机环境）；脚本补 # env= / 代码快照指针；
-                                   # needs_files 加上作业读的 $XP_WORK 输入（检查点等，hub-host 上已由中转备好）
-                                   env='' if s.pool == COLAB_POOL else self.env_tag(t), env_sha='' if s.pool == COLAB_POOL else self.env_lock_sha(self.env_tag(t)), env_path='' if s.pool == COLAB_POOL else self.env_path(t, s),
-                                   # 2026-11-18 Colab：作业 --needs 的标签在 pool:drive 有副本（xctl stage register <标签> phd-data/... --pool pool:drive）
-                                   # 时，交给 colab.py 在 VM 上挂到 $XP_DATA/<标签>，脚本不用手写 drive_inputs
-                                   # 登记路径可写成 phd-data/...@<挂载名>：挂到 $XP_DATA/<挂载名>（作业代码读的目录名与标签名不同时用）
-                                   # 11-19：清单生成抽成 drive_manifest（自动 Colab 资格的作业同样用它）
-                                   drive_inputs=self.drive_manifest(t) if s.pool == COLAB_POOL else []))
-            self.log('dispatch', attempt=a.id, host=s.host, slot=s.id)
+            env_t = self.env_tag(t)
+            cmd = dict(
+                cmd='run', attempt=a.id, task=t.id, name=t.id, script=t.script, array=bool(t.items),
+                item_proto=t.item_proto, gpu=s.index, gpus=gpu_indices, gpu_gib=push_vram, cpu=rq.cpu, cpu_calibrated=cpu_cal, line=t.line,
+                resumable=t.resumable, filler=t.filler, priority=t.priority, exclusive=t.exclusive,
+                checkpoint_files=t.hdr.get('checkpoint_files', []), needs_files=list(t.hdr.get('needs_files', [])), est_s=t.est_s,
+                code_sha=t.hdr.get('code_sha') or '', code=t.hdr.get('code') or [],
+                git_commit=t.hdr.get('git_commit') or '', git_diff_sha=t.hdr.get('git_diff_sha') or '',
+                wait_stage=[] if self.relay.enabled else list(d.deps),
+                stage_paths=self.task_stage_paths(t, s.host, s.pool),
+                path_aliases=dict((t.hdr or {}).get('path_aliases') or {}),
+                env=env_t, env_sha=self.env_lock_sha(env_t), env_path=self.env_path(t, s),
+                drive_inputs=[],
+            )
+            cmd = self.providers.prepare_run(t, s, cmd)
+            self.push(s.host, cmd)
+            if len(sids) > 1:
+                self.log('dispatch', attempt=a.id, host=s.host, slot=s.id, slots=sids)
+            else:
+                self.log('dispatch', attempt=a.id, host=s.host, slot=s.id)
         elif d.kind == 'stage':
-            if self.relay.enabled:                 # 11-20：hub 主机中转（主机之间不能互 ssh，不再给目标机发 stage）
+            if self.relay.enabled:                 # Hub-host relay transfer (workers do not SSH directly)
                 self.relay_copy(d.artifact, d.src, d.dst, now, task=d.task)
             elif (d.artifact, d.dst) not in self.staging:
                 self.send_stage(d.artifact, d.dst, s.host, now, d.src)
@@ -3425,15 +2880,17 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
             self.db.put_slot(s)
             self.log(d.kind, slot=s.id, reason=d.reason)
             live = s.host in self.hosts and now - self.hosts[s.host]['last'] < self.cfg.get('stale_s', 60)
-            vs = next((v for v in self.cfg.get('virtual_slots', []) if f"{v['host']}/{v['index']}" == s.id), None)
-            cmd = ((self.cfg.get('booking') or {}).get(s.host) or vs or {}).get(d.kind + '_cmd')
-            if cmd:      # 外部预约 / 云端弹性开关机：hub 侧执行（凭据只在 hub-host），失败时把卡退回 acquirable
-                threading.Thread(target=self.run_provider, args=(cmd.format(index=s.index, host=s.host), s.id, d.kind, s.quota_group), daemon=True).start()
+            prov = self.providers.for_slot(s)
+            cmd = prov.command_for(s, d.kind) if isinstance(prov, ShellProvider) else self.shell_provider.command_for(s, d.kind)
+            if cmd:      # External booking/cloud provider command runs on hub-host where credentials live
+                threading.Thread(target=self.run_provider, args=(cmd, s.id, d.kind, s.quota_group), daemon=True).start()
+            elif prov is not None and not isinstance(prov, (ShellProvider, ColabProvider)):
+                threading.Thread(target=self._run_provider_action, args=(prov, s, d.kind), daemon=True).start()
             elif live:
                 self.push(s.host, dict(cmd=d.kind, index=s.index))
 
     def observe_rate(self, a, now):
-        """记一次单作业速率样本：只在同卡作业全是同一族时记（混族时速率不能归到“叠 n 个”）。"""
+        """Record per-task throughput sample when all tasks on the slot belong to the same family."""
         rate = (a.receipt or {}).get('rate_per_s')
         sl = self.slots.get(a.slot)
         t = self.tasks.get(a.task)
@@ -3447,7 +2904,7 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
         self.rate_obs[a.id] = (t.family, sl.tier, len(mates), float(rate), now)
 
     def thru_stats(self, now):
-        """(family, tier) -> {n: 单作业速率中位数}，近 6 小时、每个 n 至少 2 个作业样本。"""
+        """Return (family, tier) -> {n: median_rate} over the recent thru_keep_s window (>=2 samples per n)."""
         keep = self.cfg.get('thru_keep_s', 6 * 3600)
         for k in [k for k, v in self.rate_obs.items() if now - v[4] > keep]:
             del self.rate_obs[k]
@@ -3462,23 +2919,9 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
         return out
 
     def _provider_lock(self, key):
-        with self._acquire_mu:
-            lk = self._acquire_locks.get(key)
-            if lk is None:
-                lk = self._acquire_locks[key] = threading.Lock()
-            return lk
+        return self.shell_provider.lock_for(key)
 
-    def run_provider(self, cmd, sid, kind, qgroup=''):
-        # 2026-11-23：按 quota_group 串行化外部预约/释放，杜绝并发撞穿总额度
-        lk = self._provider_lock(qgroup or sid)
-        with lk:
-            try:
-                r = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=420)
-                rc, out = r.returncode, (r.stdout or '')[-200:]
-            except subprocess.TimeoutExpired as e:      # 预约平台 / Colab 卡住：按失败处理，卡退回 acquirable 并冷却
-                rc, out = -9, f'timeout after {e.timeout}s'
-            except Exception as e:  # noqa: BLE001
-                rc, out = -1, str(e)[:200]
+    def _finish_provider_result(self, sid, kind, qgroup, rc, out):
         if rc and kind == 'acquire':
             self.q.put((self.acquire_failed, (sid, rc, out), {}, threading.Event()))
         elif not rc and kind == 'release' and qgroup:
@@ -3486,8 +2929,23 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
         elif rc:
             self.log('release_failed', slot=sid, rc=rc, out=out)
 
+    def _run_provider_action(self, prov, slot, kind):
+        fn = prov.acquire if kind == 'acquire' else prov.release
+        try:
+            res = fn(slot) or {}
+            rc = int(res.get('rc', 0 if res.get('ok') else -1))
+            out = str(res.get('out', ''))[-200:]
+        except Exception as e:  # noqa: BLE001
+            rc, out = -1, str(e)[:200]
+        self._finish_provider_result(slot.id, kind, slot.quota_group, rc, out)
+
+    def run_provider(self, cmd, sid, kind, qgroup=''):
+        # Serialize external acquire/release calls per quota_group via ShellProvider to prevent concurrent quota races
+        res = self.shell_provider.run_command(cmd, lock_key=qgroup or sid)
+        self._finish_provider_result(sid, kind, qgroup, res['rc'], res['out'])
+
     def quota_released(self, qgroup):
-        """同 quota_group 成功释放卡后立即解除整组额度冷却，不白等。"""
+        """Clear cooldowns across a quota_group immediately after a successful slot release."""
         cleared = 0
         for s in self.slots.values():
             if s.quota_group == qgroup and s.id in self.cool:
@@ -3504,19 +2962,19 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
             self.db.put_slot(s)
         quota_full = bool(s.quota_group) and (rc == 2 or 'quota full' in (out or '').lower())
         if quota_full:
-            # 2026-11-23：账号总预约额度已满时冷却整组 acquirable 槽，根除 2s 后轮番撞同组其他卡造成 51.8% 预约失败
+            # Cool down all acquirable slots in the quota_group so the next round does not hammer sibling cards
             qcool = now + float(self.cfg.get('quota_cooldown_s', QUOTA_COOLDOWN_S))
             for other in self.slots.values():
                 if other.quota_group == s.quota_group and other.state == 'acquirable':
                     self.cool[other.id] = max(self.cool.get(other.id, 0.0), qcool)
             self.cool[sid] = max(self.cool.get(sid, 0.0), qcool)
         else:
-            self.cool[sid] = now + self.cfg.get('acquire_cooldown_s', 300)     # 失败后冷却，别每轮都去登录预约平台
+            self.cool[sid] = now + self.cfg.get('acquire_cooldown_s', 300)     # Cooldown failed slot to avoid retry hammering
         self.log('acquire_failed', slot=sid, rc=rc, out=out, **({'quota_group_cooldown': s.quota_group} if quota_full else {}))
         for a in list(self.attempts.values()):
             if a.slot == sid and a.state == 'starting' and not a.acked:
                 self.end_attempt(a, None, now, 'lost: acquire failed')
-            elif a.slot == sid and a.state in ALIVE and not a.stopping:      # 红线：已在未预约卡上跑起来的也停掉
+            elif a.slot == sid and a.state in ALIVE and not a.stopping:      # Stop any attempt started on an unbooked card
                 a.stopping = True
                 self.db.put_attempt(a)
                 self.push(a.host, dict(cmd='kill', attempt=a.id, reason='acquire failed: card not booked'))
@@ -3530,21 +2988,21 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
                                items=t.items, done=c['done'], failed=c['failed'], todo=c['todo'], leased=c['leased'],
                                after=t.after, submit_ts=t.submit_ts, finished_ts=t.finished_ts, tries=t.tries,
                                card=(t.hdr or {}).get('card', ''), est_s=t.est_s, family=t.family, ram_gib=t.req.ram)
-            if (t.hdr or {}).get('sync_wait'):             # 11-20 #4：在等上游产出回 home（排队超时告警不算这段）
+            if (t.hdr or {}).get('sync_wait'):             # Waiting for upstream output measurement/registration
                 tasks[t.id]['sync_wait'] = list(t.hdr['sync_wait'])
             if (t.hdr or {}).get('doomed'):
                 tasks[t.id]['doomed'] = t.hdr['doomed']
             for k in ('kind', 'perf_receipt', 'receipt_gpu_busy', 'perf_probe', 'issuer_session', 'issuer_label', 'submitted_via'):
                 if (t.hdr or {}).get(k):
                     tasks[t.id][k] = t.hdr[k]
-            if t.pools:                                   # 11-19：钉住的池；没写 pin_reason 的标出来（xctl why / 面板 / compute_watch PIN）
+            if t.pools:                                   # Expose pinned pools and whether pin_reason is missing
                 tasks[t.id].update(pins=sorted(t.pools), pin_no_reason=not (t.hdr or {}).get('pin_reason'))
             if (t.hdr or {}).get('pools0_pin'):
                 tasks[t.id]['auto_unpinned'] = t.hdr['pools0_pin']
-            if (t.hdr or {}).get('halving_elim'):         # 11-20 逐轮淘汰原因（面板“已淘汰”、xctl why）
+            if (t.hdr or {}).get('halving_elim'):         # Successive halving elimination reason
                 tasks[t.id]['halving_elim'] = t.hdr['halving_elim'].get('reason', '')
             sy = (t.hdr or {}).get('sync')
-            if sy:                                        # 11-20 产物回 home 状态（measuring/syncing/synced/home/sync_failed…）
+            if sy:                                        # Output home-sync state (measuring/syncing/synced/home/sync_failed)
                 tasks[t.id]['sync'] = sy.get('state')
                 if sy.get('pool'):
                     tasks[t.id]['sync_pool'] = sy.get('pool')
@@ -3552,24 +3010,24 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
                     tasks[t.id]['sync_work_dir'] = sy.get('work_dir')
                 if sy.get('paths'):
                     tasks[t.id]['output_paths'] = list(sy.get('paths')[:4])
-            if (t.hdr or {}).get('pin_auto_dropped'):     # 11-20 portable_rollout 解钉
+            if (t.hdr or {}).get('pin_auto_dropped'):     # Pin dropped by portable rollout
                 tasks[t.id]['pin_auto_dropped'] = t.hdr['pin_auto_dropped'].get('pools')
-            if (t.hdr or {}).get('pin_softened'):         # 11-23 智能解钉（软化为 prefer / fairness_group）
+            if (t.hdr or {}).get('pin_softened'):         # Pin softened to prefer / fairness_group
                 tasks[t.id]['pin_softened'] = t.hdr['pin_softened']
             c_ = self.calib.get(t.id)
-            if c_ is not None:                            # 同族实测校准后的找卡/记账值
+            if c_ is not None:                            # Family-calibrated resource estimate
                 tasks[t.id]['calib'] = dict(vram=c_.vram, ram=c_.ram, cpu=c_.cpu)
         atts = {a.id: dict(task=a.task, host=a.host, slot=a.slot, state=a.state, started_ts=a.started_ts, dispatched_ts=a.dispatched_ts,
                            draining=a.draining, stopping=a.stopping, items_done=a.items_done, receipt=a.receipt, ckpt_ts=a.ckpt_ts,
                            finished_ts=a.finished_ts, rc=a.rc, reason=a.reason)
                 for a in self.attempts.values() if a.state in ALIVE or (a.finished_ts or 0) > now - 3600}
-        for aid, D in self.booked.items():               # 11-19：求解器对在跑作业的记账（显存/主机内存，已含同族校准与自身实测）
+        for aid, D in self.booked.items():               # Solver's effective resource accounting for live attempts
             if aid in atts:
                 atts[aid]['booked'] = dict(vram=round(D.vram, 2), ram=round(D.ram, 2), cpu=round(D.cpu, 2))
-                if aid in self.cpu_lend:                     # 11-21：CPU 记账借出（面板/xctl 显示“借出 N 核”）
+                if aid in self.cpu_lend:                     # Idle CPU accounting currently lent out
                     atts[aid]['cpu_lent'] = dict(self.cpu_lend[aid])
                 if aid in self.ram_over:
-                    atts[aid]['ram_over'] = self.ram_over[aid]     # 主机内存实测 P95 / 声明 > 1.5
+                    atts[aid]['ram_over'] = self.ram_over[aid]     # Measured P95 host RAM / declared RAM > 1.5
         hosts = {h: dict(pool=v['pool'], last=v['last'], stale=now - v['last'] > self.cfg.get('stale_s', 60),
                          paused=bool(v['paused'] or v.get('shared_io_pause')),
                          caps=sorted(v['caps']), mem=(v['hb'] or {}).get('mem'), agent_sha=v.get('agent_sha'), ram=v.get('ram'),
@@ -3590,219 +3048,40 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
                          replicas={k: sorted(v) for k, v in self.replicas.items()}, quotas=dict(self.cfg.get('quotas', {})),
                          throughput=[dict(family=f, tier=tr, by_n={str(n): r for n, r in sorted(st.items())}) for (f, tr), st in sorted(self.thru_stats(now).items())])
         try:
-            self.view['fam_eta'] = self.fam_eta(now)      # 11-20 #2：每个作业族“几波 × 实测单 run 时长 = 预计几点完成”，面板/xctl eta 同源
-        except Exception:  # noqa: BLE001 — 预计算错不能拖垮发布
+            self.view['fam_eta'] = self.fam_eta(now)      # Per-family completion ETA intervals shared by CLI and panel
+        except Exception:  # noqa: BLE001 — ETA calculation errors must not stall snapshot publishing
             traceback.print_exc()
         self.goodput_publish(now, atts)
 
-    # ------------------------------------------------------------ Global cloud-storage write lease & backoff coordinator
+    # ------------------------------------------------------------ Global cloud-storage write lease & backoff (hub_drive.py)
     def drive_write_max(self) -> int:
-        rc = self.cfg.get('relay') or {}
-        return max(1, int(self.cfg.get('drive_write_max', rc.get('drive_write_max', 2))))
+        return self.drive.drive_write_max()
 
     def _prune_drive_leases(self, now: float) -> None:
-        dead = [lid for lid, row in self._drive_leases.items() if float(row.get('expires_ts') or 0) <= now]
-        for lid in dead:
-            self._drive_leases.pop(lid, None)
-        bo = self._drive_backoff
-        if bo['last_hit'] and (now - bo['last_hit']) > 3600:
-            bo['level'] = 0
-        hbo = getattr(self, '_drive_host_backoff', None)
-        if isinstance(hbo, dict):
-            for hk in list(hbo):
-                row = hbo[hk]
-                if float(row.get('until') or 0) <= now and row.get('last_hit') and (now - float(row['last_hit'])) > 3600:
-                    hbo.pop(hk, None)
+        return self.drive.prune(now)
 
     def drive_lease_snapshot(self, now: float | None = None) -> dict:
-        now = time.time() if now is None else float(now)
-        self._prune_drive_leases(now)
-        bo = self._drive_backoff
-        rem = max(0.0, float(bo['until']) - now)
-        holders = [
-            dict(
-                id=lid,
-                holder=row['holder'],
-                line=row['line'],
-                host=row['host'],
-                what=row['what'],
-                since=round(row['since'], 1),
-                age_s=round(max(0.0, now - row['since']), 1),
-                ttl_s=round(max(0.0, row['expires_ts'] - now), 1),
-            )
-            for lid, row in sorted(self._drive_leases.items(), key=lambda kv: kv[1]['since'])
-        ]
-        hbo_view = {}
-        for hk, row in sorted((getattr(self, '_drive_host_backoff', None) or {}).items()):
-            hrem = max(0.0, float(row.get('until') or 0) - now)
-            if hrem > 0:
-                hbo_view[hk] = dict(
-                    until=round(float(row['until']), 1),
-                    remaining_s=round(hrem, 1),
-                    reason=row.get('reason') or '',
-                    by=row.get('by') or '',
-                    hits=int(row.get('hits') or 0),
-                )
-        return dict(
-            ok=True,
-            max_slots=self.drive_write_max(),
-            used=len(holders),
-            holders=holders,
-            backoff_until=round(float(bo['until']), 1) if rem > 0 else 0.0,
-            backoff_remaining_s=round(rem, 1),
-            backoff_reason=bo['reason'] if rem > 0 else '',
-            backoff_by=bo['by'] if rem > 0 else '',
-            backoff_hits=int(bo['hits']),
-            host_backoffs=hbo_view,
-        )
+        return self.drive.snapshot(now)
 
     def _relay_drive_gate(self, now: float | None = None) -> tuple[bool, int, int]:
-        now = time.time() if now is None else float(now)
-        self._prune_drive_leases(now)
-        bo_until = float(self._drive_backoff['until'])
-        return (now >= bo_until, self.drive_write_max(), len(self._drive_leases))
+        return self.drive.relay_gate(now)
 
     def _relay_drive_rate_limit(self, src: str, err: str, now: float | None = None, scope: str = 'global') -> dict:
-        now = time.time() if now is None else float(now)
-        payload = {'action': 'backoff', 'by': f'relay:{src}', 'reason': str(err or '')[:180], 'scope': scope}
-        if scope == 'host':
-            host_alias = ((self.cfg.get('pools') or {}).get(src) or {}).get('ssh') or str(src).removeprefix('pool:')
-            payload['host'] = host_alias
-        return self.op_drive_lease(payload, now)
+        return self.drive.relay_rate_limit(src, err, now=now, scope=scope)
 
     def op_drive_lease(self, data: dict, now: float) -> dict:
-        self._prune_drive_leases(now)
-        act = str((data or {}).get('action') or 'status').strip().lower()
-        bo = self._drive_backoff
-        if act == 'status':
-            return self.drive_lease_snapshot(now)
-        if act == 'backoff':
-            scope = str(data.get('scope') or 'global').strip().lower()
-            if scope == 'host':
-                host = str(data.get('host') or data.get('by') or 'unknown').strip()[:64]
-                hbo = self.__dict__.setdefault('_drive_host_backoff', {})
-                row = hbo.setdefault(host, {'until': 0.0, 'level': 0, 'last_hit': 0.0, 'hits': 0, 'reason': '', 'by': ''})
-                if row['last_hit'] and (now - row['last_hit']) > 3600:
-                    row['level'] = 0
-                row['hits'] = int(row['hits']) + 1
-                row['last_hit'] = now
-                base_s = float(data.get('wait_s') or min(3600.0, 600.0 * (2 ** min(row['level'], 4))))
-                row['level'] = min(int(row['level']) + 1, 4)
-                explicit_until = float(data.get('until_ts') or 0.0)
-                target_until = max(now + max(10.0, base_s), explicit_until)
-                row['until'] = max(float(row['until']), target_until)
-                row['reason'] = str(data.get('reason') or '429 automated queries (proxy egress)')[:200]
-                row['by'] = str(data.get('by') or data.get('holder') or host)[:80]
-                self.log('DRIVE_EGRESS_BACKOFF', host=host, by=row['by'], wait_s=round(row['until'] - now, 1), hits=row['hits'], reason=row['reason'])
-                self.dirty = True
-                return self.drive_lease_snapshot(now)
-            if bo['last_hit'] and (now - bo['last_hit']) > 3600:
-                bo['level'] = 0
-            bo['hits'] = int(bo['hits']) + 1
-            bo['last_hit'] = now
-            base_s = float(data.get('wait_s') or min(1800.0, 180.0 * (2 ** min(bo['level'], 6))))
-            bo['level'] = min(int(bo['level']) + 1, 6)
-            explicit_until = float(data.get('until_ts') or 0.0)
-            target_until = max(now + max(10.0, base_s), explicit_until)
-            bo['until'] = max(float(bo['until']), target_until)
-            bo['reason'] = str(data.get('reason') or '403 userRateLimitExceeded')[:200]
-            bo['by'] = str(data.get('by') or data.get('holder') or '-')[:80]
-            self.log('DRIVE_RATE_BACKOFF', by=bo['by'], wait_s=round(bo['until'] - now, 1), hits=bo['hits'], reason=bo['reason'])
-            self.dirty = True
-            return self.drive_lease_snapshot(now)
-        if act == 'release':
-            lid = str(data.get('lease_id') or data.get('id') or '').strip()
-            existed = self._drive_leases.pop(lid, None) is not None
-            if existed:
-                self.log('DRIVE_LEASE_RELEASED', lease_id=lid)
-                self.dirty = True
-            snap = self.drive_lease_snapshot(now)
-            snap['released'] = existed
-            return snap
-        if act == 'renew':
-            lid = str(data.get('lease_id') or data.get('id') or '').strip()
-            ttl_s = max(30.0, min(1800.0, float(data.get('ttl_s') or 300.0)))
-            row = self._drive_leases.get(lid)
-            if row is None:
-                snap = self.drive_lease_snapshot(now)
-                snap.update(ok=False, granted=False, reason='unknown_or_expired')
-                return snap
-            row['expires_ts'] = now + ttl_s
-            snap = self.drive_lease_snapshot(now)
-            snap.update(granted=True, lease_id=lid, expires_ts=round(row['expires_ts'], 1))
-            return snap
-        if act == 'acquire':
-            ttl_s = max(30.0, min(1800.0, float(data.get('ttl_s') or 300.0)))
-            lid = str(data.get('lease_id') or data.get('id') or '').strip() or f"dl-{int(now * 1000)}-{len(self._drive_leases)}"
-            if now < float(bo['until']) and not data.get('force'):
-                snap = self.drive_lease_snapshot(now)
-                snap.update(ok=False, granted=False, reason='rate_limit_backoff', wait_s=round(float(bo['until']) - now, 1))
-                return snap
-            req_host = str(data.get('host') or '').strip()[:64]
-            hrow = (getattr(self, '_drive_host_backoff', None) or {}).get(req_host) if req_host else None
-            if hrow and now < float(hrow.get('until') or 0) and not data.get('force'):
-                snap = self.drive_lease_snapshot(now)
-                snap.update(
-                    ok=False, granted=False, reason='host_egress_backoff', host=req_host,
-                    wait_s=round(float(hrow['until']) - now, 1),
-                    egress_reason=hrow.get('reason') or '',
-                    hint='egress IP hit Google 429 automated-queries; switch proxy egress or relay via another host',
-                )
-                return snap
-            if lid in self._drive_leases:
-                self._drive_leases[lid]['expires_ts'] = now + ttl_s
-                snap = self.drive_lease_snapshot(now)
-                snap.update(granted=True, lease_id=lid, expires_ts=round(self._drive_leases[lid]['expires_ts'], 1))
-                return snap
-            max_slots = self.drive_write_max()
-            if len(self._drive_leases) >= max_slots:
-                snap = self.drive_lease_snapshot(now)
-                snap.update(ok=False, granted=False, reason='slots_full', wait_s=15.0)
-                return snap
-            row = dict(
-                holder=str(data.get('holder') or 'unknown')[:80],
-                line=str(data.get('line') or 'other')[:40],
-                host=str(data.get('host') or 'unknown')[:64],
-                what=str(data.get('what') or '')[:160],
-                since=now,
-                expires_ts=now + ttl_s,
-            )
-            self._drive_leases[lid] = row
-            self.log('DRIVE_LEASE_ACQUIRED', lease_id=lid, holder=row['holder'], line=row['line'], host=row['host'], what=row['what'])
-            self.dirty = True
-            snap = self.drive_lease_snapshot(now)
-            snap.update(granted=True, lease_id=lid, expires_ts=round(row['expires_ts'], 1))
-            return snap
-        raise ValueError(f'unknown drive lease action: {act}')
+        return self.drive.op_lease(data, now)
 
-    # ------------------------------------------------------------ goodput / MFU / advice 见 hub_metrics.py (HubMetricsMixin)
-
-    def poll_v3(self):
-        """导入自 v3 的任务若有仍在 v3 跑的父作业：只读查 v3 库，父作业 DONE 解锁，FAILED/CANCELLED 级联失败。"""
-        import sqlite3
-        names = sorted({p for t in self.tasks.values() if t.state not in TERMINAL for p in list(t.ext_after) + list(t.hdr.get('v3_parents') or [])})
-        if not names:
-            return
-        try:
-            con = sqlite3.connect(f"file:{os.path.expanduser(self.cfg['v3_db'])}?mode=ro", uri=True, timeout=60)
-            for i in range(0, len(names), 500):
-                part = names[i:i + 500]
-                self.v3_states.update(con.execute(f"SELECT name, state FROM jobs WHERE name IN ({','.join('?' * len(part))})", part).fetchall())
-                self.v3_hosts.update(con.execute(f"SELECT job_name, host FROM job_attempts WHERE lease_state='DONE' AND job_name IN "
-                                                 f"({','.join('?' * len(part))}) ORDER BY finished_ts", part).fetchall())
-            con.close()
-            self.dirty = True
-        except sqlite3.Error as e:
-            self.log('v3_poll_failed', error=repr(e)[:200])
+    # ------------------------------------------------------------ goodput / MFU / advice in hub_metrics.py (HubMetricsMixin)
 
     def host_all_off(self, host):
-        """2026-11-23：判断机器在 compute_policy.json gpu_access 中是否全部卡已关停（如随时可再开机的 on-demand cloud 关机待命态）。"""
+        """Return True when all GPUs for host are turned off in policy gpu_access (e.g. standby on-demand cloud host)."""
         pk = (self.cfg.get('host_aliases') or POLICY_HOST).get(host, host)
         ga = (self.policy.get('gpu_access') or {}).get(pk) or {}
         return bool(ga) and all((v or {}).get('state', 'use') != 'use' for v in ga.values() if isinstance(v, dict))
 
     def pool_standby_off(self, pool, now=None):
-        """池内所有映射主机均已全卡 off 且无新鲜心跳时返回 True：停机待命期间不发无效 relay/measure SSH，开机或开卡后自动恢复。"""
+        """Return True if every host mapped to pool has all GPUs off and no fresh heartbeat (suppresses idle SSH probes)."""
         now = time.time() if now is None else now
         stale = float(self.cfg.get('stale_s', 90))
         hs = [h for h, ps in self.pools_of.items() if pool in ps]
@@ -3817,8 +3096,7 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
         return True
 
     def revive(self, now):
-        """vol 等容器被平台重启后 agent 消失：心跳超时就经 ssh 拉起。指数退避 5 s→300 s（vol sshd 有 PerSourcePenalties），
-        恢复心跳满 60 s 后清零。全卡 off 的待命机（如关机未释放的 on-demand cloud）保留配置在册，但不发无效 SSH；开卡/开机即自动恢复。"""
+        """Restart stale remote agents via SSH with exponential backoff (5s..300s), skipping hosts with all GPUs off."""
         lo, hi = self.cfg.get('revive_backoff_s', [5, 300])
         for host, cmd in self.cfg.get('revive', {}).items():
             if self.host_all_off(host):
@@ -3836,7 +3114,11 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
                 self.log('revive', host=host, next_in_s=st['wait'])
 
 
-def main(argv):
+def main(argv=None):
+    """Run the hub: `python -m x_sched.kernel.hub hub.json` (argv follows sys.argv: argv[1] is the config path)."""
+    argv = sys.argv if argv is None else argv
+    if len(argv) < 2:
+        raise SystemExit('usage: python -m x_sched.kernel.hub <hub.json>')
     return run_hub_main(argv, Hub)
 
 

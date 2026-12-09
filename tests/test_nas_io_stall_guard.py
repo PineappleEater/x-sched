@@ -8,9 +8,6 @@ import threading
 import time
 import unittest
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-if ROOT not in sys.path:
-    sys.path.insert(0, ROOT)
 from x_sched.kernel import agent as A  # noqa: E402
 from x_sched.kernel import hub as H  # noqa: E402
 from x_sched.kernel import solver as S  # noqa: E402
@@ -122,15 +119,15 @@ class NasIoStallGuardTests(unittest.TestCase):
                            resume_mb_s=20.0, meta_resume_ms=400.0, resume_rounds=2, path='/storage/shared', err='timeout', ts=self.now + 10),
         )}, self.now + 10)
         self.assertEqual(len(alerts), 1)
-        self.assertIn('连续 2 轮 ≥12 MB/s 且元数据 ≤400ms 自动解封', alerts[0][1])
-        self.assertNotIn('≥20 MB/s', alerts[0][1])
+        self.assertIn('2 consecutive rounds >= 12 MB/s and meta <= 400ms', alerts[0][1])
+        self.assertNotIn('>= 20 MB/s', alerts[0][1])
         snap = hub.build_snapshot(self.now + 10)
         self.assertTrue(snap.hosts['node-a'].paused)
         self.assertTrue(snap.hosts['node-b'].paused)
         self.assertFalse(snap.hosts['node-c'].paused)
 
         posts = []
-        # SF-20261203-1717-3e19：IO 卡死要连续两次采样阻塞才报；第一次只记数
+        # IO stall requires two consecutive blocked ticks before alerting; first tick only increments streak
         r0 = G.tick(
             dict(
                 tasks={'exp-phase': dict(gpu_gib=16, line='line-a', family='exp-phase')},
@@ -164,7 +161,7 @@ class NasIoStallGuardTests(unittest.TestCase):
         self.assertEqual(r['held'], [])
         self.assertEqual(len(r['io_stall']), 1)
         self.assertEqual(G.load(self.td), {})
-        self.assertIn('【IO 卡死】', posts[0][1])
+        self.assertIn('[IO_STALL]', posts[0][1])
 
     def test_meta_probe_immediate_stall_oscillation_and_local_nvme_env(self):
         ms = A.measure_dir_meta_ms(self.td, host='node-a', n_files=8)

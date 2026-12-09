@@ -1,16 +1,14 @@
 #!/usr/bin/env python3
-"""xcluster 面板服务 = 旧接口适配层（2026-11-19 用户：“UI 要保持当前的，不要重新做”）。
+"""x-sched Web Panel server — HTTP adapter over hub `/v1/snapshot`, `/v1/stream`, and `/v1/policy`.
 
-页面是现网 tools/scripts/compute_dashboard.html 的逐字副本（static/index.html）。本服务用 xcluster hub 的数据
-（/v1/snapshot、/v1/stream、/v1/policy）加自己的 SQLite 历史，按现网 compute_dashboard.py 的同名 /api/* 格式回给页面。
-- 只读 hub；写操作（卡的可用/借出/停用、线份额）只转成 PROTOCOL §5 的 patch 发给 hub /v1/policy，由 hub 校验落盘；
-  影子运行时 hub 就是影子 hub，碰不到现网。
-- 现网有、xcluster 还没有来源的数据（任务卡报告、磁盘占用、Colab 额度、调度核心日志）按原格式回空值，页面显示“暂无”。
-- 主机名按 --host-alias 换成现网面板的机器名（gpu-node-a → gpu-node-a），写回时反向换。
+Serves the static UI (`static/index.html`) backed by hub state and a local SQLite ring/minute history DB:
+- Read-only against hub except card access (use/lend/off) and line weights, which are sent as policy patches
+  to hub `/v1/policy` for validation and persistence.
+- Optional `--host-alias HUB=PANEL` maps internal hostnames to display names (and reverses on writes).
 
-用法：python3 server.py --hub http://127.0.0.1:18900 --port 8792 [--id panel --key-file KEY] [--dash-config tools/scripts/dashboard.config.json]
+Usage: python3 server.py --hub http://127.0.0.1:18800 --port 8787 [--id panel --key-file KEY] [--dash-config dashboard.json]
 """
-import argparse, collections, copy, gzip, hashlib, hmac, ipaddress, json, mimetypes, os, secrets, sqlite3, threading, time
+import argparse, collections, copy, gzip, hashlib, hmac, ipaddress, json, mimetypes, os, secrets, signal, sqlite3, sys, threading, time
 import urllib.error, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -19,6 +17,12 @@ class FastThreadingHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
     request_queue_size = 128
     daemon_threads = True
+
+    def handle_error(self, request, client_address):
+        _, exc, _ = sys.exc_info()
+        if isinstance(exc, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)):
+            return
+        super().handle_error(request, client_address)
 from urllib.parse import parse_qs, urlparse
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -41,7 +45,7 @@ def rj(path, default=None):
         return json.load(f)
 
 
-SHAPES = rj(os.path.join(HERE, 'shapes.json'))   # 现网格式里的常量/空值字段（xcluster 没有来源的部分）
+SHAPES = rj(os.path.join(HERE, 'shapes.json'))   # Default empty/constant fields for panel API shapes
 r1 = lambda v, n=3: None if v is None else round(float(v), n)
 
 
@@ -51,7 +55,7 @@ def sign(key, method, path, body, ts):
 
 
 class Hub:
-    """hub 客户端：有密钥就签名；不走系统代理。"""
+    """Hub HTTP client: signs requests with HMAC when a key is provided; bypasses system proxies."""
 
     def __init__(self, url, who, key):
         self.url, self.who, self.key = url.rstrip('/'), who, key
@@ -80,17 +84,17 @@ class Hub:
                 return e.code, {'error': f'HTTP {e.code}'}
 
 
-# ---------------------------------------------------------------- xcluster 快照 → 现网 live 格式
+# ---------------------------------------------------------------- Hub snapshot -> panel live format
 class Adapter:
     def __init__(self, cfg, alias):
-        self.cfg, self.alias = cfg, alias                      # alias: xcluster 主机名 -> 面板机器名
+        self.cfg, self.alias = cfg, alias                      # alias: hub hostname -> panel display name
         self.back = {v: k for k, v in alias.items()}
 
     def name(self, h):
         return self.alias.get(h, h)
 
     def machines(self, snap, tele, policy, now):
-        """返回 {面板机器名: live 行}，以及每台的 live-gpu 汇总（同一次计算，两个接口共用）。"""
+        """Return `{panel_host: live_row}` and `{panel_host: live_gpu_frame}` in a single pass."""
         snap, tele, policy = snap or {}, tele or {}, policy or {}
         tasks, slots = snap.get('tasks') or {}, snap.get('slots') or {}
         by_host = collections.defaultdict(list)
@@ -137,7 +141,7 @@ class Adapter:
                 't0': a.get('started_ts') or a.get('dispatched_ts'), 'est_h': r1((t.get('est_s') or 0) / 3600, 2) or None,
                 'draining': bool(a.get('draining')), 'source': 'xcluster', 'ram_over': over,
                 'cpu_measured': ms.get('cpu') if ms.get('cpu') is not None else (tl.get('cpu_by_job') or {}).get(a.get('task')),
-                'prog': prog, 'goodput_ratio': None, '_rate': rate, '_family': t.get('family'),       # 11-20 效率字段：hub goodput（tools/scripts/goodput.py）
+                'prog': prog, 'goodput_ratio': None, '_rate': rate, '_family': t.get('family'),       # Hub goodput efficiency fields (x_sched/gates/goodput.py)
                 **{k: (a.get('goodput') or {}).get(x) for k, x in (('eff', 'eff'), ('eff_card', 'card_eff'), ('eff_tier', 'ref_tier'), ('stack_eff', 'stack_eff'), ('mfu', 'mfu'), ('eff_n', 'n'))}}
 
     def machine(self, h, m, hv, t, hs, runs, tasks, policy, now):
@@ -145,7 +149,7 @@ class Adapter:
         jobs = [self.job(aid, a, tasks.get(a.get('task')) or {}, t, slots.get(a.get('slot')) or {}, now) for aid, a in runs]
         gp, whole = t.get('gproc') or {}, bool(t.get('own_whole'))
         rows = {str(g.get('i')): g for g in t.get('gpus') or []}
-        for i, s in hs.items():                                   # 没遥测的卡（已关机/预约卡）也列出来
+        for i, s in hs.items():                                   # Include GPUs without telemetry (offline/booked slots)
             rows.setdefault(i, {'i': i, 'name': 'GPU', 'used': 0.0, 'total': float(s.get('vram') or 0) * 1024, 'util': None, 'temp': None})
         gpus, fg, avail, res, lres = [], [], {}, {}, {}
         for i in sorted(rows, key=lambda x: (len(x), x)):
@@ -177,18 +181,18 @@ class Adapter:
                 res[i] = round(booked, 2)
                 lres[i] = dict(collections.Counter({j['line'] or 'other': j['gib'] or 0 for j in gj}))
         stale = bool(hv.get('stale'))
-        last = t.pop('_rx', None) or hv.get('last') or now                # 面板收到这台遥测的时间（SSE 每秒一条）
+        last = t.pop('_rx', None) or hv.get('last') or now                # Panel receive timestamp for telemetry freshness (1s SSE)
         thru = [{'name': j['name'], 'gpu': j['gpu'], 'family': j['_family'], 'rate_per_s': r1(j['_rate'], 6),
                  'total': (j['prog'] or {}).get('total')} for j in jobs if j['_rate']]
         for j in jobs:
             j.pop('_rate'), j.pop('_family')
         mt, ma = t.get('mem_total_gb'), t.get('mem_avail_gb')
         age = r1(now - last, 1)
-        row = dict(SHAPES['machine'], fast_age_s=age, gpu_age_s=age, stale_s=age, ts=last, jobs=jobs, ok=not stale, err='节点失联' if stale else None,
+        row = dict(SHAPES['machine'], fast_age_s=age, gpu_age_s=age, stale_s=age, ts=last, jobs=jobs, ok=not stale, err='Host unreachable' if stale else None,
                    display_stale=stale, mem_total_gb=mt, mem_avail_gb=ma, gpus=gpus, gpu_availability=avail, running_count=len(jobs), thru_jobs=thru,
                    cpu_telemetry={k: t.get(k) or {} for k in ('cpu_by_job', 'cpu_grant_by_job')}, gproc=gp, xk_paused=bool(hv.get('paused')),
                    our_gpus=[i for i in rows if self.access(policy, h, i)['state'] == 'use'], own_whole=whole, disks=t.get('disks') or [],
-                   label=self.label(m), cpu_quota=t.get('cpu_cores'),          # 后几项是 /api/snapshot 机器行的额外字段
+                   label=self.label(m), cpu_quota=t.get('cpu_cores'),          # Extra machine fields for /api/snapshot
                    **{k: t.get(k) for k in ('cpu_busy_pct', 'cpu_cores', 'load1', 'cpu_own_cores', 'mem_own_gb', 'nproc')})
         n = len(fg)
         utils = [g['util'] for g in fg if g['util'] is not None]
@@ -206,7 +210,7 @@ class Adapter:
         return ((self.cfg.get('machines') or {}).get(m) or {}).get('label', m)
 
     def colab(self, m, hv, hs, runs, tasks, policy, now):
-        """Colab：开着的 VM（卡位 up/booting）= 会话；全部待开机时照现网语义显示“可开机”，不算失联。"""
+        """Ephemeral cloud pool: up/booting slots appear as active sessions; all-stopped slots show as on-demand (not offline)."""
         sessions, cost = [], ((policy.get('hosts') or {}).get(self.back.get(m, m)) or {}).get('acquire_cost')
         for i, s in sorted(hs.items()):
             if s.get('state') not in ('up', 'booting'):
@@ -216,7 +220,7 @@ class Adapter:
             line, job = ((tasks.get(names[0]) or {}).get('line'), names[0]) if names else (None, None)
             start = min([a.get('started_ts') or a.get('dispatched_ts') or now for a in mine], default=s.get('idle_since') or now)
             util = None if s.get('util') is None else 100 * float(s['util'])
-            claim = {'endpoint': s['id'], 'session': s['id'], 'line': line, 'job': job, 'jobs': names, 'contact': '调度 xcluster', 'start': start,
+            claim = {'endpoint': s['id'], 'session': s['id'], 'line': line, 'job': job, 'jobs': names, 'contact': 'x-sched', 'start': start,
                      'source': 'xcluster', 'gpu': hw} if names else None
             sessions.append(dict(SHAPES['session'], id=s['id'], name=s['id'], hardware=hw, util_pct=util, memory_used_gib=s.get('used_gib'),
                                  cu_per_hour=cost, start=start, claim=claim, jobs=names, observed_ts=now, telemetry_missing=util is None, job=job,
@@ -236,22 +240,22 @@ class Adapter:
 
 
 def quota_view(bal):
-    """Colab 额度：xcluster 只有策略里的余额，没有账本；按现网格式给空值。"""
+    """Cloud balance view: reflects policy balance when present, empty shape otherwise."""
     return dict(copy.deepcopy(SHAPES['quota']), balance_cu=bal, total_remaining_cu=bal, collection_ok=bal is not None,
-                collection_error=None if bal is not None else '暂无数据', stale=bal is None)
+                collection_error=None if bal is not None else 'No data', stale=bal is None)
 
 
-# ---------------------------------------------------------------- 队列与告警（/api/snapshot）
+# ---------------------------------------------------------------- Queue & alerts (/api/snapshot)
 def queue_rows(snap, live, adapter, now):
     tasks, out = snap.get('tasks') or {}, []
     qr = {q.get('task'): q for q in snap.get('queue') or []}
     for m, row in live.items():
         for j in row.get('jobs') or []:
-            out.append(dict(j, status='在跑', machine=m, candidates=[m], reason_human=''))
+            out.append(dict(j, status='running', machine=m, candidates=[m], reason_human=''))
         for x in row.get('sessions') or []:
             for n in x['jobs']:
                 t = tasks.get(n) or {}
-                out.append({'name': n, 'status': '在跑', 'source': 'xcluster', 'machine': m, 'gpu': None, 'gpu_gib': t.get('gpu_gib'),
+                out.append({'name': n, 'status': 'running', 'source': 'xcluster', 'machine': m, 'gpu': None, 'gpu_gib': t.get('gpu_gib'),
                             'gib': t.get('gpu_gib'), 'cpu': t.get('cpu'), 'line': t.get('line'), 'card': t.get('card', ''), 't0': x['start'],
                             'prog': None, 'candidates': [m], 'reason_human': ''})
     running = {r['name'] for r in out}
@@ -264,10 +268,10 @@ def queue_rows(snap, live, adapter, now):
             continue
         after = [p for p in t.get('after') or [] if (tasks.get(p) or {}).get('state') != 'done']
         why = (qr.get(name) or {}).get('reason') or t.get('why') or ''
-        dep = bool(after) or why.startswith('等待父')
+        dep = bool(after) or why.lower().startswith(('waiting for parent', 'waiting on parent', 'waiting upstream'))
         cands = sorted({h for p in t.get('prefer') or t.get('pins') or [] for h in pools.get(p, [])})
-        reason = '等上游：' + ','.join(after) if dep and after else why or '等资源'
-        out.append({'name': name, 'state': 'pending', 'status': '等依赖' if dep else '等资源（不可放）', 'source': 'xcluster',
+        reason = 'Waiting upstream: ' + ','.join(after) if dep and after else why or 'Waiting for resources'
+        out.append({'name': name, 'state': 'pending', 'status': 'waiting_dep' if dep else 'waiting_resource', 'source': 'xcluster',
                     'gpu_gib': str(t.get('gpu_gib') or 0), 'cpu': str(t.get('cpu') or 1), 'line': t.get('line'), 'card': t.get('card', ''),
                     'after': ','.join(after), 'ready': not dep, 'candidates': cands,
                     'reasons': [{'machine': c, 'reason': reason} for c in cands] or [{'machine': '', 'reason': reason}],
@@ -285,7 +289,7 @@ def alert_rows(snap, adapter):
 def public_snapshot(st, offset, machine, category):
     v = st.view()
     q = v['queue']
-    cat = lambda j: 'dependency' if j['status'] == '等依赖' else 'running' if j['status'] == '在跑' else 'resource'
+    cat = lambda j: 'dependency' if j['status'] == 'waiting_dep' else 'running' if j['status'] == 'running' else 'resource'
     sel = [j for j in q if (machine == 'all' or machine in (j.get('candidates') or []) or j.get('machine') == machine)
            and (category == 'all' or cat(j) == category)]
     counts, mcounts, deps = collections.Counter(j['status'] for j in q), {}, collections.Counter()
@@ -293,19 +297,19 @@ def public_snapshot(st, offset, machine, category):
         for h in set(j.get('candidates') or [j.get('machine')]) - {None}:
             mcounts.setdefault(h, collections.Counter())[j['status']] += 1
     for j in sel:
-        if j['status'] == '等依赖':
+        if j['status'] == 'waiting_dep':
             deps[f"{j.get('card') or j.get('line') or 'other'}|{j.get('after', '')}"] += 1
-    return {'ts': v['now'], 'cards': [], 'alerts': v['alerts'], 'errors': [] if st.ok else [f'调度器连不上：{st.err}'], 'optimization': [],
+    return {'ts': v['now'], 'cards': [], 'alerts': v['alerts'], 'errors': [] if st.ok else [f'Hub unreachable: {st.err}'], 'optimization': [],
             'daily': dict(SHAPES['daily'], date=time.strftime('%F')),
             'mac': {}, 'machines': {m: dict(r, gpu_availability=r.get('gpu_availability') or {}) for m, r in v['live'].items()},
             'queue_v8': sel[offset:offset + 50], 'gpu_access': st.gpu_access(),
             'queue_page': {'offset': offset, 'limit': 50, 'total': len(sel), 'ungrouped_total': len(sel),
-                           'global_total': sum(j['status'] != '在跑' for j in q), 'machine': machine, 'counts': dict(counts),
+                           'global_total': sum(j['status'] != 'running' for j in q), 'machine': machine, 'counts': dict(counts),
                            'machine_counts': {h: dict(c) for h, c in mcounts.items()}, 'category': category, 'dependency_counts': dict(deps)},
-            'xpool': {'runnable_count': counts.get('等资源（不可放）', 0)}, 'mute': st.mute, 'waste': (st.snap or {}).get('waste')}
+            'xpool': {'runnable_count': counts.get('waiting_resource', 0)}, 'mute': st.mute, 'waste': (st.snap or {}).get('waste')}
 
 
-# ---------------------------------------------------------------- 历史：内存 10 秒环 + SQLite 分钟表（30 天环形）
+# ---------------------------------------------------------------- History: 10s in-memory ring + 30d SQLite minute tables
 class History:
     def __init__(self, path):
         self.db = sqlite3.connect(path, check_same_thread=False)
@@ -314,7 +318,7 @@ class History:
             CREATE TABLE IF NOT EXISTS frame(host TEXT, t INTEGER, data TEXT, PRIMARY KEY(host, t)) WITHOUT ROWID;
             CREATE TABLE IF NOT EXISTS kpi(t INTEGER PRIMARY KEY, data TEXT);
             CREATE TABLE IF NOT EXISTS job(id TEXT PRIMARY KEY, host TEXT, gpu TEXT, start REAL, end REAL, data TEXT);''')
-        self.ring = collections.defaultdict(lambda: collections.deque(maxlen=720))       # 每台 10 秒一点，2 小时
+        self.ring = collections.defaultdict(lambda: collections.deque(maxlen=720))       # 10s samples per host (2h)
         self.acc, self.minute, self.last10, self.cache = {}, None, 0.0, {}
 
     def observe(self, frames, kpi, live, now):
@@ -327,7 +331,7 @@ class History:
         if self.minute is not None and m != self.minute:
             self.flush()
         self.minute = m
-        self.acc = {'frames': frames, 'kpi': kpi}                 # 每分钟取最后一次观测（遥测本身已是秒级平滑）
+        self.acc = {'frames': frames, 'kpi': kpi}                 # Keep latest sample per minute (telemetry is already smoothed)
         with self.lock:
             for h, row in live.items():
                 for j in row.get('jobs') or []:
@@ -348,7 +352,7 @@ class History:
         self.cache = {}
 
     def frames(self, span, now, host=None):
-        """{host: [frame…]}：2 小时内用 10 秒环，更长用分钟表。"""
+        """Return `{host: [frame...]}`: uses the 10s ring for <= 2h spans and the minute table beyond."""
         if span <= 7200:
             return {h: [f for f in d if f['ts'] >= now - span] for h, d in list(self.ring.items()) if host in (None, h)}
         out = collections.defaultdict(list)
@@ -369,7 +373,7 @@ class History:
 
 
 def series(pts, step, begin, end):
-    """[(ts, v)] → 现网 trend 序列：按 step 分桶取平均；空桶记缺口。"""
+    """Bucket `[(ts, v)]` into step averages for trend charts; empty buckets are recorded as gaps."""
     b = collections.defaultdict(list)
     for t, v in pts:
         if v is not None:
@@ -380,7 +384,7 @@ def series(pts, step, begin, end):
             ts.append(round(begin + k * step, 1))
             vals.append(round(sum(b[k]) / len(b[k]), 3))
         elif not gaps or gaps[-1][1] < begin + k * step - step / 2:
-            gaps.append([begin + k * step, begin + (k + 1) * step, '采集间断'])
+            gaps.append([begin + k * step, begin + (k + 1) * step, 'Collection gap'])
         else:
             gaps[-1][1] = begin + (k + 1) * step
     cov = round(100 * len(ts) / max(1, n), 3)
@@ -388,12 +392,12 @@ def series(pts, step, begin, end):
             'avg10': [None] * len(ts), 'min': [None] * len(ts), 'max': [None] * len(ts), 'envelope_window_s': 10}
 
 
-# ---------------------------------------------------------------- 状态：hub 读数缓存 + 派生视图
+# ---------------------------------------------------------------- State: hub cache + derived view
 class State:
     def __init__(self, hub, hist, adapter, template):
         self.hub, self.hist, self.ad, self.template = hub, hist, adapter, template
         self.snap = self.tele = self.policy = None
-        self.ok, self.err, self.last_ok, self.version, self.snap_ver = False, '还没连过调度器', 0.0, 0, 0
+        self.ok, self.err, self.last_ok, self.version, self.snap_ver = False, 'Hub not yet connected', 0.0, 0, 0
         self.cv = threading.Condition()
         self._view = None
         self.streaming = self.no_tele = False
@@ -407,7 +411,7 @@ class State:
             else:
                 self.ok, self.err, self.last_ok = True, '', now
                 self.snap, self.snap_ver = (snap, self.snap_ver + 1) if snap is not None else (self.snap, self.snap_ver)
-                if tele is not None:                     # 记下每台遥测的到达时间：页面的“数据新鲜度”按它算（与现网一致）
+                if tele is not None:                     # Track per-host arrival time for UI freshness indicators
                     self.tele = dict(self.tele or {}, **{h: dict(d or {}, _rx=now) for h, d in tele.items()})
             self._view = None
             self.version += 1
@@ -417,7 +421,7 @@ class State:
             self.hist.observe(v['frames'], v['kpi'], v['live'], now)
 
     def view(self):
-        """派生视图（同一版本只算一次）：live 机器行、live-gpu 汇总、队列、告警、KPI。"""
+        """Derived view (computed once per version): live machines, GPU frames, queue, alerts, KPI."""
         with self.cv:
             if self._view is not None:
                 return self._view
@@ -427,8 +431,8 @@ class State:
             al = alert_rows(snap, self.ad)
             if not self.ok:
                 al = [dict(SHAPES['alert'], key='hub_down', cat='HUB', machine='all', line=None, level='crit', since=self.last_ok, event_type='hub_down',
-                           text=f'调度器连不上（{self.hub.url}）：{self.err}；页面显示的是 {int(now - self.last_ok)} 秒前的数据')] + al
-            # 2026-11-23：排除已撤机离线（display_stale 且所有卡 off/our_gpus 为空，如 11-20 退役 cloud-4gpu）的幽灵空卡，防止扭曲全集群 KPI
+                           text=f'Hub unreachable ({self.hub.url}): {self.err}; showing data from {int(now - self.last_ok)}s ago')] + al
+            # Exclude retired offline hosts (stale with no usable GPUs) so phantom idle cards do not skew cluster KPIs
             active_m = {m for m, r in live.items() if not (r.get('display_stale') and not (r.get('our_gpus') or []))}
             cards = [(m, g) for m, f in frames.items() if m in active_m for g in f['gpus']]
             avail = [(m, i, a) for m, r in live.items() if m in active_m for i, a in (r.get('gpu_availability') or {}).items()]
@@ -440,8 +444,8 @@ class State:
                    'own_gib': r1(sum(g['own'] or 0 for _, g in cards), 2), 'placeable_gib': r1(sum(a['free_gib'] for _, _, a in avail if a['placeable']), 2),
                    'pool_mem_pct': r1(100 * sum(g['used'] or 0 for _, g in cards) / max(1e-9, sum(g['total'] or 0 for _, g in cards)), 2),
                    'pool_util': r1(sum(g['util'] or 0 for _, g in cards) / max(1, len(cards)), 2),
-                   'queued': sum(j['status'] != '在跑' for j in q), 'running': sum(j['status'] == '在跑' for j in q), 'total_cards': len(cards),
-                   'waiting_dep': sum(j['status'] == '等依赖' for j in q)}
+                   'queued': sum(j['status'] != 'running' for j in q), 'running': sum(j['status'] == 'running' for j in q), 'total_cards': len(cards),
+                   'waiting_dep': sum(j['status'] == 'waiting_dep' for j in q)}
             self._view = {'now': now, 'live': live, 'frames': frames, 'queue': q, 'alerts': al, 'kpi': kpi, 'version': f'xc{self.version}'}
             return self._view
 
@@ -460,10 +464,10 @@ class State:
         lw_src = xp.get('line_weights') or {k: (v.get('weight', 1.0) if isinstance(v, dict) else float(v)) for k, v in (xp.get('lines') or {}).items()}
         p['line_weights'] = {l: lw_src.get(l, (p.get('line_weights') or {}).get(l, 1.0)) for l in set(p.get('line_weights') or {}) | set(lw_src)}
         v.update(gpu_access_view=ga, gpu_access_supported=True, rollback=False, combined_rollback=False, gpu_access_rollback=False,
-                 read_only_preview=False, effective={m: {'revision': p['revision'], 'state': '已生效'} for m in ga}, hub_url=self.hub.url)
+                 read_only_preview=False, effective={m: {'revision': p['revision'], 'state': 'active'} for m in ga}, hub_url=self.hub.url)
         return v
 
-    # ---------------- 读 hub
+    # ---------------- Hub polling & SSE
     def poll_loop(self, every=5.0):
         last = 0.0
         while True:
@@ -482,7 +486,7 @@ class State:
     def refresh_policy(self, bump=True):
         try:
             self.policy = self.hub.get('/v1/policy', timeout=10)
-        except Exception:  # noqa: BLE001 —— 旧 hub 没有策略读取：卡状态按 use 显示
+        except Exception:  # noqa: BLE001 - older hubs without /v1/policy default GPU access to 'use'
             return
         if bump:
             self.set()
@@ -496,7 +500,7 @@ class State:
             self.no_tele = True
 
     def stream_loop(self):
-        """hub SSE：tele 事件 {ts, hosts}；snapshot 事件只带 rev，由轮询去拉。404 就退回轮询。"""
+        """Hub SSE consumer for live telemetry `{ts, hosts}`; falls back to polling on 404."""
         while True:
             try:
                 with self.hub.open('GET', '/v1/stream', timeout=30) as r:
@@ -516,7 +520,7 @@ class State:
             time.sleep(5)
 
 
-# ---------------------------------------------------------------- 历史类接口
+# ---------------------------------------------------------------- History endpoints
 def trends(st, rng, metric, width):
     now, span = time.time(), SPANS[rng]
     step = max(10 if span <= 7200 else 60, span // max(100, width))
@@ -537,7 +541,7 @@ def trends(st, rng, metric, width):
     return {'ts': now, 'begin': now - span, 'end': now, 'range': rng, 'step': step, 'hosts': hosts, 'current': cur,
             'summary': {'today_idle_h': {h: v['idle_h'] for h, v in hosts.items() if h != 'pool'}, 'completed_1h': {}, 'by_line': {},
                         'throughput_per_s': {}, 'eta_s': None},
-            'server_ms': 0.0, 'note': 'xcluster 面板：本服务自己的历史（10 秒/1 分钟采样）；未知保持缺测。', 'prepared_at': now, 'fields': [metric]}
+            'server_ms': 0.0, 'note': 'x-sched panel: local 10s/1m history; unknown intervals left blank.', 'prepared_at': now, 'fields': [metric]}
 
 
 def kpi_history(st, rng):
@@ -548,7 +552,7 @@ def kpi_history(st, rng):
         cols[k] = [d.get(k) for _, d in rows]
     ser = {k: series([(t, d.get(k)) for t, d in rows], 60, now - span, now) for k in KPI}
     return {'format': 'columns-v1', 'range': rng, 'columns': cols, 'series': ser, 'gaps': {k: v['gaps'] for k, v in ser.items()},
-            'note': '历史队列、告警和访问规则无法追溯时保留缺测。'}
+            'note': 'Historical queue, alerts, and access policy left blank when unavailable.'}
 
 
 def history_payload(st, rng):
@@ -580,7 +584,7 @@ def idle_payload(st, rng):
         dt = 10 if span <= 7200 else 60
         hosts[h] = {'idle_h': r1(sum(f.get('idle') or 0 for f in rows) * dt / 3600, 2),
                     'today_idle_h': r1(sum(f.get('idle') or 0 for f in rows if f['ts'] >= day0) * dt / 3600, 2), 'coverage_s': len(rows) * dt}
-    return {'ts': now, 'range': rng, 'begin': now - span, 'hosts': hosts, 'definition': 'xcluster：卡上没有我们的作业且忙碌率 <10% 记为空闲',
+    return {'ts': now, 'range': rng, 'begin': now - span, 'hosts': hosts, 'definition': 'x-sched: GPU with no own jobs and utilization <10% counts as idle',
             'incremental': False}
 
 
@@ -599,13 +603,13 @@ def timeline(st, rng, begin, end, res):
             rows = [dict(SHAPES['tl_job'], **{k: d.get(k) for k in keys}, start=s, end=e, t0=s, seen=e, machine=m, gpu=i,
                          state='running' if now - e < 120 else 'done', resource='cpu' if i == 'CPU' else 'gpu') for s, e, d in js]
             ends, offs = [], []
-            for s, e, _ in js:                                     # 同卡叠放：放进第一条已空出的层
+            for s, e, _ in js:                                     # Co-located jobs: place in first non-overlapping track
                 k = next((n for n, x in enumerate(ends) if x <= s), len(ends))
                 ends[k:k + 1] = [e]
                 offs.append(k)
             bands = {'start': [s for s, _, _ in js], 'end': [e for _, e, _ in js], 'offset': offs, 'job': list(range(len(js)))}
             samp, known, own_s = {'approximate': [], 'end': [], 'start': [], 'state': []}, 0, 0
-            for fr in frames.get(m, []) if i != 'CPU' else []:     # 占卡状态：我/他人/空闲，相邻同状态合并
+            for fr in frames.get(m, []) if i != 'CPU' else []:     # GPU occupancy state (own/other/idle), merging adjacent identical runs
                 gg = next((x for x in fr['gpus'] if str(x['i']) == i), None)
                 if gg:
                     stt = 'own' if (gg.get('own') or 0) > 0.05 else 'other' if (gg.get('other') or 0) > 1 else 'idle'
@@ -617,7 +621,7 @@ def timeline(st, rng, begin, end, res):
                             samp[k].append(x)
             lane = {'machine': m, 'gpu': i, 'idle_h': r1((known - own_s) / 3600, 2), 'own_pct': r1(100 * own_s / known, 1) if known else None,
                     'known_h': r1(known / 3600, 2), 'bands': bands, 'bands_own': bands, 'jobs': {k: [r[k] for r in rows] for k in (rows[0] if rows else {})}}
-            if i == 'CPU':                                         # CPU 车道：现网格式（核数、核时、逐点占用）
+            if i == 'CPU':                                         # CPU lane: core count, idle core-hours, per-point breakdown
                 fs = [x for x in frames.get(m, []) if x.get('cores') and x.get('cpu') is not None]
                 busy = [x['cores'] * x['cpu'] / 100 for x in fs]
                 own = [min(b, x.get('cpu_own') or 0) for b, x in zip(busy, fs)]
@@ -631,7 +635,7 @@ def timeline(st, rng, begin, end, res):
             lanes.append(lane)
     summ = {m: {'idle_h': r1(sum(x['idle_h'] or 0 for x in lanes if x['machine'] == m), 2), 'own_h': None, 'lines': {},
                 'known_h': r1(sum(x['known_h'] or 0 for x in lanes if x['machine'] == m), 2)} for m in v['frames']}
-    unsched = [{'name': j['name'], 'reason': j['reason_human'] or '等资源', 'line': j.get('line')} for j in v['queue'] if j['status'] != '在跑']
+    unsched = [{'name': j['name'], 'reason': j['reason_human'] or 'Waiting for resources', 'line': j.get('line')} for j in v['queue'] if j['status'] != 'running']
     return dict(SHAPES['timeline'], ts=now, range=rng, begin=begin, end=end, summary=summ, unscheduled=unsched[:800], res=int(res or 60), lanes=lanes)
 
 
@@ -646,30 +650,30 @@ def core_payload(st):
     return dict(v, ts=now, mute=st.mute)
 
 
-# ---------------------------------------------------------------- 写操作：旧请求体 → PROTOCOL §5 patch
+# ---------------------------------------------------------------- Write operations -> hub policy patches
 class Writes:
     def __init__(self, st):
         self.st, self.tokens, self.tasks = st, {}, {}
 
-    def mint(self):                                   # 现网同款一次性写 token（30 分钟内有效，用一次换一个）
+    def mint(self):                                   # Single-use write token (valid 30m, rotated on every write)
         now, tok = time.time(), secrets.token_urlsafe(24)
         self.tokens = dict({k: v for k, v in self.tokens.items() if now - v < 1800}, **{tok: now})
         return tok
 
     def check(self, tok):
         if self.tokens.pop(tok, None) is None:
-            raise PermissionError('一次性 token 已失效，请重新载入')
+            raise PermissionError('Write token expired; reload and retry')
 
     def cards_patch(self, req):
         if not isinstance(req, dict) or set(req) - {'changes', 'max_cards'}:
-            raise ValueError('未知改动字段')
+            raise ValueError('Unknown patch fields')
         if req.get('max_cards'):
-            raise ValueError('xcluster 策略没有“同时占用上限”（max_cards）；请改用线份额，或把不想用的卡设为借出/停用')
+            raise ValueError('x-sched policy does not support max_cards; use line weights or mark GPUs as lend/off')
         patch = {}
         for r in req.get('changes') or []:
             st = {'lent': 'lend'}.get(r.get('state'), r.get('state'))
             if st not in ('use', 'lend', 'off'):
-                raise ValueError('无效状态：' + str(r.get('state')))
+                raise ValueError('Invalid GPU state: ' + str(r.get('state')))
             c = {'state': st, 'note': str(r.get('note') or '')[:200], 'evict': None, 'confirmed': None}
             if r.get('evict') == 'now':
                 c.update(evict='now', confirmed=True)
@@ -677,11 +681,11 @@ class Writes:
         return patch
 
     def describe(self, cards, lines):
-        out = [f"{k} → {({'use': '可用', 'lend': '借出', 'off': '停用'})[v['state']]}" + (f"（{v['note']}）" if v['note'] else '') for k, v in cards.items()]
-        return out + ([f'业务线权重: {lines}'] if lines else [])
+        out = [f"{k} -> {({'use': 'usable', 'lend': 'lent', 'off': 'off'})[v['state']]}" + (f" ({v['note']})" if v['note'] else '') for k, v in cards.items()]
+        return out + ([f'line weights: {lines}'] if lines else [])
 
     def plan(self, body):
-        """(cards patch, lines patch, 不支持的改动)"""
+        """Return `(cards_patch, lines_patch, unsupported_fields)`."""
         cards = self.cards_patch(body['gpu_access_request']) if body.get('gpu_access_request', {}).get('changes') or \
             body.get('gpu_access_request', {}).get('max_cards') else {}
         lines, bad = {}, []
@@ -700,28 +704,28 @@ class Writes:
     def apply(self, path, body):
         rev = (self.st.policy or {}).get('revision')
         if path == '/api/policy/rollback':
-            raise ValueError('xcluster 面板不做整份回滚；请直接把卡改回原状态（每次改动都在 hub 的 policy_log.jsonl 里）')
+            raise ValueError('x-sched panel does not support full-policy rollback; revert card states directly (changes are logged in policy_log.jsonl)')
         cards, lines, bad = self.plan(body)
         if body.get('dry_run') is True:
-            notes = [f'{k}: xcluster 不管这一项，不会保存' for k in bad]
+            notes = [f'{k}: not managed by x-sched and will not be saved' for k in bad]
             return {'dry_run': True, 'preview_id': secrets.token_urlsafe(24), 'revision': rev, 'changes': body.get('gpu_access_request') or {'changes': [], 'max_cards': []},
                     'impacts': [{'change': {'machine': k}, 'result': {'dry_run': True, 'impact': [{'name': k, 'action': d}]}}
                                 for k, d in zip(cards, self.describe(cards, {}))],
                     'policy_diff': self.describe(cards, lines) + notes, 'affected_jobs': [], 'rollback': False,
-                    'whatif': {'available': False, 'reason': '等待调度器字段'}}
+                    'whatif': {'available': False, 'reason': 'Waiting for scheduler fields'}}
         if bad:
-            raise ValueError('xcluster 只接受卡状态与业务线权重的改动；这些字段不能在这里改：' + '、'.join(sorted(bad)))
+            raise ValueError('x-sched only supports GPU access and line weight changes; unsupported fields: ' + ', '.join(sorted(bad)))
         if not cards and not lines:
-            raise ValueError('没有可应用的改动')
+            raise ValueError('No applicable changes')
         patch = {k: v for k, v in (('cards', cards), ('lines', lines)) if v}
-        code, out = self.st.hub.post('/v1/policy', {'patch': patch, 'expect_revision': rev, 'actor': 'panel:用户·面板',
-                                                    'note': '面板：' + '；'.join(self.describe(cards, lines))[:300]})
+        code, out = self.st.hub.post('/v1/policy', {'patch': patch, 'expect_revision': rev, 'actor': 'panel:user',
+                                                    'note': 'panel: ' + '; '.join(self.describe(cards, lines))[:300]})
         if code != 200:
-            raise ValueError(f"调度器拒绝（{code}）：{out.get('error', '')} {json.dumps(out.get('fields') or '', ensure_ascii=False)}"[:500])
+            raise ValueError(f"Hub rejected ({code}): {out.get('error', '')} {json.dumps(out.get('fields') or '', ensure_ascii=False)}"[:500])
         self.st.refresh_policy()
         return {'dry_run': False, 'revision': out.get('revision'), 'updated': time.strftime('%F %T%z'), 'rollback': False,
                 'results': [{'change': k, 'result': 'ok'} for k in list(cards) + list(lines)], 'policy': self.st.policy_payload()['policy'],
-                'sync': '已写入 xcluster hub'}
+                'sync': 'Written to x-sched hub'}
 
     def handle(self, path, body):
         if path in ('/api/policy/apply', '/api/policy/rollback') and body.get('async') is True:
@@ -734,12 +738,12 @@ class Writes:
             return {'queued': True, 'task_id': tid}
         if path in ('/api/policy/apply', '/api/policy/rollback'):
             return self.apply(path, body)
-        if path == '/api/core/mute':                  # 只静音本面板的告警显示，不影响 hub
+        if path == '/api/core/mute':                  # Local panel alert mute only (does not alter hub state)
             m, now = int(body.get('minutes') or 0), time.time()
             self.st.mute = {'muted': m > 0, 'until': now + 60 * m if m > 0 else 0.0, 'remaining_s': 60.0 * m, 'minutes': m,
-                            'reason': str(body.get('reason') or ''), 'by': '用户·面板', 'ts': now}
+                            'reason': str(body.get('reason') or ''), 'by': 'panel:user', 'ts': now}
             return {'mute': self.st.mute}
-        raise ValueError('xcluster 面板不支持这个写操作：' + path)
+        raise ValueError('Unsupported write endpoint: ' + path)
 
 
 # ---------------------------------------------------------------- HTTP
@@ -779,14 +783,14 @@ def make_handler(st, wr, dash_cfg, origins=()):
             p, q = u.path, {k: v[0] for k, v in parse_qs(u.query).items()}
             rng = q.get('range', '30m')
             if p.startswith('/api/') and p not in ('/api/config.js', '/api/dashboard-events') and rng not in SPANS and p != '/api/timeline':
-                return self.js({'error': '无效范围'}, 400)
+                return self.js({'error': 'Invalid range'}, 400)
             if p == '/api/config.js':
                 cfg = json.dumps(dash_cfg, ensure_ascii=False, separators=(',', ':')).replace('</', '<\\/')
                 return self.send(200, f'window.__DASH_CONFIG={cfg};'.encode(), 'text/javascript; charset=utf-8')
             if p == '/api/trends' and q.get('asset') in ('trend-chart.js', 'trend-chart.css'):
                 return self.file(q['asset'])
             if p == '/api/trends' and q.get('metric', 'gpu') not in FIELDS:
-                return self.js({'error': '无效指标'}, 400)
+                return self.js({'error': 'Invalid metric'}, 400)
             if p == '/api/dashboard-events':
                 return self.events()
             v = st.view() if p in ('/api/live', '/api/live-gpu') else None
@@ -806,19 +810,19 @@ def make_handler(st, wr, dash_cfg, origins=()):
             if p in api or p.startswith('/api/core'):
                 return self.js(api[p]() if p in api else core_payload(st))
             if p.startswith('/api/write-tasks/'):
-                return self.js(wr.tasks.get(p.rsplit('/', 1)[1]) or {'status': 'failed', 'error': '任务不存在'})
+                return self.js(wr.tasks.get(p.rsplit('/', 1)[1]) or {'status': 'failed', 'error': 'Task not found'})
             if p in ('/', '/index.html'):
                 return self.file('index.html', 'text/html; charset=utf-8')
             if p in ('/favicon.svg', '/favicon.ico'):
                 return self.file('favicon.svg', 'image/svg+xml')
             if p.startswith('/static/'):
                 return self.file(p[len('/static/'):])
-            self.js({'error': '路径不存在'}, 404)
+            self.js({'error': 'Not found'}, 404)
 
         def file(self, rel, ctype=None):
             f = os.path.realpath(os.path.join(STATIC, rel))
             if not f.startswith(os.path.realpath(STATIC) + os.sep) or not os.path.isfile(f):
-                return self.js({'error': '没有这个文件'}, 404)
+                return self.js({'error': 'File not found'}, 404)
             st_ = os.stat(f)
             qs = parse_qs(urlparse(self.path).query)
             is_imm = bool(qs.get('v')) or f.endswith('.woff2')
@@ -845,7 +849,7 @@ def make_handler(st, wr, dash_cfg, origins=()):
                 self.send(200, fh.read(), full_ct, cache, etag=etag)
 
         def events(self):
-            """现网同名 SSE：建连以当前快照版本为基线，只在数据真正变化时推 event: changed；60 秒后关闭让浏览器重连。"""
+            """SSE change stream: baselines on current snapshot version, pushes `event: changed` on updates, closes after 60s."""
             self.head(200, {'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', 'Connection': 'close'})
             self.close_connection, seen = True, st.snap_ver
             try:
@@ -853,7 +857,7 @@ def make_handler(st, wr, dash_cfg, origins=()):
                 self.wfile.flush()
                 for _ in range(60):
                     time.sleep(1)
-                    if st.snap_ver != seen:                      # 只在快照变了时通知（遥测每秒都变，不算）
+                    if st.snap_ver != seen:                      # Notify only on snapshot changes (skip 1s telemetry ticks)
                         self.wfile.write(b'event: changed\ndata: {}\n\n')
                         self.wfile.flush()
                         seen = st.snap_ver
@@ -870,19 +874,19 @@ def make_handler(st, wr, dash_cfg, origins=()):
                 except Exception as e:  # noqa: BLE001
                     return self.js({'error': str(e)}, 400)
             try:
-                ref = urlparse(self.headers.get('Referer') or '')        # 与现网同规则：只收本页同源，或经本机反代来的面板公网地址
+                ref = urlparse(self.headers.get('Referer') or '')        # Allow same-origin or configured loopback reverse-proxy origins
                 origin = self.headers.get('Origin') or (f'{ref.scheme}://{ref.netloc}' if ref.netloc else '')
                 host, peer = self.headers.get('Host', ''), ipaddress.ip_address(self.client_address[0].split('%')[0])
                 if origin not in (f'http://{host}', f'https://{host}') and not (peer.is_loopback and origin in origins):
-                    raise PermissionError('Origin 不匹配')
+                    raise PermissionError('Origin mismatch')
                 if (self.headers.get('Content-Type') or '').split(';')[0] != 'application/json':
-                    raise PermissionError('只接受 JSON')
+                    raise PermissionError('JSON content type required')
                 n = int(self.headers.get('Content-Length') or 0)
                 if not 0 < n < 32768:
-                    raise ValueError('请求大小无效')
+                    raise ValueError('Invalid request size')
                 body = json.loads(self.rfile.read(n))
                 if not isinstance(body, dict):
-                    raise ValueError('请求须为 JSON 对象')
+                    raise ValueError('Request body must be a JSON object')
                 wr.check(self.headers.get('X-Policy-Token', ''))
                 out = wr.handle(p, body)
                 out['token'] = wr.mint()
@@ -951,7 +955,22 @@ def make_server(argv=None):
 
 
 def main(argv=None):
-    make_server(argv).serve_forever()
+    srv = make_server(argv)
+
+    def _stop(_signum, _frame):
+        threading.Thread(target=srv.shutdown, daemon=True).start()
+
+    try:
+        signal.signal(signal.SIGTERM, _stop)
+    except (ValueError, OSError):
+        pass
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        srv.server_close()
+    return 0
 
 
 if __name__ == '__main__':

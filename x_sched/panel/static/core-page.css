@@ -39,7 +39,7 @@
 /* Design 22: one job line + one concise waiting line, with full evidence on expand. */
 #core-page .core-priority>summary{height:48px;min-height:48px;max-height:48px;align-items:start}#core-page .core-priority>summary .core-job{line-height:20px}#core-page .core-priority>summary .core-wait-reason{line-height:20px;margin-top:4px;white-space:nowrap}#core-page .core-priority{padding:8px 0}#core-page .core-priority>summary .core-rank-basis{display:none}#core-page .core-patrol-summary:not([open]){position:sticky;top:0;z-index:2;background:var(--surface);margin-top:0}
 
-/* ==== 2026-11-15 调度负责人：信息栏“调度指标”、跳到最新、指标卡弹层 ==== */
+/* ==== Scheduler metrics drawer tab, jump-to-latest button, and KPI popover positioning ==== */
 #alerts-drawer{position:fixed}
 #core-side-metrics{flex:1;min-height:0;overflow:auto;padding:0 16px 72px;scrollbar-width:thin;font-size:var(--type-13,13px);color:var(--text-2)}
 #core-side-metrics[hidden]{display:none!important}
@@ -99,12 +99,12 @@
 .sm-empty{padding:16px 0;color:var(--text-3);text-align:center}
 .sm-foot{margin-top:14px;font-size:11.5px;color:var(--text-3);line-height:1.6}
 
-/* 跳到最新 */
+/* Jump to latest */
 .side-jump{position:absolute;right:20px;bottom:20px;z-index:20;display:inline-flex;align-items:center;gap:6px;padding:7px 13px!important;border-radius:999px!important;background:var(--surface-2)!important;border:1px solid var(--border-strong)!important;color:var(--text)!important;font-size:var(--type-12,12px)!important;box-shadow:0 8px 24px rgba(0,0,0,.35);cursor:pointer;transition:transform .12s ease,background .12s}
 .side-jump:hover{background:var(--hover)!important;transform:translateY(-1px)}
 .side-jump[hidden]{display:none!important}
 
-/* 顶部指标卡悬停弹层：整张卡提到最上层；弹层不透明、加宽、靠右的卡向左展开 */
+/* Top KPI card hover popover: elevate active card, opaque wider popover, flip right-edge cards left */
 .kpi2{position:relative}
 .kpi2:hover,.kpi2:focus-within{z-index:300}
 .kpi-pop{z-index:1000!important;left:0!important;right:auto!important;top:calc(100% + 8px)!important;width:max-content!important;min-width:max(100%,300px)!important;max-width:min(400px,calc(100vw - 32px))!important;background:var(--surface-2)!important;border:1px solid var(--border-strong)!important;border-radius:12px!important;box-shadow:0 18px 48px rgba(0,0,0,.55),0 2px 6px rgba(0,0,0,.25)!important;padding:12px 14px!important;font-size:12.5px!important;line-height:1.5!important;color:var(--text)!important;isolation:isolate}

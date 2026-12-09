@@ -10,19 +10,13 @@ import tempfile
 import time
 import unittest
 
-TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
-ROOT_DIR = os.path.dirname(TESTS_DIR)
-KERNEL_DIR = os.path.join(ROOT_DIR, "x_sched", "kernel")
-for _p in (KERNEL_DIR, ROOT_DIR, TESTS_DIR):
-    if _p not in sys.path:
-        sys.path.insert(0, _p)
 
-import agent as A  # noqa: E402
-import hub as H  # noqa: E402
-import relay as R  # noqa: E402
-import resumable_transfer as RT  # noqa: E402
-import solver as S  # noqa: E402
-from schema import HostV, Req, RunV, SlotV, Snapshot, TaskV  # noqa: E402
+from x_sched.kernel import agent as A  # noqa: E402
+from x_sched.kernel import hub as H  # noqa: E402
+from x_sched.kernel import relay as R  # noqa: E402
+from x_sched.kernel import resumable_transfer as RT  # noqa: E402
+from x_sched.kernel import solver as S  # noqa: E402
+from x_sched.kernel.schema import HostV, Req, RunV, SlotV, Snapshot, TaskV  # noqa: E402
 
 FAKE_RCLONE = r'''#!/bin/bash
 args=(); while [ $# -gt 0 ]; do case "$1" in --config) shift 2;; -*) shift;; *) args+=("$1"); shift;; esac; done
@@ -43,7 +37,7 @@ class _LocalRunner(R.Runner):
         return ['bash', '-c', cmd]
 
 
-class KernelRetroClosureTests(unittest.TestCase):
+class QuotaReleaseDrainTransferTests(unittest.TestCase):
     def test_quota_group_fast_release_when_waiter_blocked(self):
         now = 10_000.0
         hosts = {

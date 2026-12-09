@@ -5,6 +5,8 @@
   "policy_path": "~/.xkernel/policy.json",
   "control_host": "workstation",
   "colab_relay_pool": "pool:local",
+  "policy_profile": "default",
+  "_policy_profile_note": "Set to 'strict-lab' to enforce perf_gate receipts/packing and pin_policy enums, or 'warn' for advisory warnings.",
   "admins": ["admin", "panel"],
   "keys": {
     "admin": "~/.xkernel/keys/admin.key",

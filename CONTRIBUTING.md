@@ -1,12 +1,100 @@
-# Contributing
+# Contributing to x-sched
 
-Use Python 3.10 or newer on Linux. Install `python -m pip install -e '.[dev]'`,
-then run `playwright install chromium` and `python -m pytest -q`.
-Unit, isolated CPU lifecycle, HTTP and headless browser checks run without real
-GPU jobs or remote writes. `scripts/capture_demo.py` generates synthetic screenshots.
+Thank you for your interest in contributing to `x-sched`. By participating in this project,
+you agree to abide by the [Code of Conduct](CODE_OF_CONDUCT.md). To report a security
+vulnerability, follow [SECURITY.md](SECURITY.md) instead of opening a public issue.
 
-Keep deployment facts and credentials outside the repository. Add behavior tests
-for admission or recovery changes, preserve schema compatibility, and keep numeric
-thresholds in policy. Do not weaken hard limits to make a fixture pass. UI changes
-need desktop/mobile and both language/theme checks. Run a secret scanner and your
-private deployment denylist on both the release tree and Git history before sharing.
+## Development Setup
+
+`x-sched` targets **Python 3.10+** and runs with zero third-party runtime dependencies.
+
+Create an isolated virtual environment and install the package in editable mode:
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install --no-deps -e .
+```
+
+### Optional Extras
+
+- **`stats` (`numpy`)** — enables optional NumPy-backed paths and tests in `x_sched.perf_kit`:
+
+  ```bash
+  python -m pip install -e ".[stats]"
+  ```
+
+- **`dev` (`pytest`, `playwright`, `build`)** — for pytest runners, headless browser panel
+  checks, and local distribution builds:
+
+  ```bash
+  python -m pip install -e ".[dev]"
+  playwright install chromium
+  ```
+
+## Running Tests & Checks
+
+Run the full stdlib-only test suite (no GPUs, network access, or external packages needed):
+
+```bash
+python -W ignore::ResourceWarning -m unittest discover -s tests -p "test_*.py"
+```
+
+When `numpy` is installed via `.[stats]`, the same command automatically exercises the
+NumPy-only test cases as well.
+
+Before opening a pull request, run the full local validation checklist:
+
+```bash
+# 1. Bytecode compile check
+python -m compileall -q x_sched tests scripts
+
+# 2. Full unit test suite
+python -W ignore::ResourceWarning -m unittest discover -s tests -p "test_*.py"
+
+# 3. Hygiene & secret scan (must report 0 hits)
+python scripts/scan_hygiene.py .
+
+# 4. Release packaging, version consistency, and CJK gate
+python scripts/release/check_release.py
+```
+
+If you maintain a local deployment denylist (never committed to Git), pass it to the
+hygiene and release checks via `--denylist /path/to/denylist.json`.
+
+If you edit files under `x_sched/panel/`, also verify desktop/mobile layouts, light/dark
+themes, and English/Chinese toggling in the live demo (`x-sched demo`).
+
+## Coding Rules
+
+1. **Stdlib-only runtime**: Keep `dependencies = []` in `pyproject.toml`. All core code in
+   `x_sched/` must run on Python 3.10+ standard library only. Any third-party dependency
+   (such as `numpy`) must be strictly optional and guarded with a clean fallback.
+2. **Keep `x_sched/kernel/agent.py` standalone**: `agent.py` is deployed and self-updated
+   onto remote compute nodes as a single file. It must remain executable as a standalone
+   script using only the Python standard library, with no required imports from sibling
+   `x_sched` modules when run directly.
+3. **Package imports only**: Use package-relative imports inside `x_sched/` (for example,
+   `from .schema import ...`, `from ..kernel import solver`) and package imports in
+   `tests/` (`from x_sched.kernel import solver`). Never use `sys.path.insert`.
+4. **English codebase and neutral fixtures**: Write source code, comments, logs, error
+   messages, and tests in English. Use neutral placeholder identifiers (`gpu-node-a`,
+   `line-a`, RFC 5737 test IPs such as `198.51.100.x`). Localized user-facing strings belong
+   only in dedicated i18n assets (`x_sched/panel/i18n.json`, `README.zh.md`).
+5. **Add behavior tests**: Every change to scheduling, admission, gates, artifact staging,
+   transfers, or fault recovery should include focused unit tests named after the behavior
+   being verified (not internal ticket or issue IDs). Preserve schema compatibility, keep
+   numeric thresholds in configuration/policy, and do not weaken hard limits to make a
+   fixture pass.
+6. **No deployment facts in the repository**: Never commit credentials, SSH keys, private
+   hostnames, non-loopback/non-RFC5737 IP addresses, personal home directory paths, or
+   site-specific policies. Put deployment-specific rules in local configuration files
+   (`cluster.json`, `hub.json`, `policy.json`) or pluggable hook modules (`$XK_HOOKS_MODULE`).
+
+## Submitting a Pull Request
+
+- Keep pull requests focused and small enough to review clearly.
+- Add a concise bullet under `## [3.0.0] - Unreleased` in `CHANGELOG.md` for user-visible
+  changes.
+- Fill out the pull request checklist and confirm CI passes for both the stdlib-only matrix
+  and the optional-dependencies job.

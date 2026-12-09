@@ -5,7 +5,7 @@
   "observed_ts": null,
   "events": [],
   "tranches": [],
-  "balance_source": "xcluster 策略 paid.balance_cu",
+  "balance_source": "x-sched policy paid.balance_cu",
   "burn_rate": {
    "ts": null,
    "tranches": [],
@@ -17,7 +17,7 @@
    "urgency": false
   },
   "collection_ok": false,
-  "collection_error": "暂无数据",
+  "collection_error": "no data",
   "usage": {},
   "rates_cu_h": {},
   "stale": true,
@@ -74,13 +74,13 @@
   "log_source": "router",
   "log_sources": {},
   "log_lines": [
-   "（xcluster 面板暂无调度核心日志）"
+   "(no scheduler core logs available)"
   ]
  },
  "card": {
-  "error": "xcluster 面板没有任务卡报告（暂无数据）"
+  "error": "No task card report available (no data)"
  },
- "_note": "现网 /api/* 里 xcluster 还没有来源的部分：按现网格式给空值，页面显示“暂无”。server.py 运行时只填动态字段。",
+ "_note": "Default empty/constant fields for panel API shapes; server.py populates dynamic fields at runtime.",
  "gpu": {
   "goodput_ratio": null,
   "goodput_mean_ratio": null,
@@ -109,7 +109,7 @@
   "data_ts": null,
   "source": "xcluster",
   "expected_end": null,
-  "client": "调度 xcluster",
+  "client": "x-sched",
   "cpu_pct": null,
   "cpu_n": null,
   "ram_used_gib": null,
@@ -162,7 +162,7 @@
   "cpu": null,
   "memory": null,
   "reasons": {
-   "cpu": "来源未记录此指标"
+   "cpu": "metric not reported by source"
   }
  },
  "tl_job": {
@@ -182,7 +182,7 @@
   "external_users": [],
   "plan": [],
   "format": "columns-v1",
-  "method": "xcluster 面板：作业区间来自本服务记录的 hub 尝试；占卡状态按 10 秒/1 分钟采样"
+  "method": "Panel timeline: job intervals from hub attempts; GPU occupancy sampled every 10s/1m"
  },
  "alert": {
   "gpu": "-",

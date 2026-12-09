@@ -1,0 +1,38 @@
+name: Feature request
+description: Propose a new capability, scheduling policy, gate, hook, or dashboard improvement
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem statement
+      description: What scheduling, operational, or research workflow problem does this solve?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior or design
+      description: Describe the API, CLI flags, config schema, or UI behavior you envision.
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Any workarounds, existing config options, or alternative designs you considered.
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: constraints
+    attributes:
+      label: Core architecture alignment
+      description: Please acknowledge x-sched's core design constraints.
+      options:
+        - label: Core runtime stays Python 3.10+ stdlib-only (any third-party package must be an optional extra).
+        - label: Site-specific policies belong in configuration or `$XK_HOOKS_MODULE`, not hardcoded defaults.
+        - label: If this touches `x_sched/kernel/agent.py`, the agent stays a standalone single-file script.

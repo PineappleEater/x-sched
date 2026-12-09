@@ -3,22 +3,16 @@ measured_estimates_exempt propagation, and large-file remote upload routing."""
 from __future__ import annotations
 
 import os
-import sys
 import tempfile
 import unittest
 from unittest import mock
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-ROOT = os.path.dirname(HERE)
-sys.path.insert(0, os.path.join(ROOT, 'x_sched', 'kernel'))
-sys.path.insert(0, os.path.join(ROOT, 'x_sched', 'gates'))
-
-import agent as A  # noqa: E402
-import gpu_idle_guard as G  # noqa: E402
-import hub as H  # noqa: E402
-import relay as R  # noqa: E402
-import runstats as RS  # noqa: E402
-import schema  # noqa: E402
+from x_sched.gates import gpu_idle_guard as G
+from x_sched.kernel import agent as A
+from x_sched.kernel import hub as H
+from x_sched.kernel import relay as R
+from x_sched.kernel import runstats as RS
+from x_sched.kernel import schema
 
 
 class ContainerVramAndEgressTests(unittest.TestCase):

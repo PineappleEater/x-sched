@@ -1,4 +1,4 @@
-"""11-21 运行中 GPU 空转守卫（gpu_idle_guard.py）：判空转、按族根标记与告警（只发所属线）、60 分钟去重、自动解除。"""
+"""Runtime GPU idle guard (gpu_idle_guard.py): idle detection, per-family-root marking and line-scoped alerts, 60-min cooldown, auto-clear."""
 import json
 import os
 import sys
@@ -40,11 +40,11 @@ class Guard(unittest.TestCase):
         self.assertEqual(st[root]['evidence'][0]['cores'], 1.16)
 
     def test_not_idle_cases(self):
-        atts = {'a': att('exp-a1d', 0.46, 1.02),                 # 忙碌 46%：不触发（有意）
-                'b': att('x-b', 0.05, 3.0),                        # 用了 3 核：不是单核瓶颈
-                'c': att('x-c', 0.05, 1.0, granted=4),             # 只分到 4 核
-                'd': att('x-d', 0.05, 1.0, window=100),            # 窗口不够（< 180s）
-                'e': att('x-e', 0.05, 1.0, age=120)}               # 跑不满 4 分钟（< 240s）
+        atts = {'a': att('exp-a1d', 0.46, 1.02),                 # Busy 46%: must not trigger
+                'b': att('x-b', 0.05, 3.0),                        # Uses 3 cores: not single-core bottleneck
+                'c': att('x-c', 0.05, 1.0, granted=4),             # Only granted 4 cores
+                'd': att('x-d', 0.05, 1.0, window=100),            # Window too short (< 180s)
+                'e': att('x-e', 0.05, 1.0, age=120)}               # Elapsed < 4 min (< 240s)
         self.tick(atts)
         self.assertEqual(self.posts, [])
         self.assertEqual(g.load(self.ws), {})
@@ -93,7 +93,7 @@ class Guard(unittest.TestCase):
 
 
 class OverCores(Guard):
-    """11-21 16:5x：实际平均用核 > 1.2×分到且多 ≥2 核 → 告警所属线，60 分钟一次；GPU/CPU 作业都看；不标记族。"""
+    """Avg CPU > 1.2x granted and >= 2 cores over -> alert line once per 60 min; covers GPU and CPU jobs; does not mark family."""
     def test_cpu_job_over_alerts_once(self):
         a = {'a': att('exp-cmp-d1f-c1eeg1x', None, 21.0, granted=16.0)}
         tasks = {'exp-cmp-d1f-c1eeg1x': dict(gpu_gib=0, line='sm')}
@@ -101,47 +101,47 @@ class OverCores(Guard):
         self.assertEqual(len(r['over']), 1)
         line, text, k = self.posts[0]
         self.assertEqual((line, k['kind']), ('sm', 'job'))
-        self.assertIn('21.0 核', text)
+        self.assertIn('21.0 cores', text)
         self.assertEqual(r['marked'], [])
         self.tick(a, tasks=tasks, now=self.now + 1800)
         self.assertEqual(len(self.posts), 1)
         self.tick(a, tasks=tasks, now=self.now + 3700)
         self.assertEqual(len(self.posts), 2)
-        self.assertNotIn('_over', json.dumps(g.load(self.ws)))   # 不写进空转族文件（perf_gate 会当族名读）
+        self.assertNotIn('_over', json.dumps(g.load(self.ws)))   # Never written into idle-family file (perf_gate reads keys as family names)
 
     def test_within_margin_or_short_window_no_alert(self):
         tasks = {'x': dict(gpu_gib=0, line='sm')}
-        self.tick({'a': att('x', None, 19.0, granted=16.0)}, tasks=tasks)          # 1.19×
-        self.tick({'a': att('x', None, 3.0, granted=1.0)}, tasks=tasks)            # 3×，但只多 2 核以内？= 2 核 → 告警
+        self.tick({'a': att('x', None, 19.0, granted=16.0)}, tasks=tasks)          # 1.19x
+        self.tick({'a': att('x', None, 3.0, granted=1.0)}, tasks=tasks)            # 3x and +2 cores -> alerts
         self.assertEqual(len(self.posts), 1)
         self.tick({'b': att('y', None, 40.0, granted=16.0, window=100)}, tasks={'y': dict(gpu_gib=0, line='sm')})
         self.assertEqual(len(self.posts), 1)
 
 
 class CpuBoundAndCudaBloat(Guard):
-    """11-21：抓“高 CPU + 低 GPU（含叠卡整卡上界）”与“单卡多进程 CUDA 上下文泄漏”。"""
+    """Detect high-CPU / low-GPU workloads (including stacked-card upper bound) and per-card CUDA context bloat."""
     def test_stacked_card_cpu_bound_alerts_without_alone_busy(self):
         a = {'a1': dict(task='vision-rawpng-f0', slot='gpu-node-a/0', state='running', started_ts=self.now - 1800,
                         receipt=dict(gpu_busy_ratio=None, card_util_avg=0.14, card_util_window_s=1200, card_jobs=3,
                                      cpu_cores_avg=12.7, cpu_granted=16.0, cpu_window_s=1200))}
         r = self.tick(a, tasks={'vision-rawpng-f0': dict(gpu_gib=12, line='vision')})
         self.assertEqual(len(r['cpu_bound']), 1)
-        self.assertEqual(r['marked'], [], '只告警不写入 idle_families')
+        self.assertEqual(r['marked'], [], 'alert only; do not write idle_families')
         self.assertEqual(g.load(self.ws), {})
         line, text, k = self.posts[0]
         self.assertEqual((line, k['kind']), ('vision', 'job'))
-        self.assertIn('整卡忙碌均值 14.0%', text)
-        self.assertIn('12.7 核', text)
-        # 60 分钟冷却不重复发
+        self.assertIn('card busy avg 14.0%', text)
+        self.assertIn('12.7/16 cores', text)
+        # 60-min cooldown prevents duplicate alert
         self.tick(a, tasks={'vision-rawpng-f0': dict(gpu_gib=12, line='vision')}, now=self.now + 1800)
         self.assertEqual(len(self.posts), 1)
 
     def test_solo_cpu_bound_and_busy_gpu_not_triggered(self):
-        # 单卡低忙高核（如 exp-rvl-c24：12.5% GPU、15 核/16 核）触发 cpu_bound
+        # Single-card low-GPU / high-CPU (12.5% GPU, 15/16 cores) triggers cpu_bound
         a = {'a1': att('exp-rvl-c24', 0.125, 15.0, granted=16.0, window=1200, age=1800)}
         r = self.tick(a, tasks={'exp-rvl-c24': dict(gpu_gib=45, line='sm')})
         self.assertEqual(len(r['cpu_bound']), 1)
-        # 正常高忙 GPU（65% GPU、14 核/16 核）不误报
+        # Healthy high-GPU job (65% GPU, 14/16 cores) does not false-trigger
         self.posts.clear()
         b = {'b1': dict(task='ok-train', slot='gpu-node-a/5', state='running', started_ts=self.now - 1800,
                         receipt=dict(card_util_avg=0.65, card_util_window_s=1200, card_jobs=2,
@@ -151,19 +151,19 @@ class CpuBoundAndCudaBloat(Guard):
         self.assertEqual(self.posts, [])
 
     def test_cuda_ctx_bloat_job_and_container_card_fallback(self):
-        # 1. 精确单作业进程数 > 4 → 告警
+        # 1. Exact per-job CUDA process count > 4 -> alert
         a = {'a1': dict(task='vision-rawpng-f0', slot='gpu-cluster/0', state='running', started_ts=self.now - 600,
                         receipt=dict(cuda_procs=16, card_jobs=1))}
         r = self.tick(a, tasks={'vision-rawpng-f0': dict(gpu_gib=12, line='vision')})
         self.assertEqual(len(r['cuda_bloat']), 1)
-        self.assertIn('16 个 CUDA 进程', self.posts[0][1])
-        # 2. 容器机兜底：3 作业同卡合计 48 个 CUDA 进程 > 4×3=12 → 告警；正常 3 个不报
+        self.assertIn('16 CUDA processes', self.posts[0][1])
+        # 2. Container host fallback: 3 co-located jobs totaling 48 CUDA processes > 4*3=12 -> alert; 3 total does not alert
         self.posts.clear()
         b = {'b1': dict(task='vision-rawpng-f2', slot='gpu-node-a/0', state='running', started_ts=self.now - 600,
                         receipt=dict(card_own_procs=48, card_jobs=3))}
         r2 = self.tick(b, tasks={'vision-rawpng-f2': dict(gpu_gib=12, line='vision')})
         self.assertEqual(len(r2['cuda_bloat']), 1)
-        self.assertIn('48 个 CUDA 进程', self.posts[0][1])
+        self.assertIn('48 CUDA processes', self.posts[0][1])
         self.posts.clear()
         c = {'c1': dict(task='vision-clean-f0', slot='gpu-node-a/1', state='running', started_ts=self.now - 600,
                         receipt=dict(card_own_procs=3, card_jobs=3))}
@@ -173,7 +173,7 @@ class CpuBoundAndCudaBloat(Guard):
 
 
 class Round3FastGuardAndAutoHold(Guard):
-    """2026-11-23：4 分钟快检 + 短作业批次低效检测 + 自动暂停排队兄弟（不杀在跑）与恢复。"""
+    """4-min fast check + short-batch low-util detection + auto-holding pending siblings (never killing running) and resume."""
     def test_four_minute_fast_detection(self):
         a = att('vision-fast-f0', 0.04, 1.0, granted=8.0, window=190, age=250)
         a['receipt']['first_gpu_busy_ts'] = self.now - 240
@@ -205,12 +205,12 @@ class Round3FastGuardAndAutoHold(Guard):
         self.assertEqual(holds[0][0], 'vision-short')
         self.assertEqual(holds[0][1], 'hold')
         self.assertEqual(holds[0][2].get('kind'), 'perf')
-        # 复跑同轮不重复 hold
+        # Re-running tick does not double-hold
         r2 = g.tick(dict(tasks=tasks, attempts=atts), ws=self.ws, now=self.now + 300,
                     post=lambda line, text, **k: self.posts.append((line, text, k)),
                     dump=lambda *a: '', hold_fn=hold_fn)
         self.assertEqual(r2['held'], [])
-        # 同族修复后实测 >=50% → 自动解除标记并 resume 排队
+        # After family fix achieves >=50% busy -> auto-clear mark and resume queued siblings
         atts_good = {'g1': att('vision-short-f9', 0.72, 6.0, granted=8.0, window=200, age=300, now=self.now + 600)}
         tasks_good = {'vision-short-f9': dict(gpu_gib=8, line='vision', family='vision-short', state='running')}
         r3 = g.tick(dict(tasks=tasks_good, attempts=atts_good), ws=self.ws, now=self.now + 600,

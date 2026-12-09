@@ -25,13 +25,13 @@
         })[c],
     );
   const GRANS = [
-    ["1s", "1 秒"],
-    ["10s", "10 秒"],
-    ["60s", "1 分"],
-    ["600s", "10 分"],
-    ["1800s", "30 分"],
-    ["3600s", "1 小时"],
-    ["auto", "自动"],
+    ["1s", "1s"],
+    ["10s", "10s"],
+    ["60s", "1m"],
+    ["600s", "10m"],
+    ["1800s", "30m"],
+    ["3600s", "1h"],
+    ["auto", "Auto"],
   ];
   let GRAN = "auto";
   try {
@@ -43,8 +43,8 @@
     if (g === "1s") return 0;
     const fixed = { "10s": 10, "60s": 60, "600s": 600, "1800s": 1800, "3600s": 3600 }[g];
     if (fixed) return fixed;
-    // 自动（11-18 用户：放宽到 30 天仍密密麻麻）：按范围取桶，每条线约 200–400 点
-    return span <= SPAN_1S_MAX ? 10 : span <= 6.5 * 3600 ? 60 : span <= 25 * 3600 ? 300 : span <= 7.5 * 86400 ? 1800 : 14400;   // 30 天：4 小时一点
+    // Auto bucket size by time span (~200-400 points per series, up to 4h buckets for 30d)
+    return span <= SPAN_1S_MAX ? 10 : span <= 6.5 * 3600 ? 60 : span <= 25 * 3600 ? 300 : span <= 7.5 * 86400 ? 1800 : 14400;
   }
   const bucketCache = new WeakMap();
   function bucket(series, sec) {
@@ -85,7 +85,7 @@
     box.className = "seg trend-gran";
     box.id = "trend-gran";
     box.setAttribute("role", "group");
-    box.setAttribute("aria-label", "曲线粒度");
+    box.setAttribute("aria-label", "Chart granularity");
     box.innerHTML = GRANS.map(
       ([k, l]) => '<button type="button" data-gran="' + k + '">' + l + "</button>",
     ).join("");
@@ -113,10 +113,10 @@
       if (b.classList.contains("on") !== on) b.classList.toggle("on", on);
       b.setAttribute("aria-pressed", String(on));
       const secOf = { "10s": 10, "60s": 60, "600s": 600, "1800s": 1800, "3600s": 3600 }[b.dataset.gran];
-      const dis = (b.dataset.gran === "1s" && span > SPAN_1S_MAX) || (secOf && secOf > span / 6);   // 桶比范围的 1/6 还粗就没意义
+      const dis = (b.dataset.gran === "1s" && span > SPAN_1S_MAX) || (secOf && secOf > span / 6);   // Disable buckets coarser than 1/6 of the window
       if (b.disabled !== dis) {
         b.disabled = dis;
-        b.title = dis ? "1 秒只在 30m/1h 可选；拖选放大到 1 小时以内即可用" : "";
+        b.title = dis ? "1s granularity is only available for <=1h windows; drag-zoom to enable" : "";
       }
     }
   }
@@ -205,7 +205,7 @@
           paint(canvas, s);
         });
     }
-    // 记录器 11/12 才开始存历史：范围超出已有数据时，横轴从第一笔数据开始，不画大片“无数据”。
+    // Trim leading empty window when history starts after the requested begin timestamp.
     if (!s.zoom) {
       let first = Infinity;
       for (const h of Object.values(payload.hosts || {}))
@@ -454,21 +454,21 @@
             e.color +
             '"></i><span>' +
             esc(e.label) +
-            (hidden[e.key] ? " · 隐藏" : "") +
+            (hidden[e.key] ? " · hidden" : "") +
             '</span><b class="num">' +
             (gap
-              ? "无数据"
+              ? "No data"
               : Number.isFinite(value)
                 ? value.toFixed(["idle", "running"].includes(metric) ? 0 : 1)
                 : "—") +
             "</b></div>";
           if (gap)
             html +=
-              '<div class="trend-gap-reason">无数据 · ' +
+              '<div class="trend-gap-reason">No data · ' +
               esc(gap[2]) +
               " · " +
               Math.round((gap[1] - gap[0]) / 60) +
-              " 分钟</div>";
+              " min</div>";
         }
         tip.innerHTML = html;
         tip.style.left = Math.max(0, Math.min(W - 260, s.hover.x + 12)) + "px";
@@ -635,8 +635,8 @@
         const now = live.ts,
           span = payload.end - payload.begin,
           begin = now - span;
-        // 离上一份数据超过 15 s（标签页刚回到前台或断流）：不外推出一段空白，直接整段重取历史
-        // 已有请求在途就等它（慢链路下反复重发会互相作废）；等超过 10 s 仍没到，退回原来的逐秒追加，不让图停住
+        // If live gap exceeds 15s (e.g. tab resumed or stream hiccup), refetch full history instead of extrapolating a gap;
+        // avoid duplicate in-flight requests and fall back to per-second append after 10s so the chart never stalls.
         if (now - payload.end > 15) {
           s.gapSince ||= Date.now();
           if (Date.now() - s.gapSince < 10000) {
@@ -679,11 +679,11 @@
               const gap = series.gaps.at(-1);
               if (gap?.[3] === "live") {
                 gap[1] = ts;
-                if (gap[1] - gap[0] <= 10) series.gaps.pop();   // 与记录器 BRIDGE_S 一致
+                if (gap[1] - gap[0] <= 10) series.gaps.pop();   // Match recorder BRIDGE_S threshold
                 else gap.length = 3;
               }
             } else {
-              const reason = row.reasons?.[field] || "采样流无读数",
+              const reason = row.reasons?.[field] || "No telemetry reading",
                 gap = series.gaps.at(-1);
               if (gap?.[3] === "live") gap[1] = ts;
               else series.gaps.push([last ?? ts, ts, reason, "live"]);

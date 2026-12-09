@@ -1,0 +1,289 @@
+"""Standalone xkernel node agent (single-file deployment, Python 3.10+ stdlib only).
+Long-polls the hub outbound, launches job process groups with setsid + oom_score_adj=1000,
+collects GPU/memory/host receipts, enforces host OOM protection, and operates autonomously while offline.
+Usage: python3 agent.py agent.json"""
+from __future__ import annotations
+import hashlib, hmac, json, os, re, shlex, shutil, signal, socket, subprocess, sys, threading, time, uuid
+import urllib.request
+
+
+def _job_gpu_list(obj) -> list[str]:
+    """Return ordered GPU index strings assigned to a run command or active job dict."""
+    gs = obj.get('gpus')
+    if isinstance(gs, (list, tuple)) and gs:
+        out = [str(x).strip() for x in gs if x is not None and str(x).strip()]
+        if out:
+            return out
+    g = obj.get('gpu')
+    if g is not None and str(g).strip():
+        return [x.strip() for x in str(g).split(',') if x.strip()]
+    return []
+
+
+def _pick_master_port() -> str:
+    """Bind an ephemeral TCP port on 127.0.0.1 and release it for single-host DDP MASTER_PORT."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(('127.0.0.1', 0))
+        return str(s.getsockname()[1])
+
+TORCH_STARTUP = r'''
+# Limits + zero-overhead TF32 fast-path + multi-CUDA leak warning applied lazily when torch is imported.
+import builtins, os, sys
+_xp_import=builtins.__import__
+_xp_busy=False
+def _xp_limited_import(name, *args, **kwargs):
+ global _xp_busy
+ result=_xp_import(name,*args,**kwargs)
+ if name=='torch' and not _xp_busy:
+  module=sys.modules.get('torch')
+  if module is not None and hasattr(module,'set_num_threads') and hasattr(module,'cuda') and not getattr(module,'_xp_limits_applied',False):
+   _xp_busy=True
+   try:
+    module.set_num_threads(int(os.environ.get('TORCH_NUM_THREADS','1')))
+    if os.environ.get('XP_STRICT_FP32','').lower() not in ('1','true','yes'):
+     try:
+      if hasattr(module,'set_float32_matmul_precision'):module.set_float32_matmul_precision('high')
+      if hasattr(module.backends,'cuda') and hasattr(module.backends.cuda,'matmul'):module.backends.cuda.matmul.allow_tf32=True
+      if hasattr(module.backends,'cudnn'):module.backends.cudnn.allow_tf32=True
+     except Exception:pass
+    frac=float(os.environ.get('XP_GPU_FRACTION','0'))
+    if frac>0 and os.environ.get('CUDA_VISIBLE_DEVICES',''):
+     import threading
+     original_init=module.cuda._lazy_init
+     init_lock=threading.RLock()
+     def _xp_cuda_init():
+      # No CUDA context at import time: preserve vLLM/worker fork behaviour.
+      with init_lock:
+       original_init()
+       if getattr(module,'_xp_gpu_limit_pid',None)!=os.getpid():
+        module._xp_gpu_limit_pid=os.getpid()
+        try:module.cuda.set_per_process_memory_fraction(min(1.,frac))
+        except Exception:
+         module._xp_gpu_limit_pid=None
+         raise
+        mdir=os.environ.get('XP_MEMORY_DIR')
+        if mdir:
+         try:
+          os.makedirs(mdir,exist_ok=True)
+          of=os.path.join(mdir,'_owner.pid')
+          pid_s=str(os.getpid())
+          if not os.path.exists(of):
+           try:
+            fd=os.open(of,os.O_CREAT|os.O_EXCL|os.O_WRONLY,0o644)
+            os.write(fd,pid_s.encode());os.close(fd)
+           except FileExistsError:pass
+          owner=open(of).read().strip() if os.path.exists(of) else pid_s
+          if owner and owner!=pid_s and os.environ.get('XP_ALLOW_MULTI_CUDA','').lower() not in ('1','true','yes') and 'vllm' not in sys.modules and not os.environ.get('LOCAL_RANK') and not os.environ.get('RANK'):
+           sys.stderr.write(f'[XP_PERF_WARN] child pid={pid_s} initialized extra CUDA context (owner={owner}); use x_sched.perf_kit.run_cpu_gpu_pipeline to avoid VRAM/context bloat\n')
+         except Exception:pass
+         threading.Thread(target=_xp_sample,daemon=True).start()
+     module.cuda._lazy_init=_xp_cuda_init
+    module._xp_limits_applied=True
+    if frac>0 and os.environ.get('XP_MEMORY_DIR'):
+     import threading,time,json
+     def _xp_sample():
+      directory=os.environ['XP_MEMORY_DIR'];os.makedirs(directory,exist_ok=True)
+      target=os.path.join(directory,str(os.getpid())+'.json')
+      capf=os.path.join(directory,'_cap.json')
+      cur_frac=min(1.,frac)
+      while True:
+       try:
+        current=module.cuda.memory_reserved()/2**30;peak=module.cuda.max_memory_reserved()/2**30
+        with open(target+'.tmp','w') as f:json.dump({'pid':os.getpid(),'ts':time.time(),'current_gib':current,'peak_gib':peak,'cap_frac':cur_frac},f)
+        os.replace(target+'.tmp',target)
+        if os.path.exists(capf):
+         cd=json.load(open(capf))
+         nf=float(cd.get('frac',0));tot=float(cd.get('total_gib',0))
+         if 0<nf<=1.0 and abs(nf-cur_frac)>0.005 and (nf>cur_frac or (tot>0 and current/tot+0.02<nf)):
+          module.cuda.set_per_process_memory_fraction(min(1.,nf));cur_frac=min(1.,nf)
+       except Exception:pass
+       time.sleep(5)
+   finally:_xp_busy=False
+ return result
+builtins.__import__=_xp_limited_import
+'''
+
+
+WRAP = '{ echo 1000 > /proc/self/oom_score_adj; } 2>/dev/null; bash "$0"; echo $? > "$1"'
+WRAP_ARRAY = '{ echo 1000 > /proc/self/oom_score_adj; } 2>/dev/null; exec bash "$0"'
+
+
+def sign(key: bytes, method: str, path: str, body: bytes, ts: str) -> str:
+    msg = f'{method}\n{path}\n{ts}\n{hashlib.sha256(body).hexdigest()}'.encode()
+    return hmac.new(key, msg, hashlib.sha256).hexdigest()
+
+
+def fsha(path: str) -> str:
+    """Return hex SHA-256 digest of a single file."""
+    h = hashlib.sha256()
+    with open(path, 'rb') as f:
+        for b in iter(lambda: f.read(1 << 20), b''):
+            h.update(b)
+    return h.hexdigest()
+
+
+def tree_sha256(path: str) -> str:
+    """File: content sha256; directory: sha256 of sorted (relpath, file sha256) manifest."""
+    if os.path.isfile(path):
+        return fsha(path)
+    h = hashlib.sha256()
+    for d, dirs, files in sorted(os.walk(path)):
+        dirs.sort()
+        for n in sorted(files):
+            p = os.path.join(d, n)
+            h.update(f'{os.path.relpath(p, path)}\0{fsha(p)}\n'.encode())
+    return h.hexdigest()
+
+
+class Client:
+    """HMAC-signed JSON HTTP client (bypasses system proxies; hub is on loopback or private network)."""
+
+    def __init__(self, hub: str, who: str, key: bytes):
+        self.hub, self.who, self.key = hub.rstrip('/'), who, key
+        self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    def call(self, method, path, obj=None, timeout=30.0, raw=False):
+        body = json.dumps(obj).encode() if obj is not None else b''
+        ts = repr(time.time())
+        req = urllib.request.Request(self.hub + path, data=body if method == 'POST' else None, method=method, headers={
+            'Content-Type': 'application/json', 'X-XK-Id': self.who, 'X-XK-Ts': ts, 'X-XK-Sig': sign(self.key, method, path, body, ts)})
+        with self.opener.open(req, timeout=timeout) as r:
+            data = r.read()
+        return data if raw else json.loads(data)
+
+
+def _read_json(path, default=None):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+def _safe_log(obj):
+    """Best-effort JSON stdout log; never crash the agent if agent.out hits EDQUOT/ENOSPC."""
+    try:
+        print(json.dumps(obj, ensure_ascii=False), flush=True)
+    except OSError:
+        pass
+
+
+def _write_json(path, obj):
+    tmp = path + '.tmp'
+    try:
+        with open(tmp, 'w') as f:
+            json.dump(obj, f)
+        os.replace(tmp, path)
+    except OSError:
+        try:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _read_proc(path: str, default: str = '') -> str:
+    """Best-effort text read for /proc or /sys pseudo-files."""
+    try:
+        with open(path, encoding='utf-8', errors='replace') as fh:
+            return fh.read()
+    except OSError:
+        return default
+
+
+NET_FS_TYPES = frozenset({'nfs', 'nfs4', 'lustre', 'gpfs', 'ceph', 'beegfs', 'glusterfs', 'panfs', 'wekafs', 'cifs', 'smb3'})
+MEM_FILE_FRAC = float(os.environ.get('XK_MEM_FILE_FRAC', '0.3'))
+GPU_OOM_RE = re.compile(r'CUDA out of memory|torch\.OutOfMemoryError|OutOfMemoryError: CUDA|CUBLAS_STATUS_ALLOC_FAILED|cudaErrorMemoryAllocation'
+                        r'|No available memory for the cache blocks|larger than the available KV cache memory|CUDA error: out of memory', re.I)
+# Missing module errors (incomplete code snapshot or missing package) never recover on retry; match final traceback line in log tail.
+IMPORT_ERR_RE = re.compile(r'^\s*(ModuleNotFoundError|ImportError): ')
+# Workspace-relative FileNotFoundError at log tail marks CODE_MISSING_FILE to avoid misattributing missing files to storage I/O.
+FILE_NOT_FOUND_RE = re.compile(r'^\s*(FileNotFoundError|IsADirectoryError|NotADirectoryError): ')
+_FNF_PATH_RE = re.compile(r"No such file or directory:\s*['\"]([^'\"]+)['\"]")
+_CODE_MISSING_BLOB_RE = re.compile(r'\.(pt|pth|ckpt|safetensors|bin|npy|npz|h5|parquet|mp4|mov|avi|mkv|wav|tar|zst|zip|gz|db|sqlite|sqlite3|pkl)$', re.I)
+CPU_RCPT_V = 2      # CPU receipt algorithm version; discard older cpu_* accumulators on adoption (see tick_cores)
+
+
+def job_group(pid, own):
+    """Map pid to its owning job group: prefer pgid in own, else fall back to session ID (handles wrappers like timeout)."""
+    pg = os.getpgid(pid)
+    if pg in own:
+        return pg
+    try:
+        sid = os.getsid(pid)
+    except OSError:
+        return pg
+    return sid if sid in own else pg
+
+
+def group_alive(pgid):
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except (ProcessLookupError, PermissionError):
+        return False
+
+
+def attempt_procs(proc='/proc', uid=None, owner=None):
+    """Return {pid: (attempt, age_s)} for processes owned by this user carrying XK_ATTEMPT in /proc/<pid>/environ.
+    Env vars survive setsid/nohup detachment; `owner` filters by XK_CHECKPOINT_FILE prefix so co-located agents do not interfere.
+    Returns empty on systems without /proc."""
+    out, uid = {}, os.getuid() if uid is None else uid
+    try:
+        names = os.listdir(proc)
+        boot = time.time() - float(open(os.path.join(proc, 'uptime')).read().split()[0])
+        hz = os.sysconf('SC_CLK_TCK')
+    except (OSError, ValueError, IndexError):
+        return out
+    me = os.getpid()
+    for n in names:
+        if not n.isdigit() or int(n) == me:
+            continue
+        d = os.path.join(proc, n)
+        try:
+            if os.stat(d).st_uid != uid:
+                continue
+            env = open(os.path.join(d, 'environ'), 'rb').read()
+            i = env.find(b'XK_ATTEMPT=')
+            if i < 0 or (i > 0 and env[i - 1] != 0):
+                continue
+            if owner is not None and b'\0XK_CHECKPOINT_FILE=' + owner.encode() not in b'\0' + env:
+                continue
+            aid = env[i + 11:env.find(b'\0', i) if env.find(b'\0', i) >= 0 else None].decode(errors='replace')
+            st = open(os.path.join(d, 'stat')).read()
+            start = int(st.rsplit(')', 1)[1].split()[19]) / hz
+            if aid:
+                out[int(n)] = (aid, time.time() - (boot + start))
+        except (OSError, ValueError, IndexError):
+            continue
+    return out
+
+
+def kill_strays(pids, grace=10.0):
+    """Send SIGTERM, wait up to grace seconds, then SIGKILL survivors. Run in a background thread."""
+    for p in pids:
+        try:
+            os.kill(p, signal.SIGTERM)
+        except OSError:
+            pass
+    end = time.time() + grace
+    while time.time() < end and any(_alive(p) for p in pids):
+        time.sleep(0.5)
+    for p in pids:
+        if _alive(p):
+            try:
+                os.kill(p, signal.SIGKILL)
+            except OSError:
+                pass
+
+
+def _alive(p):
+    try:
+        os.kill(p, 0)
+    except OSError:
+        return False
+    try:
+        return open(f'/proc/{p}/stat').read().rsplit(')', 1)[1].split()[0] != 'Z'
+    except (OSError, IndexError):
+        return True

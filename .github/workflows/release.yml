@@ -1,0 +1,68 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build & verify distributions
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install build and check tools
+        run: python -m pip install --upgrade pip build twine wheel
+      - name: Verify tag matches package version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          python - <<'PY'
+          import os
+          from x_sched import __version__
+          tag = os.environ["GITHUB_REF_NAME"]
+          expected = f"v{__version__}"
+          if tag != expected:
+              raise SystemExit(f"Tag {tag!r} does not match x_sched.__version__ ({expected!r})")
+          print(f"Verified tag {tag} == {expected}")
+          PY
+      - name: Build sdist and wheel
+        run: python -m build --outdir dist
+      - name: Check distributions with twine
+        run: python -m twine check --strict dist/*
+      - name: Run release verification checks
+        run: python scripts/release/check_release.py --dist-dir dist --skip-build
+      - name: Upload distribution artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-dist
+          path: dist/*
+          if-no-files-found: error
+
+  publish-pypi:
+    name: Publish to PyPI (Trusted Publishing)
+    needs: build
+    if: github.repository_visibility == 'public' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/x-sched
+    permissions:
+      id-token: write
+    steps:
+      - name: Download distribution artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: release-dist
+          path: dist
+      - name: Publish to PyPI via Trusted Publishing
+        if: github.repository_visibility == 'public'
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist

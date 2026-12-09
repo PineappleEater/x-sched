@@ -1,4 +1,4 @@
-"""Regression tests for SF-20261202-1156-b3e1:
+"""Pool name normalization regression tests:
 1) xctl/schema/hub auto-normalize bare --pools / # pools= items to 'pool:<id>' (and map host aliases via pools_of_host).
 2) hub.op_submit immediately rejects unknown pool names with UNKNOWN_POOL + typo hint instead of silently hanging pending.
 3) hub startup self-heals any persisted non-terminal task with unprefixed pools.
@@ -17,12 +17,10 @@ TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
 XK_DIR = os.path.dirname(TESTS_DIR)
 if not os.path.isfile(os.path.join(XK_DIR, "hub.py")):
     XK_DIR = os.path.join(XK_DIR, "x_sched", "kernel")
-if XK_DIR not in sys.path:
-    sys.path.insert(0, XK_DIR)
 
-import hub as H  # noqa: E402
-import schema as SC  # noqa: E402
-import xctl  # noqa: E402
+from x_sched.kernel import hub as H  # noqa: E402
+from x_sched.kernel import schema as SC  # noqa: E402
+from x_sched.kernel import xctl  # noqa: E402
 
 
 def _make_hub(td: str) -> H.Hub:
@@ -46,7 +44,7 @@ def _make_hub(td: str) -> H.Hub:
     return H.Hub(cfg)
 
 
-class SF1156PoolNormAndRejectTests(unittest.TestCase):
+class PoolNormalizationTests(unittest.TestCase):
     def test_xctl_and_header_normalize_bare_pools_and_host_aliases(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             sp = os.path.join(td, "smoke.sh")

@@ -39,18 +39,18 @@ def metadata(row, key):
 def validate_metadata(row, keys):
     entries = row.get('limits_meta', {})
     if not isinstance(entries, dict) or set(entries) - set(keys):
-        raise ValueError('limits_meta 字段无效，可用项：' + ', '.join(keys))
+        raise ValueError('invalid limits_meta keys; allowed: ' + ', '.join(keys))
     for key, meta in entries.items():
         if not isinstance(meta, dict) or set(meta) - META_FIELDS:
-            raise ValueError(f'limits_meta.{key} 字段无效')
+            raise ValueError(f'invalid fields in limits_meta.{key}')
         if any(not isinstance(meta[name], str) or len(meta[name]) > 500
                for name in ('owner', 'reason') if name in meta):
-            raise ValueError(f'limits_meta.{key} 的 owner 和 reason 须为文字')
+            raise ValueError(f'limits_meta.{key} owner and reason must be strings (<= 500 chars)')
         for name in ('since', 'expires'):
             if name in meta and timestamp(meta[name]) is None:
-                raise ValueError(f'limits_meta.{key}.{name} 须为 Unix 时间或 ISO 日期时间')
+                raise ValueError(f'limits_meta.{key}.{name} must be a Unix timestamp or ISO datetime')
         if 'drain' in meta and type(meta['drain']) is not bool:
-            raise ValueError(f'limits_meta.{key}.drain 须为布尔值')
+            raise ValueError(f'limits_meta.{key}.drain must be a boolean')
 
 
 def limit_value(row, key):
@@ -105,16 +105,16 @@ def prepare_limit_updates(before, after, now, source=None):
                 if user_set:
                     meta = dict(meta)
                     if not (isinstance(meta.get('owner'), str) and meta['owner'].strip()):
-                        meta['owner'] = f'用户·面板({source})'
+                        meta['owner'] = f'panel-user({source})'
                     if not (isinstance(meta.get('reason'), str) and meta['reason'].strip()):
-                        meta['reason'] = '用户在面板设定'
+                        meta['reason'] = 'set via dashboard'
                 expires_ts = timestamp(meta.get('expires'))
                 if user_set and 'expires' not in meta:
                     pass
                 elif not _complete(meta) or expires_ts is None or expires_ts <= now:
                     raise ValueError(
-                        f'{section}.{name}.{key}：请补 limits_meta.{key} 的 owner（负责人）、'
-                        'reason（限制原因）、expires（未来到期时间，如 2026-12-06T12:00:00+08:00）')
+                        f'{section}.{name}.{key}: limits_meta.{key} requires owner, '
+                        'reason, and a future expires timestamp (e.g. 2026-01-15T12:00:00Z)')
                 clean = dict(meta, since=now, drain=meta.get('drain', True))
                 row.setdefault('limits_meta', {})[key] = clean
                 if key == 'max_cards':  # Existing consumers read both fields.

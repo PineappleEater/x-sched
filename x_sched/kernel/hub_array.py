@@ -8,7 +8,8 @@ import os
 import tarfile
 import traceback
 
-from schema import TERMINAL
+from .lifecycle import transition_task
+from .schema import TERMINAL
 
 ALIVE = ('starting', 'running')
 CODE_GC_KEEP_S = 3 * 86400.0
@@ -83,14 +84,17 @@ class HubArrayMixin:
         left = sorted(set(t.pools if t.pools is not None else self.pool_of.values()) - {bad})
         if not fail_if_none and not any(self.pool_viable(t, p) for p in left):
             return False
-        t.hdr.setdefault('pools0', t.pools)
-        t.hdr.setdefault('excluded', {})[host] = reason[:200]
+        if not t.status.has('pools0'):
+            t.status.set_field('pools0', t.pools)
+        if t.status.excluded is None:
+            t.status.excluded = {}
+        t.status.excluded[host] = reason[:200]
         t.pools = left
         self.db.put_task(t)
         self.log('exclude_host', task=t.id, host=host, pool=bad, reason=reason[:200], left=left)
         if not any(self.pool_viable(t, p) for p in left):
-            self.log('no_viable_pool', task=t.id, excluded=t.hdr['excluded'])
-            self.finish_task(t, 'failed', now)
+            self.log('no_viable_pool', task=t.id, excluded=t.status.excluded)
+            self.finish_task(t, 'failed', now, reason='no_viable_pool')
             return False
         self.dirty = True
         return True
@@ -181,23 +185,24 @@ class HubArrayMixin:
     def finish_successful_task(self, t, host, now, started_ts=None):
         self.done_host[t.id] = host
         if not t.items:
-            rc0_n = int((t.hdr or {}).get('rc0_attempts') or 0) + 1
-            t.hdr['rc0_attempts'] = rc0_n
+            rc0_n = int(t.status.rc0_attempts or 0) + 1
+            t.status.rc0_attempts = rc0_n
             if rc0_n >= 2:
-                t.hdr['repeat_rc0_stopped'] = dict(count=rc0_n, host=host, ts=round(now))
+                t.status.repeat_rc0_stopped = dict(count=rc0_n, host=host, ts=round(now))
                 self.log('REPEAT_RC0_GUARD', task=t.id, rc0_attempts=rc0_n, host=host, state=t.state)
-                msg = (f'【紧急·连续 rc=0 熔断 · {t.id}】同一任务已出现 {rc0_n} 次 rc=0 成功尝试，'
-                       f'已停止继续派发以防重复计费/覆盖产物（当前状态 {t.state}）；请核查产出核验与归档状态。')
+                msg = (f'[REPEAT_RC0_GUARD: {t.id}] task has already exited rc=0 {rc0_n} times; '
+                       f'stopped further dispatches to prevent duplicate runs/overwrites (state={t.state}); '
+                       f'check output verification and archival status.')
                 if hasattr(self, 'alert'):
                     self.alert(msg, host)
                 if hasattr(self, 'alert_line') and t.line and t.line != 'scheduler':
                     self.alert_line(t.line, msg, where=host, dedup=f'repeat-rc0:{t.id}')
         if t.hdr.get('_verify_outputs'):
-            t.state = 'verifying_outputs'
+            transition_task(t, 'verifying_outputs', now=now, reason='verify_outputs', allow_same=True)
             self.db.put_task(t)
             self.dirty = True
         else:
-            self.finish_task(t, 'done', now)
+            self.finish_task(t, 'done', now, reason='attempt_done')
         try:
             self.on_task_done(t, host, now, started_ts=started_ts)
         except Exception as exc:
@@ -206,8 +211,8 @@ class HubArrayMixin:
             else:
                 traceback.print_exc()
 
-    def finish_task(self, t, state, now):
-        t.state, t.finished_ts = state, now
+    def finish_task(self, t, state, now, reason=''):
+        transition_task(t, state, now=now, reason=reason or f'finish:{state}')
         for i, it in enumerate(self.items.get(t.id, [])):
             if state == 'cancelled' and it['state'] in ('todo', 'leased'):
                 it['state'] = 'cancelled'

@@ -1,4 +1,4 @@
-"""tools/perf_kit 全套单测（兼容纯 stdlib 环境与含 numpy/torch 的算力节点）。"""
+"""Full unit test suite for x_sched.perf_kit (runs on both stdlib-only and numpy/torch hosts)."""
 from __future__ import annotations
 
 import asyncio
@@ -10,8 +10,6 @@ import time
 import unittest
 
 WS = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-if WS not in sys.path:
-    sys.path.insert(0, WS)
 
 from x_sched.perf_kit import (  # noqa: E402
     BoundedSandboxPool,
@@ -116,10 +114,10 @@ class PackedDatasetTests(unittest.TestCase):
                 self.assertEqual(idx, i)
         r = PackedShardReader(d)
         self.assertEqual(len(r), 12)
-        self.assertGreater(len(r.shards), 1, "应按 shard_max_bytes 滚出多个分片")
+        self.assertGreater(len(r.shards), 1, "should roll multiple shards under shard_max_bytes")
         for i in range(12):
             rec = r.meta(f"rec-{i}")
-            self.assertEqual(rec["offset"] % 64, 0, "每条样本须 64 字节对齐")
+            self.assertEqual(rec["offset"] % 64, 0, "every record must be 64-byte aligned")
             self.assertEqual(r.get_bytes(i), bytes([i % 251]) * (37 + i * 5))
             self.assertEqual(rec["meta"]["fold"], i % 5)
         v = r.verify()
@@ -172,12 +170,12 @@ class CpuGpuPipelineTests(unittest.TestCase):
         self.assertEqual(st["items"], 10)
         self.assertEqual(st["workers"], 2)
         for r in res:
-            self.assertEqual(r["cuda_vis"], "", "CPU worker 必须强制隔离 CUDA_VISIBLE_DEVICES")
+            self.assertEqual(r["cuda_vis"], "", "CPU worker must isolate CUDA_VISIBLE_DEVICES")
             self.assertEqual(r["omp"], "1")
             self.assertEqual(r["mkl"], "1")
             self.assertEqual(r["openblas"], "1")
 
-        # workers=0 同步路径与 unordered 路径
+        # workers=0 synchronous path and unordered path
         res0, _ = run_cpu_gpu_pipeline(items[:4], _worker_check_env, _gpu_batch_add1, workers=0, batch_size=2)
         self.assertEqual([r["y"] for r in res0], [1, 3, 5, 7])
         res_u, _ = run_cpu_gpu_pipeline(items, _worker_check_env, _gpu_batch_add1, workers=2, batch_size=4, ordered=False)
@@ -187,7 +185,7 @@ class CpuGpuPipelineTests(unittest.TestCase):
         old = os.environ.get("XP_CPU")
         try:
             os.environ["XP_CPU"] = "16"
-            self.assertEqual(default_cpu_workers(), 15, "≥4 核时给主进程 GPU 留 1 核")
+            self.assertEqual(default_cpu_workers(), 15, "reserve 1 core for main GPU process when >=4 cores")
             self.assertEqual(default_cpu_workers(max_cap=8), 8)
             os.environ["XP_CPU"] = "2"
             self.assertEqual(default_cpu_workers(), 2)
@@ -219,12 +217,12 @@ class SharedVllmAndSandboxTests(unittest.TestCase):
         self.assertEqual(len(outs), 6)
         for o in outs:
             self.assertEqual(o["rc"], 0, o)
-            self.assertEqual(o["stdout"].strip(), "1", "CUDA_VISIBLE_DEVICES='' 与 OMP_NUM_THREADS='1'")
+            self.assertEqual(o["stdout"].strip(), "1", "CUDA_VISIBLE_DEVICES='' and OMP_NUM_THREADS='1'")
         st = pool.stats()
         self.assertEqual(st["runs"], 6)
-        self.assertLessEqual(st["max_active"], 2, f"活跃沙箱数超上限: {st}")
+        self.assertLessEqual(st["max_active"], 2, f"active sandboxes exceeded cap: {st}")
 
-        # 同步超时保护
+        # Synchronous timeout guard
         t_out = pool.run_sync([sys.executable, "-c", "import time; time.sleep(2)"], timeout_s=0.1)
         self.assertTrue(t_out["timed_out"])
         self.assertEqual(t_out["rc"], -9)
@@ -248,7 +246,7 @@ class TorchFastAndEquivTests(unittest.TestCase):
             self.skipTest("numpy not installed in this python")
         fs = 30.0
         t = np.arange(300, dtype=np.float32) / fs
-        # 1.5 Hz 目标信号 + 8 Hz 高频噪声
+        # 1.5 Hz target signal + 8 Hz high-frequency noise
         sig = np.sin(2 * np.pi * 1.5 * t) + 0.8 * np.sin(2 * np.pi * 8.0 * t)
         batch = np.stack([sig, sig * 2.0], axis=0)
         filt = batched_fft_bandpass(batch, fs, 0.7, 3.0)
@@ -456,7 +454,7 @@ class PairedStatsTests(unittest.TestCase):
                 subj.append(f"S{s:02d}")
         r1 = paired_bootstrap_ci(base, cand, clusters=subj, n_boot=2000, seed=42, higher_is_better=False)
         r2 = paired_bootstrap_ci(base, cand, clusters=subj, n_boot=2000, seed=42, higher_is_better=False)
-        self.assertEqual(r1, r2, "同 seed 必须完全可复现")
+        self.assertEqual(r1, r2, "same seed must be fully reproducible")
         self.assertEqual(r1["n"], 40)
         self.assertEqual(r1["n_clusters"], 10)
         self.assertTrue(r1["significant"])
@@ -527,7 +525,7 @@ class NvdecAndStackFoldsTests(unittest.TestCase):
                 break
         elapsed = time.monotonic() - t0
         self.assertEqual(got, [(0, 1, (4, 4, 3)), (1, 2, (4, 4, 3))])
-        self.assertLess(elapsed, 2.0, "提前 break 必须立即终止子进程，不得死锁等待 5s sleep")
+        self.assertLess(elapsed, 2.0, "early break must terminate child immediately without waiting for 5s sleep")
 
     def test_stack_folds_vmap_numerical_equivalence(self):
         with self.assertRaises(ValueError):
@@ -628,7 +626,7 @@ class NvdecAndStackFoldsTests(unittest.TestCase):
         )
         self.assertEqual(tuple(ys_fast.shape), (k_folds, b_arms, total_t, 2))
 
-        # 对照逐折、逐策略、逐帧串行基准验证数值完全一致
+        # Compare against per-fold, per-policy, per-frame serial reference for exact numeric parity
         with torch.no_grad():
             for ki, m in enumerate(folds):
                 m.eval()
@@ -670,7 +668,7 @@ class NvdecAndStackFoldsTests(unittest.TestCase):
         )
         self.assertEqual(res1["computed"], 3)
         self.assertEqual(load_handoff_payload(os.path.join(td, "clip_20.json"))["val"], 40)
-        # 断点重跑自动跳过已生成分片
+        # Resume rerun skips already generated shards automatically
         res2 = run_cpu_codec_handoff([10, 20, 30], _top_level_codec_double, td, key_fn=lambda _i, v: f"clip_{v}", workers=0)
         self.assertEqual(res2["computed"], 0)
         self.assertEqual(res2["skipped"], 3)
@@ -714,7 +712,7 @@ class NvdecAndStackFoldsTests(unittest.TestCase):
         npz_dir = os.path.join(td, "raw_npz")
         summary_p = os.path.join(td, "summary.json")
 
-        # 构造不同长度分片验证 LPT 降序调度下仍严格保持原输入顺序
+        # Build variable-length shards to verify LPT descending scheduling preserves original input order
         items = [("clip_short", 16, 1.5), ("clip_long", 512, 3.5), ("clip_mid", 128, 2.5)]
 
         def _fake_gpu_fwd(batch):
@@ -751,12 +749,12 @@ class NvdecAndStackFoldsTests(unittest.TestCase):
         self.assertEqual([r["key"] for r in rows], ["clip_short", "clip_long", "clip_mid"])
         self.assertEqual([r["mean"] for r in rows], [1.5, 3.5, 2.5])
         for r in rows:
-            self.assertEqual(r["cuda_vis"], "", "Stage-2 纯 CPU worker 必须屏蔽 GPU")
-            self.assertEqual(r["omp"], "1", "Stage-2 纯 CPU worker 必须锁死 OMP_NUM_THREADS=1")
+            self.assertEqual(r["cuda_vis"], "", "Stage-2 CPU-only worker must mask GPU")
+            self.assertEqual(r["omp"], "1", "Stage-2 CPU-only worker must pin OMP_NUM_THREADS=1")
         summary_doc = json.loads(open(summary_p, encoding="utf-8").read())
         self.assertEqual(summary_doc["keys"], ["clip_short", "clip_long", "clip_mid"])
 
-        # 校验 build_two_stage_eval_plan 生成的 DAG 脚本直接通过 perf_gate 规则检查
+        # Verify DAG scripts from build_two_stage_eval_plan pass perf_gate checks directly
         plan2 = build_two_stage_eval_plan(
             "vision-fpv2p2-ds-sealed",
             line="vision",
@@ -778,10 +776,8 @@ class NvdecAndStackFoldsTests(unittest.TestCase):
         self.assertIn("# after=vision-fpv2p2-ds-sealed-s1-gpu", plan2[1]["script"])
         self.assertIn("OMP_NUM_THREADS=1", plan2[1]["script"])
 
-        sys.path.insert(0, os.path.join(WS, "tools", "scripts"))
-        sys.path.insert(0, os.path.join(WS, "x_sched", "kernel"))
-        import perf_gate  # type: ignore
-        import schema  # type: ignore
+        from x_sched.gates import perf_gate
+        from x_sched.kernel import schema
 
         gate_res = perf_gate.check(plan2, schema.header, WS)
         self.assertEqual(gate_res["problems"], [], gate_res)
@@ -813,7 +809,7 @@ class NvdecAndStackFoldsTests(unittest.TestCase):
         )
         el = time.perf_counter() - t0
         self.assertEqual(len(reps), 4)
-        self.assertLess(el, 1.0, f"向量化聚类偏 Spearman 耗时异常: {el:.3f}s")
+        self.assertLess(el, 1.0, f"vectorized clustered partial Spearman took too long: {el:.3f}s")
         # arm1 vs ref0 controlling cov must be strongly positive and beat baseline arm0 significantly
         r_a0 = next(r for r in reps if r["arm_idx"] == 0 and r["ref_idx"] == 0)
         r_a1 = next(r for r in reps if r["arm_idx"] == 1 and r["ref_idx"] == 0)
@@ -860,12 +856,12 @@ class NvdecAndStackFoldsTests(unittest.TestCase):
         )
         self.assertEqual(eta["mode"], "draining")
         self.assertEqual(eta["draining_inflight"], 2)
-        self.assertGreaterEqual(eta["eta_s"], 380.0, "排空阶段 ETA 必须受在途 P95 长尾下界约束，不能报 0s")
+        self.assertGreaterEqual(eta["eta_s"], 380.0, "drain-phase ETA must be bounded below by in-flight P95 tail, not 0s")
 
         td = tempfile.mkdtemp()
         ledger = LockedBudgetLedger(os.path.join(td, "ledger.json"), cap_usd=2.50)
         out_jsonl = os.path.join(td, "preds.jsonl")
-        # 4 名受试者，每名 3 条目，每条预估 $0.30（每名受试者预留 $0.90）：$2.50 上限下最多完整跑完 2 名受试者（$1.80），第 3 名整名不启动、绝无半截污染
+        # 4 subjects x 3 items at $0.30 each ($0.90/subject): $2.50 cap completes at most 2 subjects ($1.80) with zero partial contamination
         subjects = [(f"S{i}", ["q0", "q1", "q2"]) for i in range(4)]
 
         def _fake_api(sid: str, idx: int, prompt: str):
@@ -887,7 +883,7 @@ class NvdecAndStackFoldsTests(unittest.TestCase):
         self.assertLessEqual(rep["ledger"]["settled_usd"], 2.50)
 
         rows = [json.loads(ln) for ln in open(out_jsonl, encoding="utf-8") if ln.strip()]
-        self.assertEqual(len(rows), 6, "只有完整跑完全部 3 条目的 2 名受试者落盘，0 半截污染")
+        self.assertEqual(len(rows), 6, "only the 2 complete 3-item subjects should persist, with 0 partial rows")
         by_subj: dict[str, list[int]] = {}
         for r in rows:
             by_subj.setdefault(r["subject_id"], []).append(r["item_index"])
@@ -898,7 +894,7 @@ class NvdecAndStackFoldsTests(unittest.TestCase):
         from x_sched.perf_kit.shared_vllm import bwrap_mounts, bwrap_ro_bind_args
 
         td = tempfile.mkdtemp()
-        # Simulate WHU NAS .envpack two-hop symlink chain:
+        # Simulate shared NAS .envpack two-hop symlink chain:
         # venv/bin/python -> ../../nas/.envpack/python/cpython-3.10-shim/bin/python3.10 -> ../../cpython-3.10.12-real/bin/python3.10
         real_dir = os.path.join(td, "nas", ".envpack", "python", "cpython-3.10.12-real", "bin")
         shim_dir = os.path.join(td, "nas", ".envpack", "python", "cpython-3.10-shim", "bin")
@@ -944,7 +940,7 @@ class NvdecAndStackFoldsTests(unittest.TestCase):
         stub_src = os.path.join(src_tb, "mne", "__init__.pyi")
         with open(stub_src, "w", encoding="utf-8") as fh:
             fh.write("def read_raw() -> None: ...\n")
-        # Backdate stub mtime to 30 days ago to simulate old Nov 20 file inside archive (SF-20261202-0551-9a07)
+        # Backdate stub mtime to 30 days ago to simulate old Nov 20 file inside archive
         old_ts = time.time() - 30 * 86400
         os.utime(stub_src, (old_ts, old_ts))
 
