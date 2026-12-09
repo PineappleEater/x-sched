@@ -5,7 +5,7 @@ All notable changes to `x-sched` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [3.0.0] - Unreleased
+## [3.0.0] - 2026-12-09
 
 ### Added
 
@@ -30,7 +30,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Standardized Python source code, docstrings, logs, error messages, test names, and fixtures to English with neutral example identifiers (`gpu-node-a`, `line-a`), keeping all Chinese strings isolated to `README.zh.md` and panel i18n resources (`x_sched/panel/i18n.json`, `i18n-runtime.js`).
 - Renamed ticket-numbered test modules to behavior-oriented names (including `test_checkpoint_contract_and_why.py`, `test_high_sm_spread.py`, `test_pool_normalization.py`, `test_output_verification_and_transfer.py`, `test_outputs_home_sync_and_accounting.py`, `test_quota_release_drain_and_transfer.py`, `test_relay_oom_breaker_and_staging.py`, and `test_remote_timeout_and_zombie_scan.py`).
 - Made `perf_gate` active immediately when enabled without hardcoded rollout timestamps.
-- Switched `pyproject.toml` to dynamic version sourcing from `x_sched.__version__` (`3.0.0.dev0`).
+- Switched `pyproject.toml` to dynamic version sourcing from `x_sched.__version__` (`3.0.0`).
+
+### Fixed
+
+- Hardened container/co-located GPU busy sampling (`unknown_foreign_pid` / `unknown_colocated` instead of stale `0.0`), shared-card external VRAM attribution (`ext_known` + `torch_mem` preference + `vram_unattributed` filtering), `measured_estimates_exempt` header propagation, coarse cross-size VRAM guard, and per-pool remote upload size caps (`direct_upload_max_bytes`).
 
 ### Removed
 

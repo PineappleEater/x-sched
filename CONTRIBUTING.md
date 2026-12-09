@@ -94,7 +94,7 @@ themes, and English/Chinese toggling in the live demo (`x-sched demo`).
 ## Submitting a Pull Request
 
 - Keep pull requests focused and small enough to review clearly.
-- Add a concise bullet under `## [3.0.0] - Unreleased` in `CHANGELOG.md` for user-visible
+- Add a concise bullet under `## [Unreleased]` in `CHANGELOG.md` for user-visible
   changes.
 - Fill out the pull request checklist and confirm CI passes for both the stdlib-only matrix
   and the optional-dependencies job.

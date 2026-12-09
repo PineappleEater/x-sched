@@ -6,8 +6,8 @@ Security fixes are maintained on the current development line and the latest min
 
 | Version | Supported |
 | ------- | --------- |
-| `3.0.x` / `v3` | Yes |
-| `2.x` | Critical security fixes until `3.0.0` is released |
+| `3.0.x` | Yes |
+| `2.x` | End of life (upgrade to `3.0.x`) |
 | `< 2.0` | No |
 
 ## Reporting a Vulnerability

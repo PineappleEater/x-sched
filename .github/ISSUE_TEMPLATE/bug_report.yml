@@ -34,7 +34,7 @@ body:
     attributes:
       label: x-sched and Python versions
       description: Output of `x-sched --version` and `python3 --version`
-      placeholder: "x-sched 3.0.0.dev0, Python 3.11.9"
+      placeholder: "x-sched 3.0.0, Python 3.11.9"
     validations:
       required: true
 
