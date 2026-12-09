@@ -75,7 +75,8 @@ class McpAndAgentNativeTests(unittest.TestCase):
             hcfg = json.loads((sdir / "hub.json").read_text(encoding="utf-8"))
             hcfg["round_s"] = 0.05
             h = hub_mod.Hub(hcfg)
-            threading.Thread(target=h.loop, daemon=True).start()
+            loop_th = threading.Thread(target=h.loop, daemon=True)
+            loop_th.start()
             srv = ThreadingHTTPServer(("127.0.0.1", port), hub_mod.make_handler(h))
             threading.Thread(target=srv.serve_forever, daemon=True).start()
             try:
@@ -102,14 +103,8 @@ class McpAndAgentNativeTests(unittest.TestCase):
                     jname = rj["name"]
                     self.assertTrue(jname.startswith("train-"))
 
-                    # 3) list_jobs (allow one hub round for snapshot refresh)
-                    import time as _time
-                    lj, is_err = {}, False
-                    for _ in range(20):
-                        lj, is_err = call_tool("list_jobs")
-                        if any(j["name"] == jname for j in lj.get("jobs") or ()):
-                            break
-                        _time.sleep(0.05)
+                    # 3) list_jobs (immediate read-after-write consistency without sleep/retry)
+                    lj, is_err = call_tool("list_jobs")
                     self.assertFalse(is_err, lj)
                     self.assertTrue(any(j["name"] == jname for j in lj["jobs"]), lj)
 
@@ -151,6 +146,8 @@ class McpAndAgentNativeTests(unittest.TestCase):
             finally:
                 srv.shutdown()
                 srv.server_close()
+                h.stop()
+                loop_th.join(timeout=2.0)
 
     def test_install_agent_merges_claude_cursor_codex_safely_and_idempotently(self):
         with tempfile.TemporaryDirectory() as td:

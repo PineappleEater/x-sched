@@ -219,6 +219,7 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
         self.samples_ts, self.samples_pruned = time.time(), 0.0
         self.load_samples(time.time())    # Reload persisted throughput, calibration, and slot-util samples
         self.q, self.dirty, self.seq = queue.Queue(), True, int(time.time() * 1000)
+        self._stop = threading.Event()
         self.last_loop_ts = time.time()
         self.dispatch_hold = {}           # task -> {host, pool, slot, missing, detail, ts}: apply() hold reasons for why()
         self.portable_init(p)
@@ -270,17 +271,26 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
             raise box['err']
         return box['ok']
 
+    def stop(self):
+        self._stop.set()
+        self.q.put(None)
+
     def loop(self):
-        while True:
+        while not self._stop.is_set():
             try:
-                ops = [self.q.get(timeout=max(0.05, self.cfg.get('round_s', 2.0) - (time.time() - self.last_round)))]
+                first = self.q.get(timeout=max(0.05, self.cfg.get('round_s', 2.0) - (time.time() - self.last_round)))
+                ops = [] if first is None else [first]
             except queue.Empty:
                 ops = []
             while True:
                 try:
-                    ops.append(self.q.get_nowait())
+                    item = self.q.get_nowait()
+                    if item is not None:
+                        ops.append(item)
                 except queue.Empty:
                     break
+            if self._stop.is_set() and not ops:
+                break
             for fn, args, box, ev in ops:
                 try:
                     box['ok'] = fn(*args)
@@ -547,6 +557,8 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
             if tw:
                 warnings[t.id] = ' | '.join(tw)
         self.dirty = True
+        if ok:
+            self.publish(now, 0.0, 0)
         res = dict(accepted=[t.id for t in ok], rejected=rejected)
         if warnings:
             res['warnings'] = warnings
@@ -884,6 +896,7 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
                 self.push(a.host, dict(cmd='kill', attempt=a.id, reason='cancelled'))
                 self.db.put_attempt(a)
         self._maybe_clear_orphan_hold_on_cancel(t.family)
+        self.publish(now, 0.0, 0)
         return dict(task=name, state='cancelled')
 
     def op_retry(self, name, now):
@@ -914,6 +927,7 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
                 self.db.put_item(name, i, it)
         self.db.put_task(t)
         self.dirty = True
+        self.publish(now, 0.0, 0)
         return dict(task=name, state='pending')
 
     def op_family(self, family, action, reason=None, kind=None):
@@ -1566,6 +1580,9 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
                 self.db.put_attempt(a)
 
     def save_hv(self):
+        parent = os.path.dirname(self.hv_path) or '.'
+        if not os.path.isdir(parent):
+            return
         tmp = self.hv_path + '.tmp'
         with open(tmp, 'w') as f:
             json.dump(self.hv.state, f, ensure_ascii=False, indent=1)

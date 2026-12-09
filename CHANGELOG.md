@@ -5,6 +5,13 @@ All notable changes to `x-sched` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.2.1] - 2026-12-09
+
+### Fixed
+
+- **Immediate read-after-write snapshot consistency in Hub (`x_sched/kernel/hub.py`)**: `op_submit`, `op_cancel`, and `op_retry` now publish `self.view` synchronously before returning, eliminating the up-to-2s stale snapshot window when running `x-sched run && x-sched ps` or calling MCP `run_job` immediately followed by `list_jobs`.
+- **Clean Hub loop shutdown (`Hub.stop()`) and safe `save_hv()` teardown**: prevents background loop threads from racing with temporary directory cleanup during tests and short-lived runs.
+
 ## [3.2.0] - 2026-12-09
 
 ### Added

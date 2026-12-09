@@ -141,6 +141,8 @@ class CliUxTests(unittest.TestCase):
             finally:
                 srv.shutdown()
                 srv.server_close()
+                h.stop()
+                loop_th.join(timeout=2.0)
 
     def test_node_add_probes_hardware_and_node_rm_cleans_cluster_json(self):
         with tempfile.TemporaryDirectory() as td:
