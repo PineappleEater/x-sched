@@ -137,15 +137,20 @@ x-sched init ~/.xkernel/cluster.json --host workstation --nodes gpu01,gpu02 --po
 
 See [docs/configuration.md](docs/configuration.md) for per-gate overrides (`perf_gate_mode`, `pin_gate_mode`, and custom `gates`).
 
-### Option B: AI Coding Agent Deployment Skill
+### Option B: Agent-Native Mode (Claude Code / Codex / Cursor)
+
+Let your coding agent handle node discovery, job launches, log inspection, retries, and GPU lending via built-in **Skill + stdlib MCP server (`x-sched mcp`)**:
 
 ```bash
 pip install -e .
-# Installs bundled x-sched and x-sched-deploy skills into ~/.agents/skills (plus --claude / --codex)
-x-sched install-skill --claude --codex
+# Installs bundled skills AND registers the `x-sched` MCP server automatically:
+x-sched install-agent --claude --codex --cursor
 ```
 
-Then prompt your agent to inspect your SSH hosts, generate `~/.xkernel/cluster.json`, and run `x-sched up`.
+Then just ask your agent in plain English:
+> *"Add my SSH GPU servers to x-sched, launch a 5-seed training sweep across idle GPUs without disturbing colleagues, and summarize the metrics when finished."*
+
+No dedicated orchestrator box is required — `x-sched up` runs right on your laptop (remote jobs survive laptop sleep) or on any always-on lab Linux server.
 
 ---
 

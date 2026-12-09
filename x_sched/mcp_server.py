@@ -1,0 +1,611 @@
+"""Zero-dependency stdlib Model Context Protocol (MCP) server for x-sched.
+
+Exposes structured GPU/CPU cluster management tools over stdio JSON-RPC 2.0 so
+AI coding agents (Claude Code, Codex, Cursor, Windsurf, Antigravity) can safely
+discover nodes, launch training/eval jobs, inspect logs, diagnose pending runs,
+and lend/reclaim shared GPUs without fragile bash-string scraping.
+
+Launch via:
+  x-sched mcp
+  python3 -m x_sched mcp
+"""
+from __future__ import annotations
+
+import json
+import os
+import shlex
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any, BinaryIO
+
+from . import __version__
+from .cli import _auto_job_name, _parse_gib
+from .kernel import cluster as cluster_mod
+from .kernel import schema as schema_mod
+from .kernel import xctl as xctl_mod
+
+PROTOCOL_VERSION = "2024-11-05"
+
+SERVER_INSTRUCTIONS = (
+    "Use x-sched MCP tools to run and monitor GPU/CPU workloads instead of raw `ssh <node> python ...`. "
+    "Never kill external colleagues' processes on shared servers; use set_gpu_access(state='lent') to yield "
+    "a shared GPU cleanly without terminating active jobs."
+)
+
+TOOLS: list[dict[str, Any]] = [
+    {
+        "name": "cluster_status",
+        "description": "Show live cluster nodes, GPUs (free/booked VRAM, state), and queue summary.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "run_job",
+        "description": "Submit a shell command or .sh script to the x-sched GPU/CPU cluster. Auto-generates a readable job name if omitted.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "cmd": {"type": "string", "description": "Shell command to run (mutually exclusive with script_path)."},
+                "script_path": {"type": "string", "description": "Path to a local .sh script to submit (honors # key=value headers)."},
+                "name": {"type": "string", "description": "Optional job name (auto-generated if omitted)."},
+                "gpu_gib": {"type": "number", "description": "VRAM per GPU in GiB (0 for CPU-only; default 4.0 for GPU jobs)."},
+                "gpus": {"type": "integer", "description": "Number of GPUs on a single host for gang scheduling (default 1)."},
+                "cpu_only": {"type": "boolean", "description": "Run as a pure CPU job (gpu_gib=0)."},
+                "cpu": {"type": "integer", "description": "CPU cores requested (default 4 for GPU, 2 for CPU-only)."},
+                "ram_gib": {"type": "number", "description": "Optional host RAM request in GiB."},
+                "node": {"type": "string", "description": "Optional target node name."},
+                "pool": {"type": "string", "description": "Optional target pool (e.g. pool:gpu01)."},
+                "after": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional list of parent job names that must finish first.",
+                },
+                "line": {"type": "string", "description": "Project line / fair-share group (default 'default')."},
+                "priority": {"type": "integer", "description": "Priority (lower runs first; default 5)."},
+                "exclusive": {"type": "boolean", "description": "Request exclusive whole-GPU access."},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "list_jobs",
+        "description": "List running, pending, and recent jobs in the cluster queue with slot and receipt summaries.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "state": {
+                    "type": "string",
+                    "description": "Optional state filter (running, pending, done, failed, cancelled).",
+                },
+                "line": {"type": "string", "description": "Optional project line filter."},
+                "include_all": {"type": "boolean", "description": "Include all finished jobs (default false)."},
+                "limit": {"type": "integer", "description": "Maximum jobs returned (default 30, max 200)."},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "job_logs",
+        "description": "Read trailing stdout/stderr log lines for a job (supports both local and remote SSH nodes).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string", "description": "Job name."},
+                "lines": {"type": "integer", "description": "Number of trailing lines to return (default 80, max 500)."},
+            },
+            "required": ["name"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "why_job",
+        "description": "Explain why a job is pending, which filter blocked each node/slot, or inspect its latest attempt and receipt.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string", "description": "Job name."},
+            },
+            "required": ["name"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "cancel_job",
+        "description": "Cancel one or more pending or running jobs.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "names": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Job name(s) to cancel.",
+                },
+                "why": {"type": "string", "description": "Optional cancellation reason."},
+            },
+            "required": ["names"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "add_node",
+        "description": "Probe a remote SSH host's GPUs/CPU/RAM/workspace and add it to the x-sched cluster (never reads SSH private keys).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "ssh_host": {"type": "string", "description": "SSH host alias or user@host (e.g. gpu01)."},
+                "name": {"type": "string", "description": "Optional logical node name (defaults to ssh_host)."},
+                "work": {"type": "string", "description": "Optional workspace path on the remote node."},
+                "slot_mode": {
+                    "type": "string",
+                    "enum": ["shared", "owned", "reserve"],
+                    "description": "GPU sharing mode (default 'shared' to coexist safely with colleagues).",
+                },
+                "probe": {"type": "boolean", "description": "Probe hardware over SSH (default true)."},
+                "deploy": {"type": "boolean", "description": "Deploy tunnel & remote agent immediately (default true)."},
+                "dry_run": {"type": "boolean", "description": "Preview probed hardware and config without writing files."},
+            },
+            "required": ["ssh_host"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "set_gpu_access",
+        "description": "Toggle a GPU slot between 'on' (usable), 'lent' (yielded to a colleague), and 'off' without killing active jobs.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "host": {"type": "string", "description": "Node host name (e.g. gpu01)."},
+                "gpu_index": {"type": "string", "description": "GPU index (e.g. '0', '1')."},
+                "state": {
+                    "type": "string",
+                    "enum": ["on", "lent", "off"],
+                    "description": "Target access state: on, lent, or off.",
+                },
+                "note": {"type": "string", "description": "Optional note (e.g. 'colleague deadline')."},
+            },
+            "required": ["host", "gpu_index", "state"],
+            "additionalProperties": False,
+        },
+    },
+]
+
+
+def _hub_client_or_hint():
+    hub_url, who, key_file = xctl_mod.resolve_client_config()
+    if not os.path.isfile(key_file):
+        raise RuntimeError(
+            f"x-sched is not initialized yet (missing {key_file}). "
+            "Run `x-sched up` first to auto-initialize and start the cluster."
+        )
+    return xctl_mod.client(), hub_url
+
+
+def _tool_cluster_status(_args: dict[str, Any]) -> dict[str, Any]:
+    try:
+        cli, hub_url = _hub_client_or_hint()
+        snap = cli.call("GET", "/v1/snapshot")
+    except Exception as exc:  # noqa: BLE001
+        return {
+            "running": False,
+            "error": str(exc),
+            "hint": "Start the local cluster with `x-sched up` (auto-initializes ~/.xkernel on first run).",
+        }
+
+    run_atts = [a for a in (snap.get("attempts") or {}).values() if a.get("state") in ("starting", "running")]
+    nodes_out: dict[str, Any] = {}
+    for host, hv in sorted((snap.get("hosts") or {}).items()):
+        slots_out = []
+        for sid, s in sorted((snap.get("slots") or {}).items()):
+            if s.get("host") != host:
+                continue
+            on = [a for a in run_atts if a.get("slot") == sid]
+            booked_vram = round(sum(float((a.get("booked") or {}).get("vram") or 0.0) for a in on), 2)
+            slots_out.append({
+                "slot": sid,
+                "index": s.get("index"),
+                "tier": s.get("tier"),
+                "vram_gib": s.get("vram"),
+                "booked_vram_gib": booked_vram,
+                "state": s.get("state"),
+                "running_jobs": [a.get("task") for a in on],
+            })
+        nodes_out[host] = {
+            "pool": hv.get("pool"),
+            "stale": bool(hv.get("stale")),
+            "paused": bool(hv.get("paused")),
+            "ram_gib": hv.get("ram"),
+            "slots": slots_out,
+        }
+
+    counts: dict[str, int] = {}
+    for t in (snap.get("tasks") or {}).values():
+        st = str(t.get("state") or "unknown")
+        counts[st] = counts.get(st, 0) + 1
+
+    return {
+        "running": True,
+        "hub_url": hub_url,
+        "solve_ms": snap.get("solve_ms"),
+        "nodes": nodes_out,
+        "tasks_by_state": counts,
+    }
+
+
+def _tool_run_job(args: dict[str, Any]) -> dict[str, Any]:
+    cmd = str(args.get("cmd") or "").strip()
+    script_path = str(args.get("script_path") or "").strip()
+    if bool(cmd) == bool(script_path):
+        raise ValueError("Provide exactly one of `cmd` or `script_path`.")
+
+    if script_path:
+        p = Path(script_path).expanduser()
+        if not p.is_file():
+            raise ValueError(f"Script file not found: {script_path}")
+        script_text = p.read_text(encoding="utf-8")
+        parsed_hdr = schema_mod.header(script_text)
+        tokens = [str(p)]
+    else:
+        script_text = f"#!/usr/bin/env bash\nset -euo pipefail\n{cmd}\n"
+        parsed_hdr = schema_mod.header(script_text)
+        try:
+            tokens = shlex.split(cmd)
+        except ValueError:
+            tokens = cmd.split()
+
+    job_name = str(args.get("name") or "").strip() or _auto_job_name(tokens)
+    cpu_only = bool(args.get("cpu_only"))
+    if cpu_only:
+        gpu_gib = 0.0
+        gpus = 0
+    elif args.get("gpu_gib") is not None:
+        gpu_gib = _parse_gib(args["gpu_gib"])
+        gpus = int(args["gpus"]) if args.get("gpus") is not None else (1 if gpu_gib > 0 else 0)
+    elif script_path and parsed_hdr.get("gpu_gib"):
+        gpu_gib = float(parsed_hdr["gpu_gib"])
+        gpus = int(args["gpus"]) if args.get("gpus") is not None else int(parsed_hdr.get("gpus") or 1)
+    else:
+        gpu_gib = 4.0
+        gpus = int(args["gpus"]) if args.get("gpus") is not None else 1
+
+    cpu = int(args["cpu"]) if args.get("cpu") is not None else (4 if gpu_gib > 0 else 2)
+    hdr: dict[str, Any] = {
+        "line": str(args.get("line") or "default"),
+        "priority": int(args.get("priority") if args.get("priority") is not None else 5),
+        "gpu_gib": gpu_gib,
+        "cpu": cpu,
+    }
+    if gpus > 1:
+        hdr["gpus"] = gpus
+    if args.get("ram_gib") is not None:
+        hdr["host_mem_gib"] = float(args["ram_gib"])
+    if args.get("exclusive"):
+        hdr["exclusive_gpu"] = "1"
+    if args.get("after"):
+        hdr["after"] = [str(x).strip() for x in args["after"] if str(x).strip()]
+    if args.get("pool"):
+        hdr["pools"] = [str(args["pool"]).strip()]
+    elif args.get("node"):
+        hdr["machines"] = [str(args["node"]).strip()]
+
+    cli, _ = _hub_client_or_hint()
+    res = cli.call("POST", "/v1/submit", {"tasks": [{"name": job_name, "script": script_text, "header": hdr}], "actor": "mcp"})
+    rejected = res.get("rejected") or {}
+    if job_name in rejected:
+        return {"ok": False, "name": job_name, "rejected": rejected[job_name]}
+    return {
+        "ok": True,
+        "name": job_name,
+        "gpu_gib": gpu_gib,
+        "gpus": gpus,
+        "cpu": cpu,
+        "accepted": res.get("accepted") or [job_name],
+    }
+
+
+def _tool_list_jobs(args: dict[str, Any]) -> dict[str, Any]:
+    cli, _ = _hub_client_or_hint()
+    snap = cli.call("GET", "/v1/snapshot")
+    state_f = str(args.get("state") or "").strip()
+    line_f = str(args.get("line") or "").strip()
+    include_all = bool(args.get("include_all"))
+    limit = min(200, max(1, int(args.get("limit") or 30)))
+
+    latest_att: dict[str, dict] = {}
+    for a in (snap.get("attempts") or {}).values():
+        tn = a.get("task")
+        if not tn:
+            continue
+        prev = latest_att.get(tn)
+        if prev is None or (a.get("started_ts") or 0) >= (prev.get("started_ts") or 0):
+            latest_att[tn] = a
+
+    rows = []
+    for name, t in (snap.get("tasks") or {}).items():
+        if state_f and t.get("state") != state_f:
+            continue
+        if line_f and t.get("line") != line_f:
+            continue
+        rows.append((name, t, latest_att.get(name) or {}))
+
+    order = {"running": 0, "starting": 1, "pending": 2, "failed": 3, "done": 4, "cancelled": 5}
+    rows.sort(key=lambda r: (order.get(str(r[1].get("state") or ""), 9), -(r[1].get("submit_ts") or 0)))
+
+    if not include_all and not state_f:
+        active = [r for r in rows if r[1].get("state") in ("running", "starting", "pending")]
+        finished = [r for r in rows if r[1].get("state") not in ("running", "starting", "pending")][:10]
+        rows = active + finished
+
+    total = len(rows)
+    rows = rows[:limit]
+    jobs = []
+    for n, t, a in rows:
+        rcpt = a.get("receipt") or {}
+        jobs.append({
+            "name": n,
+            "state": t.get("state"),
+            "priority": t.get("priority"),
+            "line": t.get("line"),
+            "gpu_gib": t.get("gpu_gib"),
+            "host": a.get("host"),
+            "slot": a.get("slot"),
+            "rc": a.get("rc"),
+            "vram_peak_gib": rcpt.get("vram_peak_gib"),
+            "gpu_busy_ratio": rcpt.get("gpu_busy_ratio"),
+        })
+    return {"total": total, "shown": len(jobs), "jobs": jobs}
+
+
+def _tool_job_logs(args: dict[str, Any]) -> dict[str, Any]:
+    name = str(args.get("name") or "").strip()
+    if not name:
+        raise ValueError("`name` is required.")
+    lines_n = min(500, max(1, int(args.get("lines") or 80)))
+
+    cli, _ = _hub_client_or_hint()
+    doc = cli.call("GET", f"/v1/task/{name}")
+    if not doc.get("task"):
+        raise ValueError(f"Job not found: {name}")
+    atts = doc.get("attempts") or []
+    if not atts:
+        return {"name": name, "state": doc["task"].get("state"), "lines": [], "note": "Job has not started yet."}
+
+    host = str(atts[-1].get("host") or "")
+    state_dir = Path(os.environ.get("XK_STATE_DIR", "~/.xkernel")).expanduser()
+    agent_root = ""
+    ssh_alias = ""
+    acfg_p = state_dir / f"agent-{host}.json"
+    if acfg_p.is_file():
+        try:
+            agent_root = str((json.loads(acfg_p.read_text(encoding="utf-8")) or {}).get("root") or "")
+        except (OSError, ValueError):
+            pass
+    cpath = cluster_mod.find_cluster_config()
+    if cpath and cpath.is_file():
+        try:
+            cdoc = json.loads(cpath.read_text(encoding="utf-8")) or {}
+            nd = (cdoc.get("nodes") or {}).get(host) or {}
+            ssh_alias = str(nd.get("ssh") or "")
+            if not agent_root:
+                agent_root = str(nd.get("root") or "")
+        except (OSError, ValueError):
+            pass
+    if not agent_root:
+        agent_root = str(state_dir / "agents" / host)
+
+    if not ssh_alias:
+        log_path = Path(os.path.expanduser(agent_root)) / "logs" / f"{name}.log"
+        if not log_path.is_file():
+            return {"name": name, "host": host, "log_path": str(log_path), "lines": [], "note": "Log file not found yet."}
+        text = log_path.read_text(encoding="utf-8", errors="replace")
+        tail = text.splitlines()[-lines_n:]
+        return {"name": name, "host": host, "log_path": str(log_path), "lines": tail}
+
+    remote_log = f"{agent_root.rstrip('/')}/logs/{name}.log"
+    r = subprocess.run(
+        ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", ssh_alias,
+         f"tail -n {lines_n} {shlex.quote(remote_log)}"],
+        capture_output=True, text=True, timeout=15,
+    )
+    if r.returncode != 0:
+        return {"name": name, "host": host, "log_path": remote_log, "lines": [], "error": (r.stderr or f"ssh rc={r.returncode}").strip()}
+    return {"name": name, "host": host, "log_path": remote_log, "lines": r.stdout.splitlines()}
+
+
+def _tool_why_job(args: dict[str, Any]) -> dict[str, Any]:
+    name = str(args.get("name") or "").strip()
+    if not name:
+        raise ValueError("`name` is required.")
+    cli, _ = _hub_client_or_hint()
+    why_doc = cli.call("GET", f"/v1/why/{name}")
+    task_doc = cli.call("GET", f"/v1/task/{name}")
+    atts = task_doc.get("attempts") or []
+    latest = atts[-1] if atts else {}
+    return {
+        "name": name,
+        "state": (task_doc.get("task") or {}).get("state"),
+        "why": why_doc,
+        "latest_attempt": {
+            "id": latest.get("id"),
+            "host": latest.get("host"),
+            "slot": latest.get("slot"),
+            "state": latest.get("state"),
+            "rc": latest.get("rc"),
+            "reason": latest.get("reason"),
+            "receipt": latest.get("receipt"),
+        } if latest else None,
+    }
+
+
+def _tool_cancel_job(args: dict[str, Any]) -> dict[str, Any]:
+    names = [str(n).strip() for n in (args.get("names") or []) if str(n).strip()]
+    if not names:
+        raise ValueError("`names` must be a non-empty list of job names.")
+    why = str(args.get("why") or "")
+    cli, _ = _hub_client_or_hint()
+    out = []
+    for n in names:
+        res = cli.call("POST", "/v1/cancel", {"task": n, "why": why, "actor": "mcp"})
+        out.append({"name": n, "result": res})
+    return {"ok": True, "cancelled": out}
+
+
+def _tool_add_node(args: dict[str, Any]) -> dict[str, Any]:
+    ssh_host = str(args.get("ssh_host") or "").strip()
+    if not ssh_host:
+        raise ValueError("`ssh_host` is required.")
+    return cluster_mod.add_node_to_cluster(
+        ssh_host,
+        name=args.get("name"),
+        work=args.get("work"),
+        slot_mode=str(args.get("slot_mode") or "shared"),
+        probe=bool(args.get("probe", True)),
+        deploy=bool(args.get("deploy", True)),
+        dry_run=bool(args.get("dry_run", False)),
+    )
+
+
+def _tool_set_gpu_access(args: dict[str, Any]) -> dict[str, Any]:
+    host = str(args.get("host") or "").strip()
+    idx = str(args.get("gpu_index") if args.get("gpu_index") is not None else "").strip()
+    state = str(args.get("state") or "").strip().lower()
+    if not host or not idx or state not in ("on", "lent", "off"):
+        raise ValueError("Required: host, gpu_index, and state in {'on', 'lent', 'off'}.")
+    note = str(args.get("note") or "")
+    setting = {
+        "state": state,
+        "note": note,
+        "since": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        "by": "mcp",
+    }
+    cli, _ = _hub_client_or_hint()
+    res = cli.call("POST", "/v1/policy", {"gpu_access": {host: {idx: setting}}, "actor": "mcp"})
+    return {"ok": True, "host": host, "gpu_index": idx, "state": state, "result": res}
+
+
+_TOOL_DISPATCH = {
+    "cluster_status": _tool_cluster_status,
+    "run_job": _tool_run_job,
+    "list_jobs": _tool_list_jobs,
+    "job_logs": _tool_job_logs,
+    "why_job": _tool_why_job,
+    "cancel_job": _tool_cancel_job,
+    "add_node": _tool_add_node,
+    "set_gpu_access": _tool_set_gpu_access,
+}
+
+
+def handle_request(msg: dict[str, Any]) -> dict[str, Any] | None:
+    """Process one JSON-RPC 2.0 MCP message and return a response dict (or None for notifications)."""
+    method = msg.get("method")
+    req_id = msg.get("id")
+    params = msg.get("params") or {}
+
+    # JSON-RPC notifications have no id -> no reply
+    if req_id is None and method and str(method).startswith("notifications/"):
+        return None
+
+    def ok(result: Any) -> dict[str, Any]:
+        return {"jsonrpc": "2.0", "id": req_id, "result": result}
+
+    def err(code: int, message: str) -> dict[str, Any]:
+        return {"jsonrpc": "2.0", "id": req_id, "error": {"code": code, "message": message}}
+
+    if method == "initialize":
+        return ok({
+            "protocolVersion": PROTOCOL_VERSION,
+            "capabilities": {"tools": {}},
+            "serverInfo": {"name": "x-sched", "version": __version__},
+            "instructions": SERVER_INSTRUCTIONS,
+        })
+    if method == "ping":
+        return ok({})
+    if method == "tools/list":
+        return ok({"tools": TOOLS})
+    if method == "tools/call":
+        tname = params.get("name")
+        targs = params.get("arguments") or {}
+        fn = _TOOL_DISPATCH.get(str(tname))
+        if fn is None:
+            return err(-32602, f"Unknown tool: {tname!r}")
+        try:
+            res = fn(targs)
+            is_err = isinstance(res, dict) and res.get("ok") is False
+            return ok({
+                "content": [{"type": "text", "text": json.dumps(res, ensure_ascii=False, indent=2)}],
+                "isError": is_err,
+            })
+        except Exception as exc:  # noqa: BLE001
+            return ok({
+                "content": [{"type": "text", "text": json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False, indent=2)}],
+                "isError": True,
+            })
+    return err(-32601, f"Method not found: {method!r}")
+
+
+def _read_message(stream: BinaryIO) -> tuple[dict[str, Any] | None, bool]:
+    """Read one JSON-RPC message (supports both Content-Length framing and newline-delimited JSON).
+    Returns (parsed_dict_or_None_on_EOF, was_framed)."""
+    while True:
+        line = stream.readline()
+        if not line:
+            return None, False
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if stripped.startswith(b"{"):
+            return json.loads(stripped.decode("utf-8")), False
+        # Header-framed (Content-Length: N)
+        headers: dict[str, str] = {}
+        cur = line
+        while cur and cur.strip():
+            k, _, v = cur.decode("ascii", errors="ignore").partition(":")
+            headers[k.strip().lower()] = v.strip()
+            cur = stream.readline()
+        length = int(headers.get("content-length") or 0)
+        if length <= 0:
+            return None, True
+        body = stream.read(length)
+        if not body:
+            return None, True
+        return json.loads(body.decode("utf-8")), True
+
+
+def _write_message(stream: BinaryIO, payload: dict[str, Any], framed: bool) -> None:
+    raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    if framed:
+        stream.write(f"Content-Length: {len(raw)}\r\n\r\n".encode("ascii") + raw)
+    else:
+        stream.write(raw + b"\n")
+    stream.flush()
+
+
+def serve_stdio(in_stream: BinaryIO | None = None, out_stream: BinaryIO | None = None) -> int:
+    """Run the MCP stdio loop until EOF."""
+    inp = in_stream or sys.stdin.buffer
+    out = out_stream or sys.stdout.buffer
+    while True:
+        try:
+            msg, framed = _read_message(inp)
+        except (ValueError, UnicodeDecodeError) as exc:
+            _write_message(out, {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": f"Parse error: {exc}"}}, False)
+            continue
+        if msg is None:
+            return 0
+        resp = handle_request(msg)
+        if resp is not None:
+            _write_message(out, resp, framed)
+
+
+def main(argv: list[str] | None = None) -> int:
+    if argv and argv[0] in ("-h", "--help"):
+        sys.stderr.write(
+            "x-sched mcp — Start the stdlib MCP (Model Context Protocol) server over stdio.\n"
+            "Configure in Claude Code / Codex / Cursor via:  x-sched install-agent --claude --codex --cursor\n"
+        )
+        return 0
+    return serve_stdio()

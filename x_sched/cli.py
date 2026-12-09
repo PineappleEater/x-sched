@@ -58,6 +58,10 @@ Everyday commands:
   down            Stop Hub, Panel, Agents, and tunnels (keeps running jobs)
   demo            Try the live web dashboard with a synthetic 4-node lab
 
+Agent-native integration:
+  install-agent   One-command setup of Skill + MCP for Claude Code / Codex / Cursor
+  mcp             Run the stdlib MCP (Model Context Protocol) server over stdio
+
 Advanced / ops commands:
   init            Scaffold cluster.json with custom ports or policy profiles
   ctl             Full low-level control CLI (same as `xctl`)
@@ -67,7 +71,7 @@ Advanced / ops commands:
   audit           Run weekly compute efficiency audit
   stats           Build and query empirical runtime/VRAM statistics
   sim             Run offline trace-driven scheduling simulator
-  install-skill   Install bundled AI coding-agent skills
+  install-skill   Install bundled skills only (without MCP config)
   hub / agent / panel   Run individual daemons directly
 
 Run `x-sched <command> --help` for command-specific options.
@@ -76,6 +80,8 @@ Run `x-sched <command> --help` for command-specific options.
 _ALL_COMMANDS = (
     # Everyday L1
     "up", "deploy", "run", "ps", "logs", "cancel", "why", "node", "nodes", "status", "down", "demo",
+    # Agent-native
+    "mcp", "install-agent",
     # Advanced / Ops
     "init", "ctl", "render", "tunnel", "guard", "audit", "stats", "sim", "install-skill",
     "hub", "agent", "panel",
@@ -687,29 +693,12 @@ def _cmd_render(argv: list[str]) -> int:
     return 0
 
 
-def _cmd_install_skill(argv: list[str]) -> int:
-    ap = argparse.ArgumentParser(prog="x-sched install-skill", description="Install bundled x-sched & x-sched-deploy AI skills")
-    ap.add_argument("--target", default=None, help="Target skills directory (default: ~/.agents/skills)")
-    ap.add_argument("--claude", action="store_true", help="Also install into ~/.claude/skills")
-    ap.add_argument("--codex", action="store_true", help="Also install into ~/.codex/skills")
-    ap.add_argument("--json", action="store_true", help="Emit machine-readable JSON output")
-    args = ap.parse_args(argv)
-
+def _install_skills_into(targets: list[Path]) -> list[str]:
     pkg_skills = Path(__file__).resolve().parent / "agent" / "skills"
     repo_skills = Path(__file__).resolve().parent.parent / "skills"
     src_root = pkg_skills if pkg_skills.is_dir() else repo_skills
     if not src_root.is_dir():
         raise SystemExit("bundled skills directory not found")
-
-    targets: list[Path] = []
-    if args.target:
-        targets.append(Path(args.target).expanduser().resolve())
-    if args.claude:
-        targets.append(Path("~/.claude/skills").expanduser().resolve())
-    if args.codex:
-        targets.append(Path("~/.codex/skills").expanduser().resolve())
-    if not targets:
-        targets.append(Path("~/.agents/skills").expanduser().resolve())
 
     installed: list[str] = []
     for dest_root in targets:
@@ -723,7 +712,138 @@ def _cmd_install_skill(argv: list[str]) -> int:
             dst_md = dst_dir / "SKILL.md"
             shutil.copy2(src_md, dst_md)
             installed.append(str(dst_md))
+    return installed
 
+
+def _merge_json_mcp_config(cfg_path: Path, entry: dict, *, dry_run: bool = False) -> dict:
+    """Safely add or update mcpServers['x-sched'] in a JSON config file without touching other keys."""
+    existing: dict = {}
+    if cfg_path.is_file():
+        try:
+            parsed = json.loads(cfg_path.read_text(encoding="utf-8"))
+            if isinstance(parsed, dict):
+                existing = parsed
+        except (OSError, ValueError) as exc:
+            return {"path": str(cfg_path), "ok": False, "error": f"invalid JSON in {cfg_path}: {exc}"}
+    servers = dict(existing.get("mcpServers") or {})
+    action = "updated" if "x-sched" in servers else "added"
+    servers["x-sched"] = entry
+    existing["mcpServers"] = servers
+    if not dry_run:
+        cfg_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = cfg_path.with_suffix(cfg_path.suffix + ".tmp")
+        tmp.write_text(json.dumps(existing, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp, cfg_path)
+    return {"path": str(cfg_path), "ok": True, "action": action}
+
+
+def _merge_codex_toml_mcp(cfg_path: Path, python_exe: str, *, dry_run: bool = False) -> dict:
+    """Safely append [mcp_servers.x_sched] to ~/.codex/config.toml if not already configured."""
+    text = cfg_path.read_text(encoding="utf-8") if cfg_path.is_file() else ""
+    if re.search(r"^\s*\[mcp_servers\.x[_-]sched\]\s*$", text, re.M):
+        return {"path": str(cfg_path), "ok": True, "action": "already_configured"}
+    block = (
+        "\n[mcp_servers.x_sched]\n"
+        f"command = {json.dumps(python_exe)}\n"
+        'args = ["-m", "x_sched", "mcp"]\n'
+    )
+    if not dry_run:
+        cfg_path.parent.mkdir(parents=True, exist_ok=True)
+        sep = "" if (not text or text.endswith("\n")) else "\n"
+        tmp = cfg_path.with_suffix(cfg_path.suffix + ".tmp")
+        tmp.write_text(text + sep + block.lstrip("\n"), encoding="utf-8")
+        os.replace(tmp, cfg_path)
+    return {"path": str(cfg_path), "ok": True, "action": "added"}
+
+
+def _cmd_install_agent(argv: list[str]) -> int:
+    ap = argparse.ArgumentParser(
+        prog="x-sched install-agent",
+        description="Install bundled skills + configure x-sched MCP server for Claude Code, Codex, and Cursor",
+    )
+    ap.add_argument("--claude", action="store_true", help="Install skills (~/.claude/skills) + MCP (~/.claude.json)")
+    ap.add_argument("--codex", action="store_true", help="Install skills (~/.codex/skills) + MCP (~/.codex/config.toml)")
+    ap.add_argument("--cursor", action="store_true", help="Configure MCP (~/.cursor/mcp.json) + skills (~/.agents/skills)")
+    ap.add_argument("--target", default=None, help="Additional custom skills directory")
+    ap.add_argument("--no-mcp", action="store_true", help="Install skills only; skip writing MCP configuration")
+    ap.add_argument("--dry-run", action="store_true", help="Preview changes without modifying files")
+    ap.add_argument("--json", action="store_true", help="Emit machine-readable JSON output")
+    args = ap.parse_args(argv)
+
+    skill_targets: list[Path] = []
+    if args.target:
+        skill_targets.append(Path(args.target).expanduser().resolve())
+    if args.claude:
+        skill_targets.append(Path("~/.claude/skills").expanduser().resolve())
+    if args.codex:
+        skill_targets.append(Path("~/.codex/skills").expanduser().resolve())
+    if args.cursor or not skill_targets:
+        p_def = Path("~/.agents/skills").expanduser().resolve()
+        if p_def not in skill_targets:
+            skill_targets.append(p_def)
+
+    installed_skills = [] if args.dry_run else _install_skills_into(skill_targets)
+    mcp_entry = {"command": sys.executable, "args": ["-m", "x_sched", "mcp"]}
+    mcp_results: list[dict] = []
+    if not args.no_mcp:
+        if args.claude:
+            mcp_results.append(_merge_json_mcp_config(Path("~/.claude.json").expanduser(), mcp_entry, dry_run=args.dry_run))
+        if args.cursor:
+            mcp_results.append(_merge_json_mcp_config(Path("~/.cursor/mcp.json").expanduser(), mcp_entry, dry_run=args.dry_run))
+        if args.codex:
+            mcp_results.append(_merge_codex_toml_mcp(Path("~/.codex/config.toml").expanduser(), sys.executable, dry_run=args.dry_run))
+
+    ok = all(r.get("ok", True) for r in mcp_results)
+    payload = {
+        "ok": ok,
+        "dry_run": args.dry_run,
+        "skills": installed_skills,
+        "skill_targets": [str(p) for p in skill_targets],
+        "mcp_entry": mcp_entry,
+        "mcp_configs": mcp_results,
+    }
+    if args.json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        prefix = "[dry-run] " if args.dry_run else ""
+        print(f"{prefix}x-sched agent integration ready")
+        if installed_skills:
+            print(f"  Skills ({len(installed_skills)} files):")
+            for p in installed_skills:
+                print(f"    {p}")
+        elif args.dry_run:
+            print(f"  Skills targets: {', '.join(str(p) for p in skill_targets)}")
+        if mcp_results:
+            print("  MCP server (`x-sched mcp`):")
+            for r in mcp_results:
+                status = r.get("action") if r.get("ok") else f"ERROR: {r.get('error')}"
+                print(f"    {r['path']} ({status})")
+        elif not args.no_mcp:
+            print("  MCP snippet (or re-run with --claude / --codex / --cursor to configure automatically):")
+            print(json.dumps({"mcpServers": {"x-sched": mcp_entry}}, indent=2))
+        print('Next: tell your coding agent "add my SSH GPU servers to x-sched and run my training sweep".')
+    return 0 if ok else 1
+
+
+def _cmd_install_skill(argv: list[str]) -> int:
+    ap = argparse.ArgumentParser(prog="x-sched install-skill", description="Install bundled x-sched & x-sched-deploy AI skills")
+    ap.add_argument("--target", default=None, help="Target skills directory (default: ~/.agents/skills)")
+    ap.add_argument("--claude", action="store_true", help="Also install into ~/.claude/skills")
+    ap.add_argument("--codex", action="store_true", help="Also install into ~/.codex/skills")
+    ap.add_argument("--json", action="store_true", help="Emit machine-readable JSON output")
+    args = ap.parse_args(argv)
+
+    targets: list[Path] = []
+    if args.target:
+        targets.append(Path(args.target).expanduser().resolve())
+    if args.claude:
+        targets.append(Path("~/.claude/skills").expanduser().resolve())
+    if args.codex:
+        targets.append(Path("~/.codex/skills").expanduser().resolve())
+    if not targets:
+        targets.append(Path("~/.agents/skills").expanduser().resolve())
+
+    installed = _install_skills_into(targets)
     if args.json:
         print(json.dumps({"ok": True, "installed": installed}, ensure_ascii=False, indent=2))
     else:
@@ -774,6 +894,11 @@ def main(argv=None):
         return _cmd_tunnel(rest)
     if cmd == "render":
         return _cmd_render(rest)
+    if cmd == "mcp":
+        from . import mcp_server
+        return mcp_server.main(rest)
+    if cmd == "install-agent":
+        return _cmd_install_agent(rest)
     if cmd == "install-skill":
         return _cmd_install_skill(rest)
     if cmd == "panel":

@@ -137,15 +137,20 @@ x-sched init ~/.xkernel/cluster.json --host workstation --nodes gpu01,gpu02 --po
 
 单门控覆盖（`perf_gate_mode`、`pin_gate_mode`）及自定义门控插件配置详见 [docs/configuration.md](docs/configuration.md)。
 
-### 方式 B：配合 AI 编程助手部署
+### 方式 B：Agent 原生模式（Claude Code / Codex / Cursor 一键托管）
+
+内置 **Skill + 零依赖 MCP 服务器（`x-sched mcp`）**，让日常写代码的 AI 助手直接接管集群探测、提交作业、看日志、排查卡住原因与共享卡借还：
 
 ```bash
 pip install -e .
-# 将内置的 x-sched 与 x-sched-deploy Skill 安装到 ~/.agents/skills（可选 --claude / --codex）
-x-sched install-skill --claude --codex
+# 一条命令同时安装内置 Skill 并自动写入 MCP 服务器配置：
+x-sched install-agent --claude --codex --cursor
 ```
 
-随后可让助手自动探测 SSH 服务器、生成 `~/.xkernel/cluster.json` 并执行 `x-sched up`。
+装好后直接用自然语言指挥即可：
+> *“把我 `~/.ssh/config` 里有 GPU 的服务器接进 x-sched，在空闲卡上跑完这 5 个 seed（别抢同事的卡），跑完把指标汇总给我。”*
+
+无需专门准备一台编排机——直接在本机/笔记本跑 `x-sched up`（合盖休眠不会杀掉远端在跑作业），或在实验室任意一台常开 Linux 服务器上跑一次 `x-sched up` 即可。
 
 ---
 

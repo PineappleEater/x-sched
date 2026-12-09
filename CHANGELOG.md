@@ -5,6 +5,18 @@ All notable changes to `x-sched` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.2.0] - 2026-12-09
+
+### Added
+
+- **Zero-dependency stdlib MCP server (`x_sched/mcp_server.py`, `x-sched mcp`)**: speaks JSON-RPC 2.0 over stdio (both newline-delimited and `Content-Length` framed) and exposes 8 structured tools (`cluster_status`, `run_job`, `list_jobs`, `job_logs`, `why_job`, `cancel_job`, `add_node`, `set_gpu_access`) for Claude Code, Codex, Cursor, Windsurf, and Antigravity.
+- **One-command agent integration (`x-sched install-agent`)**: installs bundled skills and safely merges the `x-sched` MCP server entry into `~/.claude.json` (`--claude`), `~/.cursor/mcp.json` (`--cursor`), and `~/.codex/config.toml` (`--codex`), with `--dry-run` and `--json` support.
+
+### Changed
+
+- Upgraded bundled `x-sched` and `x-sched-deploy` skills to the zero-friction Agent-Native workflow (MCP-first with `x-sched up` / `node add` / `run` / `ps` / `logs` CLI fallback, no `source env.sh` boilerplate, and clear 2-tier laptop vs lab-Linux deployment options without requiring a dedicated orchestrator box).
+- Updated `README.md` and `README.zh.md` to highlight the Agent-Native setup alongside the 4-command CLI Quickstart.
+
 ## [3.1.0] - 2026-12-09
 
 ### Added
