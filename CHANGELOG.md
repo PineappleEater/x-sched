@@ -5,6 +5,20 @@ All notable changes to `x-sched` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.3.1] - 2026-12-10
+
+### Added
+
+- **Dense 24h multi-task / co-located live-demo history & hydrated short-window ring**: `x-sched demo --live` pre-seeds 24 hours of overlapping GPU + CPU runs (`--history-hours 24`) across 4 research lines (`nlp`, `vision`, `speech`, `bio`) and submits a 25-job catalog with `--after` DAG chains; `History._hydrate_ring()` preloads the last 2 hours from SQLite on panel startup so `Trends 30m` and KPI sparklines retain continuity across restarts.
+- **Emulated CPU/memory telemetry (`host_override.emulate_cpu` / `emulate_mem`)**: virtual/emulated lab nodes on macOS report realistic job-derived CPU and host RAM utilization instead of `0%`.
+
+### Fixed
+
+- **Dynamic VRAM progress bar colors for custom lines (`x_sched/panel/static/index.html`)**: generated `.r4-memory-bar .line-${id}` dynamically from cluster line config (and removed stale hardcoded line selectors), fixing transparent dark gaps in the `VRAM · Ours` KPI bar and per-GPU memory bars for user-defined research lines, with deterministic line ordering.
+- **Multi-GPU gang VRAM & Timeline attribution (`x_sched/panel/server.py`)**: `Adapter.job()`, `Adapter.machine()`, and `History.observe()` now attribute every GPU in a gang attempt's `slots` (e.g. `gpu-node-b/0,1`) to `Ours`, preventing secondary gang GPUs from leaking into `Others` or showing `Busy` on `Policy & Rules`, and recording all gang GPU lanes in the Timeline.
+- **Eliminated cold-start sparkline cliff**: `History._hydrate_ring()` defers the first live sample briefly after hydrating recent SQLite rows, and the live demo aligns seeded history with steady-state VRAM and removes idle-GPU 420 MiB phantom overhead.
+- **Test stability**: `HubShadowModeTests` now uses hex-encoded HMAC keys to prevent a 4.6% random whitespace-stripping flake.
+
 ## [3.3.0] - 2026-12-10
 
 ### Added
