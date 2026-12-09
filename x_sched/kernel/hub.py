@@ -3038,6 +3038,9 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
                            draining=a.draining, stopping=a.stopping, items_done=a.items_done, receipt=a.receipt, ckpt_ts=a.ckpt_ts,
                            finished_ts=a.finished_ts, rc=a.rc, reason=a.reason)
                 for a in self.attempts.values() if a.state in ALIVE or (a.finished_ts or 0) > now - 3600}
+        for a in self.attempts.values():                 # gang jobs (--gpus N) occupy every slot in a.slots, not just the first
+            if a.id in atts and a.slots and len(a.slots) > 1:
+                atts[a.id]['slots'] = list(a.slots)
         for aid, D in self.booked.items():               # Solver's effective resource accounting for live attempts
             if aid in atts:
                 atts[aid]['booked'] = dict(vram=round(D.vram, 2), ram=round(D.ram, 2), cpu=round(D.cpu, 2))

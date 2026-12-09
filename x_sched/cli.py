@@ -147,7 +147,13 @@ def _fmt_hw(hw: dict) -> str:
 def _fmt_age(ts: float | None) -> str:
     if not ts:
         return "-"
-    s = max(0.0, time.time() - float(ts))
+    return _fmt_dur(time.time() - float(ts))
+
+
+def _fmt_dur(s: float | None) -> str:
+    if s is None:
+        return "-"
+    s = max(0.0, float(s))
     if s >= 86400:
         return f"{s / 86400:.1f}d"
     if s >= 3600:
@@ -155,6 +161,31 @@ def _fmt_age(ts: float | None) -> str:
     if s >= 60:
         return f"{s / 60:.0f}m"
     return f"{s:.0f}s"
+
+
+def _color_on(stream=None) -> bool:
+    """ANSI colors for humans: on for TTYs (or FORCE_COLOR), off for pipes, --json and NO_COLOR."""
+    if os.environ.get("NO_COLOR"):
+        return False
+    if os.environ.get("FORCE_COLOR") or os.environ.get("CLICOLOR_FORCE"):
+        return True
+    stream = stream or sys.stdout
+    return bool(getattr(stream, "isatty", lambda: False)())
+
+
+_ANSI = {"bold": "1", "dim": "2", "red": "31", "green": "32", "yellow": "33", "blue": "34", "magenta": "35", "cyan": "36", "gray": "90"}
+_STATE_COLOR = {"running": "green", "starting": "cyan", "pending": "yellow", "failed": "red", "done": "gray", "cancelled": "gray"}
+
+
+def _paint(text: str, *styles: str) -> str:
+    if not styles or not _color_on():
+        return text
+    return "\033[" + ";".join(_ANSI[s] for s in styles if s in _ANSI) + "m" + text + "\033[0m"
+
+
+def _pad(text: str, width: int, *styles: str) -> str:
+    """Pad before coloring so ANSI escapes never break column alignment."""
+    return _paint(f"{text:<{width}s}", *styles)
 
 
 def _cmd_init(argv: list[str]) -> int:
@@ -481,14 +512,17 @@ def _cmd_ps(argv: list[str]) -> int:
         print("No jobs in queue. Submit one with:  x-sched run -- python train.py")
         return 0
 
-    print(f"{'JOB':<30s} {'STATE':<10s} {'SLOT':<18s} {'VRAM':>6s} {'AGE':>6s}")
+    print(_paint(f"{'JOB':<30s} {'STATE':<10s} {'SLOT':<18s} {'VRAM':>6s} {'AGE':>6s}", "dim"))
     for n, t, a in rows:
         st = str(t.get("state") or "?")
-        slot = str(a.get("slot") or "-")
+        slot = str(a.get("slot") or "-") if st in ("running", "starting") or a.get("slot") else "-"
+        if len(a.get("slots") or ()) > 1:              # gang job: gpu-node-b/0,1
+            slot = str(a["slots"][0]).rsplit("/", 1)[0] + "/" + ",".join(str(x).rsplit("/", 1)[-1] for x in a["slots"])
         vram_val = float(t.get("gpu_gib") or 0.0)
         vram_s = f"{vram_val:.1f}G" if vram_val > 0 else "CPU"
         age_s = _fmt_age(a.get("started_ts") or t.get("submit_ts"))
-        print(f"{n:<30s} {st:<10s} {slot:<18s} {vram_s:>6s} {age_s:>6s}")
+        name_style = ("bold",) if st in ("running", "starting") else (("dim",) if st in ("done", "cancelled") else ())
+        print(f"{_pad(n, 30, *name_style)} {_pad(st, 10, _STATE_COLOR.get(st, ''))} {_pad(slot, 18, 'cyan' if slot != '-' else 'dim')} {vram_s:>6s} {_paint(f'{age_s:>6s}', 'dim')}")
     if hidden:
         print(f"... and {hidden} older finished jobs (pass --all to show)")
     return 0
@@ -584,9 +618,118 @@ def _cmd_cancel(argv: list[str]) -> int:
     return 0
 
 
-def _cmd_why(argv: list[str]) -> int:
+def _humanize_reason(r: str) -> str:
+    """Rephrase the most common solver filter messages in plain English (raw text stays available via --json)."""
+    m = re.match(r"in use ([\d.]+) GiB/(\d+) jobs?; need ([\d.]+) GiB within ([\d.]+)x([\d.]+)", r)
+    if m:
+        used, n, need, frac, cap = m.groups()
+        return f"{float(used):g} GiB already used by {n} job(s); +{float(need):g} GiB would exceed {float(frac) * 100:.0f}% of {float(cap):g} GiB"
+    m = re.match(r"card has (\d+) heavy job\(s\); latest ran (\d+)m, waiting (\d+)m to measure throughput", r)
+    if m:
+        return f"won't stack next to a heavy job until its throughput is measured (~{max(0, int(m.group(3)) - int(m.group(2)))}m)"
+    m = re.match(r"card limit ([\d.]+) GiB < request ([\d.]+) GiB", r)
+    if m:
+        return f"GPUs too small ({float(m.group(1)):g} GiB usable < {float(m.group(2)):g} GiB requested)"
+    return r
+
+
+def _why_progress(name: str, host: str) -> dict:
     from .kernel import xctl as _xctl
-    return _xctl.main(["why"] + argv)
+    try:
+        tele = (_xctl.get("/v1/telemetry").get("hosts") or {}).get(host) or {}
+    except Exception:  # noqa: BLE001 — progress is optional decoration
+        return {}
+    p = (tele.get("progress") or {}).get(name) or {}
+    if not p.get("total"):
+        return {}
+    done, tot = float(p.get("done") or 0), float(p["total"])
+    el = float(p.get("ts") or time.time()) - float(p.get("t0") or time.time())
+    eta = (tot - done) * el / done if done > 0 and el > 0 else None
+    return {"pct": 100.0 * done / tot, "done": done, "total": tot, "eta_s": eta, "stage": p.get("stage") or "", "metrics": p.get("metrics") or {}}
+
+
+def _cmd_why(argv: list[str]) -> int:
+    ap = argparse.ArgumentParser(prog="x-sched why", description="Explain why a job is pending, or where and how it is running")
+    ap.add_argument("name", help="Job name")
+    ap.add_argument("--unpin", action="store_true", help="Also show where the job would fit without its pin")
+    ap.add_argument("--json", action="store_true", help="Emit the raw solver explanation as JSON")
+    args = ap.parse_args(argv)
+    from .kernel import xctl as _xctl
+    if args.json:
+        return _xctl.main(["why", args.name] + (["--unpin"] if args.unpin else []))
+    doc = _xctl.get(f"/v1/why/{args.name}" + ("?unpin=1" if args.unpin else ""))
+    if doc.get("error"):
+        print(f"Job not found: {args.name} ({doc['error']})", file=sys.stderr)
+        return 1
+    snap = _xctl.get("/v1/snapshot")
+    t = (snap.get("tasks") or {}).get(args.name) or {}
+    st = str(doc.get("state") or t.get("state") or "?")
+    need = [f"{float(t['gpu_gib']):g} GiB VRAM" if float(t.get("gpu_gib") or 0) > 0 else "CPU-only", f"{float(t.get('cpu') or 1):g} CPU"]
+    if t.get("line"):
+        need.append(f"line {t['line']}")
+    print(f"{_paint(args.name, 'bold')}  {_paint(st, _STATE_COLOR.get(st, ''), 'bold')}  {_paint(' · '.join(need), 'dim')}")
+
+    atts = [a for a in (snap.get("attempts") or {}).values() if a.get("task") == args.name]
+    atts.sort(key=lambda a: a.get("started_ts") or a.get("dispatched_ts") or 0)
+    if st in ("running", "starting") and atts:
+        a = atts[-1]
+        print(f"  {_paint('placed on', 'dim')} {_paint(str(a.get('slot') or a.get('host')), 'cyan', 'bold')}  "
+              f"{_paint('for', 'dim')} {_fmt_age(a.get('started_ts') or a.get('dispatched_ts'))}")
+        pr = _why_progress(args.name, str(a.get("host") or ""))
+        if pr:
+            width = 24
+            fill = int(round(width * min(100.0, pr["pct"]) / 100))
+            bar = _paint("█" * fill, "green") + _paint("░" * (width - fill), "dim")
+            extra = "  ".join(f"{k}={v}" for k, v in list(pr["metrics"].items())[:2])
+            print(f"  {_paint('progress ', 'dim')} {bar} {pr['pct']:4.0f}%  {_paint(pr['stage'], 'dim')}  "
+                  f"{_paint('ETA', 'dim')} {_fmt_dur(pr['eta_s'])}" + (f"  {_paint(extra, 'dim')}" if extra else ""))
+        return 0
+    if st in ("done", "failed", "cancelled"):
+        a = atts[-1] if atts else {}
+        where = f" on {a.get('slot') or a.get('host')}" if a else ""
+        rc = f" (exit {a.get('rc')})" if a and a.get("rc") not in (None, 0) else ""
+        print(f"  finished{where} {_fmt_age(t.get('finished_ts'))} ago{rc}")
+        if st == "failed":
+            print(f"  {_paint('next:', 'dim')} x-sched logs {args.name}   then   x-sched ctl retry {args.name}")
+        return 0
+
+    if doc.get("waiting_for"):
+        dep = ", ".join(f"{k} ({v})" for k, v in doc["waiting_for"].items())
+        print(f"  {_paint('waiting for', 'yellow')} {dep}")
+    if doc.get("blocked_reason"):
+        print(f"  {_paint('blocked:', 'red')} {doc['blocked_reason']}")
+    best_q, best_host, any_fit = None, None, False
+    hosts = doc.get("hosts") or []
+    hw = max([len(str(r.get("host") or "")) for r in hosts] + [8])
+    for r in hosts:
+        host = str(r.get("host") or "?")
+        fits = [s.split(":", 1)[0] for s in (r.get("slots") or []) if s.endswith("fits now")]
+        if r.get("reason"):
+            print(f"  {_paint('✗', 'red')} {host:<{hw}s}  {_paint(_humanize_reason(str(r['reason'])), 'dim')}")
+        elif fits:
+            any_fit = True
+            more = f" (+{len(fits) - 1} more)" if len(fits) > 1 else ""
+            print(f"  {_paint('✓', 'green')} {host:<{hw}s}  fits now on {_paint(fits[0], 'cyan')}{more}")
+        else:
+            notes = [s.split(": ", 1)[1] for s in (r.get("slots") or []) if ": " in s]
+            down = [n for n in notes if n.startswith("state down")]
+            other = [n for n in notes if not n.startswith("state down")]
+            msg = _humanize_reason(other[0]) if other else "no usable GPU (busy with other users' processes, lent or switched off)"
+            if down and other:
+                msg += f"; {len(down)} more in use by others"
+            q = r.get("queue_s")
+            if q is not None and (best_q is None or q < best_q):
+                best_q, best_host = q, host
+            wait = f"; a GPU frees in ~{_fmt_dur(q)}" if q is not None and other else ""
+            print(f"  {_paint('…', 'yellow')} {host:<{hw}s}  {_paint(msg + wait, 'dim')}")
+    if any_fit:
+        print(f"  {_paint('→', 'green')} will be placed on the next scheduling round")
+    elif best_q is not None:
+        print(f"  {_paint('→', 'yellow')} earliest start ~{_fmt_dur(best_q)} (estimated: when a running job on {best_host} finishes)")
+    for k in ("pin_warning", "pin_softened", "auto_unpinned", "vram_adjusted", "reserved_slot"):
+        if doc.get(k):
+            print(f"  {_paint(k.replace('_', ' ') + ':', 'dim')} {doc[k]}")
+    return 0
 
 
 def _cmd_status(argv: list[str]) -> int:
@@ -868,6 +1011,9 @@ def main(argv=None):
         return 2
 
     if cmd == "demo":
+        if "--live" in rest:
+            from .lab import live
+            return live.main([x for x in rest if x != "--live"])
         from .panel import server
         return server.main(["--demo"] + rest)
     if cmd == "init":

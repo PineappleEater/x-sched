@@ -1214,6 +1214,11 @@ class TelemetryMixin:
                     self.host_load1m = None
                 prev = cur
                 avail, total = effective_available_gib()
+                ho = self.cfg.get('host_override') or {}    # virtual/emulated hosts: report configured size, keep real usage
+                if ho.get('mem_total_gb'):
+                    used = max(0.0, total - avail)
+                    total = float(ho['mem_total_gb'])
+                    avail = max(0.0, total - used)
                 disks = []
                 for d in [self.cfg.get('disk_path')] + list(self.cfg.get('disk_paths') or []):
                     if d:
@@ -1231,8 +1236,8 @@ class TelemetryMixin:
                     pr = _read_json(self.path('progress', n + '.json'))
                     if isinstance(pr, dict):
                         prog[n] = pr
-                body = dict(host=self.host, ts=t0, gpus=gpus, gproc=gp, gproc_ts=gp_ts, cpu_busy_pct=busy, cpu_cores=cur[2],
-                            nproc=os.cpu_count(), load1=os.getloadavg()[0], mem_total_gb=total, mem_avail_gb=avail, disks=disks,
+                body = dict(host=self.host, ts=t0, gpus=gpus, gproc=gp, gproc_ts=gp_ts, cpu_busy_pct=busy, cpu_cores=int(ho.get('nproc') or cur[2]),
+                            nproc=int(ho.get('nproc') or os.cpu_count() or 1), load1=os.getloadavg()[0], mem_total_gb=total, mem_avail_gb=avail, disks=disks,
                             progress=prog, own_whole=bool(self.cfg.get('own_whole')),
                             cpu_own_cores=getattr(self, 'own_cpu_cores', None), mem_own_gb=getattr(self, 'own_mem_gib', None),
                             cpu_by_job=cbj, cpu_grant_by_job=cgj)
@@ -3301,7 +3306,7 @@ class Agent(TelemetryMixin, ProtectMixin, CodeSyncMixin, RunnerMixin):
                     paused=self.paused(), caps=self.caps, cards=self.cards(), running=running, agent_sha=self.sha,
                     acquire_cost=c.get('acquire_cost', 0), boot_s=c.get('boot_s', 0), quota_group=c.get('quota_group', ''),
                     release_idle_s=c.get('release_idle_s', 600), mem=getattr(self, 'memrow', None), shared_pools=c.get('shared_pools', []),
-                    cpu_phys=(getattr(self, 'cpu_view', (None, None))[1] or os.cpu_count() or 0),
+                    cpu_phys=(self.cfg.get('cpu_phys') or getattr(self, 'cpu_view', (None, None))[1] or os.cpu_count() or 0),   # cfg override for emulation/containers
                     load1m=getattr(self, 'host_load1m', None),
                     d_zombies=getattr(self, 'd_zombies', None) or [],
                     disk_write_err=getattr(self, '_disk_write_err', None),

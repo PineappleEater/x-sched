@@ -442,6 +442,45 @@ def _load_doc_and_source(doc_or_path: dict | str | os.PathLike[str] | None) -> t
     return json.loads(p.read_text(encoding="utf-8")), p
 
 
+_LINE_PALETTE = (("#3987e5", "#2a78d6"), ("#d95926", "#eb6834"), ("#199e70", "#1baf7a"), ("#c98500", "#eda100"),
+                 ("#9b6bdf", "#8250df"), ("#d6409f", "#bf3989"), ("#2ab0c5", "#1b8fa1"))
+
+
+def _machine_subtitle(ncfg: dict, gpus_cfg: dict) -> str:
+    """Human summary for the dashboard, e.g. `8× A800 80G · 128 cores · 1024 GB RAM`."""
+    parts = []
+    if gpus_cfg:
+        first = next(iter(gpus_cfg.values()))
+        first = first if isinstance(first, dict) else {}
+        name = re.sub(r"^(NVIDIA\s+)?(GeForce\s+)?", "", str(first.get("name") or ncfg.get("gpu_name") or "GPU")).strip()
+        name = re.sub(r"-SXM\d.*|-PCIE.*|\s+\d+GB$", "", name, flags=re.I)
+        total = first.get("total_gib") or ncfg.get("gpu_total_gib")
+        parts.append(f"{len(gpus_cfg)}× {name}" + (f" {int(round(float(total)))}G" if total else ""))
+    else:
+        parts.append("CPU only")
+    if ncfg.get("cpu"):
+        parts.append(f"{int(ncfg['cpu'])} cores")
+    if ncfg.get("ram_gib"):
+        parts.append(f"{int(round(float(ncfg['ram_gib'])))} GB RAM")
+    return " · ".join(parts)
+
+
+def _dash_lines(line_weights: dict, doc: dict) -> list[dict]:
+    """Dashboard line legend with stable colors; prefixes come from `line_prefixes` ({prefix: line})."""
+    names = dict(doc.get("line_names") or {})
+    prefixes: dict[str, list[str]] = {}
+    for pref, target in (doc.get("line_prefixes") or {}).items():
+        prefixes.setdefault(str(target).strip().lower(), []).append(str(pref))
+    out = []
+    ids = [str(k).strip().lower() for k in line_weights if str(k).strip().lower() not in ("other",)]
+    for i, lid in enumerate(ids):
+        dark, light = _LINE_PALETTE[i % len(_LINE_PALETTE)]
+        label = names.get(lid) or (lid.upper() if len(lid) <= 3 else lid.replace("-", " ").replace("_", " ").title())
+        out.append({"id": lid, "name": label, "dark": dark, "light": light, "prefixes": prefixes.get(lid, [])})
+    out.append({"id": "other", "name": "Other", "dark": "#8a8f99", "light": "#6b7280", "prefixes": []})
+    return out
+
+
 def render_cluster(doc_or_path: dict | str | os.PathLike[str], dry_run: bool = False) -> dict:
     """Idempotently compile `cluster.json` into `hub.json`, `policy.json`, `agent-*.json`, `keys/`, and `env.sh`."""
     doc, src_path = _load_doc_and_source(doc_or_path)
@@ -536,6 +575,16 @@ def render_cluster(doc_or_path: dict | str | os.PathLike[str], dry_run: bool = F
             acfg["capabilities"] = list(ncfg["capabilities"])
         if ncfg.get("disk_floors_gib"):
             acfg["disk_floors_gib"] = dict(ncfg["disk_floors_gib"])
+        # GPU inventory probed by `x-sched node add` / first-run `up` must reach the agent, otherwise it registers zero GPU slots.
+        if isinstance(ncfg.get("gpus"), dict) and ncfg["gpus"]:
+            acfg["gpus"] = {str(i): (dict(v) if isinstance(v, dict) else {"limit_gib": float(v)}) for i, v in ncfg["gpus"].items()}
+        for k in ("tier", "gpu_total_gib", "sample_s", "job_machine"):
+            if ncfg.get(k) not in (None, ""):
+                acfg[k] = ncfg[k]
+        if isinstance(ncfg.get("env"), dict) and ncfg["env"]:
+            acfg["env"] = {str(k): str(v) for k, v in ncfg["env"].items()}
+        if isinstance(ncfg.get("agent_extra"), dict):          # escape hatch for any other agent.json key (like hub_extra)
+            acfg.update(ncfg["agent_extra"])
         agent_cfgs[h] = acfg
 
     ctrl_pool = pools_of_host.get(ctrl_host) or next(iter(pools_of_host.values()), "pool:local")
@@ -566,13 +615,24 @@ def render_cluster(doc_or_path: dict | str | os.PathLike[str], dry_run: bool = F
             cur_m["base_cards"] = host_baseline[h]
         cur_m.setdefault("own_whole", own_whole)
         machines_pol[h] = cur_m
+        gpus_cfg = ncfg.get("gpus") if isinstance(ncfg.get("gpus"), dict) else {}
         dash_machines[h] = {
             "label": cur_m["label"],
+            "name": cur_m["label"],
+            "subtitle": _machine_subtitle(ncfg, gpus_cfg),
+            "gpu_count": len(gpus_cfg) or int(ncfg.get("baseline_cards") or 0),
+            "allowed_gpus": [str(x) for x in (ncfg.get("allowed_gpus") if ncfg.get("allowed_gpus") is not None else sorted(gpus_cfg, key=lambda k: (len(str(k)), str(k))))],
+            "cpu_total": int(ncfg.get("cpu") or 0) or None,
             "own_whole": bool(cur_m.get("own_whole", own_whole)),
             "retired": bool(ncfg.get("retired", False)),
         }
-        if ncfg.get("allowed_gpus") is not None:
-            dash_machines[h]["allowed_gpus"] = list(ncfg["allowed_gpus"])
+    dash_doc = {
+        "version": 2,
+        "order": [h for h in raw_nodes if not dash_machines[h]["retired"]],
+        "roles": {"local": ctrl_host},
+        "lines": _dash_lines(line_weights, doc),
+        "machines": dash_machines,
+    }
 
     policy_doc = dict(existing_policy)
     policy_doc.setdefault("revision", 1)
@@ -670,7 +730,7 @@ def render_cluster(doc_or_path: dict | str | os.PathLike[str], dry_run: bool = F
             written.append(str(cluster_out))
 
         _atomic_json(policy_path, policy_doc)
-        _atomic_json(state_dir / "dashboard.config.json", {"machines": dash_machines})
+        _atomic_json(state_dir / "dashboard.config.json", dash_doc)
         _atomic_json(state_dir / "hub.json", hub_cfg)
         for h, acfg in agent_cfgs.items():
             _atomic_json(state_dir / f"agent-{h}.json", acfg)
@@ -1059,13 +1119,21 @@ def deploy_cluster(
         if _port_open("127.0.0.1", panel_port, timeout=0.4):
             panel_info = {"status": "already_running", "url": f"http://127.0.0.1:{panel_port}", "pid": _read_pid(pids_dir / "panel.pid")}
         else:
+            panel_cmd = [
+                sys.executable, "-m", "x_sched.cli", "panel",
+                "--hub", hub_url,
+                "--key-file", str(keys_dir / "panel.key"),
+                "--port", str(panel_port),
+                # Keep history next to this cluster's state (not the default ~/.xkernel) so separate clusters never mix.
+                "--db", str(state_dir / "panel-history.sqlite"),
+            ]
+            dash_cfg = state_dir / "dashboard.config.json"
+            if dash_cfg.is_file():
+                panel_cmd += ["--dash-config", str(dash_cfg)]
+            if hub_sec.get("panel_snap_every"):
+                panel_cmd += ["--snap-every", str(float(hub_sec["panel_snap_every"]))]
             p_pid = _spawn_daemon(
-                [
-                    sys.executable, "-m", "x_sched.cli", "panel",
-                    "--hub", hub_url,
-                    "--key-file", str(keys_dir / "panel.key"),
-                    "--port", str(panel_port),
-                ],
+                panel_cmd,
                 logs_dir / "panel.log",
                 pids_dir / "panel.pid",
                 env=child_env,
@@ -1294,6 +1362,7 @@ def ensure_default_cluster(
                         "total_gib": float(g["total_gib"]),
                         "limit_gib": float(g["limit_gib"]),
                         "tier": str(g["tier"]),
+                **({"name": str(g["name"])} if g.get("name") else {}),
                     }
                     for g in hw["gpus"]
                 }
@@ -1349,6 +1418,7 @@ def add_node_to_cluster(
                 "total_gib": float(g["total_gib"]),
                 "limit_gib": float(g["limit_gib"]),
                 "tier": str(g["tier"]),
+                **({"name": str(g["name"])} if g.get("name") else {}),
             }
             for g in hw["gpus"]
         }

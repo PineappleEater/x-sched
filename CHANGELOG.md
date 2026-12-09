@@ -5,6 +5,25 @@ All notable changes to `x-sched` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.3.0] - 2026-12-10
+
+### Added
+
+- **Live demo lab (`x-sched demo --live`)**: starts the real Hub, web panel and four real node agents on one machine with emulated GPUs (1× RTX 5090, 8× A800 shared with simulated colleagues, 2× H200, 4× RTX 4090) published through the standard `statusfile:` GPU source, plus a realistic ML workload submitted with the real CLI. Jobs are placed by the real solver and launched by the real agents; only the GPUs are simulated (`x_sched/lab/`).
+- **Real recordings**: `scripts/record_demos.py` now records every README GIF and screenshot from the live lab: a real terminal session, real MCP tool calls next to the live cluster state, the real panel during a submission burst, and lending a GPU from the Rules page (written to the Hub policy).
+- **Human-friendly `x-sched why`**: per-node verdicts in plain English (fits now / why not / when a GPU frees up), slot and progress bar with ETA for running jobs; `--json` keeps the raw solver explanation.
+- **Colored `x-sched ps`** (TTY only; honors `NO_COLOR` / `FORCE_COLOR`) and gang jobs shown as `gpu-node-b/0,1`.
+- `cluster.json` nodes accept `env` (job environment) and `agent_extra` (any `agent.json` key); agents accept `cpu_phys` and `host_override`.
+
+### Fixed
+
+- **GPUs probed by `x-sched node add` never reached the agent**: `render_cluster` dropped the node `gpus` inventory, so agents registered zero GPU slots and GPU jobs could not be placed.
+- **Panel crashed in real (non-demo) mode**: an i18n extraction had produced `return_I(...)` calls (`ReferenceError`), and the Rules page required demo-only data (`Cannot read properties of undefined`). The panel now derives its Rules model from the Hub policy, and GPU lending from the panel is written to the Hub.
+- **Panel showed empty KPIs for real clusters**: the generated `dashboard.config.json` lacked machine order, GPU counts and line colors; it now includes order, subtitles (`8× A800 80G · 128 cores · 1024 GB RAM`), GPU counts and a colored line legend.
+- `x-sched up` started the panel with the default `~/.xkernel` history database and without the cluster's dashboard config; both now come from the cluster's state directory.
+- Hub snapshots and the MCP `cluster_status` tool now account for every slot of a multi-GPU (gang) job, not just the first.
+- Panel version badge is read from the installed package instead of a hard-coded `v3.0`; several untranslated strings in the English Rules page.
+
 ## [3.2.1] - 2026-12-09
 
 ### Fixed

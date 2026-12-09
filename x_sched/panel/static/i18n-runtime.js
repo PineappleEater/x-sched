@@ -18,6 +18,14 @@
   document.documentElement.lang = initLang === "zh" ? "zh-CN" : "en";
 
   const EXACT = new Map([
+    ["资源日报", "Daily resource report"],
+    ["· 低效", "· low efficiency"],
+    ["低效卡时", "Low-efficiency GPU·h"],
+    ["低效（按线）", "Low efficiency (by line)"],
+    ["告警（按线）", "Alerts (by line)"],
+    ["CPU 空余", "CPU free"],
+    ["核时", "core·h"],
+    ["窗口内无本池卡时", "No pool GPU-hours in window"],
     ["算力面板", "x-sched"],
     ["算力与任务卡", "x-sched · GPU/CPU Compute Panel"],
     ["连接中", "Connecting"],
@@ -383,6 +391,11 @@
     [/^(.+)\s+(\d+)\s*作业$/, "$1 · $2 job(s)"],
     [/^xcluster 面板：.+$/, "x-sched panel: job spans from Hub attempts; GPU utilization sampled every 10s/1m"],
     [/^发给调度 agent；.+$/, "Send command to scheduler agent (Enter to send)"],
+    [/^空闲\s*\/\s*观测\s*([\d.]+)\s*h$/, "idle / observed $1h"],
+    [/^当前有\s*(\d+)\s*个?作业，受影响清单以调度器预检为准\s*·\s*等待调度器字段：完成时间影响$/, "$1 job(s) on this GPU now; the scheduler's pre-check decides which are affected"],
+    [/^当前有\s*(\d+)\s*个?作业，受影响清单以调度器预检为准\s*·?\s*$/, "$1 job(s) on this GPU now; the scheduler's pre-check decides which are affected"],
+    [/^等待调度器字段：各线截止作业完成时间影响暂不可用$/, "Per-line deadline impact: not reported by the scheduler yet"],
+    [/^等待调度器字段：完成时间影响$/, "Completion-time impact: not reported by the scheduler yet"],
   ];
 
   function trMultiLine(str) {
@@ -542,7 +555,7 @@
       if (!brandWrap.querySelector(".xsched-ver")) {
         const tag = document.createElement("span");
         tag.className = "xsched-ver";
-        tag.textContent = "v3.0";
+        tag.textContent = "v" + String(((window.__DASH_CONFIG || {}).app_version || "3").split(".").slice(0, 2).join("."));
         brandWrap.appendChild(tag);
       }
     }

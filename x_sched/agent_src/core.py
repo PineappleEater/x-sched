@@ -117,7 +117,7 @@ class Agent(TelemetryMixin, ProtectMixin, CodeSyncMixin, RunnerMixin):
                     paused=self.paused(), caps=self.caps, cards=self.cards(), running=running, agent_sha=self.sha,
                     acquire_cost=c.get('acquire_cost', 0), boot_s=c.get('boot_s', 0), quota_group=c.get('quota_group', ''),
                     release_idle_s=c.get('release_idle_s', 600), mem=getattr(self, 'memrow', None), shared_pools=c.get('shared_pools', []),
-                    cpu_phys=(getattr(self, 'cpu_view', (None, None))[1] or os.cpu_count() or 0),
+                    cpu_phys=(self.cfg.get('cpu_phys') or getattr(self, 'cpu_view', (None, None))[1] or os.cpu_count() or 0),   # cfg override for emulation/containers
                     load1m=getattr(self, 'host_load1m', None),
                     d_zombies=getattr(self, 'd_zombies', None) or [],
                     disk_write_err=getattr(self, '_disk_write_err', None),

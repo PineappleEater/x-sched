@@ -239,6 +239,24 @@ class Adapter:
         return row, frame
 
 
+_MODE_ALIASES = {'\u6536\u655b': 'gentle', '\u6b63\u5e38': 'balanced', '\u6fc0\u8fdb': 'greedy'}   # zh mode labels used by the Rules page
+
+
+def _same_machines(draft, cur):
+    """True when the Rules-page machine draft only differs cosmetically (mode labels, keys the hub does not store)."""
+    if not isinstance(draft, dict) or not isinstance(cur, dict):
+        return draft == cur
+    for m, d in draft.items():
+        c = cur.get(m) or {}
+        for k, v in (d or {}).items():
+            if k not in c:
+                continue
+            a, b = (_MODE_ALIASES.get(v, v), _MODE_ALIASES.get(c[k], c[k])) if k == 'mode' else (v, c[k])
+            if a != b and not (isinstance(a, dict) and isinstance(b, dict) and {str(x): y for x, y in a.items()} == {str(x): y for x, y in b.items()}):
+                return False
+    return True
+
+
 def quota_view(bal):
     """Cloud balance view: reflects policy balance when present, empty shape otherwise."""
     return dict(copy.deepcopy(SHAPES['quota']), balance_cu=bal, total_remaining_cu=bal, collection_ok=bal is not None,
@@ -463,9 +481,44 @@ class State:
         p.update(revision=xp.get('revision', 0), updated=xp.get('updated', ''), gpu_access=ga)
         lw_src = xp.get('line_weights') or {k: (v.get('weight', 1.0) if isinstance(v, dict) else float(v)) for k, v in (xp.get('lines') or {}).items()}
         p['line_weights'] = {l: lw_src.get(l, (p.get('line_weights') or {}).get(l, 1.0)) for l in set(p.get('line_weights') or {}) | set(lw_src)}
+        if 'parameters' not in v:                      # real Hub: derive the Rules page model from hub policy + dashboard config
+            self._fill_policy_model(v, p, xp, ga)
         v.update(gpu_access_view=ga, gpu_access_supported=True, rollback=False, combined_rollback=False, gpu_access_rollback=False,
                  read_only_preview=False, effective={m: {'revision': p['revision'], 'state': 'active'} for m in ga}, hub_url=self.hub.url)
         return v
+
+    def _fill_policy_model(self, v, p, xp, ga):
+        dash = self.ad.cfg or {}
+        dm = dash.get('machines') or {}
+        slots = (self.snap or {}).get('slots') or {}
+        cap = {}
+        for s in slots.values():
+            if s.get('index') is not None and s.get('host'):
+                cap[s['host']] = max(cap.get(s['host'], 0.0), float(s.get('vram') or 0.0))
+        hosts = [self.ad.name(h) for h in (dash.get('order') or [])] or sorted(set(dm) | set(ga) | set(xp.get('machines') or {}))
+        pm, params, presets = {}, {}, {}
+        for m in hosts:
+            mc, xm = dm.get(m) or {}, (xp.get('machines') or {}).get(self.ad.back.get(m, m)) or {}
+            n = int(mc.get('gpu_count') or len(ga.get(m) or {}) or 0)
+            prio = dict(xm.get('gpu_priority') or {str(i): 5 for i in range(n)})
+            mode = xm.get('mode') or ('greedy' if mc.get('own_whole') else 'balanced')
+            cpu = int(mc.get('cpu_total') or 32)
+            note = mc.get('subtitle') or ''
+            pm[m] = {'mode': mode, 'gpu_priority': prio, 'max_cards': xm.get('max_cards'), 'note': note,
+                     'base_cards': xm.get('base_cards', n), 'label': xm.get('label') or mc.get('label') or m}
+            params[m] = {'mode': mode, 'role': 'local' if mc.get('own_whole') else 'shared_queue',
+                         'gpu_cap_gib': round(cap.get(self.ad.back.get(m, m), 0.0), 1), 'gpu_margin_gib': 0.5, 'near_empty': True,
+                         'idle_mem_gib': 2, 'idle_util_pct': 10, 'idle_seconds': 600, 'cpu_cap': cpu, 'cpu_hard_max': cpu,
+                         'cpu_base': min(16, cpu), 'cpu_margin': 2, 'cpu_absolute_cap': cpu, 'start_gap_s': 3, 'stack_max': 0,
+                         'max_cards': xm.get('max_cards'), 'excess_resumable_only': True, 'stack_ours': True,
+                         'share_util_pct': 80 if mc.get('own_whole') else 50, 'gpu_priority': prio, 'gpu_access': ga.get(m) or {},
+                         'exclusive_allowed': True, 'base_cards': xm.get('base_cards', n), 'yield_mem_frac': None, 'note': note}
+            presets[m] = {'gentle': {'share_util_pct': 30}, 'balanced': {'share_util_pct': 50}, 'greedy': {'share_util_pct': 80}}
+        p.setdefault('machines', pm)
+        v.update(parameters=params, presets=presets, enabled=True,
+                 booking=v.get('booking') or {'account_cards': 0, 'max_hours': 8},
+                 locked=v.get('locked') or [{'label': 'Host OOM guard', 'value': 'sacrifices CPU-only jobs before GPU runs'}],
+                 sources=v.get('sources') or [{'label': 'Live policy', 'path': 'hub:/v1/policy'}])
 
     # ---------------- Hub polling & SSE
     def poll_loop(self, every=5.0):
@@ -694,6 +747,8 @@ class Writes:
             cur = self.st.policy_payload()['policy']
             for k in set(draft) | set(cur):
                 if k in ('revision', 'updated', 'gpu_access') or draft.get(k) == cur.get(k):
+                    continue
+                if k == 'machines' and _same_machines(draft.get(k), cur.get(k)):
                     continue
                 if k == 'line_weights':
                     lines = {l: {'weight': float(w)} for l, w in (draft.get(k) or {}).items() if (cur.get(k) or {}).get(l) != w}
@@ -939,13 +994,15 @@ def make_server(argv=None):
             key = f.read().strip() or None
         if a.db != ':memory:':
             os.makedirs(os.path.dirname(os.path.abspath(a.db)), exist_ok=True)
-        dash = rj(a.dash_config, _default_dash()) if a.dash_config else _default_dash()
+        dash = {**_default_dash(), **rj(a.dash_config, {})} if a.dash_config else _default_dash()
         dash.setdefault('i18n', i18n)
         tmpl = rj(a.policy_template, {'policy': {}}) if a.policy_template else {'policy': {}}
         st = State(Hub(a.hub, a.id, key), History(a.db), Adapter(dash, dict(x.split('=', 1) for x in a.host_alias if '=' in x)), tmpl)
         threading.Thread(target=st.stream_loop, daemon=True).start()
         threading.Thread(target=st.poll_loop, args=(a.snap_every,), daemon=True).start()
 
+    from .. import __version__ as _xs_version
+    dash.setdefault('app_version', _xs_version)
     srv = FastThreadingHTTPServer((a.bind, a.port), make_handler(st, Writes(st), dash, tuple(a.public_origin)))
     srv.daemon_threads = True
     srv.state = st

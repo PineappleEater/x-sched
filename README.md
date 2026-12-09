@@ -33,10 +33,10 @@ scheduled as one pool. Run it from your terminal, or let Claude Code, Codex, or 
 </div>
 
 <div align="center">
-  <img src="docs/demos/hero-storm.gif" alt="x-sched live demo dispatching an 18-job mixed GPU and CPU burst across 4 synthetic nodes" width="100%"/>
+  <img src="docs/demos/dashboard.gif" alt="The x-sched web panel on a real 4-node cluster while a burst of jobs is submitted: KPIs, per-GPU cards, the queue with reasons, and the GPU timeline" width="100%"/>
   <sub><em>
-    <code>x-sched demo</code>: the production solver places an 18-job GPU/CPU burst across 4 synthetic nodes,
-    softens unnecessary hard pins, and keeps CPU jobs off the control host. No GPUs needed to try it.
+    Real recording: the x-sched panel while five jobs are submitted from the CLI. Real Hub, solver and node agents
+    (<code>x-sched demo --live</code>); only the GPUs are emulated.
   </em></sub>
 </div>
 
@@ -62,7 +62,7 @@ Slurm and Kubernetes need an admin and root on every node. `tmux` plus a group c
 
 ```bash
 pip install x-sched                    # Python 3.10+, zero runtime dependencies
-x-sched demo                           # optional: live dashboard on a synthetic 4-node lab
+x-sched demo --live                    # optional: real Hub + panel + 4 agents on your laptop, emulated GPUs
 ```
 
 **Run your first job in under a minute:**
@@ -81,6 +81,11 @@ x-sched run --gpus 2 -- torchrun --nproc_per_node=2 train.py
 ```
 
 No `source env.sh`, no per-node install: remote agents are a single stdlib file pushed over HTTP and verified by SHA.
+
+<div align="center">
+  <img src="docs/demos/terminal.gif" alt="A real terminal session: x-sched run, ps, why and logs against a 4-node cluster" width="100%"/>
+  <sub><em>Real terminal session. <code>why</code> explains, node by node, why a 40 GiB job has to wait and when a GPU frees up.</em></sub>
+</div>
 
 <details>
 <summary><b>Install from source / other options</b></summary>
@@ -112,14 +117,15 @@ x-sched install-agent --claude --codex --cursor
 
 Then just ask:
 
-> *"Add gpu01 to the pool, run a 5-seed sweep of train.py on idle GPUs without touching my colleagues' jobs, and tell me when it's done."*
+> *"Run a 4-seed sweep of train.py for whisper-small (12 GB each) on whatever GPUs are idle. Don't touch my colleagues' jobs. Tell me where each seed landed."*
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/agent-session-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="docs/assets/agent-session-light.svg">
-  <img alt="A coding agent calls x-sched MCP tools to add a node, check capacity, launch a 5-seed sweep on idle GPUs, and report the ETA" src="docs/assets/agent-session-dark.svg" width="100%">
-</picture>
-<div align="center"><sub><em>Illustrative session: real MCP tool names, abridged outputs, synthetic cluster.</em></sub></div>
+<div align="center">
+  <img src="docs/demos/agent.gif" alt="A coding agent calls the x-sched MCP tools cluster_status, run_job, list_jobs and why_job while the live cluster view updates" width="100%"/>
+  <sub><em>
+    The tool calls and their results are real (<code>x-sched mcp</code> against the live demo lab); the right pane is drawn
+    from the Hub's live state. The prompt and the closing summary are scripted for the recording.
+  </em></sub>
+</div>
 
 <br/>
 
@@ -209,9 +215,9 @@ Flags idle-GPU / CPU-starved jobs within 4 minutes, holds their queued siblings 
 <tr>
 <td width="50%" valign="top">
 
-**Live GPU lending.** Switch any GPU on a shared server between *Usable*, *Lent*, and *Off*, or change fair-share weights, without restarting the Hub or interrupting jobs.
+**Live GPU lending.** Click any GPU on a shared server to switch it between *Usable*, *Lent*, and *Off*, then click *Apply* to update the Hub policy live without interrupting running jobs.
 
-<img src="docs/demos/live-policy-lend.gif" alt="Live GPU policy lending on a shared A800 node" width="100%"/>
+<img src="docs/demos/lending.gif" alt="Lending GPU 7 on a shared A800 server from the x-sched Rules page and applying the policy change live" width="100%"/>
 
 </td>
 <td width="50%" valign="top">
@@ -223,14 +229,6 @@ Flags idle-GPU / CPU-starved jobs within 4 minutes, holds their queued siblings 
 </td>
 </tr>
 </table>
-
-<details>
-<summary><b>Low-level CLI (<code>xctl</code>): status, explain, receipts</b></summary>
-<br/>
-<div align="center">
-  <img src="docs/demos/cli-xctl.gif" alt="xctl CLI status, explain, and receipt generation" width="92%"/>
-</div>
-</details>
 
 ## How it works
 
@@ -267,7 +265,7 @@ If your main need is multi-node distributed training, automated multi-cloud prov
 | Dark (default) | Light |
 |:---:|:---:|
 | ![Overview, dark theme](docs/screenshots/overview-dark.png) | ![Overview, light theme](docs/screenshots/overview-light.png) |
-| **24h GPU / CPU timeline** | **Bilingual UI (EN / ZH toggle)** |
+| **GPU / CPU timeline** | **Bilingual UI (EN / ZH toggle)** |
 | ![Timeline, dark theme](docs/screenshots/timeline-dark.png) | ![Overview, Chinese UI](docs/screenshots/overview-zh.png) |
 
 <details>
@@ -332,7 +330,7 @@ No. x-sched is a trusted-lab scheduler, not a sandbox. Jobs run as your Unix use
 Issues and pull requests are welcome; start with [CONTRIBUTING.md](CONTRIBUTING.md). The full check suite runs offline in about 25 seconds:
 
 ```bash
-python3 -W ignore::ResourceWarning -m unittest discover -s tests -p "test_*.py"   # 450 tests
+python3 -W ignore::ResourceWarning -m unittest discover -s tests -p "test_*.py"   # 461 tests
 python3 scripts/build_agent.py --check      # standalone agent matches x_sched/agent_src/
 python3 scripts/scan_hygiene.py .           # secrets, personal paths, private IPs
 python3 scripts/release/check_release.py    # version, wheel/sdist, agent bundle, hygiene

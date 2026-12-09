@@ -82,6 +82,28 @@ class ClusterConfigAndDeployTests(unittest.TestCase):
             ag_c = json.loads((sdir / "agent-gpu-c.json").read_text(encoding="utf-8"))
             self.assertEqual(ag_c["hub"], "http://127.0.0.1:18891")
 
+    def test_render_cluster_propagates_probed_gpu_inventory_to_agent(self):
+        # Regression: GPUs probed by `x-sched node add` were stored in cluster.json but never reached agent-*.json,
+        # so the agent registered zero GPU slots and GPU jobs could never be placed.
+        with tempfile.TemporaryDirectory() as td:
+            sdir = Path(td) / "xk"
+            doc = cluster.scaffold_cluster_doc(host="box-a", nodes=["gpu-b"], work=str(Path(td) / "work"), state_dir=str(sdir))
+            doc["nodes"]["gpu-b"]["gpus"] = {
+                "0": {"total_gib": 80.0, "limit_gib": 78.0, "tier": "80g"},
+                "1": {"total_gib": 80.0, "limit_gib": 78.0, "tier": "80g"},
+            }
+            doc["nodes"]["gpu-b"]["env"] = {"HF_HOME": "/data/hf"}
+            doc["nodes"]["box-a"]["gpu_total_gib"] = 32.0
+            cluster.render_cluster(doc)
+            ag_b = json.loads((sdir / "agent-gpu-b.json").read_text(encoding="utf-8"))
+            self.assertEqual(sorted(ag_b["gpus"]), ["0", "1"])
+            self.assertEqual(ag_b["gpus"]["1"]["limit_gib"], 78.0)
+            self.assertEqual(ag_b["gpus"]["1"]["tier"], "80g")
+            self.assertEqual(ag_b["env"], {"HF_HOME": "/data/hf"})
+            ag_a = json.loads((sdir / "agent-box-a.json").read_text(encoding="utf-8"))
+            self.assertNotIn("gpus", ag_a)
+            self.assertEqual(ag_a["gpu_total_gib"], 32.0)
+
     def test_normalize_line_rules_and_prefixes(self):
         prof = {
             "line_rules": [

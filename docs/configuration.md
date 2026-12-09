@@ -21,7 +21,7 @@ Search order for `load_cluster_profile()`:
 | `state_dir` | `str` | Local directory for compiled configs, keys, SQLite DB, logs, and PID files (default `"~/.xkernel"`). |
 | `hub` | `dict` | Hub settings: `host`, `ssh`, `listen` (default `"127.0.0.1:18800"`), `panel_port` (default `8791`), `work`, optional `stats_remote`, `colab_relay_pool`. |
 | `defaults` | `dict` | Cluster-wide defaults: `slot_mode` (`"shared"`), `auto_update` (`true`), `policy_profile` (`"default"`), optional `perf_gate_mode`, `pin_gate_mode`, `gates`. |
-| `nodes` | `dict[str, dict]` | Per-host definitions (key = host name). Fields: `ssh` (`""` for local), `pool`, `shared_pools`, `work`, `data`, `slot_mode` (`"owned"` \| `"shared"` \| `"reserve"`), `tunnel` (`bool`), `baseline_cards`, `prime`, `cpu`, `ram_gib`, `mem_floor_gib`, `disk_floor_gib`, `disk_floors_gib`, `quota_group`, `extra_path`, `capabilities`, `gpu_source`, `label`, `mode`, `allowed_gpus`, `retired`. |
+| `nodes` | `dict[str, dict]` | Per-host definitions (key = host name). Fields: `ssh` (`""` for local), `pool`, `shared_pools`, `work`, `data`, `slot_mode` (`"owned"` \| `"shared"` \| `"reserve"`), `tunnel` (`bool`), `baseline_cards`, `prime`, `cpu`, `ram_gib`, `mem_floor_gib`, `disk_floor_gib`, `disk_floors_gib`, `quota_group`, `extra_path`, `capabilities`, `gpu_source`, `label`, `mode`, `allowed_gpus`, `retired`, `gpus` (per-GPU `total_gib` / `limit_gib` / `tier` / `name`, filled in by `x-sched node add`), `gpu_total_gib`, `tier`, `env` (extra job environment), `agent_extra` (any other `agent.json` key). |
 | `lines` | `dict[str, float]` | Project line fair-share weights (for example `{"vision": 1.0, "llm": 1.5}`). |
 | `line_rules`, `line_exact`, `line_prefixes` | `list` / `dict` | Automatic line-name normalization rules applied to incoming jobs. |
 | `line_home` | `dict[str, str]` | Default home storage pool per line for `# outputs=` sync. |
@@ -134,6 +134,11 @@ Custom gates implement `name: str` and `check(specs: list[dict], ctx: dict) -> G
 | `protected_processes` | `list[str]` | `[]` | Command/process patterns excluded from orphan/D-state zombie process cleanup on the node (for example lab daemons, editors, or long-running local servers). |
 | `auto_update` | `bool` | `true` | Automatically fetch updated `agent.py` from Hub when `agent_sha` changes and `os.execv` without killing running jobs. |
 | `master_addr`, `master_port` | `str`, `int` | `"127.0.0.1"`, ephemeral | Optional DDP `MASTER_ADDR` / `MASTER_PORT` overrides for multi-GPU gang launches. |
+| `gpus` | `dict[str, dict]` | `{}` | GPU inventory (`{"0": {"total_gib": 80, "limit_gib": 78, "tier": "80g"}}`); rendered from the node's `gpus` in `cluster.json`. Without it the agent offers no GPU slots. |
+| `env` | `dict[str, str]` | `{}` | Extra environment variables for every job launched by this agent. |
+| `cpu_phys` | `int` | detected | Override the detected physical core count (containers, emulated hosts). |
+| `cpu_overload_mult` | `float` | `1.35` | Stop accepting new CPU work while 1-minute load exceeds this multiple of physical cores (`0` disables). |
+| `host_override` | `dict` | `{}` | Report a configured host size to the panel (`{"nproc": 128, "mem_total_gb": 1024}`) while keeping real usage; used by the live demo lab. |
 | `keep_no_bytecode` | `bool` | `false` | Preserve `PYTHONDONTWRITEBYTECODE`; by default the agent routes `.pyc` caches to a private local tmp dir (`0700`) to avoid slow shared-FS imports. |
 
 ---
@@ -155,6 +160,6 @@ Live mutable policy stored at `hub.json -> policy_path` (edited atomically via `
 
 ## 7. `dashboard.json` (Optional Panel Config)
 
-Passed via `--dash-config` to `x-sched panel`: defines `order` (machine card order), `machines` (display labels, `own_whole`, `retired`, `allowed_gpus`), and `lines` (`id`, `name`, `dark`, `light`, `prefixes`). Bundled `i18n.json` is merged automatically when `i18n` is omitted.
+Generated as `dashboard.config.json` by `x-sched render` / `x-sched up` (and passed to the panel automatically), or passed via `--dash-config` to `x-sched panel`: defines `order` (machine card order), `machines` (display labels, `subtitle`, `gpu_count`, `cpu_total`, `own_whole`, `retired`, `allowed_gpus`), and `lines` (`id`, `name`, `dark`, `light`, `prefixes`). Bundled `i18n.json` is merged automatically when `i18n` is omitted.
 
 See [examples/single-machine/](../examples/single-machine/) and [examples/multi-node-lab/](../examples/multi-node-lab/) for complete templates.

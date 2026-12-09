@@ -203,7 +203,7 @@ def _tool_cluster_status(_args: dict[str, Any]) -> dict[str, Any]:
         for sid, s in sorted((snap.get("slots") or {}).items()):
             if s.get("host") != host:
                 continue
-            on = [a for a in run_atts if a.get("slot") == sid]
+            on = [a for a in run_atts if a.get("slot") == sid or sid in (a.get("slots") or ())]
             booked_vram = round(sum(float((a.get("booked") or {}).get("vram") or 0.0) for a in on), 2)
             slots_out.append({
                 "slot": sid,

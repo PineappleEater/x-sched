@@ -33,10 +33,10 @@
 </div>
 
 <div align="center">
-  <img src="docs/demos/hero-storm.gif" alt="x-sched 本地演示：生产求解器将 18 个混合 GPU/CPU 作业分配到 4 台合成节点" width="100%"/>
+  <img src="docs/demos/dashboard.gif" alt="x-sched 实时面板在真实 4 节点集群上处理突发提交：KPI、单卡显存、排队原因和 GPU 时间线" width="100%"/>
   <sub><em>
-    <code>x-sched demo</code> 实录：生产环境使用的求解器把 18 个 GPU/CPU 混合作业分配到 4 台合成节点，
-    自动放宽不必要的硬绑定，并让 CPU 作业避开控制机。无需 GPU 即可本地体验。
+    实录：通过命令行批量提交 5 个作业时的真实面板画面。运行真实的 Hub、求解器和节点 Agent
+    （<code>x-sched demo --live</code>），仅 GPU 本身由模拟器提供。
   </em></sub>
 </div>
 
@@ -62,7 +62,7 @@ Slurm 和 Kubernetes 需要管理员和每台节点的 root 权限；靠 `tmux` 
 
 ```bash
 pip install x-sched                    # Python 3.10+，无第三方运行依赖
-x-sched demo                           # 可选：在合成的 4 节点实验室上体验实时面板
+x-sched demo --live                    # 可选：在笔记本上跑起真实 Hub + 面板 + 4 个 Agent（模拟 GPU）
 ```
 
 **一分钟内跑起第一个作业：**
@@ -81,6 +81,11 @@ x-sched run --gpus 2 -- torchrun --nproc_per_node=2 train.py
 ```
 
 不需要 `source env.sh`，远程节点也不需要逐台安装：节点 Agent 是一个纯标准库的单文件，由 Hub 通过 HTTP 下发并做 SHA 校验。
+
+<div align="center">
+  <img src="docs/demos/terminal.gif" alt="真实终端实录：在 4 节点集群上运行 x-sched run、ps、why 和 logs" width="100%"/>
+  <sub><em>真实终端实录：<code>why</code> 逐台解释为什么 40 GiB 作业需要排队，以及最快何时有卡空出。</em></sub>
+</div>
 
 <details>
 <summary><b>从源码安装及其他选项</b></summary>
@@ -112,14 +117,14 @@ x-sched install-agent --claude --codex --cursor
 
 之后直接用自然语言提要求：
 
-> *“把 gpu01 加进资源池，在空闲 GPU 上跑 train.py 的 5 个随机种子，不要影响同事的作业，跑完告诉我。”*
+> *“在空闲 GPU 上跑 whisper-small 的 4 个随机种子（每个 12 GB），不要动同事的作业，告诉我每个种子落在了哪张卡上。”*
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/agent-session-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="docs/assets/agent-session-light.svg">
-  <img alt="编程助手通过 x-sched 的 MCP 工具加入节点、查看容量、在空闲 GPU 上启动 5 个种子并汇报预计完成时间" src="docs/assets/agent-session-dark.svg" width="100%">
-</picture>
-<div align="center"><sub><em>示意会话：工具名为真实 MCP 工具，输出有删节，集群为合成数据。</em></sub></div>
+<div align="center">
+  <img src="docs/demos/agent.gif" alt="编程助手调用 x-sched 的 MCP 工具 cluster_status、run_job、list_jobs 和 why_job，右侧实时显示集群状态变化" width="100%"/>
+  <sub><em>
+    工具调用和返回均来自真实的 <code>x-sched mcp</code>（对接实时演示集群），右侧由 Hub 实时状态绘制；提示词与结语为录制脚本。
+  </em></sub>
+</div>
 
 <br/>
 
@@ -209,9 +214,9 @@ x-sched install-agent --claude --codex --cursor
 <tr>
 <td width="50%" valign="top">
 
-**在线借出 GPU。** 在 *可用*、*借出*、*停用* 之间切换共享服务器上的任意一张卡，或调整各项目线的公平份额，无需重启 Hub，也不会中断作业。
+**在线借出 GPU。** 点击共享服务器上的任意一张卡，在 *可用*、*借出*、*停用* 之间切换并点击 *Apply*，立即更新 Hub 策略且不中断正在运行的作业。
 
-<img src="docs/demos/live-policy-lend.gif" alt="在共享 A800 节点上在线借出 GPU" width="100%"/>
+<img src="docs/demos/lending.gif" alt="在规则页将共享 A800 的 7 号卡设为借出并实时生效" width="100%"/>
 
 </td>
 <td width="50%" valign="top">
@@ -223,14 +228,6 @@ x-sched install-agent --claude --codex --cursor
 </td>
 </tr>
 </table>
-
-<details>
-<summary><b>底层命令行 <code>xctl</code>：状态、解释与性能凭据</b></summary>
-<br/>
-<div align="center">
-  <img src="docs/demos/cli-xctl.gif" alt="xctl 命令行：集群状态、调度解释与性能凭据生成" width="92%"/>
-</div>
-</details>
 
 ## 工作原理
 
@@ -267,7 +264,7 @@ x-sched 面向没有专职运维、硬件以用户态方式混合使用的中小
 | 深色（默认） | 浅色 |
 |:---:|:---:|
 | ![概览，深色主题](docs/screenshots/overview-dark.png) | ![概览，浅色主题](docs/screenshots/overview-light.png) |
-| **24 小时 GPU / CPU 时间线** | **中英双语界面（EN / ZH 切换）** |
+| **GPU / CPU 时间线** | **中英双语界面（EN / ZH 切换）** |
 | ![时间线，深色主题](docs/screenshots/timeline-dark.png) | ![概览，中文界面](docs/screenshots/overview-zh.png) |
 
 <details>
@@ -332,7 +329,7 @@ Hub 休眠时，远程节点上已经在运行的作业会继续运行；排队�
 欢迎提交 Issue 和 Pull Request，请先阅读 [CONTRIBUTING.md](CONTRIBUTING.md)。全部检查可离线运行，约 25 秒：
 
 ```bash
-python3 -W ignore::ResourceWarning -m unittest discover -s tests -p "test_*.py"   # 450 个测试
+python3 -W ignore::ResourceWarning -m unittest discover -s tests -p "test_*.py"   # 461 个测试
 python3 scripts/build_agent.py --check      # 单文件 Agent 与 x_sched/agent_src/ 保持一致
 python3 scripts/scan_hygiene.py .           # 密钥、个人路径、内网 IP 扫描
 python3 scripts/release/check_release.py    # 版本号、wheel/sdist、Agent 打包、卫生检查

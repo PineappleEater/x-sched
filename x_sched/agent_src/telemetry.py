@@ -931,6 +931,11 @@ class TelemetryMixin:
                     self.host_load1m = None
                 prev = cur
                 avail, total = effective_available_gib()
+                ho = self.cfg.get('host_override') or {}    # virtual/emulated hosts: report configured size, keep real usage
+                if ho.get('mem_total_gb'):
+                    used = max(0.0, total - avail)
+                    total = float(ho['mem_total_gb'])
+                    avail = max(0.0, total - used)
                 disks = []
                 for d in [self.cfg.get('disk_path')] + list(self.cfg.get('disk_paths') or []):
                     if d:
@@ -948,8 +953,8 @@ class TelemetryMixin:
                     pr = _read_json(self.path('progress', n + '.json'))
                     if isinstance(pr, dict):
                         prog[n] = pr
-                body = dict(host=self.host, ts=t0, gpus=gpus, gproc=gp, gproc_ts=gp_ts, cpu_busy_pct=busy, cpu_cores=cur[2],
-                            nproc=os.cpu_count(), load1=os.getloadavg()[0], mem_total_gb=total, mem_avail_gb=avail, disks=disks,
+                body = dict(host=self.host, ts=t0, gpus=gpus, gproc=gp, gproc_ts=gp_ts, cpu_busy_pct=busy, cpu_cores=int(ho.get('nproc') or cur[2]),
+                            nproc=int(ho.get('nproc') or os.cpu_count() or 1), load1=os.getloadavg()[0], mem_total_gb=total, mem_avail_gb=avail, disks=disks,
                             progress=prog, own_whole=bool(self.cfg.get('own_whole')),
                             cpu_own_cores=getattr(self, 'own_cpu_cores', None), mem_own_gb=getattr(self, 'own_mem_gib', None),
                             cpu_by_job=cbj, cpu_grant_by_job=cgj)
