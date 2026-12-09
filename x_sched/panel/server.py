@@ -122,7 +122,7 @@ class Adapter:
         st = {'lend': 'lent'}.get(c.get('state'), c.get('state') or 'use')
         return {'state': st, 'note': c.get('note', ''), 'since': c.get('since'), 'by': c.get('by') or 'hub'}
 
-    def job(self, aid, a, t, tl, slot, now):
+    def job(self, aid, a, t, tl, slot, now, slots=None):
         b, ms, r = a.get('booked') or {}, a.get('measured') or {}, a.get('receipt') or {}
         p = (tl.get('progress') or {}).get(a.get('task')) or {}
         rate = ms.get('rate_per_s') or r.get('rate_per_s')
@@ -135,7 +135,12 @@ class Adapter:
                     'stale_s': r1(now - p.get('ts', now), 1), 'ts': p.get('ts'), 't0': p.get('t0'), 'metrics': p.get('metrics') or {}}
         ram = ms.get('ram') or r.get('host_pss_peak_gib')
         over = a.get('ram_over') or (round(ram / t['ram_gib'], 2) if ram and t.get('ram_gib') and ram / t['ram_gib'] > 1.5 else None)
-        return {'name': a.get('task'), 'attempt': aid, 'gpu': None if slot.get('index') is None else str(slot['index']),
+        # Multi-GPU gang jobs occupy every slot in `a['slots']`, reported comma-separated (`"0,1"`) to match panel JS
+        idxs = [str((slots or {}).get(sid, {}).get('index')) for sid in (a.get('slots') or []) if (slots or {}).get(sid, {}).get('index') is not None]
+        if not idxs and slot.get('index') is not None:
+            idxs = [str(slot['index'])]
+        gpu_str = ','.join(idxs) if idxs else None
+        return {'name': a.get('task'), 'attempt': aid, 'gpu': gpu_str,
                 'gib': r1(b.get('vram', t.get('gpu_gib') or 0), 2), 'gpu_gib': r1(b.get('vram', t.get('gpu_gib') or 0), 2),
                 'gpu_gib_declared': t.get('gpu_gib'), 'cpu': b.get('cpu', t.get('cpu')), 'line': t.get('line'), 'card': t.get('card', ''),
                 't0': a.get('started_ts') or a.get('dispatched_ts'), 'est_h': r1((t.get('est_s') or 0) / 3600, 2) or None,
@@ -146,7 +151,7 @@ class Adapter:
 
     def machine(self, h, m, hv, t, hs, runs, tasks, policy, now):
         slots = {s['id']: s for s in hs.values()}
-        jobs = [self.job(aid, a, tasks.get(a.get('task')) or {}, t, slots.get(a.get('slot')) or {}, now) for aid, a in runs]
+        jobs = [self.job(aid, a, tasks.get(a.get('task')) or {}, t, slots.get(a.get('slot')) or {}, now, slots) for aid, a in runs]
         gp, whole = t.get('gproc') or {}, bool(t.get('own_whole'))
         rows = {str(g.get('i')): g for g in t.get('gpus') or []}
         for i, s in hs.items():                                   # Include GPUs without telemetry (offline/booked slots)
@@ -154,7 +159,7 @@ class Adapter:
         gpus, fg, avail, res, lres = [], [], {}, {}, {}
         for i in sorted(rows, key=lambda x: (len(x), x)):
             g, s = rows[i], hs.get(i, {})
-            gj = [j for j in jobs if j['gpu'] == i]
+            gj = [j for j in jobs if j.get('gpu') is not None and i in str(j['gpu']).split(',')]
             booked = sum(j['gib'] or 0 for j in gj)
             used, tot = float(g.get('used') or 0) / 1024, float(g.get('total') or 0) / 1024
             if (gp.get(i) or {}).get('exact'):
@@ -343,12 +348,17 @@ class History:
     def _hydrate_ring(self, now):
         """Preload the last 2h of minute rows from SQLite into the 10s ring so restarts keep short-window trends."""
         rows = self.db.execute('SELECT host, t, data FROM frame WHERE t >= ? ORDER BY t', (int(now) - 7200,)).fetchall()
+        max_ts = 0.0
         for h, t, d in rows:
             fr = json.loads(d)
             for off in (0, 10, 20, 30, 40, 50):
                 ts = t + off
                 if ts <= now:
                     self.ring[h].append(dict(fr, ts=ts))
+                    if ts > max_ts:
+                        max_ts = ts
+        if max_ts and now - max_ts <= 90:
+            self.last10 = now                                       # avoid recording a 0-host startup dip right after hydration
 
     def observe(self, frames, kpi, live, now):
         if now - self.last10 < 10:
@@ -364,8 +374,12 @@ class History:
         with self.lock:
             for h, row in live.items():
                 for j in row.get('jobs') or []:
-                    self.db.execute('INSERT INTO job VALUES (?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET end=excluded.end, data=excluded.data',
-                                    (j['attempt'], h, j['gpu'], j['t0'] or now, now, json.dumps(j, ensure_ascii=False)))
+                    gpus = str(j['gpu']).split(',') if j.get('gpu') is not None else [None]
+                    for k, g in enumerate(gpus):
+                        jid = j['attempt'] if k == 0 else f"{j['attempt']}#{g}"
+                        jdoc = j if k == 0 and len(gpus) == 1 else dict(j, gpu=g)
+                        self.db.execute('INSERT INTO job VALUES (?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET end=excluded.end, data=excluded.data',
+                                        (jid, h, g, j['t0'] or now, now, json.dumps(jdoc, ensure_ascii=False)))
 
     def flush(self):
         with self.lock:

@@ -6,6 +6,7 @@ import json
 import os
 import re
 import tempfile
+import time
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
@@ -63,7 +64,7 @@ class LiveLabTests(unittest.TestCase):
             self.assertAlmostEqual(st["gpus"]["2"]["mem_used_mib"], 40960 + 420, delta=1)
             self.assertLessEqual(st["gpus"]["2"]["util_pct"], 100)
             self.assertAlmostEqual(st["gpus"]["0"]["external_mib"], 61.4 * 1024, delta=61.4 * 1024 * 0.02)
-            self.assertEqual(st["gpus"]["3"]["mem_used_mib"], 420.0)       # dead process report was dropped
+            self.assertEqual(st["gpus"]["3"]["mem_used_mib"], 12.0)        # dead process report was dropped (idle driver baseline)
             self.assertFalse((sim / "2.json").exists())
 
     def test_sim_job_writes_progress_logs_and_clears_gpu_report(self):
@@ -144,6 +145,60 @@ class PanelRealModeTests(unittest.TestCase):
         # Regression: an i18n extraction turned `return "..."` into `return_I(...)`, crashing the real-mode overview.
         src = (REPO / "x_sched" / "panel" / "static" / "index.html").read_text(encoding="utf-8")
         self.assertIsNone(re.search(r"[A-Za-z0-9$]_I\(", src))
+
+    def test_panel_html_styles_dynamic_memory_bar_lines(self):
+        # Regression: custom cluster lines (e.g. nlp, speech) were transparent in `.r4-memory-bar` because only
+        # legacy hardcoded class names had CSS backgrounds, leaving an empty dark gap before the grey "Others" bar.
+        src = (REPO / "x_sched" / "panel" / "static" / "index.html").read_text(encoding="utf-8")
+        self.assertIn(".r4-memory-bar .line-${id}{background:var(--line-${id})}", src)
+        self.assertNotIn(".r4-memory-bar .line-sm{", src)
+        self.assertNotIn(".r4-memory-bar .line-vision{", src)
+
+    def test_gang_job_attributes_all_occupied_gpus_to_ours(self):
+        # Regression: a 2-GPU gang attempt (`slots: ["gpu-node-b/0", "gpu-node-b/1"]`) only attributed GPU 0 to
+        # `Ours`, leaking GPU 1's VRAM into `Others` and leaving GPU 1 absent on the Timeline.
+        ad = panel.Adapter({"machines": {"gpu-node-b": {"label": "H200 node"}}}, {})
+        now = time.time()
+        snap = {
+            "tasks": {"qwen-sft": {"state": "running", "gpu_gib": 80.0, "cpu": 8, "line": "nlp"}},
+            "attempts": {"qwen-sft~1": {
+                "task": "qwen-sft", "host": "gpu-node-b", "slot": "gpu-node-b/0",
+                "slots": ["gpu-node-b/0", "gpu-node-b/1"], "state": "running",
+                "started_ts": now - 60, "booked": {"vram": 80.0, "cpu": 8},
+            }},
+            "hosts": {"gpu-node-b": {"last": now, "stale": False, "tele": {
+                "gpus": [
+                    {"i": "0", "name": "H200", "used": 70 * 1024, "total": 141 * 1024, "util": 92.0},
+                    {"i": "1", "name": "H200", "used": 70 * 1024, "total": 141 * 1024, "util": 91.0},
+                ],
+            }}},
+            "slots": {
+                "gpu-node-b/0": {"host": "gpu-node-b", "index": 0, "vram": 141.0, "state": "up"},
+                "gpu-node-b/1": {"host": "gpu-node-b", "index": 1, "vram": 141.0, "state": "up"},
+            },
+        }
+        live, frames = ad.machines(snap, {}, {}, now)
+        row, fr = live["gpu-node-b"], frames["gpu-node-b"]
+        self.assertEqual(row["jobs"][0]["gpu"], "0,1")
+        for g in fr["gpus"]:
+            self.assertAlmostEqual(g["own"], 70.0, places=1)
+            self.assertAlmostEqual(g["other"], 0.0, places=1)
+            self.assertAlmostEqual(g["own_by_line"]["nlp"], 70.0, places=1)
+        # History.observe must also record both GPU lanes for Timeline rendering.
+        with tempfile.TemporaryDirectory() as td:
+            h = panel.History(str(Path(td) / "hist.sqlite"))
+            h.observe(frames, {"own_gib": 140.0}, live, now)
+            rows = h.jobs(now - 120, now + 10)
+            self.assertEqual(sorted(g for _host, g, *_ in rows), ["0", "1"])
+
+    def test_hydrate_ring_defers_immediate_cold_sample(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            live.build_lab(root, port=18995, panel_port=8805)
+            live.seed_history(root, hours=2)
+            db = live.lab_paths(root)["state"] / "panel-history.sqlite"
+            h = panel.History(str(db))
+            self.assertGreater(h.last10, time.time() - 5.0)
 
 
 class CliHumanOutputTests(unittest.TestCase):

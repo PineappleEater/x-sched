@@ -93,7 +93,8 @@ def build_lab(root: Path, port: int = 18990, panel_port: int = 8799, speed: floa
             # All emulated nodes share this one machine's RAM/disk, so keep the real host guards from tripping on a laptop.
             "mem_floor_gib": 0.5,
             "disk_floor_gib": 1.0,
-            "agent_extra": {"cpu_overload_mult": 0, "cpu_phys": hw["cpu"], "host_override": {"nproc": hw["cpu"], "mem_total_gb": hw["ram"]}},             # host load is shared by all emulated nodes
+            "agent_extra": {"cpu_overload_mult": 0, "cpu_phys": hw["cpu"],
+                            "host_override": {"nproc": hw["cpu"], "mem_total_gb": hw["ram"], "emulate_cpu": True, "emulate_mem": True}},             # host load is shared by all emulated nodes
             "gpu_source": f"statusfile:{paths['gpu'] / (h + '.json')}",
             "gpu_total_gib": hw["total"],
             "tier": hw["tier"],
@@ -154,8 +155,9 @@ class GpuEmulator(threading.Thread):
                 ext_gib, ext_util, _label = COLLEAGUES.get((h, g), (0.0, 0.0, ""))
                 ext_mib = ext_gib * 1024 * (1 + 0.01 * self.rng.uniform(-1, 1)) if ext_gib else 0.0
                 u = min(100.0, util + (ext_util + self.rng.uniform(-4, 4) if ext_gib else 0.0))
+                ctx_mib = 420.0 if (mem > 0.0 or ext_mib > 0.0) else 12.0
                 gpus[g] = {
-                    "mem_used_mib": round(min(hw["total"] * 1024, mem + ext_mib + 420), 1),   # +driver/context overhead
+                    "mem_used_mib": round(min(hw["total"] * 1024, mem + ext_mib + ctx_mib), 1),   # +driver/context overhead
                     "mem_total_mib": hw["total"] * 1024,
                     "util_pct": round(max(0.0, u), 1),
                     "temp_c": round(31 + 0.47 * u + self.rng.uniform(-1, 1), 1),
@@ -182,25 +184,25 @@ def catalog() -> list[dict]:
     """A realistic multi-line ML lab workload: GPU training, co-locatable evals, CPU prep, and DAG chains."""
     jobs: list[dict] = []
     for s in range(4):
-        jobs.append(dict(name=f"llama3-8b-lora-s{s}", line="nlp", gpu="38G", cmd=f"python train.py --model llama3-8b --lora --lr 2e-4 --seed {s}"))
-    jobs.append(dict(name="qwen2.5-7b-sft", line="nlp", gpu="68G", gpus=2, cmd="python train.py --model qwen2.5-7b --epochs 2"))
+        jobs.append(dict(name=f"llama3-8b-lora-s{s}", line="nlp", gpu="44G", cmd=f"python train.py --model llama3-8b --lora --lr 2e-4 --seed {s}"))
+    jobs.append(dict(name="qwen2.5-7b-sft", line="nlp", gpu="82G", gpus=2, cmd="python train.py --model qwen2.5-7b --epochs 2"))
     for f in range(3):
-        jobs.append(dict(name=f"vit-b16-in1k-f{f}", line="vision", gpu="18G", cmd=f"python train.py --model vit-b16 --fold {f}"))
+        jobs.append(dict(name=f"vit-b16-in1k-f{f}", line="vision", gpu="24G", cmd=f"python train.py --model vit-b16 --fold {f}"))
     for f in range(2):
-        jobs.append(dict(name=f"esm2-650m-cv-f{f}", line="bio", gpu="24G", cmd=f"python train.py --model esm2-650m --fold {f}"))
-    jobs.append(dict(name="sam2-finetune-coco", line="vision", gpu="28G", cmd="python train.py --model sam2-hiera-l --epochs 4"))
-    jobs.append(dict(name="sdxl-dreambooth-dog", line="vision", gpu="20G", cmd="python train.py --model sdxl-base --epochs 2"))
+        jobs.append(dict(name=f"esm2-650m-cv-f{f}", line="bio", gpu="30G", cmd=f"python train.py --model esm2-650m --fold {f}"))
+    jobs.append(dict(name="sam2-finetune-coco", line="vision", gpu="26G", cmd="python train.py --model sam2-hiera-l --epochs 4"))
+    jobs.append(dict(name="sdxl-dreambooth-dog", line="vision", gpu="26G", cmd="python train.py --model sdxl-base --epochs 2"))
     for s in range(2):
-        jobs.append(dict(name=f"whisper-small-ft-s{s}", line="speech", gpu="11G", cmd=f"python train.py --model whisper-small --seed {s}"))
+        jobs.append(dict(name=f"whisper-small-ft-s{s}", line="speech", gpu="14G", cmd=f"python train.py --model whisper-small --seed {s}"))
     jobs.append(dict(name="tokenize-c4-shard07", line="nlp", cpu_only=True, cpu=8, cmd="python preprocess.py --model c4-en --shards 28"))
     jobs.append(dict(name="extract-librispeech-mel", line="speech", cpu_only=True, cpu=8, cmd="python preprocess.py --model librispeech --shards 24"))
     jobs.append(dict(name="msa-align-uniref50", line="bio", cpu_only=True, cpu=8, cmd="python preprocess.py --model uniref50 --shards 20"))
     jobs.append(dict(name="mmlu-eval-llama3-8b", line="nlp", gpu="16G", cmd="python evaluate.py --model llama3-8b --task mmlu"))
-    jobs.append(dict(name="wav2vec2-eval-librispeech", line="speech", gpu="8G", cmd="python evaluate.py --model wav2vec2-base --task librispeech"))
-    jobs.append(dict(name="protein-fold-eval-casp15", line="bio", gpu="14G", cmd="python evaluate.py --model esm2-650m --task casp15"))
+    jobs.append(dict(name="wav2vec2-eval-librispeech", line="speech", gpu="10G", cmd="python evaluate.py --model wav2vec2-base --task librispeech"))
+    jobs.append(dict(name="protein-fold-eval-casp15", line="bio", gpu="16G", cmd="python evaluate.py --model esm2-650m --task casp15"))
     for f in range(2):
-        jobs.append(dict(name=f"yolov8m-coco-f{f}", line="vision", gpu="10G", cmd=f"python train.py --model yolov8m --fold {f}"))
-    jobs.append(dict(name="gemma2-9b-dpo", line="nlp", gpu="56G", cmd="python train.py --model gemma2-9b --epochs 1"))
+        jobs.append(dict(name=f"yolov8m-coco-f{f}", line="vision", gpu="12G", cmd=f"python train.py --model yolov8m --fold {f}"))
+    jobs.append(dict(name="gemma2-9b-dpo", line="nlp", gpu="48G", cmd="python train.py --model gemma2-9b --epochs 1"))
     jobs.append(dict(name="clip-vitl-retrieval-eval", line="vision", gpu="14G", cmd="python evaluate.py --model clip-vit-l --task coco-retrieval"))
     # Downstream DAG jobs waiting on active training runs so the Queue shows live dependency tracking.
     jobs.append(dict(name="eval-llama3-after-s0", line="nlp", gpu="16G", after="llama3-8b-lora-s0",
@@ -241,29 +243,29 @@ _HIST_TEMPLATES: dict[str, list[tuple[str, str, float, float, int]]] = {
         ("qwen2.5-rag-eval", "nlp", 18.0, 1.8, 4),
     ],
     "80g": [
-        ("llama3-8b-sft", "nlp", 44.0, 4.2, 8),
-        ("vit-huge-pretrain", "vision", 48.0, 4.6, 8),
-        ("esm2-3b-finetune", "bio", 52.0, 3.8, 8),
-        ("whisper-large-v3", "speech", 36.0, 3.4, 8),
-        ("sdxl-lora-sweep", "vision", 38.0, 3.2, 8),
-        ("mistral-7b-dpo", "nlp", 46.0, 4.0, 8),
+        ("llama3-8b-sft", "nlp", 38.0, 4.2, 8),
+        ("vit-huge-pretrain", "vision", 40.0, 4.6, 8),
+        ("esm2-3b-finetune", "bio", 42.0, 3.8, 8),
+        ("whisper-large-v3", "speech", 32.0, 3.4, 8),
+        ("sdxl-lora-sweep", "vision", 34.0, 3.2, 8),
+        ("mistral-7b-dpo", "nlp", 39.0, 4.0, 8),
     ],
     "80g_coloc": [
-        ("mmlu-eval", "nlp", 16.0, 1.8, 4),
-        ("clip-retrieval", "vision", 14.0, 1.6, 4),
+        ("mmlu-eval", "nlp", 14.0, 1.8, 4),
+        ("clip-retrieval", "vision", 12.0, 1.6, 4),
         ("librispeech-eval", "speech", 10.0, 1.5, 4),
-        ("casp15-score", "bio", 16.0, 1.9, 4),
+        ("casp15-score", "bio", 14.0, 1.9, 4),
     ],
     "141g": [
-        ("qwen2.5-32b-sft", "nlp", 96.0, 5.5, 12),
-        ("llama3-70b-qlora", "nlp", 108.0, 6.2, 12),
-        ("alphafold-msa-ft", "bio", 88.0, 4.8, 12),
-        ("internvl-26b-sft", "vision", 92.0, 5.0, 12),
+        ("qwen2.5-32b-sft", "nlp", 76.0, 5.5, 12),
+        ("llama3-70b-qlora", "nlp", 84.0, 6.2, 12),
+        ("alphafold-msa-ft", "bio", 72.0, 4.8, 12),
+        ("internvl-26b-sft", "vision", 78.0, 5.0, 12),
     ],
     "141g_coloc": [
-        ("gsm8k-eval-batch", "nlp", 22.0, 2.2, 4),
-        ("coco-det-eval", "vision", 18.0, 2.0, 4),
-        ("bio-embed-infer", "bio", 20.0, 2.4, 4),
+        ("gsm8k-eval-batch", "nlp", 18.0, 2.2, 4),
+        ("coco-det-eval", "vision", 16.0, 2.0, 4),
+        ("bio-embed-infer", "bio", 16.0, 2.4, 4),
     ],
     "24g": [
         ("yolov8m-coco", "vision", 12.0, 2.4, 6),
@@ -299,7 +301,7 @@ def seed_history(root: Path, hours: int = 24) -> int:
 
     now = time.time()
     start_ts = now - hours * 3600
-    cutoff_ts = now - 90.0                                     # leave a tiny handoff before live jobs start
+    cutoff_ts = now - 10.0                                     # seamless handoff right into live jobs
     rng = random.Random(42)
 
     # 1. Build a dense 24h schedule across every GPU lane (plus second co-located track on big GPUs) and CPU lanes.
@@ -385,7 +387,7 @@ def seed_history(root: Path, hours: int = 24) -> int:
     total_cards = sum(hw["n"] for hw in NODES.values())
     total_gib = sum(hw["n"] * hw["total"] for hw in NODES.values())
     t_start_m = int(start_ts // 60) * 60
-    t_end_m = int((now - 60) // 60) * 60
+    t_end_m = int(now // 60) * 60
     frame_rows, kpi_rows = [], []
 
     for m_idx, tm in enumerate(range(t_start_m, t_end_m + 60, 60)):

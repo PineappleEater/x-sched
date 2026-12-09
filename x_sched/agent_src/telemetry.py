@@ -948,15 +948,28 @@ class TelemetryMixin:
                     names = [j['name'] for j in self.jobs.values()]
                     cbj = {j['name']: j.get('cpu_cores') for j in self.jobs.values() if j.get('cpu_cores') is not None}
                     cgj = {j['name']: j.get('cpu_granted') or j.get('cpu') for j in self.jobs.values()}
+                nproc_eff = int(ho.get('nproc') or cur[2])
+                own_cpu = getattr(self, 'own_cpu_cores', None)
+                own_mem = getattr(self, 'own_mem_gib', None)
+                if ho.get('emulate_cpu'):
+                    # Emulated nodes share one local machine; derive host CPU usage from active jobs' granted cores.
+                    est_own = min(float(nproc_eff), sum(float(v or 0) for v in cgj.values()))
+                    own_cpu = round(est_own, 1)
+                    busy = round(min(96.0, 100.0 * (est_own + nproc_eff * 0.08) / max(1.0, float(nproc_eff))), 1)
+                if ho.get('mem_total_gb') and ho.get('emulate_mem'):
+                    total = float(ho['mem_total_gb'])
+                    est_mem = min(total * 0.82, round(total * 0.14 + len(names) * 14.0, 1))
+                    own_mem = round(min(est_mem, len(names) * 14.0), 1)
+                    avail = round(max(0.0, total - est_mem), 1)
                 prog = {}
                 for n in names:
                     pr = _read_json(self.path('progress', n + '.json'))
                     if isinstance(pr, dict):
                         prog[n] = pr
-                body = dict(host=self.host, ts=t0, gpus=gpus, gproc=gp, gproc_ts=gp_ts, cpu_busy_pct=busy, cpu_cores=int(ho.get('nproc') or cur[2]),
+                body = dict(host=self.host, ts=t0, gpus=gpus, gproc=gp, gproc_ts=gp_ts, cpu_busy_pct=busy, cpu_cores=nproc_eff,
                             nproc=int(ho.get('nproc') or os.cpu_count() or 1), load1=os.getloadavg()[0], mem_total_gb=total, mem_avail_gb=avail, disks=disks,
                             progress=prog, own_whole=bool(self.cfg.get('own_whole')),
-                            cpu_own_cores=getattr(self, 'own_cpu_cores', None), mem_own_gb=getattr(self, 'own_mem_gib', None),
+                            cpu_own_cores=own_cpu, mem_own_gb=own_mem,
                             cpu_by_job=cbj, cpu_grant_by_job=cgj)
                 recent.append(dict(ts=t0, cpu=busy, g=[[g['i'], g['used'], g['util']] for g in gpus]))
                 del recent[:-30]

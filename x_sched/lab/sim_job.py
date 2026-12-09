@@ -119,16 +119,17 @@ def main(kind: str, argv: list[str] | None = None) -> int:
         else:
             _log(f"[{job}] host={host} devices={dev} world_size={world} vram_budget={gib:g}GiB")
             _log(f"loading {args.model} weights (bf16) ...")
-            load_s = min(14.0, duration * 0.08)
-            steps_load = 6
+            load_s = min(5.0, duration * 0.05)
+            steps_load = 4
             for i in range(1, steps_load + 1):
                 if stop["sig"]:
                     break
                 time.sleep(load_s / steps_load)
-                rep.publish(target_mem * (0.18 + 0.5 * i / steps_load), 4.0)
+                rep.publish(target_mem * (0.55 + 0.45 * i / steps_load), 20.0 + 14.0 * i)
                 _progress(0, 1, t0, "loading", {})
-                if i in (2, 4, 6):
-                    _log(f"  loaded shard {i // 2}/3  ({target_mem * 0.22 * i / 2:.1f} GiB on device)")
+                if i in (1, 2, 4):
+                    shard = 1 if i == 1 else (2 if i == 2 else 3)
+                    _log(f"  loaded shard {shard}/3  ({target_mem * shard / 3:.1f} GiB on device)")
             if kind == "train":
                 total_steps = args.epochs * 1000
                 _log(f"starting training: epochs={args.epochs} steps={total_steps} lr={args.lr} seed={args.seed}"
