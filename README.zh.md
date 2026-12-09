@@ -104,27 +104,28 @@ pip install -e . && x-sched demo
 
 集群拓扑、SSH 别名、存储池和项目线配置统一保存在仓库外部的单文件配置中（默认 `~/.xkernel/cluster.json`，模板见 [examples/cluster.example.json](examples/cluster.example.json)）。
 
-### 方式 A：单文件配置与启动
+### 方式 A：零摩擦 4 步上手
 
 ```bash
 # 1. 在工作站或 Hub 主机安装（Python 3.10+，无第三方运行依赖）
 pip install -e .
 
-# 2. 生成 ~/.xkernel/cluster.json、HMAC 密钥及编译后的配置
-#    默认策略为 "default"（宽松模式：无需填写 perf_receipt 或 pin_reason）
-x-sched init ~/.xkernel/cluster.json --host workstation --nodes gpu01,gpu02 --work ~/workspace
+# 2. 一键启动 Hub（:18800）、Web 面板（:8791）与本机 Agent
+#    首次运行会自动初始化 ~/.xkernel 并探测本机 GPU（默认宽松策略，不拦作业）
+x-sched up
 
-# 3. 启动 Hub（:18800）、Web 面板（:8791）、SSH 反向隧道及本地/远端 Agent
-#    远端节点只需 Python 3.10+ 与 SSH 连通，无需克隆仓库或安装依赖
-x-sched up ~/.xkernel/cluster.json
+# 3. （可选）接入远端 SSH 服务器 —— 自动探测 GPU 型号/显存、CPU 与内存并上线，无需手写 JSON
+x-sched node add gpu01
 
-# 4. 加载环境变量并提交作业
-source ~/.xkernel/env.sh
-xctl status
-xctl submit --name hello-gpu --cmd 'python3 train.py' --gpu-gib 12 --cpu 4
-xctl submit --name ddp-2gpu --cmd 'torchrun --nproc_per_node=$XP_GPUS train.py' --gpus 2 --gpu-gib 20 --cpu 8
-xctl why hello-gpu
+# 4. 任意终端直接跑作业（无需 source env.sh，自动命名与校验）
+x-sched run -- python train.py
+x-sched run --gpu 12G --gpus 2 -- torchrun --nproc_per_node=$XP_GPUS train.py
+x-sched ps
+x-sched logs <job-name>
+x-sched why <job-name>
 ```
+
+如需精细定制多机拓扑或全部低层控制项，可继续使用 `x-sched init` 与 `xctl` / `x-sched ctl`。
 
 ### 启用 `strict-lab` 效率策略
 

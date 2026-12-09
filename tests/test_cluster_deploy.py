@@ -237,7 +237,7 @@ class ClusterConfigAndDeployTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             buf = io.StringIO()
             with redirect_stdout(buf):
-                rc = xcli.main(["install-skill", "--target", td])
+                rc = xcli.main(["install-skill", "--target", td, "--json"])
             self.assertEqual(rc, 0)
             out = json.loads(buf.getvalue())
             self.assertTrue(out["ok"])

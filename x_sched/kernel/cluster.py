@@ -678,6 +678,18 @@ def render_cluster(doc_or_path: dict | str | os.PathLike[str], dry_run: bool = F
         env_sh_path.write_text(env_sh_text, encoding="utf-8")
         os.chmod(env_sh_path, 0o600)
         written.append(str(env_sh_path))
+
+        xctl_cfg_path = state_dir / "xctl.json"
+        xctl_doc = {
+            "hub": hub_url_client,
+            "id": "admin",
+            "key_file": str(keys_dir / "admin.key"),
+            "state_dir": str(state_dir),
+            "cluster_config": str(cluster_out),
+            "panel_port": panel_port,
+        }
+        _atomic_json(xctl_cfg_path, xctl_doc)
+        os.chmod(xctl_cfg_path, 0o600)
         reset_profile_cache()
 
     return {
@@ -688,6 +700,7 @@ def render_cluster(doc_or_path: dict | str | os.PathLike[str], dry_run: bool = F
         "hub_json": str(state_dir / "hub.json"),
         "policy_json": str(policy_path),
         "env_sh": str(env_sh_path),
+        "xctl_json": str(state_dir / "xctl.json"),
         "hub_url": hub_url_client,
         "panel_port": panel_port,
         "policy_profile": policy_name,
@@ -1157,3 +1170,260 @@ def stop_cluster(doc_or_path: dict | str | os.PathLike[str], ssh_bin: str = "ssh
 
     tunnels = manage_tunnels(doc, action="stop", ssh_bin=ssh_bin)
     return {"ok": True, "state_dir": str(state_dir), "stopped": stopped, "tunnels": tunnels}
+
+
+# ---------------------------------------------------------------- Hardware probe & ergonomic node management
+_PROBE_PY = r"""
+import json, os, shutil, socket, subprocess
+gpus = []
+smi = shutil.which("nvidia-smi") or ("/usr/bin/nvidia-smi" if os.path.isfile("/usr/bin/nvidia-smi") else None)
+if smi:
+    try:
+        r = subprocess.run([smi, "--query-gpu=index,name,memory.total", "--format=csv,noheader,nounits"],
+                           capture_output=True, text=True, timeout=6)
+        if r.returncode == 0:
+            for ln in r.stdout.strip().splitlines():
+                parts = [p.strip() for p in ln.split(",")]
+                if len(parts) >= 3:
+                    mib = float(parts[2])
+                    gib = round(mib / 1024.0, 1)
+                    tier = f"{int(round(gib))}g"
+                    gpus.append({"index": parts[0], "name": parts[1], "total_gib": gib,
+                                 "limit_gib": round(max(1.0, gib - 2.0), 1), "tier": tier})
+    except Exception:
+        pass
+ram_gib = None
+try:
+    with open("/proc/meminfo", encoding="utf-8") as fh:
+        for ln in fh:
+            if ln.startswith("MemTotal:"):
+                ram_gib = round(int(ln.split()[1]) / (1024 * 1024), 1)
+                break
+except OSError:
+    try:
+        r = subprocess.run(["sysctl", "-n", "hw.memsize"], capture_output=True, text=True, timeout=3)
+        if r.returncode == 0 and r.stdout.strip().isdigit():
+            ram_gib = round(int(r.stdout.strip()) / (1024 ** 3), 1)
+    except Exception:
+        pass
+home = os.path.expanduser("~")
+ws = os.path.join(home, "workspace")
+print(json.dumps({
+    "ok": True,
+    "hostname": socket.gethostname().split(".")[0],
+    "cpus": os.cpu_count() or 1,
+    "ram_gib": ram_gib,
+    "gpus": gpus,
+    "work": ws if os.path.isdir(ws) else home,
+    "python": shutil.which("python3") or "python3",
+}))
+""".strip()
+
+
+def probe_host_hardware(ssh_host: str = "", ssh_bin: str = "ssh", timeout: int = 12) -> dict:
+    """Inspect local or remote SSH host hardware (GPUs, CPU cores, RAM, workspace, python3)."""
+    if not ssh_host:
+        cmd = [sys.executable, "-c", _PROBE_PY]
+    else:
+        cmd = [
+            ssh_bin, "-o", "BatchMode=yes", "-o", "ConnectTimeout=8",
+            "-o", "StrictHostKeyChecking=accept-new",
+            ssh_host, f"python3 -c {shlex.quote(_PROBE_PY)}",
+        ]
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return {"ok": False, "error": str(e)}
+    if r.returncode != 0:
+        err = (r.stderr or r.stdout or f"exit {r.returncode}").strip().splitlines()
+        return {"ok": False, "error": err[-1] if err else f"exit {r.returncode}"}
+    try:
+        out = json.loads((r.stdout or "").strip().splitlines()[-1])
+        if isinstance(out, dict):
+            out.setdefault("ok", True)
+            return out
+    except (ValueError, IndexError):
+        pass
+    return {"ok": False, "error": f"unexpected probe output: {(r.stdout or '')[:160]}"}
+
+
+def ensure_default_cluster(
+    config_path: str | os.PathLike[str] | None = None,
+    *,
+    host: str | None = None,
+    work: str | None = None,
+    policy_profile: str = "default",
+    probe_local: bool = True,
+) -> tuple[Path, bool]:
+    """Return an existing cluster.json path, or auto-scaffold ~/.xkernel/cluster.json on first run.
+    Returns (cluster_json_path, was_created)."""
+    existing = find_cluster_config(config_path)
+    if existing is not None:
+        return existing, False
+    if config_path is not None:
+        cand = Path(config_path).expanduser()
+        cluster_file = (cand / "cluster.json") if (cand.is_dir() or cand.suffix != ".json") else cand
+    else:
+        state_dir = Path(os.environ.get("XK_STATE_DIR", "~/.xkernel")).expanduser()
+        cluster_file = state_dir / "cluster.json"
+    if cluster_file.is_file():
+        return cluster_file.resolve(), False
+
+    import socket
+    local_host = (host or socket.gethostname().split(".")[0] or "workstation").strip()
+    local_host = re.sub(r"[^a-zA-Z0-9._-]+", "-", local_host).strip("-") or "workstation"
+    local_work = str(Path(work or os.getcwd()).expanduser().resolve())
+    doc = scaffold_cluster_doc(
+        host=local_host,
+        nodes=(),
+        work=local_work,
+        state_dir=str(cluster_file.parent.resolve()),
+        policy_profile=policy_profile,
+    )
+    if probe_local:
+        hw = probe_host_hardware("")
+        if hw.get("ok"):
+            nd = doc["nodes"][local_host]
+            if hw.get("cpus"):
+                nd["cpu"] = int(hw["cpus"])
+            if hw.get("ram_gib"):
+                nd["ram_gib"] = float(hw["ram_gib"])
+            if hw.get("gpus"):
+                nd["gpus"] = {
+                    str(g["index"]): {
+                        "total_gib": float(g["total_gib"]),
+                        "limit_gib": float(g["limit_gib"]),
+                        "tier": str(g["tier"]),
+                    }
+                    for g in hw["gpus"]
+                }
+                nd["baseline_cards"] = len(hw["gpus"])
+    cluster_file.parent.mkdir(parents=True, exist_ok=True)
+    cluster_file.write_text(json.dumps(doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    render_cluster(cluster_file)
+    return cluster_file.resolve(), True
+
+
+def add_node_to_cluster(
+    ssh_host: str,
+    *,
+    config_path: str | os.PathLike[str] | None = None,
+    name: str | None = None,
+    work: str | None = None,
+    slot_mode: str = "shared",
+    probe: bool = True,
+    deploy: bool = True,
+    dry_run: bool = False,
+    ssh_bin: str = "ssh",
+) -> dict:
+    """Probe a remote SSH host and add it to cluster.json (rendering & optionally deploying immediately)."""
+    ssh_host = (ssh_host or "").strip()
+    if not ssh_host:
+        raise ValueError("ssh_host is required")
+    node_name = (name or ssh_host.split("@")[-1]).strip()
+    node_name = re.sub(r"[^a-zA-Z0-9._-]+", "-", node_name).strip("-") or "node"
+
+    hw: dict = {"ok": True, "gpus": [], "cpus": None, "ram_gib": None, "work": "~/workspace"}
+    if probe:
+        hw = probe_host_hardware(ssh_host, ssh_bin=ssh_bin)
+        if not hw.get("ok"):
+            return {"ok": False, "node": node_name, "ssh": ssh_host, "error": f"SSH probe failed: {hw.get('error')}"}
+
+    node_entry: dict[str, object] = {
+        "ssh": ssh_host,
+        "pool": f"pool:{node_name}",
+        "shared_pools": [],
+        "work": work or hw.get("work") or "~/workspace",
+        "slot_mode": slot_mode,
+        "tunnel": True,
+        "baseline_cards": max(1, len(hw.get("gpus") or ())),
+        "extra_path": ["~/.local/bin"],
+    }
+    if hw.get("cpus"):
+        node_entry["cpu"] = int(hw["cpus"])
+    if hw.get("ram_gib"):
+        node_entry["ram_gib"] = float(hw["ram_gib"])
+    if hw.get("gpus"):
+        node_entry["gpus"] = {
+            str(g["index"]): {
+                "total_gib": float(g["total_gib"]),
+                "limit_gib": float(g["limit_gib"]),
+                "tier": str(g["tier"]),
+            }
+            for g in hw["gpus"]
+        }
+
+    if dry_run:
+        return {
+            "ok": True,
+            "dry_run": True,
+            "node": node_name,
+            "ssh": ssh_host,
+            "hardware": hw,
+            "node_config": node_entry,
+        }
+
+    cluster_file, created = ensure_default_cluster(config_path)
+    doc = json.loads(cluster_file.read_text(encoding="utf-8"))
+    nodes = dict(doc.get("nodes") or {})
+    replaced = node_name in nodes
+    nodes[node_name] = node_entry
+    doc["nodes"] = nodes
+    cluster_file.write_text(json.dumps(doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    rendered = render_cluster(cluster_file)
+
+    deploy_res = None
+    if deploy:
+        deploy_res = deploy_cluster(cluster_file, ssh_bin=ssh_bin, start_panel=True)
+
+    return {
+        "ok": True if deploy_res is None else bool(deploy_res.get("ok")),
+        "node": node_name,
+        "ssh": ssh_host,
+        "pool": node_entry["pool"],
+        "work": node_entry["work"],
+        "slot_mode": slot_mode,
+        "replaced": replaced,
+        "cluster_created": created,
+        "cluster_config": str(cluster_file),
+        "hardware": hw,
+        "rendered": rendered,
+        "deploy": deploy_res,
+    }
+
+
+def remove_node_from_cluster(
+    name: str,
+    *,
+    config_path: str | os.PathLike[str] | None = None,
+    ssh_bin: str = "ssh",
+) -> dict:
+    """Remove a remote node from cluster.json, stop its tunnel if running, and re-render configs."""
+    doc, src_path = _load_doc_and_source(config_path)
+    if src_path is None:
+        raise FileNotFoundError("cluster.json path could not be resolved")
+    ctrl_host = str((doc.get("hub") or {}).get("host") or "").strip()
+    if name == ctrl_host:
+        return {"ok": False, "error": f"cannot remove control host '{name}'; use `x-sched down` instead"}
+    nodes = dict(doc.get("nodes") or {})
+    if name not in nodes:
+        return {"ok": False, "error": f"node '{name}' not found in {src_path} (known: {sorted(nodes)})"}
+    # Stop tunnel for this node if running
+    state_dir = Path(doc.get("state_dir") or "~/.xkernel").expanduser().resolve()
+    tpid_f = state_dir / "pids" / f"tunnel-{name}.pid"
+    if tpid_f.is_file():
+        pid = _read_pid(tpid_f)
+        if _pid_alive(pid):
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except OSError:
+                pass
+        try:
+            tpid_f.unlink()
+        except OSError:
+            pass
+    nodes.pop(name, None)
+    doc["nodes"] = nodes
+    src_path.write_text(json.dumps(doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    rendered = render_cluster(src_path)
+    return {"ok": True, "removed": name, "cluster_config": str(src_path), "hosts": rendered["hosts"]}

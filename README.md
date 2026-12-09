@@ -104,27 +104,28 @@ Use **Slurm**, **Kubernetes/Volcano**, **SkyPilot**, **dstack**, or **Ray** if y
 
 Your cluster topology, SSH aliases, storage pools, and project lines live in a single file outside Git (default `~/.xkernel/cluster.json`; see [examples/cluster.example.json](examples/cluster.example.json)).
 
-### Option A: Single-File Config and Launch
+### Option A: Zero-Friction Quickstart (4 Commands)
 
 ```bash
 # 1. Install on your workstation or Hub host (Python 3.10+, zero runtime dependencies)
 pip install -e .
 
-# 2. Scaffold ~/.xkernel/cluster.json, HMAC keys, and compiled configs
-#    Default policy_profile is "default" (permissive: no perf_gate or pin_reason required).
-x-sched init ~/.xkernel/cluster.json --host workstation --nodes gpu01,gpu02 --work ~/workspace
+# 2. Start Hub (:18800), Web Panel (:8791), and local Agent
+#    First run auto-initializes ~/.xkernel with your local GPUs and default open policy.
+x-sched up
 
-# 3. Bring up Hub (:18800), Web Panel (:8791), SSH reverse tunnels, and local/remote Agents
-#    Remote nodes require only Python 3.10+ and SSH access (no remote repo clone or pip install).
-x-sched up ~/.xkernel/cluster.json
+# 3. (Optional) Add remote SSH GPU servers — auto-probes GPUs, CPU, and RAM over SSH
+x-sched node add gpu01
 
-# 4. Load client environment variables and submit jobs
-source ~/.xkernel/env.sh
-xctl status
-xctl submit --name hello-gpu --cmd 'python3 train.py' --gpu-gib 12 --cpu 4
-xctl submit --name ddp-2gpu --cmd 'torchrun --nproc_per_node=$XP_GPUS train.py' --gpus 2 --gpu-gib 20 --cpu 8
-xctl why hello-gpu
+# 4. Run jobs directly from any terminal (no `source env.sh` or boilerplate required)
+x-sched run -- python train.py
+x-sched run --gpu 12G --gpus 2 -- torchrun --nproc_per_node=$XP_GPUS train.py
+x-sched ps
+x-sched logs <job-name>
+x-sched why <job-name>
 ```
+
+For fine-grained multi-node setup, `x-sched init ~/.xkernel/cluster.json ...` and the full low-level `xctl` / `x-sched ctl` CLI remain available.
 
 ### Opting into `strict-lab` Governance
 

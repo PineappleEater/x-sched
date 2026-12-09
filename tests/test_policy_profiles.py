@@ -135,7 +135,7 @@ class OutOfBoxAndProfileSwitchTests(unittest.TestCase):
             sdir = Path(td) / "state_default"
             out_buf = io.StringIO()
             with redirect_stdout(out_buf):
-                rc = xcli.main(["init", str(sdir), "--work", td])
+                rc = xcli.main(["init", str(sdir), "--work", td, "--json"])
             self.assertEqual(rc, 0)
             info = json.loads(out_buf.getvalue())
             self.assertEqual(info["policy_profile"], "default")
@@ -160,7 +160,7 @@ class OutOfBoxAndProfileSwitchTests(unittest.TestCase):
             sdir2 = Path(td) / "state_override"
             out2 = io.StringIO()
             with redirect_stdout(out2):
-                rc2 = xcli.main(["init", str(sdir2), "--work", td, "--gate-mode", "warn"])
+                rc2 = xcli.main(["init", str(sdir2), "--work", td, "--gate-mode", "warn", "--json"])
             self.assertEqual(rc2, 0)
             info2 = json.loads(out2.getvalue())
             self.assertEqual(info2["policy_profile"], "default")
@@ -171,7 +171,7 @@ class OutOfBoxAndProfileSwitchTests(unittest.TestCase):
             sdir3 = Path(td) / "state_strict"
             out3 = io.StringIO()
             with redirect_stdout(out3):
-                rc3 = xcli.main(["init", str(sdir3), "--work", td, "--policy-profile", "strict-lab"])
+                rc3 = xcli.main(["init", str(sdir3), "--work", td, "--policy-profile", "strict-lab", "--json"])
             self.assertEqual(rc3, 0)
             info3 = json.loads(out3.getvalue())
             self.assertEqual(info3["policy_profile"], "strict-lab")

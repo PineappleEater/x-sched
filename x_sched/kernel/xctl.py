@@ -20,9 +20,54 @@ import argparse, base64, gzip, hashlib, io, json, os, re, sys, tarfile, time
 from .agent import Client, tree_sha256
 
 
+def resolve_client_config():
+    """Resolve (hub_url, principal_id, key_file) from env vars, ~/.xkernel/xctl.json, or cluster.json.
+    Eliminates the need to `source ~/.xkernel/env.sh` in every new shell while keeping explicit env vars highest priority."""
+    state_dir = os.path.expanduser(os.environ.get('XK_STATE_DIR', '~/.xkernel'))
+    cfg_hub, cfg_id, cfg_key = '', '', ''
+    xctl_json = os.path.join(state_dir, 'xctl.json')
+    if os.path.isfile(xctl_json):
+        try:
+            with open(xctl_json, encoding='utf-8') as fh:
+                d = json.load(fh) or {}
+            cfg_hub = str(d.get('hub') or '').strip()
+            cfg_id = str(d.get('id') or '').strip()
+            cfg_key = str(d.get('key_file') or '').strip()
+        except (OSError, ValueError):
+            pass
+    if not cfg_hub or not cfg_key:
+        cluster_json = os.environ.get('XK_CLUSTER_CONFIG') or os.path.join(state_dir, 'cluster.json')
+        if cluster_json and os.path.isfile(os.path.expanduser(cluster_json)):
+            try:
+                with open(os.path.expanduser(cluster_json), encoding='utf-8') as fh:
+                    cd = json.load(fh) or {}
+                c_state = os.path.expanduser(str(cd.get('state_dir') or state_dir))
+                listen = str((cd.get('hub') or {}).get('listen') or '127.0.0.1:18800').strip()
+                host, _, port = listen.rpartition(':')
+                if not cfg_hub and port.isdigit():
+                    h = '127.0.0.1' if host in ('', '0.0.0.0', 'localhost', '127.0.0.1') else host
+                    cfg_hub = f'http://{h}:{port}'
+                if not cfg_key:
+                    cfg_key = os.path.join(c_state, 'keys', 'admin.key')
+            except (OSError, ValueError):
+                pass
+    hub_url = os.environ.get('XK_HUB') or cfg_hub or 'http://127.0.0.1:18800'
+    who = os.environ.get('XK_ID') or cfg_id or 'admin'
+    key_file = os.path.expanduser(os.environ.get('XK_KEY_FILE') or cfg_key or os.path.join(state_dir, 'keys', 'admin.key'))
+    return hub_url, who, key_file
+
+
 def client():
-    key = open(os.path.expanduser(os.environ.get('XK_KEY_FILE', '~/.xkernel/keys/admin.key')), 'rb').read().strip()
-    return Client(os.environ.get('XK_HUB', 'http://127.0.0.1:18800'), os.environ.get('XK_ID', 'admin'), key)
+    hub_url, who, key_file = resolve_client_config()
+    if not os.path.isfile(key_file):
+        raise SystemExit(
+            f"x-sched is not initialized yet (missing key file: {key_file}).\n"
+            "Start a local cluster with:  x-sched up\n"
+            "Or try the zero-setup demo:  x-sched demo"
+        )
+    with open(key_file, 'rb') as fh:
+        key = fh.read().strip()
+    return Client(hub_url, who, key)
 
 
 def post(path, obj, actor=None):

@@ -1,33 +1,154 @@
 """Unified command-line interface for x-sched.
 
-Subcommands:
-  demo          Launch the real-time web dashboard with a synthetic 4-node lab cluster (zero setup)
-  init          Scaffold a single-file `cluster.json` + compile HMAC keys, Hub/Agent configs & env.sh
-  up (deploy)   Compile `cluster.json` and idempotently bring up Hub, Panel, SSH tunnels & Node Agents
-  down          Stop local Panel, Agents, SSH reverse tunnels, and Hub cleanly (keeps running jobs)
-  tunnel        Ensure, check (`--check`), or stop (`--stop`) SSH reverse tunnels for remote nodes
-  render        Re-compile `cluster.json` into `~/.xkernel/*` without starting/restarting processes
-  install-skill Install bundled `x-sched` & `x-sched-deploy` AI skills into `~/.agents/skills` (or `--claude`)
-  hub           Run the central microkernel scheduler hub directly
-  agent         Run a self-updating node agent directly
-  panel         Run the Hub-direct real-time web dashboard directly
-  ctl           Submit, inspect, explain, migrate, and control jobs (alias: `xctl`)
-  guard         Run the 4-minute GPU waste detector & automatic pending-sibling hold guard
+Everyday commands (zero-friction path — no `source env.sh` required):
+  up            Start cluster (auto-initializes ~/.xkernel on first run)
+  run           Submit a command or script (`x-sched run -- python train.py`)
+  ps            List running, pending, and recent jobs
+  logs          View or follow a job's stdout/stderr log
+  cancel        Cancel one or more jobs
+  why           Explain why a job is pending or where it ran
+  node          Add, remove, or list cluster nodes (`x-sched node add gpu01`)
+  status        Show live nodes, GPUs, and queue summary
+  down          Stop local Hub, Panel, Agents, and tunnels (keeps running jobs)
+  demo          Try the live dashboard with a synthetic 4-node lab (zero setup)
+
+Advanced / ops commands:
+  init          Scaffold `cluster.json` with custom flags or policy profiles
+  ctl           Full low-level control CLI (same as `xctl`)
+  render        Re-compile `cluster.json` into `~/.xkernel/*` without restarting
+  tunnel        Ensure, check (`--check`), or stop (`--stop`) SSH reverse tunnels
+  guard         Run the 4-minute GPU waste detector
   audit         Run the weekly compute efficiency audit report
-  stats         Build and query empirical runtime, VRAM, link-bandwidth, and node-readiness statistics
+  stats         Build and query empirical runtime, VRAM, and bandwidth statistics
   sim           Run the offline trace-driven scheduling simulator
+  install-skill Install bundled `x-sched` & `x-sched-deploy` AI skills
+  hub / agent / panel   Run individual daemons directly
 """
 from __future__ import annotations
 
 import argparse
 import json
 import os
+import re
+import secrets
+import shlex
 import shutil
+import subprocess
 import sys
+import time
 from pathlib import Path
 
 from . import __version__
 from .kernel import cluster as cluster_mod
+
+_MAIN_HELP = f"""x-sched {__version__} — Zero-root GPU/CPU job pool for small research labs
+
+Usage:
+  x-sched <command> [options]
+
+Everyday commands:
+  up              Start cluster (auto-initializes ~/.xkernel on first run)
+  run             Submit a command or script (e.g. `x-sched run -- python train.py`)
+  ps              List running, pending, and recent jobs
+  logs            View or follow a job's log output
+  cancel          Cancel one or more jobs
+  why             Explain why a job is pending or where it ran
+  node            Add, remove, or list nodes (`x-sched node add gpu01`)
+  status          Show live nodes, GPUs, and queue summary
+  down            Stop Hub, Panel, Agents, and tunnels (keeps running jobs)
+  demo            Try the live web dashboard with a synthetic 4-node lab
+
+Advanced / ops commands:
+  init            Scaffold cluster.json with custom ports or policy profiles
+  ctl             Full low-level control CLI (same as `xctl`)
+  render          Re-compile cluster.json without restarting processes
+  tunnel          Manage SSH reverse tunnels
+  guard           Run the 4-minute GPU waste detector
+  audit           Run weekly compute efficiency audit
+  stats           Build and query empirical runtime/VRAM statistics
+  sim             Run offline trace-driven scheduling simulator
+  install-skill   Install bundled AI coding-agent skills
+  hub / agent / panel   Run individual daemons directly
+
+Run `x-sched <command> --help` for command-specific options.
+"""
+
+_ALL_COMMANDS = (
+    # Everyday L1
+    "up", "deploy", "run", "ps", "logs", "cancel", "why", "node", "nodes", "status", "down", "demo",
+    # Advanced / Ops
+    "init", "ctl", "render", "tunnel", "guard", "audit", "stats", "sim", "install-skill",
+    "hub", "agent", "panel",
+)
+
+
+def _parse_gib(raw: str | float | int | None) -> float:
+    """Parse human-friendly memory sizes like '12', '12G', '12GiB', '4096M' -> GiB float."""
+    if raw is None:
+        return 0.0
+    if isinstance(raw, (int, float)):
+        return float(raw)
+    s = str(raw).strip().lower()
+    if not s:
+        return 0.0
+    m = re.fullmatch(r"(\d+(?:\.\d+)?)\s*(g|gb|gib|m|mb|mib)?", s)
+    if not m:
+        raise SystemExit(f"invalid size {raw!r}: expected e.g. 12, 12G, 16GiB, or 4096M")
+    val = float(m.group(1))
+    unit = m.group(2) or "g"
+    if unit.startswith("m"):
+        return round(val / 1024.0, 3)
+    return val
+
+
+def _auto_job_name(tokens: list[str]) -> str:
+    """Derive a readable short job name from command tokens or script path."""
+    skip = {"python", "python3", "bash", "sh", "env", "uv", "run", "torchrun", "accelerate", "launch", "deepspeed"}
+    pick = ""
+    for tok in tokens:
+        t = tok.strip()
+        if not t or t.startswith("-") or "=" in t:
+            continue
+        base = os.path.basename(t)
+        stem = os.path.splitext(base)[0]
+        if base.lower() in skip or stem.lower() in skip:
+            continue
+        pick = stem
+        break
+    if not pick and tokens:
+        pick = os.path.splitext(os.path.basename(tokens[0]))[0]
+    slug = re.sub(r"[^a-zA-Z0-9]+", "-", pick).strip("-").lower()[:28] or "job"
+    return f"{slug}-{secrets.token_hex(2)}"
+
+
+def _fmt_hw(hw: dict) -> str:
+    parts: list[str] = []
+    gpus = hw.get("gpus") or []
+    if gpus:
+        first_name = gpus[0].get("name", "GPU")
+        first_gib = gpus[0].get("total_gib")
+        gib_s = f" {int(round(first_gib))}GB" if first_gib else ""
+        parts.append(f"{len(gpus)}x {first_name}{gib_s}")
+    else:
+        parts.append("CPU-only")
+    if hw.get("cpus"):
+        parts.append(f"{hw['cpus']} CPU")
+    if hw.get("ram_gib"):
+        parts.append(f"{hw['ram_gib']:.0f} GiB RAM")
+    return ", ".join(parts)
+
+
+def _fmt_age(ts: float | None) -> str:
+    if not ts:
+        return "-"
+    s = max(0.0, time.time() - float(ts))
+    if s >= 86400:
+        return f"{s / 86400:.1f}d"
+    if s >= 3600:
+        return f"{s / 3600:.1f}h"
+    if s >= 60:
+        return f"{s / 60:.0f}m"
+    return f"{s:.0f}s"
 
 
 def _cmd_init(argv: list[str]) -> int:
@@ -51,6 +172,7 @@ def _cmd_init(argv: list[str]) -> int:
         default=None,
         help="Optional perf_gate_mode override (backward-compatible with --policy-profile)",
     )
+    ap.add_argument("--json", action="store_true", help="Emit machine-readable JSON output")
     args = ap.parse_args(argv)
 
     raw_target = Path(args.target).expanduser()
@@ -76,50 +198,467 @@ def _cmd_init(argv: list[str]) -> int:
     cluster_file.parent.mkdir(parents=True, exist_ok=True)
     cluster_file.write_text(json.dumps(doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     rendered = cluster_mod.render_cluster(cluster_file)
-    print(json.dumps({
+    payload = {
         "initialized": str(state_dir),
         "cluster_json": str(cluster_file),
         "env_sh": rendered["env_sh"],
+        "xctl_json": rendered.get("xctl_json", str(state_dir / "xctl.json")),
         "policy_profile": rendered["policy_profile"],
         "perf_gate_mode": rendered["perf_gate_mode"],
         "pin_gate_mode": rendered["pin_gate_mode"],
         "next_steps": [
-            f"# 1. (Optional) Edit {cluster_file} to customize nodes, pools, or lines",
             f"x-sched up {cluster_file}",
-            f"source {rendered['env_sh']} && xctl status",
+            "x-sched run -- python train.py",
+            "x-sched ps",
         ],
-    }, ensure_ascii=False, indent=2))
+    }
+    if args.json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        print(f"Initialized x-sched cluster in {state_dir}")
+        print(f"  Config:  {cluster_file}")
+        print(f"  Profile: {rendered['policy_profile']} (perf_gate={rendered['perf_gate_mode']}, pin_gate={rendered['pin_gate_mode']})")
+        print("Next:")
+        print(f"  x-sched up {cluster_file}")
+        print("  x-sched run -- python train.py")
     return 0
 
 
 def _cmd_up(argv: list[str]) -> int:
-    ap = argparse.ArgumentParser(prog="x-sched up", description="Compile cluster.json and bring up Hub, Panel, SSH tunnels & Agents")
-    ap.add_argument("config", nargs="?", default=None, help="Path to cluster.json (default: ~/.xkernel/cluster.json)")
+    ap = argparse.ArgumentParser(prog="x-sched up", description="Start Hub, Panel, SSH tunnels & Agents (auto-initializes on first run)")
+    ap.add_argument("config", nargs="?", default=None, help="Path to cluster.json (default: ~/.xkernel/cluster.json; auto-created if missing)")
     ap.add_argument("--dry-run", action="store_true", help="Validate & preview compilation without starting processes")
     ap.add_argument("--local-only", action="store_true", help="Start only local Hub/Panel/Agents (skip SSH tunnels & remote nodes)")
     ap.add_argument("--no-panel", action="store_true", help="Do not start the Web Dashboard")
     ap.add_argument("--ssh-bin", default="ssh", help="SSH binary to use for tunnels & remote bootstrap")
     ap.add_argument("--wait", type=float, default=6.0, help="Seconds to wait for initial agent heartbeats")
+    ap.add_argument("--json", action="store_true", help="Emit machine-readable JSON output")
     args = ap.parse_args(argv)
 
+    cfg_target = args.config
+    auto_created = False
+    if not args.dry_run:
+        found = cluster_mod.find_cluster_config(cfg_target)
+        if found is None and (cfg_target is None or not Path(cfg_target).expanduser().is_file()):
+            cfg_target, auto_created = cluster_mod.ensure_default_cluster(cfg_target)
+
     res = cluster_mod.deploy_cluster(
-        args.config,
+        cfg_target,
         dry_run=args.dry_run,
         local_only=args.local_only,
         start_panel=not args.no_panel,
         ssh_bin=args.ssh_bin,
         wait_s=args.wait,
     )
-    print(json.dumps(res, ensure_ascii=False, indent=2))
+    if auto_created:
+        res["auto_initialized"] = True
+    if args.json:
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+    else:
+        if args.dry_run:
+            print(f"Dry-run OK: {res.get('cluster_config')}")
+            print(f"  Hosts: {', '.join(res.get('hosts') or [])}")
+            return 0 if res.get("ok") else 1
+        mark = "OK" if res.get("ok") else "WARN"
+        note = " (auto-initialized ~/.xkernel)" if auto_created else ""
+        print(f"[{mark}] x-sched is up{note}")
+        hub_info = res.get("hub") or {}
+        print(f"  Hub:       {hub_info.get('url', 'http://127.0.0.1:18800')} ({hub_info.get('status', 'up')})")
+        panel_info = res.get("panel") or {}
+        if panel_info.get("url"):
+            print(f"  Dashboard: {panel_info['url']} ({panel_info.get('status', 'up')})")
+        online = res.get("nodes_online") or []
+        pending = res.get("nodes_pending") or []
+        if online:
+            print(f"  Online:    {', '.join(online)}")
+        if pending:
+            print(f"  Pending:   {', '.join(pending)} (waiting for heartbeat)")
+        failed_agents = [a for a in (res.get("agents") or []) if not a.get("ok")]
+        for fa in failed_agents:
+            print(f"  Error on {fa.get('host')}: {fa.get('error')}", file=sys.stderr)
+        print("Next:")
+        print("  x-sched run -- python train.py")
+        print("  x-sched ps")
     return 0 if res.get("ok") else 1
 
 
 def _cmd_down(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(prog="x-sched down", description="Stop local Panel, Agents, SSH tunnels, and Hub cleanly")
     ap.add_argument("config", nargs="?", default=None, help="Path to cluster.json (default: ~/.xkernel/cluster.json)")
+    ap.add_argument("--json", action="store_true", help="Emit machine-readable JSON output")
     args = ap.parse_args(argv)
     res = cluster_mod.stop_cluster(args.config)
-    print(json.dumps(res, ensure_ascii=False, indent=2))
+    if args.json:
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+    else:
+        svcs = [s["service"] for s in (res.get("stopped") or []) if s.get("status") == "stopped"]
+        print(f"Stopped x-sched ({', '.join(svcs) or 'no running local services'}; detached jobs kept running)")
+    return 0
+
+
+def _cmd_run(argv: list[str]) -> int:
+    ap = argparse.ArgumentParser(
+        prog="x-sched run",
+        description="Submit a command or shell script to the cluster (zero boilerplate)",
+        usage="x-sched run [options] [--] <command or script...>",
+    )
+    ap.add_argument("-n", "--name", default="", help="Job name (auto-generated from command if omitted)")
+    ap.add_argument("-g", "--gpu", "--gpu-gib", dest="gpu", default=None,
+                    help="VRAM per GPU, e.g. 12G, 24, 0 for CPU-only (default: 4G for GPU jobs)")
+    ap.add_argument("--gpus", type=int, default=None, help="Number of GPUs on a single host (gang scheduling)")
+    ap.add_argument("--cpu-only", action="store_true", help="Run as a pure CPU job (gpu_gib=0)")
+    ap.add_argument("-c", "--cpu", type=int, default=None, help="CPU cores (default: 4 for GPU, 2 for CPU-only)")
+    ap.add_argument("-m", "--ram", "--mem", dest="ram", default=None, help="Host RAM request, e.g. 16G")
+    ap.add_argument("-p", "--priority", type=int, default=5, help="Job priority (lower runs first; default: 5)")
+    ap.add_argument("--node", "--host", dest="node", default="", help="Optional target node name")
+    ap.add_argument("--pool", default="", help="Optional target storage/compute pool")
+    ap.add_argument("--after", default="", help="Comma-separated job names that must finish first")
+    ap.add_argument("--line", default="default", help="Project line / fair-share group (default: default)")
+    ap.add_argument("--exclusive", action="store_true", help="Request exclusive whole-GPU access")
+    ap.add_argument("-w", "--wait", action="store_true", help="Wait for job completion and exit with its status")
+    ap.add_argument("--json", action="store_true", help="Emit machine-readable JSON output")
+    ap.add_argument("cmd", nargs=argparse.REMAINDER, help="Command or script to run")
+    args = ap.parse_args(argv)
+
+    tokens = list(args.cmd)
+    if tokens and tokens[0] == "--":
+        tokens = tokens[1:]
+    if not tokens:
+        ap.error("expected a command or script, e.g.: x-sched run -- python train.py")
+
+    from .kernel import schema as _schema
+    from .kernel import xctl as _xctl
+
+    is_script = len(tokens) == 1 and os.path.isfile(tokens[0]) and tokens[0].endswith(".sh")
+    if is_script:
+        script_text = Path(tokens[0]).read_text(encoding="utf-8")
+        parsed_hdr = _schema.header(script_text)
+    else:
+        cmd_str = shlex.join(tokens) if len(tokens) > 1 else tokens[0]
+        script_text = f"#!/usr/bin/env bash\nset -euo pipefail\n{cmd_str}\n"
+        parsed_hdr = _schema.header(script_text)
+
+    job_name = (args.name or "").strip() or _auto_job_name(tokens)
+    hdr: dict[str, object] = {"line": args.line, "priority": int(args.priority)}
+
+    if args.cpu_only:
+        gpu_gib = 0.0
+        gpus = 0
+    elif args.gpu is not None:
+        gpu_gib = _parse_gib(args.gpu)
+        gpus = int(args.gpus) if args.gpus is not None else (1 if gpu_gib > 0 else 0)
+    elif is_script and parsed_hdr.get("gpu_gib"):
+        gpu_gib = float(parsed_hdr["gpu_gib"])
+        gpus = int(args.gpus) if args.gpus is not None else int(parsed_hdr.get("gpus") or 1)
+    else:
+        gpu_gib = 4.0
+        gpus = int(args.gpus) if args.gpus is not None else 1
+
+    cpu = int(args.cpu) if args.cpu is not None else (4 if gpu_gib > 0 else 2)
+    hdr["gpu_gib"] = gpu_gib
+    hdr["cpu"] = cpu
+    if gpus > 1:
+        hdr["gpus"] = gpus
+    if args.ram is not None:
+        hdr["host_mem_gib"] = _parse_gib(args.ram)
+    if args.exclusive:
+        hdr["exclusive_gpu"] = "1"
+    if args.after:
+        hdr["after"] = [x.strip() for x in args.after.split(",") if x.strip()]
+    if args.pool:
+        hdr["pools"] = [x.strip() for x in args.pool.split(",") if x.strip()]
+    elif args.node:
+        hdr["machines"] = [args.node.strip()]
+
+    spec = {"name": job_name, "script": script_text, "header": hdr}
+    res = _xctl.post("/v1/submit", {"tasks": [spec]})
+    rejected = res.get("rejected") or {}
+    if job_name in rejected:
+        why = rejected[job_name]
+        if args.json:
+            print(json.dumps({"ok": False, "name": job_name, "rejected": why}, ensure_ascii=False, indent=2))
+        else:
+            print(f"Rejected {job_name}: {'; '.join(why) if isinstance(why, list) else why}", file=sys.stderr)
+        return 1
+
+    if not args.wait:
+        if args.json:
+            print(json.dumps({"ok": True, "name": job_name, "gpu_gib": gpu_gib, "gpus": gpus, "cpu": cpu, "result": res}, ensure_ascii=False, indent=2))
+        else:
+            res_s = f"{gpus} GPU · {gpu_gib:g} GiB · {cpu} CPU" if gpu_gib > 0 else f"CPU-only · {cpu} CPU"
+            print(f"Submitted {job_name} ({res_s})")
+            print(f"  Track:   x-sched ps")
+            print(f"  Logs:    x-sched logs {job_name}")
+            print(f"  Explain: x-sched why {job_name}")
+        return 0
+
+    # --wait: poll until terminal state
+    last_state = ""
+    while True:
+        doc = _xctl.get(f"/v1/task/{job_name}")
+        t = doc.get("task") or {}
+        st = str(t.get("state") or "unknown")
+        if st != last_state:
+            if not args.json:
+                atts = doc.get("attempts") or []
+                slot = (atts[-1].get("slot") if atts else "") or ""
+                where = f" on {slot}" if slot else ""
+                print(f"[{job_name}] {st}{where}", flush=True)
+            last_state = st
+        if st in ("done", "failed", "cancelled"):
+            atts = doc.get("attempts") or []
+            rc = (atts[-1].get("rc") if atts else None)
+            if args.json:
+                print(json.dumps({"ok": st == "done", "name": job_name, "state": st, "rc": rc}, ensure_ascii=False, indent=2))
+            return 0 if st == "done" else (int(rc) if isinstance(rc, int) and rc > 0 else 1)
+        time.sleep(1.0)
+
+
+def _cmd_ps(argv: list[str]) -> int:
+    ap = argparse.ArgumentParser(prog="x-sched ps", description="List running, pending, and recent jobs")
+    ap.add_argument("-a", "--all", action="store_true", help="Show all jobs including older finished tasks")
+    ap.add_argument("--state", default="", help="Filter by state (running, pending, done, failed, cancelled)")
+    ap.add_argument("--line", default="", help="Filter by project line")
+    ap.add_argument("--json", action="store_true", help="Emit machine-readable JSON output")
+    args = ap.parse_args(argv)
+
+    from .kernel import xctl as _xctl
+    snap = _xctl.get("/v1/snapshot")
+    tasks = snap.get("tasks") or {}
+    atts = snap.get("attempts") or {}
+    latest_att: dict[str, dict] = {}
+    for a in atts.values():
+        tn = a.get("task")
+        if not tn:
+            continue
+        prev = latest_att.get(tn)
+        if prev is None or (a.get("started_ts") or 0) >= (prev.get("started_ts") or 0):
+            latest_att[tn] = a
+
+    rows = []
+    for name, t in tasks.items():
+        if args.state and t.get("state") != args.state:
+            continue
+        if args.line and t.get("line") != args.line:
+            continue
+        rows.append((name, t, latest_att.get(name) or {}))
+
+    order = {"running": 0, "starting": 1, "pending": 2, "failed": 3, "done": 4, "cancelled": 5}
+    rows.sort(key=lambda r: (order.get(str(r[1].get("state") or ""), 9), -(r[1].get("submit_ts") or 0)))
+
+    hidden = 0
+    if not args.all and not args.state:
+        active = [r for r in rows if r[1].get("state") in ("running", "starting", "pending")]
+        finished = [r for r in rows if r[1].get("state") not in ("running", "starting", "pending")]
+        if len(finished) > 10:
+            hidden = len(finished) - 10
+            finished = finished[:10]
+        rows = active + finished
+
+    if args.json:
+        out = [
+            {
+                "name": n,
+                "state": t.get("state"),
+                "priority": t.get("priority"),
+                "line": t.get("line"),
+                "gpu_gib": t.get("gpu_gib"),
+                "slot": a.get("slot"),
+                "submit_ts": t.get("submit_ts"),
+            }
+            for n, t, a in rows
+        ]
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+        return 0
+
+    if not rows:
+        print("No jobs in queue. Submit one with:  x-sched run -- python train.py")
+        return 0
+
+    print(f"{'JOB':<30s} {'STATE':<10s} {'SLOT':<18s} {'VRAM':>6s} {'AGE':>6s}")
+    for n, t, a in rows:
+        st = str(t.get("state") or "?")
+        slot = str(a.get("slot") or "-")
+        vram_val = float(t.get("gpu_gib") or 0.0)
+        vram_s = f"{vram_val:.1f}G" if vram_val > 0 else "CPU"
+        age_s = _fmt_age(a.get("started_ts") or t.get("submit_ts"))
+        print(f"{n:<30s} {st:<10s} {slot:<18s} {vram_s:>6s} {age_s:>6s}")
+    if hidden:
+        print(f"... and {hidden} older finished jobs (pass --all to show)")
+    return 0
+
+
+def _cmd_logs(argv: list[str]) -> int:
+    ap = argparse.ArgumentParser(prog="x-sched logs", description="View or follow a job's stdout/stderr log")
+    ap.add_argument("name", help="Job name")
+    ap.add_argument("-n", "--lines", type=int, default=80, help="Number of trailing lines to show (default: 80)")
+    ap.add_argument("-f", "--follow", action="store_true", help="Follow log output live")
+    ap.add_argument("--ssh-bin", default="ssh", help="SSH binary for remote nodes")
+    args = ap.parse_args(argv)
+
+    from .kernel import xctl as _xctl
+    doc = _xctl.get(f"/v1/task/{args.name}")
+    if not doc.get("task"):
+        print(f"Job not found: {args.name}", file=sys.stderr)
+        return 1
+    atts = doc.get("attempts") or []
+    if not atts:
+        print(f"Job {args.name} has not started yet (state={doc['task'].get('state')}). Run: x-sched why {args.name}", file=sys.stderr)
+        return 1
+    host = str(atts[-1].get("host") or "")
+    state_dir = Path(os.environ.get("XK_STATE_DIR", "~/.xkernel")).expanduser()
+    # Resolve agent root & ssh alias from rendered agent-<host>.json and cluster.json
+    agent_root = ""
+    ssh_alias = ""
+    acfg_p = state_dir / f"agent-{host}.json"
+    if acfg_p.is_file():
+        try:
+            agent_root = str((json.loads(acfg_p.read_text(encoding="utf-8")) or {}).get("root") or "")
+        except (OSError, ValueError):
+            pass
+    cpath = cluster_mod.find_cluster_config()
+    if cpath and cpath.is_file():
+        try:
+            cdoc = json.loads(cpath.read_text(encoding="utf-8")) or {}
+            nd = (cdoc.get("nodes") or {}).get(host) or {}
+            ssh_alias = str(nd.get("ssh") or "")
+            if not agent_root:
+                agent_root = str(nd.get("root") or "")
+        except (OSError, ValueError):
+            pass
+    if not agent_root:
+        agent_root = str(state_dir / "agents" / host)
+    log_path = os.path.join(os.path.expanduser(agent_root), "logs", f"{args.name}.log")
+
+    if not ssh_alias:
+        if not os.path.isfile(log_path):
+            print(f"Log file not found locally: {log_path}", file=sys.stderr)
+            return 1
+        with open(log_path, encoding="utf-8", errors="replace") as fh:
+            lines = fh.readlines()
+            if lines:
+                sys.stdout.write("".join(lines[-max(1, args.lines):]))
+                sys.stdout.flush()
+            if args.follow:
+                try:
+                    while True:
+                        chunk = fh.readline()
+                        if chunk:
+                            sys.stdout.write(chunk)
+                            sys.stdout.flush()
+                        else:
+                            time.sleep(0.3)
+                except KeyboardInterrupt:
+                    return 0
+        return 0
+
+    remote_log = f"{agent_root.rstrip('/')}/logs/{args.name}.log"
+    tflag = "-f " if args.follow else ""
+    rcmd = f"tail -n {max(1, args.lines)} {tflag}{shlex.quote(remote_log)}"
+    r = subprocess.run([args.ssh_bin, "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", ssh_alias, rcmd])
+    return int(r.returncode)
+
+
+def _cmd_cancel(argv: list[str]) -> int:
+    ap = argparse.ArgumentParser(prog="x-sched cancel", description="Cancel one or more jobs")
+    ap.add_argument("names", nargs="+", help="Job name(s) to cancel")
+    ap.add_argument("--why", default="", help="Optional cancellation reason")
+    ap.add_argument("--json", action="store_true", help="Emit machine-readable JSON output")
+    args = ap.parse_args(argv)
+
+    from .kernel import xctl as _xctl
+    results = []
+    for name in args.names:
+        res = _xctl.post("/v1/cancel", {"task": name, "why": args.why})
+        results.append({"name": name, "result": res})
+        if not args.json:
+            print(f"Cancelled {name}")
+    if args.json:
+        print(json.dumps({"ok": True, "cancelled": results}, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _cmd_why(argv: list[str]) -> int:
+    from .kernel import xctl as _xctl
+    return _xctl.main(["why"] + argv)
+
+
+def _cmd_status(argv: list[str]) -> int:
+    from .kernel import xctl as _xctl
+    return _xctl.main(["status"] + argv)
+
+
+def _cmd_node(argv: list[str]) -> int:
+    ap = argparse.ArgumentParser(prog="x-sched node", description="Add, remove, or list cluster nodes")
+    sub = ap.add_subparsers(dest="action")
+
+    p_add = sub.add_parser("add", help="Probe a remote SSH host and add it to the cluster")
+    p_add.add_argument("ssh_host", help="SSH host alias or user@host (e.g. gpu01)")
+    p_add.add_argument("--name", default=None, help="Logical node name (default: SSH host)")
+    p_add.add_argument("--work", default=None, help="Workspace path on the remote node (default: auto-detected)")
+    p_add.add_argument("--slot-mode", choices=("shared", "owned", "reserve"), default="shared",
+                       help="GPU sharing mode: shared (default, coexists with colleagues) or owned")
+    p_add.add_argument("--config", default=None, help="Path to cluster.json (default: ~/.xkernel/cluster.json)")
+    p_add.add_argument("--no-probe", action="store_true", help="Skip SSH hardware probe")
+    p_add.add_argument("--no-deploy", action="store_true", help="Update cluster.json without starting tunnel/agent")
+    p_add.add_argument("--dry-run", action="store_true", help="Probe and preview config without writing files")
+    p_add.add_argument("--ssh-bin", default="ssh", help="SSH binary")
+    p_add.add_argument("--json", action="store_true", help="Emit machine-readable JSON output")
+
+    p_rm = sub.add_parser("rm", aliases=("remove",), help="Remove a remote node from the cluster")
+    p_rm.add_argument("name", help="Node name to remove")
+    p_rm.add_argument("--config", default=None, help="Path to cluster.json")
+    p_rm.add_argument("--ssh-bin", default="ssh", help="SSH binary")
+    p_rm.add_argument("--json", action="store_true", help="Emit machine-readable JSON output")
+
+    p_ls = sub.add_parser("list", aliases=("ls",), help="List nodes and GPUs")
+    p_ls.add_argument("--json", action="store_true", help="Emit machine-readable JSON output")
+
+    if not argv:
+        return _cmd_status([])
+    args = ap.parse_args(argv)
+    if args.action in (None, "list", "ls"):
+        return _cmd_status(["--json"] if getattr(args, "json", False) else [])
+    if args.action == "add":
+        res = cluster_mod.add_node_to_cluster(
+            args.ssh_host,
+            config_path=args.config,
+            name=args.name,
+            work=args.work,
+            slot_mode=args.slot_mode,
+            probe=not args.no_probe,
+            deploy=not args.no_deploy,
+            dry_run=args.dry_run,
+            ssh_bin=args.ssh_bin,
+        )
+        if args.json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        else:
+            if not res.get("ok"):
+                print(f"Failed to add node {res.get('node')}: {res.get('error')}", file=sys.stderr)
+                return 1
+            hw_s = _fmt_hw(res.get("hardware") or {})
+            prefix = "[dry-run] Would add" if args.dry_run else ("Updated" if res.get("replaced") else "Added")
+            print(f"{prefix} node {res['node']} ({hw_s})")
+            if not args.dry_run:
+                print(f"  Pool:   {res.get('pool')} · Mode: {res.get('slot_mode')} · Work: {res.get('work')}")
+                if args.no_deploy:
+                    print("  Status: saved (run `x-sched up` to deploy)")
+                else:
+                    online = (res.get("deploy") or {}).get("nodes_online") or []
+                    st = "deployed & online" if res["node"] in online else "deployed (waiting for heartbeat)"
+                    print(f"  Status: {st}")
+        return 0 if res.get("ok") else 1
+    if args.action in ("rm", "remove"):
+        res = cluster_mod.remove_node_from_cluster(args.name, config_path=args.config, ssh_bin=args.ssh_bin)
+        if args.json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        else:
+            if not res.get("ok"):
+                print(f"Error: {res.get('error')}", file=sys.stderr)
+                return 1
+            print(f"Removed node {res['removed']} (remaining: {', '.join(res.get('hosts') or [])})")
+        return 0 if res.get("ok") else 1
     return 0
 
 
@@ -153,6 +692,7 @@ def _cmd_install_skill(argv: list[str]) -> int:
     ap.add_argument("--target", default=None, help="Target skills directory (default: ~/.agents/skills)")
     ap.add_argument("--claude", action="store_true", help="Also install into ~/.claude/skills")
     ap.add_argument("--codex", action="store_true", help="Also install into ~/.codex/skills")
+    ap.add_argument("--json", action="store_true", help="Emit machine-readable JSON output")
     args = ap.parse_args(argv)
 
     pkg_skills = Path(__file__).resolve().parent / "agent" / "skills"
@@ -184,73 +724,87 @@ def _cmd_install_skill(argv: list[str]) -> int:
             shutil.copy2(src_md, dst_md)
             installed.append(str(dst_md))
 
-    print(json.dumps({"ok": True, "installed": installed}, ensure_ascii=False, indent=2))
+    if args.json:
+        print(json.dumps({"ok": True, "installed": installed}, ensure_ascii=False, indent=2))
+    else:
+        print(f"Installed {len(installed)} skill file(s):")
+        for p in installed:
+            print(f"  {p}")
     return 0
 
 
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
-    ap = argparse.ArgumentParser(
-        prog="x-sched",
-        description=f"x-sched v{__version__} — Microkernel GPU/CPU scheduler, perf_kit, and live dashboard",
-    )
-    ap.add_argument("-V", "--version", action="version", version=f"x-sched {__version__}")
-    ap.add_argument(
-        "command",
-        choices=(
-            "demo", "init", "up", "deploy", "down", "tunnel", "render", "install-skill",
-            "hub", "agent", "panel", "ctl", "guard", "audit", "stats", "sim",
-        ),
-        help="Subcommand to invoke",
-    )
-    ap.add_argument("rest", nargs=argparse.REMAINDER, help="Arguments passed to the subcommand")
-    args = ap.parse_args(argv)
-    rest = list(args.rest)
+    if not argv or argv[0] in ("-h", "--help"):
+        print(_MAIN_HELP)
+        return 0
+    if argv[0] in ("-V", "--version"):
+        print(f"x-sched {__version__}")
+        return 0
 
-    if args.command == "demo":
+    cmd, rest = argv[0], argv[1:]
+    if cmd not in _ALL_COMMANDS:
+        print(f"x-sched: unknown command {cmd!r}\nRun `x-sched --help` for usage.", file=sys.stderr)
+        return 2
+
+    if cmd == "demo":
         from .panel import server
         return server.main(["--demo"] + rest)
-    if args.command == "init":
+    if cmd == "init":
         return _cmd_init(rest)
-    if args.command in ("up", "deploy"):
+    if cmd in ("up", "deploy"):
         return _cmd_up(rest)
-    if args.command == "down":
+    if cmd == "down":
         return _cmd_down(rest)
-    if args.command == "tunnel":
+    if cmd == "run":
+        return _cmd_run(rest)
+    if cmd == "ps":
+        return _cmd_ps(rest)
+    if cmd == "logs":
+        return _cmd_logs(rest)
+    if cmd == "cancel":
+        return _cmd_cancel(rest)
+    if cmd == "why":
+        return _cmd_why(rest)
+    if cmd == "status":
+        return _cmd_status(rest)
+    if cmd in ("node", "nodes"):
+        return _cmd_node(rest)
+    if cmd == "tunnel":
         return _cmd_tunnel(rest)
-    if args.command == "render":
+    if cmd == "render":
         return _cmd_render(rest)
-    if args.command == "install-skill":
+    if cmd == "install-skill":
         return _cmd_install_skill(rest)
-    if args.command == "panel":
+    if cmd == "panel":
         from .panel import server
         return server.main(rest)
-    if args.command == "hub":
+    if cmd == "hub":
         from .kernel import hub
         if not rest:
             raise SystemExit("usage: x-sched hub <hub.json>")
         sys.argv = ["x-sched hub"] + rest
         return hub.main() if hasattr(hub, "main") else hub.serve(rest[0])
-    if args.command == "agent":
+    if cmd == "agent":
         from .kernel import agent
         if not rest:
             raise SystemExit("usage: x-sched agent <agent.json>")
         sys.argv = ["x-sched agent"] + rest
         return agent.main() if hasattr(agent, "main") else agent.Agent(rest[0]).main()
-    if args.command == "ctl":
+    if cmd == "ctl":
         from .kernel import xctl
         return xctl.main(rest)
-    if args.command == "guard":
+    if cmd == "guard":
         from .gates import gpu_idle_guard
         return gpu_idle_guard.main(["guard"] + rest)
-    if args.command == "audit":
+    if cmd == "audit":
         from .gates import audit
         sys.argv = ["x-sched audit"] + rest
         return audit.main() if hasattr(audit, "main") else 0
-    if args.command == "stats":
+    if cmd == "stats":
         from .kernel import runstats
         return runstats.main(rest)
-    if args.command == "sim":
+    if cmd == "sim":
         from .sim import cli as sim_cli
         return sim_cli.main(rest)
     return 0

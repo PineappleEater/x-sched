@@ -5,6 +5,24 @@ All notable changes to `x-sched` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.1.0] - 2026-12-09
+
+### Added
+
+- **Zero-friction everyday CLI (`x-sched run / ps / logs / cancel / why / node`)**:
+  - `x-sched run [--gpu 12G] [--gpus N] [--cpu-only] [--wait] -- <cmd...>` submits commands or `.sh` scripts with auto-generated readable job names and human-friendly size parsing (`12G`, `4096M`).
+  - `x-sched ps` displays a clean table of running, pending, and recent jobs (pass `--all` for full history or `--json` for scripts).
+  - `x-sched logs <job> [-n LINES] [-f]` views or follows job stdout/stderr logs seamlessly for both local and remote SSH nodes.
+  - `x-sched cancel <job...>` and `x-sched why <job>` expose everyday job control directly under `x-sched`.
+  - `x-sched node add <ssh-host>` auto-probes remote GPUs, CPU cores, RAM, and workspace over SSH, updates `cluster.json`, and deploys the node immediately; `x-sched node rm <name>` cleanly removes a remote node.
+- **Zero-`env.sh` client config auto-discovery**: `render_cluster()` now writes `~/.xkernel/xctl.json` (mode `0600`), and `xctl.client()` automatically resolves Hub URL and admin key from `~/.xkernel/xctl.json` or `cluster.json` across new terminals (explicit `XK_*` environment variables still take precedence).
+- **Auto-initializing `x-sched up`**: running `x-sched up` on a fresh machine automatically probes local GPUs, scaffolds `~/.xkernel/cluster.json`, and launches Hub, Panel, and Agent in one command.
+
+### Changed
+
+- Reorganized `x-sched --help` with progressive disclosure: 10 everyday commands up front and advanced/ops commands grouped separately.
+- Switched `x-sched init`, `up`, `down`, `node`, `run`, `ps`, and `install-skill` to crisp human-readable output by default, with `--json` for scripting and automation.
+
 ## [3.0.0] - 2026-12-09
 
 ### Added
