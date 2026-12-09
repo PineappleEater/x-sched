@@ -3,259 +3,346 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/hero-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="docs/assets/hero-light.svg">
-  <img alt="x-sched — Zero-root GPU/CPU job pool for small research labs" src="docs/assets/hero-dark.svg" width="100%">
+  <img alt="x-sched — the zero-root GPU job pool for research labs" src="docs/assets/hero-dark.svg" width="100%">
 </picture>
 
-<br/><br/>
+<br/>
 
 [![CI](https://img.shields.io/github/actions/workflow/status/PineappleEater/x-sched/ci.yml?branch=main&style=flat-square&logo=githubactions&logoColor=white&label=CI)](https://github.com/PineappleEater/x-sched/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/PineappleEater/x-sched?style=flat-square&color=3987e5&logo=github)](https://github.com/PineappleEater/x-sched/releases)
 [![Python](https://img.shields.io/badge/Python-3.10%20%7C%203.11%20%7C%203.12-3987e5?style=flat-square&logo=python&logoColor=white)](https://www.python.org/downloads/)
-[![Zero Deps](https://img.shields.io/badge/Runtime%20Deps-0%20(stdlib%20only)-199e70?style=flat-square)](#architecture)
-[![Bilingual](https://img.shields.io/badge/Dashboard-EN%20%2F%20ZH-7c3aed?style=flat-square)](#dashboard-gallery)
-[![License: MIT](https://img.shields.io/badge/License-MIT-d95926?style=flat-square)](LICENSE)
+[![Runtime deps](https://img.shields.io/badge/runtime%20deps-0%20(stdlib)-199e70?style=flat-square)](#how-it-works)
+[![MCP](https://img.shields.io/badge/MCP-8%20tools-7c3aed?style=flat-square)](#agent-native-talk-to-your-cluster)
+[![License: MIT](https://img.shields.io/badge/license-MIT-d95926?style=flat-square)](LICENSE)
+
+### One queue for every GPU your lab can reach.
+
+Workstations, shared multi-GPU servers you don't have root on, and cloud overflow,<br/>
+scheduled as one pool. Run it from your terminal, or let Claude Code, Codex, or Cursor run it for you.
 
 <p>
-  <strong>A zero-root, stdlib-only GPU/CPU job pool for small research labs: one config file and one command turn workstations, shared multi-GPU servers, and elastic cloud GPUs into a single queue.</strong>
-</p>
-
-<p>
-  <a href="README.zh.md"><strong>Chinese Docs</strong></a> &nbsp;·&nbsp;
-  <a href="#interactive-demo">Demo</a> &nbsp;·&nbsp;
-  <a href="#core-design">Core Design</a> &nbsp;·&nbsp;
+  <a href="#quickstart"><strong>Quickstart</strong></a> &nbsp;·&nbsp;
+  <a href="#agent-native-talk-to-your-cluster">Agent-native</a> &nbsp;·&nbsp;
+  <a href="#features">Features</a> &nbsp;·&nbsp;
+  <a href="#how-it-works">How it works</a> &nbsp;·&nbsp;
   <a href="#comparison">Comparison</a> &nbsp;·&nbsp;
-  <a href="#quickstart">Quickstart</a> &nbsp;·&nbsp;
   <a href="#documentation">Docs</a> &nbsp;·&nbsp;
-  <a href="#supported-platforms">Platforms</a> &nbsp;·&nbsp;
-  <a href="docs/operations.md">Operations</a>
+  <a href="README.zh.md">Chinese (zh)</a>
 </p>
 
 </div>
 
-Try the scheduler, real solver, and web dashboard locally with no GPUs or SSH setup:
-
-```bash
-pip install x-sched && x-sched demo        # or: uvx x-sched demo
-# From a local checkout:
-pip install -e . && x-sched demo
-# Dashboard opens on http://127.0.0.1:8787
-```
-
 <div align="center">
+  <img src="docs/demos/hero-storm.gif" alt="x-sched live demo dispatching an 18-job mixed GPU and CPU burst across 4 synthetic nodes" width="100%"/>
+  <sub><em>
+    <code>x-sched demo</code>: the production solver places an 18-job GPU/CPU burst across 4 synthetic nodes,
+    softens unnecessary hard pins, and keeps CPU jobs off the control host. No GPUs needed to try it.
+  </em></sub>
+</div>
 
-<img src="docs/demos/hero-storm.gif" alt="x-sched live demo dispatching an 18-job mixed GPU and CPU burst across 4 synthetic nodes" width="100%"/>
-<sub><em>Live <code>x-sched demo</code>: an 18-job mixed GPU/CPU burst scheduled by <code>x_sched.kernel.solver.solve()</code> across 4 synthetic nodes, softening hard pins and routing CPU jobs away from the control host.</em></sub>
-
-<br/><br/>
+<br/>
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/stats-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="docs/assets/stats-light.svg">
-  <img alt="x-sched measured benchmarks" src="docs/assets/stats-dark.svg" width="100%">
+  <img alt="x-sched measured benchmarks: 6.6 ms solve for 50 GPUs and 1,000 jobs, 0 runtime dependencies, 4 minute waste guard, 0 s self-update downtime" src="docs/assets/stats-dark.svg" width="100%">
 </picture>
 
-</div>
+## Why x-sched?
 
----
+Most research labs don't run a clean HPC cluster. They run a mix of machines:
 
-## Interactive Demo
+- a **personal workstation** with one big GPU,
+- a **shared 8-GPU server** where colleagues from other groups also run jobs, and you have no root,
+- some **cloud or Colab credits** for overflow before a deadline.
 
-`x-sched demo` starts a local dashboard at `http://127.0.0.1:8787` backed by a synthetic 4-node lab (`workstation`, `gpu-node-a` 8x A800, `gpu-node-b` 2x H200, and elastic cloud L4/A100 slots) and the production solver (`x_sched.kernel.solver.solve()`). No GPUs, SSH keys, or third-party packages are required.
-
-The **Demo Bar** at the top of the dashboard lets you trigger three scenarios:
-
-- **Launch 18-Job Storm** — submits 18 mixed GPU/CPU tasks into `solver.solve()`, softens unnecessary hard pins, routes CPU bursts away from the control host, and fills all 4 nodes.
-- **Lend Shared GPU** — marks shared A800 GPU 6 as *Lent* live and bumps the policy revision (`v12 -> v13`) without interrupting running jobs.
-- **4m Waste Guard -> perf_kit Auto-Resume** — flags a 9% GPU / 16-core CPU bottleneck, places a `family hold (kind=perf)` on queued siblings only (never killing active runs), and resumes the family once a fixed run measures above 50% GPU utilization.
-
----
-
-## Core Design
-
-- **Pure-function solver and shared filter pipeline**: `solver.solve(snapshot, now) -> list[Decision]` performs zero I/O, reads no wall clock, and produces deterministic placement decisions. Hard host and slot constraints (`HOST_FILTERS`, `SLOT_FILTERS` in `x_sched/kernel/solver_plugins.py`) are shared directly between `solve()` and `explain()` (`xctl why`), so scheduling explanations match placement logic exactly. On a 50-GPU, 1,000-queued-task, 40-running benchmark (`tests/test_solver.py`), a single round completes in **6.60 ms median / 7.02 ms p95** (247 decisions).
-- **Unified seconds-based cost model and shadow mode**: Alongside the default multiplicative scorer (`scoring='legacy'`), v3 adds a unified seconds-based cost model (`scoring='cost'`) where finish time, co-location contention, opportunity cost for pending heavy/large-VRAM jobs, and host-baseline policy penalties share physical units of seconds. Live clusters can evaluate `'cost'` safely using Hub shadow mode (`"solver_shadow": "cost"`), which records decision diffs (`SOLVER_SHADOW_DIFF`) and rolling counters at `GET /v1/metrics` without changing live dispatch.
-- **Offline trace-driven simulator (`x-sched sim`)**: A deterministic discrete-event simulator (`x_sched/sim/`) replays synthetic workloads or recorded `.jsonl`/`.jsonl.gz` traces against `solver.solve()` before live rollout. On a 300-task heterogeneous synthetic workload (`x-sched sim --synthetic 300 --params '{"scoring":"legacy"}' --compare '{"scoring":"cost"}'`), `cost` reduces p95 queue wait by **19.3%** (`509.4 s -> 410.9 s`), cuts preemptions by **71.3%** (`129 -> 37`), and increases GPU utilization from **80.4% to 81.9%** at **0.128 ms/round**. On an anonymized 48-GPU, 48-hour lab trace (19,739 tasks; see [docs/cost-model.md](docs/cost-model.md)), `cost` reduces p95 queue wait by **4.9%** (`8402.6 s -> 7991.7 s`), mean co-location slowdown by **5.9%** (`1.202 -> 1.131`), and preemptions by **15.1%** (`53 -> 45`).
-- **Measurement-driven calibration and co-location learning**: Agents emit 30 s and 120 s host receipts (peak VRAM, PSS RAM, CPU usage, GPU utilization, and throughput). The Hub calibrates per-family P95 VRAM/RAM/CPU demands, learns per-tier paired co-location slowdown tables, guards heavy-job stacking via measured headroom (`stack_gate`), trips per-family circuit breakers on repeated failures, and flags idle GPUs within 4 minutes via `x-sched guard` paired with `x_sched.perf_kit`.
-- **Single-host multi-GPU gang scheduling (`--gpus N`)**: Requesting `# gpus=N` or `--gpus N` reserves `N` co-located GPU slots on a single host atomically, marks them occupied together across the solver and Hub, and exports `CUDA_VISIBLE_DEVICES`, `XP_GPUS`, `XP_GPU_INDICES`, `MASTER_ADDR`, and `MASTER_PORT` for DDP / `torchrun` jobs.
-- **Permissive default profile and opt-in `strict-lab` governance**: New clusters default to `policy_profile: "default"` (`perf_gate_mode="off"`, `pin_gate_mode="off"`), so `xctl submit` works immediately without requiring `# kind=`, `# perf_receipt=`, or `# pin_reason=`. Teams that want lab-wide efficiency enforcement can switch to `warn` or `strict-lab` in `cluster.json` or register custom submission gates through `x_sched/gates/registry.py`.
-- **Zero-install standalone agent and elastic provider plugins**: `x_sched/agent_src/` compiles deterministically (`scripts/build_agent.py`) into a single stdlib-only `x_sched/kernel/agent.py` shipped over HTTP to remote hosts (no remote `git clone` or `pip install`). Agents authenticate via HMAC-SHA256, self-update via SHA-verified `os.execv` without killing running jobs, protect GPU jobs during host OOM pressure by sacrificing pure-CPU jobs first, and monitor multi-mount disk floors and shared-filesystem stalls. Elastic cloud pools plug into the Hub via the `Provider` interface (`ColabProvider`, `ShellProvider`).
-
----
-
-## Comparison
-
-`x-sched` targets small and mid-sized research labs running mixed user-space hardware (personal workstations, shared multi-GPU lab servers with external colleagues, and occasional cloud GPUs) where you do not have root access or a dedicated ops team. Other tools are better suited to larger or differently structured environments:
-
-| System | Root / Admin Required | Mixed Shared Hosts + External Users | Multi-Node Distributed Training | Cloud VM Provisioning | Primary Strength / Best Fit |
-|---|:---:|:---:|:---:|:---:|---|
-| **x-sched** | No (stdlib only) | Built-in (PID attribution, live lending, excess yield) | Single-host `--gpus N` only | Via Provider hooks (`Shell` / `Colab`) | Unifying heterogeneous lab workstations, shared multi-GPU servers, and cloud overflow under one user-space queue |
-| **Slurm** | Yes (`munge`, `slurmctld`) | Manual partition/drain | **Strong** (MPI, NCCL, InfiniBand, thousands of nodes) | Plugin / Burst | Dedicated HPC clusters and multi-node distributed training |
-| **Kubernetes / Volcano** | Yes (cluster admin) | Not designed for bare-metal shell colleagues | **Strong** (PyTorchJob, MPIJob, gang scheduling) | Cluster autoscaler | Multi-tenant containerized clusters, production serving, and cloud-native fleets |
-| **SkyPilot** | No (CLI) | Not designed for shared bare-metal colleague servers | **Strong** (managed multi-node cloud jobs) | **Strong** (AWS, GCP, Azure, Lambda, RunPod spot failover) | Multi-cloud VM provisioning, spot-instance recovery, and cost-optimized cloud clusters |
-| **dstack** | No (server + CLI) | Limited (SSH fleets supported, no external-user yield) | **Strong** (multi-node distributed runs) | **Strong** (multi-cloud GPU fleets and dev environments) | Cloud GPU orchestration and reproducible cloud dev/training fleets |
-| **Ray** | No | No external-process lending/yield | **Strong** (distributed Python actors, Ray Train/Data/Serve) | Built-in cluster launcher | Fine-grained distributed Python applications, RL rollouts, and model serving |
-| **pueue / task-spooler** | No | Single-machine only | No | No | Lightweight local FIFO command queue on one workstation |
-| **SSH / tmux** | No | Manual coordination | Manual | Manual | Ad-hoc interactive debugging on a single server |
-
-Use **Slurm**, **Kubernetes/Volcano**, **SkyPilot**, **dstack**, or **Ray** if your primary requirement is multi-node distributed training (`>1` host per job), automated multi-cloud VM fleet provisioning, or strict multi-tenant container isolation.
-
----
+Slurm and Kubernetes need an admin and root on every node. `tmux` plus a group chat ("is anyone on GPU 3?") doesn't scale past two people. **x-sched** sits in between: a single Python package that runs entirely in user space, treats every machine you can SSH into as one queue, and stays out of your colleagues' way.
 
 ## Quickstart
 
-Your cluster topology, SSH aliases, storage pools, and project lines live in a single file outside Git (default `~/.xkernel/cluster.json`; see [examples/cluster.example.json](examples/cluster.example.json)).
-
-### Option A: Zero-Friction Quickstart (4 Commands)
-
 ```bash
-# 1. Install on your workstation or Hub host (Python 3.10+, zero runtime dependencies)
-pip install -e .
-
-# 2. Start Hub (:18800), Web Panel (:8791), and local Agent
-#    First run auto-initializes ~/.xkernel with your local GPUs and default open policy.
-x-sched up
-
-# 3. (Optional) Add remote SSH GPU servers — auto-probes GPUs, CPU, and RAM over SSH
-x-sched node add gpu01
-
-# 4. Run jobs directly from any terminal (no `source env.sh` or boilerplate required)
-x-sched run -- python train.py
-x-sched run --gpu 12G --gpus 2 -- torchrun --nproc_per_node=$XP_GPUS train.py
-x-sched ps
-x-sched logs <job-name>
-x-sched why <job-name>
+pip install x-sched                    # Python 3.10+, zero runtime dependencies
+x-sched demo                           # optional: live dashboard on a synthetic 4-node lab
 ```
 
-For fine-grained multi-node setup, `x-sched init ~/.xkernel/cluster.json ...` and the full low-level `xctl` / `x-sched ctl` CLI remain available.
+**Run your first job in under a minute:**
 
-### Opting into `strict-lab` Governance
+```bash
+x-sched up                                # Hub + dashboard + local agent; detects your GPUs
+x-sched node add gpu01                    # optional: add any SSH host, hardware is probed
 
-To enable submission-time performance receipts (`# perf_receipt=`), packing checks (`# kind=`), and structured hard-pin reasons (`# pin_reason=`), initialize with `--policy-profile strict-lab` (or `--policy-profile warn` for non-blocking warnings):
+x-sched run --gpu 24G -- python train.py  # submit (VRAM defaults to 4G if omitted)
+x-sched ps                                # running, pending, and recently finished jobs
+x-sched logs <job> -f                     # follow logs, local or remote
+x-sched why <job>                         # why a job is pending, or where it ran
+
+# 2 GPUs on the same host for DDP:
+x-sched run --gpus 2 -- torchrun --nproc_per_node=2 train.py
+```
+
+No `source env.sh`, no per-node install: remote agents are a single stdlib file pushed over HTTP and verified by SHA.
+
+<details>
+<summary><b>Install from source / other options</b></summary>
+
+```bash
+pip install "git+https://github.com/PineappleEater/x-sched.git"   # latest main
+git clone https://github.com/PineappleEater/x-sched && cd x-sched && pip install -e .
+```
+
+Cluster topology, SSH aliases, storage pools, and project lines live in one file outside Git (default `~/.xkernel/cluster.json`; see [examples/cluster.example.json](examples/cluster.example.json)). For hand-tuned setups, `x-sched init ~/.xkernel/cluster.json ...` and the full low-level `xctl` CLI are still available.
+
+To enforce lab-wide efficiency rules (performance receipts, packing kinds, structured pin reasons), opt into the `strict-lab` profile:
 
 ```bash
 x-sched init ~/.xkernel/cluster.json --host workstation --nodes gpu01,gpu02 --policy-profile strict-lab
 ```
 
-See [docs/configuration.md](docs/configuration.md) for per-gate overrides (`perf_gate_mode`, `pin_gate_mode`, and custom `gates`).
+See [docs/configuration.md](docs/configuration.md) for per-gate overrides.
 
-### Option B: Agent-Native Mode (Claude Code / Codex / Cursor)
+</details>
 
-Let your coding agent handle node discovery, job launches, log inspection, retries, and GPU lending via built-in **Skill + stdlib MCP server (`x-sched mcp`)**:
+## Agent-native: talk to your cluster
+
+x-sched ships a **zero-dependency [MCP](https://modelcontextprotocol.io) server** and bundled agent skills. One command wires them into your coding agent:
 
 ```bash
-pip install -e .
-# Installs bundled skills AND registers the `x-sched` MCP server automatically:
 x-sched install-agent --claude --codex --cursor
 ```
 
-Then just ask your agent in plain English:
-> *"Add my SSH GPU servers to x-sched, launch a 5-seed training sweep across idle GPUs without disturbing colleagues, and summarize the metrics when finished."*
+Then just ask:
 
-No dedicated orchestrator box is required — `x-sched up` runs right on your laptop (remote jobs survive laptop sleep) or on any always-on lab Linux server.
+> *"Add gpu01 to the pool, run a 5-seed sweep of train.py on idle GPUs without touching my colleagues' jobs, and tell me when it's done."*
 
----
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/agent-session-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/agent-session-light.svg">
+  <img alt="A coding agent calls x-sched MCP tools to add a node, check capacity, launch a 5-seed sweep on idle GPUs, and report the ETA" src="docs/assets/agent-session-dark.svg" width="100%">
+</picture>
+<div align="center"><sub><em>Illustrative session: real MCP tool names, abridged outputs, synthetic cluster.</em></sub></div>
 
-## Live Feature Showcase
+<br/>
 
-### Live GPU Access and Colleague Lending
+| MCP tool | What the agent can do |
+|---|---|
+| `cluster_status` | See nodes, GPUs, free capacity, and lent cards |
+| `run_job` | Submit a command or script with GPU/CPU/RAM requirements |
+| `list_jobs` | List running, pending, and recent jobs |
+| `job_logs` | Tail stdout/stderr from any node |
+| `why_job` | Get the solver's own explanation for a pending job |
+| `cancel_job` | Cancel one or more jobs |
+| `add_node` | Probe an SSH host and add it to the pool |
+| `set_gpu_access` | Lend, reclaim, or disable a GPU live, without killing running jobs |
 
-Toggle any GPU on a shared server between **Usable**, **Lent**, and **Off**, or adjust base-card counts and line fair-share weights from the panel without restarting the Hub or interrupting active jobs.
+`install-agent` merges into `~/.claude.json`, `~/.cursor/mcp.json`, and `~/.codex/config.toml` without touching your other servers, and is safe to re-run. Use `--dry-run` to preview.
 
-<div align="center">
-  <img src="docs/demos/live-policy-lend.gif" alt="Live GPU policy lending on shared A800 node" width="96%"/>
-</div>
+## Features
 
-### 4-Minute Waste Guard and `perf_kit` Auto-Resume
+<table>
+<tr>
+<td width="33%" valign="top">
 
-When a data-loading bottleneck saturates host CPU while leaving GPU utilization near idle, `x-sched guard` places a `family hold (kind=perf)` on queued siblings only (never killing active runs) and automatically resumes the family once a fixed run reaches `gpu_busy >= 50%`.
+**Zero root, zero dependencies**
 
-<div align="center">
-  <img src="docs/demos/waste-guard.gif" alt="4-minute GPU waste guard and perf_kit auto-resume" width="96%"/>
-</div>
+`pip install` and go. Pure Python stdlib on every node; nothing to compile, no containers, no daemons that need `sudo`.
 
-### Unified CLI (`xctl`)
+</td>
+<td width="33%" valign="top">
 
-Check cluster health, inspect placement and pin-softening decisions with `xctl why`, and generate `perf_gate` receipts from live host telemetry with `xctl receipt`.
+**Built for agents**
 
+8 structured MCP tools plus skills for Claude Code, Codex, and Cursor. Everyday CLI commands also speak `--json` for scripts.
+
+</td>
+<td width="33%" valign="top">
+
+**Safe on shared servers**
+
+Colleagues' processes are attributed by PID and treated as occupied. Lend a GPU from the dashboard and it's off-limits instantly; nothing gets killed.
+
+</td>
+</tr>
+<tr>
+<td width="33%" valign="top">
+
+**Fast, explainable solver**
+
+A pure-function solver places 1,000 queued jobs on 50 GPUs in **6.6 ms**. `why` uses the same filters as placement, so explanations never drift from behavior.
+
+</td>
+<td width="33%" valign="top">
+
+**Learns from measurements**
+
+Per-family P95 VRAM/RAM calibration, learned co-location slowdowns, and ETAs from measured runtimes instead of guesses.
+
+</td>
+<td width="33%" valign="top">
+
+**Catches wasted GPUs**
+
+Flags idle-GPU / CPU-starved jobs within 4 minutes, holds their queued siblings until fixed, and never kills an active run.
+
+</td>
+</tr>
+</table>
+
+<details>
+<summary><b>Deep dive: design details and measured numbers</b></summary>
+
+<br/>
+
+- **Pure-function solver and shared filter pipeline.** `solver.solve(snapshot, now) -> list[Decision]` does zero I/O, reads no wall clock, and is deterministic. Hard host and slot constraints (`HOST_FILTERS`, `SLOT_FILTERS` in `x_sched/kernel/solver_plugins.py`) are shared between `solve()` and `explain()` (`x-sched why`). On a 50-GPU, 1,000-queued, 40-running benchmark (`tests/test_solver.py`) one round takes **6.60 ms median / 7.02 ms p95** (247 decisions).
+- **Seconds-based cost model with shadow mode.** Besides the default multiplicative scorer (`scoring='legacy'`), `scoring='cost'` expresses finish time, co-location contention, opportunity cost for pending large-VRAM jobs, and host-baseline penalties in one unit: seconds. Live clusters can trial it with `"solver_shadow": "cost"`, which records decision diffs (`SOLVER_SHADOW_DIFF`) at `GET /v1/metrics` without changing dispatch.
+- **Offline trace-driven simulator (`x-sched sim`).** Replays synthetic workloads or recorded `.jsonl(.gz)` traces against the real solver. On a 300-task heterogeneous synthetic workload, `cost` cuts p95 queue wait by **19.3%** (`509.4 s -> 410.9 s`) and preemptions by **71.3%** (`129 -> 37`), and lifts GPU utilization from **80.4% to 81.9%** at **0.128 ms/round**. On an anonymized 48-GPU, 48-hour lab trace (19,739 tasks; [docs/cost-model.md](docs/cost-model.md)), p95 queue wait drops **4.9%**, mean co-location slowdown **5.9%**, and preemptions **15.1%**.
+- **Measurement-driven calibration.** Agents emit 30 s and 120 s receipts (peak VRAM, PSS RAM, CPU, GPU utilization, throughput). The Hub calibrates per-family demands, learns per-tier co-location slowdown tables, gates heavy-job stacking on measured headroom, and trips per-family circuit breakers on repeated failures.
+- **Single-host multi-GPU gang scheduling.** `--gpus N` reserves `N` GPUs on one host atomically and exports `CUDA_VISIBLE_DEVICES`, `XP_GPUS`, `XP_GPU_INDICES`, `MASTER_ADDR`, and `MASTER_PORT` for DDP / `torchrun`.
+- **Permissive by default, strict when you want it.** New clusters use `policy_profile: "default"`, so plain `x-sched run` works with no headers. Labs can switch to `warn` or `strict-lab`, or register custom submission gates in `x_sched/gates/registry.py`.
+- **Zero-install agent with rolling self-update.** `x_sched/agent_src/` builds deterministically (`scripts/build_agent.py`) into one stdlib `agent.py` served over HTTP. Agents authenticate with HMAC-SHA256, self-update through SHA-verified `os.execv` without killing jobs, protect GPU jobs under host OOM pressure by sacrificing CPU-only jobs first, and watch disk floors and shared-filesystem stalls.
+- **Elastic providers and cross-pool relay.** Cloud pools plug in through the `Provider` interface (`ShellProvider`, `ColabProvider`). The portable relay stages code, checkpoints, and datasets between SSH/NAS pools with measured bandwidth and SHA-256 verification.
+
+</details>
+
+## See it in action
+
+<table>
+<tr>
+<td width="50%" valign="top">
+
+**Live GPU lending.** Switch any GPU on a shared server between *Usable*, *Lent*, and *Off*, or change fair-share weights, without restarting the Hub or interrupting jobs.
+
+<img src="docs/demos/live-policy-lend.gif" alt="Live GPU policy lending on a shared A800 node" width="100%"/>
+
+</td>
+<td width="50%" valign="top">
+
+**4-minute waste guard.** A data-loading bottleneck pins the CPU while the GPU idles. `x-sched guard` holds the queued siblings (never the running job) and auto-resumes once a fixed run reaches 50% GPU busy.
+
+<img src="docs/demos/waste-guard.gif" alt="4-minute GPU waste guard and perf_kit auto-resume" width="100%"/>
+
+</td>
+</tr>
+</table>
+
+<details>
+<summary><b>Low-level CLI (<code>xctl</code>): status, explain, receipts</b></summary>
+<br/>
 <div align="center">
   <img src="docs/demos/cli-xctl.gif" alt="xctl CLI status, explain, and receipt generation" width="92%"/>
 </div>
+</details>
 
----
-
-## Architecture
+## How it works
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/arch-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="docs/assets/arch-light.svg">
-  <img alt="x-sched System Architecture" src="docs/assets/arch-dark.svg" width="100%">
+  <img alt="x-sched architecture: interfaces, single-writer Hub with pure-function solver, and heterogeneous execution fleet" src="docs/assets/arch-dark.svg" width="100%">
 </picture>
+
+1. **You (or your agent) submit** through the CLI, the dashboard, or MCP. Requests are HMAC-signed.
+2. **The Hub** is the single writer: it keeps state in SQLite (WAL) and runs the pure-function solver every round, or immediately on submit.
+3. **Agents** on each node long-poll the Hub, launch jobs inside their slice (`CUDA_VISIBLE_DEVICES`, CPU and VRAM budgets), and report measured usage back, which feeds the next placement.
+
+Run the Hub on your laptop (running jobs keep going on their nodes while it sleeps; new dispatches resume when it wakes) or on any always-on Linux box for a 24/7 queue. No dedicated orchestrator machine is required.
+
+## Comparison
+
+x-sched is aimed at small and mid-sized labs with mixed, user-space hardware and no ops team. Other tools fit other shapes better:
+
+| | No root needed | Shared hosts with outside users | Multi-node training | Cloud provisioning | Best fit |
+|---|:---:|:---:|:---:|:---:|---|
+| **x-sched** | ✅ | ✅ PID attribution, live lending | ⚠️ single-host `--gpus N` | ⚠️ via `Shell`/`Colab` providers | One user-space queue over workstations, shared servers, and cloud overflow |
+| **Slurm** | ❌ | ⚠️ manual partitions | ✅ | ⚠️ plugins | Dedicated HPC clusters, multi-node MPI/NCCL |
+| **Kubernetes / Volcano** | ❌ | ❌ | ✅ | ✅ autoscaler | Containerized multi-tenant fleets and serving |
+| **SkyPilot** | ✅ | ❌ | ✅ | ✅ multi-cloud, spot | Cost-optimized multi-cloud jobs |
+| **dstack** | ✅ | ⚠️ SSH fleets | ✅ | ✅ | Cloud GPU fleets and dev environments |
+| **Ray** | ✅ | ❌ | ✅ | ✅ cluster launcher | Distributed Python apps, RL, serving |
+| **pueue / task-spooler** | ✅ | ❌ single machine | ❌ | ❌ | A local FIFO queue on one box |
+
+If your main need is multi-node distributed training, automated multi-cloud provisioning, or strict container isolation, pick one of the others.
+
+## Dashboard
+
+| Dark (default) | Light |
+|:---:|:---:|
+| ![Overview, dark theme](docs/screenshots/overview-dark.png) | ![Overview, light theme](docs/screenshots/overview-light.png) |
+| **24h GPU / CPU timeline** | **Bilingual UI (EN / ZH toggle)** |
+| ![Timeline, dark theme](docs/screenshots/timeline-dark.png) | ![Overview, Chinese UI](docs/screenshots/overview-zh.png) |
+
+<details>
+<summary><b>Policy, GPU lending, and fair-share rules</b></summary>
+<br/>
+
+![Rules page, dark theme](docs/screenshots/rules-dark.png)
+
+</details>
 
 ## Documentation
 
-| Document | Contents |
+| Guide | What's inside |
 |---|---|
-| [docs/concepts.md](docs/concepts.md) | Pools, lines, families, kinds, pins, slots, artifacts, policy profiles, and the Task lifecycle state machine |
-| [docs/job-headers.md](docs/job-headers.md) | Reference for `# key=value` job script directives (`# gpus=`, `# kind=`, `# after=`, `# needs=`, `# outputs=`, `# env=`, `# pin_reason=`, `# perf_receipt=`, `# items=`) |
-| [docs/architecture.md](docs/architecture.md) | v3 architecture: solver Filter/Score pipeline, Hub subsystems, lifecycle FSM, Provider plugins, modular `agent_src`, and simulator |
-| [docs/cost-model.md](docs/cost-model.md) | Seconds-based cost model (`scoring='cost'`), shadow-mode evaluation, and synthetic/trace validation results |
-| [docs/simulator.md](docs/simulator.md) | Offline discrete-event simulator (`x-sched sim`), trace format, multi-GPU support, and `--compare` sweeps |
-| [docs/configuration.md](docs/configuration.md) | Complete reference for `cluster.json`, `hub.json`, `agent.json`, `policy.json`, policy profiles, privacy red-lists, and `protected_processes` |
-| [docs/api.md](docs/api.md) | Hub HTTP + HMAC API reference (`/v1/submit`, `/v1/snapshot`, `/v1/why`, `/v1/health`, `/v1/metrics`, `/v1/policy`, etc.) |
-| [docs/operations.md](docs/operations.md) | Production deployment, monitoring, `legacy -> cost` shadow rollout guide, troubleshooting, and FAQ |
-| [CHANGELOG.md](CHANGELOG.md) | Release history and v3 changes |
+| [Concepts](docs/concepts.md) | Pools, lines, families, kinds, pins, slots, artifacts, policy profiles, task lifecycle |
+| [Job headers](docs/job-headers.md) | `# gpus=`, `# kind=`, `# after=`, `# needs=`, `# outputs=`, `# env=`, `# items=` and more |
+| [Architecture](docs/architecture.md) | Solver filter/score pipeline, Hub subsystems, lifecycle FSM, providers, agent build |
+| [Cost model](docs/cost-model.md) | `scoring='cost'`, shadow mode, synthetic and trace validation |
+| [Simulator](docs/simulator.md) | `x-sched sim`, trace format, multi-GPU, `--compare` sweeps |
+| [Configuration](docs/configuration.md) | `cluster.json`, `hub.json`, `agent.json`, `policy.json`, profiles, privacy lists |
+| [HTTP API](docs/api.md) | HMAC-signed `/v1/submit`, `/v1/snapshot`, `/v1/why`, `/v1/metrics`, `/v1/policy`, ... |
+| [Operations](docs/operations.md) | Production deployment, monitoring, shadow rollout, troubleshooting |
+| [Changelog](CHANGELOG.md) | Release history |
 
----
-
-## Dashboard Gallery
-
-| Dark Theme (Default English) | Light Theme |
-|:---:|:---:|
-| ![Overview Dark EN](docs/screenshots/overview-dark.png) | ![Overview Light EN](docs/screenshots/overview-light.png) |
-
-| 24h GPU / CPU Gantt Timeline | Chinese UI (`ZH` Toggle) |
-|:---:|:---:|
-| ![Timeline Dark EN](docs/screenshots/timeline-dark.png) | ![Overview Dark ZH](docs/screenshots/overview-zh.png) |
-
-| Interactive Policy, GPU Lending, and Fair-Share Rules |
-|:---:|
-| ![Rules Dark EN](docs/screenshots/rules-dark.png) |
-
----
-
-## Supported Platforms
+## Supported platforms
 
 | Role | Linux | macOS | WSL2 | Native Windows |
-|---|---|---|---|---|
-| **Hub + Web Panel + `xctl` + `x-sched sim`** | Supported (Python 3.10–3.12) | Supported (Python 3.10–3.12) | Supported | Not supported |
-| **Compute Node (`agent.py`)** | Supported (NVIDIA GPU via `nvidia-smi`, CPU-only via `/proc`) | CPU-only development/testing | Supported (includes `bwrap` netns deadlock guard) | Not supported |
+|---|:---:|:---:|:---:|:---:|
+| Hub, dashboard, CLI, MCP, simulator | ✅ | ✅ | ✅ | ❌ |
+| Compute node (`agent.py`) | ✅ NVIDIA via `nvidia-smi`, CPU via `/proc` | ⚠️ CPU-only, for development | ✅ includes `bwrap` netns guard | ❌ |
 
-- **WSL2 notes**: `agent.py` detects WSL2 hosts and automatically guards against `bwrap --unshare-net` deadlocks (`forbid_bwrap_netns` capability probe and PATH wrapper). Store Hub SQLite files on the native Linux filesystem inside WSL2 rather than `/mnt/c` for reliable `flock` and SQLite WAL behavior.
-- **Native Windows**: Not supported due to POSIX process groups (`os.setsid`, `os.killpg`), `fcntl.flock`, and Unix signal handling. Run under WSL2 on Windows workstations.
+On WSL2, keep the Hub's SQLite files on the Linux filesystem (not `/mnt/c`) for reliable `flock` and WAL. Native Windows lacks POSIX process groups and `fcntl`; use WSL2.
 
----
+## FAQ
 
-## Testing and Verification
+<details>
+<summary><b>Will x-sched ever kill my colleagues' jobs?</b></summary>
+<br/>
+No. It only manages processes it launched. Other users' GPU processes are attributed by PID and counted as occupied memory, and GPUs you mark <i>Lent</i> are excluded from placement immediately. Even its own running jobs are not stopped by the waste guard; only queued siblings are held.
+</details>
+
+<details>
+<summary><b>Does my laptop have to stay on?</b></summary>
+<br/>
+Jobs already running on remote nodes keep running if the Hub goes to sleep; queued jobs dispatch again when it's back. For a 24/7 queue, run <code>x-sched up</code> on any always-on Linux machine instead.
+</details>
+
+<details>
+<summary><b>Is this a Slurm replacement?</b></summary>
+<br/>
+For a handful of mixed machines without root, often yes. For dedicated HPC clusters or jobs that span several hosts, no: x-sched schedules multi-GPU jobs within a single host only.
+</details>
+
+<details>
+<summary><b>Is it safe for untrusted users?</b></summary>
+<br/>
+No. x-sched is a trusted-lab scheduler, not a sandbox. Jobs run as your Unix user and are expected to respect <code>CUDA_VISIBLE_DEVICES</code>, <code>XP_CPU</code>, and <code>XP_GPU_GIB</code>. API calls are HMAC-signed, and all hostnames, keys, and policies stay outside the repository (by default in <code>~/.xkernel/</code>). See <a href="SECURITY.md">SECURITY.md</a>.
+</details>
+
+## Contributing
+
+Issues and pull requests are welcome; start with [CONTRIBUTING.md](CONTRIBUTING.md). The full check suite runs offline in about 25 seconds:
 
 ```bash
-# Full unit, property, and integration test suite (438 tests, ~22 s)
-python3 -W ignore::ResourceWarning -m unittest discover -s tests -p "test_*.py"
-
-# Verify standalone agent bundle matches x_sched/agent_src/
-python3 scripts/build_agent.py --check
-
-# Static hygiene scan (secrets, personal paths, private IPs)
-python3 scripts/scan_hygiene.py .
-
-# Full offline release verification (version, wheel/sdist, agent bundle, hygiene, CJK scan)
-python3 scripts/release/check_release.py
+python3 -W ignore::ResourceWarning -m unittest discover -s tests -p "test_*.py"   # 450 tests
+python3 scripts/build_agent.py --check      # standalone agent matches x_sched/agent_src/
+python3 scripts/scan_hygiene.py .           # secrets, personal paths, private IPs
+python3 scripts/release/check_release.py    # version, wheel/sdist, agent bundle, hygiene
 ```
-
----
-
-## Safety and Scope
-
-`x-sched` is a **trusted-lab scheduler**, not an untrusted multi-tenant sandbox. Jobs execute under the configured Unix user account and are expected to respect `CUDA_VISIBLE_DEVICES`, `XP_CPU`, and `XP_GPU_GIB`. All private hostnames, SSH aliases, HMAC keys, and cluster policies live outside this repository (by default under `~/.xkernel/`). See [SECURITY.md](SECURITY.md) for reporting security issues.
 
 ## License
 
 [MIT](LICENSE)
+
+<div align="center">
+<br/>
+<sub>Built for research labs that would rather train models than babysit GPUs.</sub>
+</div>
