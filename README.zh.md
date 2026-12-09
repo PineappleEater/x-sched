@@ -264,7 +264,7 @@ x-sched 面向没有专职运维、硬件以用户态方式混合使用的中小
 | 深色（默认） | 浅色 |
 |:---:|:---:|
 | ![概览，深色主题](docs/screenshots/overview-dark.png) | ![概览，浅色主题](docs/screenshots/overview-light.png) |
-| **GPU / CPU 时间线** | **中英双语界面（EN / ZH 切换）** |
+| **24 小时 GPU / CPU 时间线** | **中英双语界面（EN / ZH 切换）** |
 | ![时间线，深色主题](docs/screenshots/timeline-dark.png) | ![概览，中文界面](docs/screenshots/overview-zh.png) |
 
 <details>
@@ -329,7 +329,7 @@ Hub 休眠时，远程节点上已经在运行的作业会继续运行；排队�
 欢迎提交 Issue 和 Pull Request，请先阅读 [CONTRIBUTING.md](CONTRIBUTING.md)。全部检查可离线运行，约 25 秒：
 
 ```bash
-python3 -W ignore::ResourceWarning -m unittest discover -s tests -p "test_*.py"   # 461 个测试
+python3 -W ignore::ResourceWarning -m unittest discover -s tests -p "test_*.py"   # 462 个测试
 python3 scripts/build_agent.py --check      # 单文件 Agent 与 x_sched/agent_src/ 保持一致
 python3 scripts/scan_hygiene.py .           # 密钥、个人路径、内网 IP 扫描
 python3 scripts/release/check_release.py    # 版本号、wheel/sdist、Agent 打包、卫生检查

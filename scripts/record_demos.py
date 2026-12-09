@@ -298,7 +298,7 @@ def start_controlled_lab(root: Path, port: int, panel_port: int) -> tuple[Lab, l
     if root.exists():
         lab.down(root)
         shutil.rmtree(root, ignore_errors=True)
-    res, emu = lab.up(root, port, panel_port, speed=1.0)
+    res, emu = lab.up(root, port, panel_port, speed=1.0, seed_hours=0)
     if not res.get("ok"):
         raise RuntimeError(f"controlled lab failed to start: {res.get('error')}")
     return Lab(root, port, panel_port), emu
@@ -513,7 +513,7 @@ class AgentScreen:
             parts.append(f"<div class='node'><div class='nn'>{html.escape(h)}</div><div class='ns'>{html.escape(m.get('subtitle', ''))}</div>"
                          f"<div class='gpus'>{''.join(cells)}</div></div>")
         leg = "".join(f"<span><i style='background:{c}'></i>{n}</span>" for n, c in (("NLP", self.colors.get("nlp")), ("Vision", self.colors.get("vision")),
-                                                                                      ("Speech", self.colors.get("speech"))))
+                                                                                      ("Speech", self.colors.get("speech")), ("Bio-ML", self.colors.get("bio"))))
         parts.append(f"<div class='leg'>{leg}<span><i class='ext' style='background:repeating-linear-gradient(135deg,#3b4352 0 3px,#2a303b 3px 6px)'></i>colleagues</span>"
                      "<span><i style='border:1.5px dashed #3a4656'></i>idle</span><span><i style='box-shadow:0 0 0 2px #f0f6fc;background:#58a6ff'></i>just submitted</span></div>")
         self.cluster_html, self.cluster_ts = "".join(parts), time.time()
@@ -749,14 +749,11 @@ def record_dashboard(cdp: CDP, L: Lab):
     pr.live(2.6)
     th.join(timeout=30)
     pr.click("a[href='#tab=timeline']")
-    pr.live(0.8)
+    pr.live(1.4)
     cdp.js("window.scrollTo(0,0)")
-    cdp.js(f"window.__tl3h = {TL_3H_JS}")
-    xy = cdp.js("window.__center(window.__tl3h)")
-    if xy:
-        pr.move(xy)
-        cdp.js("window.__tl3h.click()")
-    pr.live(3.4)
+    pr.live(2.6)
+    pr.scroll(460, steps=16)
+    pr.live(2.4)
     leaks = cjk_leaks(cdp)
     save_gif(pr.frames, DEMOS_DIR / "dashboard.gif")
     for n in burst:
@@ -809,13 +806,14 @@ def capture_screenshots(cdp: CDP, L: Lab):
     for name, q, tab in (("overview-dark", "theme=dark&lang=en", "overview"), ("overview-light", "theme=light&lang=en", "overview"),
                          ("timeline-dark", "theme=dark&lang=en", "timeline"), ("rules-dark", "theme=dark&lang=en", "policy"),
                          ("overview-zh", "theme=dark&lang=zh", "overview")):
+        if name == "rules-dark":
+            L.sh("x-sched ctl gpu-access gpu-node-a 7 lent --note 'Shared with teammate'")
         cdp.goto(f"{L.url}/?{q}#tab={tab}", wait=5.0)
-        if tab == "timeline":
-            cdp.js(f"({TL_3H_JS})?.click()")
-            time.sleep(2.0)
         cdp.js("window.scrollTo(0,0)")
-        time.sleep(0.6)
+        time.sleep(0.8)
         (SHOTS_DIR / f"{name}.png").write_bytes(cdp.png_bytes())
+        if name == "rules-dark":
+            L.sh("x-sched ctl gpu-access gpu-node-a 7 use")
         if "lang=en" in q:
             leaks[name] = cjk_leaks(cdp)
         print(f"  saved docs/screenshots/{name}.png ({(SHOTS_DIR / f'{name}.png').stat().st_size / 1024:.0f} KB)")
@@ -827,9 +825,9 @@ def prefill_controlled(L: Lab):
     """Make the controlled lab look like a normal busy afternoon, leaving a few GPUs free for the recordings."""
     cat = {j["name"]: j for j in lab.catalog()}
     for n in ("llama3-8b-lora-s0", "llama3-8b-lora-s1", "llama3-8b-lora-s2", "llama3-8b-lora-s3", "qwen2.5-7b-sft",
-              "vit-b16-in1k-f0", "sdxl-dreambooth-dog", "whisper-small-ft-s1"):
+              "vit-b16-in1k-f0", "esm2-650m-cv-f0", "whisper-small-ft-s1", "tokenize-c4-shard07"):
         L.sh("x-sched " + " ".join(shlex.quote(x) for x in lab.run_args(cat[n])))
-    wait_until(lambda: sum(1 for j in L.jobs() if j.get("state") == "running") >= 8, timeout=60)
+    wait_until(lambda: sum(1 for j in L.jobs() if j.get("state") == "running") >= 9, timeout=60)
     time.sleep(20)                                           # let logs and progress accumulate
 
 

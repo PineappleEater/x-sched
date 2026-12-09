@@ -338,6 +338,17 @@ class History:
             CREATE TABLE IF NOT EXISTS job(id TEXT PRIMARY KEY, host TEXT, gpu TEXT, start REAL, end REAL, data TEXT);''')
         self.ring = collections.defaultdict(lambda: collections.deque(maxlen=720))       # 10s samples per host (2h)
         self.acc, self.minute, self.last10, self.cache = {}, None, 0.0, {}
+        self._hydrate_ring(time.time())
+
+    def _hydrate_ring(self, now):
+        """Preload the last 2h of minute rows from SQLite into the 10s ring so restarts keep short-window trends."""
+        rows = self.db.execute('SELECT host, t, data FROM frame WHERE t >= ? ORDER BY t', (int(now) - 7200,)).fetchall()
+        for h, t, d in rows:
+            fr = json.loads(d)
+            for off in (0, 10, 20, 30, 40, 50):
+                ts = t + off
+                if ts <= now:
+                    self.ring[h].append(dict(fr, ts=ts))
 
     def observe(self, frames, kpi, live, now):
         if now - self.last10 < 10:

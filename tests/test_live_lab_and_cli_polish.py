@@ -88,6 +88,26 @@ class LiveLabTests(unittest.TestCase):
         self.assertIn("--gpus", a)
         self.assertEqual(a[a.index("--") + 1:], ["python", "train.py", "--model", "qwen2.5-7b", "--epochs", "2"])
         self.assertIn("--cpu-only", live.run_args(cat["tokenize-c4-shard07"]))
+        dag = live.run_args(cat["eval-llama3-after-s0"], "-v2")
+        self.assertIn("--after", dag)
+        self.assertEqual(dag[dag.index("--after") + 1], "llama3-8b-lora-s0-v2")
+
+    def test_seed_history_populates_24h_timeline_and_hydrates_panel_ring(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "lab"
+            n_jobs = live.seed_history(root, hours=6)
+            self.assertGreater(n_jobs, 30)
+            hist = panel.History(str(root / "state" / "panel-history.sqlite"))
+            try:
+                now = __import__("time").time()
+                short = hist.frames(1800, now)
+                self.assertEqual(set(short), set(live.NODES))
+                self.assertGreater(len(short["gpu-node-a"]), 150)
+                jobs = hist.jobs(now - 6 * 3600, now)
+                self.assertGreater(len(jobs), 30)
+                self.assertTrue(any(g is None for _h, g, _s, _e, _d in jobs))    # CPU lane jobs present
+            finally:
+                hist.db.close()
 
 
 class _FakeHub:

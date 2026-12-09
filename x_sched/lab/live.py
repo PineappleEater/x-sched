@@ -10,10 +10,12 @@ from __future__ import annotations
 import argparse
 import itertools
 import json
+import math
 import os
 import random
 import shutil
 import signal
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -39,7 +41,8 @@ COLLEAGUES: dict[tuple[str, str], tuple[float, float, str]] = {
     ("gpu-node-c", "3"): (9.6, 3.0, "colleague: jupyter"),
 }
 
-LINES = {"nlp": 1.0, "vision": 1.0, "speech": 0.6}
+LINES = {"nlp": 1.2, "vision": 1.0, "speech": 0.8, "bio": 1.0}
+LINE_NAMES = {"nlp": "NLP", "vision": "Vision", "speech": "Speech", "bio": "Bio-ML"}
 
 WRAPPER = '''#!/usr/bin/env python3
 """{doc} (x-sched live demo: simulated workload, no real GPU work)."""
@@ -103,7 +106,7 @@ def build_lab(root: Path, port: int = 18990, panel_port: int = 8799, speed: floa
                                            state_dir=str(paths["state"]), cluster_name="demo-lab")
     doc["nodes"] = nodes
     doc["lines"] = dict(LINES)
-    doc["line_names"] = {"nlp": "NLP", "vision": "Vision", "speech": "Speech"}
+    doc["line_names"] = dict(LINE_NAMES)
     doc["hub"]["panel_snap_every"] = 2
     doc["hub_extra"] = {"round_s": 1.0}
     cpath = paths["state"] / "cluster.json"
@@ -176,24 +179,36 @@ class GpuEmulator(threading.Thread):
 
 # ---------------------------------------------------------------- realistic workload
 def catalog() -> list[dict]:
-    """A realistic mix of jobs for a small ML lab (names, sizes and lines are what the CLI would be given)."""
+    """A realistic multi-line ML lab workload: GPU training, co-locatable evals, CPU prep, and DAG chains."""
     jobs: list[dict] = []
     for s in range(4):
-        jobs.append(dict(name=f"llama3-8b-lora-s{s}", line="nlp", gpu="40G", cmd=f"python train.py --model llama3-8b --lora --lr 2e-4 --seed {s}"))
-    jobs.append(dict(name="qwen2.5-7b-sft", line="nlp", gpu="70G", gpus=2, cmd="python train.py --model qwen2.5-7b --epochs 2"))
+        jobs.append(dict(name=f"llama3-8b-lora-s{s}", line="nlp", gpu="38G", cmd=f"python train.py --model llama3-8b --lora --lr 2e-4 --seed {s}"))
+    jobs.append(dict(name="qwen2.5-7b-sft", line="nlp", gpu="68G", gpus=2, cmd="python train.py --model qwen2.5-7b --epochs 2"))
     for f in range(3):
         jobs.append(dict(name=f"vit-b16-in1k-f{f}", line="vision", gpu="18G", cmd=f"python train.py --model vit-b16 --fold {f}"))
-    jobs.append(dict(name="sam2-finetune-coco", line="vision", gpu="30G", cmd="python train.py --model sam2-hiera-l --epochs 4"))
-    jobs.append(dict(name="sdxl-dreambooth-dog", line="vision", gpu="22G", cmd="python train.py --model sdxl-base --epochs 2"))
+    for f in range(2):
+        jobs.append(dict(name=f"esm2-650m-cv-f{f}", line="bio", gpu="24G", cmd=f"python train.py --model esm2-650m --fold {f}"))
+    jobs.append(dict(name="sam2-finetune-coco", line="vision", gpu="28G", cmd="python train.py --model sam2-hiera-l --epochs 4"))
+    jobs.append(dict(name="sdxl-dreambooth-dog", line="vision", gpu="20G", cmd="python train.py --model sdxl-base --epochs 2"))
     for s in range(2):
-        jobs.append(dict(name=f"whisper-small-ft-s{s}", line="speech", gpu="12G", cmd=f"python train.py --model whisper-small --seed {s}"))
-    jobs.append(dict(name="mmlu-eval-llama3-8b", line="nlp", gpu="24G", cmd="python evaluate.py --model llama3-8b --task mmlu"))
-    jobs.append(dict(name="tokenize-c4-shard07", line="nlp", cpu_only=True, cpu=8, cmd="python preprocess.py --model c4-en --shards 24"))
+        jobs.append(dict(name=f"whisper-small-ft-s{s}", line="speech", gpu="11G", cmd=f"python train.py --model whisper-small --seed {s}"))
+    jobs.append(dict(name="tokenize-c4-shard07", line="nlp", cpu_only=True, cpu=8, cmd="python preprocess.py --model c4-en --shards 28"))
+    jobs.append(dict(name="extract-librispeech-mel", line="speech", cpu_only=True, cpu=8, cmd="python preprocess.py --model librispeech --shards 24"))
+    jobs.append(dict(name="msa-align-uniref50", line="bio", cpu_only=True, cpu=8, cmd="python preprocess.py --model uniref50 --shards 20"))
+    jobs.append(dict(name="mmlu-eval-llama3-8b", line="nlp", gpu="16G", cmd="python evaluate.py --model llama3-8b --task mmlu"))
     jobs.append(dict(name="wav2vec2-eval-librispeech", line="speech", gpu="8G", cmd="python evaluate.py --model wav2vec2-base --task librispeech"))
+    jobs.append(dict(name="protein-fold-eval-casp15", line="bio", gpu="14G", cmd="python evaluate.py --model esm2-650m --task casp15"))
     for f in range(2):
         jobs.append(dict(name=f"yolov8m-coco-f{f}", line="vision", gpu="10G", cmd=f"python train.py --model yolov8m --fold {f}"))
-    jobs.append(dict(name="gemma2-9b-dpo", line="nlp", gpu="60G", cmd="python train.py --model gemma2-9b --epochs 1"))
-    jobs.append(dict(name="clip-vitl-retrieval-eval", line="vision", gpu="16G", cmd="python evaluate.py --model clip-vit-l --task coco-retrieval"))
+    jobs.append(dict(name="gemma2-9b-dpo", line="nlp", gpu="56G", cmd="python train.py --model gemma2-9b --epochs 1"))
+    jobs.append(dict(name="clip-vitl-retrieval-eval", line="vision", gpu="14G", cmd="python evaluate.py --model clip-vit-l --task coco-retrieval"))
+    # Downstream DAG jobs waiting on active training runs so the Queue shows live dependency tracking.
+    jobs.append(dict(name="eval-llama3-after-s0", line="nlp", gpu="16G", after="llama3-8b-lora-s0",
+                     cmd="python evaluate.py --model llama3-8b --task gsm8k"))
+    jobs.append(dict(name="merge-vit-folds", line="vision", cpu_only=True, cpu=4, after="vit-b16-in1k-f0,vit-b16-in1k-f1",
+                     cmd="python evaluate.py --model vit-b16 --task fold-ensemble"))
+    jobs.append(dict(name="summarize-bio-cv", line="bio", cpu_only=True, cpu=4, after="esm2-650m-cv-f0",
+                     cmd="python evaluate.py --model esm2-650m --task cv-summary"))
     return jobs
 
 
@@ -208,7 +223,250 @@ def run_args(job: dict, suffix: str = "") -> list[str]:
         a += ["--gpus", str(job["gpus"])]
     if job.get("cpu"):
         a += ["--cpu", str(job["cpu"])]
+    if job.get("after"):
+        parents = ",".join(p.strip() + suffix for p in str(job["after"]).split(",") if p.strip())
+        a += ["--after", parents]
     return a + ["--", *job["cmd"].split()]
+
+
+# ---------------------------------------------------------------- 24h realistic history seeder
+_HIST_TEMPLATES: dict[str, list[tuple[str, str, float, float, int]]] = {
+    # (job_prefix, line, vram_gib, dur_hours, cpu)
+    "32g": [
+        ("llama3-8b-probe", "nlp", 22.0, 2.2, 6),
+        ("vit-aug-ablation", "vision", 18.0, 2.8, 6),
+        ("whisper-lora-dev", "speech", 14.0, 1.9, 4),
+        ("esm2-fold-debug", "bio", 20.0, 2.5, 6),
+        ("sam2-mask-eval", "vision", 24.0, 2.1, 6),
+        ("qwen2.5-rag-eval", "nlp", 18.0, 1.8, 4),
+    ],
+    "80g": [
+        ("llama3-8b-sft", "nlp", 44.0, 4.2, 8),
+        ("vit-huge-pretrain", "vision", 48.0, 4.6, 8),
+        ("esm2-3b-finetune", "bio", 52.0, 3.8, 8),
+        ("whisper-large-v3", "speech", 36.0, 3.4, 8),
+        ("sdxl-lora-sweep", "vision", 38.0, 3.2, 8),
+        ("mistral-7b-dpo", "nlp", 46.0, 4.0, 8),
+    ],
+    "80g_coloc": [
+        ("mmlu-eval", "nlp", 16.0, 1.8, 4),
+        ("clip-retrieval", "vision", 14.0, 1.6, 4),
+        ("librispeech-eval", "speech", 10.0, 1.5, 4),
+        ("casp15-score", "bio", 16.0, 1.9, 4),
+    ],
+    "141g": [
+        ("qwen2.5-32b-sft", "nlp", 96.0, 5.5, 12),
+        ("llama3-70b-qlora", "nlp", 108.0, 6.2, 12),
+        ("alphafold-msa-ft", "bio", 88.0, 4.8, 12),
+        ("internvl-26b-sft", "vision", 92.0, 5.0, 12),
+    ],
+    "141g_coloc": [
+        ("gsm8k-eval-batch", "nlp", 22.0, 2.2, 4),
+        ("coco-det-eval", "vision", 18.0, 2.0, 4),
+        ("bio-embed-infer", "bio", 20.0, 2.4, 4),
+    ],
+    "24g": [
+        ("yolov8m-coco", "vision", 12.0, 2.4, 6),
+        ("whisper-small-ft", "speech", 11.0, 2.2, 4),
+        ("ecg-transformer", "bio", 14.0, 2.8, 6),
+        ("bert-large-ablation", "nlp", 15.0, 2.5, 6),
+        ("wav2vec2-ctc", "speech", 10.0, 2.1, 4),
+    ],
+    "cpu": [
+        ("tokenize-c4-shard", "nlp", 0.0, 2.2, 12),
+        ("pack-imagenet-wds", "vision", 0.0, 2.6, 16),
+        ("extract-mel-spec", "speech", 0.0, 1.9, 10),
+        ("msa-align-batch", "bio", 0.0, 2.8, 14),
+    ],
+}
+
+
+def seed_history(root: Path, hours: int = 24) -> int:
+    """Pre-fill `panel-history.sqlite` with a dense multi-line, multi-task 24h history so Timeline & Trends look lived-in.
+
+    Creates overlapping co-located GPU runs, CPU preprocessing runs, and consistent per-minute frames/KPIs
+    ending ~2 minutes before `now` so live jobs pick up seamlessly at `Now`. Returns number of seeded jobs.
+    """
+    if hours <= 0:
+        return 0
+    db_path = lab_paths(root)["state"] / "panel-history.sqlite"
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    con = sqlite3.connect(str(db_path))
+    con.executescript("""PRAGMA journal_mode=WAL;
+        CREATE TABLE IF NOT EXISTS frame(host TEXT, t INTEGER, data TEXT, PRIMARY KEY(host, t)) WITHOUT ROWID;
+        CREATE TABLE IF NOT EXISTS kpi(t INTEGER PRIMARY KEY, data TEXT);
+        CREATE TABLE IF NOT EXISTS job(id TEXT PRIMARY KEY, host TEXT, gpu TEXT, start REAL, end REAL, data TEXT);""")
+
+    now = time.time()
+    start_ts = now - hours * 3600
+    cutoff_ts = now - 90.0                                     # leave a tiny handoff before live jobs start
+    rng = random.Random(42)
+
+    # 1. Build a dense 24h schedule across every GPU lane (plus second co-located track on big GPUs) and CPU lanes.
+    # Each entry: (host, gpu_or_None, t0, t1, name, line, vram, cpu, util_target)
+    hist_jobs: list[tuple[str, str | None, float, float, str, str, float, int, float]] = []
+    seq = itertools.count(1)
+
+    for h, hw in NODES.items():
+        tier = hw["tier"]
+        primary_tpl = _HIST_TEMPLATES[tier]
+        coloc_tpl = _HIST_TEMPLATES.get(f"{tier}_coloc")
+        for gi in range(hw["n"]):
+            g = str(gi)
+            ext_gib, ext_util, _ = COLLEAGUES.get((h, g), (0.0, 0.0, ""))
+            if ext_gib >= 25.0:
+                # Colleague-occupied shared GPUs: leave mostly external, add 1–2 opportunistic light evals in low-util windows.
+                if gi == 1 and hours >= 8:
+                    for off_h in (hours - 4.0, hours - 14.0):
+                        if off_h > 1.5:
+                            t0 = now - off_h * 3600
+                            t1 = min(cutoff_ts, t0 + 2.2 * 3600)
+                            nm = f"shared-eval-g{gi}-{next(seq):02d}"
+                            hist_jobs.append((h, g, t0, t1, nm, "nlp", 14.0, 4, 34.0))
+                continue
+
+            # Primary track: back-to-back runs spanning the full window with realistic 3–12 min gaps between jobs.
+            cur = start_ts + rng.uniform(0, 600)
+            phase = (gi * 3 + len(h)) % len(primary_tpl)
+            step = 0
+            while cur < cutoff_ts - 900:
+                pref, line, vram, dur_h, cpu = primary_tpl[(phase + step) % len(primary_tpl)]
+                step += 1
+                dur_s = dur_h * 3600 * rng.uniform(0.75, 1.25)
+                t1 = min(cutoff_ts, cur + dur_s)
+                if t1 - cur < 900:
+                    break
+                nm = f"{pref}-r{next(seq):02d}"
+                hist_jobs.append((h, g, cur, t1, nm, line, round(vram * rng.uniform(0.9, 1.08), 1), cpu, rng.uniform(82, 96)))
+                cur = t1 + rng.uniform(180, 660)
+
+            # Secondary co-located track on big GPUs (80G A800 & 141G H200) -> multi-task stacked Gantt bars!
+            if coloc_tpl and (tier == "141g" or gi in (2, 3, 5, 6)):
+                cur = start_ts + rng.uniform(1800, 5400)
+                cstep = gi
+                while cur < cutoff_ts - 1800:
+                    pref, line, vram, dur_h, cpu = coloc_tpl[cstep % len(coloc_tpl)]
+                    cstep += 1
+                    dur_s = dur_h * 3600 * rng.uniform(0.8, 1.2)
+                    t1 = min(cutoff_ts, cur + dur_s)
+                    if t1 - cur >= 1200:
+                        nm = f"{pref}-c{next(seq):02d}"
+                        hist_jobs.append((h, g, cur, t1, nm, line, vram, cpu, rng.uniform(14, 24)))
+                    cur = t1 + rng.uniform(3600, 7200)
+
+        # CPU lane per host: preprocessing / tokenization / alignment bursts across the 24h window.
+        cpu_tpl = _HIST_TEMPLATES["cpu"]
+        cur = start_ts + rng.uniform(600, 3600)
+        cstep = len(h)
+        while cur < cutoff_ts - 1200:
+            pref, line, _v, dur_h, cpu = cpu_tpl[cstep % len(cpu_tpl)]
+            cstep += 1
+            dur_s = dur_h * 3600 * rng.uniform(0.7, 1.25)
+            t1 = min(cutoff_ts, cur + dur_s)
+            if t1 - cur >= 900:
+                nm = f"{pref}-{next(seq):02d}"
+                hist_jobs.append((h, None, cur, t1, nm, line, 0.0, min(cpu, hw["cpu"] // 3), 0.0))
+            cur = t1 + rng.uniform(1200, 3600)
+
+    # 2. Insert job rows into SQLite.
+    for h, g, t0, t1, nm, line, vram, cpu, _u in hist_jobs:
+        doc = {
+            "name": nm, "attempt": f"{nm}~1", "gpu": g, "gib": vram, "gpu_gib": vram, "gpu_gib_declared": vram,
+            "cpu": cpu, "line": line, "card": f"{line}-exp", "t0": t0, "est_h": round((t1 - t0) / 3600, 2),
+            "draining": False, "source": "xcluster", "state": "done",
+        }
+        con.execute("INSERT OR REPLACE INTO job VALUES (?,?,?,?,?,?)", (f"{nm}~1", h, g, t0, t1, json.dumps(doc)))
+
+    # 3. Synthesize consistent 1-minute `frame` and `kpi` rows from the scheduled jobs.
+    by_host_gpu: dict[tuple[str, str | None], list[tuple[float, float, str, float, int, float]]] = {}
+    for h, g, t0, t1, _nm, line, vram, cpu, util_t in hist_jobs:
+        by_host_gpu.setdefault((h, g), []).append((t0, t1, line, vram, cpu, util_t))
+
+    total_cards = sum(hw["n"] for hw in NODES.values())
+    total_gib = sum(hw["n"] * hw["total"] for hw in NODES.values())
+    t_start_m = int(start_ts // 60) * 60
+    t_end_m = int((now - 60) // 60) * 60
+    frame_rows, kpi_rows = [], []
+
+    for m_idx, tm in enumerate(range(t_start_m, t_end_m + 60, 60)):
+        pool_own_gib, pool_used_gib, pool_utils = 0.0, 0.0, []
+        pool_running, pool_own_cards, pool_idle_cards = 0, 0, 0
+        wave = math.sin(m_idx / 28.0) * 3.5 + math.cos(m_idx / 75.0) * 2.5
+
+        for h, hw in NODES.items():
+            fg, h_own, h_other, h_used, h_tot, h_utils, h_run, h_idle = [], 0.0, 0.0, 0.0, 0.0, [], 0, 0
+            for gi in range(hw["n"]):
+                g = str(gi)
+                active = [j for j in by_host_gpu.get((h, g), ()) if j[0] <= tm <= j[1]]
+                ext_gib, ext_util, _ = COLLEAGUES.get((h, g), (0.0, 0.0, ""))
+                own_by_line: dict[str, float] = {}
+                own_gib, own_util = 0.0, 0.0
+                for _t0, _t1, line, vram, _cpu, ut in active:
+                    own_gib += vram
+                    own_by_line[line] = round(own_by_line.get(line, 0.0) + vram, 2)
+                    own_util += ut
+                own_gib = min(hw["limit"], own_gib)
+                other_gib = round(ext_gib * (1.0 + 0.03 * math.sin(m_idx / 19.0 + gi)), 2) if ext_gib else 0.0
+                used_gib = min(hw["total"], round(own_gib + other_gib + 0.4, 2))
+                util = min(99.0, max(0.0, round(own_util + ext_util + (wave if (active or ext_util) else 0.0) + rng.uniform(-2.0, 2.0), 1)))
+                if not active and ext_util < 5.0:
+                    util = round(rng.uniform(0.0, 3.0), 1)
+                idle = (not active) and util < 10.0
+                fg.append({
+                    "i": g, "used": used_gib, "total": hw["total"], "own": round(own_gib, 2), "own_by_line": own_by_line,
+                    "other": other_gib, "util": util, "idle": idle, "attribution": "booked",
+                })
+                h_own += own_gib
+                h_other += other_gib
+                h_used += used_gib
+                h_tot += hw["total"]
+                h_utils.append(util)
+                h_run += len(active)
+                h_idle += int(idle)
+                pool_own_cards += int(own_gib > 0.05)
+
+            cpu_active = [j for j in by_host_gpu.get((h, None), ()) if j[0] <= tm <= j[1]]
+            cpu_own = sum(j[4] for j in cpu_active) + h_run * 3.5
+            cpu_pct = min(94.0, round(100.0 * (cpu_own + hw["cpu"] * 0.08) / hw["cpu"] + rng.uniform(-2.5, 2.5), 1))
+            mem_used = min(hw["ram"] * 0.82, round(hw["ram"] * 0.14 + h_run * 14.0 + len(cpu_active) * 18.0, 1))
+            h_run += len(cpu_active)
+            fr = {
+                "ts": tm, "source": "xcluster", "resolution_s": 60, "gpus": fg,
+                "gpu": round(sum(h_utils) / len(h_utils), 2) if h_utils else 0.0,
+                "mem": round(100.0 * h_used / max(1e-9, h_tot), 2),
+                "own": round(h_own, 2), "other": round(h_other, 2),
+                "own_cards": sum(1 for g in fg if g["own"] > 0.05),
+                "cpu": max(4.0, cpu_pct), "memory": round(100.0 * mem_used / hw["ram"], 2),
+                "running": h_run, "idle": h_idle, "n": hw["n"], "gib": round(h_tot, 1),
+                "reasons": {}, "stream_ts": tm, "source_ts": tm, "cores": hw["cpu"],
+                "memory_used_gib": mem_used, "memory_total_gib": hw["ram"], "job_source_known": True,
+                "job_line_reservations": {}, "job_reservations": {}, "cpu_own": round(min(hw["cpu"], cpu_own), 1),
+                "allowed_gpus": [str(i) for i in range(hw["n"])],
+            }
+            frame_rows.append((h, tm, json.dumps(fr, ensure_ascii=False)))
+            pool_own_gib += h_own
+            pool_used_gib += h_used
+            pool_utils.extend(h_utils)
+            pool_running += h_run
+            pool_idle_cards += h_idle
+
+        kpi = {
+            "alerts": 0, "available_cards": total_cards, "available_gib": round(total_gib, 1), "backfill": 0,
+            "colab_total_gib": 0.0, "colab_used_gib": 0.0, "coverage": len(NODES), "idle_cards": pool_idle_cards,
+            "notified": 0, "own_cards": pool_own_cards, "own_gib": round(pool_own_gib, 1),
+            "placeable_gib": round(max(0.0, total_gib - pool_used_gib), 1),
+            "pool_mem_pct": round(100.0 * pool_used_gib / max(1e-9, total_gib), 1),
+            "pool_util": round(sum(pool_utils) / max(1, len(pool_utils)), 1),
+            "queued": 3 + (m_idx % 4), "running": pool_running, "total_cards": total_cards,
+            "waiting_dep": 2 + (m_idx % 2),
+        }
+        kpi_rows.append((tm, json.dumps(kpi)))
+
+    con.executemany("INSERT OR REPLACE INTO frame VALUES (?,?,?)", frame_rows)
+    con.executemany("INSERT OR REPLACE INTO kpi VALUES (?,?)", kpi_rows)
+    con.commit()
+    con.close()
+    return len(hist_jobs)
 
 
 def cli_env(root: Path) -> dict:
@@ -232,9 +490,9 @@ def job_rows(root: Path) -> list[dict]:
 
 
 class WorkloadDriver(threading.Thread):
-    """Keeps the lab busy: tops the queue up from the catalog so a few jobs are always pending."""
+    """Keeps the lab busy: submits a full multi-line initial wave and tops up pending jobs continuously."""
 
-    def __init__(self, root: Path, target_pending: int = 3, period: float = 6.0):
+    def __init__(self, root: Path, target_pending: int = 6, period: float = 6.0):
         super().__init__(daemon=True)
         self.root, self.target_pending, self.period, self.stop_ev = root, target_pending, period, threading.Event()
         self.round = itertools.count(1)
@@ -243,6 +501,13 @@ class WorkloadDriver(threading.Thread):
         cat = catalog()
         idx = 0
         rnd = 0
+        # Initial wave: submit the full catalog once so GPU jobs, co-located evals, CPU jobs, and DAG deps start immediately.
+        for job in cat:
+            if self.stop_ev.is_set():
+                return
+            xsched(self.root, run_args(job, ""))
+        idx = len(cat)
+        rnd = 1
         while not self.stop_ev.is_set():
             try:
                 jobs = job_rows(self.root)
@@ -253,7 +518,9 @@ class WorkloadDriver(threading.Thread):
                     idx += 1
                     if idx % len(cat) == 0:
                         rnd += 1
-                    suffix = f"-v{rnd + 1}" if rnd else ""                # repeat runs: llama3-8b-lora-s0-v2, ...
+                    if job.get("after"):                       # DAG templates are submitted once per round after their parents
+                        continue
+                    suffix = f"-v{rnd + 1}" if rnd else ""     # repeat runs: llama3-8b-lora-s0-v2, ...
                     if job["name"] + suffix in active:
                         continue
                     xsched(self.root, run_args(job, suffix))
@@ -264,8 +531,11 @@ class WorkloadDriver(threading.Thread):
 
 
 # ---------------------------------------------------------------- lifecycle
-def up(root: Path, port: int, panel_port: int, speed: float) -> tuple[dict, GpuEmulator]:
+def up(root: Path, port: int, panel_port: int, speed: float, *, seed_hours: int = 24) -> tuple[dict, GpuEmulator]:
     cpath = build_lab(root, port=port, panel_port=panel_port, speed=speed)
+    db_path = lab_paths(root)["state"] / "panel-history.sqlite"
+    if seed_hours > 0 and not db_path.exists():
+        seed_history(root, hours=seed_hours)
     emu = GpuEmulator(root)
     emu.tick()                                               # statusfiles must exist before agents read them
     emu.start()
@@ -310,6 +580,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--panel-port", type=int, default=8799, help="Dashboard port (default: 8799)")
     ap.add_argument("--speed", type=float, default=1.0, help="Job speed multiplier (2 = jobs finish twice as fast)")
     ap.add_argument("--no-workload", action="store_true", help="Start the cluster only; submit jobs yourself")
+    ap.add_argument("--history-hours", type=int, default=24, help="Pre-seed N hours of multi-task history in Timeline/Trends (0 to start empty)")
     ap.add_argument("--reset", action="store_true", help="Delete the lab directory first")
     ap.add_argument("--down", action="store_true", help="Stop a running lab and its jobs, then exit")
     a = ap.parse_args(argv)
@@ -321,7 +592,7 @@ def main(argv: list[str] | None = None) -> int:
     if a.reset and root.exists():
         down(root)
         shutil.rmtree(root)
-    res, emu = up(root, a.port, a.panel_port, a.speed)
+    res, emu = up(root, a.port, a.panel_port, a.speed, seed_hours=a.history_hours)
     if not res.get("ok"):
         print(f"[WARN] lab did not come up cleanly: {res.get('error')}", file=sys.stderr)
     drv = None

@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- **Live demo lab (`x-sched demo --live`)**: starts the real Hub, web panel and four real node agents on one machine with emulated GPUs (1× RTX 5090, 8× A800 shared with simulated colleagues, 2× H200, 4× RTX 4090) published through the standard `statusfile:` GPU source, plus a realistic ML workload submitted with the real CLI. Jobs are placed by the real solver and launched by the real agents; only the GPUs are simulated (`x_sched/lab/`).
+- **Live demo lab (`x-sched demo --live`)**: starts the real Hub, web panel and four real node agents on one machine with emulated GPUs (1× RTX 5090, 8× A800 shared with simulated colleagues, 2× H200, 4× RTX 4090) published through the standard `statusfile:` GPU source, pre-seeds 24 hours of dense multi-line/co-located history (`--history-hours 24`), and runs a realistic 4-line ML workload (GPU training, co-locatable evals, CPU prep, and `--after` DAG chains) submitted with the real CLI. Jobs are placed by the real solver and launched by the real agents; only the GPUs are simulated (`x_sched/lab/`).
 - **Real recordings**: `scripts/record_demos.py` now records every README GIF and screenshot from the live lab: a real terminal session, real MCP tool calls next to the live cluster state, the real panel during a submission burst, and lending a GPU from the Rules page (written to the Hub policy).
 - **Human-friendly `x-sched why`**: per-node verdicts in plain English (fits now / why not / when a GPU frees up), slot and progress bar with ETA for running jobs; `--json` keeps the raw solver explanation.
 - **Colored `x-sched ps`** (TTY only; honors `NO_COLOR` / `FORCE_COLOR`) and gang jobs shown as `gpu-node-b/0,1`.

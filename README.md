@@ -265,7 +265,7 @@ If your main need is multi-node distributed training, automated multi-cloud prov
 | Dark (default) | Light |
 |:---:|:---:|
 | ![Overview, dark theme](docs/screenshots/overview-dark.png) | ![Overview, light theme](docs/screenshots/overview-light.png) |
-| **GPU / CPU timeline** | **Bilingual UI (EN / ZH toggle)** |
+| **24h GPU / CPU timeline** | **Bilingual UI (EN / ZH toggle)** |
 | ![Timeline, dark theme](docs/screenshots/timeline-dark.png) | ![Overview, Chinese UI](docs/screenshots/overview-zh.png) |
 
 <details>
@@ -330,7 +330,7 @@ No. x-sched is a trusted-lab scheduler, not a sandbox. Jobs run as your Unix use
 Issues and pull requests are welcome; start with [CONTRIBUTING.md](CONTRIBUTING.md). The full check suite runs offline in about 25 seconds:
 
 ```bash
-python3 -W ignore::ResourceWarning -m unittest discover -s tests -p "test_*.py"   # 461 tests
+python3 -W ignore::ResourceWarning -m unittest discover -s tests -p "test_*.py"   # 462 tests
 python3 scripts/build_agent.py --check      # standalone agent matches x_sched/agent_src/
 python3 scripts/scan_hygiene.py .           # secrets, personal paths, private IPs
 python3 scripts/release/check_release.py    # version, wheel/sdist, agent bundle, hygiene
