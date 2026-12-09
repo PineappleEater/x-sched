@@ -246,7 +246,7 @@ class CostModelUnitTests(unittest.TestCase):
 def _make_shadow_hub(td: str, *, active_scoring: str = 'legacy', solver_shadow: str = 'cost',
                      extra_solver: dict | None = None):
     kp = os.path.join(td, 'admin.key')
-    raw_key = secrets.token_bytes(32)
+    raw_key = secrets.token_hex(32).encode('ascii')
     with open(kp, 'wb') as f:
         f.write(raw_key)
     solver_cfg = dict(scoring=active_scoring, **(extra_solver or {}))
