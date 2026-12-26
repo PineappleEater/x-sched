@@ -87,12 +87,17 @@ def verify(root, cli, browser):
                         page.locator('[data-v8tab="policy"]').first.click()
                         button = page.locator('[data-rv-m="workstation"][data-rv-mode]').nth(
                             ("gentle", "balanced", "greedy").index(label))
+                        previous = get("/api/policy")["policy"]["revision"]
                         button.click()
+                        # A preview also returns 200. Reloading on its response aborts
+                        # the follow-up write. Wait for the editor to finish the commit
+                        # and check an independent read before testing persistence.
                         page.locator("#access-apply").click()
-                        page.wait_for_function("""async mode => {
-                            const p = await (await fetch('/api/policy')).json()
-                            return p.policy.machines.workstation.mode === mode
-                        }""", arg=label, timeout=12000)
+                        page.wait_for_function(
+                            "revision => !gn && POLICY?.policy?.revision > revision",
+                            arg=previous, timeout=15000)
+                        saved = get("/api/policy")["policy"]
+                        assert saved["machines"]["workstation"]["mode"] == label, saved["revision"]
                         page.reload()
                         page.locator('[data-v8tab="policy"]').first.click()
                         expect(button).to_have_attribute("aria-pressed", "true", timeout=8000)

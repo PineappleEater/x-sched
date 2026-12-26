@@ -78,7 +78,8 @@ class AutoGuardTests(unittest.TestCase):
 
     def test_cold_unknown_and_stalled_receipts_cannot_hold(self):
         for change in (dict(startup_activity=True), dict(gpu_busy_ratio=-1), dict(window_s=10),
-                       dict(gpu_busy_status="unknown_colocated"), dict(d_state_streak_s=240),
+                       dict(gpu_busy_status="unknown_colocated"), dict(gpu_busy_attributable=False),
+                       dict(d_state_streak_s=240),
                        dict(gpu_busy_ratio=None, card_util_avg=0, card_util_window_s=500, cpu_cores_avg=8)):
             with self.subTest(change=change):
                 for attempt in self.attempts.values():

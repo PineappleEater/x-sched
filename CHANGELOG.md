@@ -5,6 +5,11 @@ All notable changes to `x-sched` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.4.1] - 2026-12-26
+
+- Wait for a committed policy revision before reloading the browser in release verification. A preview alone cannot satisfy the check.
+- Exclude explicitly unattributable GPU samples from automatic family decisions.
+
 ## [3.4.0] - 2026-12-26
 
 - Apply machine modes, VRAM limits and headroom, sharing thresholds and line weights from the dashboard with revision checks.

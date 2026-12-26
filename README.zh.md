@@ -63,7 +63,7 @@ Slurm 和 Kubernetes 需要管理员和每台节点的 root 权限；靠 `tmux` 
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
-python -m pip install https://github.com/PineappleEater/x-sched/archive/refs/tags/v3.4.0.zip
+python -m pip install https://github.com/PineappleEater/x-sched/archive/refs/tags/v3.4.1.zip
 x-sched demo --live                    # 可选：在笔记本上跑起真实 Hub + 面板 + 4 个 Agent（模拟 GPU）
 ```
 

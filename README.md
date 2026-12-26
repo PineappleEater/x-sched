@@ -63,7 +63,7 @@ Slurm and Kubernetes need an admin and root on every node. `tmux` plus a group c
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
-python -m pip install https://github.com/PineappleEater/x-sched/archive/refs/tags/v3.4.0.zip
+python -m pip install https://github.com/PineappleEater/x-sched/archive/refs/tags/v3.4.1.zip
 x-sched demo --live                    # optional: real Hub + panel + 4 agents on your laptop, emulated GPUs
 ```
 

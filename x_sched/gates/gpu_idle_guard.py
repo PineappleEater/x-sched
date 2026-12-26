@@ -276,7 +276,7 @@ def _startup_window(task, stats):
 def _gpu_window(r, minimum=MIN_WINDOW_S):
     """Return attributable utilization and duration. A shared card reading is diagnostic only."""
     if (r.get('gpu_busy_status') not in (None, '', 'ok', 'measured') or r.get('vram_unattributed')
-            or r.get('samples') == 0):
+            or r.get('gpu_busy_attributable') is False or r.get('samples') == 0):
         return None
     for prefix in ('steady_', ''):
         busy, win = r.get(prefix + 'gpu_busy_ratio'), r.get(prefix + 'window_s')
