@@ -68,7 +68,7 @@ xctl family resume <family>
 # Generate a perf_gate receipt draft directly from live host telemetry
 xctl receipt <probe-task> --out perf_receipt.txt
 
-# Run the 4-minute GPU waste guard (dry-run or scheduled every 5 minutes)
+# Optional manual inspection. Standard up starts one guard per cluster.
 x-sched guard tick --dry-run
 x-sched guard tick
 
@@ -186,3 +186,45 @@ Not directly. `x-sched` v3 supports **single-host multi-GPU gang scheduling** (`
 ### Do I have to use `perf_gate` receipts and `pin_reason` enums?
 
 No. In v3, the default `policy_profile` is `"default"` (`perf_gate_mode="off"`, `pin_gate_mode="off"`). Jobs submit immediately without `# kind=`, `# perf_receipt=`, or `# pin_reason=`. Those checks are strictly opt-in via `--policy-profile warn` or `--policy-profile strict-lab`.
+
+
+## Sweeps and monitoring
+
+`x-sched up` starts one local monitor per cluster. It reads the Hub once a minute. To opt out, use `x-sched up --no-guard`, `XK_AUTO_GUARD=0` or `defaults.auto_guard=false`. Stop it with `x-sched down`. A manual tick shares its writer lock. Retire any previous site-specific guard schedule or disable the built-in guard. Check `logs/guard.log` in your cluster state directory. Active jobs continue during a family hold. Startup, missing samples and unassignable activity delay or suppress automatic decisions.
+
+`x-sched run --sweep "configs/*.yaml" -- python train.py` appends `--config PATH` for each file. Place `{config}` explicitly to use another argument format. Workers need access to the same files. Names include a path digest. A nonzero exit may mean partial admission. Inspect the per-job results with `--json` before submitting more work. Plain CPU jobs request one core by default. Use `--cpu` for larger reservations.
+
+## Cooperative checkpoints
+
+Set the guaranteed GPU count and the external-pressure threshold per host in Rules. On a four-card machine with two guaranteed cards, the other two are eligible when total memory use crosses your threshold and external process memory is positively attributed. The threshold is a fraction (0.8 for 80%). The monitor asks the newest eligible task for a checkpoint. Each task must explicitly opt in. The agent never kills a task to force a checkpoint.
+
+Use a unique regular file below `XP_WORK` and a single-GPU job. At a safe step boundary, save every component needed for an exact restart, including the optimizer, RNG and sampler. The illustration uses a counter only.
+
+```bash
+#!/usr/bin/env bash
+# gpu_gib=4
+# resumable=1
+# checkpoint_files=counter-a.json
+# elastic_yield=1
+set -eu
+cd "$XP_WORK"
+exec python3 - <<'PY'
+import json, os, time
+from pathlib import Path
+
+checkpoint = Path("counter-a.json")
+resume = os.environ["XK_RESUME_FROM"]
+step = json.loads(Path(resume).read_text()) if resume else 0
+while step < 120:
+    time.sleep(1)  # replace with one training step
+    step += 1
+    if Path(os.environ["XK_YIELD_FILE"]).exists():
+        tmp = checkpoint.with_suffix(".tmp")
+        tmp.write_text(json.dumps(step))
+        os.replace(tmp, checkpoint)
+        raise SystemExit(85)
+print(step)
+PY
+```
+
+Submit the file with `x-sched run --name counter-a -- counter.sh`. Use an upgraded Hub and agent. The worker confirms a new, nonempty replacement tied to this attempt before automatic requeue. Recovery stays on the original host, checks the saved file identity and avoids the pressured card while external use persists. The application validates checkpoint contents. A missing or changed checkpoint causes a failure that requires inspection. Arrays, wrapped execution and multi-GPU jobs do not participate.

@@ -141,7 +141,8 @@ def make_handler(hub):
                     return self.reply(403, dict(error=f'{who} is not an admin principal'))
                 ops = {'submit': lambda: hub.op_submit(data['tasks'], now), 'cancel': lambda: hub.op_cancel(data['task'], now),
                        'retry': lambda: hub.op_retry(data['task'], now), 'update': lambda: hub.op_update(data['task'], data['fields']),
-                       'family': lambda: hub.op_family(data.get('family', ''), data.get('action', 'list'), data.get('reason'), data.get('kind')),
+                       'family': lambda: hub.op_family(data.get('family', ''), data.get('action', 'list'), data.get('reason'), data.get('kind'),
+                                                       expected=data.get('expected')),
                        'stage': lambda: hub.op_stage(data, now), 'policy': lambda: hub.op_policy(data),
                        'portable': lambda: hub.op_portable(data, now)}
                 if method == 'POST' and len(parts) == 2 and parts[1] in ops:

@@ -290,6 +290,13 @@ HEADER_DEFAULTS = dict(gpu_gib=0.0, gpus=1, cpu=1, after=[], priority=5, line=''
                        inherit_after_outputs='', after_outputs_exempt='', expect_files=0, outputs_verify_exempt='')
 
 
+def submission_cpu(requested, gpu_gib, parsed):
+    """Use the script reservation or a one-core CPU floor that fits an overloaded agent."""
+    if requested is not None:
+        return int(requested)
+    return max(4 if gpu_gib > 0 else 1, int(parsed["cpu"]))
+
+
 def header(text: str) -> dict:
     """Parse `# key=value` script header comments (value = text up to the first whitespace; lists are comma-separated)."""
     h = {k: (list(v) if isinstance(v, list) else v) for k, v in HEADER_DEFAULTS.items()}

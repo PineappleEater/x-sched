@@ -1,7 +1,7 @@
 """Job environment construction, launch, TaskArray workers, exit reaping, failure logs, and OOM/import classification."""
 from __future__ import annotations
 
-import json, os, re, shlex, shutil, signal, subprocess, threading, time
+import json, os, re, shlex, shutil, signal, subprocess, threading, time, uuid
 
 from ._header import (
     FILE_NOT_FOUND_RE,
@@ -307,6 +307,59 @@ class RunnerMixin:
         return env
     job_env = job_environment
 
+    def _checkpoint_identity(self, job):
+        """Check a task-private regular file without reading GBs under the agent lock."""
+        import stat
+        rel, = job['checkpoint_files']
+        root = os.path.realpath(self.work)
+        path = os.path.join(root, rel)
+        if (not rel or rel.startswith(('~', '/')) or '\\' in rel or '..' in rel.split('/')
+                or os.path.realpath(path) != path or os.path.commonpath((root, path)) != root):
+            raise ValueError('unsafe checkpoint path')
+        try:
+            st = os.lstat(path)
+        except FileNotFoundError:
+            return path, None
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or not os.access(path, os.R_OK):
+            raise ValueError('checkpoint must be a readable private regular file')
+        return path, [st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns]
+
+    def request_yield(self, c):
+        """Publish a single cooperative request. Never signal a PID or arm term_at."""
+        j = self.jobs.get(c['attempt'])
+        if (not j or not j.get('yield_id') or j['yield_id'] != c.get('token')
+                or 'yield_before' in j or j.get('term_at') or j.get('draining')):
+            return
+        gpu = str(j['gpu'])
+        s = (self.gs or {}).get(gpu) or {}
+        if not ((s.get('ext') or 0) > 0 and s['used'] > self.gpus[gpu]['total_gib'] * c['fraction']):
+            self.emit('yield_declined', attempt=j['attempt'], token=j['yield_id'], reason='GPU pressure cleared')
+            return
+        try:
+            _, before = self._checkpoint_identity(j)
+            j['yield_before'] = before
+            # Persist the baseline before exposing the marker to a fast writer.
+            if not self.save_job(j) or not self._persist_json(j['yield_file'], dict(attempt=j['attempt']), 'yield'):
+                raise OSError('cannot persist yield request')
+        except (OSError, ValueError) as exc:
+            j.pop('yield_before', None)
+            token = j.pop('yield_id')  # Do not retry a bad path or a failed request write in a loop.
+            self.save_job(j)
+            self.emit('yield_declined', attempt=j['attempt'], token=token, reason=str(exc))
+
+    def _yield_proof(self, j):
+        """Only a new, nonempty atomic replacement after the request can resume."""
+        try:
+            _, stamp = self._checkpoint_identity(j)
+            before = j['yield_before']
+            if (stamp and stamp[2] > 0 and (not before or stamp[:2] != before[:2])
+                    and stamp[3] >= os.stat(j['yield_file']).st_mtime_ns):
+                return dict(host=self.host, attempt=j['attempt'], token=j['yield_id'],
+                            path=j['checkpoint_files'][0], stamp=stamp)
+        except (OSError, ValueError):
+            pass
+        return None
+
     def launch(self, c):
         aid, now = c['attempt'], time.time()
         env = self.job_environment(c)
@@ -345,6 +398,21 @@ class RunnerMixin:
                  line=c.get('line', ''), array=c.get('array', False), proto=c.get('item_proto', 'env'), resumable=c.get('resumable'),
                  filler=c.get('filler'), checkpoint_files=c.get('checkpoint_files') or [], script=sp, rcpt={},
                  cpu_granted=c.get('cpu_granted'), cpu_extra=max(0.0, float(c.get('cpu_granted') or 0) - float(c.get('cpu', 1) or 1)))
+        resume = c.get('resume_checkpoint')
+        if c.get('elastic_yield') or resume:
+            try:
+                if (not j['resumable'] or j['array'] or len(j_gids) != 1 or self.cfg.get('exec_wrapper')):
+                    raise ValueError('requires a local resumable single-GPU job')
+                path, stamp = self._checkpoint_identity(j)
+                if resume and (resume.get('host') != self.host or resume.get('path') != j['checkpoint_files'][0]
+                               or not stamp or stamp != resume.get('stamp')):
+                    raise ValueError('checkpoint missing or changed')
+            except (OSError, ValueError) as exc:
+                self.emit('exit', attempt=aid, rc=1, reason=f'elastic checkpoint rejected: {exc}')
+                return
+            j['yield_id'] = uuid.uuid4().hex
+            j['yield_file'] = self.path('running', j['yield_id'] + '.yield')
+            env.update(XK_YIELD_FILE=j['yield_file'], XK_RESUME_FROM=path if resume else '')
         self.jobs[aid] = j
         if j['array']:
             j['_drain'] = threading.Event()
@@ -661,6 +729,11 @@ class RunnerMixin:
     def finish(self, j, rc, reason=''):
         aid = j['attempt']
         rcpt = self.receipt(j, final=True)
+        if rc == 85 and 'yield_before' in j and not (reason or j.get('oom') or j.get('term_at')):
+            proof = self._yield_proof(j)
+            if proof:
+                rcpt['yield_checkpoint'] = proof
+            reason = 'elastic yield' if proof else 'elastic checkpoint rejected: no fresh atomic replacement'
         if rc not in (0, None) and not reason and not j.get('oom') and not j.get('term_at'):
             ln = self.gpu_oom_line(j)
             if ln:
@@ -681,7 +754,7 @@ class RunnerMixin:
         elif rc == 75 and self.cfg.get('exec_wrapper'):
             # Remote-exec convention: exit code 75 means remote session unavailable (report as lost, not job failure).
             rc, reason = None, 'lost: remote session unavailable'
-        if rc not in (0, None):
+        if rc not in (0, None) and 'yield_checkpoint' not in rcpt:
             saved_log, tail_ex, last_ln, sig_s = self.retain_failure_log(j, rc, reason)
             if isinstance(rcpt, dict):
                 if saved_log:
@@ -696,10 +769,18 @@ class RunnerMixin:
                 elif sig_s:
                     reason = f'rc={rc}{sig_s}'
         self.emit('exit', attempt=aid, rc=rc, reason=reason, receipt=rcpt, **({'oom': j['oom']} if j.get('oom') else {}))
-        self.reap_strays({aid})
+        if 'yield_before' in j and not j.get('term_at'):
+            # The old measurement still includes the departing process. Wait
+            # for a new GPU sample before asking another worker to yield.
+            self._yielded_sample = self.gs
+        else:
+            self.reap_strays({aid})
         self.jobs.pop(aid, None)
         self.procs.pop(aid, None)
-        for p in (self.path('running', aid + '.json'), self.path('running', aid + '.rc')):
+        cleanup = [self.path('running', aid + '.json'), self.path('running', aid + '.rc')]
+        if j.get('yield_file'):
+            cleanup.append(j['yield_file'])
+        for p in cleanup:
             try:
                 os.remove(p)
             except OSError:
@@ -740,7 +821,7 @@ class RunnerMixin:
                             continue
                 except ProcessLookupError:
                     pass
-            if j.get('term_at') and group_alive(j['pid']):
+            if (j.get('term_at') or 'yield_before' in j) and group_alive(j['pid']):
                 continue                 # wrapper exited while child processes in the group are still shutting down
             try:
                 rc = int(open(j['rcf']).read().strip())

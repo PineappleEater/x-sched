@@ -107,8 +107,8 @@ def _parse_gib(raw: str | float | int | None) -> float:
     return val
 
 
-def _auto_job_name(tokens: list[str]) -> str:
-    """Derive a readable short job name from command tokens or script path."""
+def _job_stem(tokens: list[str]) -> str:
+    """Derive a readable short name from command tokens or a script path."""
     skip = {"python", "python3", "bash", "sh", "env", "uv", "run", "torchrun", "accelerate", "launch", "deepspeed"}
     pick = ""
     for tok in tokens:
@@ -123,8 +123,11 @@ def _auto_job_name(tokens: list[str]) -> str:
         break
     if not pick and tokens:
         pick = os.path.splitext(os.path.basename(tokens[0]))[0]
-    slug = re.sub(r"[^a-zA-Z0-9]+", "-", pick).strip("-").lower()[:28] or "job"
-    return f"{slug}-{secrets.token_hex(2)}"
+    return re.sub(r"[^a-zA-Z0-9]+", "-", pick).strip("-").lower()[:28] or "job"
+
+
+def _auto_job_name(tokens: list[str]) -> str:
+    return f"{_job_stem(tokens)}-{secrets.token_hex(2)}"
 
 
 def _fmt_hw(hw: dict) -> str:
@@ -267,6 +270,7 @@ def _cmd_up(argv: list[str]) -> int:
     ap.add_argument("--dry-run", action="store_true", help="Validate & preview compilation without starting processes")
     ap.add_argument("--local-only", action="store_true", help="Start only local Hub/Panel/Agents (skip SSH tunnels & remote nodes)")
     ap.add_argument("--no-panel", action="store_true", help="Do not start the Web Dashboard")
+    ap.add_argument("--no-guard", action="store_true", help="Disable periodic GPU idle checks (also XK_AUTO_GUARD=0)")
     ap.add_argument("--ssh-bin", default="ssh", help="SSH binary to use for tunnels & remote bootstrap")
     ap.add_argument("--wait", type=float, default=6.0, help="Seconds to wait for initial agent heartbeats")
     ap.add_argument("--json", action="store_true", help="Emit machine-readable JSON output")
@@ -287,6 +291,12 @@ def _cmd_up(argv: list[str]) -> int:
         ssh_bin=args.ssh_bin,
         wait_s=args.wait,
     )
+    if not args.dry_run and res.get("ok") and res.get("hub") and res.get("state_dir"):
+        from .gates import auto_guard
+        try:
+            res["guard"] = auto_guard.ensure(res, disabled=args.no_guard)
+        except (ImportError, OSError, ValueError) as exc:
+            res["guard"] = {"status": "error", "error": str(exc)}
     if auto_created:
         res["auto_initialized"] = True
     if args.json:
@@ -304,6 +314,8 @@ def _cmd_up(argv: list[str]) -> int:
         panel_info = res.get("panel") or {}
         if panel_info.get("url"):
             print(f"  Dashboard: {panel_info['url']} ({panel_info.get('status', 'up')})")
+        if guard := res.get("guard"):
+            print(f"  GPU guard: {guard.get('error') or guard['status']}")
         online = res.get("nodes_online") or []
         pending = res.get("nodes_pending") or []
         if online:
@@ -337,14 +349,20 @@ def _cmd_run(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(
         prog="x-sched run",
         description="Submit a command or shell script to the cluster (zero boilerplate)",
-        usage="x-sched run [options] [--] <command or script...>",
+        usage="x-sched run [options] [--] <command or script...>\n"
+              "       x-sched run [options] --sweep PATH [PATH ...] -- <command...>",
+        epilog='Example: x-sched run --dry-run --sweep "configs/*.yaml" -- python train.py --config "{config}"',
     )
-    ap.add_argument("-n", "--name", default="", help="Job name (auto-generated from command if omitted)")
+    ap.add_argument("-n", "--name", default="", help="Job name or sweep prefix (derived from the command by default)")
+    ap.add_argument("--sweep", nargs="+", action="extend", metavar="PATH",
+                    help="One job per file or glob match. Replace {config} in arguments or append --config PATH. "
+                         "Workers must see the same paths.")
+    ap.add_argument("--dry-run", action="store_true", help="Preview jobs locally without submitting or waiting")
     ap.add_argument("-g", "--gpu", "--gpu-gib", dest="gpu", default=None,
                     help="VRAM per GPU, e.g. 12G, 24, 0 for CPU-only (default: 4G for GPU jobs)")
     ap.add_argument("--gpus", type=int, default=None, help="Number of GPUs on a single host (gang scheduling)")
     ap.add_argument("--cpu-only", action="store_true", help="Run as a pure CPU job (gpu_gib=0)")
-    ap.add_argument("-c", "--cpu", type=int, default=None, help="CPU cores (default: 4 for GPU, 2 for CPU-only)")
+    ap.add_argument("-c", "--cpu", type=int, default=None, help="CPU cores (default: 4 for GPU, 1 for CPU-only)")
     ap.add_argument("-m", "--ram", "--mem", dest="ram", default=None, help="Host RAM request, e.g. 16G")
     ap.add_argument("-p", "--priority", type=int, default=5, help="Job priority (lower runs first; default: 5)")
     ap.add_argument("--node", "--host", dest="node", default="", help="Optional target node name")
@@ -358,24 +376,26 @@ def _cmd_run(argv: list[str]) -> int:
     args = ap.parse_args(argv)
 
     tokens = list(args.cmd)
+    if args.sweep and tokens[:1] != ["--"]:
+        ap.error("--sweep requires a command after --")
     if tokens and tokens[0] == "--":
         tokens = tokens[1:]
-    if not tokens:
+    if not tokens or not tokens[0].strip():
         ap.error("expected a command or script, e.g.: x-sched run -- python train.py")
 
     from .kernel import schema as _schema
     from .kernel import xctl as _xctl
 
     is_script = len(tokens) == 1 and os.path.isfile(tokens[0]) and tokens[0].endswith(".sh")
+    preamble = "" if is_script else "#!/usr/bin/env bash\nset -euo pipefail\n"
     if is_script:
         script_text = Path(tokens[0]).read_text(encoding="utf-8")
-        parsed_hdr = _schema.header(script_text)
     else:
         cmd_str = shlex.join(tokens) if len(tokens) > 1 else tokens[0]
-        script_text = f"#!/usr/bin/env bash\nset -euo pipefail\n{cmd_str}\n"
-        parsed_hdr = _schema.header(script_text)
+        script_text = f"{preamble}{cmd_str}\n"
+    parsed_hdr = _schema.header(script_text)
 
-    job_name = (args.name or "").strip() or _auto_job_name(tokens)
+    name = args.name.strip()
     hdr: dict[str, object] = {"line": args.line, "priority": int(args.priority)}
 
     if args.cpu_only:
@@ -391,7 +411,7 @@ def _cmd_run(argv: list[str]) -> int:
         gpu_gib = 4.0
         gpus = int(args.gpus) if args.gpus is not None else 1
 
-    cpu = int(args.cpu) if args.cpu is not None else (4 if gpu_gib > 0 else 2)
+    cpu = _schema.submission_cpu(args.cpu, gpu_gib, parsed_hdr)
     hdr["gpu_gib"] = gpu_gib
     hdr["cpu"] = cpu
     if gpus > 1:
@@ -407,8 +427,33 @@ def _cmd_run(argv: list[str]) -> int:
     elif args.node:
         hdr["machines"] = [args.node.strip()]
 
-    spec = {"name": job_name, "script": script_text, "header": hdr}
-    res = _xctl.post("/v1/submit", {"tasks": [spec]})
+    if args.sweep:
+        from .sweep import plan
+        try:
+            rows = plan(args.sweep, tokens, name or _job_stem(tokens), script_text if is_script else None)
+        except (OSError, ValueError) as exc:
+            ap.error(str(exc))
+        configs = {job: path for job, path, _ in rows}
+        tasks = [{"name": job, "script": preamble + text, "header": hdr.copy()} for job, _, text in rows]
+    else:
+        job_name = name or _auto_job_name(tokens)
+        tasks = [{"name": job_name, "script": script_text, "header": hdr}]
+    if args.dry_run:
+        if args.json:
+            if args.sweep:
+                for task in tasks:
+                    task["config"] = configs[task["name"]]
+            print(json.dumps({"ok": True, "dry_run": True, "count": len(tasks), "tasks": tasks}, ensure_ascii=False, indent=2))
+        else:
+            print(f"Dry run: {len(tasks)} {'task' if len(tasks) == 1 else 'tasks'}, no jobs submitted")
+            for task in tasks:
+                command = task["script"].removeprefix(preamble)
+                print(f"[{task['name']}] {command.rstrip()}")
+        return 0
+
+    res = _xctl.post("/v1/submit", {"tasks": tasks})
+    if args.sweep:
+        return _sweep_result(configs, res, args)
     rejected = res.get("rejected") or {}
     if job_name in rejected:
         why = rejected[job_name]
@@ -429,26 +474,68 @@ def _cmd_run(argv: list[str]) -> int:
             print(f"  Explain: x-sched why {job_name}")
         return 0
 
-    # --wait: poll until terminal state
-    last_state = ""
-    while True:
-        doc = _xctl.get(f"/v1/task/{job_name}")
-        t = doc.get("task") or {}
-        st = str(t.get("state") or "unknown")
-        if st != last_state:
+    result = _wait_for_jobs([job_name], args.json)[job_name]
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+    rc = result["rc"]
+    return 0 if result["ok"] else (int(rc) if isinstance(rc, int) and rc > 0 else 1)
+
+
+def _sweep_result(configs: dict[str, str], res: dict, args: argparse.Namespace) -> int:
+    from collections import Counter
+
+    accepted = Counter(res.get("accepted") or [])
+    rejected = res.get("rejected") or {}
+    jobs, rows = [], []
+    for name, path in configs.items():
+        row = {"name": name, "config": path}
+        if name in rejected or accepted[name] != 1:
+            why = rejected.get(name, "duplicate acceptance" if accepted[name] else "missing submission result")
+            row.update(ok=False, rejected=why)
             if not args.json:
-                atts = doc.get("attempts") or []
-                slot = (atts[-1].get("slot") if atts else "") or ""
+                reason = "; ".join(why) if isinstance(why, list) else why
+                print(f"Submission error for {name} ({path}): {reason}", file=sys.stderr)
+        else:
+            jobs.append(name)
+            row.update(ok=True)
+            if not args.json:
+                print(f"Submitted {name} ({path})")
+        rows.append(row)
+    if args.wait:
+        results = _wait_for_jobs(jobs, args.json)
+        for row in rows:
+            row.update(results.get(row["name"], {}))
+    ok = all(row["ok"] for row in rows)
+    if args.json:
+        print(json.dumps({"ok": ok, "count": len(rows), "tasks": rows, "result": res}, ensure_ascii=False, indent=2))
+    else:
+        print(f"Submitted {len(jobs)}/{len(rows)} tasks")
+    return 0 if ok else 1
+
+
+def _wait_for_jobs(names: list[str], as_json: bool) -> dict:
+    """Poll each accepted job once per round, including after another job fails."""
+    from .kernel import schema, xctl
+
+    pending = dict.fromkeys(names, "")
+    results = {}
+    while pending:
+        for name in list(pending):
+            doc = xctl.get(f"/v1/task/{name}")
+            st = str((doc.get("task") or {}).get("state") or "unknown")
+            attempts = doc.get("attempts") or []
+            last = attempts[-1] if attempts else {}
+            if st != pending[name] and not as_json:
+                slot = last.get("slot")
                 where = f" on {slot}" if slot else ""
-                print(f"[{job_name}] {st}{where}", flush=True)
-            last_state = st
-        if st in ("done", "failed", "cancelled"):
-            atts = doc.get("attempts") or []
-            rc = (atts[-1].get("rc") if atts else None)
-            if args.json:
-                print(json.dumps({"ok": st == "done", "name": job_name, "state": st, "rc": rc}, ensure_ascii=False, indent=2))
-            return 0 if st == "done" else (int(rc) if isinstance(rc, int) and rc > 0 else 1)
-        time.sleep(1.0)
+                print(f"[{name}] {st}{where}", flush=True)
+            pending[name] = st
+            if st in schema.TERMINAL:
+                results[name] = {"ok": st == "done", "name": name, "state": st, "rc": last.get("rc")}
+                del pending[name]
+        if pending:
+            time.sleep(1.0)
+    return results
 
 
 def _cmd_ps(argv: list[str]) -> int:

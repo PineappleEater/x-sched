@@ -15,8 +15,10 @@ from .lifecycle import transition_task
 from .schema import (GPU_CPU_MIN, Req, SlotV, HostV, TaskV, RunV, Snapshot, Task, Attempt, Slot, Artifact, DB, TERMINAL,
                     header, task_from_header, to_doc)
 from . import runstats
+from . import elastic_yield
 from . import solver
-from . import policy_limits
+from . import machine_policy, policy_limits
+from .machine_policy import MODE_RANK, MODE_TABLE, _MODE_ALIASES
 from .portable import PortableHub     # Portable task output registration, input resolution, and relay transfers
 from .hub_array import HubArrayMixin
 from .hub_breaker import FamilyBreaker
@@ -56,17 +58,6 @@ from . import cluster as _cluster_mod
 
 ALIVE = ('starting', 'running')
 POLICY_HOST, POLICY_TWINS = _cluster_mod.policy_host_maps()
-MODE_RANK = {'gentle': 0, 'balanced': 1, 'greedy': 2}
-MODE_TABLE = {
-    'gentle': dict(share_util_pct=20.0, gpu_margin_gib=4.0, pack=0.88, stack_heavy=False, stack_probe_s=900.0, tier_over=6.0),
-    'balanced': dict(share_util_pct=50.0, gpu_margin_gib=2.0, pack=0.92, stack_heavy=True, stack_probe_s=600.0, tier_over=3.0),
-    'greedy': dict(share_util_pct=75.0, gpu_margin_gib=1.0, pack=0.96, stack_heavy=True, stack_probe_s=180.0, tier_over=1.0),
-}
-_MODE_ALIASES = {
-    'gentle': 'gentle', 'conservative': 'gentle', '\u6536\u655b': 'gentle',
-    'balanced': 'balanced', 'normal': 'balanced', '\u6b63\u5e38': 'balanced',
-    'greedy': 'greedy', 'aggressive': 'greedy', '\u6fc0\u8fdb': 'greedy',
-}
 
 DEFAULT_HARD_EXCLUDE = ()
 # Detect scripts directly invoking rclone / Google Drive remotes or configs
@@ -429,6 +420,8 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
                     if sp.get(k) not in (None, '') and not h.get(k):
                         h[k] = sp[k] if k == 'receipt_gpu_busy' else str(sp[k]).strip()
                 t = task_from_header(name, sp.get('script') or '', h, now, self.pool_of)
+                if elastic_yield.opted_in(t.script, h):
+                    t.hdr['elastic_yield'] = True
                 if t.hdr.get('perf_receipt') and not t.hdr.get('receipt_gpu_busy'):
                     rb = self._receipt_gpu_busy(t.hdr['perf_receipt'])
                     if rb is not None:
@@ -930,7 +923,11 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
         self.publish(now, 0.0, 0)
         return dict(task=name, state='pending')
 
-    def op_family(self, family, action, reason=None, kind=None):
+    def op_family(self, family, action, reason=None, kind=None, *, expected=None):
+        # The guard reads ownership before writing. Compare again inside the Hub's
+        # serialized operation so a concurrent operator or breaker always wins.
+        if expected is not None and self.fam_hold.get(family) != expected.get('hold'):
+            return dict(family=family, conflict=True, held=False, resumed=False)
         if action == 'resume':
             return self.breaker.resume(family)
         if action == 'colab-reset':          # Clear Colab auto-block/backoff for family (empty family lists records)
@@ -1195,23 +1192,12 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
         self.policy_refresh()
         return dict(self.policy)
 
-    @staticmethod
-    def _norm_mode(raw):
-        if raw is None:
-            return None
-        s = str(raw).strip()
-        return _MODE_ALIASES.get(s) or _MODE_ALIASES.get(s.lower())
-
-    @classmethod
-    def _lookup_mode_map(cls, mapping, mode):
-        if not isinstance(mapping, dict):
-            return {}
-        if mode in mapping and isinstance(mapping[mode], dict):
-            return mapping[mode]
-        for k, v in mapping.items():
-            if cls._norm_mode(k) == mode and isinstance(v, dict):
-                return v
-        return {}
+    # Keep the Hub API available to callers that use the profile helpers directly.
+    _norm_mode = staticmethod(machine_policy.normalize_mode)
+    _lookup_mode_map = staticmethod(machine_policy.lookup_mode_map)
+    mode_settings = staticmethod(machine_policy.mode_settings)
+    check_policy_revision = staticmethod(machine_policy.check_policy_revision)
+    apply_policy_patch = staticmethod(machine_policy.apply_policy_patch)
 
     def _effective_host_mode(self, host):
         pmach = self.policy.get('machines') or {}
@@ -1227,31 +1213,13 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
         return min(modes, key=lambda m: MODE_RANK[m]) if modes else 'balanced'
 
     def agent_policy_overrides(self, host):
-        """Translate 3-tier mode + per-host tune/limits into hot agent overrides returned on /v1/poll."""
+        """Return the active profile for the next agent heartbeat."""
         self.policy_refresh()
         if not self.policy:
             return {}
-        mode = self._effective_host_mode(host)
-        tpar = MODE_TABLE.get(mode, MODE_TABLE['balanced'])
-        aliases = self.cfg.get('host_aliases') or POLICY_HOST
-        pk = aliases.get(host, host)
-        pm = (self.policy.get('machines') or {}).get(host) or (self.policy.get('machines') or {}).get(pk) or {}
-        mp_host = (self.policy.get('mode_parameters') or {}).get(host) or (self.policy.get('mode_parameters') or {}).get(pk) or {}
-        mp = self._lookup_mode_map(mp_host, mode)
-        tune = self._lookup_mode_map(pm.get('tune') or {}, mode)
-        out = dict(
-            mode=mode,
-            share_util_pct=float(mp.get('share_util_pct', tpar['share_util_pct'])),
-            gpu_margin_gib=float(tune.get('gpu_margin_gib', mp.get('gpu_margin_gib', tpar['gpu_margin_gib']))),
-            policy_revision=self.policy.get('revision'),
-        )
-        cap = tune.get('gpu_cap_gib')
-        lim_gib = ((self.policy.get('machine_limits') or {}).get(pk) or {}).get('gpu_gib')
-        if cap is not None or lim_gib is not None:
-            vals = [float(x) for x in (cap, lim_gib) if isinstance(x, (int, float))]
-            if vals:
-                out['gpu_cap_gib'] = min(vals)
-        return out
+        key = (self.cfg.get('host_aliases') or POLICY_HOST).get(host, host)
+        out = self.mode_settings(self.policy, host, self._effective_host_mode(host), key)
+        return dict(out, policy_revision=self.policy.get('revision'))
 
     def effective_policy(self, now=None):
         if not hasattr(self, '_limit_notices'):
@@ -1267,30 +1235,24 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
 
         return policy_limits.effective_policy(self.policy, now, notice)
 
-
     def op_policy(self, body):
         self.policy_refresh()
+        if set(body) - {'patch', 'actor', 'note', 'expect_revision', 'line_weights', 'max_cards', 'max_cards_meta', 'gpu_access'}:
+            raise ValueError('Unknown policy fields')
+        if 'expect_revision' in body:
+            self.check_policy_revision(body['expect_revision'], self.policy.get('revision', 0))
         policy = copy.deepcopy(self.policy)
         aliases = self.cfg.get('host_aliases') or POLICY_HOST
-        patch = body.get('patch') if isinstance(body.get('patch'), dict) else None
-        if patch:
-            if isinstance(patch.get('lines'), dict):
-                lw = {k: float(v['weight']) for k, v in patch['lines'].items() if isinstance(v, dict) and 'weight' in v}
-                if lw:
-                    policy.setdefault('line_weights', {}).update(lw)
-            if isinstance(patch.get('cards'), dict):
-                for slot_id, c in patch['cards'].items():
-                    if '/' not in slot_id or not isinstance(c, dict):
-                        continue
-                    h, idx = slot_id.split('/', 1)
-                    st = {'lend': 'lent'}.get(c.get('state'), c.get('state', 'use'))
-                    setting = dict(state=st, note=str(c.get('note') or ''), since=time.strftime('%Y-%m-%dT%H:%M:%S%z'),
-                                   by=str(body.get('actor') or 'panel'))
-                    if c.get('evict') == 'now' and c.get('confirmed'):
-                        setting.update(evict='now', confirmed=True)
-                    policy.setdefault('gpu_access', {}).setdefault(aliases.get(h, h), {}).setdefault(str(idx), {}).update(setting)
-        if isinstance(body.get('line_weights'), dict):
-            policy.setdefault('line_weights', {}).update(body['line_weights'])
+        if 'patch' in body or 'line_weights' in body:
+            patch = body.get('patch', {})
+            if not isinstance(patch, dict) or ('line_weights' in body and 'lines' in patch):
+                raise ValueError('Invalid policy patch')
+            if 'line_weights' in body:
+                if not isinstance(body['line_weights'], dict):
+                    raise ValueError('Invalid line weights')
+                patch = dict(patch, lines={k: {'weight': v} for k, v in body['line_weights'].items()})
+            counts = collections.Counter(aliases.get(s.host, s.host) for s in self.slots.values() if s.index is not None)
+            self.apply_policy_patch(policy, patch, aliases=aliases, counts=counts, actor=body.get('actor') or 'panel')
         meta_map = body.get('max_cards_meta') if isinstance(body.get('max_cards_meta'), dict) else {}
         for host, limit in (body.get('max_cards') or {}).items():
             pk = aliases.get(host, host)
@@ -1403,7 +1365,7 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
         running = hb.get('running') or {}
         for aid, r in running.items():
             a = self.attempts.get(aid)
-            if not a or a.state not in ALIVE:
+            if not a or a.host != host or a.state not in ALIVE:
                 continue
             if r.get('pid') and a.state == 'starting':
                 a.state, a.started_ts = 'running', r.get('t0') or now
@@ -1422,6 +1384,7 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
                 a.receipt['progress_age_s'] = r['progress_age_s']
             self.observe_rate(a, now)
         fresh = int(hb.get('seq', 0)) > h.get('seq', -1) or int(hb.get('seq', 0)) <= 1     # Ignore stale out-of-order heartbeats for lost detection
+        first_poll = 'seq' not in h
         h['seq'] = int(hb.get('seq', 0))
         if fresh:
             queued = {c.get('attempt') for c in self.pending_cmds(host) if c['cmd'] == 'run'}
@@ -1429,8 +1392,34 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
                 if (a.host == host and a.state in ALIVE and a.id not in running and a.id not in queued
                         and now - a.dispatched_ts > self.cfg.get('lost_grace_s', 5)):
                     self.end_attempt(a, None, now, 'lost: agent no longer reports it')
+            if hb.get('elastic_yield') and running and not any(e.get('ev') == 'exit' for e in body.get('events') or ()):
+                self._request_yield(host, hb, first_poll)
         self.dirty = True
         return self.pending_cmds(host)
+
+    def _request_yield(self, host, hb, first_poll):
+        """Use the acknowledged command queue. A request never starts a kill timer."""
+        self.policy_refresh()
+        key = (self.cfg.get('host_aliases') or POLICY_HOST).get(host, host)
+        machines = self.policy.get('machines') or {}
+        machine = machines.get(key) or machines.get(host) or {}
+        access = (self.policy.get('gpu_access') or {}).get(key) or {}
+        if first_poll:
+            # Commands are in memory. Recover an undelivered request after a hub restart.
+            for aid, row in hb['running'].items():
+                a = self.attempts.get(aid)
+                if (a and a.host == host and a.draining and a.state == 'running' and not row.get('yield_requested')
+                        and a.reason == 'elastic_yield:' + str(row.get('yield_id'))):
+                    a.draining, a.reason = False, ''
+                    self.db.put_attempt(a)
+        a = elastic_yield.select(host, hb, machine, access, self.attempts, self.tasks)
+        if a:
+            token = hb['running'][a.id]['yield_id']
+            a.draining, a.reason = True, 'elastic_yield:' + token
+            self.db.put_attempt(a)
+            self.db.commit()  # The request must survive a restart before the job can exit.
+            self.push(host, dict(cmd='yield', attempt=a.id, token=token, fraction=machine['yield_mem_frac']))
+            self.log('elastic_yield_requested', host=host, attempt=a.id, slot=a.slot)
 
     def sync_slots(self, host, hb, now):
         cards = hb.get('cards') or {}
@@ -1467,14 +1456,28 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
 
     def on_event(self, host, ev, now):
         kind, a = ev.get('ev'), self.attempts.get(ev.get('attempt', ''))
+        if a and a.host != host:
+            return
         if kind == 'started' and a and a.state in ALIVE:
             a.state, a.started_ts = 'running', float(ev.get('ts') or now)
             self.db.put_attempt(a)
-        elif kind == 'exit' and a:
+        elif kind == 'yield_declined' and a and a.state == 'running' and a.reason == 'elastic_yield:' + str(ev.get('token')):
+            a.draining, a.reason = False, ''
+            self.db.put_attempt(a)
+            self.log('elastic_yield_declined', attempt=a.id, reason=ev.get('reason'))
+        elif kind == 'exit' and a and a.state in ALIVE:
             if ev.get('receipt'):
                 a.receipt.update(ev['receipt'])
                 self.hv_report(a, ev['receipt'].get('halving'), now)
-            self.end_attempt(a, ev.get('rc'), float(ev.get('ts') or now), ev.get('reason', ''))
+            self.end_attempt(a, ev.get('rc'), float(ev.get('ts') or now), ev.get('reason', ''),
+                             proof=(ev.get('receipt') or {}).get('yield_checkpoint'))
+            t = self.tasks.get(a.task)
+            if t and elastic_yield.eligible(t):
+                # After a lost ACK the agent may restart with only its exit outbox.
+                # Never send that completed attempt back in the poll response.
+                with self.cmd_lock:
+                    self.cmds[host] = [c for c in self.cmds.get(host, []) if c.get('attempt') != a.id]
+                self.db.commit()
         elif kind == 'strays':           # Agent cleaned up detached child processes (e.g. setsid/nohup workers)
             self.log('strays', host=host, attempt=ev.get('attempt'), n=ev.get('n'), pids=ev.get('pids'))
         elif kind == 'item':
@@ -1900,19 +1903,35 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
             return False
         return sum(1 for x in self.attempts.values() if x.task == a.task and 'HOST_OOM' in (x.reason or '')) <= 3
 
-    def end_attempt(self, a, rc, now, reason):
+    def end_attempt(self, a, rc, now, reason, *, proof=None):
         if a.state not in ALIVE:
             return
         t = self.tasks.get(a.task)
+        requested = a.draining and a.reason.startswith('elastic_yield:')
+        yielded = requested and rc == 85 and t and t.state == 'running' and elastic_yield.confirmed(t, a, proof)
+        rejected = False
+        if yielded:
+            t.hdr['_elastic_resume'] = dict(proof, gpu=a.gpu)
+            a.ckpt_ts = proof['stamp'][3] / 1e9
+            reason = 'elastic yield'
+        elif t and elastic_yield.eligible(t) and rc != 0 and not a.stopping:
+            # A fast failure or a lost exit must never trigger a cold restart.
+            rejected = requested or rc == 85 or reason.startswith('elastic checkpoint rejected')
+            if rejected and not reason.startswith('elastic checkpoint rejected'):
+                reason = 'elastic checkpoint unconfirmed: ' + (reason or f'rc={rc}')
         a.finished_ts, a.rc, a.reason = now, rc, reason or ('' if rc == 0 else f'rc={rc}')
         is_host_oom = 'HOST_OOM' in (a.reason or '')
         if is_host_oom:
             a.receipt = dict(a.receipt or {}, failure_class='infra')
-        preempted = a.stopping and not is_host_oom
+        preempted = yielded or (a.stopping and not is_host_oom)
         a.state = 'preempted' if preempted else 'lost' if reason.startswith('lost') else 'done' if rc == 0 else 'failed'
         self.gp_stamp(a)
         self.db.put_attempt(a)
         self.log('exit', attempt=a.id, host=a.host, rc=rc, state=a.state, reason=a.reason)
+        if rejected:
+            if t.state == 'running':
+                self.finish_task(t, 'failed', now, reason='elastic_checkpoint_unconfirmed')
+            return
         stage_fail = self.colab_stage_result(t, a, now)
         self.colab_auto_failed(t, a, now)
         if a.state == 'failed' and not stage_fail and not is_host_oom and not a.reason.startswith(('GPU_OOM', 'CO_LOCATION_OOM')):
@@ -2143,6 +2162,15 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
         running = [a for a in self.attempts.values() if a.state in ALIVE]
         self.eff_state = {}                # Effective slot state seen by solver (reflects policy gpu_access); exported in publish()
         busy = collections.Counter(sid for a in running for sid in (a.slots or [a.slot]))
+        # Do not immediately refill the yielded GPU while its external user is still there.
+        yielding = {a.slot for a in running if a.draining and a.reason.startswith('elastic_yield:')}
+        for task in self.tasks.values():
+            resume = task.hdr.get('_elastic_resume')
+            if task.state == 'pending' and resume:
+                hb = (self.hosts.get(resume['host']) or {}).get('hb') or {}
+                card = (hb.get('cards') or {}).get(resume['gpu']) or {}
+                if card.get('observed_external_gib') != 0:
+                    yielding.add(f"{resume['host']}/{resume['gpu']}")
         slots = []
         for s in sorted(self.slots.values(), key=lambda s: s.id):
             if s.host not in hosts:
@@ -2160,6 +2188,8 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
                     if s.id in (a.slots or [a.slot]) and a.state == 'starting' and not a.acked:
                         self.end_attempt(a, None, now, 'lost: acquire timed out')
             state = 'down' if s.state == 'acquirable' and self.cool.get(s.id, 0) > now else s.state
+            if s.id in yielding and state == 'up':
+                state = 'down'
             pk = (self.cfg.get('host_aliases') or POLICY_HOST).get(s.host, s.host)        # Normalize host alias to canonical policy key
             setting = access.get(pk, {}).get(str(s.index), {}) if s.index is not None else {}
             if setting.get('state', 'use') != 'use':
@@ -2377,6 +2407,11 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
             if csha and self.code_bytes(csha) > 0:          # Include code snapshot as a costed input for stage_plan
                 extra_in = extra_in + ('code:' + csha,)
             thosts = frozenset(t.hdr['target_hosts']) if (t.hdr or {}).get('target_hosts') else None
+            if resume := t.hdr.get('_elastic_resume'):
+                owner = resume['host']
+                if not ((self.hosts.get(owner) or {}).get('hb') or {}).get('elastic_yield'):
+                    continue
+                thosts = frozenset([owner]) if thosts is None else thosts.intersection([owner])
             av_map = (t.hdr or {}).get('co_loc_avoid_slots') or {}
             av_slots = frozenset(k for k, exp in av_map.items() if float(exp or 0) > now)
             ready.append(TaskV(t.id, t.line, t.priority, rq, t.submit_ts, t.filler, t.exclusive, t.resumable, t.fairness_group,
@@ -2716,22 +2751,32 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
             p['hard_exclude_artifacts'] = frozenset(aid for aid, a in self.artifacts.items() if self.is_hard_excluded_artifact(aid, a))
             p['hard_exclude_tasks'] = frozenset(tid for tid, t in self.tasks.items() if t.state not in TERMINAL and self.is_hard_excluded_task(t))
         p['colab_speed'] = dict(solver.DEFAULTS['colab_speed'], **(cp.get('speed') or {}))
-        pmach = self.policy.get('machines') or {}
-        if pmach:
-            base = dict(p.get('host_baseline') or solver.DEFAULTS['host_baseline'])
-            for m, d in pmach.items():
-                if isinstance(d, dict) and isinstance(d.get('base_cards'), int):
-                    base[m] = int(d['base_cards'])
-            p['host_baseline'] = base
-            hmodes = {}
-            for hname in set(self.hosts) | set(pmach):
-                mode = self._effective_host_mode(hname)
-                tp = MODE_TABLE.get(mode, MODE_TABLE['balanced'])
-                hmodes[hname] = dict(pack=tp['pack'], stack_heavy=tp['stack_heavy'],
-                                     stack_probe_s=tp['stack_probe_s'], tier_over=tp['tier_over'])
-            p['host_mode_params'] = hmodes
         active_policy = self.effective_policy(now) if active_policy is None else active_policy
         aliases = self.cfg.get('host_aliases') or POLICY_HOST
+        machines = active_policy.get('machines') or {}
+        configured = set(machines) | set(active_policy.get('mode_parameters') or {}) | set(active_policy.get('machine_limits') or {})
+        if configured:
+            base = dict(p.get('host_baseline') or {})
+            modes = dict(p.get('host_mode_params') or {})
+            for host in configured | set(self.hosts) | set(aliases) | {s.host for s in self.slots.values()}:
+                key = aliases.get(host, host)
+                if key not in configured and host not in configured:
+                    continue
+                row = machines.get(key) or machines.get(host) or {}
+                if type(row.get('base_cards')) is int:
+                    base[host] = row['base_cards']
+                mode = self._effective_host_mode(host)
+                settings = self.mode_settings(active_policy, host, mode, key)
+                modes[host] = {**modes.get(host, {}), **MODE_TABLE[mode], **settings}
+                # Heartbeat limits already include a margin. Only tighten them using
+                # physical totals while waiting for agents to receive this revision.
+                hb = (self.hosts.get(host) or {}).get('hb') or {}
+                for idx, card in (hb.get('cards') or {}).items():
+                    if card.get('total_gib'):
+                        external = max(card.get('external_peak_gib') or 0, card.get('external_gib') or 0)
+                        limit = max(0.0, card['total_gib'] - external - settings['gpu_margin_gib'])
+                        modes[host].setdefault('card_caps', {})[str(idx)] = limit
+            p.update(host_baseline=base, host_mode_params=modes)
         twins = self.cfg.get('policy_twins') or POLICY_TWINS
         hosts = set(self.hosts) | set(aliases) | {slot.host for slot in self.slots.values()}
         for gate in (active_policy.get('line_gates') or {}).values():
@@ -2788,6 +2833,11 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
         s = self.slots.get(d.slot)
         if d.kind == 'run':
             t = self.tasks[d.task]
+            resume = t.hdr.get('_elastic_resume')
+            if resume and (s.host != resume['host'] or s.pool == COLAB_POOL or s.index is None
+                           or len(d.slots) > 1 or not elastic_yield.eligible(t)
+                           or not ((self.hosts.get(s.host) or {}).get('hb') or {}).get('elastic_yield')):
+                return
             # Pre-dispatch safety guards: block terminal/verifying states, duplicate rc=0 runs, and over-cap api retries
             if t.state != 'pending' and not (t.state == 'running' and t.items):
                 self.log('DISPATCH_BLOCKED_STATE', task=t.id, state=t.state, slot=s.id)
@@ -2872,6 +2922,11 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
                 env=env_t, env_sha=self.env_lock_sha(env_t), env_path=self.env_path(t, s),
                 drive_inputs=[],
             )
+            if elastic_yield.eligible(t) and s.pool != COLAB_POOL and len(gpu_indices) == 1:
+                cmd['elastic_yield'] = True
+                if resume:
+                    cmd['resume_checkpoint'] = resume
+                self.db.commit()  # The agent may launch as soon as push wakes its poll.
             cmd = self.providers.prepare_run(t, s, cmd)
             self.push(s.host, cmd)
             if len(sids) > 1:

@@ -5,7 +5,7 @@
    gpu_busy_ratio < 0.15, cpu_cores_avg < 2, and cpu_granted >= 8 are recorded in
    `_xpool/perf/idle_families.json` (keyed by `fam_root`), with per-line alerts (rate-limited
    to once per 60 min per family) and best-effort py-spy stack dumps.
-2. Marked families must attach an updated performance receipt (`gpu_busy >= 0.5`) on resubmission.
+2. The optional submission gate can require an updated performance receipt on resubmission.
 3. Auto-clear: once any running attempt in the family reaches `gpu_busy_ratio >= 0.5`, the mark
    and any automatic pending-sibling holds are lifted automatically.
 4. Additional runtime guards: over-core CPU usage, CPU-bound GPU (high CPU + low GPU), CUDA
@@ -15,7 +15,9 @@
 
 Read-only with respect to running processes; usage: x-sched guard [tick|list|clear <family>] [--dry-run]
 """
+from contextlib import contextmanager, nullcontext
 import json
+import math
 import os
 import re
 import shlex
@@ -23,8 +25,7 @@ import subprocess
 import sys
 import time
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-WS = os.environ.get('PHD_WS') or os.path.abspath(os.path.join(HERE, '..', '..'))
+WS = os.path.expanduser(os.environ.get('XK_STATE_DIR') or os.environ.get('PHD_WS') or '~/.xkernel')
 IDLE_BUSY, IDLE_CORES, IDLE_GRANTED = 0.15, 2.0, 8.0
 MIN_WINDOW_S, MIN_AGE_S = 180, 240
 DEFAULT_GPU_STARTUP_S = 600
@@ -105,32 +106,43 @@ def state_path(ws=None):
 
 
 def load(ws=None):
+    return _read(state_path(ws))
+
+
+def save(st, ws=None):
+    _write(state_path(ws), st)
+
+
+@contextmanager
+def _writer(ws):
+    """Serialize manual and periodic updates, including Hub actions, without queuing ticks."""
+    import fcntl
+    directory = os.path.dirname(state_path(ws))
+    os.makedirs(directory, exist_ok=True)
+    with open(os.path.join(directory, 'guard.lock'), 'a') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield False
+        else:
+            yield True
+
+
+def _read(p):
     try:
-        with open(state_path(ws)) as f:
+        with open(p) as f:
             return json.load(f)
     except (OSError, ValueError):
         return {}
 
 
-def save(st, ws=None):
-    p = state_path(ws)
-    os.makedirs(os.path.dirname(p), exist_ok=True)
-    with open(p + '.tmp', 'w') as f:
-        json.dump(st, f, ensure_ascii=False, indent=1)
-    os.replace(p + '.tmp', p)
-
-
-def _read(p):
-    try:
-        return json.load(open(p))
-    except (OSError, ValueError):
-        return {}
-
-
 def _write(p, d):
+    if _read(p) == d:
+        return
     os.makedirs(os.path.dirname(p), exist_ok=True)
     tmp = p + '.tmp'
-    json.dump(d, open(tmp, 'w'), ensure_ascii=False)
+    with open(tmp, 'w') as f:
+        json.dump(d, f, ensure_ascii=False)
     os.replace(tmp, p)
 
 
@@ -261,21 +273,34 @@ def _startup_window(task, stats):
     return max(MIN_AGE_S, p90) if isinstance(p90, (int, float)) and p90 >= 0 else DEFAULT_GPU_STARTUP_S
 
 
+def _gpu_window(r, minimum=MIN_WINDOW_S):
+    """Return attributable utilization and duration. A shared card reading is diagnostic only."""
+    if (r.get('gpu_busy_status') not in (None, '', 'ok', 'measured') or r.get('vram_unattributed')
+            or r.get('samples') == 0):
+        return None
+    for prefix in ('steady_', ''):
+        busy, win = r.get(prefix + 'gpu_busy_ratio'), r.get(prefix + 'window_s')
+        if busy is None or win is None:
+            continue
+        if not (type(busy) in (int, float) and 0 <= busy <= 1
+                and type(win) in (int, float) and math.isfinite(win)):
+            return None
+        if win >= minimum:
+            return busy, win
+    return None
+
+
 def classify(a, t, now, startup_s=0):
     """Classify a running GPU attempt -> 'idle' | 'good' | None (insufficient data or non-GPU job)."""
     if (a.get('state') != 'running') or not float((t or {}).get('gpu_gib') or 0) > 0:
         return None
     r = a.get('receipt') or {}
-    win, busy = float(r.get('window_s') or 0), r.get('gpu_busy_ratio')
-    ss_win, ss_busy = float(r.get('steady_window_s') or 0), r.get('steady_gpu_busy_ratio')
-    if ss_busy is not None and ss_win >= MIN_WINDOW_S:
-        eff_busy, eff_win = float(ss_busy), ss_win
-    else:
-        if win < MIN_WINDOW_S or busy is None:
-            return None
-        eff_busy, eff_win = float(busy), win
+    measurement = _gpu_window(r)
+    if not measurement or not a.get('started_ts'):
+        return None
+    eff_busy, eff_win = measurement
     rec_p50 = _recent_half_p50(a, r)
-    if eff_busy >= CLEAR_BUSY or (rec_p50 is not None and rec_p50 >= CLEAR_BUSY and eff_win >= MIN_WINDOW_S):
+    if eff_busy >= CLEAR_BUSY or (rec_p50 is not None and CLEAR_BUSY <= rec_p50 <= 1):
         return 'good'
     cores, granted = r.get('cpu_cores_avg'), float(r.get('cpu_granted') or (a.get('booked') or {}).get('cpu') or 0)
     age = now - float(a.get('started_ts') or now)
@@ -284,7 +309,8 @@ def classify(a, t, now, startup_s=0):
         return None
     if rec_p50 is not None and rec_p50 >= IDLE_BUSY:
         return None
-    if age >= MIN_AGE_S and eff_busy < IDLE_BUSY and cores is not None and cores < IDLE_CORES and granted >= IDLE_GRANTED:
+    if (age >= MIN_AGE_S and eff_busy < IDLE_BUSY and cores is not None and 0 <= cores < IDLE_CORES
+            and granted >= IDLE_GRANTED and float(r.get('cpu_window_s', eff_win) or 0) >= MIN_WINDOW_S):
         return 'idle'
     return None
 
@@ -400,16 +426,22 @@ def _post(line, text, kind='job', **meta):
 
 
 def _hub_family(family, action, reason=None, kind=None):
-    """Call hub `/v1/family` (hold/resume). Returns False on failure so guard ticks keep running."""
+    """Leave operator and breaker holds alone. None means the guard no longer owns the hold."""
     try:
         xctl = _xk_mod('xctl')
-        body = dict(family=family, action=action)
+        current = xctl.post('/v1/family', {'action': 'list'}, actor='gpu_idle_guard')['holds'].get(family)
+        if action == 'hold' and current is not None:
+            return False
+        if action == 'resume' and (not current or current.get('kind') != 'perf'
+                                   or not str(current.get('reason')).startswith('gpu_idle_guard:')):
+            return None
+        body = dict(family=family, action=action, expected={"hold": current})
         if reason:
             body['reason'] = reason
         if kind:
             body['kind'] = kind
-        xctl.post('/v1/family', body, actor='gpu_idle_guard')
-        return True
+        result = xctl.post('/v1/family', body, actor='gpu_idle_guard')
+        return bool(result.get('held' if action == 'hold' else 'resumed'))
     except Exception:                            # noqa: BLE001
         return False
 
@@ -425,17 +457,17 @@ def short_done_idle(atts, tasks, now):
         if float(t.get('gpu_gib') or 0) <= 0:
             continue
         fin = float(a.get('finished_ts') or 0)
-        if fin <= 0 or now - fin > SHORT_DONE_WINDOW_S:
+        if fin <= 0 or not 0 <= now - fin <= SHORT_DONE_WINDOW_S:
             continue
         r = a.get('receipt') or {}
         if r.get('startup_activity') is True and not r.get('first_gpu_busy_ts'):
             continue
-        busy = r.get('gpu_busy_ratio')
-        win = float(r.get('window_s') or 0)
-        if busy is None and r.get('card_util_avg') is not None:
-            busy = r.get('card_util_avg')
-            win = float(r.get('card_util_window_s') or 0)
-        if busy is None or win < SHORT_DONE_MIN_WIN_S:
+        measurement = _gpu_window(r, SHORT_DONE_MIN_WIN_S)
+        if not measurement:
+            continue
+        busy, win = measurement
+        age = fin - float(a.get('started_ts') or fin)
+        if age <= 0 or _in_model_coldstart(a, t, r, age, win):
             continue
         if float(r.get('d_state_streak_s') or 0) >= IO_STALL_D_STREAK_S or float(r.get('d_state_s') or 0) >= max(60.0, IO_STALL_D_FRAC * win):
             continue
@@ -461,10 +493,17 @@ def short_done_idle(atts, tasks, now):
 
 def tick(snap=None, ws=None, now=None, post=None, dump=pyspy_dump, dry=False, hold_fn=None, startup_stats=None):
     """Run one guard cycle: mark idle families, detect short-batch waste, hold pending siblings, alert, and auto-clear."""
+    out = dict(marked=[], cleared=[], alerted=[], over=[], cpu_bound=[], cuda_bloat=[], short_idle=[], held=[], resumed=[], io_stall=[])
+    with (nullcontext(True) if dry else _writer(ws)) as acquired:
+        if not acquired:
+            return dict(out, skipped='guard busy')
+        return _tick(out, snap, ws, now, post, dump, dry, hold_fn, startup_stats)
+
+
+def _tick(out, snap, ws, now, post, dump, dry, hold_fn, startup_stats):
     ws, now = ws or WS, now or time.time()
     if snap is None:
-        view = _xk_mod('view', ws)
-        snap = view._client().get('/v1/snapshot')
+        snap = _xk_mod('xctl').get('/v1/snapshot')
     if post is None:
         post = _post
     tasks, atts, hosts = snap.get('tasks') or {}, snap.get('attempts') or {}, snap.get('hosts') or {}
@@ -474,8 +513,7 @@ def tick(snap=None, ws=None, now=None, post=None, dump=pyspy_dump, dry=False, ho
         except (ImportError, OSError, ValueError):
             startup_stats = {}
     st = load(ws)
-    out = dict(marked=[], cleared=[], alerted=[], over=[], cpu_bound=[], cuda_bloat=[], short_idle=[], held=[], resumed=[], io_stall=[])
-    good, severe = {}, {}
+    good, severe, idle = {}, {}, []
     perf_dir = os.path.dirname(state_path(ws))
     over_path = os.path.join(perf_dir, 'cpu_over_alerts.json')
     bound_path = os.path.join(perf_dir, 'cpu_bound_alerts.json')
@@ -489,17 +527,22 @@ def tick(snap=None, ws=None, now=None, post=None, dump=pyspy_dump, dry=False, ho
     )
 
     def _note_severe(root, tname, why, line):
-        sv = severe.setdefault(root, dict(tasks=set(), reasons=set(), line=line or ''))
+        family = tasks[tname].get('family') or root
+        sv = severe.setdefault((root, family, line or ''), dict(tasks=set(), reasons=set()))
         sv['tasks'].add(tname)
         sv['reasons'].add(why)
-        if line and not sv['line']:
-            sv['line'] = line
 
     code_fail_tasks = {
         a.get('task') for a in atts.values()
         if a.get('state') == 'failed' and str(a.get('reason') or '').startswith(('IMPORT_ERR', 'CODE_MISSING_FILE'))
     }
-    for aid, a in atts.items():
+    for a in atts.values():
+        if a.get('state') != 'running' or not isinstance(a.get('receipt'), dict):
+            continue
+        host = a.get('host') or str(a.get('slot') or '').split('/')[0]
+        if (('hosts' in snap and host not in hosts) or (hosts.get(host) or {}).get('stale')
+                or a.get('draining') or a.get('stopping')):
+            continue
         t = tasks.get(a.get('task')) or {}
         line = t.get('line') or a.get('line')
         ov = over_cores(a, now)
@@ -517,11 +560,17 @@ def tick(snap=None, ws=None, now=None, post=None, dump=pyspy_dump, dry=False, ho
                     post(line, txt, dedup=f'cpu-over:{oroot}', cooldown_min=ALERT_COOLDOWN_MIN, kind='job')
                     over_seen[oroot] = round(now)
                 out['over'].append(oroot)
-        startup_s = _startup_window(dict(t, id=t.get('id') or a.get('task')), startup_stats) if a.get('state') == 'running' and t.get('gpu_gib') else 0
-        cb = None if _in_gpu_startup(a, now, startup_s) else cpu_bound_gpu(a, t, now)
+        if not t.get('gpu_gib') or a.get('task') in code_fail_tasks:
+            continue
+        startup_s = _startup_window(dict(t, id=t.get('id') or a.get('task')), startup_stats)
+        startup = _in_gpu_startup(a, now, startup_s)
+        ios = io_stalled_info(a, t, hosts, now)
+        measurement = _gpu_window(a['receipt'])
+        cb = None if startup else cpu_bound_gpu(a, t, now)
         if cb and line:
             broot = fam_root(a.get('task'))
-            _note_severe(broot, a.get('task'), f'cpu_bound({cb["util"]:.0%})', line)
+            if measurement and not ios:
+                _note_severe(broot, a.get('task'), f'cpu_bound({cb["util"]:.0%})', line)
             if now - float(bound_seen.get(broot) or 0) >= ALERT_COOLDOWN_MIN * 60:
                 stack = '' if dry else dump(a.get('slot'), a.get('task'))
                 where = (f'card busy avg {cb["util"]:.1%} ({cb["card_jobs"]} jobs on card, per-job upper bound <={cb["util"]:.1%})'
@@ -539,7 +588,11 @@ def tick(snap=None, ws=None, now=None, post=None, dump=pyspy_dump, dry=False, ho
         bl = cuda_ctx_bloat(a, t, now)
         if bl and line:
             bl_root = fam_root(a.get('task'))
-            if bl['scope'] == 'job' and bl['procs'] >= CUDA_HOLD_PROCS:
+            age = now - float(a.get('started_ts') or now)
+            if (bl['scope'] == 'job' and bl['procs'] >= CUDA_HOLD_PROCS and not ios and not startup
+                    and measurement and measurement[0] < CPU_BOUND_GPU_MAX and age >= MIN_AGE_S
+                    and not _in_model_coldstart(a, t, a['receipt'], age, measurement[1])
+                    and not _in_ram_preheat(a, t, a['receipt'], age, now)):
                 _note_severe(bl_root, a.get('task'), f'cuda_bloat({bl["procs"]})', line)
             kroot = bl_root if bl['scope'] == 'job' else f'{a.get("slot")}:{bl_root}'
             if now - float(bloat_seen.get(kroot) or 0) >= ALERT_COOLDOWN_MIN * 60:
@@ -554,7 +607,6 @@ def tick(snap=None, ws=None, now=None, post=None, dump=pyspy_dump, dry=False, ho
                     post(line, txt, dedup=f'cuda-bloat:{kroot}', cooldown_min=ALERT_COOLDOWN_MIN, kind='job')
                     bloat_seen[kroot] = round(now)
                 out['cuda_bloat'].append(bl_root)
-        ios = None if a.get('task') in code_fail_tasks else io_stalled_info(a, t, hosts, now)
         if ios and io_progress_recent(a, now):
             continue  # Recent log/progress advancement: healthy job, do not flag IO stall or idle
         # Track consecutive IO-stall samples per task in io_prev_samples.json.
@@ -585,31 +637,39 @@ def tick(snap=None, ws=None, now=None, post=None, dump=pyspy_dump, dry=False, ho
         if not c:
             continue
         root = fam_root(a.get('task'))
-        r = a.get('receipt') or {}
+        busy, win = measurement
         if c == 'good':
-            good.setdefault(root, (a.get('task'), r.get('gpu_busy_ratio'), r.get('window_s')))
+            if busy < CLEAR_BUSY:
+                busy = _recent_half_p50(a, a['receipt'])
+            good.setdefault(root, {})[t.get('family') or root, line or ''] = (a['task'], busy, win)
             continue
-        _note_severe(root, a.get('task'), f'idle({float(r.get("gpu_busy_ratio") or 0):.0%})', line)
+        idle.append((root, a, t, line, busy, win))
+
+    # A healthy sibling wins regardless of snapshot order. Avoid marking and clearing on every tick.
+    for root, a, t, line, busy, win in idle:
+        if root in good:
+            continue
+        r = a['receipt']
+        _note_severe(root, a.get('task'), f'idle({busy:.0%})', line)
         e = st.get(root)
-        ev = dict(task=a.get('task'), slot=a.get('slot'), gpu_busy=r.get('gpu_busy_ratio'), cores=r.get('cpu_cores_avg'),
-                  granted=r.get('cpu_granted'), window_s=r.get('window_s'), ts=round(now))
+        ev = dict(task=a.get('task'), slot=a.get('slot'), gpu_busy=busy, cores=r.get('cpu_cores_avg'),
+                  granted=r.get('cpu_granted'), window_s=win, ts=round(now))
         if not e:
             e = st[root] = dict(line=t.get('line') or '', card=t.get('card') or '', family=a.get('family') or t.get('family') or '',
                                 first_ts=round(now), last_alert_ts=0, evidence=[])
             out['marked'].append(root)
             if not dry:
                 _log_op(f'Marked GPU family idle {root}: {ev["task"]} @{ev["slot"]} gpu_busy={ev["gpu_busy"]}, '
-                        f'cpu={ev["cores"]}/{ev["granted"]}; resubmission requires updated receipt (gpu_busy >= {CLEAR_BUSY})', ws)
+                        f'cpu={ev["cores"]}/{ev["granted"]}', ws)
         e['evidence'] = ([x for x in e.get('evidence', []) if x.get('task') != ev['task']] + [ev])[-5:]
         e['last_seen_ts'] = round(now)
         if now - float(e.get('last_alert_ts') or 0) >= ALERT_COOLDOWN_MIN * 60 and e.get('line'):
             stack = '' if dry else dump(a.get('slot'), a.get('task'))
             txt = (f'[GPU_IDLE] {ev["task"]} ({ev["slot"]}, running {round((now - float(a.get("started_ts") or now)) / 60)}m): '
                    f'GPU busy {ev["gpu_busy"]:.1%}, avg {ev["cores"]}/{ev["granted"]} cores (window {int(ev["window_s"] or 0)}s). '
-                   f'Marked family {root} idle: resubmissions must include `# perf_receipt=<updated receipt>` with `gpu_busy >= {CLEAR_BUSY}`; '
-                   f'auto-clears once a running job reaches GPU busy >= {CLEAR_BUSY:.0%}. '
+                   f'The idle mark for {root} clears when a running job reaches {CLEAR_BUSY:.0%} GPU busy. '
                    f'Common causes: single-threaded decode/preprocessing, unvectorized numpy loops, DataLoader num_workers=0, or serial inference requests.'
-                   + (f'\npy-spy (highest-CPU process):\n{stack}' if stack else ' (py-spy stack unavailable)'))
+                   + (f'\npy-spy (highest-CPU process):\n{stack}' if stack else ''))
             if not dry:
                 post(e['line'], txt, dedup=f'gpu-idle:{root}', cooldown_min=ALERT_COOLDOWN_MIN, kind='job')
                 e['last_alert_ts'] = round(now)
@@ -621,7 +681,7 @@ def tick(snap=None, ws=None, now=None, post=None, dump=pyspy_dump, dry=False, ho
             continue
         out['short_idle'].append(root)
         for row in info['rows']:
-            _note_severe(root, row['task'], f'short_idle(avg={info["avg_busy"]:.0%},n={info["n"]})', info['line'])
+            _note_severe(root, row['task'], f'short_idle(avg={info["avg_busy"]:.0%},n={info["n"]})', row['line'])
         e = st.get(root)
         last = info['rows'][-1]
         ev = dict(task=last['task'], slot=last['slot'], gpu_busy=round(info['avg_busy'], 4), cores=last['cores'],
@@ -644,47 +704,45 @@ def tick(snap=None, ws=None, now=None, post=None, dump=pyspy_dump, dry=False, ho
                 e['last_alert_ts'] = round(now)
             out['alerted'].append(root)
 
-    # Hold pending siblings when >= AUTO_HOLD_MIN_TASKS distinct jobs confirm severe inefficiency (never kills running jobs).
+    # Hub holds apply to a whole family. Skip mixed queues that would also block CPU or unrelated work.
     pending_fams = {}
     for tname, t in tasks.items():
-        if t.get('state') == 'pending' and float(t.get('gpu_gib') or 0) > 0:
-            pending_fams.setdefault(fam_root(tname), set()).add(t.get('family') or tname)
+        if severe and t.get('state') == 'pending':
+            root = fam_root(tname)
+            scope = (root, t.get('line') or '') if float(t.get('gpu_gib') or 0) > 0 else None
+            pending_fams.setdefault(t.get('family') or root, set()).add(scope)
     hf = hold_fn or _hub_family
-    for root, sv in severe.items():
+    for (root, fam, line), sv in severe.items():
         if root in good or len(sv['tasks']) < AUTO_HOLD_MIN_TASKS:
             continue
-        fams = sorted(pending_fams.get(root) or ())
-        if not fams:
+        if not fam or pending_fams.get(fam) != {(root, line)}:
             continue
-        rec = auto_holds.setdefault(root, dict(families=[], since=round(now), reasons=[]))
-        already = set(rec.get('families') or [])
-        newly = [f for f in fams if f not in already]
-        if not newly:
+        if fam in auto_holds.get(root, {}).get('families', []):
             continue
         why_s = ', '.join(sorted(sv['reasons']))
         hreason = f'gpu_idle_guard: {why_s} ({len(sv["tasks"])} tasks in {root})'
-        held_ok = []
-        for fam in newly:
-            ok = True if dry else bool(hf(fam, 'hold', reason=hreason, kind='perf'))
-            if ok:
-                held_ok.append(fam)
-                out['held'].append(fam)
-        if held_ok and not dry:
-            rec['families'] = sorted(already | set(held_ok))
+        if not dry and not hf(fam, 'hold', reason=hreason, kind='perf'):
+            continue
+        out['held'].append(fam)
+        if not dry:
+            rec = auto_holds.setdefault(root, dict(families=[], reasons=[]))
+            rec['families'].append(fam)
+            rec.setdefault('lines', {})[fam] = line
             rec['reasons'] = sorted(set(rec.get('reasons') or []) | sv['reasons'])
             rec['since'] = round(now)
-            _log_op(f'Auto-held pending siblings for {root} -> family hold {",".join(held_ok)} ({hreason}; running jobs untouched)', ws)
-            if sv['line']:
-                post(sv['line'],
+            _log_op(f'Auto-held pending siblings for {root} -> family hold {fam} ({hreason}; running jobs untouched)', ws)
+            if line:
+                post(line,
                      f'[AUTO_HOLD] family {root} has {len(sv["tasks"])} distinct severely inefficient GPU jobs ({why_s}). '
-                     f'Held pending siblings (family hold: {", ".join(held_ok)}; running jobs were NOT killed) to prevent further GPU waste. '
+                     f'Held pending siblings in {fam}. Running jobs are unchanged. '
                      f'Fix the pipeline then run `xctl family resume <family>`, or submit a fixed job achieving GPU busy >= {CLEAR_BUSY:.0%} to auto-resume.',
                      dedup=f'perf-hold:{root}', cooldown_min=ALERT_COOLDOWN_MIN, kind='job')
 
     for seen in (over_seen, bound_seen, bloat_seen, io_seen):
         for k in [k for k, v in seen.items() if now - float(v) > 7 * 86400]:
             seen.pop(k, None)
-    for root, (task, busy, win) in good.items():
+    for root, healthy in good.items():
+        task, busy, win = next(iter(healthy.values()))
         if root in st:
             e = st.pop(root)
             out['cleared'].append(root)
@@ -692,13 +750,27 @@ def tick(snap=None, ws=None, now=None, post=None, dump=pyspy_dump, dry=False, ho
                 _log_op(f'Cleared idle GPU mark for {root}: {task} measured gpu_busy={busy:.1%} (window {int(win or 0)}s) >= {CLEAR_BUSY:.0%}; '
                         f'marked since {time.strftime("%m-%d %H:%M", time.localtime(e.get("first_ts") or now))}', ws)
         if root in auto_holds:
-            rec = auto_holds.pop(root)
+            rec = auto_holds[root]
+            retry = []
             for fam in rec.get('families') or []:
-                ok = True if dry else bool(hf(fam, 'resume'))
+                # Older guard records tracked just the root and family names.
+                line = rec.get('lines', {}).get(fam)
+                if line is not None and (fam, line) not in healthy:
+                    retry.append(fam)
+                    continue
+                if line is not None:
+                    task, busy, win = healthy[fam, line]
+                ok = True if dry else hf(fam, 'resume')
                 if ok:
                     out['resumed'].append(fam)
-            if not dry:
-                _log_op(f'Auto-resumed family hold for {root} -> family resume {",".join(rec.get("families") or [])} ({task} busy {busy:.1%})', ws)
+                    if not dry:
+                        _log_op(f'Auto-resumed {fam} ({task} busy {busy:.1%})', ws)
+                elif ok is False:
+                    retry.append(fam)
+            if retry:
+                rec['families'] = retry
+            else:
+                auto_holds.pop(root)
     if not dry:
         save(st, ws)
         _write(over_path, over_seen)
@@ -717,10 +789,17 @@ def main(argv):
     if cmd == 'list':
         print(json.dumps(load(), ensure_ascii=False, indent=1))
     elif cmd == 'clear' and len(args) > 1:
-        st = load()
-        print('cleared' if st.pop(args[1], None) else 'not marked')
-        save(st)
-        _log_op(f'Manually cleared idle GPU mark for {args[1]}', WS)
+        if dry:
+            print('would clear' if args[1] in load() else 'not marked')
+            return 0
+        with _writer(WS) as acquired:
+            if not acquired:
+                print('guard busy', file=sys.stderr)
+                return 1
+            st = load()
+            print('cleared' if st.pop(args[1], None) else 'not marked')
+            save(st)
+            _log_op(f'Manually cleared idle GPU mark for {args[1]}', WS)
     else:
         print(json.dumps(tick(dry=dry), ensure_ascii=False))
     return 0

@@ -11,8 +11,9 @@ import copy
 import json
 import math
 import time
+import threading
 
-from x_sched.kernel import solver
+from x_sched.kernel import machine_policy, solver
 from x_sched.kernel.schema import HostV, Req, RunV, SlotV, Snapshot, TaskV
 
 
@@ -99,16 +100,16 @@ def demo_policy_template(cfg):
         pmach[m] = {"mode": mode, "gpu_priority": g_prio, "max_cards": None, "note": notes.get(m, ""), "base_cards": bases.get(m, 1)}
         params[m] = {
             "mode": mode, "role": role_of.get(m, "shared_queue"), "gpu_cap_gib": caps.get(m, 24),
-            "gpu_margin_gib": 0.5, "near_empty": True, "idle_mem_gib": 2, "idle_util_pct": 10,
+            "gpu_margin_gib": machine_policy.MODE_TABLE[mode]["gpu_margin_gib"], "near_empty": True, "idle_mem_gib": 2, "idle_util_pct": 10,
             "idle_seconds": 600, "cpu_cap": mc.get("cpu_total", 32), "cpu_hard_max": mc.get("cpu_total", 32),
             "cpu_base": min(16, mc.get("cpu_total", 32)), "cpu_margin": 2, "cpu_absolute_cap": mc.get("cpu_total", 32),
             "start_gap_s": 3, "stack_max": 0, "max_cards": None, "excess_resumable_only": True,
-            "stack_ours": True, "share_util_pct": 50 if m != "workstation" else 80,
+            "stack_ours": True, "share_util_pct": machine_policy.MODE_TABLE[mode]["share_util_pct"],
             "gpu_priority": g_prio, "gpu_access": g_acc, "exclusive_allowed": True,
-            "base_cards": bases.get(m, 1), "yield_mem_frac": 0.75 if m == "gpu-node-a" else None,
+            "base_cards": bases.get(m, 1), "yield_mem_frac": None,
             "note": notes.get(m, ""),
         }
-        presets[m] = {"gentle": {"share_util_pct": 30}, "balanced": {"share_util_pct": 50}, "greedy": {"share_util_pct": 80}}
+        presets[m] = copy.deepcopy(machine_policy.MODE_TABLE)
     return {
         "policy": {
             "revision": 12,
@@ -116,7 +117,6 @@ def demo_policy_template(cfg):
             "gpu_access": ga,
             "line_weights": {"vision": 1.0, "nlp": 1.2, "bio": 1.0, "systems": 0.8},
             "machines": pmach,
-            "yield_mem_frac": 0.75,
         },
         "parameters": params,
         "presets": presets,
@@ -141,25 +141,12 @@ class DemoHub:
         self.mode = "baseline"        # baseline | storm | lend | guard | fixed
         self.last_solve_ms = 0.142
         self.policy = self._initial_policy()
+        self._policy_lock = threading.Lock()
 
     def _initial_policy(self):
-        return {
-            "revision": 12,
-            "updated": time.strftime("%F %T"),
-            "gpu_access": {
-                "workstation": {"0": {"state": "use", "note": "", "by": "demo"}},
-                "gpu-node-a": {
-                    **{str(i): {"state": "use", "note": "", "by": "demo"} for i in range(7)},
-                    "7": {"state": "lent", "note": "Shared with teammate until 22:00", "by": "demo"},
-                },
-                "gpu-node-b": {
-                    "0": {"state": "use", "note": "", "by": "demo"},
-                    "1": {"state": "use", "note": "", "by": "demo"},
-                },
-            },
-            "line_weights": {"vision": 1.0, "nlp": 1.2, "bio": 1.0, "systems": 0.8},
-            "paid": {"balance_cu": 284.5},
-        }
+        policy = demo_policy_template(demo_dash_config({}))["policy"]
+        policy["paid"] = {"balance_cu": 284.5}
+        return policy
 
     def _run_real_solver_storm(self, now):
         """Invoke the real pure-function x-kernel solver on an 18-job heterogeneous burst and measure solve_ms."""
@@ -189,7 +176,12 @@ class DemoHub:
             TaskV("sys-triton-sweep-f1", "systems", 4, Req(14.0, 0.0, 4.0, 16.0), now, family="sys-triton", kind="eval", requires_cap=frozenset({"colab"})),
             *[TaskV(f"bio-preproc-cpu-{i}", "bio", 5, Req(0.0, 0.0, 16.0, 32.0), now, family="bio-preproc", kind="cpu") for i in range(4)],
         ]
-        snap = Snapshot(tuple(slots), hs, tuple(tasks), (), params={"cpu_control_hosts": ("workstation",), "prime_hosts": ("workstation",)})
+        machines = self.policy["machines"]
+        modes = {h: {**machine_policy.MODE_TABLE[row["mode"]], **machine_policy.mode_settings(self.policy, h, row["mode"])}
+                 for h, row in machines.items()}
+        params = {"cpu_control_hosts": ("workstation",), "prime_hosts": ("workstation",),
+                  "host_mode_params": modes, "host_baseline": {h: row["base_cards"] for h, row in machines.items()}}
+        snap = Snapshot(tuple(slots), hs, tuple(tasks), (), line_weights=self.policy["line_weights"], params=params)
         t_s = time.perf_counter()
         decs = solver.solve(snap, now)
         self.last_solve_ms = round((time.perf_counter() - t_s) * 1000.0, 3)
@@ -447,22 +439,18 @@ class DemoHub:
     def post(self, path, obj):
         if path != "/v1/policy":
             return 404, {"error": "demo only supports /v1/policy"}
-        patch = (obj or {}).get("patch") or {}
-        if isinstance(patch.get("lines"), dict):
-            for k, v in patch["lines"].items():
-                if isinstance(v, dict) and "weight" in v:
-                    self.policy.setdefault("line_weights", {})[k] = float(v["weight"])
-        if isinstance(patch.get("cards"), dict):
-            for sid, c in patch["cards"].items():
-                if "/" in sid and isinstance(c, dict):
-                    h, idx = sid.split("/", 1)
-                    st = {"lend": "lent"}.get(c.get("state"), c.get("state", "use"))
-                    self.policy.setdefault("gpu_access", {}).setdefault(h, {})[str(idx)] = {
-                        "state": st, "note": str(c.get("note") or ""), "since": time.strftime("%F %T"), "by": "demo-user",
-                    }
-        self.policy["revision"] = int(self.policy.get("revision", 0)) + 1
-        self.policy["updated"] = time.strftime("%F %T")
-        return 200, {"revision": self.policy["revision"]}
+        with self._policy_lock:
+            candidate = copy.deepcopy(self.policy)
+            try:
+                machine_policy.check_policy_revision(obj.get("expect_revision"), candidate["revision"])
+                counts = {m: len(row["gpu_priority"]) for m, row in candidate["machines"].items()}
+                machine_policy.apply_policy_patch(candidate, obj["patch"], aliases={}, counts=counts, actor="demo-user")
+            except ValueError as exc:
+                return 409, {"error": str(exc)}
+            candidate["revision"] += 1
+            candidate["updated"] = time.strftime("%F %T")
+            self.policy = candidate
+            return 200, {"revision": self.policy["revision"]}
 
 
 def seed_demo_history(st, minutes=360):

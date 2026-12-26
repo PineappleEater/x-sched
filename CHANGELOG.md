@@ -5,6 +5,15 @@ All notable changes to `x-sched` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.4.0] - 2026-12-26
+
+- Apply machine modes, VRAM limits and headroom, sharing thresholds and line weights from the dashboard with revision checks.
+- Run a batch with `x-sched run --sweep`, preview with `--dry-run` and inspect per-job submission and completion results.
+- CPU-only CLI and MCP jobs default to one core. Explicit reservations remain in effect.
+- Enable opt-in single-GPU cooperative checkpoint handoff under measured external memory pressure.
+- Monitor idle GPU families automatically on `up`, with cold-start and ownership checks. Use `--no-guard` to opt out.
+- Verify the installed wheel, browser controls, CLI, MCP, demo and public distribution at release time.
+
 ## [3.3.1] - 2026-12-10
 
 ### Added

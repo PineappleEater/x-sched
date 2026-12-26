@@ -61,14 +61,19 @@ Slurm 和 Kubernetes 需要管理员和每台节点的 root 权限；靠 `tmux` 
 ## 快速开始
 
 ```bash
-pip install x-sched                    # Python 3.10+，无第三方运行依赖
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install https://github.com/PineappleEater/x-sched/archive/refs/tags/v3.4.0.zip
 x-sched demo --live                    # 可选：在笔记本上跑起真实 Hub + 面板 + 4 个 Agent（模拟 GPU）
 ```
 
-**一分钟内跑起第一个作业：**
+打开终端显示的地址（默认 http://127.0.0.1:8799 ），用 Ctrl+C 结束演示。演示中的 15 张 GPU 和任务负载由模拟器提供。使用 Python 3.10 或以上，也可下载 [GitHub Releases](https://github.com/PineappleEater/x-sched/releases) 中的 wheel。
+
+**在自己的机器上跑第一个任务**
 
 ```bash
 x-sched up                                # 启动 Hub、面板和本机 Agent，自动识别本机 GPU
+x-sched run --cpu-only --wait -- python3 -c 'print(sum(range(1001)))'
 x-sched node add gpu01                    # 可选：加入任意 SSH 主机，硬件信息自动探测
 
 x-sched run --gpu 24G -- python train.py  # 提交作业（不指定显存时默认 4G）
@@ -79,6 +84,9 @@ x-sched why <job>                         # 查看作业为什么在排队，或
 # 在同一台主机上使用 2 张卡做 DDP：
 x-sched run --gpus 2 -- torchrun --nproc_per_node=2 train.py
 ```
+
+**批量扫参和共享卡。** 先用 `x-sched run --dry-run --sweep "configs/*.yaml" -- python train.py --config "{config}"` 预览，再去掉 `--dry-run` 提交。所有候选节点需要能读取配置与脚本。[24 个配置的示例](examples/sweep/train.py)使用标准库。面板的用卡规则支持切换三档与修改显存余量。弹性让卡需要作业主动保存检查点，见[接入示例](docs/operations.md#cooperative-checkpoints)。
+
 
 不需要 `source env.sh`，远程节点也不需要逐台安装：节点 Agent 是一个纯标准库的单文件，由 Hub 通过 HTTP 下发并做 SHA 校验。
 
@@ -186,7 +194,7 @@ x-sched install-agent --claude --codex --cursor
 
 **及时发现 GPU 空转**
 
-4 分钟内识别 GPU 空闲、CPU 成为瓶颈的作业，暂缓同族的排队作业直到问题修复，从不终止正在运行的作业。
+每分钟检查一次，排除冷启动和无法归属的数据。持续低利用率符合条件时，只暂停同族排队作业，保留运行中的任务。
 
 </td>
 </tr>
@@ -221,7 +229,7 @@ x-sched install-agent --claude --codex --cursor
 </td>
 <td width="50%" valign="top">
 
-**4 分钟空转检测。** 数据加载瓶颈让 CPU 打满而 GPU 闲置时，`x-sched guard` 暂缓同族排队作业（不动正在运行的作业），修复后的作业 GPU 利用率达到 50% 即自动恢复。
+**自动空转检测。** 4 分钟是普通长作业的最小观察时长，实际触发还取决于启动宽限、有效样本与同族作业数。 数据加载瓶颈让 CPU 打满而 GPU 闲置时，`x-sched guard` 暂缓同族排队作业（不动正在运行的作业），修复后的作业 GPU 利用率达到 50% 即自动恢复。
 
 <img src="docs/demos/waste-guard.gif" alt="4 分钟 GPU 空转检测与 perf_kit 自动恢复" width="100%"/>
 

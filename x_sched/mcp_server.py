@@ -56,7 +56,7 @@ TOOLS: list[dict[str, Any]] = [
                 "gpu_gib": {"type": "number", "description": "VRAM per GPU in GiB (0 for CPU-only; default 4.0 for GPU jobs)."},
                 "gpus": {"type": "integer", "description": "Number of GPUs on a single host for gang scheduling (default 1)."},
                 "cpu_only": {"type": "boolean", "description": "Run as a pure CPU job (gpu_gib=0)."},
-                "cpu": {"type": "integer", "description": "CPU cores requested (default 4 for GPU, 2 for CPU-only)."},
+                "cpu": {"type": "integer", "description": "CPU cores requested (default 4 for GPU, 1 for CPU-only)."},
                 "ram_gib": {"type": "number", "description": "Optional host RAM request in GiB."},
                 "node": {"type": "string", "description": "Optional target node name."},
                 "pool": {"type": "string", "description": "Optional target pool (e.g. pool:gpu01)."},
@@ -272,7 +272,7 @@ def _tool_run_job(args: dict[str, Any]) -> dict[str, Any]:
         gpu_gib = 4.0
         gpus = int(args["gpus"]) if args.get("gpus") is not None else 1
 
-    cpu = int(args["cpu"]) if args.get("cpu") is not None else (4 if gpu_gib > 0 else 2)
+    cpu = schema_mod.submission_cpu(args.get("cpu"), gpu_gib, parsed_hdr)
     hdr: dict[str, Any] = {
         "line": str(args.get("line") or "default"),
         "priority": int(args.get("priority") if args.get("priority") is not None else 5),

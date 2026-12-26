@@ -283,8 +283,10 @@ class EvalCtx:
             self.hover_baseline_s = float(P['over_baseline_s'])
         if self.gpu and not self.colab:
             gk = rnd.base_group.get(hname, hname)
-            self.base = P['host_baseline'].get(gk)
-            self.used_cards = rnd.gused[gk]
+            if hname in P['host_baseline']:
+                self.base, self.used_cards = P['host_baseline'][hname], rnd.occ[hname]
+            else:
+                self.base, self.used_cards = P['host_baseline'].get(gk), rnd.gused[gk]
             if hname not in P['prime_hosts']:
                 pref *= P['tier_shared']
             self.occupied = rnd.occ[hname] > 0
@@ -521,13 +523,21 @@ class ColabA100GateFilter(Filter):
         return None
 
 
+def _policy_vram(rnd, sl):
+    profile = rnd._hmp.get(sl.host)
+    if not profile or sl.index is None:
+        return sl.vram
+    return min(sl.vram, profile.get('gpu_cap_gib', sl.vram), profile.get('card_caps', {}).get(sl.index, sl.vram))
+
+
 class SlotCardVramFilter(Filter):
     __slots__ = ()
 
     def check(self, rnd, task, ctx: EvalCtx) -> str | None:
         rq, sl = task.req, ctx.slot
-        if rq.vram > sl.vram + 1e-9:
-            return f'card limit {sl.vram:.1f} GiB < request {rq.vram:.1f} GiB'
+        limit = _policy_vram(rnd, sl)
+        if rq.vram > limit + 1e-9:
+            return f'card limit {limit:.1f} GiB < request {rq.vram:.1f} GiB'
         if rq.sm > 1.0 + 1e-9:
             return f'requested SM {rq.sm:.2f} > 1.00'
         return None
@@ -541,11 +551,12 @@ class SlotCapacityFilter(Filter):
         if u[2] == 0:
             return None
         rq, sl, hpack, pack_sm = task.req, ctx.slot, ctx.hpack, rnd.P['pack_sm']
-        if u[3] or task.exclusive or u[0] + rq.vram > hpack * sl.vram + 1e-9 or u[1] + rq.sm > pack_sm + 1e-9:
-            busy = u[1] + rq.sm > pack_sm + 1e-9 and u[0] + rq.vram <= hpack * sl.vram + 1e-9
+        limit = _policy_vram(rnd, sl)
+        if u[3] or task.exclusive or u[0] + rq.vram > hpack * limit + 1e-9 or u[1] + rq.sm > pack_sm + 1e-9:
+            busy = u[1] + rq.sm > pack_sm + 1e-9 and u[0] + rq.vram <= hpack * limit + 1e-9
             return (f'in use {u[0]:.1f} GiB/{u[2]} jobs' + (' exclusive' if u[3] or task.exclusive else '') +
                     (f'; GPU busy {u[1]:.2f}+{rq.sm:.2f} > {pack_sm}' if busy else
-                     f'; need {rq.vram:.1f} GiB within {hpack}x{sl.vram:.1f}'))
+                     f'; need {rq.vram:.1f} GiB within {hpack}x{limit:.1f}'))
         return None
 
 

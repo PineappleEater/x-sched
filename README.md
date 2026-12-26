@@ -61,14 +61,19 @@ Slurm and Kubernetes need an admin and root on every node. `tmux` plus a group c
 ## Quickstart
 
 ```bash
-pip install x-sched                    # Python 3.10+, zero runtime dependencies
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install https://github.com/PineappleEater/x-sched/archive/refs/tags/v3.4.0.zip
 x-sched demo --live                    # optional: real Hub + panel + 4 agents on your laptop, emulated GPUs
 ```
 
-**Run your first job in under a minute:**
+Open the printed URL (default http://127.0.0.1:8799) and press Ctrl+C to stop the demo. Its 15 GPUs and workload are emulated. Use Python 3.10+. Wheels are also available from [GitHub Releases](https://github.com/PineappleEater/x-sched/releases).
+
+**Run a first job on your machine**
 
 ```bash
 x-sched up                                # Hub + dashboard + local agent; detects your GPUs
+x-sched run --cpu-only --wait -- python3 -c 'print(sum(range(1001)))'
 x-sched node add gpu01                    # optional: add any SSH host, hardware is probed
 
 x-sched run --gpu 24G -- python train.py  # submit (VRAM defaults to 4G if omitted)
@@ -79,6 +84,9 @@ x-sched why <job>                         # why a job is pending, or where it ra
 # 2 GPUs on the same host for DDP:
 x-sched run --gpus 2 -- torchrun --nproc_per_node=2 train.py
 ```
+
+**Sweeps and sharing.** Preview with `x-sched run --dry-run --sweep "configs/*.yaml" -- python train.py --config "{config}"`. Remove `--dry-run` to submit. Workers must see the same paths. Try the [24-config example](examples/sweep/train.py). The Rules page saves three per-host modes and VRAM margins. To lend a running GPU cooperatively, opt into [checkpoint handoff](docs/operations.md#cooperative-checkpoints).
+
 
 No `source env.sh`, no per-node install: remote agents are a single stdlib file pushed over HTTP and verified by SHA.
 
@@ -187,7 +195,7 @@ Per-family P95 VRAM/RAM calibration, learned co-location slowdowns, and ETAs fro
 
 **Catches wasted GPUs**
 
-Flags idle-GPU / CPU-starved jobs within 4 minutes, holds their queued siblings until fixed, and never kills an active run.
+Checks GPU activity every minute after startup. Sustained, attributable underuse can pause queued siblings while active jobs continue.
 
 </td>
 </tr>
@@ -222,7 +230,7 @@ Flags idle-GPU / CPU-starved jobs within 4 minutes, holds their queued siblings 
 </td>
 <td width="50%" valign="top">
 
-**4-minute waste guard.** A data-loading bottleneck pins the CPU while the GPU idles. `x-sched guard` holds the queued siblings (never the running job) and auto-resumes once a fixed run reaches 50% GPU busy.
+**Automatic waste guard.** The four-minute minimum age for long jobs is subject to startup grace, family size and sufficient attributable samples. A data-loading bottleneck pins the CPU while the GPU idles. `x-sched guard` holds the queued siblings (never the running job) and auto-resumes once a fixed run reaches 50% GPU busy.
 
 <img src="docs/demos/waste-guard.gif" alt="4-minute GPU waste guard and perf_kit auto-resume" width="100%"/>
 

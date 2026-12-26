@@ -2,8 +2,7 @@
 """x-sched Web Panel server — HTTP adapter over hub `/v1/snapshot`, `/v1/stream`, and `/v1/policy`.
 
 Serves the static UI (`static/index.html`) backed by hub state and a local SQLite ring/minute history DB:
-- Read-only against hub except card access (use/lend/off) and line weights, which are sent as policy patches
-  to hub `/v1/policy` for validation and persistence.
+- Preview live machine profiles, sharing, card access and weights before writing a revision-checked patch.
 - Optional `--host-alias HUB=PANEL` maps internal hostnames to display names (and reverses on writes).
 
 Usage: python3 server.py --hub http://127.0.0.1:18800 --port 8787 [--id panel --key-file KEY] [--dash-config dashboard.json]
@@ -11,6 +10,8 @@ Usage: python3 server.py --hub http://127.0.0.1:18800 --port 8787 [--id panel --
 import argparse, collections, copy, gzip, hashlib, hmac, ipaddress, json, mimetypes, os, secrets, signal, sqlite3, sys, threading, time
 import urllib.error, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+from ..kernel import machine_policy
 
 
 class FastThreadingHTTPServer(ThreadingHTTPServer):
@@ -244,22 +245,17 @@ class Adapter:
         return row, frame
 
 
-_MODE_ALIASES = {'\u6536\u655b': 'gentle', '\u6b63\u5e38': 'balanced', '\u6fc0\u8fdb': 'greedy'}   # zh mode labels used by the Rules page
-
-
-def _same_machines(draft, cur):
-    """True when the Rules-page machine draft only differs cosmetically (mode labels, keys the hub does not store)."""
-    if not isinstance(draft, dict) or not isinstance(cur, dict):
-        return draft == cur
-    for m, d in draft.items():
-        c = cur.get(m) or {}
-        for k, v in (d or {}).items():
-            if k not in c:
-                continue
-            a, b = (_MODE_ALIASES.get(v, v), _MODE_ALIASES.get(c[k], c[k])) if k == 'mode' else (v, c[k])
-            if a != b and not (isinstance(a, dict) and isinstance(b, dict) and {str(x): y for x, y in a.items()} == {str(x): y for x, y in b.items()}):
-                return False
-    return True
+def _profiles(mapping):
+    """Normalize UI labels and stored aliases to stable profile keys."""
+    if not isinstance(mapping, dict):
+        raise ValueError('Expected a profile map')
+    result = {}
+    for key, row in mapping.items():
+        mode = machine_policy.normalize_mode(key)
+        if not mode or mode in result or not isinstance(row, dict):
+            raise ValueError(f'Invalid or duplicate profile: {key}')
+        result[mode] = row
+    return result
 
 
 def quota_view(bal):
@@ -506,8 +502,7 @@ class State:
         p.update(revision=xp.get('revision', 0), updated=xp.get('updated', ''), gpu_access=ga)
         lw_src = xp.get('line_weights') or {k: (v.get('weight', 1.0) if isinstance(v, dict) else float(v)) for k, v in (xp.get('lines') or {}).items()}
         p['line_weights'] = {l: lw_src.get(l, (p.get('line_weights') or {}).get(l, 1.0)) for l in set(p.get('line_weights') or {}) | set(lw_src)}
-        if 'parameters' not in v:                      # real Hub: derive the Rules page model from hub policy + dashboard config
-            self._fill_policy_model(v, p, xp, ga)
+        self._fill_policy_model(v, p, xp, ga)
         v.update(gpu_access_view=ga, gpu_access_supported=True, rollback=False, combined_rollback=False, gpu_access_rollback=False,
                  read_only_preview=False, effective={m: {'revision': p['revision'], 'state': 'active'} for m in ga}, hub_url=self.hub.url)
         return v
@@ -521,26 +516,44 @@ class State:
             if s.get('index') is not None and s.get('host'):
                 cap[s['host']] = max(cap.get(s['host'], 0.0), float(s.get('vram') or 0.0))
         hosts = [self.ad.name(h) for h in (dash.get('order') or [])] or sorted(set(dm) | set(ga) | set(xp.get('machines') or {}))
-        pm, params, presets = {}, {}, {}
+        pm, params, presets, effective = {}, {}, {}, {}
+        p['mode_parameters'], p['machine_limits'] = {}, {}
         for m in hosts:
-            mc, xm = dm.get(m) or {}, (xp.get('machines') or {}).get(self.ad.back.get(m, m)) or {}
-            n = int(mc.get('gpu_count') or len(ga.get(m) or {}) or 0)
-            prio = dict(xm.get('gpu_priority') or {str(i): 5 for i in range(n)})
-            mode = xm.get('mode') or ('greedy' if mc.get('own_whole') else 'balanced')
+            h = self.ad.back.get(m, m)
+            mc = dm.get(m) or dm.get(h) or {}
+            xm = (xp.get('machines') or {}).get(h) or (xp.get('machines') or {}).get(m) or {}
+            n = int(mc.get('gpu_count') or len(ga.get(m) or {}))
+            prio = {str(i): (xm.get('gpu_priority') or {}).get(str(i), 5) for i in range(n)}
+            mode = machine_policy.normalize_mode(xm.get('mode')) or 'balanced'
             cpu = int(mc.get('cpu_total') or 32)
-            note = mc.get('subtitle') or ''
-            pm[m] = {'mode': mode, 'gpu_priority': prio, 'max_cards': xm.get('max_cards'), 'note': note,
-                     'base_cards': xm.get('base_cards', n), 'label': xm.get('label') or mc.get('label') or m}
-            params[m] = {'mode': mode, 'role': 'local' if mc.get('own_whole') else 'shared_queue',
-                         'gpu_cap_gib': round(cap.get(self.ad.back.get(m, m), 0.0), 1), 'gpu_margin_gib': 0.5, 'near_empty': True,
-                         'idle_mem_gib': 2, 'idle_util_pct': 10, 'idle_seconds': 600, 'cpu_cap': cpu, 'cpu_hard_max': cpu,
-                         'cpu_base': min(16, cpu), 'cpu_margin': 2, 'cpu_absolute_cap': cpu, 'start_gap_s': 3, 'stack_max': 0,
-                         'max_cards': xm.get('max_cards'), 'excess_resumable_only': True, 'stack_ours': True,
-                         'share_util_pct': 80 if mc.get('own_whole') else 50, 'gpu_priority': prio, 'gpu_access': ga.get(m) or {},
-                         'exclusive_allowed': True, 'base_cards': xm.get('base_cards', n), 'yield_mem_frac': None, 'note': note}
-            presets[m] = {'gentle': {'share_util_pct': 30}, 'balanced': {'share_util_pct': 50}, 'greedy': {'share_util_pct': 80}}
-        p.setdefault('machines', pm)
-        v.update(parameters=params, presets=presets, enabled=True,
+            note = xm.get('note', mc.get('subtitle') or '')
+            pm[m] = dict(mode=mode, gpu_priority=prio, max_cards=xm.get('max_cards'), note=note,
+                         base_cards=xm.get('base_cards', n), yield_mem_frac=xm.get('yield_mem_frac'),
+                         label=xm.get('label') or mc.get('label') or m)
+            limits = xp.get('machine_limits') or {}
+            hard = (limits.get(h) or limits.get(m) or {}).get('gpu_gib')
+            if hard is not None:
+                p['machine_limits'][m] = {'gpu_gib': hard}
+            presets[m], effective[m], p['mode_parameters'][m] = {}, {}, {}
+            for key, preset in machine_policy.MODE_TABLE.items():
+                settings = machine_policy.mode_settings(xp, h, key, m)
+                default_cap = round(cap.get(h, 0.0), 2) or None
+                presets[m][key] = dict(preset, gpu_cap_gib=default_cap, cpu_hard_max=cpu, cpu_margin=2)
+                effective[m][key] = {**presets[m][key], **settings}
+                p['mode_parameters'][m][key] = {'share_util_pct': settings['share_util_pct']}
+                tune = machine_policy.lookup_mode_map(xm.get('tune'), key)
+                visible = {k: tune[k] for k in ('gpu_cap_gib', 'gpu_margin_gib') if k in tune}
+                if visible:
+                    pm[m].setdefault('tune', {})[key] = visible
+            params[m] = dict((v.get('parameters') or {}).get(m) or {})
+            params[m].update(role=params[m].get('role', 'local' if mc.get('own_whole') else 'shared_queue'),
+                             near_empty=True, idle_mem_gib=2, idle_util_pct=10, idle_seconds=600,
+                             cpu_cap=cpu, cpu_base=min(16, cpu), cpu_absolute_cap=cpu, start_gap_s=3,
+                             stack_max=0, excess_resumable_only=True, stack_ours=True, gpu_access=ga.get(m) or {},
+                             exclusive_allowed=True, **pm[m])
+            params[m].update(effective[m][mode])
+        p['machines'] = pm
+        v.update(parameters=params, presets=presets, mode_effective=effective, enabled=True,
                  booking=v.get('booking') or {'account_cards': 0, 'max_hours': 8},
                  locked=v.get('locked') or [{'label': 'Host OOM guard', 'value': 'sacrifices CPU-only jobs before GPU runs'}],
                  sources=v.get('sources') or [{'label': 'Live policy', 'path': 'hub:/v1/policy'}])
@@ -563,11 +576,15 @@ class State:
 
     def refresh_policy(self, bump=True):
         try:
-            self.policy = self.hub.get('/v1/policy', timeout=10)
+            policy = self.hub.get('/v1/policy', timeout=10)
         except Exception:  # noqa: BLE001 - older hubs without /v1/policy default GPU access to 'use'
-            return
+            return False
+        with self.cv:
+            if policy.get('revision', 0) >= (self.policy or {}).get('revision', 0):
+                self.policy = policy
         if bump:
             self.set()
+        return True
 
     def tele_once(self):
         try:
@@ -732,6 +749,7 @@ def core_payload(st):
 class Writes:
     def __init__(self, st):
         self.st, self.tokens, self.tasks = st, {}, {}
+        self.preview_key = secrets.token_bytes(32)
 
     def mint(self):                                   # Single-use write token (valid 30m, rotated on every write)
         now, tok = time.time(), secrets.token_urlsafe(24)
@@ -748,7 +766,13 @@ class Writes:
         if req.get('max_cards'):
             raise ValueError('x-sched policy does not support max_cards; use line weights or mark GPUs as lend/off')
         patch = {}
-        for r in req.get('changes') or []:
+        if not isinstance(req.get('changes', []), list) or not isinstance(req.get('max_cards', []), list):
+            raise ValueError('Invalid card request')
+        for r in req.get('changes', []):
+            if not isinstance(r, dict) or set(r) - {'machine', 'gpu', 'state', 'note', 'evict'}:
+                raise ValueError('Unknown card fields')
+            if str(r.get('gpu')) not in self.st.gpu_access().get(r.get('machine'), {}):
+                raise ValueError('Unknown GPU')
             st = {'lent': 'lend'}.get(r.get('state'), r.get('state'))
             if st not in ('use', 'lend', 'off'):
                 raise ValueError('Invalid GPU state: ' + str(r.get('state')))
@@ -758,54 +782,129 @@ class Writes:
             patch[f"{self.st.ad.back.get(r.get('machine'), r.get('machine'))}/{r.get('gpu')}"] = c
         return patch
 
-    def describe(self, cards, lines):
-        out = [f"{k} -> {({'use': 'usable', 'lend': 'lent', 'off': 'off'})[v['state']]}" + (f" ({v['note']})" if v['note'] else '') for k, v in cards.items()]
-        return out + ([f'line weights: {lines}'] if lines else [])
+    @staticmethod
+    def _changes(before, after, allowed):
+        if not isinstance(after, dict) or set(after) - allowed:
+            raise ValueError(f'Unknown settings. Expected {sorted(allowed)}')
+        # Clearing an input deletes its key from the browser draft.
+        return {k: after.get(k) for k in before.keys() | after.keys()
+                if before.get(k) != after.get(k) or type(after.get(k)) is bool}
+
+    @classmethod
+    def _profile_changes(cls, before, after, fields):
+        after = _profiles(after)
+        changes = {}
+        for mode in before.keys() | after.keys():
+            delta = cls._changes(before.get(mode, {}), after.get(mode, {}), fields)
+            if delta:
+                changes[mode] = delta
+        return changes
+
+    def _plan(self, body):
+        allowed = {'revision', 'combined', 'rollback', 'dry_run', 'preview_id', 'policy', 'gpu_access_request', 'async'}
+        if set(body) - allowed or body.get('rollback') or type(body.get('dry_run', False)) is not bool:
+            raise ValueError('Invalid policy request or unsupported rollback')
+        cur = self.st.policy_payload()['policy']
+        rev, draft = cur['revision'], body.get('policy', {})
+        if not isinstance(draft, dict) or set(draft) - set(cur):
+            raise ValueError('Unknown policy fields')
+        if 'policy' in body and 'revision' not in body and 'revision' not in draft:
+            raise ValueError('Missing policy revision')
+        for obj in (body, draft):
+            if 'revision' in obj:
+                machine_policy.check_policy_revision(obj['revision'], rev)
+        cards = self.cards_patch(body.get('gpu_access_request', {}))
+        patch = {'cards': cards} if cards else {}
+        editable = {'machines', 'mode_parameters', 'machine_limits', 'line_weights'}
+        for key, rows in draft.items():
+            if key == 'gpu_access':
+                # The UI mirrors pending card edits here. Only the explicit request writes cards.
+                if not isinstance(rows, dict):
+                    raise ValueError('Invalid GPU access draft')
+                for m, entries in rows.items():
+                    if m not in cur[key] or not isinstance(entries, dict):
+                        raise ValueError('Invalid GPU access machine')
+                    for idx, value in entries.items():
+                        old = cur[key][m].get(idx)
+                        if not old or not isinstance(value, dict) or set(value) - set(old) - {'evict'}:
+                            raise ValueError('Invalid GPU access draft')
+                        if value != old and f"{self.st.ad.back.get(m, m)}/{idx}" not in cards:
+                            raise ValueError('Missing card change')
+                continue
+            if key not in editable:
+                if rows != cur[key]:
+                    raise ValueError(f'Read-only policy field: {key}')
+                continue
+            if not isinstance(rows, dict):
+                raise ValueError(f'Invalid {key}')
+            if key == 'line_weights':
+                weights = {l: {'weight': w} for l, w in rows.items() if type(w) is bool or w != cur[key].get(l)}
+                if weights:
+                    patch['lines'] = weights
+                continue
+            # Clearing a host-wide limit removes the host from machine_limits.
+            hosts = rows.keys() | cur[key].keys() if key == 'machine_limits' else rows.keys()
+            for m in hosts:
+                if m not in cur['machines'] or not isinstance(rows.get(m, {}), dict):
+                    raise ValueError(f'Unknown or invalid machine: {m}')
+                old, new = cur[key].get(m, {}), rows.get(m, {})
+                if key == 'machines':
+                    fields = {'mode', 'base_cards', 'yield_mem_frac', 'tune'}
+                    for k in new.keys() - fields:
+                        if k not in old or new[k] != old[k]:
+                            raise ValueError(f'Unsupported machine setting: {k}')
+                    delta = {}
+                    for k in new.keys() & (fields - {'tune'}):
+                        val = machine_policy.normalize_mode(new[k]) if k == 'mode' else new[k]
+                        if val != old.get(k) or type(val) is bool or (k == 'base_cards' and type(val) is not int):
+                            delta[k] = val
+                    tune = self._profile_changes(old.get('tune', {}), new.get('tune', {}), {'gpu_cap_gib', 'gpu_margin_gib'})
+                    if tune:
+                        delta['tune'] = tune
+                elif key == 'mode_parameters':
+                    delta = self._profile_changes(old, new, {'share_util_pct'})
+                else:
+                    delta = self._changes(old, new, {'gpu_gib'})
+                if delta:
+                    patch.setdefault(key, {})[self.st.ad.back.get(m, m)] = delta
+        if patch:
+            counts = {self.st.ad.back.get(m, m): len(row['gpu_priority']) for m, row in cur['machines'].items()}
+            machine_policy.apply_policy_patch({}, patch, aliases={}, counts=counts, actor='panel:user')
+        return rev, patch
 
     def plan(self, body):
-        """Return `(cards_patch, lines_patch, unsupported_fields)`."""
-        cards = self.cards_patch(body['gpu_access_request']) if body.get('gpu_access_request', {}).get('changes') or \
-            body.get('gpu_access_request', {}).get('max_cards') else {}
-        lines, bad = {}, []
-        draft = body.get('policy')
-        if isinstance(draft, dict):
-            cur = self.st.policy_payload()['policy']
-            for k in set(draft) | set(cur):
-                if k in ('revision', 'updated', 'gpu_access') or draft.get(k) == cur.get(k):
-                    continue
-                if k == 'machines' and _same_machines(draft.get(k), cur.get(k)):
-                    continue
-                if k == 'line_weights':
-                    lines = {l: {'weight': float(w)} for l, w in (draft.get(k) or {}).items() if (cur.get(k) or {}).get(l) != w}
-                else:
-                    bad.append(k)
-        return cards, lines, bad
+        """Keep the legacy cards, lines and additional section names interface."""
+        _, patch = self._plan(body)
+        return patch.pop('cards', {}), patch.pop('lines', {}), sorted(patch)
 
     def apply(self, path, body):
-        rev = (self.st.policy or {}).get('revision')
         if path == '/api/policy/rollback':
-            raise ValueError('x-sched panel does not support full-policy rollback; revert card states directly (changes are logged in policy_log.jsonl)')
-        cards, lines, bad = self.plan(body)
-        if body.get('dry_run') is True:
-            notes = [f'{k}: not managed by x-sched and will not be saved' for k in bad]
-            return {'dry_run': True, 'preview_id': secrets.token_urlsafe(24), 'revision': rev, 'changes': body.get('gpu_access_request') or {'changes': [], 'max_cards': []},
-                    'impacts': [{'change': {'machine': k}, 'result': {'dry_run': True, 'impact': [{'name': k, 'action': d}]}}
-                                for k, d in zip(cards, self.describe(cards, {}))],
-                    'policy_diff': self.describe(cards, lines) + notes, 'affected_jobs': [], 'rollback': False,
-                    'whatif': {'available': False, 'reason': 'Waiting for scheduler fields'}}
-        if bad:
-            raise ValueError('x-sched only supports GPU access and line weight changes; unsupported fields: ' + ', '.join(sorted(bad)))
-        if not cards and not lines:
+            raise ValueError('Full policy rollback is unavailable')
+        with self.st.cv:
+            rev, patch = self._plan(body)
+        if not patch:
             raise ValueError('No applicable changes')
-        patch = {k: v for k, v in (('cards', cards), ('lines', lines)) if v}
+        diff = [f'{section}.{name} → {json.dumps(change, sort_keys=True)}'
+                for section, rows in patch.items() for name, change in rows.items()]
+        message = json.dumps([rev, patch], sort_keys=True).encode()
+        preview = hmac.new(self.preview_key, message, 'sha256').hexdigest()
+        if body.get('dry_run'):
+            return {'dry_run': True, 'preview_id': preview, 'revision': rev,
+                    'changes': body.get('gpu_access_request') or {'changes': [], 'max_cards': []},
+                    'impacts': [], 'policy_diff': diff, 'affected_jobs': [], 'rollback': False,
+                    'whatif': {'available': False, 'reason': 'Waiting for scheduler fields'}}
+        if 'preview_id' in body and body['preview_id'] != preview:
+            raise ValueError('Preview expired or changed. Reload and preview again.')
         code, out = self.st.hub.post('/v1/policy', {'patch': patch, 'expect_revision': rev, 'actor': 'panel:user',
-                                                    'note': 'panel: ' + '; '.join(self.describe(cards, lines))[:300]})
+                                                    'note': 'panel: ' + '; '.join(diff)[:300]})
         if code != 200:
-            raise ValueError(f"Hub rejected ({code}): {out.get('error', '')} {json.dumps(out.get('fields') or '', ensure_ascii=False)}"[:500])
-        self.st.refresh_policy()
-        return {'dry_run': False, 'revision': out.get('revision'), 'updated': time.strftime('%F %T%z'), 'rollback': False,
-                'results': [{'change': k, 'result': 'ok'} for k in list(cards) + list(lines)], 'policy': self.st.policy_payload()['policy'],
-                'sync': 'Written to x-sched hub'}
+            self.st.refresh_policy()
+            raise ValueError(f"Hub rejected ({code}): {out.get('error', '')}"[:500])
+        if not self.st.refresh_policy() or self.st.policy.get('revision', 0) < out['revision']:
+            raise ValueError('Hub accepted the policy but refresh failed. Reload before editing.')
+        policy = self.st.policy_payload()['policy']
+        return {'dry_run': False, 'revision': out['revision'], 'updated': policy['updated'], 'rollback': False,
+                'results': [{'change': d, 'result': 'ok'} for d in diff], 'policy': policy, 'sync': 'Written to x-sched hub'}
 
     def handle(self, path, body):
         if path in ('/api/policy/apply', '/api/policy/rollback') and body.get('async') is True:
@@ -813,7 +912,7 @@ class Writes:
             b = {k: v for k, v in body.items() if k != 'async'}
             try:
                 self.tasks[tid] = {'status': 'done', 'result': self.apply(path, b)}
-            except (ValueError, KeyError) as e:
+            except (ValueError, KeyError, TypeError, OSError) as e:
                 self.tasks[tid] = {'status': 'failed', 'error': str(e)}
             return {'queued': True, 'task_id': tid}
         if path in ('/api/policy/apply', '/api/policy/rollback'):

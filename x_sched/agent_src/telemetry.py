@@ -370,6 +370,8 @@ class TelemetryMixin:
                     eff_ext = max(ext, ext_peak)
                 row.update(used_gib=round(s['used'], 2), util=s['util'], external_gib=round(ext, 2),
                            limit_gib=round(max(0.0, min(glim, g['total_gib'] - eff_ext - margin)), 2))
+                if s.get('ext') is not None and gs is not getattr(self, '_yielded_sample', None):
+                    row['observed_external_gib'] = s['ext']
                 if ext_peak is not None:
                     row['external_peak_gib'] = round(ext_peak, 2)
             if listed is not None and row['state'] == 'up':

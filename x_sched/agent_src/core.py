@@ -73,7 +73,7 @@ class Agent(TelemetryMixin, ProtectMixin, CodeSyncMixin, RunnerMixin):
             return False
 
     def save_job(self, j):
-        self._persist_json(self.path('running', j['attempt'] + '.json'), {k: v for k, v in j.items() if not k.startswith('_')}, label='job')
+        return self._persist_json(self.path('running', j['attempt'] + '.json'), {k: v for k, v in j.items() if not k.startswith('_')}, label='job')
 
     def emit(self, ev, **kw):
         with self.lock:
@@ -110,10 +110,13 @@ class Agent(TelemetryMixin, ProtectMixin, CodeSyncMixin, RunnerMixin):
             running[aid] = dict(pid=j.get('pid'), t0=j.get('t0'), busy=j.get('busy'), vram_gib=j.get('vram_gib'), pss_gib=j.get('pss_gib'),
                                 ckpt_ts=j.get('ckpt_ts'), receipt=self.receipt(j), progress_age_s=j.get('progress_age_s'),
                                 cpu_now=j.get('cpu_cores'))       # live CPU cores used for hub CPU lending/reclaim
+            if j.get('yield_id') and not j.get('term_at'):
+                running[aid].update(yield_id=j['yield_id'], yield_requested='yield_before' in j)
         for aid in self.waiting:
             running[aid] = dict(pid=None, waiting='stage')
         c = self.cfg
-        return dict(seq=self.seq, pool=c.get('pool', 'pool:' + self.host), cpu=self.cpu_cap(), ram_gib=c.get('ram_gib', 0),
+        return dict(seq=self.seq, elastic_yield=not c.get('exec_wrapper'),
+                    pool=c.get('pool', 'pool:' + self.host), cpu=self.cpu_cap(), ram_gib=c.get('ram_gib', 0),
                     paused=self.paused(), caps=self.caps, cards=self.cards(), running=running, agent_sha=self.sha,
                     acquire_cost=c.get('acquire_cost', 0), boot_s=c.get('boot_s', 0), quota_group=c.get('quota_group', ''),
                     release_idle_s=c.get('release_idle_s', 600), mem=getattr(self, 'memrow', None), shared_pools=c.get('shared_pools', []),
@@ -214,6 +217,8 @@ class Agent(TelemetryMixin, ProtectMixin, CodeSyncMixin, RunnerMixin):
                 self.waiting[c['attempt']] = c
             else:
                 self.launch(c)
+        elif kind == 'yield':
+            self.request_yield(c)
         elif kind in ('kill', 'drain'):
             j = self.jobs.get(c['attempt'])
             if j is None:

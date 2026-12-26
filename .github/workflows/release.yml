@@ -32,12 +32,20 @@ jobs:
               raise SystemExit(f"Tag {tag!r} does not match x_sched.__version__ ({expected!r})")
           print(f"Verified tag {tag} == {expected}")
           PY
+      - name: Test the tagged sources
+        run: python -W ignore::ResourceWarning -m unittest discover -s tests -p 'test_*.py'
       - name: Build sdist and wheel
         run: python -m build --outdir dist
       - name: Check distributions with twine
         run: python -m twine check --strict dist/*
       - name: Run release verification checks
         run: python scripts/release/check_release.py --dist-dir dist --skip-build
+      - name: Replay the quickstart against the wheel in a clean environment
+        run: |
+          python -m venv "$RUNNER_TEMP/client"
+          "$RUNNER_TEMP/client/bin/python" -m pip install --no-index --no-deps dist/*.whl
+          python -m pip install playwright
+          python scripts/release/verify_quickstart.py --cli "$RUNNER_TEMP/client/bin/x-sched" --browser "$(command -v google-chrome)"
       - name: Upload distribution artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -45,10 +53,34 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
+  github-release:
+    name: Publish verified wheel and source archive
+    needs: build
+    if: github.event.repository.visibility == 'public' && startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-dist
+          path: dist
+      - name: Create release or verify existing assets on retry
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release download "$GITHUB_REF_NAME" --dir prior
+            for file in dist/*; do cmp "$file" "prior/${file##*/}"; done
+          else
+            gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes dist/*
+          fi
+
   publish-pypi:
     name: Publish to PyPI (Trusted Publishing)
     needs: build
-    if: github.repository_visibility == 'public' && startsWith(github.ref, 'refs/tags/v')
+    if: github.event.repository.visibility == 'public' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     environment:
       name: pypi
@@ -62,7 +94,32 @@ jobs:
           name: release-dist
           path: dist
       - name: Publish to PyPI via Trusted Publishing
-        if: github.repository_visibility == 'public'
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
           packages-dir: dist
+          skip-existing: true
+
+  verify-pypi:
+    name: Verify public pip installation and demo
+    needs: publish-pypi
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-dist
+          path: dist
+      - name: Match the published wheel to the tested bytes, install and run
+        run: |
+          python -m venv "$RUNNER_TEMP/public"
+          py="$RUNNER_TEMP/public/bin/python"
+          for attempt in {1..10}; do
+            "$py" -m pip --isolated download --index-url https://pypi.org/simple --no-deps --only-binary=:all: --no-cache-dir --dest published "x-sched==${GITHUB_REF_NAME#v}" && break
+            sleep 15
+          done
+          for wheel in dist/*.whl; do cmp "$wheel" "published/${wheel##*/}"; done
+          "$py" -m pip install --no-index --no-deps published/*.whl
+          python scripts/release/verify_quickstart.py --cli "$RUNNER_TEMP/public/bin/x-sched"
