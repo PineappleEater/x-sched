@@ -63,11 +63,11 @@ Slurm 和 Kubernetes 需要管理员和每台节点的 root 权限；靠 `tmux` 
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
-python -m pip install https://github.com/PineappleEater/x-sched/archive/refs/tags/v3.4.1.zip
+pip install x-sched
 x-sched demo --live                    # 可选：在笔记本上跑起真实 Hub + 面板 + 4 个 Agent（模拟 GPU）
 ```
 
-打开终端显示的地址（默认 http://127.0.0.1:8799 ），用 Ctrl+C 结束演示。演示中的 15 张 GPU 和任务负载由模拟器提供。使用 Python 3.10 或以上，也可下载 [GitHub Releases](https://github.com/PineappleEater/x-sched/releases) 中的 wheel。
+打开终端显示的地址（默认 http://127.0.0.1:8799 ），用 Ctrl+C 结束演示。演示中的 15 张 GPU 和任务负载由模拟器提供。使用 Python 3.10 或以上。要安装指定的 [PyPI 版本](https://pypi.org/project/x-sched/)，可运行 `pip install x-sched==3.4.1`，也可下载 [GitHub Releases](https://github.com/PineappleEater/x-sched/releases) 中的 wheel。
 
 **在自己的机器上跑第一个任务**
 
