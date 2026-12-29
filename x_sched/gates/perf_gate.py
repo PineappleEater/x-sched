@@ -62,7 +62,7 @@ KINDS = tuple(KIND_RULES)
 GATE_KEYS = ('kind', 'kind_exempt', 'packed', 'pack_rng', 'pack_exempt', 'ckpts', 'parent_ckpts', 'ckpt_exempt', 'workers',
              'concurrency', 'concurrency_exempt', 'perf_receipt', 'perf_exempt', 'perf_probe', 'vram_exempt', 'probe_exempt',
              'perf_lint_exempt', 'stream_predictions')
-_SCRIPT_GATE_KEYS = GATE_KEYS + ('cpu_phase_ok', 'serial_ok')
+_SCRIPT_GATE_KEYS = GATE_KEYS + ('cpu_phase_ok', 'serial_ok', 'underpacked_waiver')
 # VRAM overbooking thresholds (paired with hub.gpu_oom_escalate auto-escalation on OOM).
 VRAM_TIERS = (22.0, 40.0, 78.0, 130.0)
 VRAM_MARGIN_DEFAULT = 1.15
@@ -71,6 +71,9 @@ VRAM_TIGHT_MARGIN = 1.08
 VRAM_OVER_X = 1.35
 VRAM_CROSS_X = 1.25
 VRAM_OVER_DIFF = 6.0
+UNDERPACKED_VRAM_FRAC = 0.80
+UNDERPACKED_BUSY_MIN = 0.65
+ZERO_SYNC_GUARD_TOKEN = 'ZERO_SYNC_GUARD_OK'
 HOWTO = ('Run an n=1 exclusive smoke test + torch.profiler (>=20 steps) and record results in a receipt file '
          '(one `key: value` per line):\n'
          '    n1_step_s: <step/s> @ <host/gpu>, bf16=on, compile=on, vram=<used/total>GB\n'
@@ -746,6 +749,92 @@ def receipt_effective_busy(path, root, *, for_concurrency_inference=False):
     return receipt_busy(path, root)
 
 
+_SLOT_DENOM_RE = re.compile(r'/\s*(\d+(?:\.\d+)?)\s*(GiB|GB|G)?\b', re.I)
+_VRAM_KV_DENOM_RE = re.compile(r'vram\s*=\s*\d+(?:\.\d+)?\s*/\s*(\d+(?:\.\d+)?)\s*(GiB|GB|G)?\b', re.I)
+_ZERO_SYNC_RE = re.compile(r'\bZERO_SYNC_GUARD_OK\b')
+
+
+def receipt_slot_gib(path, root, *, explicit_only=False):
+    """Extract GPU slot capacity in GiB from receipt (`slot_gib:`, `vram_peak: X/Y`, or `n1_step_s: ... vram=X/Y`)."""
+    raw_slot = receipt_field(path, root, 'slot_gib')
+    if raw_slot:
+        m = re.search(r'(\d+(?:\.\d+)?)', raw_slot)
+        if m:
+            val = float(m.group(1))
+            if 0 < val <= 1024.0:
+                return val
+    if explicit_only:
+        return None
+    raw_vp = receipt_field(path, root, 'vram_peak')
+    if raw_vp:
+        m = _SLOT_DENOM_RE.search(raw_vp)
+        if m:
+            val = float(m.group(1))
+            if 0 < val <= 1024.0:
+                return val
+    raw_n1 = receipt_field(path, root, 'n1_step_s')
+    if raw_n1:
+        m = _VRAM_KV_DENOM_RE.search(raw_n1)
+        if m:
+            val = float(m.group(1))
+            if 0 < val <= 1024.0:
+                return val
+    return None
+
+
+def receipt_has_zero_sync_guard(path, root):
+    """Return True if receipt records runtime `ZERO_SYNC_GUARD_OK` (from `torch.cuda.set_sync_debug_mode(2)`)."""
+    if not path:
+        return False
+    p = path if os.path.isabs(path) else (os.path.join(root, path) if root else path)
+    try:
+        with open(p, encoding='utf-8', errors='replace') as f:
+            return bool(_ZERO_SYNC_RE.search(f.read()))
+    except OSError:
+        return False
+
+
+def validate_probe_receipt_zero_valley(receipt_path, root=None, *, slot_gib=None, waiver=None, name='perf_probe'):
+    """Check single-slot probe receipt against zero-valley packing bounds:
+    fail when vram_peak < 0.80 * slot_gib AND gpu_busy < 0.65 unless justified by explicit waiver.
+    """
+    base = root or (os.path.dirname(os.path.abspath(receipt_path)) if receipt_path else '')
+    rel = receipt_path
+    pk = receipt_vram_peak(rel, base)
+    busy = receipt_effective_busy(rel, base)
+    sg = float(slot_gib) if isinstance(slot_gib, (int, float)) and slot_gib > 0 else receipt_slot_gib(rel, base)
+    has_sync = receipt_has_zero_sync_guard(rel, base)
+    probs, exempts = [], []
+    eff_waiver = (waiver or '').strip()
+    if not exempt_ok(eff_waiver):
+        for rk in ('underpacked_waiver', 'serial_reason', 'decouple_reason'):
+            rv = (receipt_field(rel, base, rk) or '').strip()
+            if exempt_ok(rv) and not PLACEHOLDER.search(rv):
+                eff_waiver = rv
+                break
+    if (pk is not None and sg is not None and sg > 0 and busy is not None
+            and pk < UNDERPACKED_VRAM_FRAC * sg - 1e-9 and busy < UNDERPACKED_BUSY_MIN - 1e-9):
+        if exempt_ok(eff_waiver):
+            exempts.append(('underpacked_waiver', eff_waiver))
+        else:
+            probs.append(
+                f'{name} [UNDERPACKED_SINGLE_SLOT_PROBE]: single-slot receipt {rel} uses '
+                f'vram_peak={pk:g}/{sg:g} GiB ({pk / sg:.0%} < {UNDERPACKED_VRAM_FRAC:.0%}) '
+                f'and gpu_busy={busy:.2f} < {UNDERPACKED_BUSY_MIN:.2f}; '
+                f'autotune micro-batch / eval chunk to fill usable VRAM (<=88%) or increase batching, '
+                f'or provide an explicit `# underpacked_waiver=<reason>` / receipt `underpacked_waiver: <reason>`'
+            )
+    return dict(
+        ok=not probs,
+        problems=probs,
+        exempts=exempts,
+        vram_peak=pk,
+        slot_gib=sg,
+        gpu_busy=busy,
+        zero_sync_guard=has_sync,
+    )
+
+
 _VER_TAIL = re.compile(r'(?:-(?:v|r|c)\d+[a-z]?)+$')  # Strip resubmission suffixes (-v3a, -r30b, -c4) before family normalization
 _SMOKE = re.compile(r'(^|[-_.])smoke($|[-_.])', re.I)
 
@@ -932,6 +1021,13 @@ def all_gpu_problems(specs, hs, ds, root, tasks=None, now=None, ws=None, batch_g
                 else:
                     probs.append(f'{name}: family {froot} on card {card or "-"} already used {probes[k] - 1} perf probes in 24h '
                                  f'(limit {PROBE_MAX_PER_FAMILY}): write `# perf_receipt=` from probe results, or add `# probe_exempt=<reason >=4 chars>` if prior probes failed without metrics')
+            if rec and int(h.get('gpus') or 1) <= 1:
+                waiver = (d.get('underpacked_waiver') or d.get('perf_exempt') or d.get('vram_exempt') or d.get('pack_exempt') or '').strip()
+                pv = validate_probe_receipt_zero_valley(rec, root, waiver=waiver, name=name)
+                probs.extend(pv['problems'])
+                for item in pv['exempts']:
+                    if item not in ex:
+                        ex.append(item)
             continue
         if mark:  # Families flagged idle at runtime must provide a receipt updated after the idle mark.
             first = float(mark.get('first_ts') or 0)
@@ -1048,6 +1144,21 @@ def all_gpu_problems(specs, hs, ds, root, tasks=None, now=None, ws=None, batch_g
                                   f'(recommend >={sug:g} GiB); co-location hard cap may trigger OOM_QUOTA retries')
                         if warn_u not in grace:
                             grace.append(warn_u)
+                if not vram_bad and int(h.get('gpus') or 1) <= 1 and b is not None and pk is not None:
+                    expl_slot = receipt_slot_gib(rec, root, explicit_only=True)
+                    any_slot = expl_slot or receipt_slot_gib(rec, root)
+                    is_excl = str(h.get('exclusive_gpu') or '0').strip().lower() in ('1', 'true', 'yes')
+                    whole_slot = bool(expl_slot) or (
+                        any_slot is not None and any_slot > 0
+                        and (is_excl or req_gib >= UNDERPACKED_VRAM_FRAC * any_slot - 1e-9)
+                    )
+                    if whole_slot and any_slot is not None:
+                        waiver = (d.get('underpacked_waiver') or d.get('perf_exempt') or d.get('vram_exempt') or d.get('pack_exempt') or '').strip()
+                        pv = validate_probe_receipt_zero_valley(rec, root, slot_gib=any_slot, waiver=waiver, name=name)
+                        vram_bad.extend(pv['problems'])
+                        for item in pv['exempts']:
+                            if item not in ex:
+                                ex.append(item)
             bad = bad + cpu_bad + vram_bad
         if bad:
             probs.extend(x for x in bad if x not in probs)
@@ -1288,6 +1399,264 @@ def submission_lint_warnings(name, script, d, root, h=None, batch_by_name=None, 
     return warns
 
 
+_FFT_TRANSFORMS = frozenset({
+    'fft', 'ifft', 'rfft', 'irfft', 'hfft', 'ihfft',
+    'fft2', 'ifft2', 'rfft2', 'irfft2', 'fftn', 'ifftn', 'rfftn', 'irfftn',
+    'fftshift', 'ifftshift',
+})
+_MODULE_NAME_RE = re.compile(
+    r'(?:^|_)(?:bridge|encoder|enc|decoder|dec|model|net|backbone|head|proj|mlp|cnn|conv|attn|layer|block|module|stem|neck|tower|embed|embedder)$',
+    re.I,
+)
+_SELF_NON_MODULE_METHODS = frozenset({
+    'get', 'set', 'items', 'keys', 'values', 'append', 'extend', 'update', 'pop', 'clear',
+    'log', 'info', 'warning', 'error', 'debug', 'print', 'write', 'format',
+    'parameters', 'named_parameters', 'buffers', 'named_buffers', 'modules', 'named_modules', 'children', 'named_children',
+    'state_dict', 'load_state_dict', 'train', 'eval', 'zero_grad', 'to', 'cuda', 'cpu', 'float', 'half', 'bfloat16',
+    'requires_grad_', 'register_buffer', 'register_parameter', 'add_module', 'apply', 'type', 'extra_repr',
+})
+
+
+def _ast_dotted_name(node):
+    parts = []
+    cur = node
+    while isinstance(cur, ast.Attribute):
+        parts.append(cur.attr)
+        cur = cur.value
+    if isinstance(cur, ast.Name):
+        parts.append(cur.id)
+    return '.'.join(reversed(parts))
+
+
+def _is_fft_call(node):
+    if not isinstance(node, ast.Call):
+        return False
+    fn = _ast_dotted_name(node.func)
+    parts = fn.split('.')
+    return len(parts) >= 2 and parts[-2] == 'fft' and parts[-1] in _FFT_TRANSFORMS
+
+
+def _is_module_call(node, defined_self_methods=frozenset()):
+    if not isinstance(node, ast.Call):
+        return False
+    func = node.func
+    if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name) and func.value.id == 'self':
+        attr = func.attr
+        if attr.startswith('_') or attr in _SELF_NON_MODULE_METHODS or attr in defined_self_methods:
+            return False
+        return True
+    if isinstance(func, ast.Name):
+        return bool(_MODULE_NAME_RE.search(func.id))
+    if isinstance(func, ast.Attribute):
+        return bool(_MODULE_NAME_RE.search(func.attr))
+    return False
+
+
+def _call_uses_loop_item(node, loop_vars):
+    if not loop_vars:
+        return True
+    for arg in list(node.args) + [kw.value for kw in node.keywords]:
+        for sub in ast.walk(arg):
+            if isinstance(sub, ast.Name) and sub.id in loop_vars:
+                return True
+            if isinstance(sub, ast.Subscript):
+                return True
+    return False
+
+
+def _loop_target_names(target):
+    names = set()
+    if target is None:
+        return names
+    for n in ast.walk(target):
+        if isinstance(n, ast.Name):
+            names.add(n.id)
+    return names
+
+
+def _body_has_optimizer_step(stmts):
+    for st in stmts:
+        for n in ast.walk(st):
+            if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == 'step':
+                base = _ast_dotted_name(n.func.value).lower()
+                if any(tok in base for tok in ('opt', 'scaler', 'adam', 'sgd', 'lion', 'sched')) or base in ('opt', 'optimizer', 'scaler'):
+                    if 'lr_sched' not in base and 'scheduler' not in base:
+                        return True
+    return False
+
+
+def _body_has_backward(stmts):
+    for st in stmts:
+        for n in ast.walk(st):
+            if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == 'backward':
+                return True
+    return False
+
+
+def _count_direct_backwards(stmts):
+    """Count sequential standalone `.backward()` calls in a step body outside nested loops and nested defs."""
+    total = 0
+    for st in stmts:
+        if isinstance(st, (ast.For, ast.AsyncFor, ast.While, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        if isinstance(st, ast.If):
+            total += max(_count_direct_backwards(st.body), _count_direct_backwards(st.orelse))
+            continue
+        if isinstance(st, (ast.With, ast.AsyncWith)):
+            total += _count_direct_backwards(st.body)
+            continue
+        if isinstance(st, ast.Try):
+            b_cnt = _count_direct_backwards(st.body) + _count_direct_backwards(st.orelse) + _count_direct_backwards(st.finalbody)
+            total += b_cnt
+            continue
+        for n in ast.walk(st):
+            if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == 'backward':
+                total += 1
+    return total
+
+
+def _is_periodic_guard(test_node):
+    """Return True if an `if` guard looks like periodic logging/eval (e.g. `step % N == 0` or `is_log_step`)."""
+    for n in ast.walk(test_node):
+        if isinstance(n, ast.Mod):
+            return True
+        if isinstance(n, ast.Name) and re.search(r'(?:log|eval|save|ckpt|checkpoint|debug|report|summary|print)', n.id, re.I):
+            return True
+    return False
+
+
+def _find_inner_step_syncs(stmts, *, in_inner_loop=False):
+    """Find `.item()` / `.tolist()` host-sync calls inside a training step loop."""
+    hits = []
+    for st in stmts:
+        if isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        if isinstance(st, (ast.For, ast.AsyncFor, ast.While)):
+            hits.extend(_find_inner_step_syncs(st.body, in_inner_loop=True))
+            hits.extend(_find_inner_step_syncs(st.orelse, in_inner_loop=in_inner_loop))
+            continue
+        if isinstance(st, ast.If):
+            if not in_inner_loop and _is_periodic_guard(st.test):
+                continue
+            hits.extend(_find_inner_step_syncs(st.body, in_inner_loop=in_inner_loop))
+            hits.extend(_find_inner_step_syncs(st.orelse, in_inner_loop=in_inner_loop))
+            continue
+        if isinstance(st, (ast.With, ast.AsyncWith)):
+            hits.extend(_find_inner_step_syncs(st.body, in_inner_loop=in_inner_loop))
+            continue
+        if isinstance(st, ast.Try):
+            hits.extend(_find_inner_step_syncs(st.body, in_inner_loop=in_inner_loop))
+            hits.extend(_find_inner_step_syncs(st.orelse, in_inner_loop=in_inner_loop))
+            hits.extend(_find_inner_step_syncs(st.finalbody, in_inner_loop=in_inner_loop))
+            continue
+        for n in ast.walk(st):
+            if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr in ('item', 'tolist') and not n.args and not n.keywords:
+                hits.append((n.lineno, n.func.attr))
+    return hits
+
+
+def _zero_valley_ast_problems(code_text, *, allow_sync_calls=False):
+    """Mechanical AST checks for GPU-valley anti-patterns:
+    1) `per_item_module_or_fft_loop`: per-item nn.Module or torch.fft.* calls in comprehensions or inner/forward loops;
+    2) `unfused_multi_backbone_backward`: >=2 standalone `.backward()` calls per step outside a micro-batch loop;
+    3) `inner_step_gpu_sync`: unguarded `.item()`/`.tolist()` inside training step loops (waived by receipt `ZERO_SYNC_GUARD_OK`).
+    Returns list of `(rule_id, lineno, advice)`.
+    """
+    try:
+        tree = ast.parse(code_text)
+    except SyntaxError:
+        return []
+    found = []
+    seen_rules = set()
+
+    def add(rule_id, lineno, advice):
+        if rule_id not in seen_rules:
+            seen_rules.add(rule_id)
+            found.append((rule_id, lineno, advice))
+
+    def walk_node(node, *, loop_depth=0, in_forward=False, class_methods=frozenset(), loop_vars=frozenset()):
+        if isinstance(node, ast.ClassDef):
+            cm = frozenset(n.name for n in node.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)))
+            for child in node.body:
+                walk_node(child, loop_depth=loop_depth, in_forward=False, class_methods=cm, loop_vars=loop_vars)
+            return
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            is_fwd = node.name == 'forward'
+            for child in node.body:
+                walk_node(child, loop_depth=0, in_forward=is_fwd, class_methods=class_methods, loop_vars=frozenset())
+            return
+        if isinstance(node, (ast.ListComp, ast.GeneratorExp, ast.SetComp, ast.DictComp)):
+            comp_vars = set()
+            for gen in node.generators:
+                comp_vars |= _loop_target_names(gen.target)
+            elt_nodes = [node.key, node.value] if isinstance(node, ast.DictComp) else [node.elt]
+            for en in elt_nodes:
+                for sub in ast.walk(en):
+                    if _is_fft_call(sub):
+                        add(
+                            'per_item_module_or_fft_loop', sub.lineno,
+                            'comprehension executes per-item torch.fft.* calls causing GPU valleys; '
+                            'pad/stack inputs and run batched torch.fft.* instead',
+                        )
+                    elif _is_module_call(sub, class_methods) and _call_uses_loop_item(sub, comp_vars):
+                        add(
+                            'per_item_module_or_fft_loop', sub.lineno,
+                            'comprehension executes per-item nn.Module forward calls causing GPU valleys; '
+                            'batch inputs through a vectorized forward_batch() call instead',
+                        )
+            return
+        if isinstance(node, (ast.For, ast.AsyncFor, ast.While)):
+            new_depth = loop_depth + 1
+            lvars = loop_vars | (_loop_target_names(node.target) if isinstance(node, (ast.For, ast.AsyncFor)) else set())
+            has_opt = _body_has_optimizer_step(node.body)
+            has_bwd = _body_has_backward(node.body)
+            if has_opt and has_bwd:
+                direct_bwds = _count_direct_backwards(node.body)
+                if direct_bwds >= 2:
+                    add(
+                        'unfused_multi_backbone_backward', node.lineno,
+                        f'training step executes {direct_bwds} standalone .backward() passes outside a micro-batch loop; '
+                        'fuse auxiliary/KL losses into a single forward+backward pass or unify inside the micro-batch accumulation loop',
+                    )
+            if not allow_sync_calls and (has_bwd or has_opt):
+                syncs = _find_inner_step_syncs(node.body, in_inner_loop=False)
+                if syncs:
+                    ln, attr = syncs[0]
+                    add(
+                        'inner_step_gpu_sync', ln,
+                        f'inner training step calls .{attr}() which forces a CUDA host sync and creates GPU utilization valleys; '
+                        'accumulate on GPU and read scalars only on periodic log steps, or verify steady steps with '
+                        'torch.cuda.set_sync_debug_mode(2) and record ZERO_SYNC_GUARD_OK in perf_receipt',
+                    )
+            if in_forward or (new_depth >= 2 and not has_bwd and not has_opt):
+                for st in node.body:
+                    if isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                        continue
+                    for sub in ast.walk(st):
+                        if _is_fft_call(sub):
+                            add(
+                                'per_item_module_or_fft_loop', sub.lineno,
+                                'loop executes per-item torch.fft.* calls causing GPU valleys; '
+                                'pad/stack inputs and run batched torch.fft.* instead',
+                            )
+                        elif _is_module_call(sub, class_methods) and _call_uses_loop_item(sub, lvars):
+                            add(
+                                'per_item_module_or_fft_loop', sub.lineno,
+                                'loop executes per-item nn.Module forward calls causing GPU valleys; '
+                                'batch inputs through a vectorized forward_batch() call instead',
+                            )
+            for st in node.body:
+                walk_node(st, loop_depth=new_depth, in_forward=in_forward, class_methods=class_methods, loop_vars=lvars)
+            for st in node.orelse:
+                walk_node(st, loop_depth=loop_depth, in_forward=in_forward, class_methods=class_methods, loop_vars=loop_vars)
+            return
+        for child in ast.iter_child_nodes(node):
+            walk_node(child, loop_depth=loop_depth, in_forward=in_forward, class_methods=class_methods, loop_vars=loop_vars)
+
+    walk_node(tree)
+    return found
+
+
 def static_antipattern_problems(name, script, d, root, h=None):
     """Run fast static source anti-pattern checks (exemptible via `# perf_lint_exempt=<reason >=4 chars>`)."""
     ex = (d.get('perf_lint_exempt') or '').strip()
@@ -1295,6 +1664,13 @@ def static_antipattern_problems(name, script, d, root, h=None):
     probs, exempts = [], []
     all_code = []
     vllm_src = None
+    h = h or {}
+    gpu_gib = float(h.get('gpu_gib') or 0.0)
+    kind_s = str(d.get('kind') or h.get('kind') or '').strip().lower()
+    is_gpu_job = gpu_gib > 0 or kind_s in ('train-small', 'train-large', 'eval', 'llm-serve')
+    rec_raw = (d.get('perf_receipt') or h.get('perf_receipt') or '').strip()
+    rec_path = rec_raw.split()[0] if rec_raw else ''
+    allow_sync_calls = bool(rec_path and receipt_has_zero_sync_guard(rec_path, root))
     for src_name, text in sources:
         if not text:
             continue
@@ -1308,9 +1684,14 @@ def static_antipattern_problems(name, script, d, root, h=None):
                     exempts.append((f'perf_lint_exempt({rule_id})', ex))
                 else:
                     probs.append(f'{name} ({src_name}) matched static anti-pattern [{rule_id}]: {advice}; add `# perf_lint_exempt=<reason>` if required')
+        if is_gpu_job:
+            for rule_id, lineno, advice in _zero_valley_ast_problems(text, allow_sync_calls=allow_sync_calls):
+                if exempt_ok(ex):
+                    exempts.append((f'perf_lint_exempt({rule_id})', ex))
+                else:
+                    probs.append(f'{name} ({src_name}:{lineno}) matched static anti-pattern [{rule_id}]: {advice}; add `# perf_lint_exempt=<reason>` if required')
     # Require explicit --kv-cache-memory-bytes when launching vLLM on a shared (non-exclusive) GPU.
-    excl = str((h or {}).get('exclusive_gpu') or '0').strip().lower() in ('1', 'true', 'yes')
-    gpu_gib = float((h or {}).get('gpu_gib') or 0.0)
+    excl = str(h.get('exclusive_gpu') or '0').strip().lower() in ('1', 'true', 'yes')
     if vllm_src is not None and gpu_gib > 0 and not excl:
         joined_code = '\n'.join(all_code)
         if not _VLLM_EXPLICIT_KV_RE.search(joined_code):
