@@ -1933,7 +1933,7 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
             if other_live:
                 self.log('STALE_ATTEMPT_EXIT_IGNORED', task=t.id, attempt=a.id, other_live=other_live)
                 if t.state == 'pending':
-                    t.state = 'running'
+                    transition_task(t, 'running', now=now, reason='stale_attempt_heal')
                     self.db.put_task(t)
                 return
             try:
