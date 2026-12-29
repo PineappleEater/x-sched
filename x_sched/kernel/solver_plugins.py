@@ -432,7 +432,7 @@ class CpuGpuReserveFilter(Filter):
         hname, rq = ctx.hname, task.req
         if rnd.hcpu.get(hname, 0) + rq.cpu > rnd.cpu_lim[hname] + 1e-9:
             return (f'CPU jobs using {rnd.hcpu.get(hname, 0):.0f}/{rnd.cpu_lim[hname]:.0f} cores '
-                    f'({rnd.P["gpu_cpu_reserve"]:.0f} cores reserved per online GPU)')
+                    f'(cap {rnd.P.get("cpu_only_max_frac", 0.90):.0%}, {rnd.P["gpu_cpu_reserve"]:.0f} cores reserved per active GPU)')
         if rnd.ram_lim[hname] > 0 and rnd.hram.get(hname, 0) + rq.ram > rnd.ram_lim[hname] + 1e-9:
             return (f'CPU jobs using {rnd.hram.get(hname, 0):.0f}/{rnd.ram_lim[hname]:.0f} GiB RAM '
                     f'({rnd.P["gpu_ram_reserve"]:.0f} GiB reserved per online GPU)')

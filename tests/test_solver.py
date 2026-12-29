@@ -116,13 +116,17 @@ class SolverTests(unittest.TestCase):
         self.assertEqual(kinds(solver.solve(s, NOW)), [('kill', 'cv', 'a/cpu')], 'a CPU job may still be preempted')
 
     def test_cpu_jobs_leave_reserved_cores_for_gpus(self):
-        hs = [host('a', 'pool:a', cpu=10)]
+        hs = [host('a', 'pool:a', cpu=20)]
         sl = [gpu('a', 0), gpu('a', 1), cpu('a')]
-        cpu_runs = [run(f'c{i}', f'cj{i}', 'a/cpu', vram=0) for i in range(2)]          # 2 cores used by CPU jobs
-        s = snap(sl, hs, [task('cnew', vram=0, prio=0)], cpu_runs)
-        self.assertEqual(solver.solve(s, NOW), [], '10 cores - 2 GPUs * 4 reserved = 2 cores for CPU-only jobs, full')
-        s = snap(sl, hs, [task('g', vram=4, prio=5)], cpu_runs)
-        self.assertEqual(kinds(solver.solve(s, NOW))[0][0], 'run', 'GPU jobs can still use reserved cores')
+        # Active GPUs dynamically reserve 4 cores each: floor(20*0.9)=18 - 2*4 = 10 cores for CPU-only jobs.
+        gpu_runs = [run('g0', 'gj0', 'a/0', vram=4), run('g1', 'gj1', 'a/1', vram=4)]
+        cpu_runs = [run(f'c{i}', f'cj{i}', 'a/cpu', vram=0) for i in range(10)]
+        s = snap(sl, hs, [task('cnew', vram=0, prio=0)], gpu_runs + cpu_runs, params={'gpu_cpu_reserve': 4.0})
+        self.assertEqual(solver.solve(s, NOW), [], '18 (90% of 20) - 2 active GPUs * 4 = 10 cores for CPU-only jobs, full')
+        # When GPUs are idle, CPU-only jobs can use up to 90% (18/20), leaving 2 cores for new GPU launches.
+        idle_cpu = [run(f'c{i}', f'cj{i}', 'a/cpu', vram=0) for i in range(18)]
+        self.assertEqual(solver.solve(snap(sl, hs, [task('cnew', vram=0, prio=0)], idle_cpu), NOW), [])
+        self.assertEqual(kinds(solver.solve(snap(sl, hs, [task('g', vram=4, prio=5)], idle_cpu), NOW))[0][0], 'run')
 
     def test_host_priority_and_baseline(self):
         """Host priority: dedicated hosts first; shared host baseline next; overflow cards only when elsewhere is full."""
@@ -182,12 +186,17 @@ class SolverTests(unittest.TestCase):
         self.assertIn('v/1', [x.slot for x in d if x.task == 'small'], 'no reservation before waiting 20 min')
 
     def test_cpu_jobs_capped_by_physical_cores(self):
-        """Even when dynamic CPU cap reaches 218 (109 physical cores), CPU-only jobs cannot exceed phys_cores - 8 per GPU."""
+        """Even when dynamic CPU cap reaches 218 (109 physical cores), CPU-only jobs cannot exceed 90% phys_cores minus 8 per active GPU."""
         hs = [host('a', 'pool:a', cpu=218, cpu_phys=109)]
         sl = [gpu('a', i) for i in range(6)] + [cpu('a')]
-        cpu_runs = [run(f'c{i}', f'cj{i}', 'a/cpu', vram=0) for i in range(61)]       # 109 - 6*8 = 61 saturated
+        # Idle GPUs -> cap at floor(109 * 0.90) = 98 cores (never inflated to 218).
+        cpu_runs = [run(f'c{i}', f'cj{i}', 'a/cpu', vram=0) for i in range(98)]
         self.assertEqual(solver.solve(snap(sl, hs, [task('cnew', vram=0, prio=0)], cpu_runs), NOW), [])
-        self.assertEqual(kinds(solver.solve(snap(sl, hs, [task('cnew', vram=0, prio=0)], cpu_runs[:60]), NOW))[0][0], 'run')
+        self.assertEqual(kinds(solver.solve(snap(sl, hs, [task('cnew', vram=0, prio=0)], cpu_runs[:97]), NOW))[0][0], 'run')
+        # 6 active GPUs -> 98 - 6*8 = 50 cores cap.
+        gpu_runs = [run(f'g{i}', f'gj{i}', f'a/{i}', vram=4) for i in range(6)]
+        self.assertEqual(solver.solve(snap(sl, hs, [task('cnew', vram=0, prio=0)], gpu_runs + cpu_runs[:50]), NOW), [])
+        self.assertEqual(kinds(solver.solve(snap(sl, hs, [task('cnew', vram=0, prio=0)], gpu_runs + cpu_runs[:49]), NOW))[0][0], 'run')
 
     def test_prefers_empty_slower_card_over_crowded_fast_card(self):
         """Prefer an idle slower card over a heavily stacked fast card; when both are idle, pick the faster card."""

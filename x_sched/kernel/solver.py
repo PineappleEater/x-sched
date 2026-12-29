@@ -39,7 +39,8 @@ DEFAULTS = dict(
     kill_nonresumable=False,       # Do not preempt non-resumable jobs by default
     allow_stage=False,             # Enable cross-pool artifact staging
     preempt_only_filler=True,      # Only preempt filler jobs and TaskArray workers by default
-    gpu_cpu_reserve=8.0,           # CPU cores reserved per online GPU so CPU-only jobs cannot starve GPU launches
+    gpu_cpu_reserve=8.0,           # CPU cores dynamically reserved per active/booting GPU so running GPU jobs are never starved
+    cpu_only_max_frac=0.90,        # Maximum fraction of host physical cores allocatable to CPU-only jobs (idle GPUs reserve 0)
     gpu_ram_reserve=12.0,          # Host RAM (GiB) reserved per online GPU
     sm_unknown=0.5,                # Assumed SM load for co-located light jobs without declared/measured SM
     default_compute_sm=0.75,       # Default effective SM load for unmeasured sm=0 GPU compute jobs (train-*/eval)
@@ -301,10 +302,9 @@ class _Round:
             lv[0] += r.D.vram * ng; lv[1] += r.D.cpu
         self.tv = sum(x.vram for x in s.slots if x.index is not None and x.state in ('up', 'booting')) or 1.0
         self.tc = sum(h.cpu for h in s.hosts.values()) or 1.0
-        self.gres = {h: self.P['gpu_cpu_reserve'] * sum(1 for x in s.slots if x.host == h and x.index is not None and x.state in ('up', 'booting'))
-                     for h in s.hosts}
-        # Cap CPU-only booking at min(dynamic_cap, physical_cores) minus per-GPU reserves so GPU launches always fit.
-        self.cpu_lim = {h: max(1.0, min(v.cpu, v.cpu_phys or v.cpu) - self.gres.get(h, 0)) for h, v in s.hosts.items()}
+        self.gres = {h: self.P['gpu_cpu_reserve'] * self._active_gpu_count(h) for h in s.hosts}
+        # Cap CPU-only booking at min(dynamic_cap, floor(cpu_phys * cpu_only_max_frac)) minus per-active-GPU reserve.
+        self.cpu_lim = {h: self._compute_cpu_lim(h) for h in s.hosts}
         self.card_cpu_lim = {}
         for hname, h in s.hosts.items():
             ng = len(self.gpu_slots.get(hname, ()))
@@ -312,7 +312,7 @@ class _Round:
                 self.card_cpu_lim[hname] = max(self.P['card_cpu_min'], (h.cpu_phys / ng) * self.P['card_cpu_mult'])
         self.hcpu = {h: sum(r.D.cpu for r in s.running if r.host == h and r.slot == self.cpu_slot.get(h)) for h in s.hosts}
         # Reserve host RAM per online GPU (up to half of host RAM) so CPU-only jobs cannot starve GPU launches.
-        self.ram_lim = {h: (v.ram - min(self.P['gpu_ram_reserve'] * self.gres.get(h, 0) / max(self.P['gpu_cpu_reserve'], 1e-9), v.ram / 2))
+        self.ram_lim = {h: (v.ram - min(self.P['gpu_ram_reserve'] * sum(1 for x in s.slots if x.host == h and x.index is not None and x.state in ('up', 'booting')), v.ram / 2))
                         if v.ram > 0 else 0.0 for h, v in s.hosts.items()}
         # Track occupied GPU counts per host and per quota group for baseline/tier_over scoring.
         self.base_group, self.occ, self.gused = {}, collections.Counter(), collections.Counter()
@@ -421,6 +421,28 @@ class _Round:
     def norm(self, line, dv=0.0, dc=0.0):
         v, c = self.lv.get(line, (0.0, 0.0))
         return max((v + dv) / self.tv, (c + dc) / self.tc) / (self.s.line_weights.get(line, 1.0) / self.W)
+
+    def _active_gpu_count(self, hname):
+        """Count GPUs on host currently occupied, booting, or reserved (idle GPUs reserve 0 CPU cores)."""
+        reserved = getattr(self, 'reserved', ())
+        return sum(
+            1 for sid in self.gpu_slots.get(hname, ())
+            if self.slots[sid].state == 'booting' or self.su[sid][2] > 0 or sid in reserved
+        )
+
+    def _compute_cpu_lim(self, hname):
+        v = self.s.hosts[hname]
+        c_phys = v.cpu_phys or v.cpu
+        frac = float(self.P.get('cpu_only_max_frac', 0.90))
+        frac_cap = float(math.floor(c_phys * frac + 1e-9)) if (0.0 < frac < 1.0 and c_phys >= 2.0) else c_phys
+        base_cap = min(v.cpu, frac_cap)
+        gres = self.P['gpu_cpu_reserve'] * self._active_gpu_count(hname)
+        return max(1.0, base_cap - gres)
+
+    def _refresh_host_gpu_reserves(self, hname):
+        active = self._active_gpu_count(hname)
+        self.gres[hname] = self.P['gpu_cpu_reserve'] * active
+        self.cpu_lim[hname] = self._compute_cpu_lim(hname)
 
     def card_cpu_fits(self, sid, hname, rq_cpu):
         """Check per-card CPU booking cap when stacking onto an occupied GPU (unrestricted for empty GPUs and Colab)."""
@@ -1031,6 +1053,8 @@ class _Round:
             self.used_now.add(s_id)
             if sl.index is not None and was >= self.room[h]:
                 room_changed = True
+        if sl0.index is not None:
+            self._refresh_host_gpu_reserves(h)
         for hc in (self.hu[h], self.hf[h]):
             hc[0] += rq.cpu; hc[1] += rq.ram
         if sl0.index is None:
