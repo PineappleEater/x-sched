@@ -1694,7 +1694,9 @@ def main(argv=None):
         import inspect, shlex
         from . import agent as _agent
         from . import relay as _relay
-        code = ('import hashlib, json, os, sys\n' + inspect.getsource(_agent.tree_sha256) +
+        code = ('import hashlib, json, os, sys\n'
+                + (inspect.getsource(_agent.fsha) + '\n' if hasattr(_agent, 'fsha') else '')
+                + inspect.getsource(_agent.tree_sha256) +
                 'p = sys.argv[1]\n'
                 'size = sum(os.path.getsize(os.path.join(d, f)) for d, _, fs in os.walk(p) for f in fs) if os.path.isdir(p) else os.path.getsize(p)\n'
                 'print(json.dumps(dict(sha=tree_sha256(p), size=size, path=os.path.abspath(p))))\n')
