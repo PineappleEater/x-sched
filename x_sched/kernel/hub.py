@@ -3051,6 +3051,9 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
         if cleared:
             self.dirty = True
 
+    _COLAB_ACQ_COOLDOWN_S = 60.0
+    _COLAB_AUTH_OR_429 = re.compile(r'\b(?:429|401|403)\b|rate[-_ ]?limit|too many requests|auth[-_ ]?error|invalid_grant|unauthorized', re.I)
+
     def acquire_failed(self, sid, rc, out):
         s = self.slots[sid]
         now = time.time()
@@ -3066,7 +3069,11 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
                     self.cool[other.id] = max(self.cool.get(other.id, 0.0), qcool)
             self.cool[sid] = max(self.cool.get(sid, 0.0), qcool)
         else:
-            self.cool[sid] = now + self.cfg.get('acquire_cooldown_s', 300)     # Cooldown failed slot to avoid retry hammering
+            if s.pool == COLAB_POOL and not self._COLAB_AUTH_OR_429.search(str(out or '')):
+                cool_s = float(self.cfg.get('colab_acquire_cooldown_s', self._COLAB_ACQ_COOLDOWN_S))
+            else:
+                cool_s = float(self.cfg.get('acquire_cooldown_s', 300))
+            self.cool[sid] = now + cool_s     # Cooldown failed slot (60s for Colab 5xx/no-capacity; 300s for 429/auth & booked hosts)
         self.log('acquire_failed', slot=sid, rc=rc, out=out, **({'quota_group_cooldown': s.quota_group} if quota_full else {}))
         for a in list(self.attempts.values()):
             if a.slot == sid and a.state == 'starting' and not a.acked:
