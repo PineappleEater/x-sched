@@ -65,6 +65,9 @@ GATE_KEYS = ('kind', 'kind_exempt', 'packed', 'pack_rng', 'pack_exempt', 'ckpts'
 _SCRIPT_GATE_KEYS = GATE_KEYS + ('cpu_phase_ok', 'serial_ok')
 # VRAM overbooking thresholds (paired with hub.gpu_oom_escalate auto-escalation on OOM).
 VRAM_TIERS = (22.0, 40.0, 78.0, 130.0)
+VRAM_MARGIN_DEFAULT = 1.15
+VRAM_MARGIN_RUNSTATS = 1.20
+VRAM_TIGHT_MARGIN = 1.08
 VRAM_OVER_X = 1.35
 VRAM_CROSS_X = 1.25
 VRAM_OVER_DIFF = 6.0
@@ -634,25 +637,113 @@ def receipt_eta_mismatch(name, est_h, rec_path, root, *, packed=None, steps=None
     )
 
 
-def _vram_tier(gib):
-    for t in VRAM_TIERS:
+def _vram_tier(gib, tiers=VRAM_TIERS):
+    for t in tiers:
         if gib <= t + 1e-9:
-            return t
+            return float(t)
     return float('inf')
 
 
-def _tier_label(gib):
-    t = _vram_tier(gib)
-    return f'{int(t)}G' if t != float('inf') else '>130G'
+def _tier_label(gib, tiers=VRAM_TIERS):
+    t = _vram_tier(gib, tiers)
+    return f'{int(t)}G' if t != float('inf') else f'>{int(tiers[-1])}G'
 
 
-def recommend_vram_gib(peak_gib):
+def _next_vram_tier(tier_gib, tiers=VRAM_TIERS):
+    for t in tiers:
+        if t > tier_gib + 1e-9:
+            return float(t)
+    return float('inf')
+
+
+def recommend_vram_plan(
+    peak_gib,
+    *,
+    margin=VRAM_MARGIN_DEFAULT,
+    tight_margin=VRAM_TIGHT_MARGIN,
+    tiers=VRAM_TIERS,
+    weights_gib=None,
+    ceil_int=True,
+):
+    """Jointly compute tier-usable peak cap and reserve margin across perf_gate, runstats, and xctl."""
+    pk = float(peak_gib)
+    if not math.isfinite(pk):
+        raise ValueError("Peak VRAM must be finite")
+    if not tiers or any(not math.isfinite(t) or t <= 0 for t in tiers) or tuple(tiers) != tuple(sorted(set(tiers))):
+        raise ValueError("VRAM tiers must be positive ascending capacities")
+    if any(not math.isfinite(m) or m < 1 for m in (margin, tight_margin)):
+        raise ValueError("VRAM reserve factors must be finite and at least 1")
+    if weights_gib is not None and (not math.isfinite(weights_gib) or weights_gib < 0):
+        raise ValueError("Measured weight memory must be finite and nonnegative")
+    if pk <= 0:
+        return dict(
+            peak_gib=0.0, margin=float(margin), tight_margin=float(tight_margin),
+            raw_gpu_gib=0.0, raw_120_gib=0.0, recommended_gib=0.0,
+            admitted_tier_gib=float(tiers[0]), admitted_tier_label=_tier_label(tiers[0], tiers),
+            tier_usable_peak_max=round(float(tiers[0]) / float(tight_margin), 2),
+            tier_clamped=False, headroom_ratio=None,
+            next_tier_gib=_next_vram_tier(tiers[0], tiers),
+            next_tier_label=_tier_label(_next_vram_tier(tiers[0], tiers), tiers),
+        )
+    raw = max(1.0, float(math.ceil(pk * float(margin))) if ceil_int else round(pk * float(margin), 1))
+    raw_120 = round(pk * float(VRAM_MARGIN_RUNSTATS), 1)
+    pt = _vram_tier(pk, tiers)
+    wt_ok = weights_gib is None or (pt != float('inf') and pt > float(weights_gib) + 1e-6)
+    clamped = bool(pt != float('inf') and raw > pt and pk * float(tight_margin) <= pt + 1e-9 and wt_ok)
+    rec = float(pt) if clamped else raw
+    if weights_gib is not None and rec <= float(weights_gib) + 1e-6:
+        rec = float(math.ceil(float(weights_gib) * float(VRAM_MARGIN_DEFAULT)))
+        clamped = False
+    adm_tier = _vram_tier(rec, tiers)
+    usable_max = round(adm_tier / float(tight_margin), 2) if adm_tier != float('inf') else None
+    nxt = _next_vram_tier(adm_tier, tiers) if adm_tier != float('inf') else float('inf')
+    return dict(
+        peak_gib=round(pk, 3),
+        margin=float(margin),
+        tight_margin=float(tight_margin),
+        raw_gpu_gib=raw,
+        raw_120_gib=raw_120,
+        recommended_gib=rec,
+        admitted_tier_gib=adm_tier,
+        admitted_tier_label=_tier_label(rec, tiers),
+        tier_usable_peak_max=usable_max,
+        tier_clamped=clamped,
+        headroom_ratio=round(rec / pk, 3),
+        next_tier_gib=nxt,
+        next_tier_label=_tier_label(nxt, tiers) if nxt != float('inf') else f'>{int(tiers[-1])}G',
+    )
+
+
+def recommend_vram_gib(peak_gib, *, weights_gib=None):
     """Recommend ceil(peak * 1.15), clamped to the current card tier when peak * 1.08 still fits within it."""
-    sug = max(1.0, float(math.ceil(peak_gib * 1.15)))
-    pt = _vram_tier(peak_gib)
-    if pt != float('inf') and sug > pt and peak_gib * 1.08 <= pt + 1e-9:
-        return pt
-    return sug
+    return recommend_vram_plan(peak_gib, weights_gib=weights_gib)['recommended_gib']
+
+
+def format_vram_tier_advice(plan):
+    """Render concise joint tier-cap x margin admission advice for submitter/receipt/gate messages."""
+    if not isinstance(plan, dict) or not plan.get('peak_gib'):
+        return ''
+    pk = float(plan['peak_gib'])
+    rec = float(plan['recommended_gib'])
+    lbl = plan.get('admitted_tier_label') or _tier_label(rec)
+    umax = plan.get('tier_usable_peak_max')
+    hr = plan.get('headroom_ratio')
+    pct_s = f'+{(hr - 1.0) * 100:.1f}%' if isinstance(hr, (int, float)) and hr >= 1.0 else ''
+    nxt = plan.get('next_tier_label') or ''
+    if plan.get('tier_clamped'):
+        return (
+            f"admitted tier {lbl} (--gpu-gib {rec:g}): peak {pk:g} GiB, 1.15x/1.2x={plan['raw_gpu_gib']:g}/{plan['raw_120_gib']:g} GiB "
+            f"crosses {lbl}, clamped inside safe peak cap {umax:g} GiB (headroom {pct_s}); "
+            f"if longer sequences need {nxt}, record vram_peak[seq=<len>] in receipt"
+        )
+    umax_s = f" (in-tier safe peak cap {umax:g} GiB)" if umax else ''
+    return f"admitted tier {lbl} (--gpu-gib {rec:g}): peak {pk:g} GiB x {plan['margin']:g} -> {rec:g} GiB{umax_s}"
+
+
+def receipt_effective_busy(path, root, *, for_concurrency_inference=False):
+    """Return effective receipt GPU busy fraction (compatible with xctl telemetry attachment)."""
+    _ = for_concurrency_inference
+    return receipt_busy(path, root)
 
 
 _VER_TAIL = re.compile(r'(?:-(?:v|r|c)\d+[a-z]?)+$')  # Strip resubmission suffixes (-v3a, -r30b, -c4) before family normalization
