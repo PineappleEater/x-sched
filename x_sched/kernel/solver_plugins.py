@@ -760,10 +760,10 @@ class ColabProviderPlugin(SolverProviderPlugin):
     def score_adjust(self, rnd, task, ctx: EvalCtx, score: float) -> float:
         if not ctx.colab:
             return score
+        if ctx.burn and not task.filler:
+            return score * min(ctx.colab_mult, 0.01)
         if ctx.colab_mult < 1.0:
             return score * ctx.colab_mult
-        if ctx.burn and COLAB_AUTO not in task.requires_cap:
-            return score * 0.01
         return score
 
     def dominance_key(self, rnd, task) -> tuple:

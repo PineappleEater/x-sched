@@ -226,7 +226,7 @@ class TelemetryMixin:
                     if g is None or not pid.isdigit():
                         continue
                     try:
-                        pg = job_group(int(pid), own)
+                        pg = self._resolve_job_pid(int(pid), own)
                     except OSError:
                         pg = None
                     if pg in own or (has_proc and os.path.exists(f'/proc/{pid}')):
@@ -819,7 +819,7 @@ class TelemetryMixin:
             return {}
         out = subprocess.run([exe, '--query-compute-apps=gpu_uuid,pid,used_memory', '--format=csv,noheader,nounits'],
                              capture_output=True, text=True, timeout=30).stdout
-        me, mine_pg = os.getuid(), {j.get('pid') for j in self.jobs.values()}
+        me, mine_pg = os.getuid(), {j.get('pid') for j in self.jobs.values() if j.get('pid')}
         res = {i: dict(own_mib=0.0, other_mib=0.0, own_n=0, other_n=0, exact=True, other_procs=[], jobs_mib={}) for i in uu.values()}
         import pwd
         for line in out.strip().splitlines():
@@ -836,7 +836,7 @@ class TelemetryMixin:
             except OSError:
                 uid = None
             try:
-                pg = job_group(pid, mine_pg)
+                pg = self._resolve_job_pid(pid, mine_pg)
             except OSError:
                 pg = None
             if uid == me or pg in mine_pg:

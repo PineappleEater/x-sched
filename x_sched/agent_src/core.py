@@ -92,7 +92,7 @@ class Agent(TelemetryMixin, ProtectMixin, CodeSyncMixin, RunnerMixin):
             if j.get('array') or not j.get('pid'):
                 self.emit('exit', attempt=j['attempt'], rc=-1, reason='agent restarted: array worker pipe closed')
                 if j.get('pid') and group_alive(j['pid']):
-                    os.killpg(j['pid'], signal.SIGTERM)
+                    self._signal_job(j, signal.SIGTERM)
                 os.remove(self.path('running', f))
                 continue
             r = j.get('rcpt')
@@ -100,6 +100,8 @@ class Agent(TelemetryMixin, ProtectMixin, CodeSyncMixin, RunnerMixin):
                 for k in ('cpu_n', 'cpu_sum', 'cpu_first', 'cpu_last'):
                     r.pop(k, None)
                 r['cpu_v'] = CPU_RCPT_V
+            if j.get('pid') and not j.get('pid_start_ticks'):
+                self._record_job_start_ticks(j, j['pid'])
             self.jobs[j['attempt']] = j
 
     # ------------------------------------------------------------ Hub sync
@@ -232,10 +234,7 @@ class Agent(TelemetryMixin, ProtectMixin, CodeSyncMixin, RunnerMixin):
                     ev.set()
             elif not j.get('term_at'):
                 j.update(term_at=time.time(), stop_reason=c.get('reason', 'killed'))
-                try:
-                    os.killpg(j['pid'], signal.SIGTERM)
-                except (ProcessLookupError, TypeError):
-                    pass
+                self._signal_job(j, signal.SIGTERM)
             self.save_job(j)
         elif kind == 'stage':
             self.stages[c['artifact']] = 'running'
@@ -273,7 +272,7 @@ class Agent(TelemetryMixin, ProtectMixin, CodeSyncMixin, RunnerMixin):
                         self.memory_protect(now)
                         for j in self.jobs.values():
                             if j.get('term_at') and not j.get('kill_at') and now - j['term_at'] >= 20 and j.get('pid') and group_alive(j['pid']):
-                                os.killpg(j['pid'], signal.SIGKILL)
+                                self._signal_job(j, signal.SIGKILL)
                                 j['kill_at'] = now
                             if not j.get('array'):
                                 self.save_job(j)

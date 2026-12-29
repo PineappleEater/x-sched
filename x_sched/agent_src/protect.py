@@ -376,7 +376,7 @@ class ProtectMixin:
         """When available host RAM falls below max(floor, floor_pct * total), terminate agent-owned job groups by (non-cold, CPU-first, filler-first, lowest PreemptCost, highest PSS)."""
         for j in self.jobs.values():
             if j.get('term_at') and not j.get('kill_at') and now - j['term_at'] >= 20 and group_alive(j['pid']):
-                os.killpg(j['pid'], signal.SIGKILL)
+                self._signal_job(j, signal.SIGKILL)
                 j['kill_at'] = now
         try:
             avail, total = effective_available_gib()
@@ -403,10 +403,7 @@ class ProtectMixin:
                 break
             freed += self.mem[j['pid']]
             j.update(term_at=now, oom=dict(pss_gib=round(self.mem[j['pid']], 2), avail_gib=round(avail, 2), floor_gib=round(floor, 2)))
-            try:
-                os.killpg(j['pid'], signal.SIGTERM)      # only signal process groups launched by this agent
-            except ProcessLookupError:
-                pass
+            self._signal_job(j, signal.SIGTERM)
             self.save_job(j)
             self.emit('oom', attempt=j['attempt'], job=j['name'], **j['oom'])
             print(json.dumps(dict(ts=now, event='HOST_OOM_PREVENTED', job=j['name'], **j['oom'])), flush=True)

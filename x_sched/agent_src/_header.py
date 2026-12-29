@@ -205,16 +205,172 @@ _CODE_MISSING_BLOB_RE = re.compile(r'\.(pt|pth|ckpt|safetensors|bin|npy|npz|h5|p
 CPU_RCPT_V = 2      # CPU receipt algorithm version; discard older cpu_* accumulators on adoption (see tick_cores)
 
 
-def job_group(pid, own):
-    """Map pid to its owning job group: prefer pgid in own, else fall back to session ID (handles wrappers like timeout)."""
+def _proc_stat_fields(pid, proc='/proc'):
+    """Read (ppid, pgrp, sid, start_ticks) from <proc>/<pid>/stat safely."""
+    try:
+        with open(os.path.join(proc, str(int(pid)), 'stat'), encoding='utf-8', errors='replace') as fh:
+            raw = fh.read()
+        fields = raw.rsplit(')', 1)[1].split()
+        if len(fields) < 20:
+            return None
+        return int(fields[1]), int(fields[2]), int(fields[3]), int(fields[19])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def _proc_uid(pid, proc='/proc'):
+    try:
+        return os.stat(os.path.join(proc, str(int(pid)))).st_uid
+    except (OSError, ValueError):
+        return None
+
+
+def _proc_attempt_env(pid, proc='/proc', uid=None, owner=None):
+    """Read XK_ATTEMPT from an own-UID process environ (strictly scoped by owner when given)."""
+    my_uid = os.getuid() if uid is None else uid
+    if _proc_uid(pid, proc) != my_uid:
+        return None
+    try:
+        with open(os.path.join(proc, str(int(pid)), 'environ'), 'rb') as fh:
+            env = fh.read()
+    except (OSError, ValueError):
+        return None
+    i = env.find(b'XK_ATTEMPT=')
+    if i < 0 or (i > 0 and env[i - 1] != 0):
+        return None
+    if owner is not None and b'\0XK_CHECKPOINT_FILE=' + owner.encode() not in b'\0' + env:
+        return None
+    end = env.find(b'\0', i)
+    aid = env[i + 11:end if end >= 0 else None].decode(errors='replace').strip()
+    return aid or None
+
+
+def job_group(pid, own, proc='/proc', uid=None):
+    """Map pid to its owning job group via pgid, sid, or own-UID /proc PPID ancestor chain (monotonic start_ticks)."""
+    want = {int(x) for x in (own or ()) if isinstance(x, int) and x > 0}
+    if pid in want:
+        return pid
+    st = _proc_stat_fields(pid, proc) if os.path.isdir(proc) else None
+    if st is not None:
+        ppid, pg, sid, start_ticks = st
+        if pg in want:
+            return pg
+        if sid in want:
+            return sid
+        my_uid = os.getuid() if uid is None else uid
+        if want and _proc_uid(pid, proc) == my_uid:
+            seen, cur, child_ticks = {int(pid)}, ppid, start_ticks
+            for _ in range(64):
+                if cur <= 1 or cur in seen:
+                    break
+                seen.add(cur)
+                if _proc_uid(cur, proc) != my_uid:
+                    break
+                pst = _proc_stat_fields(cur, proc)
+                if pst is None:
+                    break
+                p_ppid, p_pg, p_sid, p_ticks = pst
+                if p_ticks > child_ticks:
+                    break
+                if cur in want:
+                    return cur
+                if p_pg in want:
+                    return p_pg
+                if p_sid in want:
+                    return p_sid
+                child_ticks, cur = p_ticks, p_ppid
+        return pg
     pg = os.getpgid(pid)
-    if pg in own:
+    if pg in want:
         return pg
     try:
         sid = os.getsid(pid)
     except OSError:
         return pg
-    return sid if sid in own else pg
+    return sid if sid in want else pg
+
+
+def collect_job_descendants(root_pid, proc='/proc', uid=None, tracked=None, root_start_ticks=None, exclude_pids=None):
+    """Collect own-UID live job tree {pid: (pgid, sid, start_ticks)} including detached sessions."""
+    if not os.path.isdir(proc):
+        return {}
+    my_uid = os.getuid() if uid is None else uid
+    me = os.getpid()
+    try:
+        my_pgrp = os.getpgrp()
+    except OSError:
+        my_pgrp = -1
+    excluded = {int(x) for x in (exclude_pids or ()) if isinstance(x, int) and x > 0}
+    try:
+        names = os.listdir(proc)
+    except OSError:
+        return {}
+    ptbl = {}
+    for n in names:
+        if not n.isdigit():
+            continue
+        p = int(n)
+        if p <= 1 or p == me or p in excluded:
+            continue
+        if _proc_uid(p, proc) != my_uid:
+            continue
+        st = _proc_stat_fields(p, proc)
+        if st is not None:
+            ptbl[p] = st
+    matched, matched_groups = {}, set()
+    root_i = int(root_pid) if isinstance(root_pid, int) and root_pid > 1 else 0
+    if root_i and root_i not in excluded:
+        rst = ptbl.get(root_i)
+        if rst is not None and (root_start_ticks is None or rst[3] == int(root_start_ticks)):
+            matched[root_i] = (rst[1], rst[2], rst[3])
+            if root_i != my_pgrp:
+                matched_groups.add(root_i)
+        elif rst is None and root_start_ticks is not None and root_i != my_pgrp:
+            matched_groups.add(root_i)
+    for raw_p, raw_ticks in (tracked or {}).items():
+        try:
+            tp, tticks = int(raw_p), int(raw_ticks)
+        except (TypeError, ValueError):
+            continue
+        if tp <= 1 or tp == me or tp in excluded:
+            continue
+        tst = ptbl.get(tp)
+        if tst is not None and tst[3] == tticks:
+            matched[tp] = (tst[1], tst[2], tst[3])
+            if (tst[1] == tp or tst[2] == tp) and tp != my_pgrp:
+                matched_groups.add(tp)
+    if not matched and not matched_groups:
+        return {}
+    changed, iters = True, 0
+    while changed and iters < 64:
+        changed = False
+        iters += 1
+        for p, (ppid, pgid, sid, ticks) in ptbl.items():
+            if p in matched:
+                continue
+            if root_start_ticks is not None and ticks < int(root_start_ticks):
+                continue
+            hit = (pgid in matched_groups) or (sid in matched_groups)
+            if not hit:
+                seen, cur, child_ticks = {p}, ppid, ticks
+                for _ in range(64):
+                    if cur <= 1 or cur in seen or cur in excluded:
+                        break
+                    seen.add(cur)
+                    if cur in matched:
+                        if matched[cur][2] <= child_ticks:
+                            hit = True
+                        break
+                    pinfo = ptbl.get(cur)
+                    if pinfo is None or pinfo[3] > child_ticks:
+                        break
+                    child_ticks, cur = pinfo[3], pinfo[0]
+            if hit:
+                matched[p] = (pgid, sid, ticks)
+                if (pgid == p or sid == p) and p != my_pgrp:
+                    matched_groups.add(p)
+                changed = True
+    return matched
 
 
 def group_alive(pgid):
@@ -260,18 +416,35 @@ def attempt_procs(proc='/proc', uid=None, owner=None):
     return out
 
 
-def kill_strays(pids, grace=10.0):
-    """Send SIGTERM, wait up to grace seconds, then SIGKILL survivors. Run in a background thread."""
+def kill_strays(pids, grace=10.0, expected_ticks=None, proc='/proc', uid=None):
+    """Send SIGTERM, wait up to grace seconds, then SIGKILL survivors. When expected_ticks is given, verify UID and start_ticks before each signal (skip missing entries)."""
+    my_uid = os.getuid() if uid is None else uid
+    strict_identity = expected_ticks is not None
+    ticks_map = {int(k): int(v) for k, v in (expected_ticks or {}).items() if isinstance(v, (int, float)) and not isinstance(v, bool)}
+
+    def _same_proc(p):
+        if not strict_identity:
+            return True
+        exp = ticks_map.get(int(p))
+        if exp is None:
+            return False
+        if _proc_uid(p, proc) != my_uid:
+            return False
+        st = _proc_stat_fields(p, proc)
+        return st is not None and st[3] == exp
+
     for p in pids:
+        if not _same_proc(p):
+            continue
         try:
             os.kill(p, signal.SIGTERM)
         except OSError:
             pass
     end = time.time() + grace
-    while time.time() < end and any(_alive(p) for p in pids):
+    while time.time() < end and any(_alive(p) and _same_proc(p) for p in pids):
         time.sleep(0.5)
     for p in pids:
-        if _alive(p):
+        if _alive(p) and _same_proc(p):
             try:
                 os.kill(p, signal.SIGKILL)
             except OSError:

@@ -12,6 +12,7 @@ import urllib.error, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from ..kernel import machine_policy
+from . import line_palette as _line_palette
 
 
 class FastThreadingHTTPServer(ThreadingHTTPServer):
@@ -325,7 +326,8 @@ def public_snapshot(st, offset, machine, category):
             'queue_page': {'offset': offset, 'limit': 50, 'total': len(sel), 'ungrouped_total': len(sel),
                            'global_total': sum(j['status'] != 'running' for j in q), 'machine': machine, 'counts': dict(counts),
                            'machine_counts': {h: dict(c) for h, c in mcounts.items()}, 'category': category, 'dependency_counts': dict(deps)},
-            'xpool': {'runnable_count': counts.get('waiting_resource', 0)}, 'mute': st.mute, 'waste': (st.snap or {}).get('waste')}
+            'xpool': {'runnable_count': counts.get('waiting_resource', 0)}, 'mute': st.mute, 'waste': (st.snap or {}).get('waste'),
+            'line_palette': st.export_lines()}
 
 
 # ---------------------------------------------------------------- History: 10s in-memory ring + 30d SQLite minute tables
@@ -433,14 +435,34 @@ def series(pts, step, begin, end):
 
 # ---------------------------------------------------------------- State: hub cache + derived view
 class State:
-    def __init__(self, hub, hist, adapter, template):
+    def __init__(self, hub, hist, adapter, template, palette=None):
         self.hub, self.hist, self.ad, self.template = hub, hist, adapter, template
+        self.palette = palette or _line_palette.LinePaletteRegistry(seeds=(getattr(adapter, 'cfg', None) or {}).get('lines'))
         self.snap = self.tele = self.policy = None
         self.ok, self.err, self.last_ok, self.version, self.snap_ver = False, 'Hub not yet connected', 0.0, 0, 0
         self.cv = threading.Condition()
         self._view = None
         self.streaming = self.no_tele = False
         self.mute = {'muted': False, 'until': 0.0, 'remaining_s': 0.0, 'minutes': 0, 'reason': '', 'by': '', 'ts': 0.0}
+
+    def export_lines(self):
+        return self.palette.export_lines()
+
+    def register_lines(self, live=None, queue=None):
+        for m in (live or {}).values():
+            if not isinstance(m, dict):
+                continue
+            for j in m.get('jobs') or ():
+                if isinstance(j, dict):
+                    self.palette.resolve_and_register(j.get('line'), name=j.get('name') or '')
+            for g in m.get('gpus') or ():
+                if isinstance(g, dict):
+                    for k, val in (g.get('own_by_line') or {}).items():
+                        if k and k != 'other' and (val or 0) > 0.05:
+                            self.palette.resolve_and_register(k)
+        for j in queue or ():
+            if isinstance(j, dict):
+                self.palette.resolve_and_register(j.get('line'), name=j.get('name') or '')
 
     def set(self, snap=None, tele=None, err=None):
         now = time.time()
@@ -731,7 +753,7 @@ def timeline(st, rng, begin, end, res):
     summ = {m: {'idle_h': r1(sum(x['idle_h'] or 0 for x in lanes if x['machine'] == m), 2), 'own_h': None, 'lines': {},
                 'known_h': r1(sum(x['known_h'] or 0 for x in lanes if x['machine'] == m), 2)} for m in v['frames']}
     unsched = [{'name': j['name'], 'reason': j['reason_human'] or 'Waiting for resources', 'line': j.get('line')} for j in v['queue'] if j['status'] != 'running']
-    return dict(SHAPES['timeline'], ts=now, range=rng, begin=begin, end=end, summary=summ, unscheduled=unsched[:800], res=int(res or 60), lanes=lanes)
+    return dict(SHAPES['timeline'], ts=now, range=rng, begin=begin, end=end, summary=summ, unscheduled=unsched[:800], res=int(res or 60), lanes=lanes, line_palette=st.export_lines())
 
 
 def core_payload(st):
@@ -964,7 +986,7 @@ def make_handler(st, wr, dash_cfg, origins=()):
             if p.startswith('/api/') and p not in ('/api/config.js', '/api/dashboard-events') and rng not in SPANS and p != '/api/timeline':
                 return self.js({'error': 'Invalid range'}, 400)
             if p == '/api/config.js':
-                cfg = json.dumps(dash_cfg, ensure_ascii=False, separators=(',', ':')).replace('</', '<\\/')
+                cfg = json.dumps(dict(dash_cfg, lines=st.export_lines()), ensure_ascii=False, separators=(',', ':')).replace('</', '<\\/')
                 return self.send(200, f'window.__DASH_CONFIG={cfg};'.encode(), 'text/javascript; charset=utf-8')
             if p == '/api/trends' and q.get('asset') in ('trend-chart.js', 'trend-chart.css'):
                 return self.file(q['asset'])
@@ -973,7 +995,7 @@ def make_handler(st, wr, dash_cfg, origins=()):
             if p == '/api/dashboard-events':
                 return self.events()
             v = st.view() if p in ('/api/live', '/api/live-gpu') else None
-            api = {'/api/live': lambda: {'ts': v['now'], 'machines': v['live'], 'mute': st.mute, 'version': v['version'], 'full': True},
+            api = {'/api/live': lambda: (st.register_lines(v['live'], v['queue']), {'ts': v['now'], 'machines': v['live'], 'mute': st.mute, 'version': v['version'], 'full': True, 'line_palette': st.export_lines()})[1],
                    '/api/live-gpu': lambda: {'ts': v['now'], 'machines': v['frames'], 'source': 'xcluster',
                                              'streams': {h: {'source': 'xcluster'} for h in v['frames']}},
                    '/api/snapshot': lambda: public_snapshot(st, max(0, int(q.get('offset') or 0)), q.get('machine', 'all'), q.get('category', 'all')),
@@ -1012,7 +1034,7 @@ def make_handler(st, wr, dash_cfg, origins=()):
             if rel == 'index.html':
                 with open(f, 'r', encoding='utf-8') as fh:
                     html_txt = fh.read()
-                cfg_s = json.dumps(dash_cfg, ensure_ascii=False, separators=(',', ':')).replace('</', '<\\/')
+                cfg_s = json.dumps(dict(dash_cfg, lines=st.export_lines()), ensure_ascii=False, separators=(',', ':')).replace('</', '<\\/')
                 html_txt = html_txt.replace('<script src="/api/config.js"></script>', f'<script>window.__DASH_CONFIG={cfg_s};</script>', 1)
                 if 'trend-chart.css' not in html_txt and '</head>' in html_txt:
                     tc_p = os.path.join(STATIC, 'trend-chart.css')
@@ -1121,7 +1143,9 @@ def make_server(argv=None):
         dash = {**_default_dash(), **rj(a.dash_config, {})} if a.dash_config else _default_dash()
         dash.setdefault('i18n', i18n)
         tmpl = rj(a.policy_template, {'policy': {}}) if a.policy_template else {'policy': {}}
-        st = State(Hub(a.hub, a.id, key), History(a.db), Adapter(dash, dict(x.split('=', 1) for x in a.host_alias if '=' in x)), tmpl)
+        pal_path = None if a.db == ':memory:' else os.path.join(os.path.dirname(os.path.abspath(a.db)), 'line-colors.json')
+        pal = _line_palette.LinePaletteRegistry(path=pal_path, seeds=dash.get('lines'))
+        st = State(Hub(a.hub, a.id, key), History(a.db), Adapter(dash, dict(x.split('=', 1) for x in a.host_alias if '=' in x)), tmpl, palette=pal)
         threading.Thread(target=st.stream_loop, daemon=True).start()
         threading.Thread(target=st.poll_loop, args=(a.snap_every,), daemon=True).start()
 

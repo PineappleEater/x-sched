@@ -197,11 +197,14 @@ class CostModelUnitTests(unittest.TestCase):
         d_norm = solver.solve(_snap([loc, cl], hs, [t_c]), NOW)
         self.assertEqual([(d.kind, d.slot) for d in d_norm], [('run', 'gpu-node-a/0')])
 
-        # Burn mode: explicit colab task acquires Colab first; colab_auto stays local.
+        # Burn mode: non-filler explicit & colab_auto tasks acquire Colab first; filler stays local.
         d_burn = solver.solve(_snap([loc, cl], hs, [t_c], params={'colab_burn': True}), NOW)
         self.assertEqual([(d.kind, d.slot) for d in d_burn], [('acquire', 'cloud-node/0')])
         d_auto = solver.solve(_snap([loc, cl], hs, [t_auto], params={'colab_burn': True}), NOW)
-        self.assertEqual([(d.kind, d.slot) for d in d_auto], [('run', 'gpu-node-a/0')])
+        self.assertEqual([(d.kind, d.slot) for d in d_auto], [('acquire', 'cloud-node/0')])
+        t_filler = _task('t-auto-filler', vram=16.0, est_s=600.0, requires_cap=('colab', 'colab_auto'), filler=True)
+        d_filler = solver.solve(_snap([loc, cl], hs, [t_filler], params={'colab_burn': True}), NOW)
+        self.assertEqual([(d.kind, d.slot) for d in d_filler], [('run', 'gpu-node-a/0')])
 
         # Soft avoid_slots steers away from the avoided slot even if it is faster, while falling back if sole option.
         sl_av = [_gpu('gpu-node-a', 0, vram=80.0, tier='80g'), _gpu('gpu-node-a', 1, vram=80.0, tier='24g')]
