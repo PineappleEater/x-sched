@@ -773,7 +773,8 @@ class _Round:
                         if ctx.colab and ctx.gpu and ctx.slot.state != 'up':
                             cold_colab.append((hname, h, sid, ctx.stage_plan))
                             continue
-                        if not ctx.colab and ctx.gpu and ctx.slot.state == 'up':
+                        if (not ctx.colab and ctx.gpu and ctx.slot.state == 'up'
+                                and not ctx.stage_plan[1]):
                             has_up_local = True
                         res = score_fn(self, t, ctx)
                         if isinstance(res, tuple):
