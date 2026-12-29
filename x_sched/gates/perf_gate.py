@@ -1237,17 +1237,9 @@ def static_antipattern_problems(name, script, d, root, h=None):
     return probs, exempts
 
 
-def check(specs, header_fn, root, extra=None, prior_gpu_h=0.0, tasks=None, now=None, ws=None, free_cards=None):
-    """Evaluate all submission gates -> dict(problems, exempts[(rule, reason)], warnings, grace, kinds{name: kind}, gpu_h). Read-only."""
-    hs = merged_headers(specs, header_fn)
-    ds = [job_directives(sp.get('script'), extra) for sp in specs]
-    n_eval = sum((d.get('kind') or '').strip().lower() == 'eval' for d in ds)
-    n_train_small = sum((d.get('kind') or '').strip().lower() == 'train-small' for d in ds)
-    out = dict(problems=[], exempts=[], warnings=[], grace=[], kinds={}, gpu_h=sum(job_gpu_h(h) for h in hs))
-    p, g, e = all_gpu_problems(specs, hs, ds, root, tasks, now, ws, batch_gpu_h=out['gpu_h'] + prior_gpu_h)
-    out['problems'] += p
-    out['grace'] += g
-    out['exempts'] += e
+def check_hard_pin_soften_diagnostics(specs, hs, ds):
+    """Return structured pin diagnostics shared by submission and read-only preview."""
+    problems, warnings = [], []
     # Prevent formal multi-shard jobs from inheriting `# pools=... + # pin_reason=debug_single_host` from probes,
     # which hub.soften_pin would silently soften across pools.
     dbg_pin_specs = []
@@ -1260,10 +1252,10 @@ def check(specs, header_fn, root, extra=None, prior_gpu_h=0.0, tasks=None, now=N
         if has_pin and 'debug_single_host' in toks and not (toks & {'sealed_data', 'checkpoint_resume', 'vllm_whole_card', 'huge_data'}):
             dbg_pin_specs.append((sp, h, d))
         elif has_pin and 'vram_physical_min' in toks and float(h.get('gpu_gib') or 0.0) <= 22.0:
-            out['warnings'].append(
+            warnings.append((sp.get('name', '?'),
                 f"{sp.get('name', '?')} declared hard pin pools/machines + vram_physical_min with gpu_gib={float(h.get('gpu_gib') or 0):g}<=22G: "
                 f"hub.soften_pin will downgrade this to soft prefer and allow cross-pool dispatch"
-            )
+            ))
     for sp, h, d in dbg_pin_specs:
         nm = sp.get('name', '?')
         est_s = float(h.get('est_s') or 0) or (float(h.get('est_h') or 0) * 3600.0) or 3600.0
@@ -1276,13 +1268,30 @@ def check(specs, header_fn, root, extra=None, prior_gpu_h=0.0, tasks=None, now=N
         if len(dbg_pin_specs) > 2:
             why_bits.append(f'{len(dbg_pin_specs)} jobs in batch > 2 limit')
         if why_bits:
-            out['problems'].append(
+            problems.append((nm,
                 f"{nm} declared hard pin (pools/machines) + pin_reason=debug_single_host, but {', '.join(why_bits)}: "
                 f"hub.soften_pin will strip pools and dispatch cross-pool. "
                 f"Use the accurate reason instead: (1) hw_timing_fairness for fair same-hardware comparisons; "
                 f"(2) sealed_data / vram_physical_min / vllm_whole_card / huge_data / checkpoint_resume when genuinely pinned; "
                 f"(3) if portable, remove # pools=/# machines= and declare # needs=<tag> / # env= / # outputs="
-            )
+            ))
+    return problems, warnings
+
+
+def check(specs, header_fn, root, extra=None, prior_gpu_h=0.0, tasks=None, now=None, ws=None, free_cards=None):
+    """Evaluate all submission gates -> dict(problems, exempts[(rule, reason)], warnings, grace, kinds{name: kind}, gpu_h). Read-only."""
+    hs = merged_headers(specs, header_fn)
+    ds = [job_directives(sp.get('script'), extra) for sp in specs]
+    n_eval = sum((d.get('kind') or '').strip().lower() == 'eval' for d in ds)
+    n_train_small = sum((d.get('kind') or '').strip().lower() == 'train-small' for d in ds)
+    out = dict(problems=[], exempts=[], warnings=[], grace=[], kinds={}, gpu_h=sum(job_gpu_h(h) for h in hs))
+    p, g, e = all_gpu_problems(specs, hs, ds, root, tasks, now, ws, batch_gpu_h=out['gpu_h'] + prior_gpu_h)
+    out['problems'] += p
+    out['grace'] += g
+    out['exempts'] += e
+    pin_probs, pin_warnings = check_hard_pin_soften_diagnostics(specs, hs, ds)
+    out['problems'] += [message for _, message in pin_probs]
+    out['warnings'] += [message for _, message in pin_warnings]
     batch_by_name = {sp.get('name', '?'): h for sp, h in zip(specs, hs)}
     for sp, h, d in zip(specs, hs, ds):
         p, e, w, kind = kind_problems(sp.get('name', '?'), dict(h, _script=sp.get('script') or ''), d, n_eval,
@@ -1344,6 +1353,54 @@ def check(specs, header_fn, root, extra=None, prior_gpu_h=0.0, tasks=None, now=N
             head += ('receipt invalid:\n  ' + '\n  '.join(probs)) if rec else f'missing `# perf_receipt=<path>` (fields: {", ".join(keys or KEYS)}).'
             out['problems'].append(head + '\n  ' + HOWTO)
     return out
+
+
+def check_perf_receipt_readonly(specs, header_fn, root, extra=None, prior_gpu_h=0.0,
+                                tasks=None, now=None, ws=None, free_cards=None):
+    """Preview the formal checks using the legacy xctl result contract, without side effects."""
+    result = check(specs, header_fn, root, extra=extra, prior_gpu_h=float(prior_gpu_h or 0.0),
+                   tasks=tasks, now=now, ws=ws, free_cards=free_cards)
+    hs = merged_headers(specs, header_fn)
+    ds = [job_directives(sp.get('script'), extra) for sp in specs]
+    pin_probs, pin_warns = check_hard_pin_soften_diagnostics(specs, hs, ds)
+    blockers = list(dict.fromkeys(result['problems']))
+    warnings = list(dict.fromkeys(result['grace'] + result['warnings']))
+    missing_jobs, exempt_without_receipt = [], []
+    unattributable = False
+    for sp, h, d in zip(specs, hs, ds):
+        if float(h.get('gpu_gib') or 0) <= 0 or is_probe(sp.get('name', '?'), d):
+            continue
+        rec = (d.get('perf_receipt') or '').strip()
+        if not rec:
+            missing_jobs.append(sp.get('name', '?'))
+            if exempt_ok(d.get('perf_exempt')):
+                exempt_without_receipt.append(sp.get('name', '?'))
+        else:
+            raw = (receipt_field(rec.split()[0], root, 'gpu_busy') or '').lower()
+            if any(word in raw for word in ('unattributable', 'unknown_foreign_pid', '不可归属', 'unobserved')):
+                unattributable = unattributable or receipt_busy(rec.split()[0], root) is None
+    hints = []
+    if missing_jobs or unattributable or any('[GPU_BUSY_UNOBSERVED]' in x for x in blockers + warnings):
+        hints.append('Whole-card GPU busy is not per-process evidence. Measure a per-process CUDA timeline '
+                     '(Nsight Systems or torch.profiler) and record an independently attributable perf_receipt.')
+    return {
+        'ok': not blockers,
+        'blockers': blockers,
+        'warnings': warnings,
+        'exempts': list(dict.fromkeys(f'{k}={v}' for k, v in result['exempts'])),
+        'hints': hints,
+        'pin_soften_blockers': [message for _, message in pin_probs],
+        'pin_soften_warnings': [message for _, message in pin_warns],
+        'pin_soften_diagnostics': [
+            {'job': job, 'level': level, 'message': message}
+            for level, rows in (('blocker', pin_probs), ('warning', pin_warns))
+            for job, message in rows
+        ],
+        'missing_receipt_jobs': missing_jobs,
+        'perf_exempt_without_receipt_jobs': exempt_without_receipt,
+        'cuda_timeline_hint_triggered': bool(hints),
+        'gpu_h': round(result['gpu_h'], 4),
+    }
 
 
 def evaluate(specs, header_fn, root, extra=None, prior_gpu_h=0.0, tasks=None, free_cards=None):
