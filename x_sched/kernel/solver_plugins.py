@@ -132,7 +132,7 @@ class EvalCtx:
     """Reusable mutable context shared across host/slot filters and scoring for one task evaluation."""
     __slots__ = (
         'pools', 'gpu', 'hv', 'crit', 'fill', 'eval_proven_light', 'lock',
-        'burn', 'colab_mult', 'colab_urg', 'a100_gate', 'eligible_hosts',
+        'burn', 'colab_mult', 'colab_urg', 'a100_gate', 'eligible_hosts', 'has_up_local',
         '_big_card_ready', 'has_empty_small', 'ov_hosts',
         'hname', 'host', 'colab', 'hpack', 'stage_plan', 'cands',
         '_host_score_ready', 'pref', 'htier_over', 'hover_baseline_s', 'base', 'used_cards',
@@ -153,6 +153,7 @@ class EvalCtx:
         self.colab_urg = 0.0
         self.a100_gate = False
         self.eligible_hosts = None
+        self.has_up_local = False
         self._big_card_ready = False
         self.has_empty_small = False
         self.ov_hosts = ()
@@ -200,6 +201,7 @@ class EvalCtx:
         self.colab_mult = 1.0
         self.colab_urg = 0.0
         self.a100_gate = False
+        self.has_up_local = False
         for pp in rnd.provider_plugins:
             pp.init_task(rnd, task, self)
         self.eligible_hosts = eligible_hosts
@@ -761,8 +763,10 @@ class ColabProviderPlugin(SolverProviderPlugin):
         if not ctx.colab:
             return score
         if ctx.burn and not task.filler:
-            return score * min(ctx.colab_mult, 0.01)
-        if ctx.colab_mult < 1.0:
+            if ctx.slot.state == 'up' or not ctx.has_up_local:
+                return score * min(ctx.colab_mult, 0.01)
+            return score
+        if ctx.colab_mult < 1.0 and (ctx.slot.state == 'up' or not ctx.has_up_local):
             return score * ctx.colab_mult
         return score
 

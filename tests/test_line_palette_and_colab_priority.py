@@ -77,15 +77,38 @@ class TestColabBurnPriority(unittest.TestCase):
             requires_cap=frozenset({solver.COLAB_CAP, solver.COLAB_AUTO}),
             est_s=3600.0, kind="eval", family="portable-eval",
         )
+        # 1) When local-a/0 is idle (state=='up') and Colab is only acquirable/booting,
+        #    idle local GPU immediately takes the task instead of deferring on Colab boot.
         snap = Snapshot(
             slots=slots, hosts=hosts, tasks=(t_auto,), running=(),
             tier_speed={"24g": 0.85, "a100": 0.65},
             params=dict(colab_burn=True, colab_open_a100=True, colab_urgency=0.22, colab_score_mult=0.55),
         )
         decs = solver.solve(snap, now)
-        self.assertEqual([(d.kind, d.slot) for d in decs], [("acquire", "colab/2")])
+        self.assertEqual([(d.kind, d.slot) for d in decs], [("run", "local-a/0")])
 
-        # Filler job still prefers idle local GPU
+        # 2) When Colab slot is already `up`, burn mode routes non-filler portable tasks to Colab first.
+        slots_up = (
+            slots[0],
+            SlotV(id="colab/2", host="colab", index="2", tier="a100", vram=38.0,
+                  state="up", acquire_cost=3.5, boot_s=0.0, quota_group="", idle_since=None, release_idle_s=60.0),
+        )
+        snap_up = Snapshot(
+            slots=slots_up, hosts=hosts, tasks=(t_auto,), running=(),
+            tier_speed={"24g": 0.85, "a100": 0.65},
+            params=dict(colab_burn=True, colab_open_a100=True, colab_urgency=0.22, colab_score_mult=0.55),
+        )
+        self.assertEqual([(d.kind, d.slot) for d in solver.solve(snap_up, now)], [("run", "colab/2")])
+
+        # 3) When all local slots are unavailable, burn mode immediately acquires Colab (skipping gain gate).
+        snap_cold = Snapshot(
+            slots=(slots[1],), hosts={"colab": hosts["colab"]}, tasks=(t_auto,), running=(),
+            tier_speed={"24g": 0.85, "a100": 0.65},
+            params=dict(colab_burn=True, colab_open_a100=True, colab_urgency=0.22, colab_score_mult=0.55),
+        )
+        self.assertEqual([(d.kind, d.slot) for d in solver.solve(snap_cold, now)], [("acquire", "colab/2")])
+
+        # 4) Filler job still prefers idle local GPU even against an up Colab slot
         t_filler = TaskV(
             id="bg-filler", line="vision", priority=9,
             req=Req(18.0, 0.5, 4.0, 16.0), submit_ts=now - 30.0,
@@ -94,7 +117,7 @@ class TestColabBurnPriority(unittest.TestCase):
             est_s=3600.0, kind="eval", family="bg-filler",
         )
         snap_f = Snapshot(
-            slots=slots, hosts=hosts, tasks=(t_filler,), running=(),
+            slots=slots_up, hosts=hosts, tasks=(t_filler,), running=(),
             tier_speed={"24g": 0.85, "a100": 0.65},
             params=dict(colab_burn=True, colab_open_a100=True, colab_urgency=0.22, colab_score_mult=0.55),
         )

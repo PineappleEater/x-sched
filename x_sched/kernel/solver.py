@@ -752,6 +752,8 @@ class _Round:
         use_room_skip = self._default_slot_filters and ctx.gpu
         slots, su = self.slots, self.su
         best = None
+        has_up_local = False
+        cold_colab = []
         for hname, h in hosts:
             ctx.set_host(self, hname, h)
             for chk in h_checks:
@@ -768,6 +770,11 @@ class _Round:
                         if chk(self, t, ctx) is not None:
                             break
                     else:
+                        if ctx.colab and ctx.gpu and ctx.slot.state != 'up':
+                            cold_colab.append((hname, h, sid, ctx.stage_plan))
+                            continue
+                        if not ctx.colab and ctx.gpu and ctx.slot.state == 'up':
+                            has_up_local = True
                         res = score_fn(self, t, ctx)
                         if isinstance(res, tuple):
                             score, tie = res
@@ -776,6 +783,25 @@ class _Round:
                             score, tie = float(res), (u[2], 0.0, u[0] - ctx.slot.vram, sid)
                         if best is None or score < best[0] or (score == best[0] and tie < best[1]):
                             best = (score, tie, sid, ctx.stage_plan[1])
+        if cold_colab:
+            ctx.has_up_local = has_up_local
+            for hname, h, sid, sp in cold_colab:
+                sl = slots[sid]
+                if has_up_local and (ctx.burn or sl.state == 'booting'):
+                    continue
+                ctx.set_host(self, hname, h)
+                ctx.stage_plan = sp
+                ctx.sid = sid
+                ctx.slot = sl
+                ctx.usage = su[sid]
+                res = score_fn(self, t, ctx)
+                if isinstance(res, tuple):
+                    score, tie = res
+                else:
+                    u = ctx.usage
+                    score, tie = float(res), (u[2], 0.0, u[0] - sl.vram, sid)
+                if best is None or score < best[0] or (score == best[0] and tie < best[1]):
+                    best = (score, tie, sid, sp[1])
         return None if best is None else (best[0], best[2], best[3])
 
     def heavy(self, t):

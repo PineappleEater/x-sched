@@ -444,12 +444,20 @@ class SolverTests(unittest.TestCase):
         t = task('t', vram=20, requires_cap=cc, est_s=600)
         # Local card idle: normally stay local
         self.assertEqual(kinds(solver.solve(snap([gpu('a', 0), cl], hs, [t], []), NOW))[0][0], 'run')
-        # Burn mode: Colab-ready jobs prefer Colab
+        # Burn mode:
+        # 1) When local card is idle (state=='up') and Colab is only acquirable/booting, idle local preempts immediately.
         s = snap([gpu('a', 0), cl], hs, [t], [], params={'colab_burn': True})
-        self.assertEqual(kinds(solver.solve(s, NOW)), [('acquire', 'colab/0', 'colab/0')])
+        self.assertEqual(kinds(solver.solve(s, NOW)), [('run', 't', 'a/0')])
+        # 2) When Colab is already up, burn mode routes Colab-ready jobs to Colab first.
+        cl_up = gpu('colab', 0, 22, 'l4', state='up', acquire_cost=1.0, boot_s=0)
+        s_up = snap([gpu('a', 0), cl_up], hs, [t], [], params={'colab_burn': True})
+        self.assertEqual(kinds(solver.solve(s_up, NOW)), [('run', 't', 'colab/0')])
+        # 3) When local cards are busy, burn mode immediately acquires Colab (skipping ETA gain gate).
+        s_busy = snap([gpu('a', 0), cl], hs, [t], [run('b', 'busy', 'a/0', vram=22, sm=1.0, est_s=600)], params={'colab_burn': True})
+        self.assertEqual(kinds(solver.solve(s_busy, NOW)), [('acquire', 'colab/0', 'colab/0')])
         # Jobs without colab cap unaffected
         u = task('u', vram=20, est_s=600)
-        self.assertEqual(kinds(solver.solve(snap([gpu('a', 0), cl], hs, [u], [], params={'colab_burn': True}), NOW))[0][0], 'run')
+        self.assertEqual(kinds(solver.solve(snap([gpu('a', 0), cl_up], hs, [u], [], params={'colab_burn': True}), NOW))[0][0], 'run')
 
     def test_reclaim_and_paused_host(self):
         hs = [host('q', 'pool:qian')]
