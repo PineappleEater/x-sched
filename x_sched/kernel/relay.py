@@ -1875,8 +1875,9 @@ class Relay:
         dec_stream = 'zstd -d -q -c' if path.endswith('.zst') else ('gzip -dc' if path.endswith(('.tar.gz', '.tgz')) else '')
         on = self.drive['dst'].get(dst) if self._remote_drive_healthy(dst) else None
         if not on and dst in self.local_pools:
+            import shutil as _shutil
             rbin, rconf = self.drive.get('rclone') or '', self.drive.get('conf') or ''
-            if rbin and rconf and os.path.isfile(rconf) and (os.path.isfile(rbin) or shutil.which(rbin)):
+            if rbin and rconf and os.path.isfile(rconf) and (os.path.isfile(rbin) or _shutil.which(rbin)):
                 loc_env = {}
                 if self.drive.get('proxy') and self._proxy_usable(self.drive['proxy']):
                     loc_env = {'HTTPS_PROXY': self.drive['proxy'], 'HTTP_PROXY': self.drive['proxy']}
