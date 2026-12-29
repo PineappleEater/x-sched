@@ -751,7 +751,7 @@ def receipt_effective_busy(path, root, *, for_concurrency_inference=False):
 
 _SLOT_DENOM_RE = re.compile(r'/\s*(\d+(?:\.\d+)?)\s*(GiB|GB|G)?\b', re.I)
 _VRAM_KV_DENOM_RE = re.compile(r'vram\s*=\s*\d+(?:\.\d+)?\s*/\s*(\d+(?:\.\d+)?)\s*(GiB|GB|G)?\b', re.I)
-_ZERO_SYNC_RE = re.compile(r'\bZERO_SYNC_GUARD_OK\b')
+_ZERO_SYNC_RE = re.compile(r'(?:(?:sync_guard|zero_sync_guard)\s*[:=]\s*)?ZERO_SYNC_GUARD_OK')
 
 
 def receipt_slot_gib(path, root, *, explicit_only=False):
@@ -789,7 +789,7 @@ def receipt_has_zero_sync_guard(path, root):
     p = path if os.path.isabs(path) else (os.path.join(root, path) if root else path)
     try:
         with open(p, encoding='utf-8', errors='replace') as f:
-            return bool(_ZERO_SYNC_RE.search(f.read()))
+            return any(_ZERO_SYNC_RE.fullmatch(line.strip()) for line in f)
     except OSError:
         return False
 
@@ -1475,13 +1475,18 @@ def _loop_target_names(target):
 
 
 def _body_has_optimizer_step(stmts):
-    for st in stmts:
-        for n in ast.walk(st):
-            if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == 'step':
-                base = _ast_dotted_name(n.func.value).lower()
-                if any(tok in base for tok in ('opt', 'scaler', 'adam', 'sgd', 'lion', 'sched')) or base in ('opt', 'optimizer', 'scaler'):
-                    if 'lr_sched' not in base and 'scheduler' not in base:
-                        return True
+    # A surrounding epoch loop does not own the optimizer step inside its batch loop.
+    pending = list(stmts)
+    while pending:
+        n = pending.pop()
+        if isinstance(n, (ast.For, ast.AsyncFor, ast.While, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == 'step':
+            base = _ast_dotted_name(n.func.value).lower()
+            if any(tok in base for tok in ('opt', 'scaler', 'adam', 'sgd', 'lion', 'sched')):
+                if 'lr_sched' not in base and 'scheduler' not in base:
+                    return True
+        pending.extend(ast.iter_child_nodes(n))
     return False
 
 
@@ -1506,8 +1511,9 @@ def _count_direct_backwards(stmts):
             total += _count_direct_backwards(st.body)
             continue
         if isinstance(st, ast.Try):
-            b_cnt = _count_direct_backwards(st.body) + _count_direct_backwards(st.orelse) + _count_direct_backwards(st.finalbody)
-            total += b_cnt
+            normal = _count_direct_backwards(st.body) + _count_direct_backwards(st.orelse)
+            recovery = max((_count_direct_backwards(h.body) for h in st.handlers), default=0)
+            total += max(normal, recovery) + _count_direct_backwards(st.finalbody)
             continue
         for n in ast.walk(st):
             if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == 'backward':
@@ -1516,13 +1522,38 @@ def _count_direct_backwards(stmts):
 
 
 def _is_periodic_guard(test_node):
-    """Return True if an `if` guard looks like periodic logging/eval (e.g. `step % N == 0` or `is_log_step`)."""
+    """Recognize a periodic equality or an explicit logging-step flag, not arbitrary modulo."""
     for n in ast.walk(test_node):
-        if isinstance(n, ast.Mod):
-            return True
-        if isinstance(n, ast.Name) and re.search(r'(?:log|eval|save|ckpt|checkpoint|debug|report|summary|print)', n.id, re.I):
+        if (isinstance(n, ast.Compare) and len(n.ops) == 1 and isinstance(n.ops[0], ast.Eq)
+                and len(n.comparators) == 1):
+            left, right = n.left, n.comparators[0]
+            if isinstance(left, ast.Constant) and left.value == 0:
+                left, right = right, left
+            if (isinstance(left, ast.BinOp) and isinstance(left.op, ast.Mod)
+                    and isinstance(right, ast.Constant) and right.value == 0):
+                period = left.right
+                if (isinstance(period, ast.Constant) and isinstance(period.value, (int, float))
+                        and period.value > 1):
+                    return True
+                if isinstance(period, ast.Name) and re.search(r'log|interval|every|print', period.id, re.I):
+                    return True
+        if isinstance(n, ast.Name) and re.fullmatch(r'(?:is_log_step|should_log|log_step)', n.id, re.I):
             return True
     return False
+
+
+def _sync_calls(node):
+    return [(n.lineno, n.func.attr) for n in ast.walk(node)
+            if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+            and n.func.attr in ('item', 'tolist') and not n.args and not n.keywords]
+
+
+def _logging_branch(stmts):
+    if _body_has_backward(stmts) or _body_has_optimizer_step(stmts):
+        return False
+    return any(isinstance(n, ast.Call) and _ast_dotted_name(n.func).split('.')[-1] in
+               ('print', 'log', 'info', 'debug', 'warning', 'report', 'add_scalar', 'add_scalars')
+               for st in stmts for n in ast.walk(st))
 
 
 def _find_inner_step_syncs(stmts, *, in_inner_loop=False):
@@ -1532,26 +1563,29 @@ def _find_inner_step_syncs(stmts, *, in_inner_loop=False):
         if isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             continue
         if isinstance(st, (ast.For, ast.AsyncFor, ast.While)):
+            hits.extend(_sync_calls(st.test if isinstance(st, ast.While) else st.iter))
             hits.extend(_find_inner_step_syncs(st.body, in_inner_loop=True))
             hits.extend(_find_inner_step_syncs(st.orelse, in_inner_loop=in_inner_loop))
             continue
         if isinstance(st, ast.If):
-            if not in_inner_loop and _is_periodic_guard(st.test):
-                continue
-            hits.extend(_find_inner_step_syncs(st.body, in_inner_loop=in_inner_loop))
+            hits.extend(_sync_calls(st.test))
+            if not (not in_inner_loop and _is_periodic_guard(st.test) and _logging_branch(st.body)):
+                hits.extend(_find_inner_step_syncs(st.body, in_inner_loop=in_inner_loop))
             hits.extend(_find_inner_step_syncs(st.orelse, in_inner_loop=in_inner_loop))
             continue
         if isinstance(st, (ast.With, ast.AsyncWith)):
+            for item in st.items:
+                hits.extend(_sync_calls(item.context_expr))
             hits.extend(_find_inner_step_syncs(st.body, in_inner_loop=in_inner_loop))
             continue
         if isinstance(st, ast.Try):
             hits.extend(_find_inner_step_syncs(st.body, in_inner_loop=in_inner_loop))
+            for handler in st.handlers:
+                hits.extend(_find_inner_step_syncs(handler.body, in_inner_loop=in_inner_loop))
             hits.extend(_find_inner_step_syncs(st.orelse, in_inner_loop=in_inner_loop))
             hits.extend(_find_inner_step_syncs(st.finalbody, in_inner_loop=in_inner_loop))
             continue
-        for n in ast.walk(st):
-            if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr in ('item', 'tolist') and not n.args and not n.keywords:
-                hits.append((n.lineno, n.func.attr))
+        hits.extend(_sync_calls(st))
     return hits
 
 
@@ -1574,7 +1608,7 @@ def _zero_valley_ast_problems(code_text, *, allow_sync_calls=False):
             seen_rules.add(rule_id)
             found.append((rule_id, lineno, advice))
 
-    def walk_node(node, *, loop_depth=0, in_forward=False, class_methods=frozenset(), loop_vars=frozenset()):
+    def walk_node(node, *, loop_depth=0, in_forward=False, class_methods=frozenset(), loop_vars=frozenset(), in_step=False):
         if isinstance(node, ast.ClassDef):
             cm = frozenset(n.name for n in node.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)))
             for child in node.body:
@@ -1610,6 +1644,7 @@ def _zero_valley_ast_problems(code_text, *, allow_sync_calls=False):
             lvars = loop_vars | (_loop_target_names(node.target) if isinstance(node, (ast.For, ast.AsyncFor)) else set())
             has_opt = _body_has_optimizer_step(node.body)
             has_bwd = _body_has_backward(node.body)
+            owns_step = has_opt or _count_direct_backwards(node.body) > 0
             if has_opt and has_bwd:
                 direct_bwds = _count_direct_backwards(node.body)
                 if direct_bwds >= 2:
@@ -1618,7 +1653,7 @@ def _zero_valley_ast_problems(code_text, *, allow_sync_calls=False):
                         f'training step executes {direct_bwds} standalone .backward() passes outside a micro-batch loop; '
                         'fuse auxiliary/KL losses into a single forward+backward pass or unify inside the micro-batch accumulation loop',
                     )
-            if not allow_sync_calls and (has_bwd or has_opt):
+            if not allow_sync_calls and owns_step and not in_step:
                 syncs = _find_inner_step_syncs(node.body, in_inner_loop=False)
                 if syncs:
                     ln, attr = syncs[0]
@@ -1646,12 +1681,15 @@ def _zero_valley_ast_problems(code_text, *, allow_sync_calls=False):
                                 'batch inputs through a vectorized forward_batch() call instead',
                             )
             for st in node.body:
-                walk_node(st, loop_depth=new_depth, in_forward=in_forward, class_methods=class_methods, loop_vars=lvars)
+                walk_node(st, loop_depth=new_depth, in_forward=in_forward, class_methods=class_methods, loop_vars=lvars,
+                          in_step=in_step or owns_step)
             for st in node.orelse:
-                walk_node(st, loop_depth=loop_depth, in_forward=in_forward, class_methods=class_methods, loop_vars=loop_vars)
+                walk_node(st, loop_depth=loop_depth, in_forward=in_forward, class_methods=class_methods, loop_vars=loop_vars,
+                          in_step=in_step)
             return
         for child in ast.iter_child_nodes(node):
-            walk_node(child, loop_depth=loop_depth, in_forward=in_forward, class_methods=class_methods, loop_vars=loop_vars)
+            walk_node(child, loop_depth=loop_depth, in_forward=in_forward, class_methods=class_methods, loop_vars=loop_vars,
+                      in_step=in_step)
 
     walk_node(tree)
     return found
