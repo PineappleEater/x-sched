@@ -1609,10 +1609,54 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
     def colab_script(self, t):
         return self.colab.colab_script(t)
 
-    def env_lock_sha(self, tag):
-        """Return sha256 of envs/<tag>/lock.txt (dispatched as env_sha so agents invalidate stale local env mirrors), or ''."""
+    def _per_host_env_lock_sha(self, tag, host='', expected_path=''):
+        """Resolve verified per-host lock_sha256 from envs/<tag>/hosts.json or import_machines per_host."""
+        if not host or not tag or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*', str(tag)):
+            return ''
+        envs_root = (getattr(self, 'cfg', None) or {}).get('envs_dir') or os.path.join(
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'envs'
+        )
+        hosts_p = os.path.join(envs_root, tag, 'hosts.json')
+        try:
+            with open(hosts_p, encoding='utf-8') as f:
+                hdoc = json.load(f)
+            row = hdoc.get(host) if isinstance(hdoc, dict) else None
+            if isinstance(row, dict) and row.get('status') == 'ok':
+                sha = str(row.get('lock_sha256') or '').strip().lower()
+                if re.fullmatch(r'[0-9a-f]{64}', sha):
+                    return sha
+        except (OSError, ValueError):
+            pass
+        imp = (getattr(self, 'cfg', None) or {}).get('import_machines')
+        if imp and os.path.isfile(imp):
+            try:
+                with open(imp, encoding='utf-8') as f:
+                    mdoc = json.load(f)
+                if isinstance(mdoc, dict):
+                    for sec in ('_label_paths', 'envs', 'data_tags'):
+                        ent = (mdoc.get(sec) or {}).get(tag) if isinstance(mdoc.get(sec), dict) else None
+                        per = ent.get('per_host') if isinstance(ent, dict) else None
+                        row = per.get(host) if isinstance(per, dict) else None
+                        if not isinstance(row, dict):
+                            continue
+                        rpath = str(row.get('path') or '').strip()
+                        if expected_path and rpath and os.path.normpath(rpath) != os.path.normpath(str(expected_path)):
+                            continue
+                        sha = str(row.get('lock_sha256') or '').strip().lower()
+                        if re.fullmatch(r'[0-9a-f]{64}', sha):
+                            return sha
+            except (OSError, ValueError):
+                pass
+        return ''
+
+    def env_lock_sha(self, tag, *, host='', expected_path=''):
+        """Return per-host verified lock_sha256 when registered, else sha256 of envs/<tag>/lock.txt, or ''."""
         if not tag:
             return ''
+        if host:
+            per_host_sha = self._per_host_env_lock_sha(tag, host=host, expected_path=expected_path)
+            if per_host_sha:
+                return per_host_sha
         envs_root = (getattr(self, 'cfg', None) or {}).get('envs_dir') or os.path.join(
             os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'envs'
         )
@@ -2944,7 +2988,7 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
                 wait_stage=[] if self.relay.enabled else list(d.deps),
                 stage_paths=self.task_stage_paths(t, s.host, s.pool),
                 path_aliases=dict((t.hdr or {}).get('path_aliases') or {}),
-                env=env_t, env_sha=self.env_lock_sha(env_t), env_path=self.env_path(t, s),
+                env=env_t, env_sha=self.env_lock_sha(env_t, host=s.host, expected_path=self.env_path(t, s)), env_path=self.env_path(t, s),
                 drive_inputs=[],
             )
             if elastic_yield.eligible(t) and s.pool != COLAB_POOL and len(gpu_indices) == 1:
