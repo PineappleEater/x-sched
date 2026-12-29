@@ -1928,6 +1928,22 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
         self.gp_stamp(a)
         self.db.put_attempt(a)
         self.log('exit', attempt=a.id, host=a.host, rc=rc, state=a.state, reason=a.reason)
+        if t and not a.array:
+            other_live = [x.id for x in self.attempts.values() if x.task == t.id and x.id != a.id and x.state in ALIVE]
+            if other_live:
+                self.log('STALE_ATTEMPT_EXIT_IGNORED', task=t.id, attempt=a.id, other_live=other_live)
+                if t.state == 'pending':
+                    t.state = 'running'
+                    self.db.put_task(t)
+                return
+            try:
+                cur_seq = int(str(a.id).rsplit('~', 1)[1]) if '~' in str(a.id) else 0
+            except ValueError:
+                cur_seq = 0
+            min_seq = int((t.hdr or {}).get('_min_attempt_seq') or 0)
+            if cur_seq and min_seq and cur_seq < min_seq:
+                self.log('STALE_ATTEMPT_EPOCH_IGNORED', task=t.id, attempt=a.id, cur_seq=cur_seq, min_seq=min_seq)
+                return
         if rejected:
             if t.state == 'running':
                 self.finish_task(t, 'failed', now, reason='elastic_checkpoint_unconfirmed')
@@ -2160,6 +2176,14 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
             if s.virtual and s.host not in hosts:
                 hosts[s.host] = HostV(s.host, s.pool, float(self.cfg.get('virtual_cpu', 8)), 0.0, False, frozenset())
         running = [a for a in self.attempts.values() if a.state in ALIVE]
+        # Self-heal non-array tasks that have a live worker attempt so solver never double-dispatches
+        live_single_tasks = {a.task for a in running if not a.array}
+        for _tid in live_single_tasks:
+            _tk = self.tasks.get(_tid)
+            if _tk is not None and _tk.state == 'pending':
+                _tk.state = 'running'
+                self.db.put_task(_tk)
+                self.log('TASK_STATE_HEALED_RUNNING', task=_tid)
         self.eff_state = {}                # Effective slot state seen by solver (reflects policy gpu_access); exported in publish()
         busy = collections.Counter(sid for a in running for sid in (a.slots or [a.slot]))
         # Do not immediately refill the yielded GPU while its external user is still there.
@@ -2750,6 +2774,7 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
         if p['no_privacy_rules']:
             p['hard_exclude_artifacts'] = frozenset(aid for aid, a in self.artifacts.items() if self.is_hard_excluded_artifact(aid, a))
             p['hard_exclude_tasks'] = frozenset(tid for tid, t in self.tasks.items() if t.state not in TERMINAL and self.is_hard_excluded_task(t))
+        p['colab_open_a100'] = bool(cp.get('open_a100', False)) or bool(p.get('colab_open_a100', False))
         p['colab_speed'] = dict(solver.DEFAULTS['colab_speed'], **(cp.get('speed') or {}))
         active_policy = self.effective_policy(now) if active_policy is None else active_policy
         aliases = self.cfg.get('host_aliases') or POLICY_HOST

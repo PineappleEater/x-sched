@@ -1140,7 +1140,12 @@ def make_server(argv=None):
             key = f.read().strip() or None
         if a.db != ':memory:':
             os.makedirs(os.path.dirname(os.path.abspath(a.db)), exist_ok=True)
-        dash = {**_default_dash(), **rj(a.dash_config, {})} if a.dash_config else _default_dash()
+        dash_cfg_path = a.dash_config
+        if not dash_cfg_path:
+            default_user_cfg = os.path.expanduser('~/.xkernel/dashboard.config.json')
+            if os.path.isfile(default_user_cfg):
+                dash_cfg_path = default_user_cfg
+        dash = {**_default_dash(), **rj(dash_cfg_path, {})} if dash_cfg_path else _default_dash()
         dash.setdefault('i18n', i18n)
         tmpl = rj(a.policy_template, {'policy': {}}) if a.policy_template else {'policy': {}}
         pal_path = None if a.db == ':memory:' else os.path.join(os.path.dirname(os.path.abspath(a.db)), 'line-colors.json')

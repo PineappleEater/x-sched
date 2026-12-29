@@ -154,10 +154,36 @@ class TestAgentDetachedAttributionAndSignalGuards(unittest.TestCase):
             _write_fake_proc(proc, own_pg, ppid=1, pgrp=own_pg, sid=own_pg, start_ticks=1000)
             job_self = dict(attempt="c~1", name="c", pid=own_pg, pid_start_ticks=1000, desc_pids={})
             ag.jobs["c~1"] = job_self
-            with mock.patch("os.killpg", side_effect=lambda p, s: sent_pg.append((p, s))), \
+            with mock.patch.object(A, "_proc_uid", return_value=my_uid), \
+                    mock.patch("os.killpg", side_effect=lambda p, s: sent_pg.append((p, s))), \
                     mock.patch("os.kill"):
                 ag._signal_job(job_self, signal.SIGTERM, proc=str(proc))
             self.assertEqual(sent_pg, [])
+
+
+class TestHubStaleAttemptAndOpenA100(unittest.TestCase):
+    def test_stale_attempt_exit_does_not_revert_running_replacement(self):
+        from x_sched.kernel import hub as hub_mod
+        from x_sched.kernel.schema import Attempt, Task
+        with tempfile.TemporaryDirectory() as td:
+            h = hub_mod.Hub({'db': os.path.join(td, 'h.db'), 'keys': {}, 'relay': {'enabled': False}})
+            self.addCleanup(h.db.con.close)
+            now = 1_800_000_000.0
+            t = Task(id='job-1', line='vision', priority=5, script='echo hi', req=Req(16, 0.5, 4, 16), submit_ts=now, state='running')
+            h.tasks['job-1'] = t
+            h.db.put_task(t)
+            a1 = Attempt(id='job-1~1', task='job-1', host='h1', slot='h1/0', state='running', dispatched_ts=now - 20)
+            a2 = Attempt(id='job-1~2', task='job-1', host='h2', slot='h2/0', state='running', dispatched_ts=now - 5)
+            h.attempts[a1.id] = a1
+            h.attempts[a2.id] = a2
+            h.db.put_attempt(a1)
+            h.db.put_attempt(a2)
+            # Delayed exit of old attempt ~1 must NOT revert task state while ~2 is alive
+            h.end_attempt(a1, 1, now, 'delayed old exit')
+            self.assertEqual(h.tasks['job-1'].state, 'running')
+            # solver_params respects colab.open_a100 policy toggle
+            h.policy = {'colab': {'open_a100': True}}
+            self.assertTrue(h.solver_params(now)['colab_open_a100'])
 
 
 if __name__ == "__main__":

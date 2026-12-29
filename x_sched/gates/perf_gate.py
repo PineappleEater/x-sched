@@ -857,7 +857,12 @@ def all_gpu_problems(specs, hs, ds, root, tasks=None, now=None, ws=None, batch_g
                              f'so re-measure after fixing and update the receipt (gpu_busy >= {BUSY_MIN})')
                 continue
             b = receipt_busy(rec, root)
-            if b is None or b < BUSY_MIN:
+            kind_s = str(h.get('kind') or '').strip().lower()
+            exempt_s = str(h.get('perf_exempt') or '').strip()
+            serial_s = receipt_field(rec, root, 'serial_reason') if rec else ''
+            scale_ready = str(receipt_field(rec, root, 'scale_out_ready') or '').strip().lower() == 'true' if rec else False
+            eval_ok = (kind_s == 'eval' and b is not None and b >= 0.15 and bool(exempt_s) and bool(serial_s) and scale_ready)
+            if (b is None or b < BUSY_MIN) and not eval_ok:
                 probs.append(f'{name}: {why}; receipt {rec} has gpu_busy={b} < {BUSY_MIN}: parallelize decoding/preprocessing, '
                              f'move transforms to GPU/cache, tune DataLoader num_workers~=$XP_CPU or request concurrency until gpu_busy >= {BUSY_MIN}')
                 continue
