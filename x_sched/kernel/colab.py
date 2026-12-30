@@ -704,6 +704,18 @@ while p.poll() is None:
  Path('/content/.keepalive').touch();time.sleep(10)
 rc=p.returncode;res=None;t_end=time.time()
 try:
+ import signal as _sig
+ os.killpg(p.pid,_sig.SIGTERM)
+ _kt=time.monotonic()+5.0
+ while time.monotonic()<_kt:
+  try:os.killpg(p.pid,0)
+  except ProcessLookupError:break
+  time.sleep(0.2)
+ try:os.killpg(p.pid,_sig.SIGKILL)
+ except ProcessLookupError:pass
+except Exception:pass
+try:
+ _arc='result.tar.gz'
  if m['outputs']:            # Declared # outputs=: support glob patterns without discarding partial outputs
   matched=[];miss=[]
   for o in m['outputs']:
@@ -717,20 +729,20 @@ try:
     else:miss.append(o)
   if matched:
    seen=set();roots=[]
-   with tarfile.open(d/'result.tar','w') as t:
+   with tarfile.open(d/_arc,'w:gz',compresslevel=1) as t:
     for arc,q in matched:
      if arc not in seen:seen.add(arc);t.add(q,arcname=arc);roots.append(arc)
   elif rc==0:
    files,roots=xk_collect(w,t0,{f['path'] for f in m['files']},m['result_max'],pre_dirs)
-   with tarfile.open(d/'result.tar','w') as t:
+   with tarfile.open(d/_arc,'w:gz',compresslevel=1) as t:
     for r in files:t.add(w/r,arcname=r,recursive=False)
   else:
    raise FileNotFoundError('missing outputs: '+','.join(miss[:5]))
  else:                       # Undeclared outputs: auto-collect files created or modified after t0
   files,roots=xk_collect(w,t0,{f['path'] for f in m['files']},m['result_max'],pre_dirs)
-  with tarfile.open(d/'result.tar','w') as t:
+  with tarfile.open(d/_arc,'w:gz',compresslevel=1) as t:
    for r in files:t.add(w/r,arcname=r,recursive=False)
- b=(d/'result.tar').read_bytes();res=dict(sha256=hashlib.sha256(b).hexdigest(),bytes=len(b),collected=roots[:500])
+ b=(d/_arc).read_bytes();res=dict(sha256=hashlib.sha256(b).hexdigest(),bytes=len(b),archive=_arc,collected=roots[:500])
  if len(b)>m['result_max']:raise ValueError('result too large')
 except Exception as e:
  res=dict(error=type(e).__name__+': '+str(e)[:300])
@@ -1015,6 +1027,12 @@ def extract_first_error_summary(log_text: str) -> tuple[str, str]:
     return root, last_any
 
 
+def result_download_timeout(size_bytes: int | float = 0) -> int:
+    """Compute generous download timeout (>=600s) for Colab result archives."""
+    mib = max(0.0, float(size_bytes or 0.0)) / (2 ** 20)
+    return max(600, min(1800, int(180 + mib * 4.0)))
+
+
 COMMON_HELPERS = tuple(_COLAB_CFG.get('helpers') or ())   # cluster.json colab.helpers: shared helper scripts shipped with every bundle
 
 
@@ -1237,11 +1255,20 @@ def run(script, be=None, poll_s=15):
                 return RC_ENV
             if res.get('sha256'):
                 tr = now()
-                ok = be.download(name, d + '/result.tar', tmp / 'result.tar')
-                if not ok or sha256(tmp / 'result.tar') != res['sha256']:
+                arc_name = str(res.get('archive') or 'result.tar')
+                if arc_name not in ('result.tar', 'result.tar.gz'):
+                    print(f'[colab] rejected unexpected archive name: {arc_name}'); return rc or 1
+                dl_timeout = result_download_timeout(res.get('bytes') or 0)
+                try:
+                    ok = be.download(name, d + '/' + arc_name, tmp / arc_name, timeout=dl_timeout)
+                except TypeError:
+                    ok = be.download(name, d + '/' + arc_name, tmp / arc_name)
+                except Exception as exc:
+                    print(f'[colab] artifact download exception ({type(exc).__name__}: {exc})'); return rc or 1
+                if not ok or sha256(tmp / arc_name) != res['sha256']:
                     print('[colab] failed to fetch outputs or sha256 mismatch'); return rc or 1
                 inputs = {f['path'] for f in man['files']}
-                with tarfile.open(tmp / 'result.tar') as t:
+                with tarfile.open(tmp / arc_name, 'r:*') as t:
                     if outputs:
                         members = [m for m in t.getmembers() if safe_rel(m.name) and (m.isfile() or m.isdir())
                                    and any(m.name == o or m.name.startswith(o.rstrip('/') + '/')
