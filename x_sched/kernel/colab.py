@@ -980,6 +980,41 @@ def env_spec(tag):
     return spec, files
 
 
+_PY_EXC_RE = re.compile(
+    r'(?:^|[\s\]\)])((?:[A-Za-z_][A-Za-z0-9_.]*\.)?'
+    r'(?:ModuleNotFoundError|ImportError|KeyError|ValueError|TypeError|AttributeError|'
+    r'RuntimeError|AssertionError|FileNotFoundError|NameError|SyntaxError|IndexError|OSError)'
+    r':\s*.+?)\s*$'
+)
+
+
+def extract_first_error_summary(log_text: str) -> tuple[str, str]:
+    """Extract (first_root_error, last_error) from remote job log lines.
+
+    Prioritizes the earliest ModuleNotFoundError/ImportError when present so
+    downstream secondary errors (e.g., KeyError after plugin import failure)
+    and trailing `[colab] timing` JSON never obscure the root cause.
+    """
+    first_any = ''
+    first_import = ''
+    last_any = ''
+    for raw in (log_text or '').splitlines():
+        line = raw.strip()
+        if not line or line.startswith(('[colab] timing ', '[colab] 计时 ')):
+            continue
+        m = _PY_EXC_RE.search(line)
+        if not m:
+            continue
+        exc = re.sub(r'\s+', ' ', m.group(1)).strip()
+        if not first_any:
+            first_any = exc
+        if not first_import and exc.startswith(('ModuleNotFoundError:', 'ImportError:')):
+            first_import = exc
+        last_any = exc
+    root = first_import or first_any
+    return root, last_any
+
+
 COMMON_HELPERS = tuple(_COLAB_CFG.get('helpers') or ())   # cluster.json colab.helpers: shared helper scripts shipped with every bundle
 
 
@@ -1172,9 +1207,11 @@ def run(script, be=None, poll_s=15):
             if man['drive'] and be.download(name, d + '/staged.json', tmp / 'staged.json', optional=True):
                 sj = read_json(tmp / 'staged.json', {}) or {}
                 print(f'[colab] VM staged {sj.get("files")} Drive file(s) ({(sj.get("bytes") or 0) / 2**30:.2f} GiB) in {sj.get("seconds")}s, sha256 verified')
+            remote_log_text = ''
             if be.download(name, d + '/job.log', tmp / 'job.log', optional=True):
+                remote_log_text = (tmp / 'job.log').read_text(errors='replace')
                 print('[colab] --- remote job log tail ---')
-                print(''.join((tmp / 'job.log').read_text(errors='replace').splitlines(True)[-200:]))
+                print(''.join(remote_log_text.splitlines(True)[-200:]))
             res, rc = st.get('result') or {}, st.get('rc', 1)
             tim = dict(task=task, attempt=attempt, session=name, gpu=SLOTS.get(idx, ('?',))[0], bundle_s=round(t_bundle, 1),
                        upload_s=round(t_upload, 1), bundle_mib=round(tar.stat().st_size / 2**20, 1))
@@ -1223,9 +1260,17 @@ def run(script, be=None, poll_s=15):
                 print('[colab] outputs not retrieved:', res.get('error'))
                 rc = rc or 1
             tim['rc'] = rc
+            first_err, last_err = extract_first_error_summary(remote_log_text) if rc != 0 else ('', '')
+            if first_err:
+                tim['first_error'] = first_err[:260]
+                if last_err and last_err != first_err:
+                    tim['last_error'] = last_err[:260]
             print('[colab] timing ' + json.dumps(tim, ensure_ascii=False))
             with open(STATE / 'timings.jsonl', 'a') as f:
                 f.write(json.dumps(dict(tim, ts=now()), ensure_ascii=False) + '\n')
+            if rc != 0 and first_err:
+                summary = first_err if (not last_err or last_err == first_err) else f'{first_err} | secondary: {last_err}'
+                print(f'[colab] failure summary rc={rc}: {summary[:260]}')
             return rc
         finally:
             with locked():
