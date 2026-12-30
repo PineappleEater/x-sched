@@ -176,6 +176,36 @@ class GcpProviderTest(unittest.TestCase):
         self.assertAlmostEqual(c30.compute_usd, 2.9575, places=3)
         self.assertAlmostEqual(c30.total_usd, 4.0403, places=2)
 
+    def test_equal_standing_dual_accounts_balance_by_monthly_utilization(self):
+        """Two equal-standing accounts with same expiry & GPU cost alternate by lower monthly spend ratio."""
+        a1 = _account(enabled=True, dry_run=False, verified=True, global_quota=1)
+        a1.account_id = 'gcp-u1'
+        a1.project_id = 'proj-1'
+        a1.shared_other_workload_reserve_usd = 0.0
+        a1.hard_stop_usd = 90.0
+
+        a2 = _account(enabled=True, dry_run=False, verified=True, global_quota=1)
+        a2.account_id = 'gcp-u2'
+        a2.project_id = 'proj-2'
+        a2.shared_other_workload_reserve_usd = 0.0
+        a2.hard_stop_usd = 90.0
+
+        ledger = GcpBudgetLedger()
+        # Give gcp-u1 $15 settled spend while gcp-u2 has $0 -> equal-standing must pick gcp-u2 next
+        ledger.settled_month_usd[('gcp-u1', '2026-12')] = 15.0
+        quotas = {
+            'gcp-u1': {'us-central1': GcpRegionQuota('us-central1', gpu_limits={'nvidia-a100-80gb': 1})},
+            'gcp-u2': {'us-central1': GcpRegionQuota('us-central1', gpu_limits={'nvidia-a100-80gb': 1})},
+        }
+        caps = {
+            'gcp-u1': [GcpZoneCapacity('us-central1', 'us-central1-a', frozenset({'nvidia-a100-80gb'}), 0.9)],
+            'gcp-u2': [GcpZoneCapacity('us-central1', 'us-central1-a', frozenset({'nvidia-a100-80gb'}), 0.9)],
+        }
+        task = GcpTaskSpec(task_id='balanced-run', vram_gib=54.0, est_s=1800, max_runtime_s=1800)
+        best, _, _ = select_gcp_candidate(task, [a1, a2], _catalog(), quotas, caps, ledger, now=NOW)
+        self.assertIsNotNone(best)
+        self.assertEqual(best.account.account_id, 'gcp-u2')
+
 
 if __name__ == '__main__':
     unittest.main()

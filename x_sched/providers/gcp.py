@@ -774,10 +774,16 @@ def select_candidate(
                         round(-off.usable_vram_gib, 2),
                     )
 
+                eff_cap_m = max(1e-6, acc.effective_monthly_cap_usd(
+                    today, assume_credit_refresh=bool(pol.get('assume_credit_refresh', False)),
+                ))
+                util_ratio = round(ledger.monthly_committed_usd(acc.account_id, _month_key(now)) / eff_cap_m, 3)
+
                 score_tuple = primary_key + (
                     round(res_cost.total_usd, 4),
                     round(-zc.capacity_score, 3),
                     acc.nearest_verified_expiry(today),
+                    util_ratio,          # equal-standing balance across accounts with lower monthly spend first
                     pref_rank,
                     acc.account_id,
                     zc.zone,
