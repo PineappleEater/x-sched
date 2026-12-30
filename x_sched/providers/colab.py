@@ -587,6 +587,10 @@ class ColabProvider(Provider):
             for _aid, kind, rr, _pid in self._work_inputs(t):
                 if kind == 'work-static':
                     rels += [r for r in rr if r not in rels]
+        if (t.hdr or {}).get('code_sha') or getattr(t, 'code_sha', ''):
+            code_roots = [str(c).strip('/') for c in ((t.hdr or {}).get('code') or ()) if str(c).strip('/')]
+            if code_roots:
+                rels = [r for r in rels if not any(r == c or r.startswith(c + '/') for c in code_roots)]
         if self._no_privacy_rules():
             rels = [r for r in dict.fromkeys(rels) if not self._is_hard_excluded_text(r) and not _CA_CRED_ONLY.search(str(r))]
         else:
@@ -755,11 +759,14 @@ class ColabProvider(Provider):
                 return f'input {x} is not on hub-host and cannot be relayed (replicas: {",".join(sorted(reps)) or "none"})'
             ok_rels += list(art.rels or [])
         w = self.colab_work()
+        code_roots = [str(c).strip('/') for c in ((t.hdr or {}).get('code') or ()) if str(c).strip('/')] if ((t.hdr or {}).get('code_sha') or getattr(t, 'code_sha', '')) else []
         for rel in r[2]:
             if not no_priv:
                 d = colab_denied(rel, deny, red_patterns=red_pats)
                 if d:
                     return f'script reads $XP_WORK/{rel}, blocked by {d}'
+            if code_roots and any(rel == c or rel.startswith(c + '/') for c in code_roots):
+                continue
             if not (any(rel == o or rel.startswith(o.rstrip('/') + '/') for o in ok_rels) or os.path.exists(os.path.join(w, rel))):
                 return f'script reads $XP_WORK/{rel}, which is missing on hub-host and has no registered upstream/static replica'
         return self.colab_hard_block(t, cp, now)

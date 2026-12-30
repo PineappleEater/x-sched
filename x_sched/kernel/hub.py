@@ -1109,7 +1109,9 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
                 self._maybe_auto_drive_mirror(a, r['pool'], r['path'])
             self.dirty = True
             return to_doc(a)
-        aid, dst = body['artifact'], body['to_pool']
+        aid, dst = body.get('artifact'), body.get('to_pool')
+        if not aid or not dst:
+            raise ValueError("stage copy requires 'artifact' and 'to_pool'")
         if aid not in self.artifacts:
             raise ValueError(f"artifact '{aid}' is not registered (run: xctl stage register {aid} <path> --pool <pool>)")
         if self.relay.enabled:      # Transfer via hub-host relay when worker hosts cannot SSH directly

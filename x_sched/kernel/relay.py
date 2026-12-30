@@ -379,6 +379,13 @@ class Runner:
 
     def _spawn(self, argv, stdin, env=None):
         self._pace_ssh(argv)
+        if not argv or argv[0] != 'ssh':
+            run_env = dict(os.environ if env is None else env)
+            local_bin = os.path.expanduser('~/.local/bin')
+            cur_path = run_env.get('PATH', '')
+            if local_bin and local_bin not in cur_path.split(os.pathsep):
+                run_env['PATH'] = f'{local_bin}{os.pathsep}{cur_path}' if cur_path else local_bin
+            env = run_env
         return subprocess.Popen(argv, stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                 env=env, start_new_session=True)
 
@@ -1191,7 +1198,7 @@ class Relay:
     def codec_of(self, pool):
         if pool not in self.codec:
             alias = (self.pools.get(pool) or {}).get('ssh')
-            rc, out, _ = self.runner.run(self.runner.argv(alias, 'command -v zstd || true'), timeout=60)
+            rc, out, _ = self.runner.run(self.runner.argv(alias, 'PATH="$HOME/.local/bin:$PATH" command -v zstd || true'), timeout=60)
             self.codec[pool] = 'zstd' if rc == 0 and 'zstd' in (out or '') else 'gzip'
         return self.codec[pool]
 
@@ -1250,7 +1257,7 @@ class Relay:
             cz, enc, dec = 'none', '', ''
         else:
             cz = 'zstd' if self.codec_of(src) == 'zstd' and self.codec_of(dst) == 'zstd' else 'gzip'
-            enc, dec = ('zstd -1 -q -c -T2', 'zstd -d -q -c') if cz == 'zstd' else ('gzip -n -1 -c', 'gzip -d -c')
+            enc, dec = ('PATH="$HOME/.local/bin:$PATH" zstd -1 -q -c -T2', 'PATH="$HOME/.local/bin:$PATH" zstd -d -q -c') if cz == 'zstd' else ('gzip -n -1 -c', 'gzip -d -c')
             if job.get('delta'):
                 pys, pyd = self.py_np_of(src), self.py_np_of(dst)
                 if pys and pyd:
@@ -1871,8 +1878,8 @@ class Relay:
         da, remote = self.pools[dst]['ssh'], f"{self.drive['remote']}:{path}"
         target = base_dir if is_work else os.path.join(base_dir, name)
         packed = path.endswith(('.tar.zst', '.tar.gz', '.tgz', '.tar'))
-        dec = 'zstd -d -q -c |' if path.endswith('.zst') else ('gzip -dc |' if path.endswith(('.tar.gz', '.tgz')) else '')
-        dec_stream = 'zstd -d -q -c' if path.endswith('.zst') else ('gzip -dc' if path.endswith(('.tar.gz', '.tgz')) else '')
+        dec = 'PATH="$HOME/.local/bin:$PATH" zstd -d -q -c |' if path.endswith('.zst') else ('gzip -dc |' if path.endswith(('.tar.gz', '.tgz')) else '')
+        dec_stream = 'PATH="$HOME/.local/bin:$PATH" zstd -d -q -c' if path.endswith('.zst') else ('gzip -dc' if path.endswith(('.tar.gz', '.tgz')) else '')
         on = self.drive['dst'].get(dst) if self._remote_drive_healthy(dst) else None
         if not on and dst in self.local_pools:
             import shutil as _shutil
@@ -1967,7 +1974,7 @@ class Relay:
         scfg = self.drive_cfg(src)
         q = shlex.quote
         cz = 'zstd' if self.codec_of(src) == 'zstd' else 'gzip'
-        ext, enc = ('zst', 'zstd -1 -q -c -T2') if cz == 'zstd' else ('gz', 'gzip -n -1 -c')
+        ext, enc = ('zst', 'PATH="$HOME/.local/bin:$PATH" zstd -1 -q -c -T2') if cz == 'zstd' else ('gz', 'gzip -n -1 -c')
         arc_rel = f'{drive_dir}/outputs.tar.{ext}'
         rem_arc = f"{self.drive['remote']}:{arc_rel}"
         rem_mani = f"{self.drive['remote']}:{drive_dir}/MANIFEST.json"
