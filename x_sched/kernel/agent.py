@@ -3325,7 +3325,7 @@ class RunnerMixin:
             if not ln.lstrip().startswith(('[colab] timing ', '[colab] 计时 '))
         ] or last_50
         last_line = meaningful[-1].strip() if meaningful else ''
-        tail_excerpt = '\n'.join(meaningful[-12:])[-500:]
+        tail_excerpt = '\n'.join(meaningful[-12:])[-1200:]
         elapsed = round(max(0.0, time.time() - float(j.get('t0') or time.time())), 1)
         src_log = ''
         try:
