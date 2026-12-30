@@ -1231,6 +1231,38 @@ class TelemetryMixin:
         hz = os.sysconf('SC_CLK_TCK')
         return (sum(v) - v[3] - v[4]) / hz, sum(v) / hz, float(os.cpu_count() or 1)
 
+    @staticmethod
+    def _parse_proc_stat_line(line):
+        """Parse Linux /proc/stat first line into (non_nice_ticks, reclaimable_ticks, total_ticks).
+        Fields: cpu user nice system idle iowait irq softirq steal [guest guest_nice].
+        Sum v[:8] because guest/guest_nice are already accounted in user/nice."""
+        parts = (line or '').split()
+        if len(parts) < 5 or parts[0] != 'cpu':
+            return None
+        try:
+            v = [int(x) for x in parts[1:9]]
+        except ValueError:
+            return None
+        total = sum(v)
+        if total <= 0:
+            return None
+        nice = v[1]
+        idle = v[3]
+        iowait = v[4] if len(v) > 4 else 0
+        non_nice = max(0, total - nice - idle - iowait)
+        reclaimable = max(0, nice + idle)
+        return non_nice, reclaimable, total
+
+    def _proc_stat_sample(self):
+        """Read host-wide /proc/stat CPU priority breakdown, or None when unavailable."""
+        try:
+            if not os.path.exists('/proc/stat'):
+                return None
+            with open('/proc/stat') as f:
+                return self._parse_proc_stat_line(f.readline())
+        except OSError:
+            return None
+
     def _gpu_basic(self):
         src = self.cfg.get('gpu_source', '')
         if not src and self.cfg.get('telemetry_statusfile'):
@@ -1320,7 +1352,7 @@ class TelemetryMixin:
     def telemetry_loop(self):
         period, gp_every = float(self.cfg.get('tele_s', 1)), float(self.cfg.get('gproc_s', 10))
         gp_min_gap = float(self.cfg.get('gproc_min_gap_s', 1.5))
-        prev, fails = None, 0
+        prev, prev_ps, fails = None, None, 0
         gpx = dict(uu={}, gp={}, ts=0.0)
         gp_ev = threading.Event()
         last_used, last_jids, last_gp_trig = {}, None, 0.0
@@ -1383,11 +1415,17 @@ class TelemetryMixin:
                 if prev and cur[1] > prev[1]:
                     busy = round(100 * min(1.0, max(0.0, (cur[0] - prev[0]) / (cur[1] - prev[1]))), 1)
                     self.cpu_view = (busy, cur[2])
+                cur_ps = self._proc_stat_sample()
+                if prev_ps and cur_ps and cur_ps[2] > prev_ps[2]:
+                    dt = float(cur_ps[2] - prev_ps[2])
+                    nn_pct = round(100.0 * min(1.0, max(0.0, (cur_ps[0] - prev_ps[0]) / dt)), 1)
+                    rec_pct = round(100.0 * min(1.0, max(0.0, (cur_ps[1] - prev_ps[1]) / dt)), 1)
+                    self.cpu_nice_view = (nn_pct, rec_pct)
                 try:
                     self.host_load1m = round(os.getloadavg()[0], 2)
                 except OSError:
                     self.host_load1m = None
-                prev = cur
+                prev, prev_ps = cur, cur_ps
                 avail, total = effective_available_gib()
                 ho = self.cfg.get('host_override') or {}    # virtual/emulated hosts: report configured size, keep real usage
                 if ho.get('mem_total_gb'):
@@ -3798,8 +3836,34 @@ class Agent(TelemetryMixin, ProtectMixin, CodeSyncMixin, RunnerMixin):
         mult = float(c.get('cpu_overload_mult', 1.35))
         phys = float((getattr(self, 'cpu_view', (None, None)) or (None, None))[1] or os.cpu_count() or 0)
         if load1m is not None and phys > 0 and mult > 0 and load1m >= phys * mult:
-            floor = float(c.get('cpu_overload_floor', 1.0))
-            cap = round(min(cap, max(floor, ours)), 1)
+            nice_view = getattr(self, 'cpu_nice_view', None)
+            nn_pct = rec_pct = None
+            if isinstance(nice_view, (tuple, list)) and len(nice_view) >= 2:
+                try:
+                    nn_pct = float(nice_view[0]) if nice_view[0] is not None else None
+                    rec_pct = float(nice_view[1]) if nice_view[1] is not None else None
+                except (TypeError, ValueError):
+                    nn_pct = rec_pct = None
+            nn_max = float(c.get('cpu_overload_non_nice_max_pct', 50.0))
+            rec_min = float(c.get('cpu_overload_reclaimable_min_pct', 30.0))
+            iow_pct = (max(0.0, 100.0 - nn_pct - rec_pct)
+                       if (nn_pct is not None and rec_pct is not None) else None)
+            # Bypass 1-core lockdown when /proc/stat shows preemptible (nice + idle) CPU headroom
+            # rather than genuine NI=0 CPU saturation or a D-state iowait storm.
+            reclaimable_headroom = (
+                rec_pct is not None and nn_pct is not None
+                and (rec_pct >= rec_min or (nn_pct < nn_max and iow_pct is not None and iow_pct < 30.0))
+            )
+            if reclaimable_headroom:
+                reclaimable_cores = round(phys * (rec_pct / 100.0), 1)
+                card_map = cards if isinstance(cards, dict) else (self.cards() if hasattr(self, 'cards') else {})
+                up_gpus = sum(1 for v in (card_map or {}).values()
+                              if isinstance(v, dict) and v.get('state') == 'up')
+                gpu_floor = float(c.get('cpu_overload_gpu_floor', 8.0)) * max(1, up_gpus) if up_gpus > 0 else 0.0
+                cap = round(min(cap, max(ours, reclaimable_cores, gpu_floor)), 1)
+            else:
+                floor = float(c.get('cpu_overload_floor', 1.0))
+                cap = round(min(cap, max(floor, ours)), 1)
         return cap
 
     def sync(self, wait):

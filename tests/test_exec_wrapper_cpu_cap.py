@@ -102,6 +102,56 @@ class ExecWrapperCpuCapTest(unittest.TestCase):
         self.assertEqual(hb['load1m'], 31.5)
         self.assertEqual(hb['d_zombies'], [12345])
 
+    def test_local_host_nice_dominated_overload_unblocks_reclaimable_cores(self):
+        """High load1m caused by low-priority nice (NI>0) background jobs must not lock out NI=0 GPU jobs."""
+        cards = {
+            '1': dict(state='up', limit_gib=79.5),
+            '5': dict(state='up', limit_gib=79.5),
+        }
+        a = _make_stub_agent(
+            dict(host='shared-gpu-host', pool='pool:shared', cpu=218),
+            load1m=277.9,
+            phys=128,
+            cards=cards,
+        )
+        # 12.3% us + 2.6% sy = 14.9% non-nice; 72.1% ni + 12.9% id = 85.0% reclaimable
+        a.cpu_nice_view = (14.9, 85.0)
+        cap = a.cpu_cap(cards=cards)
+        self.assertAlmostEqual(cap, 108.8, places=1)
+        self.assertGreaterEqual(cap, 16.0)
+
+    def test_local_host_genuine_ni0_saturation_still_triggers_brake(self):
+        """Genuine NI=0 CPU saturation (high us+sy, low ni+id) must still clamp to overload floor."""
+        cards = {'1': dict(state='up', limit_gib=79.5)}
+        a = _make_stub_agent(
+            dict(host='shared-gpu-host', pool='pool:shared', cpu=128),
+            load1m=210.0,
+            phys=128,
+            cards=cards,
+        )
+        a.cpu_nice_view = (94.0, 6.0)
+        self.assertEqual(a.cpu_cap(cards=cards), 1.0)
+
+    def test_local_host_iowait_storm_still_triggers_brake(self):
+        """D-state iowait storm (low us+sy, low ni+id, high iowait) must still clamp to overload floor."""
+        cards = {'1': dict(state='up', limit_gib=79.5)}
+        a = _make_stub_agent(
+            dict(host='shared-gpu-host', pool='pool:shared', cpu=128),
+            load1m=250.0,
+            phys=128,
+            cards=cards,
+        )
+        # 5% us+sy, 5% ni+id, 90% iowait
+        a.cpu_nice_view = (5.0, 5.0)
+        self.assertEqual(a.cpu_cap(cards=cards), 1.0)
+
+    def test_parse_proc_stat_line_excludes_guest_double_count(self):
+        # cpu user nice system idle iowait irq softirq steal guest guest_nice
+        line = 'cpu  100 700 20 150 10 5 15 0 999 888'
+        parsed = agent.Agent._parse_proc_stat_line(line)
+        self.assertEqual(parsed, (140, 850, 1000))
+        self.assertIsNone(agent.Agent._parse_proc_stat_line('intr 1 2 3'))
+
 
 if __name__ == '__main__':
     unittest.main()
