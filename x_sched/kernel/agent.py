@@ -3731,25 +3731,57 @@ class Agent(TelemetryMixin, ProtectMixin, CodeSyncMixin, RunnerMixin):
         for aid in self.waiting:
             running[aid] = dict(pid=None, waiting='stage')
         c = self.cfg
-        return dict(seq=self.seq, elastic_yield=not c.get('exec_wrapper'),
-                    pool=c.get('pool', 'pool:' + self.host), cpu=self.cpu_cap(), ram_gib=c.get('ram_gib', 0),
-                    paused=self.paused(), caps=self.caps, cards=self.cards(), running=running, agent_sha=self.sha,
+        cards = self.cards()
+        cpu_c = self.cpu_cap(cards=cards)
+        is_remote = bool(c.get('exec_wrapper'))
+        return dict(seq=self.seq, elastic_yield=not is_remote,
+                    pool=c.get('pool', 'pool:' + self.host), cpu=cpu_c, ram_gib=c.get('ram_gib', 0),
+                    paused=self.paused(), caps=self.caps, cards=cards, running=running, agent_sha=self.sha,
                     acquire_cost=c.get('acquire_cost', 0), boot_s=c.get('boot_s', 0), quota_group=c.get('quota_group', ''),
                     release_idle_s=c.get('release_idle_s', 600), mem=getattr(self, 'memrow', None), shared_pools=c.get('shared_pools', []),
-                    cpu_phys=(self.cfg.get('cpu_phys') or getattr(self, 'cpu_view', (None, None))[1] or os.cpu_count() or 0),   # cfg override for emulation/containers
-                    load1m=getattr(self, 'host_load1m', None),
-                    d_zombies=getattr(self, 'd_zombies', None) or [],
+                    cpu_phys=(float(c.get('cpu_phys') or cpu_c) if is_remote
+                              else (c.get('cpu_phys') or getattr(self, 'cpu_view', (None, None))[1] or os.cpu_count() or 0)),   # cfg override for emulation/containers
+                    load1m=(None if is_remote else getattr(self, 'host_load1m', None)),
+                    d_zombies=([] if is_remote else (getattr(self, 'd_zombies', None) or [])),
                     disk_write_err=getattr(self, '_disk_write_err', None),
                     io_health=getattr(self, 'io_health', None),
                     pause_reason=self.pause_reason())
 
-    def cpu_cap(self):
+    def _remote_slot_cpu(self, cards=None):
+        """Aggregate remote VM CPU cores for exec_wrapper proxy hosts (e.g. Colab).
+        Uses fresh telemetry_statusfile per-slot cpu_n when present, else exec_wrapper_cpu_per_slot (default 8)."""
+        c = self.cfg
+        per_slot = max(1.0, float(c.get('exec_wrapper_cpu_per_slot', 8.0)))
+        telem_cpu = {}
+        tf = c.get('telemetry_statusfile')
+        if tf:
+            st = _read_json(tf, {}) or {}
+            if st.get('ok', True) and time.time() - float(st.get('ts') or 0) <= 300:
+                for k, v in (st.get('gpus') or {}).items():
+                    if isinstance(v, dict) and v.get('cpu_n'):
+                        try:
+                            cn = float(v['cpu_n'])
+                            if cn > 0:
+                                telem_cpu[str(k)] = cn
+                        except (TypeError, ValueError):
+                            pass
+        card_map = cards if isinstance(cards, dict) else self.cards()
+        up_ids = [str(k) for k, v in card_map.items() if isinstance(v, dict) and v.get('state') == 'up']
+        return sum(max(per_slot, telem_cpu.get(k, per_slot)) for k in up_ids)
+
+    def cpu_cap(self, cards=None):
         """Reported CPU accounting cap. With cpu_auto on shared hosts, expand from base up to cpu_max using
         currently free cores (total - load1m - margin) and yield automatically as host load rises.
-        When 1m load >= cpu_overload_mult * phys_cores (default 1.35), clamp cap to current job usage to shed new load."""
+        When 1m load >= cpu_overload_mult * phys_cores (default 1.35), clamp cap to current job usage to shed new load.
+        For exec_wrapper proxy hosts (remote VMs), never apply the proxy host's local load brake."""
         c = self.cfg
-        base = float(c.get('cpu', os.cpu_count() or 1))
         ours = sum(max(float(j.get('cpu') or 1), float(j.get('cpu_cores') or 0)) for j in self.jobs.values())
+        if c.get('exec_wrapper'):
+            base = float(c.get('cpu') or 0)
+            remote = self._remote_slot_cpu(cards=cards)
+            per_slot = max(1.0, float(c.get('exec_wrapper_cpu_per_slot', 8.0)))
+            return round(max(base, remote, ours, per_slot), 1)
+        base = float(c.get('cpu', os.cpu_count() or 1))
         cap = base
         if c.get('cpu_auto'):
             try:
