@@ -2369,6 +2369,12 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
             if dep_local_active and not port and not gate_relaxed:          # Portable tasks treat dep_local as soft preference below
                 phosts = {self.done_host.get(p) for p in t.after}
                 local = {(self.pools_of.get(h) or [self.pool_of.get(h, 'pool:' + h)])[0] for h in phosts if h}
+                # Expand parent locality across shared-FS sibling pools (relay.shared_fs) so explicit multi-pool
+                # shared-FS pins are never shrunk to only the parent's single host pool.
+                for grp in ((self.cfg.get('relay') or {}).get('shared_fs') or ()):
+                    gpools = set(grp.get('pools') or ()) if isinstance(grp, dict) else set()
+                    if gpools and (local & gpools):
+                        local |= gpools
                 if COLAB_POOL in local:              # Colab parent outputs land on hub-host XP_WORK
                     local.add(COLAB_RELAY_POOL)
                 if local:
