@@ -147,6 +147,35 @@ class GcpProviderTest(unittest.TestCase):
         self.assertEqual(reaped, [res.reservation_id])
         self.assertEqual(res.state, 'DELETED')
 
+    def test_no_single_job_cap_bounded_by_45_daily_and_90_monthly_caps(self):
+        """User policy: no separate single-job cap; bounded by $45/day and $90/mo (minus relay/lag reserves)."""
+        acc = _account(enabled=True, dry_run=False, verified=True, global_quota=1)
+        acc.shared_other_workload_reserve_usd = 0.0
+        acc.hard_stop_usd = 90.0
+        ledger = GcpBudgetLedger()  # default: max_single_job_usd=None, daily_cap_usd=45.0
+        quotas = {'acct-a': {'us-central1': GcpRegionQuota('us-central1', gpu_limits={'nvidia-a100-80gb': 1})}}
+        caps = {'acct-a': [GcpZoneCapacity('us-central1', 'us-central1-a', frozenset({'nvidia-a100-80gb'}))]}
+
+        # 4h A100-80G job costs ~$26.5 (no artificial $12 single-job block!) -> allowed within $45/day
+        big_job = GcpTaskSpec(task_id='train-4h-80g', vram_gib=64.0, est_s=10800, max_runtime_s=14400, disk_gb=200.0, est_egress_gb=2.0)
+        best, _, _ = select_gcp_candidate(big_job, [acc], _catalog(), quotas, caps, ledger, now=NOW)
+        self.assertIsNotNone(best)
+        self.assertGreater(best.reserved_cost.total_usd, 20.0)
+        self.assertLess(best.reserved_cost.total_usd, 45.0)
+
+        # 8h A100-80G job costs >$45 -> blocked by $45/day cap
+        acc.max_vm_runtime_s = 28800.0
+        huge_job = GcpTaskSpec(task_id='train-8h-80g', vram_gib=64.0, est_s=28800, max_runtime_s=28800, disk_gb=200.0, est_egress_gb=2.0)
+        best2, _, rejs2 = select_gcp_candidate(huge_job, [acc], _catalog(), quotas, caps, ledger, now=NOW)
+        self.assertIsNone(best2)
+        self.assertTrue(any(r.category == 'insufficient_remaining_budget' for r in rejs2))
+
+        # 30-min A100-80G pilot with 200G pd-balanced + 2G egress -> exact all-in total <= $4.10
+        a100_80 = next(o for o in _catalog() if o.machine_type == 'a2-ultragpu-1g')
+        c30 = estimate_gcp_all_in_cost(a100_80, 'us-central1', runtime_s=1800, disk_gb=200.0, est_egress_gb=2.0)
+        self.assertAlmostEqual(c30.compute_usd, 2.9575, places=3)
+        self.assertAlmostEqual(c30.total_usd, 4.0403, places=2)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -46,8 +46,8 @@ DEFAULT_POLICY: dict[str, Any] = dict(
     max_vm_runtime_s=14400.0,
     pilot_max_runtime_s=1800.0,
     pilot_max_cost_usd=5.00,
-    daily_cap_usd=20.0,
-    max_single_job_usd=12.0,
+    daily_cap_usd=45.0,
+    max_single_job_usd=None,
     boot_timeout_s=300.0,
     hb_timeout_s=180.0,
     stockout_cooldown_base_s=900.0,
@@ -685,9 +685,11 @@ def select_candidate(
                 ))
                 continue
 
-            single_job_cap = float(acc.max_single_job_usd if acc.max_single_job_usd is not None else pol['max_single_job_usd'])
+            raw_single_cap = acc.max_single_job_usd if acc.max_single_job_usd is not None else pol.get('max_single_job_usd')
+            single_job_cap: float | None = float(raw_single_cap) if raw_single_cap is not None else None
             if pilot_mode:
-                single_job_cap = min(single_job_cap, float(pol['pilot_max_cost_usd']))
+                p_cap = float(pol['pilot_max_cost_usd'])
+                single_job_cap = p_cap if single_job_cap is None else min(single_job_cap, p_cap)
 
             for zc in acc_zones:
                 if off.gpu_model not in zc.available_gpu_models:
@@ -721,7 +723,7 @@ def select_candidate(
                     policy=pol,
                     include_safety_margin=True,
                 )
-                if res_cost.total_usd > single_job_cap + 1e-9:
+                if single_job_cap is not None and res_cost.total_usd > single_job_cap + 1e-9:
                     rejections.append(RejectionRecord(
                         'budget', f'{acc.account_id}/{zc.zone}/{off.machine_type}', 'exceeds_single_job_cap',
                         f'worst-case ${res_cost.total_usd:.2f} > single-job cap ${single_job_cap:.2f}',

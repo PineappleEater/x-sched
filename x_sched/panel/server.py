@@ -13,6 +13,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from ..kernel import machine_policy
 from . import line_palette as _line_palette
+from . import personal as _personal
 
 
 class FastThreadingHTTPServer(ThreadingHTTPServer):
@@ -948,20 +949,28 @@ class Writes:
 
 
 # ---------------------------------------------------------------- HTTP
-def make_handler(st, wr, dash_cfg, origins=()):
+def make_handler(st, wr, dash_cfg, origins=(), personal_cfg=None):
+    personal_cfg = personal_cfg if personal_cfg is not None else _personal.PersonalPanelConfig(enabled=False)
+    repo_root = os.path.realpath(os.path.join(HERE, '..', '..'))
+    public_dash = {k: v for k, v in dash_cfg.items() if k != 'personal_panel'}
+    public_dash['personal_panel'] = personal_cfg.public_client_flags()
+
     class H(BaseHTTPRequestHandler):
         protocol_version = 'HTTP/1.1'
 
         def log_message(self, *a):
             pass
 
-        def send(self, code, data, ctype='application/json; charset=utf-8', cache='no-store', etag=None):
+        def send(self, code, data, ctype='application/json; charset=utf-8', cache='no-store', etag=None, extra_headers=None):
             if etag and etag in (self.headers.get('If-None-Match') or ''):
                 return self.head(304, {'ETag': etag, 'Cache-Control': cache, 'Vary': 'Accept-Encoding', 'Content-Length': '0'})
             gz = 'gzip' in (self.headers.get('Accept-Encoding') or '') and len(data) > 1400
             data = gzip.compress(data, 5) if gz else data
-            self.head(code, {'Content-Type': ctype, 'Content-Length': str(len(data)), 'Cache-Control': cache, 'Vary': 'Accept-Encoding',
-                             **({'ETag': etag} if etag else {}), **({'Content-Encoding': 'gzip'} if gz else {})})
+            hdr = {'Content-Type': ctype, 'Content-Length': str(len(data)), 'Cache-Control': cache, 'Vary': 'Accept-Encoding',
+                   **({'ETag': etag} if etag else {}), **({'Content-Encoding': 'gzip'} if gz else {})}
+            if extra_headers:
+                hdr.update(extra_headers)
+            self.head(code, hdr)
             self.wfile.write(data)
 
         def head(self, code, hdr):
@@ -970,8 +979,9 @@ def make_handler(st, wr, dash_cfg, origins=()):
                 self.send_header(k, v)
             self.end_headers()
 
-        def js(self, obj, code=200):
-            self.send(code, json.dumps(obj, ensure_ascii=False, separators=(',', ':'), default=str).encode())
+        def js(self, obj, code=200, *, cache='no-store', extra_headers=None):
+            self.send(code, json.dumps(obj, ensure_ascii=False, separators=(',', ':'), default=str).encode(),
+                      cache=cache, extra_headers=extra_headers)
 
         def do_GET(self):
             try:
@@ -983,10 +993,29 @@ def make_handler(st, wr, dash_cfg, origins=()):
             u = urlparse(self.path)
             p, q = u.path, {k: v[0] for k, v in parse_qs(u.query).items()}
             rng = q.get('range', '30m')
-            if p.startswith('/api/') and p not in ('/api/config.js', '/api/dashboard-events') and rng not in SPANS and p != '/api/timeline':
+            if p.startswith('/api/') and p not in ('/api/config.js', '/api/dashboard-events', '/api/personal') and rng not in SPANS and p != '/api/timeline':
                 return self.js({'error': 'Invalid range'}, 400)
+            if p == '/api/personal':
+                if not personal_cfg.enabled:
+                    return self.js({'error': 'Not found'}, 404)
+                peer = ipaddress.ip_address(self.client_address[0].split('%')[0])
+                if not personal_cfg.allow_remote and not peer.is_loopback:
+                    return self.js({'error': 'Personal panel restricted to loopback'}, 403)
+                try:
+                    payload = _personal.load_personal_payload(
+                        personal_cfg,
+                        forbidden_roots=(STATIC, repo_root),
+                    )
+                except _personal.PersonalPrivacyError as exc:
+                    return self.js({'error': f'personal_payload_rejected_by_privacy_gate: {exc}'}, 503)
+                return self.js(
+                    payload,
+                    200,
+                    cache='no-store, private',
+                    extra_headers={'X-Content-Type-Options': 'nosniff'},
+                )
             if p == '/api/config.js':
-                cfg = json.dumps(dict(dash_cfg, lines=st.export_lines()), ensure_ascii=False, separators=(',', ':')).replace('</', '<\\/')
+                cfg = json.dumps(dict(public_dash, lines=st.export_lines()), ensure_ascii=False, separators=(',', ':')).replace('</', '<\\/')
                 return self.send(200, f'window.__DASH_CONFIG={cfg};'.encode(), 'text/javascript; charset=utf-8')
             if p == '/api/trends' and q.get('asset') in ('trend-chart.js', 'trend-chart.css'):
                 return self.file(q['asset'])
@@ -1021,6 +1050,8 @@ def make_handler(st, wr, dash_cfg, origins=()):
             self.js({'error': 'Not found'}, 404)
 
         def file(self, rel, ctype=None):
+            if os.path.basename(rel) in _personal.BLOCKED_PUBLIC_STATIC_NAMES:
+                return self.js({'error': 'File not found'}, 404)
             f = os.path.realpath(os.path.join(STATIC, rel))
             if not f.startswith(os.path.realpath(STATIC) + os.sep) or not os.path.isfile(f):
                 return self.js({'error': 'File not found'}, 404)
@@ -1034,7 +1065,7 @@ def make_handler(st, wr, dash_cfg, origins=()):
             if rel == 'index.html':
                 with open(f, 'r', encoding='utf-8') as fh:
                     html_txt = fh.read()
-                cfg_s = json.dumps(dict(dash_cfg, lines=st.export_lines()), ensure_ascii=False, separators=(',', ':')).replace('</', '<\\/')
+                cfg_s = json.dumps(dict(public_dash, lines=st.export_lines()), ensure_ascii=False, separators=(',', ':')).replace('</', '<\\/')
                 html_txt = html_txt.replace('<script src="/api/config.js"></script>', f'<script>window.__DASH_CONFIG={cfg_s};</script>', 1)
                 if 'trend-chart.css' not in html_txt and '</head>' in html_txt:
                     tc_p = os.path.join(STATIC, 'trend-chart.css')
@@ -1122,6 +1153,11 @@ def make_server(argv=None):
     ap.add_argument('--host-alias', action='append', default=[], metavar='HUB=PANEL')
     ap.add_argument('--snap-every', type=float, default=5.0)
     ap.add_argument('--public-origin', action='append', default=[], help='Allowed reverse-proxy Origin URLs for write POSTs')
+    ap.add_argument('--enable-personal-panel', action='store_true',
+                    help='Opt-in: enable read-only /api/personal backed by private out-of-repo snapshots (default OFF)')
+    ap.add_argument('--personal-snapshot', default='', help='Private path to sanitized personal snapshot JSON (outside repo)')
+    ap.add_argument('--personal-gcp-config', default='', help='Private path to ~/.xkernel/gcp-accounts.json for read-only GCP summary')
+    ap.add_argument('--allow-remote-personal', action='store_true', help='Allow non-loopback clients to read /api/personal')
     a = ap.parse_args(argv)
     i18n = _default_i18n()
 
@@ -1156,7 +1192,18 @@ def make_server(argv=None):
 
     from .. import __version__ as _xs_version
     dash.setdefault('app_version', _xs_version)
-    srv = FastThreadingHTTPServer((a.bind, a.port), make_handler(st, Writes(st), dash, tuple(a.public_origin)))
+    personal_cfg = _personal.PersonalPanelConfig.from_sources(
+        dash,
+        cli_enabled=a.enable_personal_panel,
+        cli_snapshot=a.personal_snapshot,
+        cli_gcp_config=a.personal_gcp_config,
+        cli_allow_remote=a.allow_remote_personal,
+        demo=a.demo,
+    )
+    srv = FastThreadingHTTPServer(
+        (a.bind, a.port),
+        make_handler(st, Writes(st), dash, tuple(a.public_origin), personal_cfg=personal_cfg),
+    )
     srv.daemon_threads = True
     srv.state = st
     mode = 'DEMO (synthetic 4-node lab)' if a.demo else f'hub={a.hub} db={a.db}'
