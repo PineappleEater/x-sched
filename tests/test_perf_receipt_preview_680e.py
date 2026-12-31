@@ -59,11 +59,12 @@ class PerfReceiptPreviewTests(unittest.TestCase):
     def test_cumulative_gpu_hours_reuse_formal_receipt_checks(self):
         self.receipt()
         specs = [self.spec('# kind=eval\n# ckpts=4\n# perf_receipt=receipt.txt\necho ok\n')]
-        self.assertTrue(self.preview(specs)['ok'])
-        result = self.preview(specs, prior_gpu_h=14)
-        self.assertFalse(result['ok'])
-        self.assertEqual(result['blockers'], PG.check(
-            specs, header, self.root, prior_gpu_h=14, ws=self.root)['problems'])
+        with mock.patch.dict('os.environ', {'XSCHED_ALLOW_LEGACY_RECEIPT': '1'}):
+            self.assertTrue(self.preview(specs)['ok'])
+            result = self.preview(specs, prior_gpu_h=14)
+            self.assertFalse(result['ok'])
+            self.assertEqual(result['blockers'], PG.check(
+                specs, header, self.root, prior_gpu_h=14, ws=self.root)['problems'])
         self.assertIn('GPU-h >= 15', '\n'.join(result['blockers']))
 
     def test_hard_pin_diagnostics_keep_job_and_level(self):
@@ -88,10 +89,11 @@ class PerfReceiptPreviewTests(unittest.TestCase):
     def test_unattributable_receipt_preserves_timeline_hint(self):
         self.receipt('unobserved unknown_foreign_pid')
         specs = [self.spec('# kind=eval\n# ckpts=4\n# perf_receipt=receipt.txt\necho ok\n')]
-        result = self.preview(specs)
-        self.assertTrue(result['cuda_timeline_hint_triggered'])
-        self.assertIn('per-process CUDA timeline', result['hints'][0])
-        self.assertEqual(result['blockers'], PG.check(specs, header, self.root, ws=self.root)['problems'])
+        with mock.patch.dict('os.environ', {'XSCHED_ALLOW_LEGACY_RECEIPT': '1'}):
+            result = self.preview(specs)
+            self.assertTrue(result['cuda_timeline_hint_triggered'])
+            self.assertIn('per-process CUDA timeline', result['hints'][0])
+            self.assertEqual(result['blockers'], PG.check(specs, header, self.root, ws=self.root)['problems'])
 
     def test_live_probe_quota_is_forwarded(self):
         spec = self.spec('# kind=eval\n# ckpts=4\n# perf_probe=1\necho ok\n',

@@ -8,6 +8,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 
 from x_sched.kernel import agent as A  # noqa: E402
@@ -174,7 +175,8 @@ preprocess_parallel: n/a — text
 request_concurrency: on
 """)
         sp_low = dict(name='bench-phi4', script='export DTYPE=bf16 MAX_LEN=8192\npython3 run.py\n', header={'gpu_gib': 22, 'kind': 'eval', 'perf_receipt': 'perf-multi.md'})
-        probs_low, _, _ = PG.all_gpu_problems([sp_low], [sp_low['header']], [{'perf_receipt': 'perf-multi.md', 'kind': 'eval'}], self.td, now=self.now)
+        with mock.patch.dict(os.environ, {'XSCHED_ALLOW_LEGACY_RECEIPT': '1'}):
+            probs_low, _, _ = PG.all_gpu_problems([sp_low], [sp_low['header']], [{'perf_receipt': 'perf-multi.md', 'kind': 'eval'}], self.td, now=self.now)
         self.assertTrue(any('model weights exceed request' in x for x in probs_low), probs_low)
 
     def test_dz_sustained_d_state_and_transient_daemon_filter(self):

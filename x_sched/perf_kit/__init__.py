@@ -12,7 +12,11 @@ research bottlenecks, silent partial outputs, and evaluation statistics bugs:
 - torch_fast: TF32/bf16/compile fast paths, batched FFT/Welch/causal recurrence ops, and numerical equivalence check
 - api_eval_runner: subject-ordered window concurrency + fcntl-locked budget ledger + drain-tail ETA
 - fast_eval_primitives: KV-cache greedy decode, lossless eval shard merging, atomic frozen-feature cache, XP_CPU thread pool, and 60s roofline gate
+- train_runner: pinned bump arena, zero-sync guard, VRAM planner, two-slot packing evidence, signed probe receipts, and perf probe runner (lazy-exported)
 """
+from importlib import import_module as _import_module
+from importlib.util import find_spec as _find_spec
+
 from .fast_eval_primitives import (
     FrozenFeatureCache,
     kv_greedy_decode,
@@ -172,3 +176,35 @@ __all__ = [
     "clustered_auroc_ci",
     "format_paired_summary",
 ]
+
+_TRAIN_RUNNER_EXPORTS = (
+    "PinBumpArena",
+    "ZeroSyncGuard",
+    "VramPlan",
+    "choose_vram_config",
+    "build_two_slot_evidence",
+    "sign_probe_receipt",
+    "verify_probe_receipt",
+    "run_perf_probe",
+)
+
+if _find_spec(".train_runner", __name__) is not None:
+    __all__.extend(("train_runner", *_TRAIN_RUNNER_EXPORTS))
+
+
+def __getattr__(name: str):
+    if name == "train_runner":
+        mod = _import_module(".train_runner", __name__)
+        globals()[name] = mod
+        return mod
+    if name in _TRAIN_RUNNER_EXPORTS:
+        mod = _import_module(".train_runner", __name__)
+        val = getattr(mod, name)
+        globals()[name] = val
+        return val
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    extra = ("train_runner", *_TRAIN_RUNNER_EXPORTS) if _find_spec(".train_runner", __name__) is not None else ()
+    return sorted(set(globals()) | set(extra))

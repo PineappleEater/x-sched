@@ -17,7 +17,7 @@ from .schema import (GPU_CPU_MIN, Req, SlotV, HostV, TaskV, RunV, Snapshot, Task
 from . import runstats
 from . import elastic_yield
 from . import solver
-from . import env_locks, machine_policy, policy_limits
+from . import env_locks, machine_policy, policy_limits, vram_truth
 from .machine_policy import MODE_RANK, MODE_TABLE, _MODE_ALIASES
 from .portable import PortableHub     # Portable task output registration, input resolution, and relay transfers
 from .hub_array import HubArrayMixin
@@ -101,6 +101,27 @@ def _llm_serve_hardcodes_127_0_0_1(t):
     if 'XP_LOCAL_HOST' in body or '127.0.0.2' in body:
         return False
     return ('127.0.0.1' in body) or ('localhost' in body)
+
+
+def _family_hold_submit_warning(family, fam_hold):
+    """Return a clear submit warning when a newly submitted task inherits an active family_hold."""
+    if not family or not isinstance(fam_hold, dict):
+        return ''
+    h = fam_hold.get(family)
+    if not isinstance(h, dict):
+        return ''
+    reason = str(h.get('reason') or 'previous failure').strip()[:160]
+    return (
+        f"FAMILY_HOLD_ACTIVE: family={family} is currently held ({reason}); "
+        f"this job is queued but will not dispatch until you run: xctl family resume {family}"
+    )
+
+
+def _effective_push_vram(declared_vram, calib_vram, slot_headroom_gib, safety_margin_gib=1.0):
+    """Compute agent dispatch gpu_gib without exceeding the target slot's schedulable headroom."""
+    return vram_truth.effective_vram_gib(
+        declared_vram, calib_vram, slot_headroom_gib, safety_margin_gib=safety_margin_gib,
+    )
 
 
 def calib_key(fam):
@@ -560,6 +581,9 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
                         tw.append(
                             f"LINT_OUTPUTS_JOB_MISMATCH: task {t.id} # outputs={bad_sib[:2]} references a different shard id"
                         )
+            _fh_warn = _family_hold_submit_warning(t.family, self.fam_hold)
+            if _fh_warn:
+                tw.append(_fh_warn)
             if tw:
                 warnings[t.id] = ' | '.join(tw)
         self.dirty = True
@@ -2931,13 +2955,23 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
             if task_kind(t) == 'api' and not t.items:
                 t.status.api_dispatches = int(t.status.api_dispatches or 0) + 1
             n = sum(1 for a in self.attempts if a.startswith(t.id + '~')) + 1
-            # Propagate calibrated Req into Attempt and agent dispatch (add 25% headroom on lowered VRAM for torch cap)
+            # Propagate calibrated Req into Attempt and agent dispatch (add up to 25% headroom without exceeding slot headroom)
             rq = self.calib.get(t.id, t.req)
             cpu_cal = t.id in self.calib and rq.cpu < t.req.cpu
-            push_vram = round(min(t.req.vram, rq.vram * 1.25), 3) if (rq.vram > 0 and rq.vram < t.req.vram) else rq.vram
             sids = list(d.slots) if d.slots else [d.slot]
             s = self.slots[sids[0]]
             gpu_indices = [self.slots[x].index for x in sids if x in self.slots and self.slots[x].index is not None]
+            if gpu_indices:
+                slot_headroom = min(
+                    max(0.0, float(self.slots[sid].vram or 0.0) - sum(
+                        float(a0.D.vram or 0.0) for a0 in self.attempts.values()
+                        if sid in (getattr(a0, 'slots', None) or [a0.slot]) and a0.state in ALIVE
+                    ))
+                    for sid in sids if sid in self.slots
+                )
+            else:
+                slot_headroom = None
+            push_vram = _effective_push_vram(t.req.vram, rq.vram, slot_headroom)
             a = Attempt(f'{t.id}~{n}', t.id, s.host, sids[0], s.index, rq, 'starting', now, array=bool(t.items), slots=sids)
             while a.id in self.attempts:
                 n += 1
@@ -2950,7 +2984,7 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
             env_t = self.env_tag(t)
             cmd = dict(
                 cmd='run', attempt=a.id, task=t.id, name=t.id, script=t.script, array=bool(t.items),
-                item_proto=t.item_proto, gpu=s.index, gpus=gpu_indices, gpu_gib=push_vram, cpu=rq.cpu, cpu_calibrated=cpu_cal, line=t.line,
+                item_proto=t.item_proto, gpu=s.index, gpus=gpu_indices, gpu_gib=push_vram, declared_gpu_gib=round(float(t.req.vram or 0.0), 3), cpu=rq.cpu, cpu_calibrated=cpu_cal, line=t.line,
                 resumable=t.resumable, filler=t.filler, priority=t.priority, exclusive=t.exclusive,
                 checkpoint_files=t.hdr.get('checkpoint_files', []), needs_files=list(t.hdr.get('needs_files', [])), est_s=t.est_s,
                 code_sha=t.hdr.get('code_sha') or '', code=t.hdr.get('code') or [],
