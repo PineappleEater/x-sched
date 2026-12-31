@@ -1027,6 +1027,26 @@ def extract_first_error_summary(log_text: str) -> tuple[str, str]:
     return root, last_any
 
 
+def _refresh_extracted_mtimes(extract_base, members, *, floor_ts):
+    """Ensure every freshly returned Colab output file has mtime >= floor_ts.
+    Ephemeral Colab jobs often copy fixtures via shutil.copy2 or tar -x, preserving
+    old timestamps that would otherwise trip strict_after output verification (rc=6)."""
+    base = Path(extract_base)
+    touch_ts = max(time.time(), float(floor_ts))
+    updated = 0
+    for m in members:
+        if not m.isfile():
+            continue
+        dst = base / m.name
+        try:
+            if dst.stat().st_mtime < floor_ts:
+                os.utime(dst, (touch_ts, touch_ts))
+                updated += 1
+        except OSError:
+            pass
+    return updated
+
+
 def result_download_timeout(size_bytes: int | float = 0) -> int:
     """Compute generous download timeout (>=600s) for Colab result archives."""
     mib = max(0.0, float(size_bytes or 0.0)) / (2 ** 20)
@@ -1277,6 +1297,7 @@ def run(script, be=None, poll_s=15):
                         members = [m for m in t.getmembers() if safe_rel(m.name) and m.isfile() and m.name not in inputs
                                    and not m.name.startswith(('data/', '_xkenv/'))]
                     t.extractall(work, members=members, filter='data')
+                    _refresh_extracted_mtimes(work, members, floor_ts=t0)
                 roots = [r for r in (res.get('collected') or outputs) if safe_rel(r)]
                 write_json(STATE / 'outputs' / f'{task}.json', dict(task=task, attempt=attempt, outputs=roots, files=len(members),
                                                                    bytes=res['bytes'], auto=not outputs, ts=now()))

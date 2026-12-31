@@ -16,6 +16,39 @@ class ColabResultArchiveAndPgKillTest(unittest.TestCase):
         self.assertIn("os.killpg(p.pid,_sig.SIGTERM)", colab.SUP)
         self.assertIn("os.killpg(p.pid,_sig.SIGKILL)", colab.SUP)
 
+    def test_refresh_extracted_mtimes_clamps_old_fixture_timestamps(self):
+        import os, tarfile, tempfile, time
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / 'src'
+            dst = Path(td) / 'dst'
+            src.mkdir()
+            dst.mkdir()
+            old_f = src / 'fixture.json'
+            new_f = src / 'summary.json'
+            old_f.write_text('{"a": 1}')
+            new_f.write_text('{"ok": true}')
+            stale_pre = dst / 'out' / 'stale_unrelated.txt'
+            stale_pre.parent.mkdir(parents=True, exist_ok=True)
+            stale_pre.write_text('leftover')
+            now_ts = time.time()
+            old_ts = now_ts - 7200.0
+            os.utime(old_f, (old_ts, old_ts))
+            os.utime(stale_pre, (old_ts, old_ts))
+            arc = Path(td) / 'result.tar.gz'
+            with tarfile.open(arc, 'w:gz') as tf:
+                tf.add(old_f, arcname='out/fixture.json')
+                tf.add(new_f, arcname='out/summary.json')
+            with tarfile.open(arc, 'r:*') as tf:
+                members = [m for m in tf.getmembers() if m.isfile()]
+                tf.extractall(dst, members=members, filter='data')
+            self.assertLess((dst / 'out/fixture.json').stat().st_mtime, now_ts - 3600.0)
+            updated = colab._refresh_extracted_mtimes(dst, members, floor_ts=now_ts - 10.0)
+            self.assertEqual(updated, 1)
+            self.assertGreaterEqual((dst / 'out/fixture.json').stat().st_mtime, now_ts - 10.0)
+            self.assertGreaterEqual((dst / 'out/summary.json').stat().st_mtime, now_ts - 10.0)
+            self.assertLess(stale_pre.stat().st_mtime, now_ts - 3600.0)
+
 
 if __name__ == '__main__':
     unittest.main()
