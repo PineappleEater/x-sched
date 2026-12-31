@@ -157,3 +157,31 @@ class LivePolicyTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "revision"):
             self.writes.apply(self.endpoint, body)
         self.assertEqual(self.hub.policy["line_weights"], {"a": 1, "b": 4})
+
+    def test_force_apply_aligns_stale_revision_for_panel_user_wins(self):
+        body = self.draft()
+        body["policy"]["line_weights"]["a"] = 2
+        body["force"] = True
+        pre = self.send(body, dry_run=True)
+        # Simulate another background writer bumping revision between preview and confirm.
+        self.hub.op_policy({"line_weights": {"b": 4}})
+        self.st.refresh_policy()
+        # Partial patch preserves unrelated concurrent key while overwriting user's edit without 409.
+        body = {"force": True, "revision": 1, "dry_run": False, "policy": {"revision": 1, "line_weights": {"a": 2}}}
+        out = self.writes.apply(self.endpoint, body)
+        self.assertFalse(out["dry_run"])
+        self.assertEqual(self.hub.policy["line_weights"], {"a": 2, "b": 4})
+        self.assertGreater(out["revision"], 4)
+        # Full user draft with force=True also succeeds even when revision/updated drifted.
+        full_body = self.draft()
+        full_body["policy"]["line_weights"]["a"] = 3
+        full_body["force"] = True
+        pre2 = self.send(full_body, dry_run=True)
+        self.hub.op_policy({"line_weights": {"b": 5}})
+        self.st.refresh_policy()
+        full_body.update(preview_id=pre2["preview_id"], dry_run=False, revision=1)
+        full_body["policy"]["revision"] = 1
+        out2 = self.writes.apply(self.endpoint, full_body)
+        self.assertFalse(out2["dry_run"])
+        self.assertEqual(self.hub.policy["line_weights"]["a"], 3)
+        self.assertGreater(out2["revision"], out["revision"])

@@ -824,18 +824,20 @@ class Writes:
         return changes
 
     def _plan(self, body):
-        allowed = {'revision', 'combined', 'rollback', 'dry_run', 'preview_id', 'policy', 'gpu_access_request', 'async'}
-        if set(body) - allowed or body.get('rollback') or type(body.get('dry_run', False)) is not bool:
+        allowed = {'revision', 'combined', 'rollback', 'dry_run', 'preview_id', 'policy', 'gpu_access_request', 'async', 'force'}
+        if set(body) - allowed or body.get('rollback') or type(body.get('dry_run', False)) is not bool or type(body.get('force', False)) is not bool:
             raise ValueError('Invalid policy request or unsupported rollback')
+        force = bool(body.get('force'))
         cur = self.st.policy_payload()['policy']
         rev, draft = cur['revision'], body.get('policy', {})
         if not isinstance(draft, dict) or set(draft) - set(cur):
             raise ValueError('Unknown policy fields')
-        if 'policy' in body and 'revision' not in body and 'revision' not in draft:
-            raise ValueError('Missing policy revision')
-        for obj in (body, draft):
-            if 'revision' in obj:
-                machine_policy.check_policy_revision(obj['revision'], rev)
+        if not force:
+            if 'policy' in body and 'revision' not in body and 'revision' not in draft:
+                raise ValueError('Missing policy revision')
+            for obj in (body, draft):
+                if 'revision' in obj:
+                    machine_policy.check_policy_revision(obj['revision'], rev)
         cards = self.cards_patch(body.get('gpu_access_request', {}))
         patch = {'cards': cards} if cards else {}
         editable = {'machines', 'mode_parameters', 'machine_limits', 'line_weights'}
@@ -855,6 +857,8 @@ class Writes:
                             raise ValueError('Missing card change')
                 continue
             if key not in editable:
+                if force and key in ('revision', 'updated'):
+                    continue
                 if rows != cur[key]:
                     raise ValueError(f'Read-only policy field: {key}')
                 continue
@@ -903,23 +907,27 @@ class Writes:
     def apply(self, path, body):
         if path == '/api/policy/rollback':
             raise ValueError('Full policy rollback is unavailable')
+        force = bool(body.get('force'))
         with self.st.cv:
             rev, patch = self._plan(body)
         if not patch:
             raise ValueError('No applicable changes')
         diff = [f'{section}.{name} → {json.dumps(change, sort_keys=True)}'
                 for section, rows in patch.items() for name, change in rows.items()]
-        message = json.dumps([rev, patch], sort_keys=True).encode()
+        message = json.dumps(['force' if force else rev, patch], sort_keys=True).encode()
         preview = hmac.new(self.preview_key, message, 'sha256').hexdigest()
         if body.get('dry_run'):
             return {'dry_run': True, 'preview_id': preview, 'revision': rev,
                     'changes': body.get('gpu_access_request') or {'changes': [], 'max_cards': []},
                     'impacts': [], 'policy_diff': diff, 'affected_jobs': [], 'rollback': False,
                     'whatif': {'available': False, 'reason': 'Waiting for scheduler fields'}}
-        if 'preview_id' in body and body['preview_id'] != preview:
+        if not force and 'preview_id' in body and body['preview_id'] != preview:
             raise ValueError('Preview expired or changed. Reload and preview again.')
-        code, out = self.st.hub.post('/v1/policy', {'patch': patch, 'expect_revision': rev, 'actor': 'panel:user',
-                                                    'note': 'panel: ' + '; '.join(diff)[:300]})
+        hub_body = {'patch': patch, 'actor': 'panel:user',
+                    'note': 'panel: ' + '; '.join(diff)[:300]}
+        if not force:
+            hub_body['expect_revision'] = rev
+        code, out = self.st.hub.post('/v1/policy', hub_body)
         if code != 200:
             self.st.refresh_policy()
             raise ValueError(f"Hub rejected ({code}): {out.get('error', '')}"[:500])
