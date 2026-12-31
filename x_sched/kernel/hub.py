@@ -103,6 +103,19 @@ def _llm_serve_hardcodes_127_0_0_1(t):
     return ('127.0.0.1' in body) or ('localhost' in body)
 
 
+def _effective_push_vram(declared_vram, calib_vram, slot_headroom_gib, safety_margin_gib=1.0):
+    """Compute agent dispatch gpu_gib without exceeding the target slot's schedulable headroom."""
+    decl = float(declared_vram or 0.0)
+    cal = float(calib_vram or 0.0)
+    if cal <= 0.0 or decl <= 0.0 or cal >= decl:
+        return cal
+    target = min(decl, cal * 1.25)
+    if slot_headroom_gib is None:
+        return round(target, 3)
+    room = float(slot_headroom_gib) - max(0.0, float(safety_margin_gib))
+    return round(min(target, max(cal, room)), 3)
+
+
 def calib_key(fam):
     """Coarse calibration family key: normalizes numeric shard indices while preserving version/revision tokens (p3r3, v2, r3) and :packK."""
     base, sep, k = (fam or '').partition(':pack')
@@ -2931,13 +2944,23 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
             if task_kind(t) == 'api' and not t.items:
                 t.status.api_dispatches = int(t.status.api_dispatches or 0) + 1
             n = sum(1 for a in self.attempts if a.startswith(t.id + '~')) + 1
-            # Propagate calibrated Req into Attempt and agent dispatch (add 25% headroom on lowered VRAM for torch cap)
+            # Propagate calibrated Req into Attempt and agent dispatch (add up to 25% headroom without exceeding slot headroom)
             rq = self.calib.get(t.id, t.req)
             cpu_cal = t.id in self.calib and rq.cpu < t.req.cpu
-            push_vram = round(min(t.req.vram, rq.vram * 1.25), 3) if (rq.vram > 0 and rq.vram < t.req.vram) else rq.vram
             sids = list(d.slots) if d.slots else [d.slot]
             s = self.slots[sids[0]]
             gpu_indices = [self.slots[x].index for x in sids if x in self.slots and self.slots[x].index is not None]
+            if gpu_indices:
+                slot_headroom = min(
+                    max(0.0, float(self.slots[sid].vram or 0.0) - sum(
+                        float(a0.req.vram or 0.0) for a0 in self.attempts.values()
+                        if sid in (getattr(a0, 'slots', None) or [a0.slot]) and a0.state in ALIVE
+                    ))
+                    for sid in sids if sid in self.slots
+                )
+            else:
+                slot_headroom = None
+            push_vram = _effective_push_vram(t.req.vram, rq.vram, slot_headroom)
             a = Attempt(f'{t.id}~{n}', t.id, s.host, sids[0], s.index, rq, 'starting', now, array=bool(t.items), slots=sids)
             while a.id in self.attempts:
                 n += 1
