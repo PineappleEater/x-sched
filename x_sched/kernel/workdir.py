@@ -109,9 +109,9 @@ def place(path: str, work_root: str = '', record: str = '') -> str:
 
 
 def placed(header: dict | None, paths) -> list[str]:
-    """Paths relative to the directory of a job, as paths relative to the workspace of a node."""
+    """Paths relative to the directory of a job, as paths relative to the workspace of a node, without `./` and the like."""
     where = (header or {}).get('place') or ''
-    return [f'{where}/{p}' if where else p for p in paths]
+    return [os.path.normpath(os.path.join(where, str(p).strip().strip('"\''))) for p in paths]
 
 
 def submission(directory: str = '', work_root: str = '', venv: str = '') -> dict:

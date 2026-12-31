@@ -27,19 +27,31 @@ def _state_dir():
 
 @functools.lru_cache(maxsize=8)
 def _settings(path, _mtime_ns):
-    try:
-        with open(path, encoding='utf-8') as fh:
-            data = json.load(fh)
-    except (OSError, ValueError):
-        return None
-    return data if isinstance(data, dict) else None
+    with open(path, encoding='utf-8') as fh:
+        data = json.load(fh)
+    if not isinstance(data, dict):
+        raise ValueError('it is not a JSON object')
+    return data
 
 
 def client_file():
-    """Settings that `x-sched up` saves for clients in ~/.xkernel/xctl.json, with `code_exclude` as it is in cluster.json now."""
-    saved, cluster = (_settings(p, os.stat(p).st_mtime_ns) if os.path.isfile(p) else None for p in (
-        os.path.join(_state_dir(), 'xctl.json'), os.path.expanduser(os.environ.get('XK_CLUSTER_CONFIG') or os.path.join(_state_dir(), 'cluster.json'))))
-    return {**(saved or {}), **({} if cluster is None else {'code_exclude': cluster.get('code_exclude')})}
+    """Settings that `x-sched up` saves for clients in ~/.xkernel/xctl.json."""
+    path = os.path.join(_state_dir(), 'xctl.json')
+    try:
+        return _settings(path, os.stat(path).st_mtime_ns)
+    except (OSError, ValueError):
+        return {}
+
+
+def _code_exclude():
+    """`code_exclude` as it is in cluster.json now. A mistake in that file must not send what the user wants to keep here."""
+    path = os.path.expanduser(os.environ.get('XK_CLUSTER_CONFIG') or os.path.join(_state_dir(), 'cluster.json'))
+    if not os.path.isfile(path):
+        return client_file().get('code_exclude') or ()
+    try:
+        return _settings(path, os.stat(path).st_mtime_ns).get('code_exclude') or ()
+    except (OSError, ValueError) as e:
+        raise SystemExit(f'Nothing was sent, because {path} cannot be read and may name files to leave out: {e}') from None
 
 
 def resolve_client_config():
@@ -148,7 +160,7 @@ _CODE_SECRET = re.compile(r'(^|/)(\.(ssh|gnupg|aws|azure|oci|kube|docker|secrets
                           r'(^|/)(\.env(rc|(?![a-z])(?![^/]*(example|sample|template|dist)$)[^/]*)|[._]netrc|\.(npmrc|pypirc|boto|pgpass|my\.cnf|htpasswd|'
                           r's3cfg|databrickscfg|dockercfg|git-credentials|mcp\.json)|\.claude/settings\.local\.json|\.[^/]*_history|(kaggle|auth)\.json|kubeconfig|rclone\.conf|'
                           r'id_(rsa|dsa|ecdsa|ed25519)[^/]*|[^/]*\.(pem|p12|pfx|ppk|jks|keystore|key|asc|tfvars|tfstate(\.[^/]*)?))$', re.I)
-LIKE_SECRET, LIKE_RESULT, WRITTEN, IGNORED = 'looks like a secret', 'probably a result', 'the code writes it', 'ignored by Git'
+LIKE_SECRET, LIKE_RESULT, WRITTEN, IGNORED, UNSURE = 'looks like a secret', 'probably a result', 'the code writes it', 'ignored by Git', 'Git cannot say if it is ignored'
 _SECRET_WORDS = frozenset('secret secrets credential credentials password passwords passwd apikey apikeys serviceaccount cookie cookies'.split())
 _NOT_KEYS = frozenset('primary foreign sort partition group answer hash cache lookup index join map'.split())                # sort_key.json
 _NOT_TOKENS = frozenset('max min num n eos bos pad unk mask sep cls stop start end special added new extra reserved image audio video text '
@@ -177,7 +189,7 @@ def _not_code(rel):
     rel = _BACKUP.sub('', rel)                       # `.env~` and `server.key.bak` hold what the originals held
     if _CODE_CACHE.search(rel):
         return 'cache'
-    for rx in client_file().get('code_exclude') or ():
+    for rx in _code_exclude():
         try:
             if re.search(rx, rel, re.I):
                 return 'excluded'
@@ -200,18 +212,35 @@ def _norm_code_rel(rel: str) -> str | None:
     return norm
 
 
-def _project_files(root):
-    """Paths of all files of a project: those that Git does not ignore, or every file if it is not in a Git repository."""
+class GitFails(SystemExit):
+    """There is a repository, but Git cannot read it."""
+
+
+def _git(folder, *args, stdin=''):
+    """What a Git command lists in `folder`, or None if that is not in a repository."""
     import subprocess
     try:
-        r = subprocess.run(['git', '-C', root, 'ls-files', '-co', '--exclude-standard', '-z'], capture_output=True, timeout=60)
-        listed = r.stdout.decode('utf-8', 'surrogateescape').split('\0') if r.returncode == 0 else []
-    except (OSError, subprocess.SubprocessError):
-        listed = []
-    if not any(listed):
+        r = subprocess.run(['git', '-C', folder, *args, '-z'], input=stdin.encode('utf-8', 'surrogateescape'), capture_output=True, timeout=60)
+        if r.returncode == 0 or r.returncode == 1 and args[0] == 'check-ignore' and b'xcode-select' not in r.stderr:       # 1: nothing is ignored
+            return [x for x in r.stdout.decode('utf-8', 'surrogateescape').split('\0') if x]
+        why = r.stderr.decode('utf-8', 'replace').strip()
+    except (OSError, subprocess.SubprocessError) as e:
+        why = str(e)
+    top = os.path.realpath(folder)
+    while not os.path.lexists(os.path.join(top, '.git')):
+        if top == os.path.dirname(top):
+            return None
+        top = os.path.dirname(top)
+    raise GitFails(f"Git cannot say which files of {top} it ignores: {(why.splitlines() or ['unknown error'])[0]}. Fix that, or name single files in --code.")
+
+
+def _project_files(root):
+    """Paths of all files of a project: those that Git does not ignore, or every file if it is not in a Git repository."""
+    listed = _git(root, 'ls-files', '-co', '--exclude-standard')
+    if not listed:                                                             # or a repository around it ignores the whole project
         return _files_below(root)
     out, envs = [], {rel[:-len('pyvenv.cfg')] for rel in listed if rel.endswith('/pyvenv.cfg')}
-    for rel in filter(None, listed):
+    for rel in listed:
         if any(rel.startswith(env) for env in envs):                           # a virtual environment that Git does not ignore
             continue
         path = os.path.join(root, rel)
@@ -223,13 +252,20 @@ def _project_files(root):
 
 
 def _ignored_by_git(root, files):
-    import subprocess
+    """{file: why it stays behind} of those `files` below `root` that Git ignores: the file itself, or the one that a link leads to."""
+    out, folders = {}, {}
+    for f in files:
+        full = os.path.join(root, f)
+        for folder, name in {(os.path.realpath(os.path.dirname(full)), os.path.basename(full)), os.path.split(os.path.realpath(full))}:
+            folders.setdefault(folder, {}).setdefault(name, []).append(f)
     try:
-        r = subprocess.run(['git', '-C', root, 'check-ignore', '-z', '--stdin'], input='\0'.join(files).encode('utf-8', 'surrogateescape'),
-                           capture_output=True, timeout=60) if files else None
-    except (OSError, subprocess.SubprocessError):
-        r = None
-    return [f for f in r.stdout.decode('utf-8', 'surrogateescape').split('\0') if f] if r else []
+        if folders and not os.path.lexists(os.path.join(root, '.git')) and _git(root, 'check-ignore', '--stdin', stdin='.'):
+            return {}                                                          # a repository around the project ignores all of it
+        for folder, names in folders.items():                                  # Git refuses a path behind a link or in another repository
+            out.update((f, IGNORED) for name in _git(folder, 'check-ignore', '--stdin', stdin='\0'.join(names)) or () for f in names[name])
+    except GitFails:
+        return {f: UNSURE for f in files}
+    return out
 
 
 def _files_below(top):
@@ -329,7 +365,8 @@ def pack_code(paths, root, left_out=None, chosen=(), inputs=(), skip=(), used=()
     return hashlib.sha256(data).hexdigest(), data
 
 
-_OUTPUT_FLAG = re.compile(r'^-o$|^--?([a-z]+[-_])*(save|dump|out|output|log|result|metric|report|pred|prediction)s?([-_]|$)')
+_OUTPUT_FLAG = re.compile(r'^-o$|^--?([a-z]+[-_])*(save|dump)s?([-_]|$)|'                         # `--save-config`, but not `--log-config`
+                          r'^--?(?!.*(config|cfg|conf|settings|template|schema)$)([a-z]+[-_])*(out|output|log|result|metric|report|pred|prediction)s?([-_]|$)')
 _SETTINGS_EXT = ('.yaml', '.yml', '.toml', '.cfg', '.ini', '.conf', '.gin', '.json')
 _CODE_STATIC_EXT = ('.md', '.json', '.yaml', '.yml', '.toml', '.cfg', '.ini', '.txt', '.csv')
 _CODE_STATIC_SKIP_DIRS = frozenset({
@@ -488,6 +525,8 @@ def _file_args(node, env, file_abs):
         reads = [] if any(_OUTPUT_FLAG.search(t.lower()) for t in texts) else [keys.get('default')]
     elif name in ('write_text', 'write_bytes'):
         writes = owner
+    elif name == 'save' and getattr(owner[:1] and owner[0], 'id', '') == 'wandb':                 # uploads a file
+        reads = node.args[:1]
     elif re.match(r'(to_|write_|save|dump|imwrite|imsave)', name) or name == 'open' and any(re.fullmatch(r'[wax][bt+]*|r[bt]*\+[bt]*', t) for t in texts):
         writes = [*node.args, *keys.values(), *owner]
     elif re.match(r'(safe_|full_)?(open|load|read|parse|from)', name):
@@ -621,7 +660,6 @@ def _inspect_py_ast(file_abs, root_abs, start=''):
             scan(fn.body, dict(env))
 
     scan(tree.body, dict(env))
-    extra_files.update(dict.fromkeys(_ignored_by_git(root_abs, [rel for rel, why in extra_files.items() if not why]), IGNORED))
     return dict(sys_dirs=sys_dirs, broken_sys_dirs=broken_sys_dirs, extra_files=extra_files, written=written, imports=imports)
 
 
@@ -741,7 +779,7 @@ def _named_files(script, root_abs, cwd=''):
     bases = [cwd] + [os.path.join(cwd, d) for d in re.findall(r'(?:^|[;&|({\n]|\b(?:then|do|else)\s)[^\S\n]*cd\s+["\']?([^\s"\';&|)]+)', text)]
     imports = [os.path.normpath(os.path.join(cwd, d)) for v in re.findall(r'PYTHONPATH=["\']?([^\s"\']+)', text) for d in v.split(':') if d]
     imports = [d for d in imports if os.path.isdir(d) and _in_root_rel(d, root_abs) is not None]
-    found, words, before = dict(scripts=[], settings=[], data=[], outside=[], absent=[]), [], ''
+    found, words, before = dict(scripts=[], settings=[], data=[], results=[], outside=[], absent=[]), [], ''
     for word in re.findall(r'[^\s\'"`=;:|&<>(){}\[\],$]+', text):
         words.append((before, word))
         before = word
@@ -750,7 +788,9 @@ def _named_files(script, root_abs, cwd=''):
         *dirs, low = word.lower().split('/')
         kind = 'scripts' if low.endswith(('.py', '.sh')) else 'settings' if low.endswith(_SETTINGS_EXT) else 'data'
         if kind != 'scripts' and _OUTPUT_FLAG.search(before.lower()):
-            continue
+            if kind == 'data':
+                continue
+            kind = 'results'
         if low.endswith('.json') and _CODE_STATIC_SKIP_DIRS.intersection(dirs):
             kind = 'data'
         for base in bases:
@@ -759,7 +799,7 @@ def _named_files(script, root_abs, cwd=''):
                 rel = _in_root_rel(path, root_abs)
                 if rel:
                     found[kind].append(rel)
-                elif rel is None and kind != 'data' and not os.path.isabs(word):
+                elif rel is None and kind in ('scripts', 'settings') and not os.path.isabs(word):
                     found['outside'].append(word)
                 break
     runs, brought = [], set(re.findall(r'>\s*["\']?([\w./+-]+)', script or ''))
@@ -783,6 +823,11 @@ def _trace_code(script, root_abs, declared_code=None, siblings=True, max_files=2
     also in `maybe`. `refused`: {path: why} of files that the code reads and that are not sent. `cache`: a dict that calls for the same
     directory share, to read each file once."""
     out, queue, seen_py, seed_rels, shells, beside, cache = set(), [], set(), [], set(), [], {} if cache is None else cache
+
+    def ignored(files):
+        if (key := ('ignored', *sorted(files))) not in cache:
+            cache[key] = _ignored_by_git(root_abs, key[1:])
+        return cache[key]
 
     def enqueue(rel):
         nr = _norm_code_rel(rel)
@@ -824,13 +869,14 @@ def _trace_code(script, root_abs, declared_code=None, siblings=True, max_files=2
                 seed_rels.append(f)
                 enqueue(f)
 
-    unresolved_raw, broken_sys, read, sure, written = [], [], {}, set(), set()
+    unresolved_raw, broken_sys, read, sure, written, kept = [], [], {}, set(), set(), {}
     qi, used = 0, None                                                       # what the command certainly uses, once that is known
     while qi < len(queue) or used is None:
         if qi == len(queue):
             used = set(out)
+            kept = ignored({f for f in beside if f not in out})
             for f in beside:
-                enqueue(f)
+                enqueue(f if f not in kept else '')
             continue
         cur_rel = queue[qi]
         qi += 1
@@ -871,8 +917,10 @@ def _trace_code(script, root_abs, declared_code=None, siblings=True, max_files=2
                 elif used is None:
                     unresolved_raw.append((cur_rel, mod, 'abs'))
     read.update({f: WRITTEN for f in written & read.keys() if not read[f]})
+    read.update(ignored({f for f, why in read.items() if not why}))
     out.update(f for f, why in read.items() if not why)
-    return dict(named, paths=sorted(out), maybe=out - used - sure, refused={f: read[f] for f in sorted(sure - out)}, seeds=seed_rels,
+    kept.update((f, read[f]) for f in sure)
+    return dict(named, paths=sorted(out), maybe=out - used - sure, refused={f: why for f, why in sorted(kept.items()) if f not in out}, seeds=seed_rels,
                 unresolved=unresolved_raw, broken_sys=broken_sys)
 
 
@@ -1085,7 +1133,7 @@ def ship_code(specs, root=None, say=lambda text: print(text, file=sys.stderr)):
             raise SystemExit(f"{name}: --code names {', '.join(gone)}, which is not in {root}. Paths are relative to the directory you submit from.")
         if '.' in code and _holds_home(root):
             raise SystemExit(f'{name}: this would send your whole home directory. Submit from the directory of the project, or name the files to send in --code.')
-        used = _trace_code(script, root, siblings=not code, cache=cache)
+        used = _trace_code(script, root, cache=cache)
         if code and (above := [f for f in used['outside'] if not f.endswith('.json')]):
             top = os.path.commonpath([root, *(os.path.normpath(os.path.join(root, f)) for f in above)])
             raise SystemExit(f"{name}: the command uses {', '.join(above[:3])}, but only files below {workdir.tilde(root)} can be sent. "
@@ -1099,10 +1147,11 @@ def ship_code(specs, root=None, say=lambda text: print(text, file=sys.stderr)):
         if has_perf_kit and 'tools/perf_kit' not in paths and _uses_perf_kit(script, paths, root):
             paths.append('tools/perf_kit')
         dirs = sorted({os.path.dirname(f) for f in used['paths'] if '/' in f and f.lower().endswith(_SOURCE_EXT)})
-        plan.append((sp, h, paths, dict(chosen=code, inputs=small, skip=mine + others, used=dirs)))
+        plan.append((sp, h, paths, used['maybe'], dict(chosen=code, inputs=small, skip=mine + others, used=dirs)))
         left_out.update({f: 'below # outputs=' for f in old - used['maybe'] if f not in paths})
         left_out.update({f: 'outside of this directory' for f in used['outside']})
         left_out.update({f: 'not found here' for f in used['absent']})
+        left_out.update({f: LIKE_RESULT for f in used['results'] if f not in paths and not _path_covered_by(f, mine + others)})
         left_out.update({f: 'data' for f in used['data'] if f not in paths and not _path_covered_by(f, inputs + mine + others)})
         left_out.update({f: why for f, why in used['refused'].items() if f not in paths and why not in ('cache', 'excluded')})
         left_out.update({f: f'over {CODE_MAX_FILE >> 20} MiB' if os.path.exists(os.path.join(root, f)) else 'not found here' for f in inputs
@@ -1111,7 +1160,7 @@ def ship_code(specs, root=None, say=lambda text: print(text, file=sys.stderr)):
             link_dir(root, os.path.join(os.path.expanduser(work), place))      # where the Hub looks for files of the project on this machine
     sent, packed, found = set(), {}, {}
     here = dir_id(root)
-    for sp, h, paths, how in plan:
+    for sp, h, paths, maybe, how in plan:
         hdr_out = sp.setdefault('header', {})
         hdr_out.update(code_dir=root, dir_id=here, place=place)
         if absent := [p for p in h.get('needs_files') or [] if not os.path.exists(os.path.join(root, p))]:      # a node may have the only copy
@@ -1136,7 +1185,9 @@ def ship_code(specs, root=None, say=lambda text: print(text, file=sys.stderr)):
         code = [os.path.normpath(p) for p in h.get('code') or ()]
         brought = [p for p in paths if (p in names or any(f.startswith(p.rstrip('/') + '/') for f in names)) and not (code and _path_covered_by(p, code))]
         if brought or not code:
-            found[bool(code), ', '.join(brought[:3]) + (f' and {len(brought) - 3} more' if len(brought) > 3 else '')] = None
+            sure = [p for p in brought if p not in maybe]
+            others = f"{len(brought) - len(sure)} other file{'s' * (len(brought) - len(sure) > 1)} that it may use" if len(sure) < len(brought) else ''
+            found[bool(code), ', and '.join(filter(None, [', '.join(sure[:3]) + (f' and {len(sure) - 3} more' if len(sure) > 3 else ''), others]))] = None
         if sha not in sent:
             post('/v1/code', dict(sha=sha, data=base64.b64encode(data).decode()))
             sent.add(sha)
@@ -1145,7 +1196,7 @@ def ship_code(specs, root=None, say=lambda text: print(text, file=sys.stderr)):
     if left_out:
         reasons = set(left_out.values())
         say(f'Not sent with the code: {_listed(left_out)}.'
-            + (' To send such a file anyway, name the file itself in --code.' if {'data', 'below # outputs=', LIKE_SECRET, LIKE_RESULT, WRITTEN, IGNORED} & reasons else
+            + (' To send such a file anyway, name the file itself in --code.' if {'data', 'below # outputs=', LIKE_SECRET, LIKE_RESULT, WRITTEN, IGNORED, UNSURE} & reasons else
                ' x-sched does not send secrets.' if 'secret' in reasons else '')
             + (f' Put files over {CODE_MAX_FILE >> 20} MiB into the directory of the project on the node yourself.' if any(why.endswith('MiB') for why in reasons) else ''))
     for declared, files in found:                    # What a job reads in other ways cannot be seen from here: `_base_` configs, make, ...

@@ -4,6 +4,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import shutil
 import subprocess
 import tarfile
 import tempfile
@@ -134,6 +135,7 @@ class ShipCodeTests(PackingCase):
         for script, expected in {
             "python3 tools/train.py --config=configs/a.yaml --out out.json > log.yaml": ["configs/a.yaml", "src/layers.py", "src/model.py", "tools/other.py", "tools/train.py"],
             "python3 job/step.py --save_config configs/a.yaml --dump-config=configs/b.yaml -o log.yaml": ["job/step.py"],
+            "python3 job/step.py --log-config configs/a.yaml --report_config=configs/b.yaml --log log.yaml": ["configs/a.yaml", "configs/b.yaml", "job/step.py"],
             "torchrun --nproc 2 $XP_WORK/tools/train.py --deepspeed ds_config.json": ["ds_config.json", "src/layers.py", "src/model.py", "tools/other.py", "tools/train.py"],
             "python -m pkg.run": ["pkg/__init__.py", "pkg/part.py", "pkg/run.py"],
             "python3 job/step.py --cfg ds_config.json --resume runs/last.json": ["ds_config.json", "job/step.py"],
@@ -143,6 +145,7 @@ class ShipCodeTests(PackingCase):
         }.items():
             with self.subTest(script):
                 self.assertEqual(self.ship(script)[0], expected)
+        self.assertIn("Not sent with the code: configs/b.yaml (probably a result); log.yaml, out.json (probably a result).", self.ship("python3 job/step.py --out out.json -o log.yaml --save-config configs/b.yaml")[1])
         used = xctl.dir_files("python3 tools/train.py --config configs/a.yaml", str(self.root))
         self.assertEqual(used["dir_needs"], ["tools/train.py"])
         self.assertEqual(sorted(used["dir_files"]), ["configs/a.yaml", "src/layers.py", "src/model.py", "tools/train.py"], "unrelated neighbours are not compared")
@@ -203,6 +206,8 @@ def read(): open(words); Path("steps.txt").read_text(); Path("steps.txt").write_
         self.assertIn("best.json, last.json, steps.txt, table.csv (the code writes it); eval/metrics.txt (the code writes it); runs/x.json (probably a result)", said,
                       "but nothing is said about plot.py if the command does not use it")
         self.assertIn("eval/metrics.txt", self.ship("python3 train.py", code=["eval/metrics.txt"])[0])
+        self.write(**{"sweep.py": "yaml.safe_load(open('sweep.yaml')); wandb.save('sweep.yaml')", "sweep.yaml": ""})
+        self.assertIn("sweep.yaml", self.ship("python3 sweep.py")[0], "that uploads the file")
 
     def test_what_git_ignores_is_not_sent_unless_the_command_names_it(self):
         self.write(**{"train.py": "import model\nopen('local.yaml'); open('shared.yaml')", "model.py": "", "local.yaml": "key: K", "shared.yaml": "", ".gitignore": "local.yaml\n"})
@@ -213,6 +218,44 @@ def read(): open(words); Path("steps.txt").read_text(); Path("steps.txt").write_
         self.assertIn("Not sent with the code: local.yaml (ignored by Git). To send such a file anyway,", said)
         for header in (dict(), dict(code=["local.yaml"])):
             self.assertIn("local.yaml", self.ship("python3 train.py" + (" --config local.yaml" if not header else ""), **header)[0])
+        self.write(**{"my_keys.py": "KEY = 1", "used_local.py": "", ".gitignore": "local.yaml\n*_local.py\nmy_*\n", "train.py": "import model, used_local"})
+        names, said, _ = self.ship("python3 train.py")
+        self.assertEqual(names, ["model.py", "train.py", "used_local.py"], "a module is sent if it is imported, not because it is next to the script")
+        self.assertIn("Not sent with the code: my_keys.py (ignored by Git).", said)
+
+    def test_git_is_asked_about_files_behind_links_and_in_other_repositories(self):
+        read = "".join(f"open({f!r})\n" for f in ("cfg/s.yaml", "sub/a.yaml", "sub/mine.yaml", "local.yaml", "there.yaml", "here.yaml"))
+        self.write(**{"p/train.py": read, "p/real/s.yaml": "", "p/local.yaml": "key: K", "p/sub/a.yaml": "", "p/sub/mine.yaml": "key: K", "p/sub/.gitignore": "mine.yaml",
+                      "p/.gitignore": "local.yaml\nhere.yaml\nprivate/", "p/private/x.yaml": "key: K"})
+        self.root = self.root / "p"
+        (self.root / "cfg").symlink_to("real")
+        (self.root / "there.yaml").symlink_to("private/x.yaml")
+        (self.root / "here.yaml").symlink_to("real/s.yaml")
+        for repo in (self.root / "sub", self.root):
+            subprocess.run(["git", "init", "-q", str(repo)], check=True)
+        names, said, _ = self.ship("python3 train.py")
+        self.assertEqual(names, ["cfg/s.yaml", "sub/a.yaml", "train.py"])
+        self.assertIn("Not sent with the code: here.yaml, local.yaml, there.yaml (ignored by Git); sub/mine.yaml (ignored by Git).", said)
+
+        for git in (self.root / "sub" / ".git", self.root / ".git"):
+            shutil.rmtree(git)
+        (self.root / ".git").write_text("gitdir: /nowhere")                                  # a copy of a worktree or a submodule
+        names, said, _ = self.ship("python3 train.py")
+        self.assertEqual(names, ["train.py"])
+        self.assertIn("here.yaml, local.yaml, there.yaml (Git cannot say if it is ignored)", said)
+        with self.assertRaisesRegex(SystemExit, r"Git cannot say which files of .*/p it ignores: fatal: not a git repository.*\. Fix that, or name single files in --code\."):
+            self.ship("python3 train.py", code=["."])
+        self.assertIn("local.yaml", self.ship("python3 train.py", code=["local.yaml"])[0])
+        with mock.patch.dict(os.environ, PATH=""), self.assertRaisesRegex(SystemExit, "Git cannot say which files .*No such file"):
+            self.ship("python3 train.py", code=["."])
+
+        (self.root / ".git").unlink()
+        subprocess.run(["git", "init", "-q", str(self.root.parent)], check=True)             # for example, the home directory with only a few files in it
+        (self.root.parent / ".gitignore").write_text("*")
+        self.assertIn("local.yaml", self.ship("python3 train.py")[0], "a repository around the project that ignores all of it says nothing about it")
+        subprocess.run(["git", "init", "-q", str(self.root)], check=True)
+        (self.root / ".gitignore").write_text("*\n!*.py\n!*/\n!s.yaml")
+        self.assertEqual(self.ship("python3 train.py")[0], ["cfg/s.yaml", "train.py"], "the opposite way to write a .gitignore")
 
     def test_the_settings_of_hydra(self):
         main = "import hydra\n@hydra.main(config_path={!r}, config_name='config')\ndef main(cfg): pass\n"
@@ -255,18 +298,19 @@ def read(): open(words); Path("steps.txt").read_text(); Path("steps.txt").write_
     def test_says_what_was_sent(self):
         self.write(**{"a.py": "", "b.py": "", "c.py": "", "d.py": "", "conf/x.yaml": "", "conf/my_token.yaml": ""})
         self.assertEqual(self.ship("make train")[:2], ([], "No code was sent. If the job needs files of the project, add --code ."))
-        self.assertEqual(self.ship("python3 a.py")[1], "Sent the code that the command uses: a.py, b.py, c.py and 1 more. A node has other files "
-                                                    "only as earlier jobs brought them. To send the whole project, add --code .")
+        self.assertEqual(self.ship("python3 a.py; python3 b.py; bash e.sh")[1], "Not sent with the code: e.sh (not found here). Sent the code that the command uses: a.py, b.py, "
+                         "and 2 other files that it may use. A node has other files only as earlier jobs brought them. To send the whole project, add --code .")
+        self.assertIn("uses: a.py, b.py, c.py and 1 more. A", self.ship("python3 a.py b.py c.py d.py")[1])
         cmd = "python3 a.py --config conf/my_token.yaml"
-        self.assertEqual(self.ship(cmd, code=["a.py"])[:2], (["a.py"], "Not sent with the code: conf/my_token.yaml (looks like a secret). "
-                                                                       "To send such a file anyway, name the file itself in --code."))
-        self.assertEqual(self.ship(cmd, code=["a.py", "conf/my_token.yaml"])[:2], (["a.py", "conf/my_token.yaml"], ""))
-        self.assertIn("Sent the code that the command uses: a.py, b.py, c.py and 1 more.", self.ship(cmd)[1], "not the token")
+        self.assertEqual(self.ship(cmd, code=["a.py"])[:2], (["a.py", "b.py", "c.py", "d.py"], "Not sent with the code: conf/my_token.yaml (looks like a secret). "
+                         "To send such a file anyway, name the file itself in --code. Also sent what the command uses: 3 other files that it may use."))
+        self.assertIn("conf/my_token.yaml", self.ship(cmd, code=["conf/my_token.yaml"])[0])
+        self.assertIn("Sent the code that the command uses: a.py, and 3 other files that it may use.", self.ship(cmd)[1], "not the token")
         many = {f"img/{i}.npy": "data" for i in range(9)} | {f"{i}.pt": "data" for i in range(7)} | {".env": "secret", "x/a.npy": "data", "x/.env": "secret"}
         self.assertEqual(xctl._listed(many), ".env (secret); 0.pt, 1.pt, 2.pt, 3.pt, 4.pt and 2 more (data); img/ (9 files, data); x/.env (secret); x/a.npy (data)")
         self.assertRegex(xctl._listed({f"d{i}/x.npy": "data" for i in range(20)}), r"d9/x.npy \(data\).*; and more in 8 other places$|; and more in 8 other places$")
         self.write(**{".env": "K", "x/run.log": ""})
-        self.assertEqual(self.ship(cmd.split(" --")[0], code=["a.py", ".env"])[:2], (["a.py"], "Not sent with the code: .env (secret). x-sched does not send secrets."))
+        self.assertEqual(self.ship("make", code=["a.py", ".env"])[:2], (["a.py"], "Not sent with the code: .env (secret). x-sched does not send secrets."))
         self.assertEqual(self.ship("make train", code=["x"])[0], ["x/run.log"])
         (self.root / "x" / "run.log").unlink()
         self.assertEqual(self.ship("make train", code=["x"])[:2], ([], f"Nothing was sent: {self.root} has no files that go along with a job."))
@@ -284,7 +328,7 @@ def read(): open(words); Path("steps.txt").read_text(); Path("steps.txt").write_
                                "Also sent what the command uses: train.py, configs/a.yaml.")
         self.assertEqual(self.ship(cmd, code=[str(self.root / "src")])[0], names, "an absolute path into the project")
         self.write(**{"run.py": "import util", "util.py": "", "other.py": ""})
-        self.assertEqual(self.ship("python3 run.py", code=["src"])[0], ["run.py", "src/m.py", "util.py"], "with its modules, but not those that it does not import")
+        self.assertEqual(self.ship("python3 run.py", code=["src"])[0], ["other.py", "run.py", "src/m.py", "train.py", "util.py"], "all that is sent without --code, and src")
         for name in ("run.py", "util.py", "other.py"):
             (self.root / name).unlink()
         self.assertEqual(self.ship(cmd, code=["."])[0], ["configs/a.yaml", "data/big.csv", "data/x.csv", "src/m.py", "train.py"])
@@ -308,15 +352,22 @@ def read(): open(words); Path("steps.txt").read_text(); Path("steps.txt").write_
         self.assertEqual(header["keep_files"], ["gone.bin"], "a node may have it")
 
     def test_code_exclude_applies_as_soon_as_it_is_saved(self):
+        state = self.root.parent / "state"
+        state.mkdir()
         for name, doc in (("xctl.json", dict(hub="http://h", code_exclude=["old"])), ("cluster.json", dict(code_exclude=["(^|/)mine/"]))):
-            (self.root / name).write_text(json.dumps(doc))
-        with mock.patch.dict(os.environ, XK_STATE_DIR=str(self.root)):
-            self.assertEqual(self.client_file(), dict(hub="http://h", code_exclude=["(^|/)mine/"]))
-            (self.root / "cluster.json").write_text("{}")
-            os.utime(self.root / "cluster.json", (1, 1))
-            self.assertFalse(self.client_file()["code_exclude"])
-            (self.root / "cluster.json").unlink()
-            self.assertEqual(self.client_file()["code_exclude"], ["old"], "on a machine without the cluster file")
+            (state / name).write_text(json.dumps(doc))
+        self.write(**{"a.py": "", "mine/x.py": "", "old.py": ""})
+        with mock.patch.dict(os.environ, XK_STATE_DIR=str(state)), mock.patch.object(xctl, "client_file", self.client_file):
+            self.assertEqual(self.client_file()["hub"], "http://h")
+            self.assertEqual(self.packed("a.py", "mine", "old.py")[0], ["a.py", "old.py"])
+            for text, why in (('{"code_exclude": ["(^|/)mine/"],}', "line 1 column"), ("[]", "not a JSON object")):
+                (state / "cluster.json").write_text(text)
+                with self.assertRaisesRegex(SystemExit, f"Nothing was sent, because .*cluster.json cannot be read and may name files to leave out: .*{why}"):
+                    self.packed("a.py", "mine")
+            (state / "cluster.json").write_text("{}")
+            self.assertEqual(self.packed("a.py", "mine", "old.py")[0], ["a.py", "mine/x.py", "old.py"])
+            (state / "cluster.json").unlink()
+            self.assertEqual(self.packed("a.py", "mine", "old.py")[0], ["a.py", "mine/x.py"], "on a machine without the cluster file")
         self.settings["code_exclude"] = ["(mine"]
         self.write(**{"a.py": ""})
         with self.assertRaisesRegex(SystemExit, r"code_exclude in cluster.json has '\(mine', which is not a regular expression"):
@@ -347,6 +398,8 @@ def read(): open(words); Path("steps.txt").read_text(); Path("steps.txt").write_
         self.assertEqual(names, ["eval.py", "exp/a.yaml"], "the settings of a run may be where its results go")
         self.assertIn("Not sent with the code: eval/a.json (below # outputs=); exp/last.yaml (below # outputs=).", said)
         self.assertIn("eval/a.json", self.ship("python3 eval.py", outputs=["eval/a.json"], code=["eval/a.json"])[0], "unless it is named")
+        for same in ("./eval/a.json", "eval//a.json", "eval/./a.json", '"eval/a.json"', "./eval", "eval/."):
+            self.assertEqual(self.ship("python3 eval.py", outputs=[same], code=["."])[0], ["eval.py", "exp/a.yaml", "exp/last.yaml", "exp/net.py", "made.sh"], same)
         with mock.patch.object(xctl, "parent_outputs", return_value={"train": [f"{workdir.place(str(self.root))}/{o}" for o in ("exp", "made.sh")]}):
             names, said, _ = self.ship("bash made.sh\npython3 exp/net.py --config exp/a.yaml", after=["train"])
         self.assertIn("exp/net.py", names)

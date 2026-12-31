@@ -148,7 +148,7 @@ A node may have another version of the project. The job uses that version, and x
 
 Every other node keeps a copy in its workspace, which is `~/workspace` unless you set `work` for the node. Each project has its own directory there: the code of `~/proj/a` goes to `~/workspace/proj/a`, and that of `/data/a` to `~/workspace/data/a`. A project goes to a directory like `~/workspace/my_proj-3f9a1c` instead if its path has spaces or other special characters, or if another project has that directory already. Once a project has a directory, it keeps it. The job runs there, so the files that it writes are there too.
 
-**`x-sched ctl submit`** and `plan` always send the files that the command uses: the scripts and settings files that it names, the local modules that they import, and small text files that the code names where it reads them, as in `open("configs/a.yaml")` or the `config_path` of Hydra. x-sched cannot see everything that a program opens, such as `_base_` configs or whatever `make` starts. The submission lists what it sent. A node has the other files of the project only if an earlier job brought them, and maybe in an old version. `--code` adds more files, and `--code .` everything.
+**`x-sched ctl submit`** and `plan` always send the files that the command uses: the scripts and settings files that it names, the local modules that they import, the other modules next to a script, and small text files that the code names where it reads them, as in `open("configs/a.yaml")` or the `config_path` of Hydra. x-sched cannot see everything that a program opens, such as `_base_` configs or whatever `make` starts. The submission lists what it sent. A node has the other files of the project only if an earlier job brought them, and maybe in an old version. `--code` adds more files, and `--code .` everything.
 
 **What stays behind.** The submission lists it.
 
@@ -156,6 +156,7 @@ Every other node keeps a copy in its workspace, which is `~/workspace` unless yo
 - Data files such as `.npy` or `.pt`, unless you name the file itself in `--code` or `# needs_files=`.
 - Files over 20 MiB. Put them into the project's directory on the node yourself. With `# needs_files=` a job runs only where its files are. If no node has them, it fails and says so. A job for one node (`--node`) waits until they are there.
 - Files that the code reads, if it also writes them, if Git ignores them, or if they are in a directory such as `outputs/` or `logs/`. They are probably results or settings for this machine only. Name the file in the command or in `--code` to send it. With `--code .` only what Git ignores stays behind.
+- Modules next to a script if Git ignores them and no import names them.
 - Links to directories, and links to hidden files or to files of other users outside of the project.
 - Paths in `code_exclude` in `cluster.json`, a list of regular expressions. These are not listed.
 - Local copies of what the job, or a job it comes `--after`, declares as `# outputs=`. Source code among them, and files that the code reads, are listed. Source code is sent if the command uses modules from the same directory, such as `models/net.py` with `# outputs=models`.
