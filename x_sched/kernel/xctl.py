@@ -972,8 +972,33 @@ def submit_args(p):
               '--item-proto', '--fairness-group', '--privacy', '--pools', '--requires-cap', '--outputs', '--code', '--needs-files',
               '--halving', '--issuer', '--agent', '--session', '--watch-eta', '--on-timeout') + tuple('--' + g.replace('_', '-') for g in GATE_FLAGS):
         p.add_argument(k)
-    for k in ('--priority', '--cpu', '--cpu-max', '--max-retries', '--array', '--max-workers', '--smoked', '--gpus'):
+    p.add_argument('--priority', type=int, help='Priority (smaller number = higher priority: 1=urgent, 3/5=normal, 9=low)')
+    for k in ('--cpu', '--cpu-max', '--max-retries', '--array', '--max-workers', '--smoked', '--gpus'):
         p.add_argument(k, type=int)
+
+
+def _warn_priority_polarity(priority, *, op='submit', task='', script=''):
+    """Warn when callers pass priority > 10 (x-sched uses smaller number = higher priority)."""
+    val = priority
+    if val is None and script:
+        m = re.search(r'(?m)^#\s*priority\s*=\s*(-?\d+)\b', script)
+        if m:
+            val = int(m.group(1))
+    if val is None:
+        return ''
+    try:
+        iv = int(val)
+    except (TypeError, ValueError):
+        return ''
+    if iv <= 10:
+        return ''
+    who = f' {task}' if task else ''
+    msg = (
+        f'[xctl hint] x-sched priority uses smaller-is-higher (1=urgent, 3/5=normal, 9=low); '
+        f'{op}{who} priority={iv} ranks BELOW smaller numbers. Use 1 or 2 to raise priority.'
+    )
+    print(msg, file=sys.stderr)
+    return msg
     for k in ('--gpu-gib', '--est-h', '--host-mem-gib', '--smoke-util', '--sm'):
         p.add_argument(k, type=float)
     for k in ('--anywhere', '--resumable', '--filler', '--exclusive-gpu', '--auto-promote'):
@@ -989,6 +1014,7 @@ def spec_from_args(a, filler=False):
     h = dict(gpu_gib=a.gpu_gib, gpus=a.gpus, cpu=a.cpu, priority=a.priority, line=a.line, card=a.card, est_h=a.est_h, host_mem_gib=a.host_mem_gib,
              max_retries=a.max_retries, why=a.why, pin_reason=a.pin_reason, items=a.array, item_proto=a.item_proto,
              fairness_group=a.fairness_group, privacy=a.privacy, max_workers=a.max_workers, sm=a.sm)
+    _warn_priority_polarity(a.priority, op='submit', task=getattr(a, 'name', ''), script=script)
     for k in ('needs', 'machines', 'after', 'pools', 'requires_cap', 'outputs', 'code', 'needs_files'):
         v = getattr(a, k, None)
         if v is not None:
@@ -1473,9 +1499,9 @@ def main(argv=None):
         g = sub.add_parser(c)
         g.add_argument('name')
         g.add_argument('gib', type=float)
-    sp = sub.add_parser('set-priority')
+    sp = sub.add_parser('set-priority', help='Update task priority (smaller number = higher priority: 1=urgent, 3/5=normal, 9=low)')
     sp.add_argument('name')
-    sp.add_argument('priority', type=int)
+    sp.add_argument('priority', type=int, help='Smaller number = higher priority (1=urgent, 3/5=normal, 9=low)')
     ga = sub.add_parser('gpu-access')
     for k in ('host', 'index', 'state'):
         ga.add_argument(k)
@@ -1676,7 +1702,11 @@ def main(argv=None):
     if a.op in ('set-gpu', 'set-ram'):
         return j(post('/v1/update', dict(task=a.name, fields={'vram' if a.op == 'set-gpu' else 'ram': a.gib})))
     if a.op == 'set-priority':
-        return j(post('/v1/update', dict(task=a.name, fields=dict(priority=a.priority))))
+        warn = _warn_priority_polarity(a.priority, op='set-priority', task=a.name)
+        res = post('/v1/update', dict(task=a.name, fields=dict(priority=a.priority)))
+        if warn and isinstance(res, dict):
+            res = dict(res, priority_convention='smaller_is_higher', priority_warning=warn)
+        return j(res)
     if a.op == 'gpu-access':
         setting = dict(state=a.state, note=a.note, since=time.strftime('%Y-%m-%dT%H:%M:%S%z'), by=os.environ.get('XP_ACTOR', 'xctl'))
         if a.evict:
