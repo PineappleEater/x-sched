@@ -350,8 +350,9 @@
     for (const e of drawn) {
       const { ts, values, gaps = [] } = e.series;
       c.strokeStyle = e.color;
-      c.lineWidth = highlight && e.key === String(highlight) ? 2 : 1.2;
+      c.lineWidth = highlight && e.key === String(highlight) ? 2.2 : 1.4;
       c.lineJoin = "round";
+      c.lineCap = "round";
       c.globalAlpha = s.alpha[e.key] ?? 1;
       c.beginPath();
       let prev = null;
@@ -406,7 +407,7 @@
       labels.push({ e, y: Math.max(T, Math.min(T + ph, y(e.series.values[i]))) });
     }
     labels.sort((a, b) => a.y - b.y);
-    const GAP = 13;
+    const GAP = 15;
     for (let k = 1; k < labels.length; k++)
       labels[k].y = Math.max(labels[k].y, labels[k - 1].y + GAP);
     if (labels.length && labels.at(-1).y > T + ph) {
@@ -414,12 +415,22 @@
       for (let k = labels.length - 2; k >= 0; k--)
         labels[k].y = Math.min(labels[k].y, labels[k + 1].y - GAP);
     }
+    if (labels.length && labels[0].y < T) {
+      labels[0].y = T;
+      for (let k = 1; k < labels.length; k++)
+        labels[k].y = Math.max(labels[k].y, labels[k - 1].y + GAP);
+    }
     s.labelBoxes = [];
+    const labelBg = text("--surface", "#14161b");
     for (const { e, y: py } of labels) {
       s.labelBoxes.push({ key: e.key, y: py });
-      c.globalAlpha = highlight ? (e.key === String(highlight) ? 1 : 0.3) : 0.82;
+      c.globalAlpha = highlight ? (e.key === String(highlight) ? 1 : 0.28) : 0.9;
+      c.font = (e.key === "pool" ? "600 " : "500 ") + "11.5px Inter,sans-serif";
+      c.lineJoin = "round";
+      c.lineWidth = 3;
+      c.strokeStyle = labelBg;
+      c.strokeText(e.label, L + pw + 8, py, R - 10);
       c.fillStyle = e.color;
-      c.font = (e.key === "pool" ? "bold " : "") + "12px Inter,sans-serif";
       c.fillText(e.label, L + pw + 8, py, R - 10);
     }
     c.globalAlpha = 1;
