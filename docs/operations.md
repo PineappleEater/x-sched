@@ -13,6 +13,9 @@ Keep **code** and **private cluster state** separate:
 # Compile cluster.json and bring up Hub (:18800), Panel (:8791), SSH tunnels, and Agents
 x-sched up ~/.xkernel/cluster.json
 
+# `up` prints the dashboard link with a sign-in token. Open it once per browser, or run `up` again to print it again.
+# Hub on a server? Forward the port first: ssh -L 8791:127.0.0.1:8791 <hub-host>
+
 # Preview compilation without starting processes
 x-sched up ~/.xkernel/cluster.json --dry-run
 
@@ -45,6 +48,15 @@ Because `~/.xkernel/hub.db` is backward-compatible across point releases (and v3
 
 ```bash
 CS_TARGET_HOST=my-hub-host CS_TARGET_DIR=~/x-sched CS_BRANCH=v2.2.0 bash scripts/deploy_prod.sh
+```
+
+Agents newer than 3.4.1 ignore a Hub that does not sign its replies, and `x-sched up` of an older version does not replace a running agent. To go back to 3.4.1 or older with pip, stop the agents first. Running jobs continue.
+
+```bash
+x-sched down                                                       # with the newer version
+ssh gpu01 'kill $(cat ~/.xkernel/pids/agent-gpu01.pid)'            # once for every remote node
+pip install x-sched==3.4.1
+x-sched up
 ```
 
 ---

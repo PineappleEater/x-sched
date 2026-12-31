@@ -5,6 +5,7 @@ import dataclasses
 import json
 import os
 import re
+import socketserver
 import sys
 import threading
 import time
@@ -12,6 +13,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlparse
 
 from . import solver
+from .agent import sign_reply
 from .schema import to_doc
 
 ALIVE = ('starting', 'running')
@@ -20,6 +22,7 @@ ALIVE = ('starting', 'running')
 def make_handler(hub):
     class H(BaseHTTPRequestHandler):
         protocol_version = 'HTTP/1.1'
+        reply_key = None                                 # key of the authenticated caller; set per request
 
         def log_message(self, *a):
             pass
@@ -29,6 +32,8 @@ def make_handler(hub):
             self.send_response(code)
             self.send_header('Content-Type', 'application/json' if raw is None else 'text/x-python')
             self.send_header('Content-Length', str(len(data)))
+            if self.reply_key:                           # proves to the caller that this is its own Hub
+                self.send_header('X-XK-Reply-Sig', sign_reply(self.reply_key, self.headers.get('X-XK-Sig', ''), code, data))
             self.end_headers()
             self.wfile.write(data)
 
@@ -39,6 +44,10 @@ def make_handler(hub):
             self.route('POST')
 
         def route(self, method):
+            n = int(self.headers.get('Content-Length') or 0)
+            body = self.rfile.read(n) if n else b''
+            who = hub.auth(method, self.path, body, self.headers)
+            self.reply_key = hub.keys[who] if who else None
             # Loopback-only /v1/health verifying hub main-loop liveness
             # and exposing read-only per-host running attempt counts for watchdog safety checks.
             if method == 'GET' and self.path.split('?', 1)[0] == '/v1/health':
@@ -62,9 +71,6 @@ def make_handler(hub):
                 peer_ip = (self.client_address[0] if self.client_address else '')
                 if peer_ip in ('127.0.0.1', '::1'):
                     return self.reply(200, hub.call(hub.drive_lease_snapshot, time.time()))
-            n = int(self.headers.get('Content-Length') or 0)
-            body = self.rfile.read(n) if n else b''
-            who = hub.auth(method, self.path, body, self.headers)
             if not who:
                 return self.reply(401, dict(error='authentication failed'))
             u = urlparse(self.path)
@@ -278,6 +284,10 @@ def why(hub, name, unpin=False):
 
 class _ReusableHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
+
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)     # HTTPServer also looks up the host name, which takes seconds with a slow DNS
+        self.server_name, self.server_port = self.server_address[:2]
 
     def handle_error(self, request, client_address):
         _, exc, _ = sys.exc_info()

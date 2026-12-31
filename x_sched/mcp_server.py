@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any, BinaryIO
 
 from . import __version__
-from .cli import _auto_job_name, _parse_gib
+from .cli import _auto_job_name, _parse_gib, job_log, remote_quote
 from .kernel import cluster as cluster_mod
 from .kernel import provenance as prov_mod
 from .kernel import schema as schema_mod
@@ -408,45 +408,21 @@ def _tool_job_logs(args: dict[str, Any]) -> dict[str, Any]:
         return {"name": name, "state": doc["task"].get("state"), "lines": [], "note": "Job has not started yet."}
 
     host = str(atts[-1].get("host") or "")
-    state_dir = Path(os.environ.get("XK_STATE_DIR", "~/.xkernel")).expanduser()
-    agent_root = ""
-    ssh_alias = ""
-    acfg_p = state_dir / f"agent-{host}.json"
-    if acfg_p.is_file():
-        try:
-            agent_root = str((json.loads(acfg_p.read_text(encoding="utf-8")) or {}).get("root") or "")
-        except (OSError, ValueError):
-            pass
-    cpath = cluster_mod.find_cluster_config()
-    if cpath and cpath.is_file():
-        try:
-            cdoc = json.loads(cpath.read_text(encoding="utf-8")) or {}
-            nd = (cdoc.get("nodes") or {}).get(host) or {}
-            ssh_alias = str(nd.get("ssh") or "")
-            if not agent_root:
-                agent_root = str(nd.get("root") or "")
-        except (OSError, ValueError):
-            pass
-    if not agent_root:
-        agent_root = str(state_dir / "agents" / host)
-
+    ssh_alias, log_path = job_log(name, host)
+    found = {"name": name, "host": host, "log_path": log_path}
     if not ssh_alias:
-        log_path = Path(os.path.expanduser(agent_root)) / "logs" / f"{name}.log"
-        if not log_path.is_file():
-            return {"name": name, "host": host, "log_path": str(log_path), "lines": [], "note": "Log file not found yet."}
-        text = log_path.read_text(encoding="utf-8", errors="replace")
-        tail = text.splitlines()[-lines_n:]
-        return {"name": name, "host": host, "log_path": str(log_path), "lines": tail}
+        if not os.path.isfile(log_path):
+            return {**found, "lines": [], "note": "Log file not found yet."}
+        text = Path(log_path).read_text(encoding="utf-8", errors="replace")
+        return {**found, "lines": text.splitlines()[-lines_n:]}
 
-    remote_log = f"{agent_root.rstrip('/')}/logs/{name}.log"
     r = subprocess.run(
-        ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", ssh_alias,
-         f"tail -n {lines_n} {shlex.quote(remote_log)}"],
+        ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", ssh_alias, f"tail -n {lines_n} {remote_quote(log_path)}"],
         capture_output=True, text=True, timeout=15,
     )
     if r.returncode != 0:
-        return {"name": name, "host": host, "log_path": remote_log, "lines": [], "error": (r.stderr or f"ssh rc={r.returncode}").strip()}
-    return {"name": name, "host": host, "log_path": remote_log, "lines": r.stdout.splitlines()}
+        return {**found, "lines": [], "error": (r.stderr or f"ssh rc={r.returncode}").strip()}
+    return {**found, "lines": r.stdout.splitlines()}
 
 
 def _tool_why_job(args: dict[str, Any]) -> dict[str, Any]:

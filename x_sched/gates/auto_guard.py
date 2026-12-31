@@ -59,7 +59,7 @@ def ensure(deployment: dict, *, disabled: bool = False) -> dict:
         env["PYTHONPATH"] = os.pathsep.join(filter(None, (root, env.get("PYTHONPATH"))))
         with (state / "logs" / "guard.log").open("ab") as log:
             proc = subprocess.Popen(
-                [sys.executable, "-m", "x_sched.gates.auto_guard"], env=env,
+                [sys.executable, "-m", "x_sched.gates.auto_guard", str(state)], env=env,
                 stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
                 start_new_session=True, pass_fds=(lease.fileno(),),
             )

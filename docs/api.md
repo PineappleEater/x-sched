@@ -14,6 +14,14 @@ Every endpoint except the loopback-only read probes (`/v1/health` and loopback `
 <METHOD>\n<PATH_WITH_QUERY>\n<X-XK-Ts>\n<SHA256_HEX(RAW_BODY)>
 ```
 
+The Hub signs every reply to an authenticated request in `X-XK-Reply-Sig`: lowercase hex `HMAC-SHA256(key, payload)` with the caller's key, where `payload` is:
+
+```text
+reply\n<X-XK-Sig of the request>\n<HTTP status>\n<SHA256_HEX(RAW_BODY)>
+```
+
+Clients must check it before using a reply. Any local account can listen on the Hub's port while the Hub or its SSH tunnel is down, and an agent runs what its Hub tells it to. The bundled agent, CLI, MCP server and dashboard reject replies without a valid signature.
+
 Principals listed in `hub.json -> admins` (default `["admin", "panel"]`) may call mutating admin endpoints (`/v1/submit`, `/v1/cancel`, `/v1/retry`, `/v1/update`, `/v1/family`, `/v1/stage`, `/v1/policy`, `/v1/portable`, `POST /v1/code`). Non-admin host principals may only poll, post telemetry, lease array items, fetch code/agent bundles, and read status endpoints.
 
 ---

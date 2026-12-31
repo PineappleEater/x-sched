@@ -113,6 +113,16 @@ def sign(key: bytes, method: str, path: str, body: bytes, ts: str) -> str:
     return hmac.new(key, msg, hashlib.sha256).hexdigest()
 
 
+def sign_reply(key: bytes, req_sig: str, status: int, body: bytes) -> str:
+    """Sign a Hub reply together with the request it answers, so a recorded reply cannot be reused for another request."""
+    msg = f'reply\n{req_sig}\n{int(status)}\n{hashlib.sha256(body).hexdigest()}'.encode()
+    return hmac.new(key, msg, hashlib.sha256).hexdigest()
+
+
+class UnverifiedHub(OSError):
+    """The reply was not signed with this cluster's key, so nothing in it (jobs, agent code) may be trusted."""
+
+
 def fsha(path: str) -> str:
     """Return hex SHA-256 digest of a single file."""
     h = hashlib.sha256()
@@ -136,7 +146,10 @@ def tree_sha256(path: str) -> str:
 
 
 class Client:
-    """HMAC-signed JSON HTTP client (bypasses system proxies; hub is on loopback or private network)."""
+    """HMAC-signed JSON HTTP client (bypasses system proxies; hub is on loopback or private network).
+
+    Replies are verified too. On a shared server any local account can listen on the Hub's port while the Hub or its
+    SSH tunnel is down, and the agent runs whatever its Hub tells it to."""
 
     def __init__(self, hub: str, who: str, key: bytes):
         self.hub, self.who, self.key = hub.rstrip('/'), who, key
@@ -145,10 +158,14 @@ class Client:
     def call(self, method, path, obj=None, timeout=30.0, raw=False):
         body = json.dumps(obj).encode() if obj is not None else b''
         ts = repr(time.time())
+        sig = sign(self.key, method, path, body, ts)
         req = urllib.request.Request(self.hub + path, data=body if method == 'POST' else None, method=method, headers={
-            'Content-Type': 'application/json', 'X-XK-Id': self.who, 'X-XK-Ts': ts, 'X-XK-Sig': sign(self.key, method, path, body, ts)})
+            'Content-Type': 'application/json', 'X-XK-Id': self.who, 'X-XK-Ts': ts, 'X-XK-Sig': sig})
         with self.opener.open(req, timeout=timeout) as r:
-            data = r.read()
+            data, status, got = r.read(), r.status, r.headers.get('X-XK-Reply-Sig') or ''
+        if not self.key or not hmac.compare_digest(got.encode('utf-8', 'replace'), sign_reply(self.key, sig, status, data).encode()):
+            raise UnverifiedHub(f"the reply from {self.hub} is not signed with this cluster's key: "
+                                'an older Hub is still running, or another program is using its port')
         return data if raw else json.loads(data)
 
 

@@ -24,7 +24,7 @@ def _start_test_server(personal_cfg=None, dash_extra=None):
     st = _server.State(_demo.DemoHub(), _server.History(':memory:'), _server.Adapter(dash, {}), tmpl)
     srv = _server.FastThreadingHTTPServer(
         ('127.0.0.1', 0),
-        _server.make_handler(st, _server.Writes(st), dash, personal_cfg=personal_cfg),
+        _server.make_handler(st, _server.Writes(st), dash, personal_cfg=personal_cfg, login=_server._auth.Login(None, required=False)),
     )
     t = threading.Thread(target=srv.serve_forever, daemon=True)
     t.start()

@@ -2,13 +2,7 @@
 
 ## Supported Versions
 
-Security fixes are maintained on the current development line and the latest minor release:
-
-| Version | Supported |
-| ------- | --------- |
-| `3.0.x` | Yes |
-| `2.x` | End of life (upgrade to `3.0.x`) |
-| `< 2.0` | No |
+Security fixes go into `main` and the next release. Only the latest release is supported.
 
 ## Reporting a Vulnerability
 
@@ -32,6 +26,21 @@ Please include as much of the following as you can:
 - **Acknowledgment**: within 72 hours.
 - **Triage & status update**: within 7 days with a confirmation or request for details.
 - **Coordinated disclosure**: we will work with you on a fix and advisory before public disclosure.
+
+## What x-sched Protects on a Shared Server
+
+x-sched runs on servers where other people have accounts, and every local account can connect to a loopback port.
+
+- **Hub and agents**: requests and replies are signed with per-node keys (HMAC-SHA256). An agent ignores commands and
+  updates that its own Hub did not sign, so another account cannot run code as you by taking over the Hub's port.
+- **Dashboard**: only someone with the sign-in link printed by `x-sched up` can see or change anything. The link holds a
+  token derived from the dashboard's key. Treat it like a password. To revoke it, delete `~/.xkernel/keys/panel.key`
+  and run `x-sched up`.
+- **State directory**: `~/.xkernel` is readable only by you.
+
+Not protected: anything that runs as your own Unix user, including your jobs, can read the keys. Messages are signed but
+not encrypted. SSH encrypts them between machines. While your Hub or tunnel is down, a program on its port can read the
+requests sent to it, for example job commands, but cannot answer them.
 
 ## Deployment Security Notes
 

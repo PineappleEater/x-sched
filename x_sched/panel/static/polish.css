@@ -19,6 +19,8 @@ body {
   background-image: radial-gradient(ellipse 85% 40% at 58% -10%, rgba(42, 120, 214, 0.055), transparent 65%);
 }
 
+.nav a[hidden] { display: none !important; }
+
 /* Sidebar & brand identity */
 .side {
   background: linear-gradient(180deg, var(--surface) 0%, color-mix(in srgb, var(--surface) 94%, var(--bg)) 100%);
