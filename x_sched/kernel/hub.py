@@ -2953,7 +2953,7 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
             if gpu_indices:
                 slot_headroom = min(
                     max(0.0, float(self.slots[sid].vram or 0.0) - sum(
-                        float(a0.req.vram or 0.0) for a0 in self.attempts.values()
+                        float(a0.D.vram or 0.0) for a0 in self.attempts.values()
                         if sid in (getattr(a0, 'slots', None) or [a0.slot]) and a0.state in ALIVE
                     ))
                     for sid in sids if sid in self.slots

@@ -18,6 +18,16 @@ class EffectivePushVramTest(unittest.TestCase):
         self.assertEqual(hub._effective_push_vram(26.0, 26.0, 22.0), 26.0)
         self.assertEqual(hub._effective_push_vram(0.0, 0.0, None), 0.0)
 
+    def test_attempt_dataclass_uses_D_vram_not_req(self):
+        from pathlib import Path
+        from x_sched.kernel import schema
+        a = schema.Attempt('t~1', 't', 'gpu-node-a', 'gpu-node-a/3', '3', schema.Req(vram=21.5, cpu=4), 'running', 1.0)
+        self.assertEqual(float(a.D.vram), 21.5)
+        self.assertFalse(hasattr(a, 'req'))
+        src = Path(hub.__file__).read_text(encoding='utf-8')
+        self.assertIn('float(a0.D.vram or 0.0)', src)
+        self.assertNotIn('a0.req.vram', src)
+
 
 if __name__ == '__main__':
     unittest.main()
