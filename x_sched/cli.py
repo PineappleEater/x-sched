@@ -258,6 +258,8 @@ def _cmd_init(argv: list[str]) -> int:
         print(f"Initialized x-sched cluster in {state_dir}")
         print(f"  Config:  {cluster_file}")
         print(f"  Profile: {rendered['policy_profile']} (perf_gate={rendered['perf_gate_mode']}, pin_gate={rendered['pin_gate_mode']})")
+        for w in rendered["warnings"]:
+            print(f"  Warning: {w}", file=sys.stderr)
         print("Next:")
         print(f"  x-sched up {cluster_file}")
         print("  x-sched run -- python train.py")
@@ -330,6 +332,8 @@ def _cmd_up(argv: list[str]) -> int:
         failed_agents = [a for a in (res.get("agents") or []) if not a.get("ok")]
         for fa in failed_agents:
             print(f"  Error on {fa.get('host')}: {fa.get('error')}", file=sys.stderr)
+        for w in res.get("warnings") or []:
+            print(f"  Warning: {w}", file=sys.stderr)
         print("Next:")
         print("  x-sched run -- python train.py")
         print("  x-sched ps")
@@ -629,6 +633,28 @@ def _cmd_ps(argv: list[str]) -> int:
     return 0
 
 
+def job_log(name: str, host: str) -> tuple[str, str]:
+    """Return (SSH alias, log path) of a job on a node. The alias is empty for this machine; a remote path may start with ~/."""
+    state_dir = Path(os.environ.get("XK_STATE_DIR", "~/.xkernel")).expanduser()
+    root = alias = ""
+    try:
+        root = str(json.loads((state_dir / f"agent-{host}.json").read_text(encoding="utf-8")).get("root") or "")
+    except (OSError, ValueError):
+        pass
+    try:
+        node = json.loads(cluster_mod.find_cluster_config().read_text(encoding="utf-8"))["nodes"][host] or {}
+        alias, root = str(node.get("ssh") or ""), root or str(node.get("root") or "")
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        pass
+    path = f"{(root or str(state_dir / 'agents' / host)).rstrip('/')}/logs/{name}.log"
+    return alias, path if alias else os.path.expanduser(path)
+
+
+def remote_quote(path: str) -> str:
+    """Quote a path for a remote shell, which still has to expand a leading ~/."""
+    return "~/" + shlex.quote(path[2:]) if path.startswith("~/") else shlex.quote(path)
+
+
 def _cmd_logs(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(prog="x-sched logs", description="View or follow a job's stdout/stderr log")
     ap.add_argument("name", help="Job name")
@@ -646,30 +672,7 @@ def _cmd_logs(argv: list[str]) -> int:
     if not atts:
         print(f"Job {args.name} has not started yet (state={doc['task'].get('state')}). Run: x-sched why {args.name}", file=sys.stderr)
         return 1
-    host = str(atts[-1].get("host") or "")
-    state_dir = Path(os.environ.get("XK_STATE_DIR", "~/.xkernel")).expanduser()
-    # Resolve agent root & ssh alias from rendered agent-<host>.json and cluster.json
-    agent_root = ""
-    ssh_alias = ""
-    acfg_p = state_dir / f"agent-{host}.json"
-    if acfg_p.is_file():
-        try:
-            agent_root = str((json.loads(acfg_p.read_text(encoding="utf-8")) or {}).get("root") or "")
-        except (OSError, ValueError):
-            pass
-    cpath = cluster_mod.find_cluster_config()
-    if cpath and cpath.is_file():
-        try:
-            cdoc = json.loads(cpath.read_text(encoding="utf-8")) or {}
-            nd = (cdoc.get("nodes") or {}).get(host) or {}
-            ssh_alias = str(nd.get("ssh") or "")
-            if not agent_root:
-                agent_root = str(nd.get("root") or "")
-        except (OSError, ValueError):
-            pass
-    if not agent_root:
-        agent_root = str(state_dir / "agents" / host)
-    log_path = os.path.join(os.path.expanduser(agent_root), "logs", f"{args.name}.log")
+    ssh_alias, log_path = job_log(args.name, str(atts[-1].get("host") or ""))
 
     if not ssh_alias:
         if not os.path.isfile(log_path):
@@ -693,9 +696,8 @@ def _cmd_logs(argv: list[str]) -> int:
                     return 0
         return 0
 
-    remote_log = f"{agent_root.rstrip('/')}/logs/{args.name}.log"
     tflag = "-f " if args.follow else ""
-    rcmd = f"tail -n {max(1, args.lines)} {tflag}{shlex.quote(remote_log)}"
+    rcmd = f"tail -n {max(1, args.lines)} {tflag}{remote_quote(log_path)}"
     r = subprocess.run([args.ssh_bin, "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", ssh_alias, rcmd])
     return int(r.returncode)
 

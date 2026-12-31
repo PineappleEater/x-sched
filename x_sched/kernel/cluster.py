@@ -15,6 +15,8 @@ Search order for `load_cluster_profile()`:
 from __future__ import annotations
 
 import base64
+import fnmatch
+import hashlib
 import http.client
 import json
 import os
@@ -706,13 +708,12 @@ def render_cluster(doc_or_path: dict | str | os.PathLike[str], dry_run: bool = F
     )
 
     written: list[str] = []
+    open_to_others = ""
     if not dry_run:
         if not state_dir.is_dir():
             state_dir.mkdir(mode=0o700, parents=True)
         keys_dir.mkdir(exist_ok=True)
         os.chmod(keys_dir, 0o700)
-        (state_dir / "logs").mkdir(parents=True, exist_ok=True)
-        (state_dir / "pids").mkdir(parents=True, exist_ok=True)
 
         for who in key_principals:
             kp = keys_dir / f"{who}.key"
@@ -751,7 +752,7 @@ def render_cluster(doc_or_path: dict | str | os.PathLike[str], dry_run: bool = F
             "panel_port": panel_port,
         }
         _atomic_json(xctl_cfg_path, xctl_doc)
-        _make_private(state_dir)
+        open_to_others = _make_private(state_dir)
         reset_profile_cache()
 
     return {
@@ -770,14 +771,24 @@ def render_cluster(doc_or_path: dict | str | os.PathLike[str], dry_run: bool = F
         "pin_gate_mode": pin_mode,
         "hosts": all_hosts,
         "written": written,
+        "warnings": [open_to_others] if open_to_others else [],
     }
 
 
-def _make_private(state_dir: Path) -> None:
+# What x-sched keeps in its state directory. Anything else there means that the directory has another use as well.
+_STATE_DIRS = ("keys", "logs", "pids", "archive", "code")
+_STATE_NAMES = (*_STATE_DIRS, "*.json", "*.jsonl", "*.db*", "*.sqlite*", "*.lock", "env.sh", "agent.py*", "agent-*", "agents", "colab", "git-mirror")
+
+
+def _make_private(state_dir: Path) -> str:
     """Close the state directory to other accounts: it holds job commands, logs and the job database, and shared
-    servers often run with umask 022. A custom directory that already existed keeps its own mode; only our files change."""
-    targets = [(state_dir, 0o700)] if state_dir.name == ".xkernel" else []
-    targets += [(d, 0o700) for name in ("logs", "pids", "archive", "code", "agent-*") for d in state_dir.glob(name) if d.is_dir()]
+    servers often run with umask 022. Return a warning if it has to stay open."""
+    for name in _STATE_DIRS:                         # before a daemon creates them with its own umask
+        (state_dir / name).mkdir(mode=0o700, exist_ok=True)
+    own = (state_dir == Path("~/.xkernel").expanduser().resolve()
+           or all(any(fnmatch.fnmatch(p.name, pat) for pat in _STATE_NAMES) for p in state_dir.iterdir()))
+    targets = [(state_dir, 0o700)] if own else []
+    targets += [(d, 0o700) for name in (*_STATE_DIRS, "agent-*") for d in state_dir.glob(name) if d.is_dir()]
     targets += [(f, 0o600) for pat in ("*.json", "*.db*", "*.sqlite*", "env.sh") for f in state_dir.glob(pat) if f.is_file()]
     for path, mode in targets:
         try:
@@ -785,6 +796,11 @@ def _make_private(state_dir: Path) -> None:
                 os.chmod(path, mode)
         except OSError:
             pass
+    if state_dir.stat().st_mode & 0o077:
+        why = "" if own else " It also holds other files, so x-sched left its mode alone."
+        return (f"other accounts on this machine can open {state_dir}.{why} Set state_dir to a directory of its own, "
+                f"or run: chmod 700 {shlex.quote(str(state_dir))}")
+    return ""
 
 
 # ------------------------------------------------------------------ Process, Tunnel & SSH Agent Lifecycle
@@ -833,6 +849,24 @@ def _stop_and_wait(pid: int, timeout: float = 10.0) -> bool:
     return not _pid_alive(pid)
 
 
+def _start_digest(cmd: list[str], *inputs: bytes) -> str:
+    """Identify how a daemon is started: the version, its command and the files that it reads only once."""
+    from .. import __version__
+
+    h = hashlib.sha256(json.dumps([__version__, *cmd]).encode())
+    for data in inputs:
+        h.update(hashlib.sha256(data).digest())
+    return h.hexdigest()
+
+
+def _is_current(pid_file: Path, digest: str) -> bool:
+    """False if the daemon was started with something else, so that `up` has to restart it."""
+    try:
+        return pid_file.with_suffix(".started").read_text(encoding="utf-8") == digest
+    except OSError:
+        return False
+
+
 def _read_pid(pid_file: Path) -> int:
     try:
         return int(pid_file.read_text(encoding="utf-8").strip())
@@ -878,7 +912,7 @@ def _install_local_agent(state_dir: Path) -> Path:
     return dst
 
 
-def _spawn_daemon(cmd: list[str], log_file: Path, pid_file: Path, env: dict | None = None) -> int:
+def _spawn_daemon(cmd: list[str], log_file: Path, pid_file: Path, env: dict | None = None, digest: str = "") -> int:
     log_file.parent.mkdir(parents=True, exist_ok=True)
     pid_file.parent.mkdir(parents=True, exist_ok=True)
     with open(log_file, "ab") as lf:
@@ -891,6 +925,7 @@ def _spawn_daemon(cmd: list[str], log_file: Path, pid_file: Path, env: dict | No
             env=env,
         )
     pid_file.write_text(f"{proc.pid}\n", encoding="utf-8")
+    pid_file.with_suffix(".started").write_text(digest, encoding="utf-8")
     return proc.pid
 
 
@@ -921,10 +956,12 @@ def manage_tunnels(
             continue
         pid = saved.get(h, 0)
         spec = f"{hub_port}:127.0.0.1:{hub_port}"
-        alive = _is_ours(pid, spec)
+        command = _process_command(pid) if _pid_alive(pid) else ""
+        ours = ":127.0.0.1:" in command and ssh_target in command
+        alive = ours and spec in command             # otherwise it still forwards an earlier Hub port
 
         if action == "stop":
-            if alive:
+            if ours:
                 try:
                     os.kill(pid, signal.SIGTERM)
                 except OSError:
@@ -943,6 +980,8 @@ def manage_tunnels(
             new_saved[h] = pid
             results.append({"node": h, "ssh": ssh_target, "status": "already_up", "pid": pid})
             continue
+        if ours:
+            _stop_and_wait(pid)
 
         cmd = [
             ssh_bin,
@@ -976,7 +1015,7 @@ def manage_tunnels(
 
 
 _REMOTE_BOOTSTRAP_PY = r"""
-import base64, json, os, signal, subprocess, sys
+import base64, json, os, signal, subprocess, sys, time
 payload = json.loads(sys.stdin.read())
 root = os.path.expanduser(payload["state_dir"])
 if not os.path.isdir(root):
@@ -988,12 +1027,20 @@ for d in ("keys", "logs", "pids"):
     os.chmod(os.path.join(root, d), 0o700)
 os.makedirs(os.path.expanduser(payload["work"]), exist_ok=True)
 
+def read(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return f.read()
+    except OSError:
+        return None
+
 key_p = os.path.join(root, "keys", payload["host"] + ".key")
+cfg_p = os.path.join(root, f"agent-{payload['host']}.json")
+changed = read(key_p) != payload["key_text"] or read(cfg_p) != payload["agent_cfg_text"]
 with open(key_p, "w", encoding="utf-8") as f:
     f.write(payload["key_text"])
 os.chmod(key_p, 0o600)
 
-cfg_p = os.path.join(root, f"agent-{payload['host']}.json")
 with open(cfg_p + ".tmp", "w", encoding="utf-8") as f:
     f.write(payload["agent_cfg_text"])
 os.replace(cfg_p + ".tmp", cfg_p)
@@ -1026,15 +1073,24 @@ def command(pid):
     except OSError:
         return subprocess.run(["ps", "-ww", "-o", "command=", "-p", str(pid)], stdout=subprocess.PIPE, universal_newlines=True).stdout
 
-alive = False
-if pid > 0:
+def running(pid):
+    if pid <= 0:
+        return False
     try:
         os.kill(pid, 0)
-        alive = cfg_p in command(pid)  # after a reboot the PID may belong to another process
+        return cfg_p in command(pid)  # after a reboot the PID may belong to another process
     except OSError:
-        alive = False
+        return False
 
+alive = running(pid)
 status = "already_running"
+if alive and changed:  # the agent reads its settings once; its jobs keep running and are adopted
+    os.kill(pid, signal.SIGTERM)
+    for _ in range(100):
+        if not running(pid):
+            break
+        time.sleep(0.1)
+    alive, status = running(pid), "restarted"
 if not alive:
     log_p = os.path.join(root, "logs", f"agent-{payload['host']}.log")
     with open(log_p, "ab") as lf:
@@ -1048,7 +1104,7 @@ if not alive:
     pid = p.pid
     with open(pid_p, "w", encoding="utf-8") as pf:
         pf.write(f"{pid}\n")
-    status = "started"
+    status = "restarted" if status == "restarted" else "started"
 
 print(json.dumps({"ok": True, "host": payload["host"], "status": status, "pid": pid}))
 """
@@ -1155,6 +1211,8 @@ def deploy_cluster(
 
     # 1. Start Hub idempotently
     hub_status = "already_running"
+    hub_cmd = [sys.executable, "-m", "x_sched.kernel.hub", str(state_dir / "hub.json")]
+    hub_digest = _start_digest(hub_cmd, (state_dir / "hub.json").read_bytes(), *(k.read_bytes() for k in sorted(keys_dir.glob("*.key"))))
     hub_pid = _read_pid(pids_dir / "hub.pid")
     ours = _is_ours(hub_pid, str(state_dir))
     found, snap = probe_hub(hub_url, admin_key, timeout=0.8)
@@ -1171,17 +1229,13 @@ def deploy_cluster(
         return {**rendered, "ok": False, "error": (
             f"The Hub (PID {hub_pid}) is running but does not answer. See {logs_dir / 'hub.log'}. "
             "`x-sched down` and then `x-sched up` restarts it; running jobs continue.")}
-    if snap is None:
-        # Ours but `foreign` is a version that did not sign replies yet or holds an old key; ours but `down` listens on
-        # an earlier port. Both need a restart. Running jobs are detached and continue.
+    if snap is None or (ours and not _is_current(pids_dir / "hub.pid", hub_digest)):
+        # Ours, but another version, on an earlier port, or without the keys and nodes that were added since it started.
+        # Running jobs are detached and continue.
         if ours and not _stop_and_wait(hub_pid):
             return {**rendered, "ok": False, "error": f"The running Hub (PID {hub_pid}) did not stop. Stop it, then run `x-sched up` again."}
-        hub_pid = _spawn_daemon(
-            [sys.executable, "-m", "x_sched.kernel.hub", str(state_dir / "hub.json")],
-            logs_dir / "hub.log",
-            pids_dir / "hub.pid",
-            env=child_env,
-        )
+        snap = None
+        hub_pid = _spawn_daemon(hub_cmd, logs_dir / "hub.log", pids_dir / "hub.pid", env=child_env, digest=hub_digest)
         hub_status = "restarted" if ours else "started"
         deadline = time.time() + 8.0
         while time.time() < deadline:
@@ -1208,39 +1262,38 @@ def deploy_cluster(
         login = bool(hub_sec.get("panel_login", True))
         token = panel_auth.login_token((keys_dir / "panel.key").read_bytes().strip())
         panel_url = f"http://127.0.0.1:{panel_port}/" + (f"?token={token}" if login else "")
+        panel_cmd = [
+            sys.executable, "-m", "x_sched.cli", "panel",
+            "--hub", hub_url,
+            "--key-file", str(keys_dir / "panel.key"),
+            "--port", str(panel_port),
+            # Keep history next to this cluster's state (not the default ~/.xkernel) so separate clusters never mix.
+            "--db", str(state_dir / "panel-history.sqlite"),
+        ]
+        dash_cfg, nodes_shown = state_dir / "dashboard.config.json", b""
+        if dash_cfg.is_file():
+            panel_cmd += ["--dash-config", str(dash_cfg)]
+            nodes_shown = json.dumps(json.loads(dash_cfg.read_text(encoding="utf-8")).get("machines"), sort_keys=True).encode()
+        if not login:
+            panel_cmd.append("--no-login")
+        if hub_sec.get("panel_snap_every"):
+            panel_cmd += ["--snap-every", str(float(hub_sec["panel_snap_every"]))]
+        panel_digest = _start_digest(panel_cmd, (keys_dir / "panel.key").read_bytes(), nodes_shown)
+
         p_pid = _read_pid(pids_dir / "panel.pid")
         ours = _is_ours(p_pid, str(state_dir))
         found = panel_auth.probe(panel_port, token, login)
-        if found != "ok" and ours:                   # an older version, or started with other settings
-            _stop_and_wait(p_pid)
+        if ours and (found != "ok" or not _is_current(pids_dir / "panel.pid", panel_digest)):
+            _stop_and_wait(p_pid)                    # an older version, or started with other settings
+            found = panel_auth.probe(panel_port, token, login)
         if found == "ok":
             panel_info = {"status": "already_running", "url": panel_url, "pid": p_pid}
-        elif found == "foreign" and not ours:
+        elif found == "foreign":
             panel_info = {"status": "port_in_use", "error": (
                 f"port {panel_port} is already used by another program. Set hub.panel_port in {state_dir / 'cluster.json'} "
                 "to a free port and run `x-sched up` again")}
         else:
-            panel_cmd = [
-                sys.executable, "-m", "x_sched.cli", "panel",
-                "--hub", hub_url,
-                "--key-file", str(keys_dir / "panel.key"),
-                "--port", str(panel_port),
-                # Keep history next to this cluster's state (not the default ~/.xkernel) so separate clusters never mix.
-                "--db", str(state_dir / "panel-history.sqlite"),
-            ]
-            dash_cfg = state_dir / "dashboard.config.json"
-            if dash_cfg.is_file():
-                panel_cmd += ["--dash-config", str(dash_cfg)]
-            if not login:
-                panel_cmd.append("--no-login")
-            if hub_sec.get("panel_snap_every"):
-                panel_cmd += ["--snap-every", str(float(hub_sec["panel_snap_every"]))]
-            p_pid = _spawn_daemon(
-                panel_cmd,
-                logs_dir / "panel.log",
-                pids_dir / "panel.pid",
-                env=child_env,
-            )
+            p_pid = _spawn_daemon(panel_cmd, logs_dir / "panel.log", pids_dir / "panel.pid", env=child_env, digest=panel_digest)
             panel_info = {"status": "restarted" if ours else "started", "url": panel_url, "pid": p_pid}
 
     # 3. Ensure SSH reverse tunnels for remote nodes
@@ -1263,16 +1316,16 @@ def deploy_cluster(
             os.makedirs(os.path.expanduser(str(ncfg.get("work") or hub_sec.get("work") or "~/workspace")), exist_ok=True)
             pid_file = pids_dir / f"agent-{h}.pid"
             cur_pid = _read_pid(pid_file)
+            cmd = [sys.executable, str(_install_local_agent(state_dir)), str(cfg_file)]
+            digest = _start_digest(cmd, cfg_file.read_bytes(), (keys_dir / f"{h}.key").read_bytes())
+            status = "started"
             if _is_ours(cur_pid, str(cfg_file)):
-                agents_out.append({"host": h, "mode": "local", "ok": True, "status": "already_running", "pid": cur_pid})
-            else:
-                a_pid = _spawn_daemon(
-                    [sys.executable, str(_install_local_agent(state_dir)), str(cfg_file)],
-                    logs_dir / f"agent-{h}.log",
-                    pid_file,
-                    env=child_env,
-                )
-                agents_out.append({"host": h, "mode": "local", "ok": True, "status": "started", "pid": a_pid})
+                status = "already_running" if _is_current(pid_file, digest) else "restarted"
+            if status == "restarted":                # it reads its settings once; its jobs keep running and are adopted
+                _stop_and_wait(cur_pid)
+            if status != "already_running":
+                cur_pid = _spawn_daemon(cmd, logs_dir / f"agent-{h}.log", pid_file, env=child_env, digest=digest)
+            agents_out.append({"host": h, "mode": "local", "ok": True, "status": status, "pid": cur_pid})
         elif not local_only:
             res = _bootstrap_remote_agent(
                 host=h,
@@ -1301,9 +1354,10 @@ def deploy_cluster(
     nodes_pending = [h for h in expected if h not in nodes_online]
     if panel_info["status"] in ("started", "restarted") and not _pid_alive(int(panel_info["pid"])):
         panel_info = {"status": "failed", "error": f"the dashboard exited at once; see {logs_dir / 'panel.log'}"}
-    _make_private(state_dir)                         # again, for files the daemons just created
+    open_to_others = _make_private(state_dir)        # again, for files the daemons just created
     return {
         "ok": all(a.get("ok", False) for a in agents_out),
+        "warnings": [open_to_others] if open_to_others else [],
         "state_dir": str(state_dir),
         "cluster_config": str(state_dir / "cluster.json"),
         "env_sh": str(state_dir / "env.sh"),
@@ -1336,10 +1390,8 @@ def stop_cluster(doc_or_path: dict | str | os.PathLike[str], ssh_bin: str = "ssh
                     stopped.append({"service": pf.stem, "pid": pid, "status": "stopped"})
                 except OSError as e:
                     stopped.append({"service": pf.stem, "pid": pid, "status": "error", "error": str(e)})
-            try:
-                pf.unlink()
-            except OSError:
-                pass
+            for f in (pf, pf.with_suffix(".started")):
+                f.unlink(missing_ok=True)
 
     tunnels = manage_tunnels(doc, action="stop", ssh_bin=ssh_bin)
     return {"ok": True, "state_dir": str(state_dir), "stopped": stopped, "tunnels": tunnels}

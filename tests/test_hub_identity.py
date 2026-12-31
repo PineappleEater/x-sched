@@ -189,6 +189,23 @@ class ClusterLifecycleTests(unittest.TestCase):
         for name in ("cluster.json", "hub.json", "xctl.json", "hub.db", "agent-box.json"):
             self.assertEqual(mode(state / name), 0o600, name)
 
+    def test_other_accounts_cannot_open_the_state_directory(self):
+        os.environ["HOME"] = str(self.root / "home")
+        real = self.root / "quota" / "xk"                 # ~/.xkernel is often a link to a larger disk
+        real.mkdir(parents=True, mode=0o755)
+        (self.root / "home").mkdir()
+        (self.root / "home" / ".xkernel").symlink_to(real)
+        project = self.root / "project"
+        for state in (real, self.root / "own", project):
+            if state != real:
+                state.mkdir(mode=0o755)
+            if state == project:
+                (state / "train.py").touch()              # used for something else: closing it could lock out colleagues
+            res = cluster.render_cluster(self.config(state))
+            self.assertEqual([mode(state / d) for d in cluster._STATE_DIRS], [0o700] * len(cluster._STATE_DIRS))
+            self.assertEqual((mode(state), len(res["warnings"])), (0o755, 1) if state == project else (0o700, 0), res["warnings"])
+        self.assertIn(f"chmod 700 {project}", res["warnings"][0])
+
     def test_up_leaves_other_programs_alone(self):
         state = self.root / "custom"
         path = self.config(state)
@@ -233,10 +250,8 @@ class ClusterLifecycleTests(unittest.TestCase):
 
     def test_down_never_signals_a_reused_pid(self):
         state = self.root / "custom"
-        state.mkdir(mode=0o755)
         path = self.config(state)
         cluster.render_cluster(path)
-        self.assertEqual(mode(state), 0o755, "an existing custom directory keeps its own mode")
         other = self.spawn("import time; time.sleep(30)")
         for name in ("hub", "agent-box", "guard", "tunnel-gpu01"):
             (state / "pids" / f"{name}.pid").write_text(str(other.pid))

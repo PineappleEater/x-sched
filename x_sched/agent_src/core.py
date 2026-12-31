@@ -19,11 +19,22 @@ from .runner import RunnerMixin
 from .telemetry import TelemetryMixin, group_mem_gib
 
 
+def _settle_root(root):
+    """Expand ~ in the path of the state directory. Versions up to 3.4.1 took it literally and kept their state in a
+    directory named `~`: move that, and leave a link for running jobs, which write their exit code to the old path."""
+    path = os.path.expanduser(root)
+    if path != root and os.path.isdir(root) and not os.path.exists(path):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        os.rename(root, path)
+        os.symlink(path, root)
+    return path
+
+
 class Agent(TelemetryMixin, ProtectMixin, CodeSyncMixin, RunnerMixin):
     def __init__(self, cfg_path: str):
         self.cfg_path = os.path.abspath(cfg_path)
         cfg = self.cfg = json.load(open(cfg_path))
-        self.host, self.root, self.work = cfg['host'], cfg['root'], cfg['work']
+        self.host, self.root, self.work = cfg['host'], _settle_root(cfg['root']), os.path.expanduser(cfg['work'])
         # Append configured extra_path entries to PATH so non-login shells find user-installed tools (e.g., ~/.local/bin/bwrap).
         for d in cfg.get('extra_path') or []:
             d = os.path.expanduser(str(d))

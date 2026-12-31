@@ -11,18 +11,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Agents, CLI, MCP server and dashboard accept only replies signed by their own Hub.** Requests were already signed, replies were not. On a shared server another account could listen on the Hub's port while the Hub or its SSH tunnel was down and have agents run commands or install code as you.
 - **The dashboard needs a sign-in link.** `x-sched up` prints it. Before, every account on the machine that runs the Hub could open the dashboard, see job commands and change policy. `hub.panel_login: false` turns this off. `x-sched demo` still opens without it.
-- `~/.xkernel` is readable only by its owner. It holds job commands, logs and the job database.
+- The state directory, `~/.xkernel` by default, is readable only by its owner. It holds job commands, logs and the job database. `up` warns when a custom `state_dir` also holds other files and therefore stays open.
 
 ### Changed
 
-- After an upgrade, `x-sched up` restarts a Hub or dashboard of an older version. Running jobs continue. Agents that already run update themselves as before, and an older agent keeps working with the new Hub.
+- `x-sched up` restarts the parts whose version, configuration or key changed: Hub, dashboard, agents and tunnels. Before, a change in `cluster.json` had no effect until `down` and `up`. Running jobs continue. Array items in progress on a restarted agent start again.
 - Local agents run from `~/.xkernel/agent.py`. Self-update no longer rewrites the installed package.
 - The dashboard's Scheduler Core page is hidden unless `core_page` is set in the dashboard config. The endpoints it needs are not part of x-sched.
 
 ### Fixed
 
+- **`x-sched node add` works while the cluster is running.** The Hub did not learn about the new node, which stayed "waiting for heartbeat" until `down` and `up`.
+- **Jobs run on remote nodes that have a `~/workspace`.** The agent took the `~` in its state path literally, so every job there failed with "No such file or directory". On other nodes it kept its state in a directory named `~`, which the new agent moves to `~/.xkernel`.
 - `x-sched up` reports why it failed. It printed "x-sched is up" even when the Hub could not start.
-- `x-sched up` explains when another program uses the Hub's or the dashboard's port, and restarts its own Hub after a port or key change.
+- `x-sched up` explains when another program uses the Hub's or the dashboard's port.
 - `x-sched up`, `down` and `node rm` recognize their processes by command line. After a reboot they could take another process with the same PID for an agent, or stop it.
 - The dashboard counted nodes without a GPU as offline.
 
