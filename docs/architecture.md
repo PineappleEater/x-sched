@@ -67,6 +67,7 @@ In v3, Hub responsibilities are decomposed into focused subsystems:
 | `hub_array.py` | `HubArrayMixin`: dynamic work-stealing TaskArray item leasing (`/v1/items/<task>`) and completion tracking |
 | `hub_metrics.py` | `HubMetricsMixin`: 14-day sample persistence, P95 VRAM/RAM/CPU calibration, paired slowdown tracking, `/v1/metrics`, and isolated `solver_shadow` evaluation |
 | `portable.py` & `relay.py` | Portable output verification, artifact registration, `tar -T` (`ARG_MAX`-safe) cross-pool transfers, SHA-256 verification, and environment builds |
+| `env_locks.py` | Per-host environment identity: verified lock hash from `envs/<tag>/hosts.json` or the machine inventory, else the hash of `lock.txt` |
 | `hooks.py` | Pluggable `notify()` and `audit_log()` hooks with programmatic registration, `$XK_HOOKS_MODULE`, and JSONL sinks (`notify.jsonl`, `audit.jsonl`) |
 | `cluster.py` | Single-file `cluster.json` loader, compiler (`hub.json`, `agent-*.json`, `policy.json`, `env.sh`), SSH reverse-tunnel manager, and remote agent bootstrap |
 
