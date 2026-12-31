@@ -420,18 +420,26 @@ class Round3NorthStar(Base):
         self.assertEqual(d_hot[0].slot.split('/')[0], 'gpu-node-b')
 
     def test_oom_memory_protect_sacrifices_cpu_before_gpu(self):
+        import signal
+        import subprocess
         import unittest.mock
         from x_sched.kernel import agent as A
+        # Real children: the agent only signals a PID whose owner and start time match the recorded job.
+        procs = [subprocess.Popen(['sleep', '60'], start_new_session=True) for _ in range(2)]
+        self.addCleanup(lambda: [(p.kill(), p.wait()) for p in procs])
+        gpu_pid, cpu_pid = (p.pid for p in procs)
         ag = A.Agent.__new__(A.Agent)
         ag.cfg = dict(mem_floor_gib=16.0, oom_batch_max=1)
         ag.oom_last = 0.0
-        ag.mem = {101: 40.0, 102: 12.0}
+        ag.mem = {gpu_pid: 40.0, cpu_pid: 12.0}
         ag.jobs = {
             'gpu-job~1': dict(attempt='gpu-job~1', name='gpu-job', slot='gpu-cluster/0', gpu='0',
-                              pid=101, filler=False, t0=self.now - 100, ckpt_ts=0, est_s=3600),
+                              pid=gpu_pid, filler=False, t0=self.now - 100, ckpt_ts=0, est_s=3600),
             'cpu-job~1': dict(attempt='cpu-job~1', name='cpu-job', slot='gpu-cluster/cpu', gpu=None,
-                              pid=102, filler=False, t0=self.now - 500, ckpt_ts=0, est_s=3600),
+                              pid=cpu_pid, filler=False, t0=self.now - 500, ckpt_ts=0, est_s=3600),
         }
+        for job in ag.jobs.values():
+            ag._record_job_start_ticks(job, job['pid'])
         killed = []
         with unittest.mock.patch.object(A, 'effective_available_gib', return_value=(4.0, 128.0)), \
              unittest.mock.patch('os.killpg', side_effect=lambda pid, sig: killed.append((pid, sig))), \
@@ -439,7 +447,7 @@ class Round3NorthStar(Base):
              unittest.mock.patch.object(ag, 'emit'):
             ag.memory_protect(self.now)
         # Even if GPU job uses 40G and CPU job only 12G (and ran longer), sacrifice CPU job first to protect GPU job
-        self.assertEqual(killed[0][0], 102)
+        self.assertEqual(killed, [(cpu_pid, signal.SIGTERM)])
 
     def test_pin_soften_rules_and_strict_pins_preserved(self):
         # 1. debug_single_host: first 2 short jobs per family in 24h keep hard pin; 3rd and long jobs auto-soften
