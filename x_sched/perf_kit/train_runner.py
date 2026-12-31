@@ -30,6 +30,7 @@ _REQUIRED_RECEIPT_FIELDS = (
     "in_pack_dead_zone", "h2d_pin_alloc_count", "zero_sync_mode", "diagnostics", "receipt_sig",
 )
 _ALIGN_BYTES = 64
+DEFAULT_MAX_SLOT_BYTES = 2 * 1024**3
 _PIN_PATCH_LOCK = threading.RLock()
 
 
@@ -84,10 +85,20 @@ def count_pin_memory_calls() -> Iterator[dict[str, int]]:
 class PinBumpArena:
     """Double-buffered pre-allocated pinned staging arena with zero dynamic allocs after warmup."""
 
-    def __init__(self, slots: int = 2, *, initial_bytes: int = 0, align: int = _ALIGN_BYTES) -> None:
+    def __init__(
+        self,
+        slots: int = 2,
+        *,
+        initial_bytes: int = 0,
+        align: int = _ALIGN_BYTES,
+        max_bytes: int | None = DEFAULT_MAX_SLOT_BYTES,
+    ) -> None:
         if int(slots) < 1 or int(initial_bytes) < 0 or int(align) < 16:
             raise ValueError("require slots >= 1, initial_bytes >= 0, align >= 16")
+        if max_bytes is not None and int(max_bytes) < int(align):
+            raise ValueError("require max_bytes is None or max_bytes >= align")
         self.slots, self.initial_bytes, self.align = int(slots), int(initial_bytes), int(align)
+        self.max_bytes = None if max_bytes is None else int(max_bytes)
         self._slot, self._warmup, self._last_use_pin = 0, True, False
         self._buffers: list[Any | None] = [None] * self.slots
         self._offsets: list[int] = [0] * self.slots
@@ -95,6 +106,8 @@ class PinBumpArena:
         self._events: list[Any | None] = [None] * self.slots
         self._high_water_bytes = int(initial_bytes)
         self._warmup_allocs = self._dynamic_pin_allocs = self._reuses = self._total_bytes = 0
+        self._auto_wraps = 0
+        self._auto_wrap_warned = False
 
     @property
     def current_slot(self) -> int:
@@ -172,18 +185,50 @@ class PinBumpArena:
         start = _align_up(self._offsets[s], self.align)
         needed = start + nbytes
         buf = self._buffers[s]
-        if buf is None or int(buf.numel()) < needed or (pin and not _buf_is_pinned(buf)):
-            old_cap = int(buf.numel()) if buf is not None else 0
+        buf_cap = int(buf.numel()) if buf is not None else 0
+        pin_upgrade = bool(buf is not None and pin and not _buf_is_pinned(buf))
+        did_wrap = False
+        if (
+            buf is not None
+            and not pin_upgrade
+            and needed > buf_cap
+            and self.max_bytes is not None
+            and needed > self.max_bytes
+            and nbytes <= buf_cap
+        ):
+            # Caller did not call reset_step() (e.g. post-train eval loop).
+            # Sync any in-flight H2D DMA on this slot and wrap offset in place instead of doubling
+            # pinned host RSS unboundedly.
+            ev = self._events[s]
+            if ev is not None:
+                ev.synchronize()
+                self._events[s] = None
+            self._retired[s].clear()
+            start, self._offsets[s] = 0, nbytes
+            self._reuses += 1
+            self._auto_wraps += 1
+            did_wrap = True
+            if not self._auto_wrap_warned:
+                self._auto_wrap_warned = True
+                import sys as _sys
+                _sys.stderr.write(
+                    f"[PinBumpArena] WARNING: slot {s} reached max_bytes={self.max_bytes} without reset_step(); "
+                    f"auto-syncing and wrapping offset (call reset_step() each iteration)\n"
+                )
+        elif buf is None or buf_cap < needed or pin_upgrade:
             if buf is not None:
                 self._retire(s, buf)
-            cap = max(needed, old_cap * 2, self.initial_bytes)
+            doubled = min(buf_cap * 2, self.max_bytes) if self.max_bytes is not None else (buf_cap * 2)
+            req_cap = needed if (self.max_bytes is None or needed <= self.max_bytes) else nbytes
+            cap = max(req_cap, doubled, self.initial_bytes)
             buf = self._alloc(torch, cap, pin)
             self._buffers[s] = buf
             start, self._offsets[s] = 0, nbytes
         else:
             self._reuses += 1
             self._offsets[s] = needed
-        self._high_water_bytes = max(self._high_water_bytes, needed)
+        hw = nbytes if did_wrap else (min(needed, max(self.max_bytes, nbytes)) if self.max_bytes is not None else needed)
+        self._high_water_bytes = max(self._high_water_bytes, hw)
         self._total_bytes += nbytes
         return buf[start : start + nbytes].view(dtype).view(sh)
 
@@ -220,6 +265,7 @@ class PinBumpArena:
 
     def stats(self) -> dict[str, int]:
         return {"dynamic_pin_allocs": self._dynamic_pin_allocs, "warmup_allocs": self._warmup_allocs, "reuses": self._reuses,
+                "auto_wraps": self._auto_wraps,
                 "total_bytes": self._total_bytes, "arena_bytes": sum(int(b.numel()) for b in self._buffers if b is not None)}
 
 
