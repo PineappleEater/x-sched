@@ -540,8 +540,25 @@ class SettleDirTests(unittest.TestCase):
         self.assertEqual([(d / "train").read_text() for d in (self.src, self.root / "w3" / "p" / "a")], ["1", "2"])
         # The workspace is below the project: a link would lead in circles.
         self.agent = self.start(work=str(self.src / "ws"))
-        self.assertEqual(self.agent._settle_dir(dict(here, place="p")), (str(self.src / "ws" / "p"), None))
+        inside = dict(here, place="p")
+        self.assertEqual(self.agent._settle_dir(inside), (str(self.src / "ws" / "p"), None))
         self.assertFalse((self.src / "ws" / "p").is_symlink())
+        self.assertRegex("".join(inside["_notes"]), f"runs in {self.src}/ws/p and not in {self.src}, because the workspace is inside the project")
+
+    def test_a_job_that_does_not_run_in_the_project_says_so(self):
+        for n, (left, runs, says) in enumerate(((None, self.src, ""), (".DS_Store", self.src, ""), ("notes.txt", None, "because .* has other files. To have jobs run in"))):
+            for came in (True, False):
+                with self.subTest(left, came=came):
+                    home = self.work / f"p{n}{came}"
+                    cmd = dict(self.snapshot(["."], home.name, train="1") if came else dict(place=home.name), code_dir=str(self.src), dir_id=A.dir_id(str(self.src)), in_workspace=True)
+                    if left:
+                        home.mkdir()
+                        (home / left).touch()
+                    self.assertEqual(self.agent._settle_dir(cmd), (str(runs or home), None))
+                    self.assertRegex("".join(cmd.get("_notes", [""])[:1]), says or "^$")
+                    if left == "notes.txt":
+                        self.assertIn("notes.txt", [p.name for p in home.iterdir()])
+                        self.assertEqual(len(cmd["_notes"]), 1 if came else 2)
 
     # ---- one version after another
     def test_files_that_a_version_does_not_have_are_removed(self):
@@ -831,6 +848,15 @@ class SubmissionTests(unittest.TestCase):
                 os.rmdir(os.path.join(home, d))
             self.assertRegex(place("ws/late"), r"^late-\w{6}$")
             self.assertEqual(place("ws/gone"), "gone", "nobody has it any more")
+            versions, link = {}, os.path.join(os.environ["HOME"], "current")
+            for v in ("v1", "v2", "v3", "v4", "v1", "v2", "v3"):          # `current` leads to one directory after another
+                os.makedirs(os.path.join(home, v), exist_ok=True)
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(link)
+                os.symlink(os.path.join(home, v), link)
+                versions.setdefault(v, []).append(workdir.place(link, work, record))
+            self.assertEqual([versions["v1"], versions["v4"][0][:8]], [["current"] * 2, "current-"])
+            self.assertEqual((versions["v2"][0], versions["v3"][0], len({p for ps in versions.values() for p in ps})), (versions["v2"][1], versions["v3"][1], 4), versions)
 
     def test_files_of_the_user_in_the_workspace_are_not_a_place_for_another_project(self):
         with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, HOME=td):
@@ -844,6 +870,15 @@ class SubmissionTests(unittest.TestCase):
             self.assertRegex(workdir.place(os.path.join(home, "a"), work), r"^a-\w{6}$")
             self.assertEqual(workdir.place(os.path.join(work, "a"), work), "a")
             self.assertEqual([workdir.place(os.path.join(home, d), work) for d in ("b", "copied", "top")], ["b", "copied", "top"], "nothing, copies and links of x-sched")
+            os.makedirs(os.path.join(home, "c"))
+            Path(home, "c", "t.py").touch()
+            os.symlink(os.path.join(home, "c"), os.path.join(work, "c"))
+            self.assertEqual(workdir.place(os.path.join(home, "c"), work), "c", "the user linked the project")
+            os.makedirs(os.path.join(home, "other"))
+            for name, link in dict(d=os.symlink, e=A.link_dir).items():
+                os.makedirs(os.path.join(home, name))
+                link(os.path.join(home, "other"), os.path.join(work, name))
+                self.assertRegex(workdir.place(os.path.join(home, name), work), name + r"-\w{6}$", "leads to another project")
 
     def test_the_link_to_a_project_replaces_those_to_its_parts(self):
         with tempfile.TemporaryDirectory() as td:
@@ -857,10 +892,30 @@ class SubmissionTests(unittest.TestCase):
                 self.assertTrue(A.link_dir(str(top / "x"), str(work / keep / ("x" if keep == "file" else "y"))))
                 (work / "file" / "notes.txt").touch()
                 self.assertFalse(A.link_dir(str(top), str(work / keep)), keep)
-                self.assertEqual(len(A.links_in(str(work / keep))), 1 if keep == "other" else 0)
+                self.assertEqual(len(A.links_in(str(work / keep)) or ()), 1 if keep == "other" else 0)
                 self.assertTrue(any(p.is_symlink() for p in (work / keep).iterdir()))
             (work / "other" / "mine").symlink_to(top)
-            self.assertEqual(A.links_in(str(work / "other")), [], "a link of the user")
+            self.assertIsNone(A.links_in(str(work / "other")), "a link of the user")
+
+    def test_leftovers_do_not_stop_the_link_to_a_project(self):
+        with tempfile.TemporaryDirectory() as td:
+            top, work = Path(td, "top").resolve(), Path(td, "ws").resolve()
+            for name, leave in dict(nothing=lambda d: d.mkdir(), finder=lambda d: (d.mkdir(), (d / ".DS_Store").touch()),
+                                    renamed=lambda d: ((top / "a" / "old").mkdir(), A.link_dir(str(top / "a" / "old"), str(d / "x" / "old")),
+                                                       (d / "x" / ".DS_Store").touch(), (top / "a" / "old").rename(top / "a" / "new")),
+                                    moved=lambda d: ((top / "b").mkdir(), A.link_dir(str(top / "b"), str(d)), (top / "b").rmdir())).items():
+                with self.subTest(name):
+                    (top / "a").mkdir(parents=True, exist_ok=True)
+                    work.mkdir(exist_ok=True)
+                    leave(work / name)
+                    self.assertTrue(A.link_dir(str(top / "a"), str(work / name)))
+                    self.assertEqual(A.own_link(str(work / name)), str(top / "a"))
+            (work / "mine" / "out").mkdir(parents=True)
+            self.assertFalse(A.link_dir(str(top / "a"), str(work / "mine")), "somebody made these directories")
+            self.assertTrue((work / "mine" / "out").is_dir())
+            (work / "here").mkdir()
+            self.assertTrue(A.link_dir(str(work / "here"), str(work / "here")), "an empty project inside the workspace")
+            self.assertEqual(((work / "here").is_dir(), A.own_link(str(work / "here"))), (True, ""))
 
     def test_scripts_with_workspace_headers_bring_their_code(self):
         for script, sends in (("# outputs=out\n", True), ("# code=a\n", True), ("# outputs=none\n", False)):
