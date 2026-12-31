@@ -1679,6 +1679,26 @@ def plan_specs(path):
     return out
 
 
+def _stage_register_remote_cmd(path):
+    """Run remote stage-register checksum at idle IO/CPU priority so ROTA=1 HDD scans never starve training."""
+    import shlex
+    q = shlex.quote(path)
+    return (
+        f'if command -v ionice >/dev/null 2>&1; then '
+        f'ionice -c3 nice -n 19 python3 - {q}; '
+        f'else nice -n 19 python3 - {q}; fi'
+    )
+
+
+def _apply_local_stage_register_ionice(path):
+    """Best-effort lower local stage-register process IO priority on rotational (ROTA=1) disks."""
+    try:
+        from ..perf_kit import pagecache_warm as _pcw
+        return bool(_pcw.apply_idle_ionice_if_rotational(path))
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def show_submit(r, as_json):
     if as_json:
         return print(json.dumps(r, ensure_ascii=False, indent=1))
@@ -2237,7 +2257,7 @@ def main(argv=None):
                 'size = sum(os.path.getsize(os.path.join(d, f)) for d, _, fs in os.walk(p) for f in fs) if os.path.isdir(p) else os.path.getsize(p)\n'
                 'print(json.dumps(dict(sha=tree_sha256(p), size=size, path=os.path.abspath(p))))\n')
         runner = _relay.Runner()
-        rc, out_s, err_s = runner.run(runner.argv(a.remote, f'python3 - {shlex.quote(a.path)}'), input=code, timeout=3600)
+        rc, out_s, err_s = runner.run(runner.argv(a.remote, _stage_register_remote_cmd(a.path)), input=code, timeout=3600)
         if rc:
             raise SystemExit(f'remote checksum failed on {a.remote}: {err_s[-400:]}')
         m = json.loads(out_s.strip().splitlines()[-1])
@@ -2246,6 +2266,7 @@ def main(argv=None):
                    allow_unknown_pool=getattr(a, 'allow_unknown_pool', False))
         return j(post('/v1/stage', dict(register=reg)))
     if a.op == 'stage' and a.scmd == 'register':
+        _apply_local_stage_register_ionice(a.path)
         size = sum(os.path.getsize(os.path.join(d, f)) for d, _, fs in os.walk(a.path) for f in fs) if os.path.isdir(a.path) else os.path.getsize(a.path)
         reg = dict(id=a.id, sha256=tree_sha256(a.path), bytes=size, privacy_tier=a.privacy, kind=a.kind, pool=a.pool,
                    path=os.path.abspath(a.path), whitelist=a.whitelist.split(',') if a.whitelist else None, force=a.force,
