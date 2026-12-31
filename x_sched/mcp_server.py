@@ -23,6 +23,7 @@ from typing import Any, BinaryIO
 from . import __version__
 from .cli import _auto_job_name, _parse_gib
 from .kernel import cluster as cluster_mod
+from .kernel import provenance as prov_mod
 from .kernel import schema as schema_mod
 from .kernel import xctl as xctl_mod
 
@@ -30,6 +31,8 @@ PROTOCOL_VERSION = "2024-11-05"
 
 SERVER_INSTRUCTIONS = (
     "Use x-sched MCP tools to run and monitor GPU/CPU workloads instead of raw `ssh <node> python ...`. "
+    "Always pass your coding agent name and session/conversation ID in run_job(agent=..., session_id=...) "
+    "when available so the dashboard shows exact agent & session attribution on hover. "
     "Never kill external colleagues' processes on shared servers; use set_gpu_access(state='lent') to yield "
     "a shared GPU cleanly without terminating active jobs."
 )
@@ -68,6 +71,9 @@ TOOLS: list[dict[str, Any]] = [
                 "line": {"type": "string", "description": "Project line / fair-share group (default 'default')."},
                 "priority": {"type": "integer", "description": "Priority (lower runs first; default 5)."},
                 "exclusive": {"type": "boolean", "description": "Request exclusive whole-GPU access."},
+                "agent": {"type": "string", "description": "Submitting coding agent name (e.g. antigravity, codex, claude-code, opencode, cursor)."},
+                "session_id": {"type": "string", "description": "Submitting conversation/session ID (shown on dashboard hover)."},
+                "issuer": {"type": "string", "description": "Optional full issuer key (e.g. antigravity:<uuid> or codex:<thread-id>)."},
             },
             "additionalProperties": False,
         },
@@ -292,8 +298,29 @@ def _tool_run_job(args: dict[str, Any]) -> dict[str, Any]:
     elif args.get("node"):
         hdr["machines"] = [str(args["node"]).strip()]
 
+    explicit_issuer = str(args.get("issuer") or "").strip() or None
+    agent_arg = str(args.get("agent") or "").strip() or None
+    session_arg = str(args.get("session_id") or "").strip() or None
+    prov = prov_mod.detect_provenance(
+        explicit_issuer=explicit_issuer or parsed_hdr.get("issuer") or parsed_hdr.get("issuer_session"),
+        agent=agent_arg,
+        session_id=session_arg,
+        line=str(hdr.get("line") or ""),
+    )
+    if prov.get("issuer_session"):
+        hdr["issuer_session"] = prov["issuer_session"]
+    if prov.get("issuer_label"):
+        hdr["issuer_label"] = prov["issuer_label"]
+    via = prov.get("submitted_via") or ""
+    hdr["submitted_via"] = via if via.startswith("card") else "mcp"
+    actor = (
+        f"{hdr['issuer_label']} ({prov_mod.short_session(hdr['issuer_session'])})"
+        if (hdr.get("issuer_label") and hdr.get("issuer_session"))
+        else (hdr.get("issuer_label") or "mcp")
+    )
+
     cli, _ = _hub_client_or_hint()
-    res = cli.call("POST", "/v1/submit", {"tasks": [{"name": job_name, "script": script_text, "header": hdr}], "actor": "mcp"})
+    res = cli.call("POST", "/v1/submit", {"tasks": [{"name": job_name, "script": script_text, "header": hdr}], "actor": actor})
     rejected = res.get("rejected") or {}
     if job_name in rejected:
         return {"ok": False, "name": job_name, "rejected": rejected[job_name]}
@@ -303,6 +330,9 @@ def _tool_run_job(args: dict[str, Any]) -> dict[str, Any]:
         "gpu_gib": gpu_gib,
         "gpus": gpus,
         "cpu": cpu,
+        "issuer_session": hdr.get("issuer_session", ""),
+        "issuer_label": hdr.get("issuer_label", ""),
+        "submitted_via": hdr.get("submitted_via", "mcp"),
         "accepted": res.get("accepted") or [job_name],
     }
 
@@ -354,6 +384,9 @@ def _tool_list_jobs(args: dict[str, Any]) -> dict[str, Any]:
             "host": a.get("host"),
             "slot": a.get("slot"),
             "rc": a.get("rc"),
+            "issuer_session": t.get("issuer_session") or "",
+            "issuer_label": t.get("issuer_label") or "",
+            "submitted_via": t.get("submitted_via") or "",
             "vram_peak_gib": rcpt.get("vram_peak_gib"),
             "gpu_busy_ratio": rcpt.get("gpu_busy_ratio"),
         })

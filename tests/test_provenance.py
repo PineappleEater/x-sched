@@ -28,7 +28,7 @@ class ProvenanceTests(unittest.TestCase):
 
     def test_detect_session_card_and_manual(self):
         d1 = P.detect_provenance(env={'XSCHED_SESSION_KEY': 'claude:11111111-2222-3333-4444-555555555555'}, ws=self.td)
-        self.assertEqual(d1['issuer_label'], 'alpha·exec-Claude')
+        self.assertEqual(d1['issuer_label'], 'alpha·exec-Claude Code')
         self.assertEqual(d1['submitted_via'], 'direct')
 
         d2 = P.detect_provenance(
@@ -41,6 +41,33 @@ class ProvenanceTests(unittest.TestCase):
         d3 = P.detect_provenance(env={'USER': 'bob'}, ws=self.td)
         self.assertEqual(d3['submitted_via'], 'manual')
         self.assertTrue(d3['issuer_label'].startswith('bob@'))
+
+    def test_detect_native_coding_agents_and_script_header_session(self):
+        cases = [
+            ({'ANTIGRAVITY_CONVERSATION_ID': '7016a5f8-e7a0-4972-bdb2-353469881608'}, 'antigravity:7016a5f8-e7a0-4972-bdb2-353469881608', 'Antigravity'),
+            ({'CODEX_THREAD_ID': '019c8e2a-7788-4990-a112-000000000003'}, 'codex:019c8e2a-7788-4990-a112-000000000003', 'Codex'),
+            ({'CLAUDE_CODE_SESSION_ID': 'c4d5e6f7-1122-4334-9556-000000000002'}, 'claude:c4d5e6f7-1122-4334-9556-000000000002', 'Claude Code'),
+            ({'OPENCODE_SESSION_ID': 'ses_9f8e7d6c5b4a'}, 'opencode:ses_9f8e7d6c5b4a', 'OpenCode'),
+            ({'CURSOR_TRACE_ID': 'cur_abcd1234ef56'}, 'cursor:cur_abcd1234ef56', 'Cursor'),
+            ({'GEMINI_SESSION_ID': 'gem_12345678abcd'}, 'gemini:gem_12345678abcd', 'Gemini CLI'),
+            ({'XSCHED_AGENT': 'open-code', 'XSCHED_SESSION': 'ses_11223344'}, 'opencode:ses_11223344', 'OpenCode'),
+        ]
+        for env, want_sk, want_name in cases:
+            got = P.detect_provenance(env=env, ws=self.td)
+            self.assertEqual(got['issuer_session'], want_sk)
+            self.assertEqual(got['submitted_via'], 'direct')
+            self.assertEqual(P.agent_display(got['issuer_session']), want_name)
+
+        # Regression: script header `# issuer_session=...` submitted over stripped SSH env must NOT become manual/user@host
+        specs = [dict(
+            name='ssh-job',
+            script='#!/bin/bash\n# issuer_session=antigravity:aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee\necho ok\n',
+            header=dict(gpu_gib=4, line='alpha'),
+        )]
+        xctl.stamp_provenance(specs, env={'USER': 'remoteuser'})
+        self.assertEqual(specs[0]['header']['submitted_via'], 'direct')
+        self.assertNotIn('remoteuser@', specs[0]['header']['issuer_label'])
+        self.assertIn('Antigravity', specs[0]['header']['issuer_label'])
 
     def test_xctl_hub_view_propagation(self):
         hub = mk_hub(self.td)

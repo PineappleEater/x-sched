@@ -11,7 +11,15 @@ research bottlenecks, silent partial outputs, and evaluation statistics bugs:
 - shared_vllm: explicit --kv-cache-memory-bytes vLLM launcher + bounded CPU sandbox pool
 - torch_fast: TF32/bf16/compile fast paths, batched FFT/Welch/causal recurrence ops, and numerical equivalence check
 - api_eval_runner: subject-ordered window concurrency + fcntl-locked budget ledger + drain-tail ETA
+- fast_eval_primitives: KV-cache greedy decode, lossless eval shard merging, atomic frozen-feature cache, XP_CPU thread pool, and 60s roofline gate
 """
+from .fast_eval_primitives import (
+    FrozenFeatureCache,
+    kv_greedy_decode,
+    merge_eval_shards,
+    parallel_cpu_map,
+    project_perf_gate,
+)
 from .packed_dataset import PackedShardReader, PackedShardWriter
 from .cpu_gpu_pipeline import default_cpu_workers, run_cpu_gpu_pipeline
 from .shared_vllm import (
@@ -94,6 +102,11 @@ from .paired_stats import (
 __all__ = [
     "PackedShardWriter",
     "PackedShardReader",
+    "FrozenFeatureCache",
+    "kv_greedy_decode",
+    "merge_eval_shards",
+    "parallel_cpu_map",
+    "project_perf_gate",
     "default_cpu_workers",
     "run_cpu_gpu_pipeline",
     "BoundedSandboxPool",

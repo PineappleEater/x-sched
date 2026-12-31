@@ -22,17 +22,114 @@ import re
 import socket
 import sys
 
-SESSION_KEY_RE = re.compile(r'\b((?:claude|antigravity|codex|kimi|agent):[0-9a-fA-F]{8}(?:-[0-9a-fA-F-]{4,})?)\b')
+SESSION_KEY_RE = re.compile(
+    r'\b((?:claude(?:-?code)?|antigravity|agy|codex|opencode|open-code|cursor|gemini(?:-?cli)?|windsurf|kimi|aider|cline|agent):[0-9a-zA-Z_][0-9a-zA-Z_.-]{5,})\b',
+    re.I,
+)
 CARD_ISSUER_LINE_RE = re.compile(r'^-\s*issuer\s*:\s*(.+)$', re.I)
 PLACEHOLDER_RE = re.compile(r'<session[^>]*>', re.I)
 MANUAL_MARKER_RE = re.compile(r'\b(?:manual|user@[\w.-]+)\b', re.I)
+AGENT_ALIASES = {
+    'agy': 'antigravity',
+    'antigravity': 'antigravity',
+    'claude': 'claude',
+    'claude-code': 'claude',
+    'claudecode': 'claude',
+    'codex': 'codex',
+    'opencode': 'opencode',
+    'open-code': 'opencode',
+    'open_code': 'opencode',
+    'cursor': 'cursor',
+    'gemini': 'gemini',
+    'gemini-cli': 'gemini',
+    'windsurf': 'windsurf',
+    'kimi': 'kimi',
+    'aider': 'aider',
+    'cline': 'cline',
+    'agent': 'agent',
+}
 AGENT_NAMES = {
-    'claude': 'Claude',
-    'antigravity': 'AGY',
+    'antigravity': 'Antigravity',
+    'claude': 'Claude Code',
     'codex': 'Codex',
+    'opencode': 'OpenCode',
+    'cursor': 'Cursor',
+    'gemini': 'Gemini CLI',
+    'windsurf': 'Windsurf',
     'kimi': 'Kimi',
+    'aider': 'Aider',
+    'cline': 'Cline',
     'agent': 'Agent',
 }
+
+
+def normalize_agent_prefix(raw: str) -> str:
+    """Normalize an agent name or prefix into a canonical lowercase key."""
+    s = re.sub(r'[\s_]+', '-', str(raw or '').strip().lower()).strip('-')
+    if not s:
+        return ''
+    return AGENT_ALIASES.get(s, re.sub(r'[^a-z0-9-]+', '', s))
+
+
+def format_session_key(agent: str | None = None, session_id: str | None = None) -> str:
+    """Compose a canonical `<agent>:<session_id>` session key from separate or combined inputs."""
+    ag = normalize_agent_prefix(agent or '')
+    sid = str(session_id or '').strip()
+    if sid and ':' in sid:
+        p, rest = sid.split(':', 1)
+        np = normalize_agent_prefix(p)
+        if np and rest.strip():
+            return f'{np}:{rest.strip()}'
+    if ag and sid:
+        return f'{ag}:{sid}'
+    if ag:
+        return f'{ag}:active'
+    return sid
+
+
+def _detect_native_agent_env(env: dict[str, str]) -> str:
+    """Auto-detect `<agent>:<session_id>` from native coding-agent environment variables."""
+    # 1. Explicit portable x-sched env vars
+    xsk = str(env.get('XSCHED_SESSION_KEY') or '').strip()
+    if xsk:
+        return format_session_key(session_id=xsk)
+    xag = str(env.get('XSCHED_AGENT') or '').strip()
+    xsid = str(env.get('XSCHED_SESSION') or env.get('XSCHED_SESSION_ID') or '').strip()
+    if xag or xsid:
+        return format_session_key(xag or 'agent', xsid or 'active')
+
+    # 2. Antigravity (prefer exact conversation ID; fall back to Mirasim record mapping if present)
+    agy_cid = str(env.get('ANTIGRAVITY_CONVERSATION_ID') or '').strip()
+    if agy_cid:
+        mapped = _resolve_agy_conversation_id(agy_cid)
+        return mapped or f'antigravity:{agy_cid}'
+
+    # 3. Mirasim unified session key
+    msk = str(env.get('MIRASIM_SESSION_KEY') or '').strip()
+    if msk:
+        return format_session_key(session_id=msk)
+
+    # 4. Native coding-agent runtimes (Claude Code, Codex, OpenCode, Cursor, Gemini CLI, Windsurf, Kimi, Antigravity)
+    native_probes = (
+        ('claude', ('CLAUDE_CODE_SESSION_ID', 'CLAUDE_SESSION_ID'), ('CLAUDECODE', 'CLAUDE_CODE_ENTRYPOINT')),
+        ('codex', ('CODEX_THREAD_ID', 'CODEX_SESSION_ID'), ('CODEX_CI', 'CODEX_HOME')),
+        ('opencode', ('OPENCODE_SESSION_ID', 'OPENCODE_CONVERSATION_ID'), ('OPENCODE',)),
+        ('cursor', ('CURSOR_SESSION_ID', 'CURSOR_TRACE_ID'), ('CURSOR_AGENT',)),
+        ('gemini', ('GEMINI_SESSION_ID', 'GEMINI_CLI_SESSION_ID'), ('GEMINI_CLI',)),
+        ('windsurf', ('WINDSURF_SESSION_ID',), ('WINDSURF_AGENT',)),
+        ('kimi', ('KIMI_SESSION_ID',), ('KIMI_CODE',)),
+        ('antigravity', (), ('ANTIGRAVITY_AGENT',)),
+    )
+    for prefix, id_keys, flag_keys in native_probes:
+        for k in id_keys:
+            val = str(env.get(k) or '').strip()
+            if val:
+                return format_session_key(prefix, val)
+        for k in flag_keys:
+            val = str(env.get(k) or '').strip()
+            if val and val.lower() not in ('0', 'false', 'no'):
+                return f'{prefix}:active'
+    return ''
 
 
 def find_workspace(start: str | None = None) -> str:
@@ -59,8 +156,8 @@ def short_session(session_key: str) -> str:
 
 
 def agent_display(session_key: str) -> str:
-    s = str(session_key or '').strip().lower()
-    prefix = s.split(':', 1)[0] if ':' in s else ''
+    s = str(session_key or '').strip()
+    prefix = normalize_agent_prefix(s.split(':', 1)[0] if ':' in s else s)
     return AGENT_NAMES.get(prefix, prefix or 'Agent')
 
 
@@ -265,6 +362,8 @@ def detect_provenance(
     env: dict[str, str] | None = None,
     ws: str | None = None,
     explicit_issuer: str | None = None,
+    agent: str | None = None,
+    session_id: str | None = None,
     card: str | None = None,
     line: str | None = None,
 ) -> dict[str, str]:
@@ -273,11 +372,18 @@ def detect_provenance(
     root = ws or e.get('PHD_WS') or e.get('XSCHED_WS') or find_workspace()
     card_name = str(card or e.get('XK_CARD') or e.get('XR_NAME') or '').strip()
 
-    # 1. Explicit --issuer / # issuer=
-    if explicit_issuer and str(explicit_issuer).strip():
-        raw = str(explicit_issuer).strip()
+    # 1. Explicit --issuer / --agent + --session / # issuer=
+    combined_explicit = str(explicit_issuer or '').strip()
+    if not combined_explicit and (agent or session_id):
+        combined_explicit = format_session_key(agent, session_id)
+    if combined_explicit:
+        raw = combined_explicit
         m_sk = SESSION_KEY_RE.search(raw)
-        sk = m_sk.group(1) if m_sk else ''
+        sk = format_session_key(session_id=m_sk.group(1)) if m_sk else ''
+        if not sk and ':' in raw:
+            sk = format_session_key(session_id=raw)
+        elif not sk and normalize_agent_prefix(raw) in AGENT_NAMES:
+            sk = f'{normalize_agent_prefix(raw)}:active'
         before = raw[: m_sk.start()].strip(' ()`[]') if m_sk else ''
         lbl = before or (resolve_roster_label(sk, ws=root, line_hint=line or '') if sk else raw[:60])
         via = f'card:{card_name}({e.get("XR_EXECUTOR") or "card"})' if (card_name and (e.get('XR_EXECUTOR') or e.get('XK_CARD'))) else 'direct'
@@ -306,10 +412,8 @@ def detect_provenance(
         via = f'card:{cname}({engine})' if cname else f'card({engine})'
         return dict(issuer_session=sk, issuer_label=lbl, submitted_via=via)
 
-    # 3. Session environment (MIRASIM_SESSION_KEY / XSCHED_SESSION_KEY, or ANTIGRAVITY_CONVERSATION_ID lookup)
-    sk = str(e.get('MIRASIM_SESSION_KEY') or e.get('XSCHED_SESSION_KEY') or '').strip()
-    if not sk and e.get('ANTIGRAVITY_CONVERSATION_ID'):
-        sk = _resolve_agy_conversation_id(str(e['ANTIGRAVITY_CONVERSATION_ID']).strip())
+    # 3. Native coding-agent & portable session environment
+    sk = _detect_native_agent_env(e)
     if sk:
         lbl = resolve_roster_label(sk, ws=root, line_hint=line or '', style='en')
         return dict(issuer_session=sk, issuer_label=lbl, submitted_via='direct')

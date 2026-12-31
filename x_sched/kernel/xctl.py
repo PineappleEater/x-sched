@@ -970,7 +970,7 @@ def submit_args(p):
     p.add_argument('--cmd')
     for k in ('--card', '--line', '--needs', '--machines', '--after', '--why', '--pin-reason', '--probe', '--util-waiver',
               '--item-proto', '--fairness-group', '--privacy', '--pools', '--requires-cap', '--outputs', '--code', '--needs-files',
-              '--halving', '--issuer', '--watch-eta', '--on-timeout') + tuple('--' + g.replace('_', '-') for g in GATE_FLAGS):
+              '--halving', '--issuer', '--agent', '--session', '--watch-eta', '--on-timeout') + tuple('--' + g.replace('_', '-') for g in GATE_FLAGS):
         p.add_argument(k)
     for k in ('--priority', '--cpu', '--cpu-max', '--max-retries', '--array', '--max-workers', '--smoked', '--gpus'):
         p.add_argument(k, type=int)
@@ -1013,21 +1013,31 @@ def spec_from_args(a, filler=False):
         h['halving'] = halving_spec(a.halving, 'submit')
     if getattr(a, 'issuer', None):
         h['issuer'] = a.issuer
+    elif getattr(a, 'agent', None) or getattr(a, 'session', None):
+        from . import provenance as _prov
+        h['issuer'] = _prov.format_session_key(getattr(a, 'agent', None), getattr(a, 'session', None))
     return dict(name=a.name, script=script, header={k: v for k, v in h.items() if v is not None})
 
 
 def stamp_provenance(specs, explicit_issuer=None, env=None):
     """Auto-attach immutable provenance fields (issuer_session/issuer_label/submitted_via) without rejecting."""
     from . import provenance as _prov
+    from .schema import header as _parse_header
     first_actor = None
     for sp in specs:
         h = sp.setdefault('header', {})
         sh = {}
         try:
-            sh = header(sp.get('script') or '')
+            sh = _parse_header(sp.get('script') or '')
         except Exception:  # noqa: BLE001
             sh = {}
-        explicit = explicit_issuer or h.pop('issuer', None) or sh.get('issuer')
+        explicit = (
+            explicit_issuer
+            or h.pop('issuer', None)
+            or sh.get('issuer')
+            or h.get('issuer_session')
+            or sh.get('issuer_session')
+        )
         card = h.get('card') or sh.get('card') or ''
         line = h.get('line') or sh.get('line') or ''
         p = _prov.detect_provenance(env=env, explicit_issuer=explicit, card=card, line=line)

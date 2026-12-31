@@ -1,43 +1,88 @@
 ---
 name: x-sched
-description: Agent-native GPU/CPU experiment scheduling, monitoring, and troubleshooting on `x-sched` (MCP tools + zero-friction CLI + `x_sched.perf_kit`). Use whenever launching training/evaluation jobs, sweeping hyperparameters, inspecting logs, diagnosing pending runs, or yielding shared GPUs to colleagues.
+description: Agent-native GPU/CPU experiment scheduling, session attribution, monitoring, and troubleshooting on `x-sched` (MCP tools + structured CLI). Use whenever submitting training/evaluation/CPU jobs, sweeping hyperparameters, checking cluster capacity, inspecting logs, diagnosing pending runs, or yielding shared GPUs to colleagues. Always pair with `x-sched-perf` before submitting non-trivial GPU or multi-benchmark eval jobs.
 ---
 
-# `x-sched` — Agent-Native GPU/CPU Experiment Scheduling Skill
+# `x-sched` — Agent-Native GPU/CPU Experiment Scheduling
 
-Always run GPU and heavy CPU workloads through `x-sched` (MCP tools or `x-sched run`) instead of raw `ssh <node> python train.py`. Never kill external colleagues' processes on shared servers, and never override `CUDA_VISIBLE_DEVICES` inside job scripts (`agent.py` injects `CUDA_VISIBLE_DEVICES`, `$XP_GPUS`, `$XP_CPU`, and thread limits automatically).
+Submit all GPU workloads and multi-core/long CPU jobs through `x-sched` (MCP tools first, or `x-sched run` / `xctl submit`) — never bypass the pool with raw `ssh <node> python train.py`. Never kill external colleagues' processes on shared servers, and never hardcode `CUDA_VISIBLE_DEVICES` inside job scripts (`agent.py` injects `CUDA_VISIBLE_DEVICES`, `$XP_GPUS`, `$XP_CPU`, `$XP_WORK`, and `$XP_LOCAL_HOST` automatically).
 
-## 0. Prefer MCP Tools When Available (Zero Shell Parsing)
-If the `x-sched` MCP server is connected (`x-sched install-agent --claude --codex --cursor`), use these structured tools directly:
-- `cluster_status` — live nodes, GPUs, free/booked VRAM, queue summary.
-- `run_job` — submit a shell command or `.sh` script (`cmd` / `script_path`, `gpu_gib`, `gpus`, `cpu_only`, `cpu`, `ram_gib`, `node`, `after`, `exclusive`).
-- `list_jobs` — list running, pending, and recent jobs with receipts.
-- `job_logs` — tail stdout/stderr logs for local or remote jobs.
-- `why_job` — explain why a job is pending or inspect its latest attempt and receipt.
-- `cancel_job` — cancel one or more jobs cleanly.
-- `add_node` — probe a remote SSH server's GPUs/CPU/RAM and join it to the pool.
-- `set_gpu_access` — toggle a shared GPU between `on`, `lent` (yield to a colleague without killing active jobs), and `off`.
+---
 
-## 1. Zero-Friction CLI Equivalents (No `source env.sh` Required)
-`x-sched` auto-discovers `~/.xkernel/xctl.json` across every terminal:
+## 1. Mandatory Agent & Session Identity (Zero Anonymous / Manual Drift)
+
+Every job submitted by an AI coding agent MUST carry both the **agent name** (`Antigravity`, `Codex`, `Claude Code`, `OpenCode`, `Cursor`, `Gemini CLI`, `Windsurf`, `Kimi`, etc.) and the **exact conversation/session ID** so the dashboard renders the agent badge and reveals the full session ID on mouse hover.
+
+- **Local MCP (`run_job`)**: pass `agent` and `session_id` (or `issuer="<agent>:<session_id>"`) whenever known.
+- **Local CLI (`x-sched run` / `xctl submit`)**: `x-sched` auto-detects native agent env vars (`XSCHED_SESSION_KEY`, `XSCHED_AGENT` + `XSCHED_SESSION`, `ANTIGRAVITY_CONVERSATION_ID`, `MIRASIM_SESSION_KEY`, `CLAUDE_CODE_SESSION_ID`/`CLAUDECODE`, `CODEX_THREAD_ID`/`CODEX_SESSION_ID`, `OPENCODE_SESSION_ID`/`OPENCODE`, `CURSOR_SESSION_ID`/`CURSOR_TRACE_ID`, `GEMINI_SESSION_ID`).
+- **Over SSH or stripped subshells (CRITICAL)**: `ssh` drops local session env vars, causing remote `xctl submit` to fall back to `Manual`. Whenever submitting over SSH or from a clean shell, **always stamp identity explicitly**:
+  ```bash
+  # Option A: CLI flags
+  x-sched run --agent antigravity --session "$SESSION_ID" --gpu 16G -- python train.py
+  xctl submit --name exp1 --issuer "codex:$CODEX_THREAD_ID" --gpu-gib 16 --cmd "python train.py"
+
+  # Option B: Script header (immutable, survives SSH & retries)
+  # issuer_session=claude:<session-uuid>
+
+  # Option C: Portable env var
+  XSCHED_SESSION_KEY="opencode:$OPENCODE_SESSION_ID" x-sched run --gpu 12G -- python eval.py
+  ```
+- **Supported canonical prefixes**: `antigravity:<id>`, `codex:<id>`, `claude:<id>` (`Claude Code`), `opencode:<id>` (`OpenCode`), `cursor:<id>`, `gemini:<id>` (`Gemini CLI`), `windsurf:<id>`, `kimi:<id>`.
+
+---
+
+## 2. Prefer MCP Tools Over Shell Scraping
+
+When the `x-sched` MCP server is connected (`x-sched install-agent --claude --codex --cursor --opencode --antigravity`), call these structured tools directly:
+
+| Tool | Purpose |
+|---|---|
+| `cluster_status` | Live nodes, GPUs, free/booked VRAM, queue summary |
+| `run_job` | Submit `cmd` or `script_path` with `gpu_gib`, `gpus`, `cpu_only`, `cpu`, `ram_gib`, `after`, `line`, `agent`, `session_id` |
+| `list_jobs` | Running, pending, and recent jobs with receipts + session attribution |
+| `why_job` | Exact filter/blocker reason for pending runs + latest attempt/receipt |
+| `job_logs` | Tail stdout/stderr logs for local or remote SSH jobs |
+| `cancel_job` | Cancel one or more jobs cleanly |
+| `add_node` | Probe an SSH server's hardware and join it to the pool |
+| `set_gpu_access` | Switch a shared GPU between `on`, `lent` (non-evicting yield), and `off` |
+
+## 3. Zero-Friction CLI Equivalents (JSON-First for Agents)
+
+`x-sched` auto-discovers `~/.xkernel/xctl.json` across terminals (no `source env.sh` needed). Append `--json` when parsing outputs programmatically:
+
 ```bash
-x-sched status                                              # Nodes, GPUs, queue summary
-x-sched run -- python train.py                              # Auto-named GPU job (default 4G, auto-calibrated)
-x-sched run --gpu 16G --gpus 2 -- torchrun --nproc_per_node=$XP_GPUS train.py
-x-sched run --cpu-only -- python preprocess.py              # Pure CPU job
-x-sched run --wait -- python eval.py                        # Wait for completion & exit with job rc
-x-sched ps                                                  # Running, pending, and recent jobs
-x-sched logs <job-name> -n 100                              # Tail logs (local or remote SSH)
-x-sched why <job-name>                                      # Exact filter/blocker explanation
-x-sched cancel <job-name>                                   # Cancel job cleanly
+x-sched status --json
+x-sched run --gpu 16G --line myproj --agent codex --session "$SID" -- python train.py
+x-sched run --gpu 24G --gpus 2 -- torchrun --nproc_per_node=$XP_GPUS train.py
+x-sched run --cpu-only --cpu 16 -- python preprocess.py
+x-sched run --sweep "configs/*.yaml" --dry-run -- python train.py --config "{config}"
+x-sched ps --json
+x-sched why <job-name> --json
+x-sched logs <job-name> -n 100
+x-sched cancel <job-name>
 ```
 
-## 2. Standard Agent Experiment Loop
-1. **Check capacity first**: call `cluster_status` (or `x-sched status`). If `running: false`, run `x-sched up` (auto-initializes `~/.xkernel` on first run).
-2. **Submit cleanly**: launch one fast smoke check first for new training scripts, then submit the full sweep (`run_job` / `x-sched run`, or `xctl submit --array N` for dynamic work-stealing shards).
-3. **Monitor without busy-looping**: use `x-sched run --wait` or check `list_jobs` / `why_job` / `job_logs` when investigating failures (OOM, missing imports, pending constraints).
-4. **Coexist with lab teammates**: if a colleague needs a GPU on a shared server, call `set_gpu_access(host, gpu_index, state="lent", note="teammate deadline")` (or `xctl gpu-access <host> <idx> lent`). Active runs finish gracefully while new runs avoid that card.
+---
 
-## 3. Optional Acceleration & Governance (`x_sched.perf_kit` / `strict-lab`)
-- **High-throughput primitives**: `x_sched.perf_kit.packed_dataset` (`mmap` shards), `cpu_gpu_pipeline` (zero child CUDA context bloat), `gpu_handoff` (decouple GPU forward from CPU post-processing), `shared_vllm` (safe `--kv-cache-memory-bytes` co-location), `paired_stats`, and `manifest_verify`.
-- **Empirical calibration & `strict-lab`**: query historical runtimes with `x-sched stats family <name>`; when `strict-lab` profile is enabled on large batches (`>= 15 GPU-h`), generate a telemetry receipt with `xctl receipt <probe-job> --write receipts/<family>.txt`.
+## 4. Job Submission Requirements (Agent Contract)
+
+Before calling `run_job` or `x-sched run` / `xctl submit`, satisfy all six rules:
+
+1. **Performance preflight (`x-sched-perf`)**: for any GPU training, multi-benchmark evaluation, or heavy CPU job (`>15 min` or `>=15 GPU-h`), read and apply **`x-sched-perf`** (8-point Train+Eval optimization checklist, Zero-Sync Guard, KV-cache, sharded eval, `x_sched.perf_kit`, and receipts).
+2. **Stay portable — omit node/pool pins by default**: let the solver place jobs across all eligible nodes and elastic cloud pools. Only pass `--node`/`--pool` (with `# pin_reason=`) for genuine physical constraints (e.g., restricted local-only data, strict hardware-matched timing, or local checkpoint resume).
+3. **Right-size resources from measurements**:
+   - Request `--gpu` at `1.2 × measured_peak_vram` (never guess 40 GiB for a 6 GiB model, and never under-declare and cause co-location OOM).
+   - Pure CPU stages MUST declare `--cpu-only` / `--gpu-gib 0` and read `$XP_CPU` inside the script (never occupy a GPU slot for preprocessing or aggregation).
+   - When changing batch size, sequence length, model size, or KV budget, change the job family prefix so old low-VRAM receipts do not shrink the new reservation.
+4. **Declare real DAGs, never fake serial chains**: connect dependent stages (`train -> eval -> merge`) with `--after`; submit independent seeds/folds/shards in parallel (`--sweep` or `xctl submit --array N`).
+5. **Local-loopback & env hygiene**: for local `llm-serve` HTTP servers (e.g. vLLM), bind/connect `${XP_LOCAL_HOST:-127.0.0.1}` (avoids WSL2 mirrored-networking `127.0.0.1` loopback RST); respect `$XP_CPU`, `$XP_GPUS`, and `$XP_WORK`.
+6. **Monitor without busy-polling**: never run shell `sleep` polling loops. Use `--wait` for short smoke checks (`<5 min`), or check `list_jobs` / `why_job` / `job_logs` on wakeup/events. After 2 identical application failures, stop retrying and diagnose the root cause from logs.
+
+---
+
+## 5. Shared-Server Etiquette & Multi-Skill Map
+
+- **Yield without killing**: when a teammate needs a GPU on a shared host, call `set_gpu_access(host, gpu_index, state="lent", note="teammate deadline")` (or `xctl gpu-access <host> <idx> lent`). Active jobs finish cleanly while new placements avoid that card.
+- **Related bundled skills**:
+  - **`x-sched-perf`** — 8-point Train+Eval compute optimization checklist, `x_sched.perf_kit` primitives, `perf_gate` receipts, and low-GPU-busy triage.
+  - **`x-sched-deploy`** — Zero-root Hub/Panel/Agent setup, SSH node onboarding, and `install-agent` wiring for Claude Code, Codex, Cursor, OpenCode, and Antigravity.

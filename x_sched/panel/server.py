@@ -150,6 +150,7 @@ class Adapter:
                 'draining': bool(a.get('draining')), 'source': 'xcluster', 'ram_over': over,
                 'cpu_measured': ms.get('cpu') if ms.get('cpu') is not None else (tl.get('cpu_by_job') or {}).get(a.get('task')),
                 'prog': prog, 'goodput_ratio': None, '_rate': rate, '_family': t.get('family'),       # Hub goodput efficiency fields (x_sched/gates/goodput.py)
+                **{k: t[k] for k in ('issuer_session', 'issuer_label', 'submitted_via') if t.get(k)},
                 **{k: (a.get('goodput') or {}).get(x) for k, x in (('eff', 'eff'), ('eff_card', 'card_eff'), ('eff_tier', 'ref_tier'), ('stack_eff', 'stack_eff'), ('mfu', 'mfu'), ('eff_n', 'n'))}}
 
     def machine(self, h, m, hv, t, hs, runs, tasks, policy, now):
@@ -278,7 +279,8 @@ def queue_rows(snap, live, adapter, now):
                 t = tasks.get(n) or {}
                 out.append({'name': n, 'status': 'running', 'source': 'xcluster', 'machine': m, 'gpu': None, 'gpu_gib': t.get('gpu_gib'),
                             'gib': t.get('gpu_gib'), 'cpu': t.get('cpu'), 'line': t.get('line'), 'card': t.get('card', ''), 't0': x['start'],
-                            'prog': None, 'candidates': [m], 'reason_human': ''})
+                            'prog': None, 'candidates': [m], 'reason_human': '',
+                            **{k: t[k] for k in ('issuer_session', 'issuer_label', 'submitted_via') if t.get(k)}})
     running = {r['name'] for r in out}
     pools = collections.defaultdict(list)
     for h, hv in (snap.get('hosts') or {}).items():
@@ -297,7 +299,8 @@ def queue_rows(snap, live, adapter, now):
                     'after': ','.join(after), 'ready': not dep, 'candidates': cands,
                     'reasons': [{'machine': c, 'reason': reason} for c in cands] or [{'machine': '', 'reason': reason}],
                     'age_min': r1((now - (t.get('submit_ts') or now)) / 60, 1), 'priority': str(t.get('priority', '')), 'machines': ','.join(cands),
-                    'reason_human': reason})
+                    'reason_human': reason,
+                    **{k: t[k] for k in ('issuer_session', 'issuer_label', 'submitted_via') if t.get(k)}})
     return out
 
 

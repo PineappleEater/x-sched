@@ -96,17 +96,21 @@ class McpAndAgentNativeTests(unittest.TestCase):
                     self.assertFalse(is_err, st)
                     self.assertTrue(st["running"])
 
-                    # 2) run_job
-                    rj, is_err = call_tool("run_job", {"cmd": "python train.py --epochs 5", "gpu_gib": 8})
+                    # 2) run_job (with explicit agent + session attribution)
+                    rj, is_err = call_tool("run_job", {"cmd": "python train.py --epochs 5", "gpu_gib": 8, "agent": "codex", "session_id": "019c8e2a-7788-4990"})
                     self.assertFalse(is_err, rj)
                     self.assertTrue(rj["ok"])
+                    self.assertEqual(rj["issuer_session"], "codex:019c8e2a-7788-4990")
+                    self.assertEqual(rj["submitted_via"], "mcp")
                     jname = rj["name"]
                     self.assertTrue(jname.startswith("train-"))
 
                     # 3) list_jobs (immediate read-after-write consistency without sleep/retry)
                     lj, is_err = call_tool("list_jobs")
                     self.assertFalse(is_err, lj)
-                    self.assertTrue(any(j["name"] == jname for j in lj["jobs"]), lj)
+                    row = next((j for j in lj["jobs"] if j["name"] == jname), None)
+                    self.assertIsNotNone(row, lj)
+                    self.assertEqual(row["issuer_session"], "codex:019c8e2a-7788-4990")
 
                     # 4) why_job
                     wj, is_err = call_tool("why_job", {"name": jname})

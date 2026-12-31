@@ -1,11 +1,11 @@
 ---
 name: x-sched-deploy
-description: Zero-root setup and node onboarding for `x-sched` — turns a laptop/workstation or a lab Linux host plus any SSH GPU servers into one agent-native queue in minutes without Docker, Slurm, or a dedicated orchestrator box.
+description: Zero-root setup, SSH node onboarding, and coding-agent wiring for `x-sched` — turns a laptop/workstation or a lab Linux host plus any SSH GPU servers into one agent-native queue in minutes without Docker, Slurm, or a dedicated orchestrator box.
 ---
 
-# `x-sched-deploy` — Zero-Friction Cluster Setup & Node Onboarding Skill
+# `x-sched-deploy` — Zero-Friction Cluster Setup & Agent Wiring
 
-Turn a single workstation or a mixed lab of SSH GPU servers into a unified queue **without root privileges, Docker, Slurm, dedicated orchestrator hardware, or installing packages on remote nodes**.
+Turn a single workstation or a mixed lab of SSH GPU servers into a unified agent-native queue **without root privileges, Docker, Slurm, dedicated orchestrator hardware, or installing packages on remote nodes**.
 
 ## Safety & Privacy Rules
 1. **Never read or print SSH private keys or `.key` secret contents** — only inspect `Host ` aliases in `~/.ssh/config`.
@@ -16,7 +16,7 @@ Turn a single workstation or a mixed lab of SSH GPU servers into a unified queue
 - **Setup 1 — Laptop / Workstation Direct (default for solo users)**:
   Run `x-sched up` on your laptop or main workstation and add remote GPU servers with `x-sched node add <ssh-host>`. Remote jobs keep running safely on the remote agent even if your laptop sleeps; waking up and running `x-sched up` reconnects automatically.
 - **Setup 2 — Always-On Lab Linux Server (best for teams / 24/7 queues)**:
-  Run `x-sched up` once on your most reliable lab Linux host (even a CPU-only login node or one of the GPU servers), then `x-sched node add <other-server>`. No Windows/WSL box or extra orchestrator machine is needed.
+  Run `x-sched up` once on your most reliable lab Linux host (even a CPU-only login node or one of the GPU servers), then `x-sched node add <other-server>`.
 
 ## Step-by-Step Setup
 
@@ -26,11 +26,11 @@ x-sched --version || pip install x-sched
 # Or from GitHub: pip install "git+https://github.com/PineappleEater/x-sched.git"
 ```
 
-### 2. Start the Local Hub, Web Dashboard & Agent (Auto-Initializes on First Run)
+### 2. Start Hub, Web Dashboard & Local Agent (Auto-Initializes on First Run)
 ```bash
 x-sched up
 ```
-This automatically probes local GPUs, writes `~/.xkernel/cluster.json` + `~/.xkernel/xctl.json` (no `source env.sh` needed in future terminals), and launches:
+Auto-probes local GPUs, writes `~/.xkernel/cluster.json` + `~/.xkernel/xctl.json` (no `source env.sh` needed in future terminals), and launches:
 - Hub API at `http://127.0.0.1:18800`
 - Bilingual Web Dashboard at `http://127.0.0.1:8791`
 
@@ -42,19 +42,22 @@ x-sched node add gpu02 --slot-mode owned   # for a dedicated server with no exte
 ```
 Remote nodes only need `python3 >= 3.10` and SSH access — `x-sched` streams the standalone single-file `agent.py` and HMAC key automatically.
 
-### 4. Connect the User's Coding Agent (Skill + MCP)
+### 4. Wire Coding Agents (All 3 Bundled Skills + MCP with Agent Identity)
+Installs `x-sched`, `x-sched-perf`, and `x-sched-deploy` skills AND configures the `x-sched mcp` server with `XSCHED_AGENT` set automatically:
 ```bash
 x-sched install-agent --claude             # Claude Code (~/.claude/skills + ~/.claude.json)
 x-sched install-agent --codex              # Codex (~/.codex/skills + ~/.codex/config.toml)
 x-sched install-agent --cursor             # Cursor (~/.agents/skills + ~/.cursor/mcp.json)
+x-sched install-agent --opencode           # OpenCode (~/.config/opencode/skills + opencode.json)
+x-sched install-agent --antigravity        # Antigravity (~/.agents/skills + MCP snippet)
 ```
 
-### 5. Verify with a 2-Second Smoke Job
+### 5. Verify with a 2-Second Smoke Job (Including Session Badge)
 ```bash
 x-sched status
 x-sched run --cpu-only --wait -- hostname
 ```
-Tell the user the Dashboard URL (`http://127.0.0.1:8791`; if Hub is on a remote server, forward with `ssh -L 8791:127.0.0.1:8791 <hub-host>`).
+Tell the user the Dashboard URL (`http://127.0.0.1:8791`; if Hub is on a remote server, forward with `ssh -L 8791:127.0.0.1:8791 <hub-host>`). Hovering the agent badge next to the job name confirms the agent name and session ID.
 
 ## Day-2 Cheat Sheet
 - **Add / remove a node**: `x-sched node add <host>` / `x-sched node rm <host>`

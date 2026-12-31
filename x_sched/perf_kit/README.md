@@ -15,6 +15,7 @@ Zero-dependency (Python stdlib at import time, optional NumPy/PyTorch fast paths
 | [`shared_vllm.py`](shared_vllm.py) | Greedy vLLM full-GPU pre-allocation and unbounded REPL sandbox CPU oversubscription | `build_vllm_cmd`, `BoundedSandboxPool` |
 | [`torch_fast.py`](torch_fast.py) | Missing TF32/bf16, serial K-fold inference, Python-loop SciPy FFT/PSD, missing numerical checks | `enable_fast_torch`, `stack_folds_vmap`, `batched_fft_bandpass`, `batched_welch_psd`, `verify_numerical_equiv` |
 | [`api_eval_runner.py`](api_eval_runner.py) | Partial-subject writes, budget overruns, and inaccurate draining ETA in concurrent API evals | `LockedBudgetLedger`, `tapered_concurrency_limit`, `compute_api_eta`, `run_subject_window_eval` |
+| [`fast_eval_primitives.py`](fast_eval_primitives.py) | Repeated prefill in multi-token eval, >15m serial multi-benchmark evals, recomputing frozen backbones across seeds, single-core CPU preproc | `kv_greedy_decode`, `merge_eval_shards`, `FrozenFeatureCache`, `parallel_cpu_map`, `project_perf_gate` |
 
 ## Minimal Examples
 

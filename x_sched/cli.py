@@ -369,6 +369,9 @@ def _cmd_run(argv: list[str]) -> int:
     ap.add_argument("--pool", default="", help="Optional target storage/compute pool")
     ap.add_argument("--after", default="", help="Comma-separated job names that must finish first")
     ap.add_argument("--line", default="default", help="Project line / fair-share group (default: default)")
+    ap.add_argument("--issuer", default="", help="Explicit submitting agent/session key (e.g. antigravity:<id>, codex:<id>, claude:<id>, opencode:<id>)")
+    ap.add_argument("--agent", default="", help="Submitting agent name (e.g. antigravity, codex, claude-code, opencode, cursor)")
+    ap.add_argument("--session", default="", help="Submitting session/conversation ID (paired with --agent or full <agent>:<id>)")
     ap.add_argument("--exclusive", action="store_true", help="Request exclusive whole-GPU access")
     ap.add_argument("-w", "--wait", action="store_true", help="Wait for job completion and exit with its status")
     ap.add_argument("--json", action="store_true", help="Emit machine-readable JSON output")
@@ -427,6 +430,11 @@ def _cmd_run(argv: list[str]) -> int:
     elif args.node:
         hdr["machines"] = [args.node.strip()]
 
+    from .kernel import provenance as _prov
+    explicit_issuer = args.issuer.strip() or (_prov.format_session_key(args.agent, args.session) if (args.agent or args.session) else "")
+    if explicit_issuer:
+        hdr["issuer"] = explicit_issuer
+
     if args.sweep:
         from .sweep import plan
         try:
@@ -438,6 +446,7 @@ def _cmd_run(argv: list[str]) -> int:
     else:
         job_name = name or _auto_job_name(tokens)
         tasks = [{"name": job_name, "script": script_text, "header": hdr}]
+    prov_actor = _xctl.stamp_provenance(tasks, explicit_issuer=explicit_issuer or None)
     if args.dry_run:
         if args.json:
             if args.sweep:
@@ -451,7 +460,7 @@ def _cmd_run(argv: list[str]) -> int:
                 print(f"[{task['name']}] {command.rstrip()}")
         return 0
 
-    res = _xctl.post("/v1/submit", {"tasks": tasks})
+    res = _xctl.post("/v1/submit", {"tasks": tasks}, actor=prov_actor)
     if args.sweep:
         return _sweep_result(configs, res, args)
     rejected = res.get("rejected") or {}
@@ -933,7 +942,7 @@ def _install_skills_into(targets: list[Path]) -> list[str]:
     installed: list[str] = []
     for dest_root in targets:
         dest_root.mkdir(parents=True, exist_ok=True)
-        for skill_name in ("x-sched", "x-sched-deploy"):
+        for skill_name in ("x-sched", "x-sched-perf", "x-sched-deploy"):
             src_md = src_root / skill_name / "SKILL.md"
             if not src_md.is_file():
                 continue
@@ -976,6 +985,8 @@ def _merge_codex_toml_mcp(cfg_path: Path, python_exe: str, *, dry_run: bool = Fa
         "\n[mcp_servers.x_sched]\n"
         f"command = {json.dumps(python_exe)}\n"
         'args = ["-m", "x_sched", "mcp"]\n'
+        "\n[mcp_servers.x_sched.env]\n"
+        'XSCHED_AGENT = "codex"\n'
     )
     if not dry_run:
         cfg_path.parent.mkdir(parents=True, exist_ok=True)
@@ -986,14 +997,43 @@ def _merge_codex_toml_mcp(cfg_path: Path, python_exe: str, *, dry_run: bool = Fa
     return {"path": str(cfg_path), "ok": True, "action": "added"}
 
 
+def _merge_opencode_json_mcp(cfg_path: Path, python_exe: str, *, dry_run: bool = False) -> dict:
+    """Safely add or update mcp['x-sched'] in OpenCode's opencode.json config."""
+    existing: dict = {}
+    if cfg_path.is_file():
+        try:
+            parsed = json.loads(cfg_path.read_text(encoding="utf-8"))
+            if isinstance(parsed, dict):
+                existing = parsed
+        except (OSError, ValueError) as exc:
+            return {"path": str(cfg_path), "ok": False, "error": f"invalid JSON in {cfg_path}: {exc}"}
+    mcp_map = dict(existing.get("mcp") or {})
+    action = "updated" if "x-sched" in mcp_map else "added"
+    mcp_map["x-sched"] = {
+        "type": "local",
+        "command": [python_exe, "-m", "x_sched", "mcp"],
+        "environment": {"XSCHED_AGENT": "opencode"},
+        "enabled": True,
+    }
+    existing["mcp"] = mcp_map
+    if not dry_run:
+        cfg_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = cfg_path.with_suffix(cfg_path.suffix + ".tmp")
+        tmp.write_text(json.dumps(existing, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp, cfg_path)
+    return {"path": str(cfg_path), "ok": True, "action": action}
+
+
 def _cmd_install_agent(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(
         prog="x-sched install-agent",
-        description="Install bundled skills + configure x-sched MCP server for Claude Code, Codex, and Cursor",
+        description="Install bundled skills (x-sched, x-sched-perf, x-sched-deploy) + configure x-sched MCP server for coding agents",
     )
     ap.add_argument("--claude", action="store_true", help="Install skills (~/.claude/skills) + MCP (~/.claude.json)")
     ap.add_argument("--codex", action="store_true", help="Install skills (~/.codex/skills) + MCP (~/.codex/config.toml)")
     ap.add_argument("--cursor", action="store_true", help="Configure MCP (~/.cursor/mcp.json) + skills (~/.agents/skills)")
+    ap.add_argument("--opencode", action="store_true", help="Configure MCP (~/.config/opencode/opencode.json) + skills (~/.config/opencode/skills)")
+    ap.add_argument("--antigravity", action="store_true", help="Install skills (~/.agents/skills) + print Antigravity MCP snippet")
     ap.add_argument("--target", default=None, help="Additional custom skills directory")
     ap.add_argument("--no-mcp", action="store_true", help="Install skills only; skip writing MCP configuration")
     ap.add_argument("--dry-run", action="store_true", help="Preview changes without modifying files")
@@ -1007,7 +1047,9 @@ def _cmd_install_agent(argv: list[str]) -> int:
         skill_targets.append(Path("~/.claude/skills").expanduser().resolve())
     if args.codex:
         skill_targets.append(Path("~/.codex/skills").expanduser().resolve())
-    if args.cursor or not skill_targets:
+    if args.opencode:
+        skill_targets.append(Path("~/.config/opencode/skills").expanduser().resolve())
+    if args.cursor or args.antigravity or not skill_targets:
         p_def = Path("~/.agents/skills").expanduser().resolve()
         if p_def not in skill_targets:
             skill_targets.append(p_def)
@@ -1017,11 +1059,21 @@ def _cmd_install_agent(argv: list[str]) -> int:
     mcp_results: list[dict] = []
     if not args.no_mcp:
         if args.claude:
-            mcp_results.append(_merge_json_mcp_config(Path("~/.claude.json").expanduser(), mcp_entry, dry_run=args.dry_run))
+            mcp_results.append(_merge_json_mcp_config(
+                Path("~/.claude.json").expanduser(),
+                {**mcp_entry, "env": {"XSCHED_AGENT": "claude"}},
+                dry_run=args.dry_run,
+            ))
         if args.cursor:
-            mcp_results.append(_merge_json_mcp_config(Path("~/.cursor/mcp.json").expanduser(), mcp_entry, dry_run=args.dry_run))
+            mcp_results.append(_merge_json_mcp_config(
+                Path("~/.cursor/mcp.json").expanduser(),
+                {**mcp_entry, "env": {"XSCHED_AGENT": "cursor"}},
+                dry_run=args.dry_run,
+            ))
         if args.codex:
             mcp_results.append(_merge_codex_toml_mcp(Path("~/.codex/config.toml").expanduser(), sys.executable, dry_run=args.dry_run))
+        if args.opencode:
+            mcp_results.append(_merge_opencode_json_mcp(Path("~/.config/opencode/opencode.json").expanduser(), sys.executable, dry_run=args.dry_run))
 
     ok = all(r.get("ok", True) for r in mcp_results)
     payload = {

@@ -1,9 +1,4 @@
-# Compute allocation
+# Compute allocation & agent-native job submission
 
-Use the installed [x-sched skill](SKILL.md) for laboratory jobs.
-Read the deployment's private policy and data instructions first. Submit through
-`x-sched`; declare inputs with `--needs` and dependencies with `--after`.
-Never substitute an SSH-launched GPU process for a rejected submission. Policy is
-the resource source of truth; this fragment grants no data, budget or machine
-permissions. Deployment-specific session watchers and research criteria stay in
-the private workspace.
+Use the bundled [`x-sched`](skills/x-sched/SKILL.md) skill for scheduling, [`x-sched-perf`](skills/x-sched-perf/SKILL.md) before submitting non-trivial GPU or multi-benchmark eval workloads, and [`x-sched-deploy`](skills/x-sched-deploy/SKILL.md) for setup/onboarding.
+Read the deployment's private policy and data instructions first. Submit through `x-sched` (MCP tools or CLI); always preserve your coding agent name and session ID (`--agent` / `--session` / `--issuer` / `XSCHED_SESSION_KEY` when crossing SSH), declare inputs with `--needs` and dependencies with `--after`, and never substitute a raw SSH-launched GPU process for a rejected submission. Policy is the resource source of truth; this fragment grants no data, budget or machine permissions.
