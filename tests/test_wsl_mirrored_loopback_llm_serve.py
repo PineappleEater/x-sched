@@ -38,6 +38,12 @@ class WslMirroredLoopbackLlmServeTest(unittest.TestCase):
         self.assertIn('127.0.0.2', reason)
         self.assertIsNone(f.check(None, task, lin_ctx))
 
+    def test_exec_wrapper_proxy_never_tagged_wsl_mirrored_loopback(self):
+        from x_sched.kernel import agent
+        a = agent.Agent.__new__(agent.Agent)
+        a.cfg = {'exec_wrapper': ['python3', 'colab.py']}
+        self.assertFalse(a._is_wsl_mirrored_loopback('/proc/version', '/'))
+
 
 if __name__ == '__main__':
     unittest.main()

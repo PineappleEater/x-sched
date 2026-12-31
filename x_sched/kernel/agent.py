@@ -2006,8 +2006,11 @@ class ProtectMixin:
         return ('microsoft' in v) or ('wsl' in v)
 
     def _is_wsl_mirrored_loopback(self, proc_version='/proc/version', loopback_dev='/sys/class/net/loopback0'):
-        """Detect WSL2 mirrored networking (table 127 routes 127.0.0.1 through Windows loopback0)."""
-        return self._is_wsl(proc_version) and os.path.exists(loopback_dev)
+        """Detect local WSL2 mirrored networking (never for exec_wrapper remote proxies like Colab)."""
+        if (getattr(self, 'cfg', None) or {}).get('exec_wrapper'):
+            return False
+        is_wsl = self._is_wsl() if proc_version == '/proc/version' else self._is_wsl(proc_version)
+        return is_wsl and os.path.exists(loopback_dev)
 
     def _forbid_bwrap_netns(self, proc_version='/proc/version'):
         """True on WSL2 (or when cfg['forbid_bwrap_netns'] is explicitly set); disables netns caps & wraps bwrap."""
@@ -3885,9 +3888,12 @@ class Agent(TelemetryMixin, ProtectMixin, CodeSyncMixin, RunnerMixin):
         cards = self.cards()
         cpu_c = self.cpu_cap(cards=cards)
         is_remote = bool(c.get('exec_wrapper'))
+        hb_caps = list(self.caps)
+        if not is_remote and self._is_wsl_mirrored_loopback() and 'wsl_mirrored_loopback' not in hb_caps:
+            hb_caps.append('wsl_mirrored_loopback')
         return dict(seq=self.seq, elastic_yield=not is_remote,
                     pool=c.get('pool', 'pool:' + self.host), cpu=cpu_c, ram_gib=c.get('ram_gib', 0),
-                    paused=self.paused(), caps=self.caps, cards=cards, running=running, agent_sha=self.sha,
+                    paused=self.paused(), caps=hb_caps, cards=cards, running=running, agent_sha=self.sha,
                     acquire_cost=c.get('acquire_cost', 0), boot_s=c.get('boot_s', 0), quota_group=c.get('quota_group', ''),
                     release_idle_s=c.get('release_idle_s', 600), mem=getattr(self, 'memrow', None), shared_pools=c.get('shared_pools', []),
                     cpu_phys=(float(c.get('cpu_phys') or cpu_c) if is_remote
