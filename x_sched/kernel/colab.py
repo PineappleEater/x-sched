@@ -180,8 +180,13 @@ class Backend:
     def upload(self, name, src, dst):
         self.b.upload(name, src, dst)
 
-    def download(self, name, src, dst, optional=False):
-        return self.b.download(name, src, dst, optional=optional)
+    def download(self, name, src, dst, optional=False, timeout=None, retries=None):
+        kw = {'optional': optional}
+        if timeout is not None:
+            kw['timeout'] = timeout
+        if retries is not None:
+            kw['retries'] = retries
+        return self.b.download(name, src, dst, **kw)
 
     def execute(self, name, path, timeout=90):
         self.b.execute(name, path, timeout)
@@ -193,6 +198,40 @@ class Backend:
 
 
 # ------------------------------------------------------------------ CU floor & concurrency gate
+def _download_optional(be, name, remote_path, local_path, *, timeout=None, retries=None, label=''):
+    """Best-effort optional download that never aborts a running Colab job on transient timeout."""
+    kw = {'optional': True}
+    if timeout is not None:
+        kw['timeout'] = timeout
+    if retries is not None:
+        kw['retries'] = retries
+    try:
+        return bool(be.download(name, remote_path, local_path, **kw))
+    except TypeError:
+        try:
+            return bool(be.download(name, remote_path, local_path, optional=True))
+        except Exception as exc:  # noqa: BLE001
+            if 'timeout' in str(exc).lower():
+                tag = label or Path(remote_path).name
+                print(f'[colab] transient timeout fetching {tag} ({exc}); continuing poll', flush=True)
+            return False
+    except Exception as exc:  # noqa: BLE001
+        if 'timeout' in str(exc).lower():
+            tag = label or Path(remote_path).name
+            print(f'[colab] transient timeout fetching {tag} ({exc}); continuing poll', flush=True)
+        return False
+
+
+def _classify_artifact_fetch_rc(job_rc, dl_err=''):
+    """Return 75 (infra lost, no business retry burn) when a zero-rc job fails only on download timeout."""
+    if job_rc:
+        return int(job_rc)
+    low = str(dl_err or '').lower()
+    if 'cli-download-timeout' in low or 'timeout' in low:
+        return 75
+    return 1
+
+
 def _no_privacy_enabled():
     cp_all = read_json(POLICY, {}) or {}
     return bool(cp_all.get('no_privacy_rules') or (cp_all.get('colab') or {}).get('no_privacy_rules'))
@@ -1218,14 +1257,16 @@ def run(script, be=None, poll_s=15):
                         print('[colab] stop signal received; terminated remote job')
                     return 143
                 time.sleep(poll_s)
-                if be.download(name, d + '/status.json', tmp / 'status.json', optional=True):
+                status_ok = _download_optional(be, name, d + '/status.json', tmp / 'status.json', timeout=60, label='status.json')
+                if status_ok:
                     st = read_json(tmp / 'status.json', {}) or {}
                     last = now()
                     # Only active job execution, GPU load, or bounded staging counts as busy for idle reaping.
                     if (st.get('state') == 'running' or (st.get('util_pct') or 0) > 1
                             or (st.get('state') in ('staging', 'unpacking', 'env', 'env-upload') and now() - runner_ts < grace)):
                         mark_active(idx, name)
-                if be.download(name, d + '/progress.json', tmp / 'progress.json', optional=True) and os.environ.get('JOB_PROGRESS'):
+                if (status_ok and os.environ.get('JOB_PROGRESS')
+                        and _download_optional(be, name, d + '/progress.json', tmp / 'progress.json', timeout=45, label='progress.json')):
                     shutil.copy(tmp / 'progress.json', os.environ['JOB_PROGRESS'])
                 with locked():
                     s = sessions()
@@ -1239,29 +1280,32 @@ def run(script, be=None, poll_s=15):
                 if st.get('state') == 'done':
                     break
                 if now() - last > 600:
+                    if _download_optional(be, name, d + '/job.log', tmp / 'job.log', timeout=30, label='job.log'):
+                        print('[colab] --- remote job log tail before status timeout ---')
+                        print(''.join((tmp / 'job.log').read_text(errors='replace').splitlines(True)[-60:]))
                     print('[colab] no remote status for 10 min; exiting as lost'); return 75
                 if now() - t0 > est_h * 2 * 3600 + 1800:
                     stop['v'] = True
                     print('[colab] exceeded 2x estimated runtime')
-            if man['drive'] and be.download(name, d + '/staged.json', tmp / 'staged.json', optional=True):
+            if man['drive'] and _download_optional(be, name, d + '/staged.json', tmp / 'staged.json', timeout=60, retries=1, label='staged.json'):
                 sj = read_json(tmp / 'staged.json', {}) or {}
                 print(f'[colab] VM staged {sj.get("files")} Drive file(s) ({(sj.get("bytes") or 0) / 2**30:.2f} GiB) in {sj.get("seconds")}s, sha256 verified')
             remote_log_text = ''
-            if be.download(name, d + '/job.log', tmp / 'job.log', optional=True):
+            if _download_optional(be, name, d + '/job.log', tmp / 'job.log', timeout=90, retries=1, label='job.log'):
                 remote_log_text = (tmp / 'job.log').read_text(errors='replace')
                 print('[colab] --- remote job log tail ---')
                 print(''.join(remote_log_text.splitlines(True)[-200:]))
             res, rc = st.get('result') or {}, st.get('rc', 1)
             tim = dict(task=task, attempt=attempt, session=name, gpu=SLOTS.get(idx, ('?',))[0], bundle_s=round(t_bundle, 1),
                        upload_s=round(t_upload, 1), bundle_mib=round(tar.stat().st_size / 2**20, 1))
-            if man['drive'] and be.download(name, d + '/staged.json', tmp / 'staged2.json', optional=True):
+            if man['drive'] and _download_optional(be, name, d + '/staged.json', tmp / 'staged2.json', timeout=60, label='staged.json'):
                 sj = read_json(tmp / 'staged2.json', {}) or {}
                 tim.update(drive_s=sj.get('seconds'), drive_gib=round((sj.get('bytes') or 0) / 2**30, 3))
-            if envspec and be.download(name, d + '/env.json', tmp / 'env.json', optional=True):
+            if envspec and _download_optional(be, name, d + '/env.json', tmp / 'env.json', timeout=60, retries=1, label='env.json'):
                 ej = read_json(tmp / 'env.json', {}) or {}
                 tim.update(env_how=ej.get('how'), env_s=ej.get('seconds'), env_probe=(ej.get('probe') or '')[:300])
                 print(f"[colab] env {envspec['tag']}: {ej.get('how')}, {ej.get('seconds')}s; {(ej.get('probe') or '')[:200]}")
-            if envspec and be.download(name, d + '/env_upload.json', tmp / 'env_upload.json', optional=True):
+            if envspec and _download_optional(be, name, d + '/env_upload.json', tmp / 'env_upload.json', timeout=60, label='env_upload.json'):
                 tim['env_upload'] = read_json(tmp / 'env_upload.json', {})
             if st.get('t0') and st.get('end'):
                 tim['run_s'] = round(st['end'] - st['t0'], 1)
@@ -1269,7 +1313,7 @@ def run(script, be=None, poll_s=15):
                 print(f'[colab] VM Drive staging failed: {res["error"]}, rc={RC_STAGE}')
                 return RC_STAGE
             if str(res.get('error') or '').startswith('env:'):
-                if be.download(name, d + '/env.log', tmp / 'env.log', optional=True):
+                if _download_optional(be, name, d + '/env.log', tmp / 'env.log', timeout=60, retries=1, label='env.log'):
                     print('[colab] --- env build log tail ---')
                     print(''.join((tmp / 'env.log').read_text(errors='replace').splitlines(True)[-60:]))
                 print(f'[colab] VM env {tag} build/restore failed (no fallback to system python3): {res["error"][:300]}, rc={RC_ENV}')
@@ -1280,14 +1324,22 @@ def run(script, be=None, poll_s=15):
                 if arc_name not in ('result.tar', 'result.tar.gz'):
                     print(f'[colab] rejected unexpected archive name: {arc_name}'); return rc or 1
                 dl_timeout = result_download_timeout(res.get('bytes') or 0)
+                dl_err = ''
                 try:
                     ok = be.download(name, d + '/' + arc_name, tmp / arc_name, timeout=dl_timeout)
                 except TypeError:
                     ok = be.download(name, d + '/' + arc_name, tmp / arc_name)
                 except Exception as exc:
-                    print(f'[colab] artifact download exception ({type(exc).__name__}: {exc})'); return rc or 1
+                    ok = False
+                    dl_err = f'{type(exc).__name__}: {exc}'[:200]
+                    print(f'[colab] artifact download exception ({dl_err})')
                 if not ok or sha256(tmp / arc_name) != res['sha256']:
-                    print('[colab] failed to fetch outputs or sha256 mismatch'); return rc or 1
+                    if not remote_log_text and _download_optional(be, name, d + '/job.log', tmp / 'job.log', timeout=60, retries=1, label='job.log'):
+                        remote_log_text = (tmp / 'job.log').read_text(errors='replace')
+                        print('[colab] --- remote job log tail on artifact fetch failure ---')
+                        print(''.join(remote_log_text.splitlines(True)[-60:]))
+                    print('[colab] failed to fetch outputs or sha256 mismatch')
+                    return _classify_artifact_fetch_rc(rc, dl_err)
                 inputs = {f['path'] for f in man['files']}
                 with tarfile.open(tmp / arc_name, 'r:*') as t:
                     if outputs:
