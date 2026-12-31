@@ -1887,7 +1887,9 @@ def check_perf_receipt_readonly(specs, header_fn, root, extra=None, prior_gpu_h=
                 exempt_without_receipt.append(sp.get('name', '?'))
         else:
             raw = (receipt_field(rec.split()[0], root, 'gpu_busy') or '').lower()
-            if any(word in raw for word in ('unattributable', 'unknown_foreign_pid', '不可归属', 'unobserved')):
+            if any(word in raw for word in ('unattributable', 'unknown_foreign_pid',
+                                         '\u4e0d\u53ef\u5f52\u5c5e',  # "unattributable" in Chinese receipts
+                                         'unobserved')):
                 unattributable = unattributable or receipt_busy(rec.split()[0], root) is None
     hints = []
     if missing_jobs or unattributable or any('[GPU_BUSY_UNOBSERVED]' in x for x in blockers + warnings):

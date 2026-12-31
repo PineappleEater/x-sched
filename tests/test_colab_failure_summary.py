@@ -38,6 +38,21 @@ class ColabFailureSummaryTest(unittest.TestCase):
             self.assertIn("KeyError:", last_line)
             self.assertIn("ModuleNotFoundError:", excerpt)
 
+    def test_timing_records_are_skipped_whatever_language_their_label_is_in(self):
+        for label in ('timing', '\u8ba1\u65f6'):
+            record = f'[colab] {label} ' + '{"note": "ValueError: not the real failure"}'
+            log_text = 'RuntimeError: real failure\n' + record + '\n'
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as td:
+                self.assertEqual(colab.extract_first_error_summary(log_text),
+                                 ('RuntimeError: real failure', 'RuntimeError: real failure'))
+                a = agent.Agent.__new__(agent.Agent)
+                a.root = a.work = td
+                a.host = 'colab'
+                a.job_log_tail = lambda j, nbytes=16384: log_text
+                _, excerpt, last_line, _ = a.retain_failure_log({'attempt': 't2~1', 'name': 't2', 't0': 1.0}, 1, '')
+                self.assertEqual(last_line, 'RuntimeError: real failure')
+                self.assertNotIn('ValueError', excerpt)
+
 
 if __name__ == '__main__':
     unittest.main()

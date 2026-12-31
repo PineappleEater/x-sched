@@ -992,6 +992,7 @@ def env_spec(tag):
     return spec, files
 
 
+_TIMING_LINE_RE = re.compile(r'\[colab\] \S+ \{"')  # bridge timing record: "[colab] <label> {json}"
 _PY_EXC_RE = re.compile(
     r'(?:^|[\s\]\)])((?:[A-Za-z_][A-Za-z0-9_.]*\.)?'
     r'(?:ModuleNotFoundError|ImportError|KeyError|ValueError|TypeError|AttributeError|'
@@ -1012,7 +1013,7 @@ def extract_first_error_summary(log_text: str) -> tuple[str, str]:
     last_any = ''
     for raw in (log_text or '').splitlines():
         line = raw.strip()
-        if not line or line.startswith(('[colab] timing ', '[colab] 计时 ')):
+        if not line or _TIMING_LINE_RE.match(line):
             continue
         m = _PY_EXC_RE.search(line)
         if not m:

@@ -1573,6 +1573,12 @@
   "ufebcda4dba": ""
  },
  "zh": {
+  "issuer_by": "发起：",
+  "issuer_card": "卡",
+  "issuer_manual": "手工",
+  "issuer_origin": "发起会话",
+  "issuer_session": "会话号：",
+  "issuer_via": "渠道：",
   "cpu_numeric_diff": "{0} · {1} CPU {2}: {3} → {4}",
   "m00136fee75": "余量",
   "m007b308d10": "<div class=\"kv\"><span>显存</span><span class=\"num\">已用 {0} / {1} GiB，空闲 {2}</span>",

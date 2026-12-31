@@ -36,6 +36,19 @@ jobs:
           python -m x_sched --version
           python -c "import x_sched.kernel.hub, x_sched.kernel.solver, x_sched.kernel.xctl, x_sched.gates.perf_gate"
 
+  release-check:
+    name: release checks (Python 3.11)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install build tools
+        run: python -m pip install build wheel setuptools
+      - name: Verify version, package contents, hygiene and language checks
+        run: python scripts/release/check_release.py
+
   optional-deps:
     name: optional deps (numpy, Python 3.11)
     runs-on: ubuntu-latest

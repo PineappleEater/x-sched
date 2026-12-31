@@ -40,7 +40,7 @@ _OTHER_ENTRY = {
     "prefixes": [],
 }
 
-_SPLIT_RE = re.compile(r"[/\s·,，]")
+_SPLIT_RE = re.compile(r"[/\s·,\uff0c]")
 _STRIP_XP_RE = re.compile(r"^(?:xp-)+")
 _STRIP_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}-")
 _SLUG_BAD_RE = re.compile(r"[^a-z0-9_-]+")
