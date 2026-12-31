@@ -1448,9 +1448,11 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
                 cu.append((now, min(max(float(c['util']), 0.0), 100.0) / 100))
                 while cu and now - cu[0][0] > CARD_UTIL_S:
                     cu.pop(0)
+            host_qg = (self.cfg.get('host_quota_groups') or {}).get(host)
+            eff_qg = (host_qg if host_qg is not None else hb.get('quota_group', '')) if idx is not None else ''
             new = dict(tier=c.get('tier', s.tier), vram=float(c.get('limit_gib', 0)), pool=self.hosts[host]['pool'],
                        acquire_cost=float(c.get('acquire_cost', hb.get('acquire_cost', 0))), boot_s=float(hb.get('boot_s', 0)),
-                       quota_group=hb.get('quota_group', '') if idx is not None else '', release_idle_s=float(hb.get('release_idle_s', 600)))
+                       quota_group=eff_qg, release_idle_s=float(hb.get('release_idle_s', 600)))
             state = c.get('state', 'up')
             if state == 'absent':
                 state = 'down'
@@ -2527,10 +2529,20 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
             if not self.relay.enabled or (k not in self.relay.bw and f'{k}@direct' not in bw and f'{k}@shared' not in bw):
                 bw[k] = v
         quotas = dict(self.cfg.get('quotas', {}))
+        bk = self.policy.get('booking') or {}
+        group_cards = bk.get('group_cards') if isinstance(bk.get('group_cards'), dict) else {}
         bqg = self.cfg.get('booking_quota_group')
-        b_cards = (self.policy.get('booking') or {}).get('account_cards')
-        if bqg and isinstance(b_cards, int) and b_cards >= 0:
+        b_cards = bk.get('account_cards')
+        if bqg and isinstance(b_cards, int) and not isinstance(b_cards, bool) and b_cards >= 0 and bqg not in group_cards:
             quotas[bqg] = b_cards
+        for grp, gcap in group_cards.items():
+            if isinstance(grp, str) and isinstance(gcap, int) and not isinstance(gcap, bool) and gcap >= 0:
+                quotas[grp] = gcap
+        for mname, mcfg in (self.policy.get('machines') or {}).items():
+            if isinstance(mcfg, dict) and mname in quotas and mname not in group_cards:
+                mc = mcfg.get('max_cards')
+                if isinstance(mc, int) and not isinstance(mc, bool) and mc >= 0:
+                    quotas[mname] = mc
         ps_merged = {tier: dict(fmap) for tier, fmap in (stats.get('paired_slowdown') or {}).items()}
         for tier, fbmap in (stats.get('paired_slowdown_fallback') or {}).items():
             dst = ps_merged.setdefault(tier, {})

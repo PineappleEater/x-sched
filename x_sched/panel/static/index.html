@@ -1848,7 +1848,8 @@ h.addEventListener('keydown',e=>{if(e.key!=='ArrowLeft'&&e.key!=='ArrowRight')re
 (()=>{
 /* Editable host notes (machines.<m>.note) and per-profile tuning (machines.<m>.tune[mode]) */
 const NOTE=m=>{const d=DRAFT?.machines?.[m];return d&&"note" in d?d.note||"":POLICY?.policy?.machines?.[m]?.note||""};
-const BOOK=()=>({account_cards:6,max_hours:8,...(POLICY?.booking||{}),...(DRAFT?.booking||{})});
+const BOOK=()=>{const p=POLICY?.booking||{},d=DRAFT?.booking||{};return{account_cards:6,max_hours:8,...p,...d,group_cards:{...(p.group_cards||{}),...(d.group_cards||{})}}};
+const BOOK_FOR=m=>{const b=BOOK(),gc=b.group_cards||{};if(m&&gc[m]!=null)return gc[m];const mc=DRAFT?.machines?.[m]?.max_cards??POLICY?.policy?.machines?.[m]?.max_cards;return mc!=null?mc:b.account_cards};
 const RCZ=()=>({enabled:false,rules:[],...(POLICY?.retry_causes||{}),...(DRAFT?.retry_causes||{})});
 const HMEM=()=>({enabled:1,default_job_gib:4,reserve_frac:.08,reserve_min_gib:8,ramp_s:900,history_margin_frac:.1,max_sample_age_s:180,...(POLICY?.host_memory||{}),...(DRAFT?.host_memory||{})});
 const PACK=()=>({declared_max_gib:8,declared_max_frac:0,missing_baseline_max_stack:1,...(POLICY?.packing||{}),...(DRAFT?.packing||{})});
@@ -1889,7 +1890,7 @@ const yUnit=v=>v>100?_I("u46595b1240"):Math.round(v)+"%";
 function shRow(m){const col=typeof te==="function"?te(m):"var(--text-3)",n=CFG.machines[m].gpu_count,mode=curMode(m);
   const floor=0,u=shareOf(DRAFT,m)??50,us=shareOf(POLICY.policy,m)??null;
   const b=draftBase(m),bs=savedBase(m),y=draftYield(m),ys=savedYield(m),yv=y==null?101:Math.round(y*100),ysv=ys==null?101:Math.round(ys*100);
-  const info=CFG.booking_nodes?.some?.(x=>x.tag===m)?`${NOTE(m)?"<br>":""}${_I("u4b20c1ae8b")}${BOOK().account_cards}${_I("ucc8bb80de6")}${BOOK().max_hours}${_I("u8d383e56ac")}`:"";
+  const info=CFG.booking_nodes?.some?.(x=>x.tag===m)?`${NOTE(m)?"<br>":""}${_I("u4b20c1ae8b")}${BOOK_FOR(m)}${_I("ucc8bb80de6")}${BOOK().max_hours}${_I("u8d383e56ac")}`:"";
   const nu=usableSlots(m).length;let k=0;
   const pips=Array.from({length:n},(_,g)=>{const a=accessFor(m,String(g),!0);
     if(a.state!=="use")return`<button type="button" class="pip out s-${a.state}" data-access-machine="${m}" data-access-gpu="${g}" ${busy()?"disabled":""} aria-label="GPU${g} ${a.state==="lent"?_I("u0633639414"):_I("ud989e55188")}${_I("u556dcc6859")}${g} · ${a.state==="lent"?_I("u0633639414"):_I("ud989e55188")}${a.note?" · "+F(a.note):""}${_I("ud942de7928")}`;
@@ -1976,7 +1977,7 @@ function coreRender(){const host=coreMount();if(!host||!POLICY||!DRAFT)return;
       crNum({key:"hm|default_job_gib",val:HMEM().default_job_gib,saved:{enabled:1,default_job_gib:4,reserve_frac:.08,reserve_min_gib:8,ramp_s:900,history_margin_frac:.1,max_sample_age_s:180,...(POLICY.host_memory||{})}.default_job_gib,label:_I("u8be6dd26bb"),unit:"GiB",min:0,max:1024,step:1,ph:"4"})+
       crNum({key:"hm|history_margin_pct",val:Math.round(HMEM().history_margin_frac*100),saved:Math.round({enabled:1,default_job_gib:4,reserve_frac:.08,reserve_min_gib:8,ramp_s:900,history_margin_frac:.1,max_sample_age_s:180,...(POLICY.host_memory||{})}.history_margin_frac*100),label:_I("u7f368cfa3a"),unit:"%",min:0,max:200,ph:"10"})+`</div></div>`+
     `${_I("uf99d3984e3")}`+
-      crNum({key:"bk|account_cards",val:b.account_cards,saved:pb.account_cards,label:_I("ufb571404e5"),unit:_I("u9273cc90ea"),min:0,max:64,ph:"6"})+
+      ((CFG.booking_nodes&&CFG.booking_nodes.length)?CFG.booking_nodes.map(n=>{const tag=n.tag,sv=(pb.group_cards||{})[tag]??POLICY?.policy?.machines?.[tag]?.max_cards??pb.account_cards;return crNum({key:`bkg|${tag}`,val:BOOK_FOR(tag),saved:sv,label:`${F(et[tag]||tag)} ${_I("ufb571404e5")}`,unit:_I("u9273cc90ea"),min:0,max:64,ph:String(sv??6)})}).join(""):crNum({key:"bk|account_cards",val:b.account_cards,saved:pb.account_cards,label:_I("ufb571404e5"),unit:_I("u9273cc90ea"),min:0,max:64,ph:"6"}))+
       crNum({key:"bk|max_hours",val:b.max_hours,saved:pb.max_hours,label:_I("u690e2e9c01"),unit:_I("u99f6904ff3"),min:.5,max:24,step:.5,ph:"8"})+`</div></div>`+
     `${_I("ua21b6c6d44")}`+
       crNum({key:"dv|max_dispatching_per_host",val:dv.max_dispatching_per_host,saved:pd.max_dispatching_per_host,label:_I("uacce265b55"),unit:_I("uf7b2a6ee68"),min:1,max:200,ph:"8"})+crNum({key:"dv|quarantine_failures",val:dv.quarantine_failures,saved:pd.quarantine_failures,label:_I("u49a04090b4"),unit:_I("ud28d952f08"),min:1,max:1000,ph:"3"})+
@@ -2014,6 +2015,7 @@ function crSet(el){if(!DRAFT||busy())return;const[kind,a,b]=el.dataset.cr.split(
   else if(kind==="hm"){const PCT={reserve_pct:"reserve_frac",history_margin_pct:"history_margin_frac"};const key=PCT[a]||a;const dflt={enabled:1,default_job_gib:4,reserve_frac:.08,reserve_min_gib:8,ramp_s:900,history_margin_frac:.1,max_sample_age_s:180}[key];
     const val=v==null?dflt:(PCT[a]?Math.max(0,v)/100:(key==="enabled"?(v?1:0):Math.max(0,v)));DRAFT.host_memory={...HMEM(),[key]:val}}
   else if(kind==="bk"){DRAFT.booking={...BOOK(),[a]:v==null?(a==="account_cards"?6:8):(a==="account_cards"?Math.round(v):v)}}
+  else if(kind==="bkg"){const b=BOOK(),gc={...(b.group_cards||{})};v==null?delete gc[a]:gc[a]=Math.max(0,Math.min(64,Math.round(v)));DRAFT.booking={...b,group_cards:gc};if(DRAFT.machines?.[a]&&v!=null)DRAFT.machines[a]={...DRAFT.machines[a],max_cards:gc[a]}}
   else if(kind==="rc"){const z=RCZ();DRAFT.retry_causes={...z,rules:(z.rules||[]).map(r=>r.id!==a?r:(b==="window_min"?{...r,window_s:v==null?3600:Math.max(60,Math.round(v*60))}:{...r,max_failures:v==null?3:Math.max(1,Math.min(100,Math.round(v)))}))}}
   else if(kind==="ss"){DRAFT.line_gates=DRAFT.line_gates||{};const row=DRAFT.line_gates[a]||{};DRAFT.line_gates[a]={...row,start_stagger:{groups:[],...row.start_stagger,gap_s:v??90}}}
   else if(kind==="dh"){const by={...(DELIV().max_dispatching_by_host||{})};v==null?delete by[a]:by[a]=Math.max(1,Math.round(v));DRAFT.delivery={...DELIV(),max_dispatching_by_host:by}}
