@@ -1005,6 +1005,22 @@ def _warn_priority_polarity(priority, *, op='submit', task='', script=''):
     return msg
 
 
+def _default_env_register_sha(tag):
+    """Auto-resolve envs/<tag>/lock.txt SHA256 when portable env-register omits --sha."""
+    t = str(tag or '').strip()
+    if not t or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*', t):
+        return ''
+    base = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    for root in (os.path.join(base, 'envs'), os.path.join(os.path.dirname(base), 'tools', 'envs')):
+        p = os.path.join(root, t, 'lock.txt')
+        try:
+            with open(p, 'rb') as f:
+                return hashlib.sha256(f.read()).hexdigest()
+        except OSError:
+            continue
+    return ''
+
+
 def spec_from_args(a, filler=False):
     """Build a submit spec from CLI options (--machines is a hard whitelist unless --anywhere is set;
     --probe/--smoke-util/--util-waiver are accepted as no-ops for backwards compatibility)."""
@@ -1811,7 +1827,8 @@ def main(argv=None):
         if a.pcmd == 'revert':
             return j(post('/v1/portable', dict(revert=a.prefix)))
         if a.pcmd == 'env-register':
-            return j(post('/v1/portable', dict(env_register=dict(tag=a.tag, path=a.path, pool=a.pool, sha=a.sha))))
+            sha = str(a.sha or '').strip() or _default_env_register_sha(a.tag)
+            return j(post('/v1/portable', dict(env_register=dict(tag=a.tag, path=a.path, pool=a.pool, sha=sha))))
         if a.pcmd == 'env-build':
             return j(post('/v1/portable', dict(env_build=dict(tag=a.tag, pool=a.pool))))
         if a.pcmd == 'sync':
