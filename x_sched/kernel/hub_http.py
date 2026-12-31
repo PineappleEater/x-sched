@@ -276,6 +276,8 @@ def why(hub, name, unpin=False):
                 first_k, first_v = next(iter(out['stage_det_fail'].items()))
                 out['blocked_reason'] = f"stage failed [{first_v.get('err_kind')}]: {first_k} ({str(first_v.get('err') or '')[:120]})"
                 out['ready'] = False
+        if (ht.state == 'pending' or ht.items) and (hold := hub.breaker.explain(ht.family)):
+            out.update(blocked_reason=hold, ready=False)
     rs = [k for k, v in solver.LAST_STARVE.items() if v == name]
     if rs:
         out['reserved_slot'] = rs[0] + ' (anti-starvation reservation: no new tasks stacked here until this task starts)'

@@ -48,7 +48,7 @@ Submission governance is controlled by `policy_profile` (`x_sched/gates/profiles
 | `warn` | `warn` | `warn` | `false` | Logs/returns warnings on missing kinds, receipts, or pin reasons without rejecting submissions. Retired pin tokens (`data_local_only`) remain rejected. |
 | `strict-lab` | `enforce` | `enforce` | `true` | Enforces all `perf_gate` rules (kind, packing, receipts at `>= 15 GPU-h`, static anti-pattern checks) and `pin_policy` reason enums, and rejects scripts that name test or private paths. |
 
-`script_path_guard` rejects a submission whose script text names a path with a `test`, `tests`, `private`, `keys` or `.env*` segment (`test` names count only when the path looks like data), which keeps held-out test data from being read by accident. Outputs with such names stay on the node that wrote them, and jobs that name `test` paths do not go to Colab. `cluster.json -> defaults.script_path_guard` overrides the profile. The value is written to `hub.json` when the cluster is rendered and read by the Hub at startup, so run `x-sched down` and `x-sched up` after changing it. The environment variables below do not affect it.
+`script_path_guard` rejects a submission whose script text names a path with a `test`, `tests`, `private`, `keys` or `.env*` segment (`test` names count only when the path looks like data), which keeps held-out test data from being read by accident. Outputs with such names stay on the node that wrote them, and jobs that name `test` paths do not go to Colab. `cluster.json -> defaults.script_path_guard` overrides the profile. Run `x-sched up` after changing it. The environment variables below do not affect it.
 
 Resolution precedence (highest to lowest):
 1. Explicit CLI/API argument

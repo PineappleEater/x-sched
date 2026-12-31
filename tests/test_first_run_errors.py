@@ -5,6 +5,8 @@ import io
 import json
 import os
 import socket
+import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -13,6 +15,9 @@ from contextlib import redirect_stderr, redirect_stdout
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
+
+from test_nas_io_stall_guard import _make_hub
+from test_remote_node import ClusterCase
 
 from x_sched import cli, mcp_server, user_errors
 from x_sched.kernel import agent, cluster, solver, xctl
@@ -191,6 +196,8 @@ class LiveHubTests(_Cluster):
         self.assertIn("Cancelled real", out)
         self.assertIn("Not cancelled nope: No job named nope", err)
         self.assertEqual(hub.tasks["real"].state, "cancelled")
+        hub.tasks["real"].state = "done"
+        self.assertEqual(_run(["cancel", "real"])[1], "real had already ended (done)\n")
         rc, out, _ = _run(["cancel", "nope", "--json"])
         doc = json.loads(out)
         self.assertEqual((rc, doc["ok"], doc["failed"][0]["name"]), (1, False, "nope"))
@@ -266,6 +273,73 @@ class LiveHubTests(_Cluster):
             (self.tmp / "job.sh").write_text("#!/bin/bash\n# code=src\n# gpu_gib=4\ntrue\n", encoding="utf-8")
             res = mcp_server._tool_run_job(dict(script_path=str(self.tmp / "job.sh")))
         self.assertEqual((res["warnings"][0], len(res["warnings"])), ("not sent: big.pt", 2))
+
+
+class FailingJobTests(ClusterCase):
+    def test_a_job_with_a_bug_ends_and_runs_again_after_the_fix(self):
+        self.start(panel=False)
+        project = self.home / "proj"
+        project.mkdir()
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(project)
+        os.environ["PWD"] = str(project)
+        (project / "train.py").write_text("import nothing_here\n")
+        train = ["run", "--cpu-only", "-n", "train", "--", sys.executable, "train.py"]
+        ended = subprocess.run([sys.executable, "-m", "x_sched", *train[:2], "--wait", *train[2:]], capture_output=True, text=True,
+                               env=dict(os.environ, PYTHONPATH=str(cluster.HERE.parent.parent)), timeout=60)      # used to wait forever
+        self.assertEqual(ended.returncode, 1)
+        self.assertIn("No module named 'nothing_here'", ended.stderr)
+
+        _run(["run", "--cpu-only", "-n", "evaluate", "--after", "train", "--", "true"])
+        self.assertEqual(self.finish("evaluate")["attempts"], [])
+        said = _run(["why", "evaluate"])[1]
+        self.assertIn("because train failed or was cancelled. When that is fixed, retry both: x-sched ctl retry train --cascade", said)
+        self.assertIn("x-sched ctl retry evaluate", said)
+        self.assertNotIn("next:", said, "to retry this job alone would not help")
+        self.assertIn("because train failed", mcp_server._tool_why_job({"name": "evaluate"})["problems"][0])
+
+        (project / "train.py").write_text("print('fixed')\n")
+        self.assertEqual(_run(["ctl", "retry", "train", "--cascade"])[0] or 0, 0)
+        self.assertEqual([self.finish(name)["task"]["state"] for name in ("train", "evaluate")], ["done", "done"])
+
+    def test_jobs_on_hold_say_so(self):
+        now = 1_800_000_000.0
+        hub = _make_hub(str(self.root))
+
+        def submit(name):
+            return hub.op_submit([dict(name=name, script="#!/bin/bash\n# family=fold\ntrue\n")], now)
+
+        def fail(name, n):
+            hub.tasks[name].state = "running"
+            a = Attempt(f"{name}~{n}", name, "box", "box/cpu", None, Req(), "running", now, now)
+            hub.attempts[a.id] = a
+            hub.end_attempt(a, 1, now + 1, "IMPORT_ERR: No module named 'x'")
+
+        for name in ("fold-s1", "fold-s2", "fold-s3"):
+            submit(name)
+        fail("fold-s1", 1)
+        self.assertEqual(hub.tasks["fold-s1"].state, "pending")
+        fail("fold-s1", 2)
+        self.assertEqual(hub.tasks["fold-s1"].state, "failed", "a third attempt would never start")
+        hub.publish(now, 0.0, 0)
+        family = hub.tasks["fold-s2"].family
+        self.assertIn(f"No module named 'x'. When the cause is fixed, run: x-sched ctl family resume {family}", hub_mod.why(hub, "fold-s2")["blocked_reason"])
+        self.assertIn("FAMILY_HOLD_ACTIVE", submit("fold-s4")["warnings"]["fold-s4"])
+        hub.op_retry("fold-s1", now)
+        self.assertNotIn(family, hub.fam_hold)
+
+        for name in ("fold-s1", "fold-s2", "fold-s3", "fold-s4"):
+            hub.op_cancel(name, now)
+        submit("fold-s5")
+        fail("fold-s5", 1)
+        fail("fold-s5", 2)
+        self.assertNotIn("fold-s6", submit("fold-s6").get("warnings") or {}, "a new job after the last one failed is a new try")
+        hub.op_family(family, "hold")                                     # by a person: only a person ends it
+        hub.op_cancel("fold-s6", now)
+        self.assertIn("FAMILY_HOLD_ACTIVE", submit("fold-s7")["warnings"]["fold-s7"])
+        hub.op_cancel("fold-s7", now)
+        hub.op_retry("fold-s7", now)
+        self.assertIn(family, hub.fam_hold)
 
 
 class NoGpuWarningTests(unittest.TestCase):

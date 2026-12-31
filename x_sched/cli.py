@@ -756,6 +756,12 @@ def _never_ran(attempt: dict) -> bool:
     return attempt.get("state") == "lost" and str(attempt.get("reason") or "").startswith(_NOT_STARTED)
 
 
+def lost_parent(task: dict) -> str:
+    """The job whose failure kept this one from starting, or ''."""
+    reason = str((task.get("status") or {}).get("last_transition_reason") or "")
+    return reason.removeprefix("after:") if task.get("state") == "failed" and reason.startswith("after:") else ""
+
+
 def failure_notes(doc: dict) -> list[str]:
     """Say what went wrong with a job, one line per node, from its /v1/task document."""
     reasons = dict(((doc.get("task") or {}).get("status") or {}).get("excluded") or {})
@@ -770,6 +776,10 @@ def failure_notes(doc: dict) -> list[str]:
         lines.append("Somebody put these files there or has edited them since. Move them away, then: x-sched ctl retry JOB. If jobs write them, "
                      "do not send them: add them to .gitignore, or to code_exclude in cluster.json if the command names them. "
                      "If x-sched may overwrite that workspace, set code_sync: true for the node.")
+    task = doc.get("task") or {}
+    if parent := lost_parent(task):
+        lines.append(f"It did not start, because {parent} failed or was cancelled. When that is fixed, retry both: "
+                     f"x-sched ctl retry {parent} --cascade. If {parent} is done by now: x-sched ctl retry {task.get('id')}")
     return lines
 
 
@@ -846,7 +856,8 @@ def _cmd_cancel(argv: list[str]) -> int:
             continue
         results.append({"name": name, "result": res})
         if not args.json:
-            print(f"Cancelled {name}")
+            state = (res or {}).get("state", "cancelled")
+            print(f"Cancelled {name}" if state == "cancelled" else f"{name} had already ended ({state})")
     if args.json:
         payload = {"ok": not failed, "cancelled": results, "failed": failed}
         if failed:
@@ -951,10 +962,12 @@ def _cmd_why(argv: list[str]) -> int:
         if st == "outputs_missing":
             print(f"  {a.get('reason') or 'its declared outputs were not found'}")
         if st in ("failed", "outputs_missing"):
-            for line in failure_notes(_xctl.get(f"/v1/task/{args.name}")):
+            full = _xctl.get(f"/v1/task/{args.name}")
+            for line in failure_notes(full):
                 print(f"  {line}")
-            logs = "" if a and _never_ran(a) else f"x-sched logs {args.name}   then   "
-            print(f"  {_paint('next:', 'dim')} {logs}x-sched ctl retry {args.name}")
+            if not lost_parent(full["task"]):
+                logs = "" if a and _never_ran(a) else f"x-sched logs {args.name}   then   "
+                print(f"  {_paint('next:', 'dim')} {logs}x-sched ctl retry {args.name}")
         return 0
 
     if doc.get("waiting_for"):

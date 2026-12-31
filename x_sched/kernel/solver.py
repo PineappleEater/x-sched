@@ -1383,7 +1383,7 @@ def admit(task, *, known_tasks, batch=(), slot_caps=None, host_gpu_caps=None, ar
             bad = excluded_seg(tok)
             if bad:
                 why.append(f'script path {tok!r} touches excluded segment {bad!r} (rule script_path_guard; to turn it off, '
-                           f'set defaults.script_path_guard to false in cluster.json, then run x-sched down and x-sched up)')
+                           f'set defaults.script_path_guard to false in cluster.json, then run x-sched up)')
                 break
     if not no_privacy_rules:
         arts = artifacts or {}

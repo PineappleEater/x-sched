@@ -16,6 +16,20 @@ from typing import Callable
 from .schema import TERMINAL
 
 
+def _family_hold_submit_warning(family, fam_hold):
+    """Return a clear submit warning when a newly submitted task inherits an active family_hold."""
+    if not family or not isinstance(fam_hold, dict):
+        return ''
+    h = fam_hold.get(family)
+    if not isinstance(h, dict):
+        return ''
+    reason = str(h.get('reason') or 'previous failure').strip()[:160]
+    return (
+        f"FAMILY_HOLD_ACTIVE: family={family} is currently held ({reason}); "
+        f"this job is queued but will not dispatch until you run: xctl family resume {family}"
+    )
+
+
 class FamilyBreaker:
     """Self-contained per-family circuit breaker with JSON hold persistence."""
 
@@ -77,7 +91,7 @@ class FamilyBreaker:
             return
         kind_kw = {'kind': 'import'} if imp else ({'kind': 'code_missing'} if cmf else ({'kind': 'quick'} if quick else {}))
         self.fam_hold[t.family] = dict(
-            since=now, reason=reason, n=len(ts), line=t.line, card=t.hdr.get('card', ''), example=a.id,
+            since=now, reason=reason, detail=raw_reason[:160], n=len(ts), line=t.line, card=t.hdr.get('card', ''), example=a.id,
             **kind_kw,
         )
         self.save_hold()
@@ -181,8 +195,20 @@ class FamilyBreaker:
             self.save_hold()
         return len(pruned)
 
-    def clear_orphan_on_cancel(self, fam: str, tasks: dict) -> bool:
-        """Clear a non-manual hold when cancelling the last active task of `fam`."""
+    def tripped(self, family: str) -> bool:
+        """True if repeated failures, and not a person or the GPU guard, put this family on hold."""
+        return bool((self.fam_hold.get(family) or {}).get('n'))
+
+    def explain(self, family: str) -> str:
+        """Why jobs of this family do not start, and how to go on. '' if they are not on hold."""
+        h = self.fam_hold.get(family)
+        if not h:
+            return ''
+        why = f"{h['n']} attempts failed the same way, the last one with {h.get('detail') or h.get('reason')}" if h.get('n') else h.get('reason')
+        return f'jobs of the family {family} are on hold: {why}. When the cause is fixed, run: x-sched ctl family resume {family}'
+
+    def clear_orphan_on_cancel(self, fam: str, tasks: dict, why: str = 'cancelled_no_active_tasks') -> bool:
+        """Clear a hold that no waiting task needs: when the last one is cancelled, or before a new one is submitted. Manual holds stay."""
         h = self.fam_hold.get(fam) if fam else None
         if not h or h.get('reason') == 'manual':
             return False
@@ -190,7 +216,7 @@ class FamilyBreaker:
             self.fam_hold.pop(fam, None)
             self._clear_fail_history(fam)
             self.save_hold()
-            self._log('FAMILY_HOLD_PRUNED', family=fam, reason='cancelled_no_active_tasks')
+            self._log('FAMILY_HOLD_PRUNED', family=fam, reason=why)
             return True
         return False
 

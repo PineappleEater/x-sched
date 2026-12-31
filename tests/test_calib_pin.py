@@ -149,6 +149,10 @@ class Calibration(Base):
 
 
 class Pins(Base):
+    def setUp(self):
+        super().setUp()
+        self.hub.cfg['pin_gate_mode'] = 'warn'
+
     def test_pin_without_reason_marked_and_unpinned_fit_found(self):
         from x_sched.kernel.schema import Artifact
         self.hub.artifacts['ds'] = Artifact('ds', bytes=10**9)
@@ -174,6 +178,18 @@ class Pins(Base):
 
 
 class AutoUnpin(Base):
+    def setUp(self):
+        super().setUp()
+        self.hub.cfg['pin_gate_mode'] = 'warn'
+
+    def test_pins_hold_where_they_need_no_reason(self):
+        del self.hub.cfg['pin_gate_mode']                                         # the default
+        t = self.old('stay-s1', machines=['a'])
+        round_(self.hub, self.now)
+        self.assertEqual(t.pools, ['pool:a'])
+        self.assertFalse(self.hub.view['tasks']['stay-s1']['pin_no_reason'])
+        self.assertNotIn('pin_warning', H.why(self.hub, 'stay-s1'))
+
     def old(self, name, **hdr):
         t = submit(self.hub, name, self.now, gpu_gib=4, **hdr)
         t.submit_ts = self.now - 2000
