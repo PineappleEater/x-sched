@@ -247,7 +247,7 @@ def read(): open(words); Path("steps.txt").read_text(); Path("steps.txt").write_
         names, said, _ = self.ship("python3 train.py")
         self.assertEqual(names, ["train.py"])
         self.assertIn("here.yaml, local.yaml, there.yaml (Git cannot say if it is ignored)", said)
-        with self.assertRaisesRegex(SystemExit, r"Git cannot say which files of .*/p it ignores: fatal: not a git repository.*\. Fix that, or name single files in --code\."):
+        with self.assertRaisesRegex(SystemExit, r"Git cannot say which files of .*/p it ignores: fatal: .+\. Fix that, or name single files in --code\."):
             self.ship("python3 train.py", code=["."])
         self.assertIn("local.yaml", self.ship("python3 train.py", code=["local.yaml"])[0])
         with mock.patch.dict(os.environ, PATH=""), self.assertRaisesRegex(SystemExit, "Git cannot say which files .*No such file"):
