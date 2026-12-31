@@ -90,6 +90,19 @@ def script_needs_drive(script):
 _CALIB_TOK = re.compile(r'((?:^|(?<=-))(?:p\d+r\d+|v\d+(?:\.\d+)?|r\d+)(?=-|$))|\d+', re.I)
 
 
+def _llm_serve_hardcodes_127_0_0_1(t):
+    """True when an unpinned llm-serve script hardcodes 127.0.0.1/localhost without 127.0.0.2 or $XP_LOCAL_HOST."""
+    hdr = getattr(t, 'hdr', None) or {}
+    if str(hdr.get('kind') or '').strip() != 'llm-serve':
+        return False
+    if getattr(t, 'pools', None) is not None or hdr.get('target_hosts'):
+        return False
+    body = '\n'.join(ln for ln in (getattr(t, 'script', None) or '').splitlines() if not ln.lstrip().startswith('#'))
+    if 'XP_LOCAL_HOST' in body or '127.0.0.2' in body:
+        return False
+    return ('127.0.0.1' in body) or ('localhost' in body)
+
+
 def calib_key(fam):
     """Coarse calibration family key: normalizes numeric shard indices while preserving version/revision tokens (p3r3, v2, r3) and :packK."""
     base, sep, k = (fam or '').partition(':pack')
@@ -2467,6 +2480,8 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
             if rq is not t.req:
                 self.calib[t.id] = rq
             caps = frozenset(t.requires_cap)
+            if _llm_serve_hardcodes_127_0_0_1(t):
+                caps = caps | {'loopback_127_0_0_1'}
             if any_drive_probed and (script_needs_drive(t.script) or COLAB_POOL in (t.artifacts_in or ())):
                 caps = caps | {'drive'}
             c_why[t.id] = why_c = self.colab_auto_check(t, pools, rq, cp, cmax, extra_in, now)     # Precompute auto-Colab eligibility outside solver loop

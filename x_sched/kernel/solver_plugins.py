@@ -14,7 +14,7 @@ DRIVE = frozenset({'pool:drive'})
 COLAB_CAP, COLAB_MAX_EST_S, COLAB_STABLE_S = 'colab', 6 * 3600.0, 60.0
 # Auto-Colab eligibility added by hub: overflow-only (no burn-mode priority boost over idle local GPUs).
 COLAB_AUTO = 'colab_auto'
-_SOFT_CAPS = frozenset({COLAB_CAP, 'a100', COLAB_AUTO})
+_SOFT_CAPS = frozenset({COLAB_CAP, 'a100', COLAB_AUTO, 'loopback_127_0_0_1'})
 _NOSTAGE = (0.0, ())
 # Task kinds (# kind=); empty or unrecognized falls back to measured/default rules.
 KINDS = frozenset({'train-small', 'train-large', 'eval', 'llm-serve', 'cpu', 'api'})
@@ -382,6 +382,8 @@ class HostCapsFilter(Filter):
     __slots__ = ()
 
     def check(self, rnd, task, ctx: EvalCtx) -> str | None:
+        if 'loopback_127_0_0_1' in task.requires_cap and 'wsl_mirrored_loopback' in ctx.host.caps:
+            return 'WSL2 mirrored loopback0 RST risk: llm-serve binds 127.0.0.1 (use 127.0.0.2 or $XP_LOCAL_HOST to run on this host)'
         miss = task.requires_cap - ctx.host.caps - _SOFT_CAPS   # Soft caps (colab/a100/colab_auto) allow local placement too
         if miss:
             if 'drive' in miss and 'no_drive' in ctx.host.caps:

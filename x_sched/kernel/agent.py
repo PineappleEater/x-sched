@@ -2005,6 +2005,10 @@ class ProtectMixin:
         v = _read_proc(proc_version).lower()
         return ('microsoft' in v) or ('wsl' in v)
 
+    def _is_wsl_mirrored_loopback(self, proc_version='/proc/version', loopback_dev='/sys/class/net/loopback0'):
+        """Detect WSL2 mirrored networking (table 127 routes 127.0.0.1 through Windows loopback0)."""
+        return self._is_wsl(proc_version) and os.path.exists(loopback_dev)
+
     def _forbid_bwrap_netns(self, proc_version='/proc/version'):
         """True on WSL2 (or when cfg['forbid_bwrap_netns'] is explicitly set); disables netns caps & wraps bwrap."""
         if 'forbid_bwrap_netns' in (self.cfg or {}):
@@ -2046,6 +2050,8 @@ class ProtectMixin:
                 and os.environ.get('XK_SKIP_DRIVE_PROBE') != '1'
                 and 'drive' not in cfg_caps and 'no_drive' not in cfg_caps):
             caps.append('drive' if self._probe_drive_access() else 'no_drive')
+        if self._is_wsl_mirrored_loopback():
+            caps.append('wsl_mirrored_loopback')
         self.caps = caps + [c for c in cfg_caps if c not in caps]     # append statically configured capabilities
 
     _ORPHAN_PY_WHITELIST = (
@@ -3004,6 +3010,7 @@ class RunnerMixin:
         job_base = re.sub(r'-r\d+$', '', str(c['name'] or ''))
         cuda_vis = ','.join(gids)
         env.update(XP_MACHINE=cfg.get('job_machine', self.host), XP_WORK=self.work, XP_JOB=c['name'], XP_JOB_BASE=job_base, XP_CPU=cpu_s, XP_CPU_DECLARED=str(c.get('cpu', 1)), XP_GPU_GIB=str(gib),
+                   XP_LOCAL_HOST=('127.0.0.2' if self._is_wsl_mirrored_loopback() else '127.0.0.1'),
                    XP_GPU_BURST_GIB=str(cap_gib), XP_GPU_FRACTION=frac_s, SM_GPU_FRACTION=frac_s, WIN_GPU_GIB=str(gib),
                    CUDA_VISIBLE_DEVICES=cuda_vis,
                    JOB_PROGRESS=self.path('progress', c['name'] + '.json'), XP_PEAK_FILE=self.path('peaks', c['name'] + '.peak.json'),
