@@ -15,7 +15,7 @@ XK_KEY_FILE (default ~/.xkernel/keys/admin.key). Actor identity: XP_ACTOR env va
   portable status | rollout PREFIX...|all|none | revert PREFIX | env-register TAG PATH --pool P | env-build TAG --pool P | sync NAME | adopt PREFIX...
           (portable jobs transfer checkpoints, artifacts, and envs via the hub; hard pins require a valid pin_reason
            under strict-lab (x_sched/gates/pin_policy.py); adopt registers done-job artifacts and copies them add-only back to home)"""
-import argparse, base64, functools, gzip, hashlib, io, json, os, re, sys, tarfile, time
+import argparse, base64, contextlib, functools, gzip, hashlib, io, json, os, re, sys, tarfile, time
 
 from . import workdir
 from .agent import Client, dir_id, tree_sha256
@@ -191,7 +191,17 @@ def _norm_code_rel(rel: str) -> str | None:
 
 
 class GitFails(SystemExit):
-    """There is a repository, but Git cannot read it."""
+    """There is a repository, but Git cannot read it. `why` is what Git says."""
+    why = ''
+
+
+def _repository(folder):
+    """The top directory of the repository that `folder` is in, or ''."""
+    while not os.path.lexists(os.path.join(folder, '.git')):
+        folder, below = os.path.dirname(folder), folder
+        if folder == below:
+            return ''
+    return folder
 
 
 def _git(folder, *args, stdin=''):
@@ -204,12 +214,12 @@ def _git(folder, *args, stdin=''):
         why = r.stderr.decode('utf-8', 'replace').strip()
     except (OSError, subprocess.SubprocessError) as e:
         why = str(e)
-    top = os.path.realpath(folder)
-    while not os.path.lexists(os.path.join(top, '.git')):
-        if top == os.path.dirname(top):
-            return None
-        top = os.path.dirname(top)
-    raise GitFails(f"Git cannot say which files of {top} it ignores: {(why.splitlines() or ['unknown error'])[0]}. Fix that, or name single files in --code.")
+    if not (top := _repository(os.path.realpath(folder))):
+        return None
+    why = (why.splitlines() or ['unknown error'])[0]
+    err = GitFails(f'Git cannot say which files of {top} it ignores: {why}. Fix that, or name single files in --code.')
+    err.why = why
+    raise err
 
 
 def _project_files(root):
@@ -230,20 +240,37 @@ def _project_files(root):
 
 
 def _ignored_by_git(root, files):
-    """{file: why it stays behind} of those `files` below `root` that Git ignores: the file itself, or the one that a link leads to."""
-    out, folders = {}, {}
+    """{file: why it stays behind} of those `files` below `root` that Git ignores: the file, a link on the way to it, or what a link leads to.
+
+    Repositories can be nested, and Git answers only for one of them. So each is asked about its files and about the next one inside it,
+    from the inside out to that of the project. A repository that ignores the whole project, such as a home directory with only a few
+    files in Git, has nothing to say about it."""
+    project, repository, silent, questions, ignored, unsure = os.path.realpath(root), functools.lru_cache(None)(_repository), set(), {}, {}, {}
+
+    def around(path):
+        while top := repository(os.path.dirname(path)):
+            yield top, os.path.relpath(path, top)
+            path = top
+
+    for top, rel in around(project) if files else ():
+        with contextlib.suppress(GitFails):
+            silent.update([top] if _git(top, 'check-ignore', '--stdin', stdin=rel) else ())
     for f in files:
-        full = os.path.join(root, f)
-        for folder, name in {(os.path.realpath(os.path.dirname(full)), os.path.basename(full)), os.path.split(os.path.realpath(full))}:
-            folders.setdefault(folder, {}).setdefault(name, []).append(f)
-    try:
-        if folders and not os.path.lexists(os.path.join(root, '.git')) and _git(root, 'check-ignore', '--stdin', stdin='.'):
-            return {}                                                          # a repository around the project ignores all of it
-        for folder, names in folders.items():                                  # Git refuses a path behind a link or in another repository
-            out.update((f, IGNORED) for name in _git(folder, 'check-ignore', '--stdin', stdin='\0'.join(names)) or () for f in names[name])
-    except GitFails:
-        return {f: UNSURE for f in files}
-    return out
+        full, parts = os.path.join(root, f), f.split('/')
+        links = [p for p in (os.path.join(root, *parts[:i]) for i in range(1, len(parts))) if os.path.islink(p)]
+        for path in {os.path.realpath(full), *(os.path.join(os.path.realpath(os.path.dirname(p)), os.path.basename(p)) for p in (full, *links))}:
+            for top, rel in around(path):
+                if top not in silent:
+                    questions.setdefault(top, {}).setdefault(rel, set()).add(f)
+                if (project + os.sep).startswith(os.path.join(top, '')):
+                    break
+    for top, paths in questions.items():
+        try:
+            for rel in _git(top, 'check-ignore', '--stdin', stdin='\0'.join(paths)) or ():
+                ignored.update(dict.fromkeys(paths[rel], IGNORED))
+        except GitFails as e:
+            unsure.update({f: f'{UNSURE}: {e.why}' for asked in paths.values() for f in asked})
+    return {**unsure, **ignored}
 
 
 def _files_below(top):
@@ -281,7 +308,8 @@ def pack_code(paths, root, left_out=None, chosen=(), inputs=(), skip=(), used=()
             real_dirs[folder] = os.path.realpath(folder)
         real = os.path.realpath(full) if os.path.islink(full) else os.path.join(real_dirs[folder], name)
         base = next(d for d in (top, home, '/private' if sys.platform == 'darwin' else home, '') if real.startswith(d + os.sep))
-        whys = {_not_code(f) for f in {rel, os.path.relpath(real, base or os.sep)}}                    # a link is sent as the file it leads to
+        annexed = f'{os.sep}.git{os.sep}annex{os.sep}' in real                                         # git-annex and DataLad keep all large files there
+        whys = {_not_code(f) for f in {rel, rel if annexed else os.path.relpath(real, base or os.sep)}}       # a link is sent as the file it leads to
         why = 'secret' if (real + os.sep).startswith(state) else next((w for w in ('secret', 'excluded', 'cache', LIKE_SECRET, 'data') if w in whys), '')
         if why and not (why == 'data' and named or why == LIKE_SECRET and rel in chosen):
             return why
@@ -1174,7 +1202,7 @@ def ship_code(specs, root=None, say=lambda text: print(text, file=sys.stderr)):
     if left_out:
         reasons = set(left_out.values())
         say(f'Not sent with the code: {_listed(left_out)}.'
-            + (' To send such a file anyway, name the file itself in --code.' if {'data', 'below # outputs=', LIKE_SECRET, LIKE_RESULT, WRITTEN, IGNORED, UNSURE} & reasons else
+            + (' To send such a file anyway, name the file itself in --code.' if any(why.startswith(('data', 'below # outputs=', LIKE_SECRET, LIKE_RESULT, WRITTEN, IGNORED, UNSURE)) for why in reasons) else
                ' x-sched does not send secrets.' if 'secret' in reasons else '')
             + (f' Put files over {CODE_MAX_FILE >> 20} MiB into the directory of the project on the node yourself.' if any(why.endswith('MiB') for why in reasons) else ''))
     for declared, files in found:                    # What a job reads in other ways cannot be seen from here: `_base_` configs, make, ...

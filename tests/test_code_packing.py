@@ -228,25 +228,26 @@ def read(): open(words); Path("steps.txt").read_text(); Path("steps.txt").write_
         self.assertIn("Not sent with the code: my_keys.py (ignored by Git).", said)
 
     def test_git_is_asked_about_files_behind_links_and_in_other_repositories(self):
-        read = "".join(f"open({f!r})\n" for f in ("cfg/s.yaml", "sub/a.yaml", "sub/mine.yaml", "local.yaml", "there.yaml", "here.yaml"))
+        read = "".join(f"open({f!r})\n" for f in ("cfg/s.yaml", "sub/a.yaml", "sub/mine.yaml", "local.yaml", "there.yaml", "here.yaml", "off/x.yaml"))
         self.write(**{"p/train.py": read, "p/real/s.yaml": "", "p/local.yaml": "key: K", "p/sub/a.yaml": "", "p/sub/mine.yaml": "key: K", "p/sub/.gitignore": "mine.yaml",
-                      "p/.gitignore": "local.yaml\nhere.yaml\nprivate/", "p/private/x.yaml": "key: K"})
+                      "p/.gitignore": "local.yaml\nhere.yaml\nprivate/\noff", "p/private/x.yaml": "key: K", "shared/x.yaml": "key: K"})
         self.root = self.root / "p"
         (self.root / "cfg").symlink_to("real")
+        (self.root / "off").symlink_to("../shared")
         (self.root / "there.yaml").symlink_to("private/x.yaml")
         (self.root / "here.yaml").symlink_to("real/s.yaml")
         for repo in (self.root / "sub", self.root):
             subprocess.run(["git", "init", "-q", str(repo)], check=True)
         names, said, _ = self.ship("python3 train.py")
         self.assertEqual(names, ["cfg/s.yaml", "sub/a.yaml", "train.py"])
-        self.assertIn("Not sent with the code: here.yaml, local.yaml, there.yaml (ignored by Git); sub/mine.yaml (ignored by Git).", said)
+        self.assertIn("Not sent with the code: here.yaml, local.yaml, there.yaml (ignored by Git); off/x.yaml (ignored by Git); sub/mine.yaml (ignored by Git).", said)
 
         for git in (self.root / "sub" / ".git", self.root / ".git"):
             shutil.rmtree(git)
         (self.root / ".git").write_text("gitdir: /nowhere")                                  # a copy of a worktree or a submodule
         names, said, _ = self.ship("python3 train.py")
         self.assertEqual(names, ["train.py"])
-        self.assertIn("here.yaml, local.yaml, there.yaml (Git cannot say if it is ignored)", said)
+        self.assertRegex(said, r"here.yaml, local.yaml, there.yaml \(Git cannot say if it is ignored: fatal: .+\).* name the file itself in --code")
         with self.assertRaisesRegex(SystemExit, r"Git cannot say which files of .*/p it ignores: fatal: .+\. Fix that, or name single files in --code\."):
             self.ship("python3 train.py", code=["."])
         self.assertIn("local.yaml", self.ship("python3 train.py", code=["local.yaml"])[0])
@@ -258,8 +259,42 @@ def read(): open(words); Path("steps.txt").read_text(); Path("steps.txt").write_
         (self.root.parent / ".gitignore").write_text("*")
         self.assertIn("local.yaml", self.ship("python3 train.py")[0], "a repository around the project that ignores all of it says nothing about it")
         subprocess.run(["git", "init", "-q", str(self.root)], check=True)
-        (self.root / ".gitignore").write_text("*\n!*.py\n!*/\n!s.yaml")
+        (self.root / ".gitignore").write_text("*\n!*.py\n!*/\n!cfg\n!s.yaml")
         self.assertEqual(self.ship("python3 train.py")[0], ["cfg/s.yaml", "train.py"], "the opposite way to write a .gitignore")
+
+    def test_each_repository_is_asked_about_the_one_inside(self):
+        self.write(**{"work/p/train.py": "import helper\n" + "".join(f"open({f!r})\n" for f in ("lab/db.yaml", "lib/a.yaml", "lib/mine.yaml", "own.yaml", "big.yaml", "ok.yaml", "out.yaml")),
+                      "work/p/helper.py": "", "work/p/lab/db.yaml": "", "work/p/lib/a.yaml": "", "work/p/lib/mine.yaml": "", "work/p/own.yaml": "", "work/p/ok.yaml": "", "shared/x.yaml": "",
+                      "work/p/.git/annex/objects/k/big.yaml": "", "work/p/.gitignore": "lab/\n", "work/p/lib/.gitignore": "mine.yaml", ".gitignore": "work/\n"})
+        top, self.root = self.root, self.root / "work" / "p"
+        for name, target in {"big.yaml": ".git/annex/objects/k/big.yaml", "gone.py": "gone/x.py", "out.yaml": "../../shared/x.yaml"}.items():
+            (self.root / name).symlink_to(target)
+        for repo in (top, self.root, self.root / "lab", self.root / "lib"):
+            subprocess.run(["git", "init", "-q", str(repo)], check=True)
+        everything = ["big.yaml", "helper.py", "lab/db.yaml", "lib/a.yaml", "lib/mine.yaml", "ok.yaml", "out.yaml", "own.yaml", "train.py"]
+        def but(*behind):
+            return [f for f in everything if f not in behind]
+        self.assertEqual(self.ship("python3 train.py")[0], but("lab/db.yaml", "lib/mine.yaml"))
+        (top / ".git").rename(top / "git")
+        (top / ".git").write_text("gitdir: /nowhere")
+        self.assertEqual(self.ship("python3 train.py")[0], but("lab/db.yaml", "lib/mine.yaml", "out.yaml"), "what is wrong around the project does not matter")
+        (top / ".git").unlink()
+        (top / "git").rename(top / ".git")
+        shutil.rmtree(self.root / ".git")                                 # now it is in the repository around it, which ignores all of it
+        self.write(**{".git/annex/objects/k/big.yaml": ""})
+        (self.root / ".git" / "annex").rename(top / ".git" / "annex")
+        (self.root / ".git").rmdir()
+        (self.root / "big.yaml").unlink()
+        self.assertEqual(self.ship("python3 train.py")[0], but("lib/mine.yaml", "big.yaml"))
+        (top / ".gitignore").write_text("own.yaml\nshared/\n")
+        self.assertEqual(self.ship("python3 train.py")[0], ["helper.py", "lib/a.yaml", "ok.yaml", "train.py"])
+        shutil.rmtree(self.root / "lib" / ".git")
+        (self.root / "lib" / ".git").write_text("gitdir: /nowhere")
+        names, said, _ = self.ship("python3 train.py")
+        self.assertEqual(names, ["helper.py", "ok.yaml", "train.py"], "only the files of that repository are in doubt")
+        self.assertRegex(said, r"lib/a.yaml, lib/mine.yaml \(Git cannot say if it is ignored: fatal: .+\)")
+        (top / ".gitignore").write_text("lib/")
+        self.assertIn("lib/a.yaml, lib/mine.yaml (ignored by Git)", self.ship("python3 train.py")[1])
 
     def test_the_settings_of_hydra(self):
         main = "import hydra\n@hydra.main(config_path={!r}, config_name='config')\ndef main(cfg): pass\n"
