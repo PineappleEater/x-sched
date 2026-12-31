@@ -70,6 +70,23 @@ class PolicyProfileResolutionTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             profiles.get_profile("nonexistent-profile")
 
+    def test_script_path_guard_follows_profile_and_cluster_override(self):
+        def rendered(defaults, **extra):
+            with tempfile.TemporaryDirectory() as td:
+                doc = cluster.scaffold_cluster_doc(host="devbox", state_dir=td)
+                doc["defaults"].update(defaults)
+                doc["hub_extra"] = extra
+                cluster.render_cluster(doc)
+                return json.loads((Path(td) / "hub.json").read_text(encoding="utf-8"))["script_path_guard"]
+
+        self.assertFalse(rendered({"policy_profile": "default"}))
+        self.assertFalse(rendered({"policy_profile": "warn"}))
+        self.assertTrue(rendered({"policy_profile": "strict-lab"}))
+        self.assertFalse(rendered({"policy_profile": "strict-lab", "script_path_guard": False}))
+        self.assertTrue(rendered({"policy_profile": "default", "script_path_guard": True}))
+        self.assertTrue(rendered({}, policy_profile="strict-lab"))
+        self.assertFalse(rendered({"policy_profile": "strict-lab"}, script_path_guard=False))
+
     def test_bare_cluster_defaults_are_permissive_and_consistent(self):
         self.assertEqual(cluster.policy_profile_name(), "default")
         self.assertEqual(cluster.perf_gate_mode(), "off")
@@ -202,6 +219,7 @@ class OutOfBoxAndProfileSwitchTests(unittest.TestCase):
             cpath = sdir / "cluster.json"
             cdoc = json.loads(cpath.read_text(encoding="utf-8"))
             cdoc["nodes"]["local-node"]["gpu_source"] = "mock:0:24576:0"
+            cdoc["nodes"]["local-node"]["gpus"] = {"0": {"total_gib": 24.0, "limit_gib": 22.0}}
             cdoc["nodes"]["local-node"]["mem_floor_gib"] = 0.5
             cdoc["nodes"]["local-node"]["disk_floor_gib"] = 0.5
             cpath.write_text(json.dumps(cdoc, indent=2), encoding="utf-8")

@@ -36,6 +36,7 @@ import shutil
 import subprocess
 import sys
 import time
+import urllib.error
 from pathlib import Path
 
 from . import __version__
@@ -367,7 +368,7 @@ def _script_in(tokens: list[str]) -> str:
     return ""
 
 
-def _cmd_run(argv: list[str]) -> int:
+def _run_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
         prog="x-sched run",
         description="Submit a command or shell script to the cluster (zero boilerplate)",
@@ -401,6 +402,11 @@ def _cmd_run(argv: list[str]) -> int:
     ap.add_argument("-w", "--wait", action="store_true", help="Wait for job completion and exit with its status")
     ap.add_argument("--json", action="store_true", help="Emit machine-readable JSON output")
     ap.add_argument("cmd", nargs=argparse.REMAINDER, help="Command or script to run")
+    return ap
+
+
+def _cmd_run(argv: list[str]) -> int:
+    ap = _run_parser()
     args = ap.parse_args(argv)
 
     tokens = list(args.cmd)
@@ -519,10 +525,13 @@ def _cmd_run(argv: list[str]) -> int:
             print(f"Rejected {job_name}: {'; '.join(why) if isinstance(why, list) else why}", file=sys.stderr)
         return 1
 
+    warnings = _submit_warnings(res, args.json)
     if not args.wait:
         if args.json:
-            print(json.dumps({"ok": True, "name": job_name, "gpu_gib": gpu_gib, "gpus": gpus, "cpu": cpu, "runs_in": where, "result": res},
-                             ensure_ascii=False, indent=2))
+            payload = {"ok": True, "name": job_name, "gpu_gib": gpu_gib, "gpus": gpus, "cpu": cpu, "runs_in": where, "result": res}
+            if warnings:
+                payload["warnings"] = warnings
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
         else:
             res_s = f"{gpus} GPU · {gpu_gib:g} GiB · {cpu} CPU" if gpu_gib > 0 else f"CPU-only · {cpu} CPU"
             print(f"Submitted {job_name} ({res_s})")
@@ -533,6 +542,8 @@ def _cmd_run(argv: list[str]) -> int:
         return 0
 
     result = _wait_for_jobs([job_name], args.json)[job_name]
+    if warnings:
+        result["warnings"] = warnings
     if args.json:
         print(json.dumps(result, ensure_ascii=False, indent=2))
     rc = result["rc"]
@@ -561,6 +572,15 @@ def locate(header: dict, script: str, directory: str = "", project: str = "", as
     return fields, where + env
 
 
+def _submit_warnings(res: dict, as_json: bool) -> list[str]:
+    """Distinct Hub warnings for this submission, printed to stderr unless they go into the JSON output."""
+    found = list(dict.fromkeys(w for text in (res.get("warnings") or {}).values() for w in str(text).split(" | ")))
+    if not as_json:
+        for w in found:
+            print(f"Warning: {w}", file=sys.stderr)
+    return found
+
+
 def _sweep_result(configs: dict[str, str], res: dict, args: argparse.Namespace, where: str) -> int:
     from collections import Counter
 
@@ -581,13 +601,17 @@ def _sweep_result(configs: dict[str, str], res: dict, args: argparse.Namespace, 
             if not args.json:
                 print(f"Submitted {name} ({path})")
         rows.append(row)
+    warnings = _submit_warnings(res, args.json)
     if args.wait:
         results = _wait_for_jobs(jobs, args.json)
         for row in rows:
             row.update(results.get(row["name"], {}))
     ok = all(row["ok"] for row in rows)
     if args.json:
-        print(json.dumps({"ok": ok, "count": len(rows), "runs_in": where, "tasks": rows, "result": res}, ensure_ascii=False, indent=2))
+        payload = {"ok": ok, "count": len(rows), "runs_in": where, "tasks": rows, "result": res}
+        if warnings:
+            payload["warnings"] = warnings
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
     else:
         print(f"Submitted {len(jobs)}/{len(rows)} tasks")
         print(f"  Runs in: {where}")
@@ -764,9 +788,6 @@ def _cmd_logs(argv: list[str]) -> int:
 
     from .kernel import xctl as _xctl
     doc = _xctl.get(f"/v1/task/{args.name}")
-    if not doc.get("task"):
-        print(f"Job not found: {args.name}", file=sys.stderr)
-        return 1
     atts = [a for a in doc.get("attempts") or [] if not _never_ran(a)]
     if not atts:
         state = doc["task"].get("state")
@@ -786,16 +807,13 @@ def _cmd_logs(argv: list[str]) -> int:
                 sys.stdout.write("".join(lines[-max(1, args.lines):]))
                 sys.stdout.flush()
             if args.follow:
-                try:
-                    while True:
-                        chunk = fh.readline()
-                        if chunk:
-                            sys.stdout.write(chunk)
-                            sys.stdout.flush()
-                        else:
-                            time.sleep(0.3)
-                except KeyboardInterrupt:
-                    return 0
+                while True:                                  # until Ctrl+C
+                    chunk = fh.readline()
+                    if chunk:
+                        sys.stdout.write(chunk)
+                        sys.stdout.flush()
+                    else:
+                        time.sleep(0.3)
         return 0
 
     tflag = "-f " if args.follow else ""
@@ -811,16 +829,30 @@ def _cmd_cancel(argv: list[str]) -> int:
     ap.add_argument("--json", action="store_true", help="Emit machine-readable JSON output")
     args = ap.parse_args(argv)
 
+    from . import user_errors
     from .kernel import xctl as _xctl
-    results = []
+    results, failed = [], []
     for name in args.names:
-        res = _xctl.post("/v1/cancel", {"task": name, "why": args.why})
+        try:
+            res = _xctl.post("/v1/cancel", {"task": name, "why": args.why})
+        except urllib.error.HTTPError as exc:
+            # A rejected key fails every name alike; report it once through the top-level handler.
+            message = None if exc.code == 401 else user_errors.explain(exc)
+            if message is None:
+                raise
+            failed.append({"name": name, "error": message})
+            if not args.json:
+                print(f"Not cancelled {name}: {message}", file=sys.stderr)
+            continue
         results.append({"name": name, "result": res})
         if not args.json:
             print(f"Cancelled {name}")
     if args.json:
-        print(json.dumps({"ok": True, "cancelled": results}, ensure_ascii=False, indent=2))
-    return 0
+        payload = {"ok": not failed, "cancelled": results, "failed": failed}
+        if failed:
+            payload["error"] = "; ".join(f["error"] for f in failed)
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    return 1 if failed else 0
 
 
 # An agent sends a job back with one of these reasons instead of starting it.
@@ -873,11 +905,12 @@ def _cmd_why(argv: list[str]) -> int:
     ap.add_argument("--json", action="store_true", help="Emit the raw solver explanation as JSON")
     args = ap.parse_args(argv)
     from .kernel import xctl as _xctl
+    from .user_errors import no_job
     if args.json:
         return _xctl.main(["why", args.name] + (["--unpin"] if args.unpin else []))
     doc = _xctl.get(f"/v1/why/{args.name}" + ("?unpin=1" if args.unpin else ""))
     if doc.get("error"):
-        print(f"Job not found: {args.name} ({doc['error']})", file=sys.stderr)
+        print(no_job(args.name), file=sys.stderr)
         return 1
     snap = _xctl.get("/v1/snapshot")
     t = (snap.get("tasks") or {}).get(args.name) or {}
@@ -1270,8 +1303,18 @@ def _cmd_install_skill(argv: list[str]) -> int:
     return 0
 
 
+def _wants_json(argv: list[str]) -> bool:
+    if argv[:1] == ["run"]:          # a --json after the job command belongs to the job
+        return _run_parser().parse_known_args(argv[1:])[0].json
+    return "--json" in argv
+
+
 def main(argv=None):
-    argv = list(sys.argv[1:] if argv is None else argv)
+    from .user_errors import run_guarded
+    return run_guarded(_dispatch, list(sys.argv[1:] if argv is None else argv), wants_json=_wants_json)
+
+
+def _dispatch(argv: list[str]):
     if not argv or argv[0] in ("-h", "--help"):
         print(_MAIN_HELP)
         return 0

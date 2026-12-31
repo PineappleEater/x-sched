@@ -200,9 +200,9 @@ class EfficiencyHardeningTests(Base):
 
     def test_solver_allows_gradle_and_blocks_data_tests(self):
         ok_gradle = Task('g', script='gradle -I _scratch/android-build/r7/tests-v4.init.gradle assembleDebug\n', req=Req(0, 0, 2, 0))
-        self.assertEqual(solver.admit(ok_gradle, known_tasks={}), [])
+        self.assertEqual(solver.admit(ok_gradle, known_tasks={}, script_path_guard=True), [])
         bad_data = Task('d', script='python eval.py --split $XP_DATA/x/test-split/ids.json\n', req=Req(4, 0, 2, 0))
-        self.assertTrue(solver.admit(bad_data, known_tasks={}))
+        self.assertTrue(solver.admit(bad_data, known_tasks={}, script_path_guard=True))
 
     def test_efficiency_audit_reads_archive_and_preempt_loss(self):
         spec = importlib.util.spec_from_file_location('x_sched.gates._audit_fresh', os.path.join(SCRIPTS, 'audit.py'))

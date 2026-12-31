@@ -220,6 +220,15 @@ class WorkArtifacts(Base):
         self.assertEqual(open(os.path.join(self.dirs['pool:a']['work'], 'ng/ck/m3-f0/train-v1/last_model.pth')).read(), 'weights')
         self.assertEqual(art.rep_sha, {'pool:b': art.sha256, 'pool:a': art.sha256})
 
+    def test_names_of_outputs_keep_them_on_their_node_only_with_script_path_guard(self):
+        for i, (guard, out) in enumerate(((False, 'results/test_acc.json'), (False, 'private/keys/map.json'), (False, 'holdout/a.json'), (True, 'holdout/b.json'))):
+            self.hub.cfg['script_path_guard'] = guard
+            t = self.submit(f'rl-{i}', f'#!/bin/bash\n# line=rl\n# outputs={out}\ntrue\n')
+            write(os.path.join(self.dirs['pool:b']['work'], out), '{}')
+            self.finish_on(t, 'b')
+            self.assertEqual((t.state, self.hub.artifacts['work:' + t.id].privacy_tier), ('outputs_missing', 'restricted') if guard else ('done', 'normal'), out)
+            self.assertEqual(os.path.exists(os.path.join(self.dirs['pool:a']['work'], out)), not guard, out)
+
     def test_home_run_no_sync_and_missing_outputs_flagged(self):
         t = self.submit('rl-train-home', self.TRAIN.replace('m3-f0', 'h'))
         write(os.path.join(self.dirs['pool:a']['work'], 'ng/ck/h/train-v1/last_model.pth'), 'w')

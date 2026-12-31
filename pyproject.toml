@@ -29,7 +29,7 @@ dev = ["pytest>=8", "playwright>=1.45", "build>=1"]
 
 [project.scripts]
 x-sched = "x_sched.cli:main"
-xctl = "x_sched.kernel.xctl:main"
+xctl = "x_sched.kernel.xctl:console_main"
 
 [tool.setuptools.dynamic]
 version = {attr = "x_sched.__version__"}

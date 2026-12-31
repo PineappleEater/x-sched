@@ -35,7 +35,6 @@ IDLE_RELEASE_S = 600                    # Release VM after 10 min with no active
 STAGE_GRACE_S = 1200                    # Minimum 20 min grace window while VM stages inputs from Drive
 STAGE_BPS = 20 * 2**20                  # Additional staging grace scaled by Drive input bytes / 20 MiB/s
 RESULT_MAX = 2 * 1024**3
-DENIED = re.compile(r'(^|/)(tests?|private|keys|\.ssh|\.config|\.git)(/|$)|(^|/)\.env|token|credential|id_ed25519|mimic', re.I)
 DENIED_CRED_ONLY = re.compile(r'(^|/)(\.ssh|\.git|\.secrets)(/|$)|(^|/)\.env(\.|$)|id_ed25519|rclone[^/]*\.conf$', re.I)
 REMOTE = '/content/xk'
 # Drive staging channel: large files are uploaded once content-addressed by sha256
@@ -43,6 +42,9 @@ REMOTE = '/content/xk'
 from . import cluster as _cluster_mod  # noqa: E402
 from . import hooks  # noqa: E402
 _COLAB_CFG = _cluster_mod.colab_settings()
+_PATH_GUARD = _cluster_mod.script_path_guard()
+DENIED = re.compile(r'(^|/)(private|keys|\.ssh|\.config|\.git' + ('|tests?' if _PATH_GUARD else '') + r')(/|$)|(^|/)\.env|credential|id_ed25519|'
+                    r'(^|/)([^/]*[-_.])?token(\.[^/]*)?(/|$)', re.I)      # `hf_token`, but not `tokenizer.json` or `special_tokens_map.json`
 
 RCLONE = os.path.expanduser(os.environ.get('XK_RCLONE') or str(_COLAB_CFG['rclone']))
 RCLONE_CONF = os.path.expanduser('~/.config/rclone/own-client.conf')
@@ -926,9 +928,10 @@ if p.exists():
 '''
 
 
-def safe_rel(p):
+def safe_rel(p, code=False):
+    """Whether a path may go to a Colab VM. Snapshots hold `code` that was already filtered when the job was submitted."""
     q = PurePosixPath(p)
-    rx = DENIED_CRED_ONLY if _no_privacy_enabled() else DENIED
+    rx = DENIED_CRED_ONLY if (code and not _PATH_GUARD) or _no_privacy_enabled() else DENIED
     if not p or q.is_absolute() or '..' in q.parts or '\\' in p or rx.search(p):
         return False
     pl = str(p).lower()
@@ -937,9 +940,15 @@ def safe_rel(p):
     return True
 
 
+def say_left_out(names):
+    if names:
+        print(f"[colab] not sent, because the names look like credentials or private data: {', '.join(names[:5])}"
+              + (f' and {len(names) - 5} more' if len(names) > 5 else ''))
+
+
 def collect_inputs(work, needs):
     """Resolve needs_files (workspace-relative) -> [(rel_path, abs_path)]. Fail-closed on missing or denied paths."""
-    files = []
+    files, left_out = [], []
     for n in needs:
         if not safe_rel(n):
             raise ValueError(f'input path denied: {n}')
@@ -949,10 +958,14 @@ def collect_inputs(work, needs):
         if p.is_dir():
             for q in sorted(p.rglob('*')):
                 r = str(q.relative_to(work))
-                if q.is_file() and safe_rel(r) and '__pycache__' not in r:
-                    files.append((r, q))
+                if q.is_file() and '__pycache__' not in r:
+                    if safe_rel(r):
+                        files.append((r, q))
+                    else:
+                        left_out.append(r)
         else:
             files.append((n, p))
+    say_left_out(left_out)
     return files
 
 
@@ -991,8 +1004,10 @@ def code_snapshot(sha, dst):
             continue
         out = []
         with tarfile.open(c) as tf:
-            ms = [m for m in tf.getmembers() if m.isfile() and safe_rel(m.name) and '__pycache__' not in m.name]
+            packed = [m for m in tf.getmembers() if m.isfile() and '__pycache__' not in m.name]
+            ms = [m for m in packed if safe_rel(m.name, code=True)]
             tf.extractall(dst, members=ms, filter='data')
+        say_left_out([m.name for m in packed if m not in ms])
         for m in ms:
             out.append((m.name, Path(dst) / m.name))
         return out

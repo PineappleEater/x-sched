@@ -16,6 +16,7 @@ XK_KEY_FILE (default ~/.xkernel/keys/admin.key). Actor identity: XP_ACTOR env va
           (portable jobs transfer checkpoints, artifacts, and envs via the hub; hard pins require a valid pin_reason
            under strict-lab (x_sched/gates/pin_policy.py); adopt registers done-job artifacts and copies them add-only back to home)"""
 import argparse, base64, contextlib, functools, gzip, hashlib, io, json, os, re, sys, tarfile, time
+import http.client
 
 from . import workdir
 from .agent import Client, dir_id, tree_sha256
@@ -82,17 +83,34 @@ def resolve_client_config():
     return hub_url, who, key_file
 
 
+class NotInitialized(SystemExit):
+    """There is no key file yet. A SystemExit so that library callers see the same behaviour as before."""
+
+
+class _HubClient(Client):
+    key_file = ''
+
+    def call(self, *args, **kwargs):
+        try:
+            return super().call(*args, **kwargs)
+        except (OSError, http.client.HTTPException, ValueError) as e:
+            e.hub_target = (self.hub, self.key_file)      # lets x_sched.user_errors name the Hub and key
+            raise
+
+
 def client():
     hub_url, who, key_file = resolve_client_config()
     if not os.path.isfile(key_file):
-        raise SystemExit(
+        raise NotInitialized(
             f"x-sched is not initialized yet (missing key file: {key_file}).\n"
             "Start a local cluster with:  x-sched up\n"
             "Or try the zero-setup demo:  x-sched demo"
         )
     with open(key_file, 'rb') as fh:
         key = fh.read().strip()
-    return Client(hub_url, who, key)
+    hub = _HubClient(hub_url, who, key)
+    hub.key_file = key_file
+    return hub
 
 
 def post(path, obj, actor=None):
@@ -2234,6 +2252,12 @@ def main(argv=None):
         if a.pcmd == 'adopt':
             return j(post('/v1/portable', dict(backfill=list(a.pattern))))
         return j(post('/v1/portable', {}))
+
+
+def console_main(argv=None):
+    """Entry point of the `xctl` command; `main()` itself keeps raising for library callers."""
+    from ..user_errors import run_guarded
+    return run_guarded(main, sys.argv[1:] if argv is None else argv, wants_json=lambda a: '--json' in a)
 
 
 if __name__ == '__main__':

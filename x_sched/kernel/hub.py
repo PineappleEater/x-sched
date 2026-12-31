@@ -489,7 +489,8 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
                         if cl:
                             hints.append(f'{bp} -> did you mean {cl[0]}?')
                     hint_s = f' ({"; ".join(hints)})' if hints else ''
-                    why_p = [f'UNKNOWN_POOL: unknown pool(s) {bad_p}{hint_s}; known pools: {sorted(known_p)}']
+                    why_p = [f"UNKNOWN_POOL: no node or pool named {', '.join(bad_p)}{hint_s}; nodes: {', '.join(sorted({*self.hosts, *self.pool_of})) or 'none yet'}; "
+                             f"pools: {', '.join(sorted(known_p - (set() if COLAB_POOL in (self.cfg.get('pools') or {}) else {COLAB_POOL})))}"]
                     rejected[name] = why_p
                     self.log('rejected', task=name, why=why_p)
                     continue
@@ -518,7 +519,8 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
         for t, raw in batch:
             why = solver.admit(t, known_tasks=self.tasks, batch=tasks, slot_caps=caps, host_gpu_caps=gpu_caps,
                                artifacts=self.artifacts, script_bytes=raw,
-                               no_privacy_rules=(self.no_privacy_rules() and not self.is_hard_excluded_task(t)))
+                               no_privacy_rules=(self.no_privacy_rules() and not self.is_hard_excluded_task(t)),
+                               script_path_guard=bool(self.cfg.get('script_path_guard')))
             if why:
                 rejected[t.id] = why
                 self.log('rejected', task=t.id, why=why)
@@ -534,6 +536,8 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
                 self.db.put_items(t.id, self.items[t.id])
             self.log('submit', task=t.id, line=t.line, items=t.items)
             tw = list(pin_warns.get(t.id) or ())
+            if no_gpu := solver.no_gpu_warning(t, self.slots.values(), self.hosts, now, self.cfg.get('stale_s', 60)):
+                tw.append(no_gpu)
             ps_info = (t.hdr or {}).get('pin_softened')
             if ps_info:
                 tw.append(
@@ -931,7 +935,9 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
         return dict(task=name, state='cancelled')
 
     def op_retry(self, name, now):
-        t = self.tasks[name]
+        t = self.tasks.get(name)
+        if not t:
+            raise KeyError(f'no task {name}')
         sync_missing = t.state == 'done' and (t.status.sync or {}).get('state') == 'outputs_missing'
         verify_failed = t.state == 'outputs_missing'
         if t.state not in ('failed', 'cancelled') and not (verify_failed or sync_missing):
@@ -1025,7 +1031,9 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
         return all_pools, pure_pools, host_targets, host_of_pool
 
     def op_update(self, name, fields):
-        t = self.tasks[name]
+        t = self.tasks.get(name)
+        if not t:
+            raise KeyError(f'no task {name}')
         if t.state in TERMINAL:                            # Return a benign ack when updating already-terminal tasks
             return dict(task=name, state=t.state, updated=False)
         for k, v in fields.items():

@@ -1333,7 +1333,16 @@ def explain(s, task_id: str, now: float, *, host_filters=None, slot_filters=None
     return dict(task=task_id, ready=True, pools=sorted(pools) if pools is not None else None, hosts=rows)
 
 
-def admit(task, *, known_tasks, batch=(), slot_caps=None, host_gpu_caps=None, artifacts=None, script_bytes=None, no_privacy_rules=False) -> list:
+def no_gpu_warning(task, slots, hosts, now, stale_s) -> str:
+    """Text to return with a GPU job that no live node can run; '' while no node has reported in yet."""
+    online = {h for h, v in hosts.items() if now - v['last'] <= stale_s}
+    if task.req.vram <= 0 or not online or any(s.index is not None and (s.virtual or s.host in online) for s in slots):
+        return ''
+    return ('No node with a GPU is online, so this job waits until one joins. '
+            'If it does not need a GPU, cancel it and submit it again with --cpu-only (in a script: # gpu_gib=0).')
+
+
+def admit(task, *, known_tasks, batch=(), slot_caps=None, host_gpu_caps=None, artifacts=None, script_bytes=None, no_privacy_rules=False, script_path_guard=False) -> list:
     """Hard admission checks; return a list of rejection reasons (empty list = admitted).
     `slot_caps` maps pool -> largest usable single-GPU VRAM; `host_gpu_caps` maps pool -> max GPUs on a single host."""
     why = []
@@ -1369,12 +1378,14 @@ def admit(task, *, known_tasks, batch=(), slot_caps=None, host_gpu_caps=None, ar
                     or any(c in s_raw for c in '\r\n\x00')
                     or '..' in norm.split('/')):
                 why.append(f'{field} must be relative to XP_WORK without "..": {raw!r}')
-    if not no_privacy_rules:
+    if script_path_guard:
         for tok in re.findall(r'[\w.$/{}-]*/[\w./-]*', text):
             bad = excluded_seg(tok)
             if bad:
-                why.append(f'script path {tok!r} touches excluded segment {bad!r}')
+                why.append(f'script path {tok!r} touches excluded segment {bad!r} (rule script_path_guard; to turn it off, '
+                           f'set defaults.script_path_guard to false in cluster.json, then run x-sched down and x-sched up)')
                 break
+    if not no_privacy_rules:
         arts = artifacts or {}
         for a in task.artifacts_in:
             art = arts.get(a)

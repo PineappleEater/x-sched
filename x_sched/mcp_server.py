@@ -17,10 +17,11 @@ import shlex
 import subprocess
 import sys
 import time
+import urllib.error
 from pathlib import Path
 from typing import Any, BinaryIO
 
-from . import __version__
+from . import __version__, user_errors
 from .cli import _auto_job_name, _never_ran, _parse_gib, failure_notes, job_log, locate, remote_quote, start_notes
 from .kernel import cluster as cluster_mod
 from .kernel import provenance as prov_mod
@@ -206,7 +207,7 @@ def _tool_cluster_status(_args: dict[str, Any]) -> dict[str, Any]:
     except Exception as exc:  # noqa: BLE001
         return {
             "running": False,
-            "error": str(exc),
+            "error": user_errors.explain(exc) or str(exc),
             "hint": "Start the local cluster with `x-sched up` (auto-initializes ~/.xkernel on first run).",
         }
 
@@ -352,6 +353,8 @@ def _tool_run_job(args: dict[str, Any]) -> dict[str, Any]:
     rejected = res.get("rejected") or {}
     if job_name in rejected:
         return {"ok": False, "name": job_name, "rejected": rejected[job_name]}
+    if warning := (res.get("warnings") or {}).get(job_name):
+        warnings += warning.split(" | ")
     return {
         "ok": True,
         "name": job_name,
@@ -431,8 +434,6 @@ def _tool_job_logs(args: dict[str, Any]) -> dict[str, Any]:
 
     cli, _ = _hub_client_or_hint()
     doc = cli.call("GET", f"/v1/task/{name}")
-    if not doc.get("task"):
-        raise ValueError(f"Job not found: {name}")
     atts = [a for a in doc.get("attempts") or [] if not _never_ran(a)]
     if not atts:
         return {"name": name, "state": doc["task"].get("state"), "lines": [], "note": "The job has not run on any node.", "problems": failure_notes(doc)}
@@ -489,11 +490,13 @@ def _tool_cancel_job(args: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("`names` must be a non-empty list of job names.")
     why = str(args.get("why") or "")
     cli, _ = _hub_client_or_hint()
-    out = []
+    out, failed = [], []
     for n in names:
-        res = cli.call("POST", "/v1/cancel", {"task": n, "why": why, "actor": "mcp"})
-        out.append({"name": n, "result": res})
-    return {"ok": True, "cancelled": out}
+        try:
+            out.append({"name": n, "result": cli.call("POST", "/v1/cancel", {"task": n, "why": why, "actor": "mcp"})})
+        except urllib.error.HTTPError as exc:                # one wrong name must not keep the others running
+            failed.append({"name": n, "error": user_errors.explain(exc) or str(exc)})
+    return {"ok": not failed, "cancelled": out, **({"failed": failed} if failed else {})}
 
 
 def _tool_add_node(args: dict[str, Any]) -> dict[str, Any]:
@@ -583,7 +586,7 @@ def handle_request(msg: dict[str, Any]) -> dict[str, Any] | None:
             })
         except (Exception, SystemExit) as exc:  # noqa: BLE001 - helpers shared with the CLI exit on bad input
             return ok({
-                "content": [{"type": "text", "text": json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False, indent=2)}],
+                "content": [{"type": "text", "text": json.dumps({"ok": False, "error": user_errors.explain(exc) or str(exc)}, ensure_ascii=False, indent=2)}],
                 "isError": True,
             })
     return err(-32601, f"Method not found: {method!r}")

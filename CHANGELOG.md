@@ -39,8 +39,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Local agents run from `~/.xkernel/agent.py`. Self-update no longer rewrites the installed package.
 - The dashboard's Scheduler Core page is hidden unless `core_page` is set in the dashboard config. The endpoints it needs are not part of x-sched.
 
+- **Words in a path no longer decide what a job may do.** By default, jobs were rejected if their script named a path with `test`, `private` or `keys` in it, such as `data/test`. Outputs with such names stayed on their node and could end as `outputs_missing`. This is now off, except with `policy_profile: strict-lab`. `defaults.script_path_guard: true` turns it on, and then `x-sched down` and `x-sched up` apply it. It is separate from `no_privacy_rules`.
+- Jobs on Colab get all of their code, and the log names files that are held back because they look like credentials. `tokenizer.py`, `tests/` and paths with `mimic` were left out without a word. To keep your own names off Colab, use `colab.red_patterns` or `privacy_hard_exclude`.
+
 ### Fixed
 
+- **Common mistakes give a short message with the next step instead of a traceback**: the Hub is not running, does not answer, or uses another key, another program has its port, `XK_HUB` is wrong, or a job or node name does not exist. With `--json` the message is JSON too. `XSCHED_DEBUG=1` brings the traceback back.
+- Submitting a GPU job while no node with a GPU is online gives a warning. The job waited without saying why.
+- The MCP tool `cancel_job` cancels the other jobs when one name is wrong.
 - **`x-sched run` runs the project you submit from.** Every job ran in the directory where the cluster was first started. From another project, `python train.py` ran the wrong `train.py` or failed. The active virtual or conda environment is used as well. If a node has another version of the files, `x-sched why` and the job's log say which ones.
 - **`x-sched ctl submit` no longer leaves out code without a word.** It dropped files if their path contained `token`, `test`, `private`, `keys` or `mimic`, such as `tokenizer.py`, and everything in `tools/`. `--code .` sent nothing. It now also finds `python -m`, settings files on the command line, small text files that the code opens by name, Hydra's `config_path`, and scripts that a shell script starts. Old copies of the results of a job and files that Git ignores stay behind. The submission lists what it sent and what it left out. It cannot see everything that a program opens. Use `--code .` to send the whole project.
 - **Queued jobs no longer undo your edits.** A job from `x-sched ctl submit` unpacked its snapshot when it started, over files that you had changed since or that belonged to another project. A retry of an older snapshot could also run newer code, and an array could change its code between two items.

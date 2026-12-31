@@ -13,7 +13,8 @@ Profiles:
     Warns on missing ``# kind=``, ``# perf_receipt=``, or ``pin_reason``
     without rejecting submissions (retired pin tokens remain rejected).
   - ``strict-lab``: ``perf_gate_mode='enforce'``, ``pin_gate_mode='enforce'``
-    Full lab efficiency preset enforcing all ``perf_gate`` and ``pin_policy`` rules.
+    Full lab efficiency preset enforcing all ``perf_gate`` and ``pin_policy`` rules,
+    plus ``script_path_guard`` (off in the other profiles).
 """
 from __future__ import annotations
 
@@ -24,11 +25,12 @@ VALID_GATE_MODES: tuple[str, ...] = ("off", "warn", "enforce")
 DEFAULT_PROFILE: str = "default"
 PROFILE_ALIASES: dict[str, str] = {"open": "default"}
 
-PROFILES: dict[str, dict[str, str]] = {
+PROFILES: dict[str, dict[str, str | bool]] = {
     "default": {
         "name": "default",
         "perf_gate_mode": "off",
         "pin_gate_mode": "off",
+        "script_path_guard": False,
         "description": (
             "Permissive out-of-the-box defaults: hard pins work without pin_reason, "
             "and # kind= / # perf_receipt= are optional (still honored when provided)."
@@ -38,6 +40,7 @@ PROFILES: dict[str, dict[str, str]] = {
         "name": "warn",
         "perf_gate_mode": "warn",
         "pin_gate_mode": "warn",
+        "script_path_guard": False,
         "description": (
             "Advisory mode: warns on missing # kind=, # perf_receipt=, or pin_reason "
             "without rejecting submissions."
@@ -47,9 +50,10 @@ PROFILES: dict[str, dict[str, str]] = {
         "name": "strict-lab",
         "perf_gate_mode": "enforce",
         "pin_gate_mode": "enforce",
+        "script_path_guard": True,
         "description": (
             "Strict lab efficiency preset: enforces perf_gate receipts/packing/kind rules "
-            "and pin_policy reason enums."
+            "and pin_policy reason enums, and rejects scripts that name test/private/key paths."
         ),
     },
 }
@@ -85,7 +89,7 @@ def normalize_gate_mode(mode: str | None, *, strict: bool = False) -> str:
     return ""
 
 
-def get_profile(name: str | None = None) -> dict[str, str]:
+def get_profile(name: str | None = None) -> dict[str, str | bool]:
     """Return a copy of the named policy profile (defaults to ``default``)."""
     canonical = normalize_profile_name(name, strict=True) if (name is not None and str(name).strip()) else DEFAULT_PROFILE
     return dict(PROFILES[canonical])

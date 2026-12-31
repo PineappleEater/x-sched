@@ -3,14 +3,19 @@
 2. Agent `protected_processes` (default empty).
 3. `perf_gate` active immediately without hardcoded rollout timestamps.
 """
+import io
 import os
 import secrets
+import tarfile
 import tempfile
 import time
 import unittest
+from contextlib import redirect_stdout
+from unittest import mock
 
 from x_sched.gates import perf_gate as PG
 from x_sched.kernel import agent as A
+from x_sched.kernel import colab
 from x_sched.kernel import hub as H
 from x_sched.kernel import schema as S
 
@@ -86,6 +91,41 @@ class HubPrivacyConfigTests(unittest.TestCase):
                 hub_cfg.send_stage('clinical-raw-ds', 'pool:drive', 'a', self.now)
         finally:
             hub_cfg.db.con.close()
+
+    def test_test_paths_are_ordinary_paths_on_colab_unless_script_path_guard_is_on(self):
+        def why(hub, script):
+            t = S.Task(script, line='demo', script='#!/bin/bash\n' + script, req=S.Req(8, 0, 2, 0), hdr={'code_sha': 'abc123def456', 'code': ['src']})
+            return hub.colab_auto_check(t, None, t.req, {}, 40.0, now=self.now)
+        ordinary = ('python src/test_model.py --out out/test_acc.json\n', 'python src/run.py --vocab src/tokenizer.json\n', '# outputs=out/tests\npython src/run.py\n')
+        for guard in (False, True):
+            hub = _make_hub(os.path.join(self.td, f'guard-{guard}'), extra_cfg={'script_path_guard': guard})
+            try:
+                self.assertEqual([bool(why(hub, s)) for s in ordinary], [guard, False, guard])
+                for secret in ('src/hf_token', 'src/token.json', 'private/x.py', 'src/.env.local'):
+                    self.assertTrue(why(hub, f'python src/run.py {secret}\n'), secret)
+            finally:
+                hub.db.con.close()
+
+    def test_colab_gets_all_code_and_names_what_is_left_out(self):
+        code = ('src/run.py', 'src/tokenizer.py', 'src/tests/util.py', 'src/keys/map.py', 'src/special_tokens_map.json')
+        home = os.path.join(self.td, 'home')
+        os.makedirs(os.path.join(home, '.xkernel', 'code'))
+        for rel in (*code, 'src/.env', 'data/in.csv', 'data/hf_token'):
+            os.makedirs(os.path.dirname(os.path.join(self.td, 'w', rel)), exist_ok=True)
+            with open(os.path.join(self.td, 'w', rel), 'w', encoding='utf-8') as f:
+                f.write('x')
+        with tarfile.open(os.path.join(home, 'c.tgz'), 'w:gz') as tf:
+            tf.add(os.path.join(self.td, 'w', 'src'), arcname='src')
+        sha = colab.sha256(os.path.join(home, 'c.tgz'))
+        os.rename(os.path.join(home, 'c.tgz'), os.path.join(home, '.xkernel', 'code', f'{sha}.tgz'))
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, HOME=home), mock.patch.object(colab, 'POLICY', os.path.join(self.td, 'none.json')), redirect_stdout(out):
+            self.assertEqual({r for r, _ in colab.code_snapshot(sha, os.path.join(self.td, 'x'))}, set(code))
+            self.assertEqual([r for r, _ in colab.collect_inputs(os.path.join(self.td, 'w'), ['data'])], ['data/in.csv'])
+            self.assertTrue(colab.safe_rel('ckpt/special_tokens_map.json') and colab.safe_rel('ckpt/tokenizer_config.json') and colab.safe_rel('out/tests/a.json'))
+            self.assertFalse(colab.safe_rel('ckpt/token') or colab.safe_rel('private/a.csv'))
+        self.assertIn('private data: src/.env\n', out.getvalue())
+        self.assertIn('private data: data/hf_token\n', out.getvalue())
 
     def test_colab_red_patterns_configurable_and_respects_no_privacy_rules(self):
         hub = _make_hub(

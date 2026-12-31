@@ -337,6 +337,15 @@ def colab_settings(profile: dict | None = None) -> dict[str, object]:
     }
 
 
+def script_path_guard(profile: dict | None = None) -> bool:
+    """Whether path names such as `test`, `private` or `keys` mark data that jobs must not read or send elsewhere."""
+    prof = load_cluster_profile() if profile is None else profile
+    extra = prof.get("hub_extra") if isinstance(prof.get("hub_extra"), dict) else {}
+    own = extra.get("script_path_guard", (prof.get("defaults") or {}).get("script_path_guard"))
+    name = policy_profiles.resolve_policy(cluster_profile=prof, hub_cfg=extra, env={})["policy_profile"]
+    return bool(policy_profiles.PROFILES[name]["script_path_guard"] if own is None else own)
+
+
 def ssh_gate_group(alias: str, profile: dict | None = None) -> str:
     prof = load_cluster_profile() if profile is None else profile
     for prefix in prof.get("ssh_gate_prefixes") or ():
@@ -429,6 +438,10 @@ def scaffold_cluster_doc(
     }
 
 
+class ClusterConfigMissing(FileNotFoundError):
+    """No cluster.json to work from: an expected situation on a fresh machine."""
+
+
 def _load_doc_and_source(doc_or_path: dict | str | os.PathLike[str] | None) -> tuple[dict, Path | None]:
     if isinstance(doc_or_path, dict):
         return dict(doc_or_path), None
@@ -438,9 +451,10 @@ def _load_doc_and_source(doc_or_path: dict | str | os.PathLike[str] | None) -> t
         if cand.is_dir() and (cand / "cluster.json").is_file():
             p = cand / "cluster.json"
         else:
-            raise FileNotFoundError(f"cluster config not found: {doc_or_path}")
+            raise ClusterConfigMissing(
+                f"cluster config not found: {doc_or_path}. Check the path, or run `x-sched up` to create the default cluster.")
     if p is None:
-        raise FileNotFoundError("no cluster.json found (run `x-sched init` first or pass path to cluster.json)")
+        raise ClusterConfigMissing("no cluster.json found. Run `x-sched up` first, or pass the path to cluster.json.")
     return json.loads(p.read_text(encoding="utf-8")), p
 
 
@@ -657,6 +671,7 @@ def render_cluster(doc_or_path: dict | str | os.PathLike[str], dry_run: bool = F
         "policy_profile": policy_name,
         "perf_gate_mode": gate_mode,
         "pin_gate_mode": pin_mode,
+        "script_path_guard": script_path_guard(doc),
         "admins": ["admin", "panel"],
         "keys": {who: str(keys_dir / f"{who}.key") for who in key_principals},
         "pools_of_host": pools_of_host,

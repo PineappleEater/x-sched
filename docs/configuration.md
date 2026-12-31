@@ -20,7 +20,7 @@ Search order for `load_cluster_profile()`:
 | `cluster_name` | `str` | Display name for the cluster. |
 | `state_dir` | `str` | Local directory for compiled configs, keys, SQLite DB, logs, and PID files (default `"~/.xkernel"`). |
 | `hub` | `dict` | Hub settings: `host`, `ssh`, `listen` (default `"127.0.0.1:18800"`), `panel_port` (default `8791`), `panel_login` (default `true`; `false` serves the dashboard without sign-in to anyone who can reach the port), `work`, optional `stats_remote`, `colab_relay_pool`. |
-| `defaults` | `dict` | Cluster-wide defaults: `slot_mode` (`"shared"`), `auto_update` (`true`), `policy_profile` (`"default"`), optional `perf_gate_mode`, `pin_gate_mode`, `gates`. |
+| `defaults` | `dict` | Cluster-wide defaults: `slot_mode` (`"shared"`), `auto_update` (`true`), `policy_profile` (`"default"`), optional `perf_gate_mode`, `pin_gate_mode`, `script_path_guard`, `gates`. |
 | `nodes` | `dict[str, dict]` | Per-host definitions (key = host name). Fields: `ssh` (`""` for local), `pool`, `shared_pools`, `work` (default `"~/workspace"`), `data`, `slot_mode` (`"owned"` \| `"shared"` \| `"reserve"`), `tunnel` (`bool`), `baseline_cards`, `prime`, `cpu`, `ram_gib`, `mem_floor_gib`, `disk_floor_gib`, `disk_floors_gib`, `quota_group`, `extra_path`, `capabilities`, `gpu_source`, `label`, `mode`, `allowed_gpus`, `retired`, `gpus` (per-GPU `total_gib` / `limit_gib` / `tier` / `name`, filled in by `x-sched node add`), `gpu_total_gib`, `tier`, `env` (extra job environment), `code_sync`, `agent_extra` (any other `agent.json` key). |
 | `code_exclude` | `list[str]` | Regular expressions for paths that are never sent with a job, for example `["(^\|/)private/"]` ([details](concepts.md#10-where-a-job-runs)). |
 | `lines` | `dict[str, float]` | Project line fair-share weights (for example `{"vision": 1.0, "llm": 1.5}`). |
@@ -42,11 +42,13 @@ Search order for `load_cluster_profile()`:
 
 Submission governance is controlled by `policy_profile` (`x_sched/gates/profiles.py`):
 
-| Profile | `perf_gate_mode` | `pin_gate_mode` | Behavior |
-|---|---|---|---|
-| `default` (alias `open`) | `off` | `off` | Permissive default: hard pins work without `pin_reason`, and `# kind=` / `# perf_receipt=` are optional (still stamped and honored when present). |
-| `warn` | `warn` | `warn` | Logs/returns warnings on missing kinds, receipts, or pin reasons without rejecting submissions. Retired pin tokens (`data_local_only`) remain rejected. |
-| `strict-lab` | `enforce` | `enforce` | Enforces all `perf_gate` rules (kind, packing, receipts at `>= 15 GPU-h`, static anti-pattern checks) and `pin_policy` reason enums. |
+| Profile | `perf_gate_mode` | `pin_gate_mode` | `script_path_guard` | Behavior |
+|---|---|---|---|---|
+| `default` (alias `open`) | `off` | `off` | `false` | Permissive default: hard pins work without `pin_reason`, and `# kind=` / `# perf_receipt=` are optional (still stamped and honored when present). |
+| `warn` | `warn` | `warn` | `false` | Logs/returns warnings on missing kinds, receipts, or pin reasons without rejecting submissions. Retired pin tokens (`data_local_only`) remain rejected. |
+| `strict-lab` | `enforce` | `enforce` | `true` | Enforces all `perf_gate` rules (kind, packing, receipts at `>= 15 GPU-h`, static anti-pattern checks) and `pin_policy` reason enums, and rejects scripts that name test or private paths. |
+
+`script_path_guard` rejects a submission whose script text names a path with a `test`, `tests`, `private`, `keys` or `.env*` segment (`test` names count only when the path looks like data), which keeps held-out test data from being read by accident. Outputs with such names stay on the node that wrote them, and jobs that name `test` paths do not go to Colab. `cluster.json -> defaults.script_path_guard` overrides the profile. The value is written to `hub.json` when the cluster is rendered and read by the Hub at startup, so run `x-sched down` and `x-sched up` after changing it. The environment variables below do not affect it.
 
 Resolution precedence (highest to lowest):
 1. Explicit CLI/API argument
@@ -78,6 +80,7 @@ Custom gates implement `name: str` and `check(specs: list[dict], ctx: dict) -> G
 | `admins` | `list[str]` | `["admin"]` | Principals authorized for admin mutations (`submit`, `cancel`, `retry`, `policy`, `family`, `stage`, `portable`). |
 | `policy_profile` | `str` | `"default"` | Active submission profile (`"default"` \| `"warn"` \| `"strict-lab"`). |
 | `perf_gate_mode`, `pin_gate_mode` | `str` | from profile | Independent overrides (`"off"` \| `"warn"` \| `"enforce"`). |
+| `script_path_guard` | `bool` | `false` | Treat test, private and key paths as off limits (see Section 2). A missing key means off. |
 | `gates` | `list[str]` | `[]` | Custom submission gate module specs. |
 | `pools_of_host`, `pools` | `dict` | `{}` | Host -> primary pool mapping and pool definitions (`ssh`, `work`, `data`). |
 | `line_home`, `host_aliases`, `policy_twins` | `dict` | `{}` | Home storage pools, display/policy hostname aliases, and twin-host policy maps. |
