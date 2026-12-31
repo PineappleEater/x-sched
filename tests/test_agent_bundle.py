@@ -2,11 +2,15 @@
 from __future__ import annotations
 
 import ast
+import builtins
+import dis
+import importlib
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
 
@@ -123,6 +127,22 @@ class AgentBundleTests(unittest.TestCase):
             )
             self.assertEqual(imp_proc.returncode, 0, msg=imp_proc.stdout + imp_proc.stderr)
             self.assertIn("STANDALONE_OK", imp_proc.stdout)
+
+    def test_agent_src_modules_import_every_name_they_use(self):
+        def used_globals(code):
+            for ins in dis.get_instructions(code):
+                if ins.opname == "LOAD_GLOBAL":
+                    yield ins.argval
+            for const in code.co_consts:
+                if isinstance(const, types.CodeType):
+                    yield from used_globals(const)
+
+        for path in sorted(AGENT_SRC_DIR.glob("*.py")):
+            name = "x_sched.agent_src" if path.stem == "__init__" else f"x_sched.agent_src.{path.stem}"
+            module = importlib.import_module(name)
+            code = compile(path.read_text(encoding="utf-8"), str(path), "exec")
+            missing = {n for n in used_globals(code) if n not in vars(module) and not hasattr(builtins, n)}
+            self.assertEqual(missing, set(), f"{path.name} relies on names only the bundled agent.py provides")
 
     def test_bundled_agent_matches_agent_src_surface(self):
         src_attrs = {a for a in dir(SrcAgent) if not a.startswith("__")}
