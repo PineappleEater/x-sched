@@ -1352,8 +1352,13 @@ def deploy_cluster(
         time.sleep(0.2)
 
     nodes_pending = [h for h in expected if h not in nodes_online]
-    if panel_info["status"] in ("started", "restarted") and not _pid_alive(int(panel_info["pid"])):
-        panel_info = {"status": "failed", "error": f"the dashboard exited at once; see {logs_dir / 'panel.log'}"}
+    if panel_info["status"] in ("started", "restarted"):     # the link has to work when it is printed
+        deadline = time.time() + 5.0
+        while panel_auth.probe(panel_port, token, login) != "ok" and time.time() < deadline:
+            if not _pid_alive(int(panel_info["pid"])):
+                panel_info = {"status": "failed", "error": f"the dashboard exited at once; see {logs_dir / 'panel.log'}"}
+                break
+            time.sleep(0.1)
     open_to_others = _make_private(state_dir)        # again, for files the daemons just created
     return {
         "ok": all(a.get("ok", False) for a in agents_out),

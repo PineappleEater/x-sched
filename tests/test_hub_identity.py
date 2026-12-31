@@ -14,7 +14,6 @@ import subprocess
 import sys
 import tempfile
 import threading
-import time
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
@@ -47,7 +46,10 @@ def serve(respond):
 
         do_POST = do_GET
 
-    srv = socketserver.ThreadingTCPServer(("127.0.0.1", 0), Handler)         # HTTPServer would look up the host name each time
+    class Server(socketserver.ThreadingTCPServer):                           # HTTPServer would look up the host name each time
+        allow_reuse_address = True                                           # or Linux keeps the port busy for a minute afterwards
+
+    srv = Server(("127.0.0.1", 0), Handler)
     srv.daemon_threads = True
     threading.Thread(target=srv.serve_forever, args=(0.02,), daemon=True).start()
     try:
@@ -234,12 +236,9 @@ class ClusterLifecycleTests(unittest.TestCase):
 
         def panel(want: str) -> dict:
             info = cluster.deploy_cluster(path)["panel"]
-            self.assertEqual(info["status"], want)
-            for _ in range(100):
-                if probe(port, token, doc["hub"].get("panel_login", True)) == "ok":
-                    return info
-                time.sleep(0.05)
-            self.fail("the panel did not start")
+            self.assertEqual(info["status"], want, info)
+            self.assertEqual(probe(port, token, doc["hub"].get("panel_login", True)), "ok", "the link must work when it is printed")
+            return info
 
         first = panel("started")
         self.assertEqual(first["url"], f"http://127.0.0.1:{port}/?token={token}")

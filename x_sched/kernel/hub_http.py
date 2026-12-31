@@ -5,6 +5,7 @@ import dataclasses
 import json
 import os
 import re
+import socketserver
 import sys
 import threading
 import time
@@ -283,6 +284,10 @@ def why(hub, name, unpin=False):
 
 class _ReusableHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
+
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)     # HTTPServer also looks up the host name, which takes seconds with a slow DNS
+        self.server_name, self.server_port = self.server_address[:2]
 
     def handle_error(self, request, client_address):
         _, exc, _ = sys.exc_info()
