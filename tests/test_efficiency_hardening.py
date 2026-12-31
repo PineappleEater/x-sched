@@ -25,6 +25,7 @@ from x_sched.kernel import hub as H  # noqa: E402
 from x_sched.kernel import relay as R  # noqa: E402
 from x_sched.kernel import solver  # noqa: E402
 from x_sched.kernel.schema import DB, Req, Slot, Task  # noqa: E402
+from own_home import setUpModule  # noqa: E402, F401
 from test_calib_pin import Base, run_att, round_, submit  # noqa: E402
 
 

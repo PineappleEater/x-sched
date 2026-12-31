@@ -17,7 +17,7 @@ from .schema import (GPU_CPU_MIN, Req, SlotV, HostV, TaskV, RunV, Snapshot, Task
 from . import runstats
 from . import elastic_yield
 from . import solver
-from . import env_locks, machine_policy, policy_limits, vram_truth
+from . import env_locks, machine_policy, policy_limits, vram_truth, workdir
 from .machine_policy import MODE_RANK, MODE_TABLE, _MODE_ALIASES
 from .portable import PortableHub     # Portable task output registration, input resolution, and relay transfers
 from .hub_array import HubArrayMixin
@@ -527,6 +527,7 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
         ok_by_id = {t.id: t for t in ok}
         for t in ok:
             self.tasks[t.id] = t
+            self.look_for_inputs_again(t)
             self.db.put_task(t)
             if t.items:
                 self.items[t.id] = [dict(state='todo', worker=None, tries=0, rc=None) for _ in range(t.items)]
@@ -936,6 +937,7 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
         if t.state not in ('failed', 'cancelled') and not (verify_failed or sync_missing):
             raise ValueError(f'task {name} is {t.state}; retry requires failed, cancelled or outputs_missing')
         transition_task(t, 'pending', now=now, reason='retry', retry=True)
+        self.look_for_inputs_again(t)
         t.tries = 0
         self.port_wait.pop(name, None)
         self.dispatch_hold.pop(name, None)
@@ -1501,6 +1503,7 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
             return
         if kind == 'started' and a and a.state in ALIVE:
             a.state, a.started_ts = 'running', float(ev.get('ts') or now)
+            a.cwd, a.notes = str(ev.get('cwd') or ''), [str(x)[:500] for x in ev.get('notes') or []][:5]
             self.db.put_attempt(a)
         elif kind == 'yield_declined' and a and a.state == 'running' and a.reason == 'elastic_yield:' + str(ev.get('token')):
             a.draining, a.reason = False, ''
@@ -1637,9 +1640,6 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
 
     def colab_block_text(self, fam, now=None):
         return self.colab.colab_block_text(fam, now=now)
-
-    def colab_work(self):
-        return self.colab.colab_work()
 
     def colab_pkg_mib(self, t):
         return self.colab.colab_pkg_mib(t)
@@ -1984,8 +1984,8 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
                 for _mf in a.reason.split(':', 2)[-1].strip().split(','):
                     _mf = _mf.strip()
                     if _mf:
-                        self.host_missing_files[(a.host, _mf)] = now + 300
-            if t and a.reason.startswith(('lost: needs_files missing', 'lost: env ', 'lost: code snapshot')) and t.state not in (*TERMINAL, 'verifying_outputs'):
+                        self.host_missing_files[(a.host, *workdir.placed(t and t.hdr, [_mf]))] = now + 300
+            if t and a.reason.startswith(('lost: needs_files missing', 'lost: env ', 'lost: code snapshot', 'lost: workdir missing', 'lost: cannot start')) and t.state not in (*TERMINAL, 'verifying_outputs'):
                 if not self.exclude_host(t, a.host, a.reason, now):
                     return
         self.fam_add(a, now)
@@ -2064,6 +2064,8 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
                     transition_task(t, 'pending', now=now, reason='quick_fail_requeue', allow_same=True)
                     self.db.put_task(t)
                     return
+                if a.rc in (126, 127):          # Command not found or not executable: this host will not find it next time either
+                    t.tries = t.max_retries
             if a.state == 'failed' and not self.oom_free(a) and not is_api:            # First 3 HOST_OOM kills do not consume retries
                 t.tries += 1
             if t.tries > t.max_retries:
@@ -2194,7 +2196,7 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
             hosts[name] = HostV(name, h['pool'], h['cpu'], h['ram'], paused, hcaps, near, h.get('cpu_phys', 0.0), float(h.get('load1m') or 0.0))
         for s in self.slots.values():
             if s.virtual and s.host not in hosts:
-                hosts[s.host] = HostV(s.host, s.pool, float(self.cfg.get('virtual_cpu', 8)), 0.0, False, frozenset())
+                hosts[s.host] = HostV(s.host, s.pool, float(self.cfg.get('virtual_cpu', 8)), 0.0, False, frozenset({'keeps_files'}))
         running = [a for a in self.attempts.values() if a.state in ALIVE]
         # Self-heal non-array tasks that have a live worker attempt so solver never double-dispatches
         live_single_tasks = {a.task for a in running if not a.array}
@@ -2328,8 +2330,9 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
             if t.hdr.pop('sync_wait', None) is not None:
                 self.log('SYNC_GATE_PASS', task=t.id)
             pools = frozenset(t.pools) if t.pools is not None else None
-            _nf = t.hdr.get('needs_files') or []
+            _nf = workdir.placed(t.hdr, t.hdr.get('needs_files') or [])
             if _nf and self.host_missing_files:
+                _nf = [f for f in _nf if not (self.relay.enabled and self.replicas.get(f'work-static:{t.line}:{f}'))]      # the relay brings these
                 _bad_p = {self.pool_of.get(h, 'pool:' + h) for (h, f), exp in list(self.host_missing_files.items()) if exp > now and f in _nf}
                 if _bad_p:
                     _all_p = frozenset(self.pool_of.values())
@@ -2440,7 +2443,7 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
             est_s, rq = self._measured_estimates(t, rq, rs_entry, adjust_vram=True, from_coarse=rs_coarse)
             if rq is not t.req:
                 self.calib[t.id] = rq
-            caps = frozenset(t.requires_cap)
+            caps = frozenset(t.requires_cap) | {cap for key, cap in (('workdir', 'workdir'), ('code_dir', 'keeps_files')) if t.hdr.get(key)}
             if _llm_serve_hardcodes_127_0_0_1(t):
                 caps = caps | {'loopback_127_0_0_1'}
             if any_drive_probed and (script_needs_drive(t.script) or COLAB_POOL in (t.artifacts_in or ())):
@@ -2993,7 +2996,8 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
                 stage_paths=self.task_stage_paths(t, s.host, s.pool),
                 path_aliases=dict((t.hdr or {}).get('path_aliases') or {}),
                 env=env_t, env_sha=self.env_lock_sha(env_t, host=s.host, expected_path=self.env_path(t, s)), env_path=self.env_path(t, s),
-                drive_inputs=[],
+                drive_inputs=[], **workdir.run_fields(t.hdr, self.uses_workspace(t)),
+                rerun=any(x.task == t.id and x.host == s.host and x.started_ts and x.dispatched_ts >= t.submit_ts for x in self.attempts.values()),
             )
             if elastic_yield.eligible(t) and s.pool != COLAB_POOL and len(gpu_indices) == 1:
                 cmd['elastic_yield'] = True
@@ -3171,7 +3175,7 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
                 tasks[t.id]['calib'] = dict(vram=c_.vram, ram=c_.ram, cpu=c_.cpu)
         atts = {a.id: dict(task=a.task, host=a.host, slot=a.slot, state=a.state, started_ts=a.started_ts, dispatched_ts=a.dispatched_ts,
                            draining=a.draining, stopping=a.stopping, items_done=a.items_done, receipt=a.receipt, ckpt_ts=a.ckpt_ts,
-                           finished_ts=a.finished_ts, rc=a.rc, reason=a.reason)
+                           finished_ts=a.finished_ts, rc=a.rc, reason=a.reason, cwd=a.cwd, notes=a.notes)
                 for a in self.attempts.values() if a.state in ALIVE or (a.finished_ts or 0) > now - 3600}
         for a in self.attempts.values():                 # gang jobs (--gpus N) occupy every slot in a.slots, not just the first
             if a.id in atts and a.slots and len(a.slots) > 1:

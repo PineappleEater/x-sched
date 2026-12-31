@@ -8,6 +8,7 @@ import os
 import tarfile
 import traceback
 
+from . import workdir
 from .lifecycle import transition_task
 from .schema import TERMINAL
 
@@ -78,6 +79,13 @@ class HubArrayMixin:
             if all(a not in self.artifacts or near & set(self.replicas.get(a, {})) for a in t.artifacts_in):
                 return True
         return False
+
+    def look_for_inputs_again(self, t):
+        """Forget which nodes lack a file in `# needs_files=`: whoever submits or retries the job may have put it there."""
+        for f in workdir.placed(t.hdr, t.hdr.get('needs_files') or []):
+            self.host_missing_files = {k: v for k, v in self.host_missing_files.items() if k[1] != f}
+            for seen in (self.port_cool, self.port_measure_err):
+                seen.pop(f'work-static:{t.line}:{f}', None)
 
     def exclude_host(self, t, host, reason, now, fail_if_none=True):
         bad = self.pool_of.get(host, 'pool:' + host)

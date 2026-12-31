@@ -479,7 +479,8 @@ def cli_env(root: Path) -> dict:
 
 
 def xsched(root: Path, args: list[str], capture: bool = True, timeout: float = 30.0) -> subprocess.CompletedProcess:
-    return subprocess.run([sys.executable, "-m", "x_sched", *args], env=cli_env(root), capture_output=capture, text=True, timeout=timeout)
+    return subprocess.run([sys.executable, "-m", "x_sched", *args], env=cli_env(root), cwd=lab_paths(root)["work"],
+                          capture_output=capture, text=True, timeout=timeout)
 
 
 def job_rows(root: Path) -> list[dict]:
@@ -608,7 +609,7 @@ def main(argv: list[str] | None = None) -> int:
     node_desc = ", ".join("{} ({}x {})".format(h, hw["n"], hw["gpu"].replace("NVIDIA ", "")) for h, hw in NODES.items())
     print(f"  Nodes:     {node_desc}")
     print("  Try it in another terminal:")
-    print(f"    export XK_STATE_DIR={state}")
+    print(f"    export XK_STATE_DIR={state}; cd {lab_paths(root)['work']}")
     print("    x-sched ps")
     print("    x-sched run --gpu 24G -- python train.py --model llama3-8b")
     print("Press Ctrl+C to stop the lab and its jobs.")

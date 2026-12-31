@@ -155,15 +155,23 @@ class AutoGuardTests(unittest.TestCase):
             self.addCleanup(os.close, os.dup(pass_fds[0]))
             return mock.Mock(pid=12345)
 
+        stopped = []
+
+        def kill(pid, sig):
+            if sig:
+                stopped.append((pid, sig))
+            elif stopped:
+                raise ProcessLookupError(pid)
+
         with mock.patch.object(cluster, "deploy_cluster", return_value=result), \
                 mock.patch.object(auto_guard.subprocess, "Popen", side_effect=inherit_lock) as spawn, \
                 mock.patch.object(cluster, "_process_command", return_value=f"python -m x_sched.gates.auto_guard {self.state}"), \
-                mock.patch.object(os, "kill") as kill, redirect_stdout(io.StringIO()):
+                mock.patch.object(os, "kill", side_effect=kill), redirect_stdout(io.StringIO()):
             for expected in ("started", "already_running"):
                 self.assertEqual(cli.main(["up", str(config), "--json"]), 0)
                 self.assertEqual(result["guard"]["status"], expected)
             spawn.assert_called_once()
             self.assertEqual(spawn.call_args.kwargs["env"]["XK_STATE_DIR"], str(self.state))
             self.assertEqual(cli.main(["down", str(config), "--json"]), 0)
-            kill.assert_called_with(12345, auto_guard.signal.SIGTERM)
+            self.assertEqual(stopped, [(12345, auto_guard.signal.SIGTERM)])
             self.assertFalse((self.state / "pids/guard.pid").exists())

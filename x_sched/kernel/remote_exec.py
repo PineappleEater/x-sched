@@ -13,12 +13,12 @@ def bounded_command(command, timeout, *, memory_kib=4 * 1024 * 1024, nice=10,
     seconds = max(1, int(timeout))
     if memory_kib <= 0 or not 0 <= nice <= 19 or kill_after <= 0:
         raise ValueError('invalid remote command limits')
-    inner = (
-        'command -v timeout >/dev/null 2>&1 || '
-        '{ printf "%s\\n" "scheduler: GNU timeout is required" >&2; exit 125; }; '
-        f'ulimit -v {int(memory_kib)} || exit 125; '
-        f'exec nice -n {nice} timeout --kill-after={kill_after} {seconds} '
-        f'bash -c {shlex.quote(command)} {shlex.quote(tag)}'
+    inner = (                                            # macOS cannot limit virtual memory, and older versions have no `timeout`
+        '[ "$(uname)" != Darwin ] || MAC=1; '
+        f'[ -n "$MAC" ] || ulimit -v {int(memory_kib)} || exit 125; '
+        f'if command -v timeout >/dev/null 2>&1; then set -- timeout --kill-after={kill_after} {seconds}; '
+        'elif [ -z "$MAC" ]; then printf "%s\\n" "scheduler: GNU timeout is required" >&2; exit 125; fi; '
+        f'exec nice -n {nice} "$@" bash -c {shlex.quote(command)} {shlex.quote(tag)}'
     )
     return 'bash -c ' + shlex.quote(inner)
 

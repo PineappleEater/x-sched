@@ -17,6 +17,7 @@ from typing import Any
 
 from ..kernel import cluster as _cluster_mod
 from ..kernel.schema import header
+from ..kernel.workdir import placed
 from .base import Provider
 from .shell import ShellProvider
 
@@ -535,18 +536,26 @@ class ColabProvider(Provider):
         return (f"family hit {r.get('stage_n', COLAB_STAGE_MAX)} consecutive Colab {what} ({r.get('reason', '')[:60]}), "
                 + (f'backing off ({left / 60:.0f} min remaining)' if left > 0 else 'paused') + f'; reset via xctl family colab-reset {fam}')
 
-    def colab_work(self):
-        return os.path.expanduser(self._cfg.get('colab_work', '~/workspace'))
+    def colab_work(self, t):
+        """The directory of a job in the workspace of the hub host, from where its files are sent to the VM."""
+        return os.path.join(os.path.expanduser(self._cfg.get('colab_work', '~/workspace')), (t.hdr or {}).get('place') or '')
+
+    def _comes_with_code(self, t, rel):
+        hdr = t.hdr or {}
+        sha, roots = hdr.get('code_sha') or getattr(t, 'code_sha', ''), [str(c).strip('/') for c in hdr.get('code') or ()]
+        if sha and '.' in roots and self._hub is not None:   # the whole project, apart from its data
+            return rel in self._hub.code_members(sha)
+        return bool(sha) and any(c and (rel == c or rel.startswith(c + '/')) for c in roots)
 
     def colab_pkg_mib(self, t):
         """Estimate Colab code bundle size in MiB (excluding Drive inputs), cached per task code signature."""
         hdr = t.hdr or {}
         code = sorted({x.strip().strip('/') for x in hdr.get('code') or [] if x and x.strip()})
         extra = sorted({x.strip().strip('/') for x in list(hdr.get('needs_files') or []) + self.colab_needs(t, existing=False) if x and x.strip()})
-        key = (hdr.get('code_sha') or '', tuple(code), tuple(extra))
+        key = (hdr.get('code_sha') or '', tuple(code), tuple(extra), hdr.get('place') or '')
         if key in self._pkg:
             return self._pkg[key]
-        snap, work = None, self.colab_work()
+        snap, work = None, self.colab_work(t)
         if hdr.get('code_sha') and os.path.exists(self._code_path(hdr['code_sha'])):
             try:
                 with tarfile.open(self._code_path(hdr['code_sha'])) as tf:
@@ -586,11 +595,9 @@ class ColabProvider(Provider):
         if self._is_portable(t):
             for _aid, kind, rr, _pid in self._work_inputs(t):
                 if kind == 'work-static':
-                    rels += [r for r in rr if r not in rels]
-        if (t.hdr or {}).get('code_sha') or getattr(t, 'code_sha', ''):
-            code_roots = [str(c).strip('/') for c in ((t.hdr or {}).get('code') or ()) if str(c).strip('/')]
-            if code_roots:
-                rels = [r for r in rels if not any(r == c or r.startswith(c + '/') for c in code_roots)]
+                    here = f"{(t.hdr or {}).get('place') or ''}/"
+                    rels += [r for r in (x.removeprefix(here) for x in rr if here == '/' or x.startswith(here)) if r not in rels]
+        rels = [r for r in rels if not self._comes_with_code(t, r)]
         if self._no_privacy_rules():
             rels = [r for r in dict.fromkeys(rels) if not self._is_hard_excluded_text(r) and not _CA_CRED_ONLY.search(str(r))]
         else:
@@ -598,7 +605,7 @@ class ColabProvider(Provider):
             red_pats = self.colab_red_patterns()
             rels = [r for r in dict.fromkeys(rels) if not colab_denied(r, deny, red_patterns=red_pats)]
         if existing:
-            w = self.colab_work()
+            w = self.colab_work(t)
             rels = [r for r in rels if os.path.exists(os.path.join(w, r))]
         return rels
 
@@ -758,16 +765,16 @@ class ColabProvider(Provider):
             if COLAB_RELAY_POOL not in reps and not (self._stageable(x, art) and any(self._relay_reachable(p) for p in reps)):
                 return f'input {x} is not on hub-host and cannot be relayed (replicas: {",".join(sorted(reps)) or "none"})'
             ok_rels += list(art.rels or [])
-        w = self.colab_work()
-        code_roots = [str(c).strip('/') for c in ((t.hdr or {}).get('code') or ()) if str(c).strip('/')] if ((t.hdr or {}).get('code_sha') or getattr(t, 'code_sha', '')) else []
+        w = self.colab_work(t)
         for rel in r[2]:
             if not no_priv:
                 d = colab_denied(rel, deny, red_patterns=red_pats)
                 if d:
                     return f'script reads $XP_WORK/{rel}, blocked by {d}'
-            if code_roots and any(rel == c or rel.startswith(c + '/') for c in code_roots):
+            if self._comes_with_code(t, rel):
                 continue
-            if not (any(rel == o or rel.startswith(o.rstrip('/') + '/') for o in ok_rels) or os.path.exists(os.path.join(w, rel))):
+            where, = placed(t.hdr, [rel])
+            if not (any(where == o or where.startswith(o.rstrip('/') + '/') for o in ok_rels) or os.path.exists(os.path.join(w, rel))):
                 return f'script reads $XP_WORK/{rel}, which is missing on hub-host and has no registered upstream/static replica'
         return self.colab_hard_block(t, cp, now)
 

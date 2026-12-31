@@ -6,7 +6,7 @@ Long-polls the hub outbound, launches job process groups with setsid + oom_score
 collects GPU/memory/host receipts, enforces host OOM protection, and operates autonomously while offline.
 Usage: python3 agent.py agent.json"""
 from __future__ import annotations
-import hashlib, hmac, json, os, re, shlex, shutil, signal, socket, subprocess, sys, threading, time, uuid
+import contextlib, hashlib, hmac, json, os, re, shlex, shutil, signal, socket, subprocess, sys, threading, time, unicodedata, uuid
 import urllib.request
 
 
@@ -153,6 +153,80 @@ def fsha(path: str) -> str:
     return h.hexdigest()
 
 
+def dir_id(path: str) -> str:
+    """Identify a directory, so that the same path on another machine is not taken for it."""
+    st, machine = os.stat(path), ''
+    try:
+        with open('/etc/machine-id', encoding='ascii') as f:
+            machine = f.read().strip()               # cloned machines and containers may share it
+    except (OSError, ValueError):
+        pass
+    born = getattr(st, 'st_birthtime', '')           # macOS: the hostname there can change with the network
+    return hashlib.sha256(f"{machine}:{born or socket.gethostname()}:{st.st_ino}".encode()).hexdigest()[:24]
+
+
+def same_dir(a: str, b: str) -> bool:
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return False
+
+
+def link_dir(src: str, dst: str) -> bool:
+    """Make `dst` a link to the directory `src`, unless something is there already. Return whether both are the same directory.
+
+    The link ends in `/.`, which tells it from links that a user made (see `own_link`). It takes the place of earlier links that lead
+    nowhere or to directories below `src`, because it leads there as well. Nothing else is removed, not even an empty directory."""
+    if same_dir(src, dst):
+        return True
+    above = [os.path.dirname(dst)]
+    while (up := os.path.dirname(above[-1])) != above[-1]:
+        above.append(up)
+    if os.path.join(os.path.realpath(dst), '').startswith(os.path.join(os.path.realpath(src), '')) or any(map(own_link, above)):
+        return False                                     # a link there would lead in circles, or get into another project
+    for pause in (0, 0.05):                              # once more, in case another process was doing the same
+        time.sleep(pause)
+        with contextlib.suppress(OSError):
+            if own_link(dst) and not os.path.exists(dst):
+                os.unlink(dst)
+        with contextlib.suppress(OSError):
+            if (links := links_in(dst)) and all(not os.path.exists(p) or same_dir(p, os.path.join(src, os.path.relpath(p, dst))) for p in links):
+                for _, dirs, files, here in os.fwalk(dst, topdown=False):    # does not follow a link that another process puts there now
+                    for name in dirs + files:
+                        if name == '.DS_Store' or own_link(name, here):
+                            os.unlink(name, dir_fd=here)
+                        elif name in dirs:
+                            os.rmdir(name, dir_fd=here)
+                os.rmdir(dst)
+        with contextlib.suppress(OSError):
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            os.symlink(os.path.join(src, '.'), dst)      # fails if anything is there
+        if same_dir(src, dst):
+            return True
+    return False
+
+
+def own_link(path: str, dir_fd: int | None = None) -> str:
+    """The directory that `path` leads to if `link_dir` made it, or ''."""
+    try:
+        target = os.readlink(path, dir_fd=dir_fd)
+    except OSError:                                      # not a link
+        return ''
+    return target[:-2] if target.endswith('/.') else ''
+
+
+def links_in(top: str) -> list[str]:
+    """The links that `link_dir` made below the directory `top`, or [] if it holds anything else, apart from what the Finder leaves."""
+    out: list[str] = []
+    if os.path.islink(top) or not os.path.isdir(top) or not os.access(top, os.R_OK | os.X_OK):
+        return out
+    for p in (os.path.join(top, name) for name in os.listdir(top) if name != '.DS_Store'):
+        if not (below := [p] if own_link(p) else links_in(p)):
+            return []
+        out += below
+    return out
+
+
 def tree_sha256(path: str) -> str:
     """File: content sha256; directory: sha256 of sorted (relpath, file sha256) manifest."""
     if os.path.isfile(path):
@@ -172,11 +246,16 @@ class Client:
     Replies are verified too. On a shared server any local account can listen on the Hub's port while the Hub or its
     SSH tunnel is down, and the agent runs whatever its Hub tells it to."""
 
+    proven = set()                                       # (address, key) of each Hub whose last reply to this process was verified
+
     def __init__(self, hub: str, who: str, key: bytes):
         self.hub, self.who, self.key = hub.rstrip('/'), who, key
         self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
     def call(self, method, path, obj=None, timeout=30.0, raw=False):
+        me = (self.hub, self.key)
+        if method == 'POST' and me not in self.proven:   # a Hub up to 3.4.1 would act on this request before its reply gives it away
+            self.call('GET', '/v1/attempts?since=inf', timeout=timeout)
         body = json.dumps(obj).encode() if obj is not None else b''
         ts = repr(time.time())
         sig = sign(self.key, method, path, body, ts)
@@ -185,8 +264,10 @@ class Client:
         with self.opener.open(req, timeout=timeout) as r:
             data, status, got = r.read(), r.status, r.headers.get('X-XK-Reply-Sig') or ''
         if not self.key or not hmac.compare_digest(got.encode('utf-8', 'replace'), sign_reply(self.key, sig, status, data).encode()):
+            self.proven.discard(me)
             raise UnverifiedHub(f"the reply from {self.hub} is not signed with this cluster's key: "
                                 'an older Hub is still running, or another program is using its port')
+        self.proven.add(me)
         return data if raw else json.loads(data)
 
 
@@ -981,7 +1062,7 @@ class TelemetryMixin:
             if os.path.isabs(p) or '..' in p.split('/'):
                 continue
             try:
-                st = os.stat(os.path.join(self.work, p))
+                st = os.stat(os.path.join(j.get('cwd') or self.work, p))
                 if st.st_size > 0 and j['t0'] <= st.st_mtime <= now - 5:
                     best = max(best or 0, st.st_mtime)
             except OSError:
@@ -2581,8 +2662,33 @@ class ProtectMixin:
 # Section: code_sync.py (from x_sched/agent_src/code_sync.py)
 # ==============================================================================
 
+# A job that has just started may still be reading its code. For so many seconds, no other version replaces it.
+LOAD_S = 60
+LOADING = 'waits for a job that is loading another version'
+# Jobs often write to files like these, and Git often tracks them. An old copy must neither replace the results on a node nor stop
+# the next job. Any other file could change what a job computes.
+RESULT_LIKE = re.compile(r'\.(csv|tsv|txt|log|out|jsonl|md|html|png|jpe?g|svg|pdf)$|'
+                         r'(^|[/_.-])(results?|metrics?|scores?|summary|history|logs?|predictions?)([_.-][^/]*)?\.json$', re.I)
+
+
+def _some(names, n=3):
+    names = sorted(set(names))
+    return ', '.join(names[:n]) + (f' and {len(names) - n} more' if len(names) > n else '')
+
+
+def _parents(name):
+    """`a/b/c.py` -> ['a/b', 'a']"""
+    parts = name.split('/')[:-1]
+    return ['/'.join(parts[:i]) for i in range(len(parts), 0, -1)]
+
+
+def _fold(name):
+    """The same for all names that a filesystem may take for one: macOS and Windows ignore case and how accents are encoded."""
+    return unicodedata.normalize('NFC', name).casefold()
+
+
 class CodeSyncMixin:
-    """Git bare-mirror sync, hub tarball code snapshots, and path-traversal/symlink safety checks."""
+    """Code snapshots from the Hub or a local Git mirror: where they go, what they replace, and checks of paths and symlinks."""
 
     def _code_sig(self, c):
         gc = str(c.get('git_commit') or '').strip()
@@ -2592,18 +2698,204 @@ class CodeSyncMixin:
             return 'git-' + gc[:16] + ('-' + gd[:12] if gd else '') + ('-' + cs[:12] if cs and not gd else '')
         return cs
 
-    def _read_head_sig(self):
-        try:
-            return open(self.path('code', 'HEAD.sig')).read().strip()
-        except OSError:
-            return ''
+    # ------------------------------------------------------------ Where a job runs
+    def _project_dir(self, c):
+        """Where the workspace keeps the project of a job. Each project has its own directory, or they would overwrite each other's files."""
+        return os.path.normpath(os.path.join(self.work, str(c.get('place') or '')))
 
-    def _code_is_ready(self, c, csig):
-        if not csig:
-            return True
-        if c.get('git_commit'):
-            return os.path.exists(self.path('code', csig + '.applied')) and self._read_head_sig() == csig
-        return os.path.exists(self.path('code', csig + '.applied'))
+    def _settle_dir(self, c):
+        """Decide in which directory a job runs and bring its code there. Return (directory, error).
+
+        Call this without holding the agent lock: the paths come from the submission and may be on a slow or dead mount."""
+        local = not self.cfg.get('exec_wrapper')
+        if c.get('workdir') and local:
+            return self._find_workdir(c)
+        src, home, packed = str(c.get('code_dir') or ''), self._project_dir(c), str(c.get('code_sha') or '')
+        came = bool(packed or c.get('git_commit') and self._find_git_mirror())
+        if src and local and os.path.isdir(src) and os.access(src, os.R_OK | os.X_OK):
+            # Do not unpack where the code already is: that could overwrite newer work. This is the very directory of the
+            # submission, or one with the same content (a shared filesystem), or no code came along. If the Hub looks up files of
+            # the job in the workspace, a link leads there.
+            here, tied, sync, linked = dir_id(src) == c.get('dir_id'), c.get('in_workspace'), self.cfg.get('code_sync'), same_dir(src, home)
+            if here and (linked or not sync and (not tied or link_dir(src, home))):
+                return src, None
+            if (linked or not tied and not sync) and (not came or self._holds_snapshot(src, packed)):
+                if not came:
+                    self._note(c, f'No code came with this job. It uses the files in {src} on {self.host}, which were not compared with yours.')
+                return src, None
+            if here and not sync:                        # the user would look for the results in `src`
+                inside = os.path.realpath(home).startswith(os.path.join(os.path.realpath(src), ''))
+                self._note(c, f'This job runs in {home} and not in {src}, because ' + (
+                    'the workspace is inside the project.' if inside else f'{home} is another directory. To have jobs run in {src}, move it away.'))
+        if not came:
+            os.makedirs(home, exist_ok=True)
+            if src:
+                self._note(c, f'No code came with this job. It uses the files that are in {home}. To send code, submit with --code PATHS.')
+            return home, None
+        err = self.sync_job_code(c)
+        return home, f'code snapshot {err}' if err else None
+
+    def _find_workdir(self, c):
+        """The first directory in `workdir` that holds the project. Return (directory, error).
+
+        The scripts that the command names have to be there. Files may differ from those of the submission: many projects keep
+        settings for each machine. The job uses what is there and its log says so."""
+        needs, files, unlike = c.get('dir_needs') or [], c.get('dir_files') or {}, ''
+        for place in c['workdir']:                       # absolute, ~/..., or relative to this node's workspace
+            p = os.path.normpath(os.path.join(self.work, os.path.expanduser(place)))
+            if not (os.path.isdir(p) and os.access(p, os.R_OK | os.X_OK)):
+                continue
+            if c.get('dir_id') and dir_id(p) == c['dir_id']:
+                return p, None                           # the very directory: edits made since are meant to be used
+            if self._is_sent_copy(p):                    # as old as the last job that brought its code
+                unlike = unlike or f'{p} is only a copy that an earlier job with --code brought'
+                continue
+            found = {f: self._content_sha(os.path.join(p, f)) for f in files}
+            absent, other = [f for f in files if found[f] == ''], [f for f, sha in files.items() if found[f] != '' and (found[f] or '')[:len(sha)] != sha]
+            if gone := [f for f in needs if f in absent]:
+                unlike = unlike or f'{p} has no {gone[0]}'
+                continue
+            if place == '.' and len(absent + other) == len(files):               # every node has a workspace, often with another project
+                name = (needs or [*files, ''])[0]
+                unlike = unlike or (f'{p} has a different {name}, which is an old copy or belongs to another project' if name in other else
+                                    f'{p} has no {name}' if name else '')
+                continue
+            if absent:
+                self._note(c, f'{self.host} has no {_some(absent)} in {p}. Your copy had {"it" if len(absent) == 1 else "them"} at submission.')
+            if other:
+                self._note(c, f"{_some(other)} in {p} {'differs' if len(other) == 1 else 'differ'} from your copy at submission. "
+                              f'The job uses the version on {self.host}.')
+            return p, None
+        return None, f"workdir missing on host: {unlike or c['workdir'][0]}"
+
+    @staticmethod
+    def _note(c, text):
+        """Tell the user something about this start: in the job's log and in `x-sched why`."""
+        c.setdefault('_notes', []).append(text)
+
+    def _code_lock(self):
+        with self.lock:
+            return self.__dict__.setdefault('_code_apply_lock', threading.RLock())
+
+    def _with_code(self, c, start, wanted=lambda: True):
+        """Settle where a job runs and call `start(directory, error)` while its directory holds its version of the code.
+
+        Return what `start` returns, or None if the job is no longer `wanted` when its turn comes."""
+        patience = time.time() + 2 * LOAD_S
+        while wanted():
+            with contextlib.nullcontext() if c.get('workdir') else self._code_lock():
+                c.update(_notes=[], _patient=time.time() < patience)
+                try:
+                    cwd, err = self._settle_dir(c)
+                except Exception as e:  # noqa: BLE001 - report it, or the job would wait forever
+                    cwd, err = None, f'code snapshot {type(e).__name__}: {str(e)[:160]}'
+                if not (err or '').endswith(LOADING):
+                    return start(cwd, err) if wanted() else None
+            time.sleep(1)
+        return None
+
+    def _prep_code(self, c):
+        def start(cwd, err):
+            with self.lock:
+                if self.waiting.pop(c['attempt'], None) is None:
+                    return                               # killed or drained while waiting
+                if err:      # return to hub as lost without consuming retries
+                    self.acks.add(c['id']) if c.get('id') else None
+                    self.emit('exit', attempt=c['attempt'], rc=None, reason='lost: ' + err)
+                    return
+                self.handle(dict(c, _dir=cwd))
+        self._with_code(c, start, lambda: c['attempt'] in self.waiting)
+
+    def _users_of(self, place, names):
+        """The running jobs that may be using files in `names`, which another version of the code in `place` replaces or removes."""
+        home, snapshots = self._project_dir(dict(place=place)), self.__dict__.get('_snapshots', {})
+
+        def uses(j):
+            cwd = j.get('cwd') or ''
+            if cwd == home:
+                sent = snapshots.get(j.get('code'))      # not known if the agent has restarted since
+                return sent is None or any(n.removeprefix(place + '/') in sent for n in names)
+            return cwd not in ('', self.work) and any(os.path.join(self.work, n).startswith(cwd + os.sep) for n in names)
+        with self.lock:
+            return [j for j in self.jobs.values() if not j.get('ended') and uses(j)]
+
+    # ------------------------------------------------------------ What x-sched wrote into the workspace
+    def _workspace_notes(self, name):
+        """Path of a small record inside the workspace, so that agents sharing it over a network filesystem agree."""
+        d = os.path.join(self.work, '.x-sched')
+        if not os.path.isdir(d):
+            os.makedirs(d, exist_ok=True)
+            with open(os.path.join(d, '.gitignore'), 'w') as f:
+                f.write('*\n')
+        return os.path.join(d, name)
+
+    def _code_is_ready(self, csig):
+        """True if the last thing unpacked into the workspace was this commit with these changes."""
+        try:
+            with open(os.path.join(self.work, '.x-sched', 'HEAD')) as f:
+                return f.read().strip() == csig
+        except OSError:
+            return False
+
+    def _own_record(self):
+        """{place: {path: [sha256, ...]}} of the files that this agent wrote for the project in each place. Paths are relative to the
+        workspace. A path has two versions while it is replaced."""
+        path, own, since = os.path.join(self.work, '.x-sched', f'code-{self.host}.json'), {}, 0.0
+        if os.path.exists(path):
+            own, since = dict(_read_json(path, {}) or {}), os.stat(path).st_mtime
+        if old := self._written_by_old_versions(since):  # also after a rollback
+            own[''] = dict(own.get('') or {}, **old)
+        return own
+
+    def _shipped_files(self, own):
+        """The same as `own`, with the files written by other agents that share the workspace."""
+        out, d = {place: {rel: set(shas) for rel, shas in files.items()} for place, files in own.items()}, os.path.join(self.work, '.x-sched')
+        for name in os.listdir(d) if os.path.isdir(d) else ():
+            if name.startswith('code-') and name.endswith('.json') and name != f'code-{self.host}.json':
+                for place, files in (_read_json(os.path.join(d, name), {}) or {}).items():
+                    for rel, shas in files.items():
+                        out.setdefault(place, {}).setdefault(rel, set()).update(shas)
+        return out
+
+    def _is_sent_copy(self, path):
+        """True if x-sched put the project at `path` for jobs that brought their code."""
+        below, own = os.path.relpath(path, self.work) + '/', _read_json(os.path.join(self.work, '.x-sched', f'code-{self.host}.json'), {}) or {}
+        return below != './' and any(rel.startswith(below) for files in self._shipped_files(own).values() for rel in files)
+
+    def _first_write(self):
+        """When x-sched began to use this workspace. Its jobs probably wrote the files that changed since then."""
+        d = self.path('code')
+        old = [os.path.join(d, n) for n in os.listdir(d) if n.endswith('.applied')] if os.path.isdir(d) else []      # up to 3.4.1
+        return min(os.stat(p).st_mtime for p in [*old, self._workspace_notes('.gitignore')])
+
+    def _next_stamp(self):
+        """The modification time for the files of the next version: a whole second that no other version here has.
+
+        Python reuses compiled code if the size and the whole second of the source are the same. Two versions that were unpacked
+        within one second would be taken for one."""
+        d = os.path.dirname(self._workspace_notes(''))
+        return max([int(time.time())] + [int(os.stat(os.path.join(d, n)).st_mtime) + 1 for n in os.listdir(d) if n.startswith('code-')])
+
+    def _written_by_old_versions(self, since=0.0):
+        """Versions up to 3.4.1 kept no record, only the snapshots they unpacked, marked by an `.applied` file. They skipped files
+        that were already there, so a file is theirs if it has the content of a snapshot and is newer than the snapshot."""
+        import tarfile
+        found, d = {}, self.path('code')
+        for name in sorted(os.listdir(d)) if os.path.isdir(d) else ():
+            tgz = os.path.join(d, name)
+            if not name.endswith('.tgz') or not os.path.exists(tgz[:-4] + '.applied') or os.stat(tgz[:-4] + '.applied').st_mtime <= since:
+                continue
+            try:
+                with tarfile.open(tgz, mode='r:gz') as tf:
+                    for m in tf:
+                        path = os.path.join(self.work, m.name)
+                        if m.isfile() and m.name not in found and os.path.isfile(path) and os.stat(path).st_mtime >= os.stat(tgz).st_mtime:
+                            sha = hashlib.sha256(tf.extractfile(m).read()).hexdigest()
+                            if sha == self._content_sha(path):
+                                found[m.name] = [sha]
+            except (OSError, EOFError, tarfile.TarError):
+                continue
+        return found
 
     def _find_git_mirror(self):
         exp = self.cfg.get('git_mirror') or os.environ.get('XK_GIT_MIRROR')
@@ -2673,38 +2965,213 @@ class CodeSyncMixin:
                 os.makedirs(cur, exist_ok=True)
         return os.path.join(cur, parts[-1]), None
 
-    def _apply_tar_stream(self, tf):
-        """Atomically extract tarfile stream into self.work (skip unchanged files so open files and untracked outputs stay untouched)."""
-        work = os.path.realpath(self.work)
-        n = 0
-        for m in tf:
-            if not m.isfile():
-                continue
-            dst, perr = self._prepare_safe_code_dst(work, m.name)
-            if perr:
-                return None, perr
-            if os.path.islink(dst):
-                os.unlink(dst)
-            fobj = tf.extractfile(m)
-            if fobj is None:
-                continue
-            body = fobj.read()
-            try:
-                if open(dst, 'rb').read() == body:
+    def _content_sha(self, path):
+        """sha256 of a file, '' if there is none, None if something else is in the way or it cannot be read."""
+        known = self.__dict__.setdefault('_shas', {})
+        try:
+            with open(path, 'rb') as f:                  # on NFS, only opening a file shows changes made on other machines
+                st = os.fstat(f.fileno())
+                key = (st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+                if known.get(path, ('',))[0] == key:
+                    return known[path][1]
+                sha = hashlib.sha256(f.read()).hexdigest()
+        except FileNotFoundError:
+            return None if os.path.islink(path) else ''
+        except OSError:
+            return None
+        if time.time() - st.st_ctime > 2:                # a file may change again within one tick of the clock
+            known[path] = (key, sha)
+        return sha
+
+    def _apply_tar_stream(self, tf, c=None):
+        """Unpack a seekable archive into the workspace. Return the same as `_apply`."""
+        return self._apply(self._tar_files(tf), lambda: contextlib.nullcontext(tf), c)
+
+    @staticmethod
+    def _tar_files(tf):
+        """{path: (sha256, mode)} of the files in an archive."""
+        return {m.name: (hashlib.sha256(tf.extractfile(m).read()).hexdigest(), m.mode) for m in tf.getmembers() if m.isfile()}
+
+    def _apply(self, files, archive, c=None, place='', sent=()):
+        """Bring `files` to the directory `place` of the workspace. Return (number of files written, error).
+
+        Files that an older version brought and this one does not have are removed, if they are below the paths in `sent`. Only files
+        that x-sched wrote are replaced or removed. If a file on this node differs from both that and the new version, nothing is
+        changed. Two kinds of files stay as they are instead: results, such as a table that jobs append to, and in a `rerun` all that
+        has changed since the job first started here, because it may have written that itself in an earlier item or attempt.
+        `code_sync: true` in the node config gives the whole workspace to x-sched."""
+        work, sync, home, prefix = os.path.realpath(self.work), bool(self.cfg.get('code_sync')), self._project_dir(dict(place=place)), place and place + '/'
+        files, own = {prefix + name: about for name, about in files.items()}, self._own_record()
+        shipped, written, todo, blocked, kept = self._shipped_files(own), {}, [], [], []
+        for names in shipped.values():
+            for name, shas in names.items():
+                written.setdefault(name, set()).update(shas)
+        for d in {d for name in files for d in _parents(name)} if sync else ():
+            if own_link(os.path.join(work, d)):          # the workspace belongs to x-sched, but not the project that its link leads to
+                os.unlink(os.path.join(work, d))
+        gone, changed = self._left_over(prefix, files, sent, shipped.get(place) or {}, (c or {}).get('keep_files') or ())
+        respelled = {_fold(name): name for name in gone}
+        for name, (new, mode) in files.items():
+            path = os.path.join(work, name)
+            old = self._content_sha(path)
+            if old and (was := respelled.get(_fold(name))) and same_dir(path, os.path.join(work, was)):
+                old = ''                                 # what is there is the file under its old name, which goes
+            ours = sync or old in written.get(name, ())
+            if old is None and not sync:
+                if way := self._in_the_way(work, name, gone):
+                    blocked.append(way)
                     continue
+                old = ''
+            if old == new:
+                if ours and mode & 0o100 and not os.access(path, os.X_OK):
+                    os.chmod(path, mode & 0o777)
+            elif not sync and (link := self._link_in_the_way(work, name)):
+                blocked.append(link)
+            elif old == '' or ours:
+                todo.append((name, new, old))
+            else:
+                stays = c and c.get('rerun') or RESULT_LIKE.search(name) and os.stat(path).st_mtime >= self._first_write()
+                (kept if stays else blocked).append(name)
+
+        def some(names):
+            return _some(name.removeprefix(prefix) for name in names)
+        if blocked:
+            return None, f'would replace {some(blocked)} in {home}, which x-sched did not write'
+        users = self._users_of(place, replaced) if (replaced := [name for name, _, old in todo if old] + sorted(gone)) else []
+        if c and c.get('_patient') and any(j.get('code', '') != self._code_sig(c) and time.time() - (j.get('item_t0') or j['t0']) < LOAD_S for j in users):
+            return None, LOADING
+        for name, _, _ in todo:
+            if gone.isdisjoint(_parents(name)) and (perr := self._prepare_safe_code_dst(work, name)[1]):
+                return None, perr
+        if c is not None:
+            for names, note in ((kept, 'Kept the version of {} that is in {} on {}. It differs from the one you submitted.'),
+                                (changed, 'Kept {} in {} on {}. The version you submitted does not have it, but it has changed since x-sched wrote it.'),
+                                (gone, 'Removed {} from {} on {}: left over from an older version of the code.')):
+                if names:
+                    self._note(c, note.format(some(names), home, self.host))
+        if todo or gone or not os.path.exists(os.path.join(self.work, '.x-sched', f'code-{self.host}.json')):
+            self._write(place, own, todo, gone, files, archive)
+        if replaced and not sync:
+            self._tell(users, some(replaced), home)
+        return len(todo), None
+
+    def _write(self, place, own, todo, gone, files, archive):
+        """Remove the files in `gone` and write those in `todo`: (path, sha256, sha256 of the file that is there or '')."""
+        work, before = os.path.realpath(self.work), own.get(place) or {}
+        record, stamp = self._workspace_notes(f'code-{self.host}.json'), self._next_stamp()
+
+        def save(ours):
+            if not self._persist_json(record, {**own, place: ours}, label='code_record'):
+                raise OSError(f'cannot write {record}')
+            os.utime(record, (stamp, stamp))
+        # Both versions count as ours while files are replaced, so that a retry can finish an interrupted update.
+        save({**before, **{name: [new] + ([old] if old else []) for name, new, old in todo}})
+        for name in gone:
+            os.unlink(os.path.join(work, name))
+            for d in _parents(name.removeprefix(place + '/') if place else name):
+                if not self._remove_empty(os.path.join(work, place, d)):
+                    break
+        spelled = {_fold(d): d for name in gone for d in _parents(name)}
+        for d in sorted({d for name, _, _ in todo for d in _parents(name)}):
+            if spelled.get(_fold(d), d) != d and same_dir(os.path.join(work, spelled[_fold(d)]), os.path.join(work, d)):
+                os.rename(os.path.join(work, os.path.dirname(d), os.path.basename(spelled[_fold(d)])), os.path.join(work, d))
+        with archive() if todo else contextlib.nullcontext() as tf:
+            members = {(place + '/' if place else '') + m.name: m for m in tf.getmembers()} if todo else {}
+            for name, _, old in todo:
+                dst, perr = self._prepare_safe_code_dst(work, name)
+                if perr:
+                    raise OSError(perr)
+                for d, _, _ in os.walk(dst, topdown=False) if os.path.isdir(dst) and not os.path.islink(dst) else ():
+                    self._remove_empty(d)
+                tmp, mtime = f'{dst}.{os.getpid()}.xk-tmp', max(stamp, int(os.stat(dst).st_mtime) + 1) if old else stamp
+                try:
+                    with open(tmp, 'wb') as f:
+                        f.write(tf.extractfile(members[name]).read())
+                    os.chmod(tmp, files[name][1] & 0o777 or 0o644)
+                    os.utime(tmp, (mtime, mtime))
+                    os.replace(tmp, dst)                 # also replaces a symlink, without touching its target
+                except OSError:
+                    if os.path.exists(tmp):
+                        os.unlink(tmp)
+                    raise
+        save({**{name: shas for name, shas in before.items() if name not in gone}, **{name: [new] for name, new, _ in todo}})
+
+    @staticmethod
+    def _remove_empty(d):
+        """Remove a directory if it holds nothing but compiled code. Return whether it is gone."""
+        if os.path.islink(d) or not os.path.isdir(d) or not set(os.listdir(d)) <= {'__pycache__'}:
+            return False
+        shutil.rmtree(os.path.join(d, '__pycache__'), ignore_errors=True)
+        with contextlib.suppress(OSError):               # a job may have written something there just now
+            os.rmdir(d)
+        return not os.path.isdir(d)
+
+    def _left_over(self, prefix, files, sent, before, keep=()):
+        """What earlier versions brought and this one does not have: ({files to remove}, [files that stay because they have changed]).
+
+        That is, below the paths that were sent, and elsewhere modules that Python might import instead of one in `files`. A file that
+        is only spelled in another way now, such as `Data.py` for `data.py`, goes as well if the filesystem has one file for both. What is
+        in `keep` stays: inputs of the job that were only here when it was submitted."""
+        work, folded = os.path.realpath(self.work), {_fold(name): name for name in files}
+        home = os.path.join(os.path.realpath(os.path.join(self.work, prefix)), '')
+        modules = {name[:-3] for name in files if name.endswith('.py')}
+        packages = {d for name in files if name.endswith('.py') for d in _parents(name)}
+        gone, changed = set(), []
+        for name, shas in before.items():
+            rel, path = name.removeprefix(prefix), os.path.join(work, name)
+            if name in files or any((rel + '/').startswith(os.path.normpath(p) + '/') for p in keep):
+                continue
+            respelled = same_dir(path, os.path.join(work, folded[_fold(name)])) if _fold(name) in folded else False
+            if not (respelled or any(top == '.' or (rel + '/').startswith(top + '/') for top in map(os.path.normpath, sent))
+                    or modules.intersection(_parents(name)) or name.endswith('.py') and name[:-3] in packages):
+                continue
+            if self._link_in_the_way(work, name):        # behind it is the user's own copy
+                continue
+            sha = self._content_sha(path)
+            if sha in shas and os.path.join(os.path.realpath(os.path.dirname(path)), '').startswith(home):
+                gone.add(name)
+            elif sha and not respelled and not RESULT_LIKE.search(name):
+                changed.append(name)
+        return gone, changed
+
+    @staticmethod
+    def _in_the_way(work, name, gone):
+        """What keeps a file from being written at `name`: a file where it needs a directory, or a directory. '' if all of that is in `gone`."""
+        if up := next((d for d in _parents(name) if os.path.isfile(os.path.join(work, d))), ''):
+            return '' if up in gone else up
+        path = os.path.join(work, name)
+        if os.path.islink(path) or not os.path.isdir(path):
+            return name
+        rest = {os.path.relpath(os.path.join(d, f), work) for d, ds, fs in os.walk(path) if os.path.basename(d) != '__pycache__'
+                for f in fs + [x for x in ds if os.path.islink(os.path.join(d, x))]}
+        return '' if rest <= gone else name
+
+    def _tell(self, jobs, names, home):
+        """Say in the logs of the jobs that run there which files have changed. An array gets its version back before the next item (see `_start_item`)."""
+        for j in jobs:
+            if j.get('array') and j.get('proto') != 'stdin':
+                continue
+            try:
+                with open(self.path('logs', j['name'] + '.log'), 'a') as f:
+                    f.write(f'[x-sched] Another job with a newer or older version of the code has replaced or removed {names} in {home}.\n')
             except OSError:
                 pass
-            os.makedirs(os.path.dirname(dst), exist_ok=True)
-            with open(dst + '.xk-tmp', 'wb') as f:
-                f.write(body)
-            os.chmod(dst + '.xk-tmp', m.mode & 0o777 or 0o644)
-            os.replace(dst + '.xk-tmp', dst)
-            n += 1
-        return n, None
 
-    def _sync_git_commit(self, commit):
-        """Extract commit from local bare mirror (~/.xkernel/git-mirror/*.git) into self.work; return (found_in_mirror, err)."""
-        import tarfile
+    @staticmethod
+    def _link_in_the_way(work, name):
+        """A symlink above `name` that leads nowhere, for example to a disk that is not mounted. `name` itself if x-sched made a link
+        there (see `_settle_dir`): behind it is the user's own copy of a project."""
+        for d in reversed(_parents(name)):
+            path = os.path.join(work, d)
+            if own_link(path):
+                return name
+            if os.path.islink(path) and not os.path.exists(path):
+                return d
+        return ''
+
+    def _sync_git_commit(self, commit, c=None):
+        """Unpack a commit from the local bare mirror (~/.xkernel/git-mirror/*.git) into self.work; return (found_in_mirror, err)."""
+        import tarfile, tempfile
         if not re.fullmatch(r'[0-9a-f]{7,40}', commit or ''):
             return False, 'invalid commit'
         mirror = self._find_git_mirror()
@@ -2714,123 +3181,102 @@ class CodeSyncMixin:
                              capture_output=True, timeout=10)
         if chk.returncode != 0:
             return False, f'commit {commit[:12]} not in mirror'
-        p = subprocess.Popen(['git', '--git-dir', mirror, 'archive', '--format=tar', commit],
-                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        err = None
         try:
-            with tarfile.open(fileobj=p.stdout, mode='r|') as tf:
-                _n, err = self._apply_tar_stream(tf)
+            os.makedirs(self.path('code'), exist_ok=True)
+            with tempfile.TemporaryFile(dir=self.path('code')) as f:
+                p = subprocess.run(['git', '--git-dir', mirror, 'archive', '--format=tar', commit], stdout=f, stderr=subprocess.PIPE, timeout=300)
+                if p.returncode != 0:
+                    return True, f"git archive rc={p.returncode}: {p.stderr.decode(errors='replace')[-160:]}"
+                f.seek(0)
+                with tarfile.open(fileobj=f) as tf:
+                    return True, self._apply_tar_stream(tf, c)[1]
         except Exception as e:  # noqa: BLE001
-            err = f'{type(e).__name__}: {e}'[:200]
-        finally:
-            try:
-                p.stdout.close()
-            except OSError:
-                pass
-            rc = p.wait(timeout=120)
-            stderr = p.stderr.read().decode(errors='replace')[-160:]
-            p.stderr.close()
-        if err:
-            return True, err
-        if rc != 0:
-            return True, f'git archive rc={rc}: {stderr}'
-        return True, None
+            return True, f'{type(e).__name__}: {e}'[:200]
 
     def sync_job_code(self, c):
-        """Prefer local bare git mirror (git_commit + git_diff_sha) for fast workspace sync; fall back to code_sha if commit is absent."""
+        """Bring the code of a job into the workspace. Return an error or None.
+
+        With a local Git mirror, that is the commit and then the uncommitted changes. The files packed for the job come last."""
         csig = self._code_sig(c)
         if not csig:
             return None
-        with self.lock:
-            apply_lk = self.__dict__.setdefault('_code_apply_lock', threading.Lock())
-        with apply_lk:
-            if self._code_is_ready(c, csig):
-                return None
-            gc = str(c.get('git_commit') or '').strip()
-            gd = str(c.get('git_diff_sha') or '').strip()
-            cs = str(c.get('code_sha') or '').strip()
-            if gc:
-                found, gerr = self._sync_git_commit(gc)
-                if found and gerr:
-                    return gerr
-                if found:
-                    if gd:
-                        derr = self._sync_code(gd, force=True)
-                        if derr:
-                            return 'git diff ' + derr
-                    os.makedirs(self.path('code'), exist_ok=True)
-                    open(self.path('code', 'HEAD.sig'), 'w').write(csig)
-                    open(self.path('code', csig + '.applied'), 'w').write('git')
-                    return None
-                if not cs:
-                    return gerr or f'commit {gc[:12]} unavailable and no code_sha fallback'
-            err = self.sync_code(cs) if cs else None
-            if err:
-                return err
-            if gd and gd != cs:
-                derr = self._sync_code(gd, force=True)
-                if derr:
-                    return 'git diff ' + derr
-            if gc:
-                os.makedirs(self.path('code'), exist_ok=True)
-                open(self.path('code', 'HEAD.sig'), 'w').write(csig)
-                open(self.path('code', csig + '.applied'), 'w').write('fallback')
-            return None
-
-    def _prep_code(self, c):
-        err = self.sync_job_code(c)
-        with self.lock:
-            if self.waiting.pop(c['attempt'], None) is None:
-                return                                   # killed or drained while waiting
-            if err:      # download/verify failed: return to hub as lost without consuming retries
-                self.acks.add(c['id']) if c.get('id') else None
-                self.emit('exit', attempt=c['attempt'], rc=None, reason='lost: code snapshot ' + err)
-                return
-            self.handle(dict(c, _code_ready=True))
-
-    def sync_code(self, sha):
-        with self.lock:
-            lk = self.__dict__.setdefault('_code_locks', {}).setdefault(sha, threading.Lock())
-        with lk:                                         # deduplicate concurrent downloads of the same snapshot
-            return self._sync_code(sha)
-
-    def _sync_code(self, sha, force=False):
-        """Fetch <sha>.tgz snapshot from hub (cached locally), verify sha256, and atomically extract changed files into self.work."""
-        import io, tarfile
-        cache = self.path('code', sha + '.tgz')
-        done = self.path('code', sha + '.applied')
-        if os.path.exists(done) and not force:
-            return None
-        try:
-            if os.path.exists(cache):
-                data = open(cache, 'rb').read()
+        gc, gd, cs = (str(c.get(k) or '').strip() for k in ('git_commit', 'git_diff_sha', 'code_sha'))
+        with self._code_lock():
+            mirror, head = bool(gc and self._find_git_mirror()), self._workspace_notes('HEAD')
+            if mirror and self._code_is_ready(csig):         # unpacking a whole commit for every job would take too long
+                found, err = True, None
             else:
-                # Retry transient transfer errors (up to 4 attempts with backoff) before reporting failure.
-                data, last = None, None
-                for i, wait in enumerate((0, 5, 15, 45)):
-                    time.sleep(wait)
-                    try:
-                        data = self.client.call('GET', '/v1/code/' + sha, timeout=300, raw=True)
-                        break                                    # full payload received (sha mismatch is not retried)
-                    except Exception as e:  # noqa: BLE001     # retry transient network drops
-                        last = f'{type(e).__name__}: {str(e)[:120]}'
-                if data is None:
-                    return f'{last} after 4 tries'
-            if hashlib.sha256(data).hexdigest() != sha:
-                return 'sha256 mismatch'
-            os.makedirs(os.path.dirname(cache), exist_ok=True)
-            if not os.path.exists(cache):
-                with open(cache + '.tmp', 'wb') as f:
-                    f.write(data)
-                os.replace(cache + '.tmp', cache)
-            with tarfile.open(fileobj=io.BytesIO(data), mode='r:gz') as tf:
-                n, err = self._apply_tar_stream(tf)
-            if err:
+                if os.path.exists(head):
+                    os.unlink(head)
+                found, err = self._sync_git_commit(gc, c) if gc else (False, None)
+            if found and err:
                 return err
-            open(done, 'w').write(str(n))
+            if not found and not cs:
+                return f'cannot be restored: {err}, and the submission packed no files. Add --code PATHS'
+            if mirror and gd and (err := self._sync_code(gd, c)):
+                return 'git diff ' + err
+            if cs and (err := self._sync_code(cs, c, str(c.get('place') or ''), c.get('code') or ())):
+                return err
+            if found:
+                with open(head, 'w') as f:
+                    f.write(csig)
             return None
+
+    def _fetch_code(self, sha):
+        """Return (bytes, error) of a snapshot, from the local cache or the Hub."""
+        cache = self.path('code', sha + '.tgz')
+        if os.path.exists(cache):
+            with open(cache, 'rb') as f:
+                data = f.read()
+        else:
+            # Retry transient transfer errors (up to 4 attempts with backoff) before reporting failure.
+            data, last = None, None
+            for wait in (0, 5, 15, 45):
+                time.sleep(wait)
+                try:
+                    data = self.client.call('GET', '/v1/code/' + sha, timeout=300, raw=True)
+                    break                                    # full payload received (sha mismatch is not retried)
+                except Exception as e:  # noqa: BLE001     # retry transient network drops
+                    last = f'{type(e).__name__}: {str(e)[:120]}'
+            if data is None:
+                return None, f'{last} after 4 tries'
+        if hashlib.sha256(data).hexdigest() != sha:
+            return None, 'sha256 mismatch'
+        if not os.path.exists(cache):
+            os.makedirs(os.path.dirname(cache), exist_ok=True)
+            with open(cache + '.tmp', 'wb') as f:
+                f.write(data)
+            os.replace(cache + '.tmp', cache)
+        return data, None
+
+    def _snapshot_files(self, sha):
+        """({path: (sha256, mode)}, error) of a packed snapshot. It stays in memory, because every start of a job compares it with the disk."""
+        import io, tarfile
+        known = self.__dict__.setdefault('_snapshots', {})
+        if sha not in known:
+            data, err = self._fetch_code(sha)
+            if err:
+                return {}, err
+            with tarfile.open(fileobj=io.BytesIO(data), mode='r:gz') as tf:
+                files = self._tar_files(tf)
+            while len(known) > 15 or known and sum(map(len, known.values())) > 50_000:
+                known.pop(next(iter(known)))
+            known[sha] = files
+        return known[sha], None
+
+    def _sync_code(self, sha, c=None, place='', sent=()):
+        """Fetch a packed snapshot and bring its files to `place`. Return an error or None."""
+        import io, tarfile
+        try:
+            files, err = self._snapshot_files(sha)
+            return err or self._apply(files, lambda: tarfile.open(fileobj=io.BytesIO(self._fetch_code(sha)[0]), mode='r:gz'), c, place, sent)[1]
         except Exception as e:  # noqa: BLE001
             return f'{type(e).__name__}: {e}'[:200]
+
+    def _holds_snapshot(self, root, sha):
+        """True if `root` has every file of the snapshot with the same content."""
+        files, err = self._snapshot_files(sha) if sha else ({}, 'no snapshot')
+        return not err and all(self._content_sha(os.path.join(root, name)) == want for name, (want, _) in files.items())
 
 
 # ==============================================================================
@@ -3047,7 +3493,8 @@ class RunnerMixin:
         cpu_s = str(int(cpu) if float(cpu).is_integer() else cpu)
         job_base = re.sub(r'-r\d+$', '', str(c['name'] or ''))
         cuda_vis = ','.join(gids)
-        env.update(XP_MACHINE=cfg.get('job_machine', self.host), XP_WORK=self.work, XP_JOB=c['name'], XP_JOB_BASE=job_base, XP_CPU=cpu_s, XP_CPU_DECLARED=str(c.get('cpu', 1)), XP_GPU_GIB=str(gib),
+        cwd = c.get('_dir') or self.work
+        env.update(XP_MACHINE=cfg.get('job_machine', self.host), XP_WORK=cwd, PWD=cwd, XP_JOB=c['name'], XP_JOB_BASE=job_base, XP_CPU=cpu_s, XP_CPU_DECLARED=str(c.get('cpu', 1)), XP_GPU_GIB=str(gib),
                    XP_LOCAL_HOST=('127.0.0.2' if self._is_wsl_mirrored_loopback() else '127.0.0.1'),
                    XP_GPU_BURST_GIB=str(cap_gib), XP_GPU_FRACTION=frac_s, SM_GPU_FRACTION=frac_s, WIN_GPU_GIB=str(gib),
                    CUDA_VISIBLE_DEVICES=cuda_vis,
@@ -3117,17 +3564,34 @@ class RunnerMixin:
                 env['XK_STAGE_PATHS'] = json.dumps(resolved_sp, ensure_ascii=False, sort_keys=True)
         rt = self.runtime_dir()
         pp = [rt] + ([env['PYTHONPATH']] if env.get('PYTHONPATH') else [])
-        if self.work and self.work not in pp:
-            pp.append(self.work)              # ensure workspace packages are importable on all hosts
+        pp += [cwd] if cwd not in pp else []         # packages in the job's directory, not those of another project
         env['PYTHONPATH'] = os.pathsep.join(pp)
         return env
     job_env = job_environment
+
+    def _use_submitted_env(self, env, c):
+        """Put the virtual or conda environment that was active at submission first on PATH."""
+        if not c.get('venv') or c.get('xp_py') or self.cfg.get('exec_wrapper'):
+            return
+        for p in c['venv']:                              # absolute, ~/..., or relative to the job's directory
+            p = os.path.normpath(os.path.join(c.get('_dir') or self.work, os.path.expanduser(p)))
+            if os.access(os.path.join(p, 'bin', 'python'), os.X_OK):
+                for k in ('VIRTUAL_ENV', 'CONDA_PREFIX', 'CONDA_DEFAULT_ENV', 'PYTHONHOME'):
+                    env.pop(k, None)
+                env['PATH'] = os.path.join(p, 'bin') + os.pathsep + env.get('PATH', '')
+                if os.path.isdir(os.path.join(p, 'conda-meta')):
+                    env.update(CONDA_PREFIX=p, CONDA_DEFAULT_ENV='base' if os.path.isdir(os.path.join(p, 'condabin')) else os.path.basename(p))
+                else:
+                    env['VIRTUAL_ENV'] = p
+                return
+        self._note(c, f"{self.host} does not have the environment that was active when this job was submitted ({c['venv'][0]}). "
+                      'The job uses the default PATH of this node.')
 
     def _checkpoint_identity(self, job):
         """Check a task-private regular file without reading GBs under the agent lock."""
         import stat
         rel, = job['checkpoint_files']
-        root = os.path.realpath(self.work)
+        root = os.path.realpath(job.get('cwd') or self.work)
         path = os.path.join(root, rel)
         if (not rel or rel.startswith(('~', '/')) or '\\' in rel or '..' in rel.split('/')
                 or os.path.realpath(path) != path or os.path.commonpath((root, path)) != root):
@@ -3205,6 +3669,18 @@ class RunnerMixin:
         return _preflight_vram_fits(disp_gib, decl_gib, slot_free, safety_margin_gib=margin)
 
     def launch(self, c):
+        """Start a job. If that fails, tell the Hub, which would otherwise count the job as running forever."""
+        aid, cwd = c['attempt'], c.get('_dir') or self.work
+        try:
+            self._launch(c)
+        except Exception as e:  # noqa: BLE001 - for example the directory was moved, or its disk is gone
+            if (self.jobs.get(aid) or {}).get('pid'):
+                raise
+            self.jobs.pop(aid, None)
+            why = f'cannot start the job: {type(e).__name__}: {str(e)[:160]}' if os.path.isdir(cwd) else f'workdir missing on host: {cwd}'
+            self.emit('exit', attempt=aid, rc=None, reason='lost: ' + why)
+
+    def _launch(self, c):
         aid, now = c['attempt'], time.time()
         fits, _, vram_why = self._preflight_vram_check(c)
         if not fits:
@@ -3212,7 +3688,8 @@ class RunnerMixin:
                 self.acks.add(c['id'])
             self.emit('exit', attempt=aid, rc=None, reason=f'lost: vram preflight rejected ({vram_why})')
             return
-        env = self.job_environment(c)
+        env, cwd = self.job_environment(c), c.get('_dir') or self.work
+        self._use_submitted_env(env, c)
         script_text = c['script']
         aliases = c.get('path_aliases') or {}
         if aliases and env.get('XK_STAGE_PATHS') and not self.cfg.get('exec_wrapper'):
@@ -3246,7 +3723,7 @@ class RunnerMixin:
         j_gids = _job_gpu_list(c)
         j = dict(attempt=aid, task=c['task'], name=c['name'], t0=now, gpu=c.get('gpu'), gpus=j_gids, gpu_gib=c.get('gpu_gib', 0), cpu=c.get('cpu', 1),
                  line=c.get('line', ''), array=c.get('array', False), proto=c.get('item_proto', 'env'), resumable=c.get('resumable'),
-                 filler=c.get('filler'), checkpoint_files=c.get('checkpoint_files') or [], script=sp, rcpt={},
+                 filler=c.get('filler'), checkpoint_files=c.get('checkpoint_files') or [], script=sp, rcpt={}, cwd=cwd, code=self._code_sig(c), _cmd=c,
                  cpu_granted=c.get('cpu_granted'), cpu_extra=max(0.0, float(c.get('cpu_granted') or 0) - float(c.get('cpu', 1) or 1)))
         resume = c.get('resume_checkpoint')
         if c.get('elastic_yield') or resume:
@@ -3264,6 +3741,12 @@ class RunnerMixin:
             j['yield_file'] = self.path('running', j['yield_id'] + '.yield')
             env.update(XK_YIELD_FILE=j['yield_file'], XK_RESUME_FROM=path if resume else '')
         self.jobs[aid] = j
+        if c.get('_notes'):
+            try:
+                with open(self.path('logs', c['name'] + '.log'), 'a') as log:
+                    log.writelines(f'[x-sched] {note}\n' for note in c['_notes'])
+            except OSError:
+                pass
         if j['array']:
             j['_drain'] = threading.Event()
             threading.Thread(target=self.worker, args=(j, env), daemon=True).start()
@@ -3273,20 +3756,20 @@ class RunnerMixin:
             rcf = self.path('running', aid + '.rc')
             try:
                 with open(self.path('logs', c['name'] + '.log'), 'ab') as log:
-                    p = subprocess.Popen(self.nice_prefix(j) + ['bash', '-c', WRAP, sp, rcf], cwd=self.work, env=env, stdin=subprocess.DEVNULL,
+                    p = subprocess.Popen(self.nice_prefix(j) + ['bash', '-c', WRAP, sp, rcf], cwd=cwd, env=env, stdin=subprocess.DEVNULL,
                                          stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
             except OSError as e:
                 now_e = time.time()
                 prev = getattr(self, '_disk_write_err', None)
                 since = float(prev.get('since') or now_e) if isinstance(prev, dict) else now_e
                 self._disk_write_err = dict(since=round(since, 1), ts=round(now_e, 1), label='job_log', errno=getattr(e, 'errno', None), err=str(e)[:180])
-                p = subprocess.Popen(self.nice_prefix(j) + ['bash', '-c', WRAP, sp, rcf], cwd=self.work, env=env, stdin=subprocess.DEVNULL,
+                p = subprocess.Popen(self.nice_prefix(j) + ['bash', '-c', WRAP, sp, rcf], cwd=cwd, env=env, stdin=subprocess.DEVNULL,
                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
             self.procs[aid], j['pid'], j['rcf'] = p, p.pid, rcf
             self._record_job_start_ticks(j, p.pid)
             self.watch_exit(p)
         self.save_job(j)
-        self.emit('started', attempt=aid, pid=j.get('pid'), ts=now)
+        self.emit('started', attempt=aid, pid=j.get('pid'), ts=now, cwd=cwd, **({'notes': c['_notes']} if c.get('_notes') else {}))
 
     def watch_exit(self, p):
         """Wake monitor immediately when a job exits (reaping still happens in monitor).
@@ -3324,7 +3807,7 @@ class RunnerMixin:
             if j['proto'] == 'stdin':
                 r_fd, w_fd = os.pipe()
                 env = dict(env, XK_ACK_FD=str(w_fd), XK_ITEM_PROTO='stdin')
-                p = subprocess.Popen(self.nice_prefix(j) + ['bash', '-c', WRAP_ARRAY, j['script']], cwd=self.work, env=env, stdin=subprocess.PIPE,
+                p = subprocess.Popen(self.nice_prefix(j) + ['bash', '-c', WRAP_ARRAY, j['script']], cwd=j['cwd'], env=env, stdin=subprocess.PIPE,
                                      stdout=log, stderr=subprocess.STDOUT, start_new_session=True, pass_fds=(w_fd,), text=True)
                 os.close(w_fd)
                 acks = os.fdopen(r_fd)
@@ -3358,9 +3841,10 @@ class RunnerMixin:
                     i = self.lease(j)
                     if i is None:
                         break
-                    t0 = j['item_t0'] = time.time()
-                    p = subprocess.Popen(self.nice_prefix(j) + ['bash', '-c', WRAP_ARRAY, j['script']], cwd=self.work, env=dict(env, XK_ITEM=str(i)),
-                                         stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+                    p = self._start_item(j, dict(env, XK_ITEM=str(i)), log)
+                    if p is None:                            # stopped in the meantime: the Hub gives the item to another worker
+                        break
+                    t0 = j['item_t0']
                     self.procs[j['attempt']], j['pid'] = p, p.pid
                     self._record_job_start_ticks(j, p.pid)
                     rc_i = p.wait()
@@ -3372,6 +3856,19 @@ class RunnerMixin:
             with self.lock:
                 j['ended'] = True
                 self.finish(j, rc, 'drained' if j.get('draining') else '')
+
+    def _start_item(self, j, env, log):
+        """Start the script of an array for one item, with the code of the array: another job may have replaced it since the last item."""
+        def start(cwd, err):
+            if err:
+                log.write(f'[x-sched] {err}\n'.encode())
+                log.flush()
+            j['item_t0'] = time.time()
+            return subprocess.Popen(self.nice_prefix(j) + ['bash', '-c', 'exit 1' if err else WRAP_ARRAY, j['script']], cwd=cwd or j['cwd'], env=env,
+                                    stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+        if j['cwd'] != self._project_dir(j['_cmd']):         # it runs in place, where nothing is ever unpacked
+            return start(j['cwd'], None)
+        return self._with_code(dict(j['_cmd'], in_workspace=True, rerun=True), start, lambda: not (j.get('term_at') or j.get('draining')))
 
     RUN_LOG_RE = re.compile(r'Review (\S+)/run\.json and stdout-stderr\.log')
 
@@ -3570,7 +4067,7 @@ class RunnerMixin:
         except Exception:  # noqa: BLE001
             pass
         work = getattr(self, 'work', '') or ''
-        if work and os.path.isdir(work):
+        if work and os.path.isdir(work) and j.get('cwd', work) == work:      # keep other project directories clean
             targets.append(os.path.join(work, '.xk_failed_logs', safe_aid + '.txt'))
         for tp in targets:
             try:
@@ -3848,7 +4345,7 @@ class RunnerMixin:
                 self.emit('exit', attempt=aid, rc=-1, reason='stage failed: ' + ','.join(c['wait_stage']))
             elif all(s == 'ok' for s in states):
                 del self.waiting[aid]
-                self.launch(c)
+                self.handle({k: v for k, v in c.items() if k != '_dir'})      # another job may have replaced the code meanwhile
 
 
 # ==============================================================================
@@ -3870,7 +4367,7 @@ class Agent(TelemetryMixin, ProtectMixin, CodeSyncMixin, RunnerMixin):
     def __init__(self, cfg_path: str):
         self.cfg_path = os.path.abspath(cfg_path)
         cfg = self.cfg = json.load(open(cfg_path))
-        self.host, self.root, self.work = cfg['host'], _settle_root(cfg['root']), os.path.expanduser(cfg['work'])
+        self.host, self.root, self.work = cfg['host'], _settle_root(cfg['root']), os.path.normpath(os.path.expanduser(cfg['work']))
         # Append configured extra_path entries to PATH so non-login shells find user-installed tools (e.g., ~/.local/bin/bwrap).
         for d in cfg.get('extra_path') or []:
             d = os.path.expanduser(str(d))
@@ -3971,7 +4468,8 @@ class Agent(TelemetryMixin, ProtectMixin, CodeSyncMixin, RunnerMixin):
         cards = self.cards()
         cpu_c = self.cpu_cap(cards=cards)
         is_remote = bool(c.get('exec_wrapper'))
-        hb_caps = list(self.caps)
+        # This agent does not unpack code over files of the user (`keeps_files`), and runs a job in the directory the job names (`workdir`).
+        hb_caps = [*self.caps, 'keeps_files', *([] if is_remote else ['workdir'])]
         if not is_remote and self._is_wsl_mirrored_loopback() and 'wsl_mirrored_loopback' not in hb_caps:
             hb_caps.append('wsl_mirrored_loopback')
         return dict(seq=self.seq, elastic_yield=not is_remote,
@@ -4122,15 +4620,13 @@ class Agent(TelemetryMixin, ProtectMixin, CodeSyncMixin, RunnerMixin):
                 if missing_g:      # refuse to launch on unbooked GPU in reserve mode
                     self.emit('exit', attempt=c['attempt'], rc=None, reason=f"lost: gpu {','.join(missing_g)} not booked on this host")
                     return
-            csig = self._code_sig(c)
-            if csig and not c.get('_code_ready') and not self._code_is_ready(c, csig):
-                # Fetch/extract code snapshots in a background thread so slow links do not stall heartbeats.
-                key = 'code:' + csig
-                self.stages.setdefault(key, 'pending')
-                self.waiting[c['attempt']] = dict(c, wait_stage=[key])
+            if '_dir' not in c and (c.get('workdir') or c.get('code_dir') or self._code_sig(c)):
+                # Look at the job's directory and fetch code in a background thread so slow links and mounts do not stall heartbeats.
+                self.stages['code:prep'] = 'pending'
+                self.waiting[c['attempt']] = dict(c, wait_stage=['code:prep'])
                 threading.Thread(target=self._prep_code, args=(c,), daemon=True).start()
                 return
-            miss = [f for f in c.get('needs_files') or [] if not os.path.exists(os.path.join(self.work, f))]
+            miss = [f for f in c.get('needs_files') or [] if not os.path.exists(os.path.join(c.get('_dir') or self.work, f))]
             if miss:      # required files absent on host: return to hub as lost for re-dispatch without consuming retries
                 self.acks.add(c['id']) if c.get('id') else None
                 self.emit('exit', attempt=c['attempt'], rc=None, reason='lost: needs_files missing on host: ' + ','.join(miss[:3]))

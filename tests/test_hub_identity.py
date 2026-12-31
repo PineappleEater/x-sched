@@ -28,14 +28,16 @@ BODY = b'{"ok": true}'
 
 
 @contextlib.contextmanager
-def serve(respond):
-    """Serve `respond(request_signature) -> (status, body, reply_signature)` on a free port."""
+def serve(respond, asked=None):
+    """Serve `respond(request_signature) -> (status, body, reply_signature)` on a free port. `asked` collects the requests."""
     class Handler(http.server.BaseHTTPRequestHandler):
         def log_message(self, *a):
             pass
 
         def do_GET(self):
             self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            if asked is not None:
+                asked.append(self.command)
             status, body, sig = respond(self.headers.get("X-XK-Sig", ""))
             self.send_response(status)
             self.send_header("Content-Length", str(len(body)))
@@ -83,6 +85,26 @@ class ReplySignatureTests(unittest.TestCase):
                     A.Client(url, "admin", KEY).call("GET", "/v1/snapshot", raw=raw)
         with serve(lambda sig: (200, BODY, A.sign_reply(b"", sig, 200, BODY))) as url, self.assertRaises(A.UnverifiedHub):
             A.Client(url, "admin", b"").call("GET", "/v1/snapshot")            # an empty key proves nothing
+
+    def test_a_hub_has_to_prove_itself_before_it_is_asked_to_do_anything(self):
+        """A Hub up to 3.4.1 would start the job and only then send a reply without a signature."""
+        asked, signed = [], lambda sig: (200, BODY, A.sign_reply(KEY, sig, 200, BODY))
+        with mock.patch.object(A.Client, "proven", set()):
+            with serve(lambda sig: (200, BODY, ""), asked) as url, self.assertRaises(A.UnverifiedHub):
+                A.Client(url, "admin", KEY).call("POST", "/v1/submit", {"tasks": []})
+            self.assertEqual(asked, ["GET"])
+            asked.clear()
+            with serve(signed, asked) as url:
+                for _ in range(2):
+                    A.Client(url, "admin", KEY).call("POST", "/v1/submit", {"tasks": []})
+            self.assertEqual(asked, ["GET", "POST", "POST"], "once is enough")
+            asked.clear()
+            with serve(lambda sig: signed(sig) if len(asked) < 3 else (200, BODY, ""), asked) as url:
+                client = A.Client(url, "admin", KEY)
+                client.call("POST", "/v1/submit", {"tasks": []})
+                for _ in range(2):                                             # something else has taken the port
+                    self.assertRaises(A.UnverifiedHub, client.call, "POST", "/v1/submit", {"tasks": []})
+            self.assertEqual(asked, ["GET", "POST", "POST", "GET"])
 
     def test_agent_obeys_no_command_and_installs_no_code_from_an_impostor(self):
         order = json.dumps({"cmds": [{"id": 7, "cmd": "run", "attempt": "a1"}], "agent_sha": "f" * 64,

@@ -14,7 +14,7 @@ import sys
 import tempfile
 import time
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
@@ -34,7 +34,9 @@ def free_port() -> int:
         return s.getsockname()[1]
 
 
-class RemoteNodeTests(unittest.TestCase):
+class ClusterCase(unittest.TestCase):
+    """A real Hub, dashboard and agent in a throwaway home directory, and `ssh gpu01` with a home of its own."""
+
     def setUp(self):
         saved = dict(os.environ)
         self.addCleanup(lambda: (os.environ.clear(), os.environ.update(saved), cluster.reset_profile_cache()))
@@ -53,8 +55,8 @@ class RemoteNodeTests(unittest.TestCase):
         os.environ.update(HOME=str(self.home), PATH=f"{self.root / 'bin'}{os.pathsep}{os.environ['PATH']}")
         self.state = self.home / ".xkernel"
 
-    def start(self) -> Path:
-        doc = cluster.scaffold_cluster_doc(host="box", work=str(self.root / "work"), port=free_port(), panel_port=free_port(),
+    def start(self, panel: bool = True) -> Path:
+        doc = cluster.scaffold_cluster_doc(host="box", work=str(self.root / "work"), port=free_port(), panel_port=free_port() if panel else 0,
                                            state_dir=str(self.state))
         doc["nodes"]["box"].update(gpu_source="mock:", mem_floor_gib=0.1, disk_floor_gib=0.1)
         path = self.state / "cluster.json"
@@ -88,6 +90,8 @@ class RemoteNodeTests(unittest.TestCase):
             time.sleep(0.1)
         self.fail(f"{name} did not finish: {doc}")
 
+
+class RemoteNodeTests(ClusterCase):
     def test_a_node_joins_a_running_cluster_and_follows_it(self):
         path = self.start()
         added = cluster.add_node_to_cluster("gpu01")["deploy"]
@@ -112,6 +116,51 @@ class RemoteNodeTests(unittest.TestCase):
             self.assertEqual(cli.main(["logs", "hello"]), 0)
         self.assertIn(f"from {self.remote}", shown[0].stdout)
         self.assertEqual(mcp_server._tool_job_logs({"name": "hello"})["lines"], shown[0].stdout.splitlines())
+
+        # The Hub checks declared files over SSH, also on macOS. The next job reads them on the same node.
+        pipe = self.home / "pipe"
+        pipe.mkdir()
+        (pipe / "make.sh").write_text("#!/bin/bash\n# outputs=out.txt\necho made > out.txt\n")
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(pipe)
+        os.environ["PWD"] = str(pipe)
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            cli.main(["run", "--cpu-only", "-n", "wait", "--", "sleep", "2"])
+            cli.main(["run", "--cpu-only", "--node", "gpu01", "-n", "make", "--after", "wait", "make.sh"])
+            cli.main(["run", "--cpu-only", "--node", "gpu01", "-n", "read", "--after", "make", "--", "cat out.txt"])
+        while xctl.get("/v1/task/wait")["task"]["state"] not in ("running", "done"):
+            time.sleep(0.05)
+        os.rename(pipe, self.home / "pipe2")                              # both nodes share this disk: hide it from gpu01
+        self.assertEqual(self.finish("read")["attempts"][-1]["cwd"], str(self.remote / "workspace" / "pipe"))
+        self.assertEqual((self.remote / ".xkernel" / "agent-gpu01" / "logs" / "read.log").read_text().splitlines()[-1], "made")
+
+        # Only gpu01 has the project, and its copy is older. It is found under the same name in the home directory.
+        (self.remote / "proj").mkdir()
+        for home, text in ((self.home, "new"), (self.remote, "old")):
+            (home / "proj").mkdir(exist_ok=True)
+            (home / "proj" / "show.py").write_text(f"print('{text}')\n")
+        os.chdir(self.home / "proj")
+        self.addCleanup(os.chdir, "/")
+        os.environ["PWD"] = str(self.home / "proj")
+        with redirect_stdout(io.StringIO()):
+            cli.main(["run", "--cpu-only", "-n", "hold", "--", "sleep", "3"])
+            cli.main(["run", "--cpu-only", "-n", "moved", "--after", "hold", "--", sys.executable, "show.py"])
+        for _ in range(100):                                              # a directory must not disappear while a job starts there
+            if xctl.get("/v1/task/hold")["task"]["state"] == "running":
+                break
+            time.sleep(0.1)
+        (self.home / "proj").rename(self.home / "elsewhere")              # both nodes share this disk: hide it from gpu01
+        doc = self.finish("moved")
+        hosts = [a["host"] for a in doc["attempts"]]
+        self.assertIn(hosts, (["gpu01"], ["box", "gpu01"]), "a node without the directory is asked once")
+        last = doc["attempts"][-1]
+        self.assertEqual((last["cwd"], last["notes"]), (str(self.remote / "proj"), [
+            f"show.py in {self.remote / 'proj'} differs from your copy at submission. The job uses the version on gpu01."]))
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.assertEqual(cli.main(["why", "moved"]), 0)
+        self.assertIn("note: show.py in", out.getvalue())
+        self.assertIn(f"in {self.remote / 'proj'}\n", out.getvalue())
 
         # The Hub moves to another port: the tunnel, both agents and the dashboard have to follow.
         port = free_port()

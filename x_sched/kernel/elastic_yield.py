@@ -10,6 +10,8 @@ from __future__ import annotations
 import math
 import re
 
+from .workdir import placed
+
 
 def opted_in(script, header):
     if 'elastic_yield' in header:
@@ -23,6 +25,11 @@ def opted_in(script, header):
         if match := re.fullmatch(r'#\s*elastic_yield\s*=\s*(.*)', line):
             value = match[1]
     return value == '1'
+
+
+def _checkpoints(t):
+    """The checkpoints of a task, relative to the workspace of a node."""
+    return placed(t.hdr, t.hdr.get('checkpoint_files') or ())
 
 
 def eligible(t):
@@ -66,7 +73,7 @@ def select(host, hb, machine, access, attempts, tasks):
         occupied.update(slots)
         t = tasks.get(a.task)
         if t:
-            for path in t.hdr.get('checkpoint_files') or ():
+            for path in _checkpoints(t):
                 writers[path] = writers.get(path, 0) + 1
         if (t and t.state == 'running' and not a.array and slots == [f'{host}/{a.gpu}'] and a.gpu in hot
                 and eligible(t) and isinstance(row.get('yield_id'), str) and row['yield_id']
@@ -74,7 +81,7 @@ def select(host, hb, machine, access, attempts, tasks):
             candidates.append(a)
     if len(occupied.intersection(f'{host}/{i}' for i in usable)) <= base:
         return None
-    unique = (a for a in candidates if writers[tasks[a.task].hdr['checkpoint_files'][0]] == 1)
+    unique = (a for a in candidates if writers[_checkpoints(tasks[a.task])[0]] == 1)
     return max(unique, key=lambda a: (a.started_ts, a.dispatched_ts, a.id), default=None)
 
 

@@ -58,6 +58,9 @@ class SelectionTest(unittest.TestCase):
     def test_ambiguous_checkpoint_writers_are_skipped(self):
         self.tasks['legacy'].hdr['checkpoint_files'] = ['new.pt']
         self.assertEqual(self.pick().id, 'old')
+        self.tasks['legacy'].hdr['place'] = 'other/project'  # a file of that name in another directory
+        self.assertEqual(self.pick().id, 'new')
+        del self.tasks['legacy'].hdr['place']
         self.tasks['old'].items = 5
         self.assertIsNone(self.pick())
         self.assertFalse(elastic_yield.opted_in("cat <<EOF\n# elastic_yield=1\nEOF", {}))

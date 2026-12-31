@@ -31,6 +31,7 @@ class RunSweep(unittest.TestCase):
             mock = patch.object(xctl, key)
             setattr(self, key, mock.start())
             self.addCleanup(mock.stop)
+        self.get.return_value = {}                                        # no parent job declares outputs
         self.post.side_effect = lambda _, data, actor=None: {"accepted": [t["name"] for t in data["tasks"]]}
         Path("configs").mkdir()
         self.paths = [f"configs/{i:02}.yaml" for i in range(24)]
@@ -76,6 +77,10 @@ class RunSweep(unittest.TestCase):
             self.assertEqual(task["script"].splitlines()[-1], f"python train.py --config {path}")
             header = dict(task["header"])
             self.assertIn("Codex", header.pop("issuer_label"))
+            self.assertTrue(os.path.samefile(header.pop("workdir")[0], "."))
+            header.pop("venv", None)
+            self.assertTrue(header.pop("dir_id"))
+            self.assertEqual((list(header.pop("dir_files")), header.pop("dir_needs")), ([path], [path]), "a node without the config is skipped")
             self.assertEqual(header, dict(line="demo", priority=3, cpu=6, gpu_gib=8,
                              gpus=2, host_mem_gib=4, exclusive_gpu="1", after=["a", "b"], pools=["p", "q"],
                              issuer_session=SESSION, submitted_via="direct"))

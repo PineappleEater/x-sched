@@ -9,22 +9,52 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
-- **Agents, CLI, MCP server and dashboard accept only replies signed by their own Hub.** Requests were already signed, replies were not. On a shared server another account could listen on the Hub's port while the Hub or its SSH tunnel was down and have agents run commands or install code as you.
+- **Agents, CLI, MCP server and dashboard accept only replies signed by their own Hub.** Requests were already signed, replies were not. On a shared server another account could listen on the Hub's port while the Hub or its SSH tunnel was down and have agents run commands or install code as you. Commands of this version do not work with an older Hub: run `x-sched up` after the upgrade.
 - **The dashboard needs a sign-in link.** `x-sched up` prints it. Before, every account on the machine that runs the Hub could open the dashboard, see job commands and change policy. `hub.panel_login: false` turns this off. `x-sched demo` still opens without it.
 - The state directory, `~/.xkernel` by default, is readable only by its owner. It holds job commands, logs and the job database. `up` warns when a custom `state_dir` also holds other files and therefore stays open.
 
+### Added
+
+- `x-sched run -C DIR`, `workdir` in the MCP tool `run_job`, and the headers `# workdir=` and `# venv=` choose where a job runs. The submission shows it as `Runs in:`.
+- `x-sched run --code PATHS`, and `code` in `run_job`, send code with the job, for nodes without a copy of the project: these paths and the files that the command uses. `--code .` sends the whole project except for what Git ignores.
+- `code_sync: true` in a node's settings gives its workspace to x-sched, as in earlier versions.
+- `code_exclude` in `cluster.json`: more paths that are never sent with a job.
+
 ### Changed
 
+- **Each project has its own directory in the workspace of a node.** The code of `~/proj/a` goes to `~/workspace/proj/a`, and so do the files that the job writes. All projects shared the workspace, where they overwrote each other's code and results. Nothing moves for the project in whose directory you first ran `x-sched up`.
+- `x-sched run` needs a node that has the directory you submit from. If there is none, the job fails and says so. Before, it ran in the first project of whichever node was free. Copy the project to a node, or add `--code .`
+- `run_job` in an MCP session that was started in the home directory needs `workdir`.
+- `x-sched ctl submit` no longer replaces code or settings in a workspace that it did not write. The job fails instead and names the file. With `--code .`, files that x-sched wrote and that the project no longer has are removed, so that an old module cannot be imported by accident. On the machine that submits the job, and on nodes with the same files at the same path, it runs in place.
+- After an upgrade, jobs that bring code wait until the agent of a node has updated itself, because older agents could overwrite your files. This takes a few seconds, or until the array jobs on that node are done.
+- `# needs_files=` and `# code=` no longer replace the code that x-sched finds on its own. They add to it.
+- A job whose `# needs_files=` are on none of its nodes fails and names the nodes. It could stay pending without a word about what is missing.
+- `# outputs=` that x-sched cannot check, such as absolute paths or `..`, are rejected at submission. The job ran and then ended as `outputs_missing`.
+- `x-sched run -- bash job.sh` and `./job.sh ARGS` follow the `# key=value` headers of the script. Only `./job.sh` without arguments did.
+- A path in `--code` or `# code=` that does not exist is an error. It was ignored.
+- `$XP_WORK` is the directory that the job runs in.
+- A new cluster uses `~/workspace` as the workspace on this machine too. It used the directory in which `x-sched up` ran first. Existing clusters keep theirs.
+- `x-sched node add` uses `~/workspace` as the workspace. It used the whole home directory if there was no `~/workspace`.
 - `x-sched up` restarts the parts whose version, configuration or key changed: Hub, dashboard, agents and tunnels. Before, a change in `cluster.json` had no effect until `down` and `up`. Running jobs continue. Array items in progress on a restarted agent start again.
 - Local agents run from `~/.xkernel/agent.py`. Self-update no longer rewrites the installed package.
 - The dashboard's Scheduler Core page is hidden unless `core_page` is set in the dashboard config. The endpoints it needs are not part of x-sched.
 
 ### Fixed
 
+- **`x-sched run` runs the project you submit from.** Every job ran in the directory where the cluster was first started. From another project, `python train.py` ran the wrong `train.py` or failed. The active virtual or conda environment is used as well. If a node has another version of the files, `x-sched why` and the job's log say which ones.
+- **`x-sched ctl submit` no longer leaves out code without a word.** It dropped files if their path contained `token`, `test`, `private`, `keys` or `mimic`, such as `tokenizer.py`, and everything in `tools/`. `--code .` sent nothing. It now also finds `python -m`, settings files on the command line, small text files that the code opens by name, Hydra's `config_path`, and scripts that a shell script starts. Old copies of the results of a job and files that Git ignores stay behind. The submission lists what it sent and what it left out. It cannot see everything that a program opens. Use `--code .` to send the whole project.
+- **Queued jobs no longer undo your edits.** A job from `x-sched ctl submit` unpacked its snapshot when it started, over files that you had changed since or that belonged to another project. A retry of an older snapshot could also run newer code, and an array could change its code between two items.
+- **`# outputs=` works in a new cluster.** Successful jobs ended as `outputs_missing` because the Hub did not know the workspaces of the nodes. On a remote Mac they stayed in `verifying_outputs`. `x-sched why` now says why a check failed.
+- `# gpu_gib=0` in a script works with `x-sched run` and `run_job`. The job asked for 4 GiB on a GPU.
+- A header with an invalid number, such as `# gpu_gib=8G`, is reported in one line that names the script.
+- Submitting many jobs at once reads each source file once. A sweep of 50 jobs in a project with 100 modules took half a minute.
+- A job is given back if its directory disappears before it starts. It stayed "running" forever.
+- `x-sched why`, `logs` and `run --wait` say why a job did not start. A missing command (exit code 126 or 127) is not retried on the same node.
 - **`x-sched node add` works while the cluster is running.** The Hub did not learn about the new node, which stayed "waiting for heartbeat" until `down` and `up`.
 - **Jobs run on remote nodes that have a `~/workspace`.** The agent took the `~` in its state path literally, so every job there failed with "No such file or directory". On other nodes it kept its state in a directory named `~`, which the new agent moves to `~/.xkernel`.
 - `x-sched up` reports why it failed. It printed "x-sched is up" even when the Hub could not start.
 - `x-sched up` explains when another program uses the Hub's or the dashboard's port.
+- `x-sched down` waits until everything has stopped. An `up` right after it could find the ports still in use.
 - `x-sched up`, `down` and `node rm` recognize their processes by command line. After a reboot they could take another process with the same PID for an agent, or stop it.
 - The dashboard counted nodes without a GPU as offline.
 

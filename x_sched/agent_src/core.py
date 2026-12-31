@@ -34,7 +34,7 @@ class Agent(TelemetryMixin, ProtectMixin, CodeSyncMixin, RunnerMixin):
     def __init__(self, cfg_path: str):
         self.cfg_path = os.path.abspath(cfg_path)
         cfg = self.cfg = json.load(open(cfg_path))
-        self.host, self.root, self.work = cfg['host'], _settle_root(cfg['root']), os.path.expanduser(cfg['work'])
+        self.host, self.root, self.work = cfg['host'], _settle_root(cfg['root']), os.path.normpath(os.path.expanduser(cfg['work']))
         # Append configured extra_path entries to PATH so non-login shells find user-installed tools (e.g., ~/.local/bin/bwrap).
         for d in cfg.get('extra_path') or []:
             d = os.path.expanduser(str(d))
@@ -135,7 +135,8 @@ class Agent(TelemetryMixin, ProtectMixin, CodeSyncMixin, RunnerMixin):
         cards = self.cards()
         cpu_c = self.cpu_cap(cards=cards)
         is_remote = bool(c.get('exec_wrapper'))
-        hb_caps = list(self.caps)
+        # This agent does not unpack code over files of the user (`keeps_files`), and runs a job in the directory the job names (`workdir`).
+        hb_caps = [*self.caps, 'keeps_files', *([] if is_remote else ['workdir'])]
         if not is_remote and self._is_wsl_mirrored_loopback() and 'wsl_mirrored_loopback' not in hb_caps:
             hb_caps.append('wsl_mirrored_loopback')
         return dict(seq=self.seq, elastic_yield=not is_remote,
@@ -286,15 +287,13 @@ class Agent(TelemetryMixin, ProtectMixin, CodeSyncMixin, RunnerMixin):
                 if missing_g:      # refuse to launch on unbooked GPU in reserve mode
                     self.emit('exit', attempt=c['attempt'], rc=None, reason=f"lost: gpu {','.join(missing_g)} not booked on this host")
                     return
-            csig = self._code_sig(c)
-            if csig and not c.get('_code_ready') and not self._code_is_ready(c, csig):
-                # Fetch/extract code snapshots in a background thread so slow links do not stall heartbeats.
-                key = 'code:' + csig
-                self.stages.setdefault(key, 'pending')
-                self.waiting[c['attempt']] = dict(c, wait_stage=[key])
+            if '_dir' not in c and (c.get('workdir') or c.get('code_dir') or self._code_sig(c)):
+                # Look at the job's directory and fetch code in a background thread so slow links and mounts do not stall heartbeats.
+                self.stages['code:prep'] = 'pending'
+                self.waiting[c['attempt']] = dict(c, wait_stage=['code:prep'])
                 threading.Thread(target=self._prep_code, args=(c,), daemon=True).start()
                 return
-            miss = [f for f in c.get('needs_files') or [] if not os.path.exists(os.path.join(self.work, f))]
+            miss = [f for f in c.get('needs_files') or [] if not os.path.exists(os.path.join(c.get('_dir') or self.work, f))]
             if miss:      # required files absent on host: return to hub as lost for re-dispatch without consuming retries
                 self.acks.add(c['id']) if c.get('id') else None
                 self.emit('exit', attempt=c['attempt'], rc=None, reason='lost: needs_files missing on host: ' + ','.join(miss[:3]))

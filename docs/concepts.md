@@ -73,7 +73,7 @@ An **artifact** (`Artifact` in `x_sched/kernel/schema.py`) is any versioned inpu
 
 - `dataset` / `weights` / `thin` / `checkpoint`: registered via `xctl stage register <id> <path> --pool <pool>` and referenced in jobs with `# needs=<id>`.
 - `code:<sha256>`: immutable tarball of source paths declared via `# code=`, uploaded to the Hub and fetched by agents on launch.
-- `work:<task>` and `work-static:<line>:<rel_path>`: job outputs declared via `# outputs=` and static workspace inputs, relayed between pools automatically.
+- `work:<task>` and `work-static:<line>:<rel_path>`: job outputs declared via `# outputs=` and static workspace inputs. A job that follows another one runs where the outputs are. With `solver.allow_stage: true` in `cluster.json` the Hub copies them to other nodes instead.
 - `env:<tag>`: reproducible Python environment defined under `envs/<tag>/` (`lock.txt`, `python_version`, `probe.py`, `hosts.json`).
 - **Privacy tiers**: `normal` (may be staged across reachable pools, including `pool:drive`) vs `restricted` (limited to explicit `whitelist` pools; never copied to `pool:drive`).
 
@@ -131,3 +131,40 @@ v3 separates immutable user-declared spec metadata (`Task.hdr`) from mutable sch
 - **`Task.hdr`**: User headers (`kind`, `card`, `outputs`, `code`, `code_sha`, `pin_reason`, `perf_receipt`, `env`, `home`, `packed`, `halving`, etc.).
 - **`Task.status`**: Runtime tracking (`sync`, `drive_archive`, `gpu_oom_n`, `gpu_oom`, `co_loc_oom`, `co_loc_avoid_slots`, `excluded`, `pin_softened`, `halving_elim`, `rc0_attempts`, `api_dispatches`, `last_transition_*`, `transitions`).
 - SQLite persists clean spec-only `hdr` alongside `status` and transparently migrates legacy rows on load.
+
+## 10. Where a Job Runs
+
+**`x-sched run`** runs a command in the directory you submit it from, with the virtual or conda environment that is active there. `-C DIR` names another directory, and the paths in the command start there. Files are not copied: the job goes to a node that has the directory. A node looks for
+
+1. the same absolute path,
+2. the same place in its home directory, if you submit from inside yours. `~/proj` on your laptop is `~/proj` on the server.
+3. the same place in its workspace, if you submit from inside yours.
+
+The directory must also contain the scripts that the command names. Nodes without them are skipped, and no cloud machine is started for such a job. A copy that x-sched made for an earlier job does not count, because nobody keeps it up to date. If no node is left, the job fails and `x-sched why` names what is missing.
+
+A node may have another version of the project. The job uses that version, and x-sched tells you which of the scripts, modules and settings files that the command uses differ from your copy. It compares up to 64 files. It also tells you if the node does not have the environment. The job then uses the default `PATH` of that node. These notes are in the job's log and in `x-sched why`.
+
+**`x-sched run --code .`** sends the project with the job, except for what Git ignores. `--code src,configs` sends these paths and the files that the command uses. The machine that you submit from does not need a copy and runs the job in place. So does a node with the same files at the same path, for example on a shared filesystem.
+
+Every other node keeps a copy in its workspace, which is `~/workspace` unless you set `work` for the node. Each project has its own directory there: the code of `~/proj/a` goes to `~/workspace/proj/a`, and that of `/data/a` to `~/workspace/data/a`. A project goes to a directory like `~/workspace/my_proj-3f9a1c` instead if its path has spaces or other special characters, or if another project has that directory already. Once a project has a directory, it keeps it. The job runs there, so the files that it writes are there too.
+
+**`x-sched ctl submit`** and `plan` always send the files that the command uses: the scripts and settings files that it names, the local modules that they import, the other modules next to a script, and small text files that the code names where it reads them, as in `open("configs/a.yaml")` or the `config_path` of Hydra. x-sched cannot see everything that a program opens, such as `_base_` configs or whatever `make` starts. The submission lists what it sent. A node has the other files of the project only if an earlier job brought them, and maybe in an old version. `--code` adds more files, and `--code .` everything.
+
+**What stays behind.** The submission lists it.
+
+- Secrets: `.env` files, private keys, and the credential files of common tools, also behind a link and as backups such as `.env~`. Files whose name looks like a secret, such as `hf_token` or `passwords.txt`, stay behind unless you name the file itself in `--code`.
+- Data files such as `.npy` or `.pt`, unless you name the file itself in `--code` or `# needs_files=`.
+- Files over 20 MiB. Put them into the project's directory on the node yourself. With `# needs_files=` a job runs only where its files are. If no node has them, it fails and says so. A job for one node (`--node`) waits until they are there.
+- Files that the code reads, if it also writes them, if Git ignores them, or if they are in a directory such as `outputs/` or `logs/`. They are probably results or settings for this machine only. Name the file in the command or in `--code` to send it. With `--code .` only what Git ignores stays behind.
+- Modules next to a script if Git ignores them and no import names them.
+- Links to directories, and links to hidden files or to files of other users outside of the project.
+- Paths in `code_exclude` in `cluster.json`, a list of regular expressions. These are not listed.
+- Local copies of what the job, or a job it comes `--after`, declares as `# outputs=`. Source code among them, and files that the code reads, are listed. Source code is sent if the command uses modules from the same directory, such as `models/net.py` with `# outputs=models`.
+
+**What x-sched replaces.** Only files that it wrote itself. If it would overwrite other code or settings, the job fails, nothing is changed and the reason names the file. Files that the new version no longer has are removed, if they are below the paths that you send and nobody has changed them. With `--code .` that is the whole project. What jobs write stays, and so do `# needs_files=` that you did not have when you submitted the job. Tables, logs, images and files like `metrics.json` that changed after x-sched began to use the workspace count as results: they stay as they are, and the job's log says so. The same goes for any file that changes after a job has started, when the job is retried or an array starts its next item. A workspace that belongs to x-sched alone can skip these checks with `code_sync: true` in the node's settings.
+
+**One version at a time.** A node has one copy of a project. Every job gets its own version of the code right before it starts, and so does every item of an array. A job may still be loading modules in its first 60 seconds, so jobs of the same project with another version wait that long. Later, the log of a running job says which of its files another job replaced. Agents that share a workspace over a network filesystem do not wait for each other. Give each node its own `work` directory if they run different versions at the same time.
+
+**Scripts that declare files** (`# code=`, `# needs_files=`, `# outputs=`, `# checkpoint_files=`) always bring their code, also with `x-sched run ./job.sh` or `x-sched run -- bash job.sh`. So does a job `--after` one with `# outputs=`, because it probably reads them. The paths start in the directory of the job. The Hub looks for them in the directory of the project in the workspace. On a machine where the job runs in place, x-sched makes that directory a link to the project. If the directory already has other files, x-sched leaves them alone and the job runs there. Its log and `x-sched why` say so.
+
+`$XP_WORK` is the directory that the job runs in.

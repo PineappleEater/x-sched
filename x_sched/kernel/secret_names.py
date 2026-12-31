@@ -1,0 +1,46 @@
+"""Which files hold passwords, keys or access tokens, judged by their names. x-sched leaves them behind when it sends code or inputs.
+
+A match of `SECRET` is certain. `looks_secret` is a guess, so a user who names such a file can send it."""
+from __future__ import annotations
+
+import os
+import re
+
+SECRET = re.compile(r'(^|/)(\.(ssh|gnupg|aws|azure|oci|kube|docker|secrets|envs|xkernel)|\.config/(gh|gcloud|rclone)|\.cache/huggingface)(/|$)|'
+                    r'(^|/)(\.env(rc|(?![a-z])(?![^/]*(example|sample|template|dist)$)[^/]*)|[._]netrc|\.(npmrc|pypirc|boto|pgpass|my\.cnf|htpasswd|'
+                    r's3cfg|databrickscfg|dockercfg|git-credentials|mcp\.json)|\.claude/settings\.local\.json|\.[^/]*_history|(kaggle|auth)\.json|kubeconfig|rclone\.conf|'
+                    r'id_(rsa|dsa|ecdsa|ed25519)[^/]*|[^/]*\.(pem|p12|pfx|ppk|jks|keystore|key|tfvars|tfstate(\.[^/]*)?))$', re.I)
+SOURCE_EXT = ('.py', '.pyi', '.pyx', '.ipynb', '.sh', '.md', '.rst', '.c', '.cc', '.cpp', '.cu', '.h', '.hpp', '.js', '.ts', '.tsx', '.go', '.rs', '.java', '.jl', '.r')
+_PLAIN_EXT = ('', '.json', '.txt', '.yaml', '.yml', '.toml', '.ini', '.cfg', '.conf', '.csv', '.env')
+_WORDS = frozenset('secret secrets credential credentials password passwords passwd apikey apikeys serviceaccount cookie cookies'.split())
+_NOT_KEYS = frozenset('primary foreign sort partition group answer hash cache lookup index join map'.split())                # sort_key.json
+# `token` can be a word of a language model or a password. What is before or after it tells: `eos_token`, `hf_token`, `token-prod`.
+_NOT_TOKENS = frozenset('max min num n eos bos pad unk mask sep cls stop start end special added new extra reserved image audio video text '
+                        'visual vocab word prompt total bad forced suppress begin per next last first single multi'.split())
+_WITH_TOKENS = frozenset('hf huggingface wandb comet neptune kaggle github gh gitlab git openai anthropic claude gemini google gcp aws azure slack discord '
+                         'telegram bot npm pypi docker api access auth oauth refresh bearer jwt session login user my admin account service stored private '
+                         'personal prod production staging dev deploy file old backup copy'.split())
+
+
+def _access_token(words: list[str]) -> bool:
+    for i, word in enumerate(words):
+        if m := re.fullmatch(r'([a-z]*?)token(s?)\d*', word):                     # `hf_token`, `hftoken`, `api_tokens`, `access_token2`
+            before, after = m[1] or ''.join(words[max(i - 1, 0):i]), ''.join(words[i + 1:i + 2])
+            if before not in _NOT_TOKENS and (not after and not (m[2] and before) or {before, after} & _WITH_TOKENS or re.fullmatch(r'v?\d+', after)):
+                return True
+    return False
+
+
+def looks_secret(rel: str) -> bool:
+    """Whether a name suggests a password, key or token. Source code does not count, nor do settings such as `eos_token.json`."""
+    *dirs, name = rel.lower().split('/')
+    stem, ext = os.path.splitext(name.lstrip('.'))
+    if ext in SOURCE_EXT:
+        return False
+    if ext[1:] in _WITH_TOKENS:                      # `token.prod`
+        stem, ext = stem + ext, ''
+    words, *folders = [re.split(r'[-_. ]+', part.strip('.')) for part in (stem, *dirs)]
+    last, before = words[-1], words[-2] if len(words) > 1 else ''
+    return bool({'secret', 'secrets', 'keys', 'private', 'credentials'}.intersection(dirs) or ext in _PLAIN_EXT and (
+        ext == '.env' or _WORDS.intersection(words) or {'service', 'account'} <= set(words) or last in ('key', 'keys') and before not in _NOT_KEYS
+        or _access_token(words) or any(_access_token(folder) for folder in folders if folder != ['tokens'])))
