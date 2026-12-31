@@ -215,6 +215,14 @@ class SettleDirTests(unittest.TestCase):
                                            root=str(self.root / "state"), work=str(self.work)), **cfg}))
         return A.Agent(str(path))
 
+    def wait_until_ended(self, attempt: str) -> None:
+        for _ in range(1500):
+            with self.agent.lock:                                         # or it could be between `waiting` and `jobs`
+                if (self.agent.jobs.get(attempt) or {"ended": attempt not in self.agent.waiting}).get("ended"):
+                    return
+            time.sleep(0.02)
+        self.fail(f"{attempt} did not end")
+
     def snapshot(self, _code: list | None = None, _place: str = "", **files: str) -> dict:
         """Pack files the way a client does, and put them where the agent has already downloaded them."""
         pack = Path(tempfile.mkdtemp(dir=self.root))
@@ -394,9 +402,13 @@ class SettleDirTests(unittest.TestCase):
         seen, now = [], [1000.0]
         def start(cmd):
             self.agent._with_code(cmd, lambda cwd, err: seen.append((now[0], err or (self.work / "train").read_text())))
+        me, clock, pause = threading.get_ident(), time.time, time.sleep
         def pass_time(seconds):
+            if threading.get_ident() != me:                               # an agent of an earlier test
+                return pause(seconds)
             now[0] += seconds
-        with mock.patch.object(A.time, "time", side_effect=lambda: now[0]), mock.patch.object(A.time, "sleep", side_effect=pass_time):
+        with (mock.patch.object(A.time, "time", side_effect=lambda: now[0] if threading.get_ident() == me else clock()),
+              mock.patch.object(A.time, "sleep", side_effect=pass_time)):
             start(first)
             self.agent.jobs["1~1"] = dict(name="one", cwd=str(self.work), code=first["code_sha"], t0=990.0)      # may still be reading its modules
             start(first)
@@ -441,10 +453,7 @@ class SettleDirTests(unittest.TestCase):
             return next(items)
         with mock.patch.object(self.agent, "lease", side_effect=lease), mock.patch.object(self.agent, "report_item"):
             self.agent.handle(cmd)
-            for _ in range(300):
-                if (self.agent.jobs.get("a~1") or {"ended": "a~1" not in self.agent.waiting}).get("ended"):
-                    break
-                time.sleep(0.02)
+            self.wait_until_ended("a~1")
         self.assertEqual(Path(self.agent.path("logs", "a.log")).read_text().replace("\n", ""), "11")
 
     def test_an_interrupted_update_is_finished_and_running_jobs_are_told(self):
@@ -638,10 +647,7 @@ class SettleDirTests(unittest.TestCase):
             return i
         with mock.patch.object(self.agent, "lease", side_effect=lease), mock.patch.object(self.agent, "report_item"):
             self.agent.handle(dict(cmd, cmd="run", name="a", task="a", attempt="a~1", script=script, gpu_gib=0, cpu=1, array=True, item_proto="env"))
-            for _ in range(300):
-                if (self.agent.jobs.get("a~1") or {"ended": "a~1" not in self.agent.waiting}).get("ended"):
-                    break
-                time.sleep(0.02)
+            self.wait_until_ended("a~1")
         return Path(self.agent.path("logs", "a.log")).read_text()
 
     def test_items_run_the_code_of_their_array_whatever_happens_in_between(self):
@@ -956,9 +962,9 @@ class SubmissionTests(unittest.TestCase):
                 self.assertFalse(A.link_dir(a, str(work / "q")))
             self.assertTrue((work / "q" / "result.txt").exists())
 
-            busy = [work / "r", work / "r" / "a"]                          # another process is removing the links there and makes a new one
-            busy[1].mkdir(parents=True)
-            with mock.patch.object(A.time, "sleep", side_effect=lambda s: s and [d.rmdir() for d in reversed(busy)]):
+            busy = [work / "r" / "a", work / "r"]                         # another process is still removing the links there
+            busy[0].mkdir(parents=True)
+            with mock.patch.object(A.time, "sleep", side_effect=lambda s: s and [d.rmdir() for d in busy if d.exists()]):
                 self.assertTrue(A.link_dir(a, str(work / "r")))
 
             (top / "other").mkdir()
