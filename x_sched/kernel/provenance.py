@@ -89,8 +89,8 @@ def format_session_key(agent: str | None = None, session_id: str | None = None) 
 
 def _detect_native_agent_env(env: dict[str, str]) -> str:
     """Auto-detect `<agent>:<session_id>` from native coding-agent environment variables."""
-    # 1. Explicit portable x-sched env vars
-    xsk = str(env.get('XSCHED_SESSION_KEY') or '').strip()
+    # 1. Explicit portable x-sched env vars (including zero-root SSH-forwarded LC_XSCHED_SESSION)
+    xsk = str(env.get('XSCHED_SESSION_KEY') or env.get('LC_XSCHED_SESSION') or '').strip()
     if xsk:
         return format_session_key(session_id=xsk)
     xag = str(env.get('XSCHED_AGENT') or '').strip()

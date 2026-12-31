@@ -44,12 +44,13 @@ class ProvenanceTests(unittest.TestCase):
 
     def test_detect_native_coding_agents_and_script_header_session(self):
         cases = [
-            ({'ANTIGRAVITY_CONVERSATION_ID': '7016a5f8-e7a0-4972-bdb2-353469881608'}, 'antigravity:7016a5f8-e7a0-4972-bdb2-353469881608', 'Antigravity'),
+            ({'ANTIGRAVITY_CONVERSATION_ID': '12345678-aaaa-bbbb-cccc-000000000099'}, 'antigravity:12345678-aaaa-bbbb-cccc-000000000099', 'Antigravity'),
             ({'CODEX_THREAD_ID': '019c8e2a-7788-4990-a112-000000000003'}, 'codex:019c8e2a-7788-4990-a112-000000000003', 'Codex'),
             ({'CLAUDE_CODE_SESSION_ID': 'c4d5e6f7-1122-4334-9556-000000000002'}, 'claude:c4d5e6f7-1122-4334-9556-000000000002', 'Claude Code'),
             ({'OPENCODE_SESSION_ID': 'ses_9f8e7d6c5b4a'}, 'opencode:ses_9f8e7d6c5b4a', 'OpenCode'),
             ({'CURSOR_TRACE_ID': 'cur_abcd1234ef56'}, 'cursor:cur_abcd1234ef56', 'Cursor'),
             ({'GEMINI_SESSION_ID': 'gem_12345678abcd'}, 'gemini:gem_12345678abcd', 'Gemini CLI'),
+            ({'LC_XSCHED_SESSION': 'antigravity:99999999-aaaa-bbbb-cccc-000000000001'}, 'antigravity:99999999-aaaa-bbbb-cccc-000000000001', 'Antigravity'),
             ({'XSCHED_AGENT': 'open-code', 'XSCHED_SESSION': 'ses_11223344'}, 'opencode:ses_11223344', 'OpenCode'),
         ]
         for env, want_sk, want_name in cases:

@@ -14,8 +14,8 @@ Submit all GPU workloads and multi-core/long CPU jobs through `x-sched` (MCP too
 Every job submitted by an AI coding agent MUST carry both the **agent name** (`Antigravity`, `Codex`, `Claude Code`, `OpenCode`, `Cursor`, `Gemini CLI`, `Windsurf`, `Kimi`, etc.) and the **exact conversation/session ID** so the dashboard renders the agent badge and reveals the full session ID on mouse hover.
 
 - **Local MCP (`run_job`)**: pass `agent` and `session_id` (or `issuer="<agent>:<session_id>"`) whenever known.
-- **Local CLI (`x-sched run` / `xctl submit`)**: `x-sched` auto-detects native agent env vars (`XSCHED_SESSION_KEY`, `XSCHED_AGENT` + `XSCHED_SESSION`, `ANTIGRAVITY_CONVERSATION_ID`, `MIRASIM_SESSION_KEY`, `CLAUDE_CODE_SESSION_ID`/`CLAUDECODE`, `CODEX_THREAD_ID`/`CODEX_SESSION_ID`, `OPENCODE_SESSION_ID`/`OPENCODE`, `CURSOR_SESSION_ID`/`CURSOR_TRACE_ID`, `GEMINI_SESSION_ID`).
-- **Over SSH or stripped subshells (CRITICAL)**: `ssh` drops local session env vars, causing remote `xctl submit` to fall back to `Manual`. Whenever submitting over SSH or from a clean shell, **always stamp identity explicitly**:
+- **Local CLI (`x-sched run` / `xctl submit`)**: `x-sched` auto-detects native agent env vars (`XSCHED_SESSION_KEY`, `LC_XSCHED_SESSION`, `XSCHED_AGENT` + `XSCHED_SESSION`, `ANTIGRAVITY_CONVERSATION_ID`, `MIRASIM_SESSION_KEY`, `CLAUDE_CODE_SESSION_ID`/`CLAUDECODE`, `CODEX_THREAD_ID`/`CODEX_SESSION_ID`, `OPENCODE_SESSION_ID`/`OPENCODE`, `CURSOR_SESSION_ID`/`CURSOR_TRACE_ID`, `GEMINI_SESSION_ID`).
+- **Over SSH or stripped subshells (CRITICAL)**: `ssh` drops custom local session env vars by default, causing remote `xctl submit` to fall back to `Manual`. Use either zero-root automatic SSH forwarding (`SendEnv LC_XSCHED_SESSION` in `~/.ssh/config` + exporting `LC_XSCHED_SESSION="<agent>:<session_id>"` in `~/.zshenv` — accepted by standard OpenSSH `AcceptEnv LANG LC_*`) or stamp identity explicitly:
   ```bash
   # Option A: CLI flags
   x-sched run --agent antigravity --session "$SESSION_ID" --gpu 16G -- python train.py
