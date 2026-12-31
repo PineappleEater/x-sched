@@ -975,6 +975,10 @@ def submit_args(p):
     p.add_argument('--priority', type=int, help='Priority (smaller number = higher priority: 1=urgent, 3/5=normal, 9=low)')
     for k in ('--cpu', '--cpu-max', '--max-retries', '--array', '--max-workers', '--smoked', '--gpus'):
         p.add_argument(k, type=int)
+    for k in ('--gpu-gib', '--est-h', '--host-mem-gib', '--smoke-util', '--sm'):
+        p.add_argument(k, type=float)
+    for k in ('--anywhere', '--resumable', '--filler', '--exclusive-gpu', '--auto-promote'):
+        p.add_argument(k, action='store_true')
 
 
 def _warn_priority_polarity(priority, *, op='submit', task='', script=''):
@@ -999,10 +1003,6 @@ def _warn_priority_polarity(priority, *, op='submit', task='', script=''):
     )
     print(msg, file=sys.stderr)
     return msg
-    for k in ('--gpu-gib', '--est-h', '--host-mem-gib', '--smoke-util', '--sm'):
-        p.add_argument(k, type=float)
-    for k in ('--anywhere', '--resumable', '--filler', '--exclusive-gpu', '--auto-promote'):
-        p.add_argument(k, action='store_true')
 
 
 def spec_from_args(a, filler=False):
