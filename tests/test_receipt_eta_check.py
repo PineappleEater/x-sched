@@ -9,6 +9,7 @@ from __future__ import annotations
 import os
 import tempfile
 import unittest
+from unittest import mock
 
 from x_sched.gates import perf_gate as PG
 from x_sched.kernel import schema as S
@@ -134,7 +135,8 @@ class ReceiptEtaCrossCheckTests(unittest.TestCase):
             self.assertAlmostEqual(by_job['demo-a3-under']['receipt_est_h'], 1.237, places=2)
             self.assertEqual(by_job['demo-over']['direction'], 'overestimate')
 
-            res = PG.check(specs, S.header, td)
+            with mock.patch.dict(os.environ, {'XSCHED_ALLOW_LEGACY_RECEIPT': '1'}):
+                res = PG.check(specs, S.header, td)
             self.assertEqual(res['problems'], [])
             mm_warns = [w for w in res['warnings'] if 'ETA_RECEIPT_MISMATCH' in w]
             self.assertEqual(len(mm_warns), 3)

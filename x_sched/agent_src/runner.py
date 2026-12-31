@@ -14,6 +14,7 @@ from ._header import (
     _FNF_PATH_RE,
     _job_gpu_list,
     _pick_master_port,
+    _preflight_vram_fits,
     _proc_attempt_env,
     _proc_stat_fields,
     _proc_uid,
@@ -366,8 +367,42 @@ class RunnerMixin:
             pass
         return None
 
+    def _preflight_vram_check(self, c):
+        """Validate dispatch VRAM against live slot free memory using standalone _preflight_vram_fits."""
+        if self.cfg.get('exec_wrapper') or self.cfg.get('vram_preflight') is False:
+            return True, float(c.get('gpu_gib') or 0.0), 'preflight_skipped'
+        gids = _job_gpu_list(c)
+        disp_gib = float(c.get('gpu_gib') or 0.0)
+        decl_gib = float(c.get('declared_gpu_gib', disp_gib) or 0.0)
+        if not gids or (disp_gib <= 0.0 and decl_gib <= 0.0):
+            return True, 0.0, 'cpu_or_zero_vram'
+        gpus_map = getattr(self, 'gpus', None) or {}
+        gs_map = getattr(self, 'gs', None) or {}
+        frees = []
+        for gid in gids:
+            g = gpus_map.get(gid)
+            s = gs_map.get(gid)
+            if not isinstance(g, dict) or not isinstance(s, dict):
+                continue
+            total = float(g.get('total_gib') or 0.0)
+            if total <= 0.0 or s.get('used') is None:
+                continue
+            lim = float(g.get('limit_gib') or 0.0)
+            cap = min(total, lim) if lim > 0.0 else total
+            frees.append(max(0.0, cap - float(s.get('used') or 0.0)))
+        slot_free = min(frees) if frees else None
+        raw_margin = self._pol('gpu_margin_gib', None) if hasattr(self, '_pol') else (self.cfg or {}).get('gpu_margin_gib')
+        margin = 1.0 if raw_margin is None else max(0.0, float(raw_margin))
+        return _preflight_vram_fits(disp_gib, decl_gib, slot_free, safety_margin_gib=margin)
+
     def launch(self, c):
         aid, now = c['attempt'], time.time()
+        fits, _, vram_why = self._preflight_vram_check(c)
+        if not fits:
+            if c.get('id'):
+                self.acks.add(c['id'])
+            self.emit('exit', attempt=aid, rc=None, reason=f'lost: vram preflight rejected ({vram_why})')
+            return
         env = self.job_environment(c)
         script_text = c['script']
         aliases = c.get('path_aliases') or {}

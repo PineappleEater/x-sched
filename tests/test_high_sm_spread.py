@@ -18,6 +18,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 
 from x_sched.kernel import hub as H  # noqa: E402
@@ -228,6 +229,7 @@ class TestReceiptGpuBusyEndToEnd(unittest.TestCase):
         self.hub.db.con.close()
         self._td.cleanup()
 
+    @mock.patch.dict(os.environ, {'XSCHED_ALLOW_LEGACY_RECEIPT': '1'})
     def test_perf_gate_and_hub_propagate_receipt_gpu_busy_to_solver(self):
         rec_rel = 'receipts/eval_perf_receipt.txt'
         _write_receipt(self.td, rec_rel, gpu_busy_line='0.92 (K=5 chunk=240 simultaneous forward pass)')

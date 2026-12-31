@@ -23,6 +23,7 @@ import re
 import sys
 
 from ..kernel import hooks
+from . import probe_receipt_gate as _probe_gate
 
 GATE_GPU_H = 15.0
 GRACE_DIGEST = True  # Record receipt/rejection digests in daily digest; tests may disable
@@ -62,7 +63,8 @@ KINDS = tuple(KIND_RULES)
 GATE_KEYS = ('kind', 'kind_exempt', 'packed', 'pack_rng', 'pack_exempt', 'ckpts', 'parent_ckpts', 'ckpt_exempt', 'workers',
              'concurrency', 'concurrency_exempt', 'perf_receipt', 'perf_exempt', 'perf_probe', 'vram_exempt', 'probe_exempt',
              'perf_lint_exempt', 'stream_predictions')
-_SCRIPT_GATE_KEYS = GATE_KEYS + ('cpu_phase_ok', 'serial_ok', 'underpacked_waiver')
+_SIGNED_PROBE_KEYS = ('perf_runner', 'signed_probe', 'probe_script')
+_SCRIPT_GATE_KEYS = GATE_KEYS + ('cpu_phase_ok', 'serial_ok', 'underpacked_waiver') + _SIGNED_PROBE_KEYS
 # VRAM overbooking thresholds (paired with hub.gpu_oom_escalate auto-escalation on OOM).
 VRAM_TIERS = (22.0, 40.0, 78.0, 130.0)
 VRAM_MARGIN_DEFAULT = 1.15
@@ -93,7 +95,7 @@ def job_directives(script, extra=None):
     for k, v in DIRECTIVE.findall(script or ''):
         d.setdefault(k, v)
     for k, v in (extra or {}).items():
-        if k in GATE_KEYS and v not in (None, '') and k not in d:
+        if k in GATE_KEYS + _SIGNED_PROBE_KEYS and v not in (None, '') and k not in d:
             d[k] = str(v)
     return d
 
@@ -919,12 +921,20 @@ def kind_problems(name, h, d, n_eval, root=None, free_cards=None, n_train_small=
             if k >= 2 and rng not in PACK_RNG:
                 probs.append(f'{name}: packed={k} requires `# pack_rng=per-run` or `# pack_rng=init-only`')
         elif exempt_ok(d.get('pack_exempt')):
-            ex.append(('pack_exempt', d['pack_exempt']))
+            dz_prob = _dead_zone_pack_exempt_problem(name, d, root, h)
+            if dz_prob:
+                probs.append(dz_prob)
+            else:
+                ex.append(('pack_exempt', d['pack_exempt']))
         else:
             probs.append(f'{name}: kind=train-small must pack {PACK_MIN}-{PACK_MAX} runs per process: add `# packed=K` + `# pack_rng=per-run|init-only` '
                          f'(auto-allows `# packed=1..{PACK_MIN - 1}` when receipt measures gpu_busy>={ELASTIC_PACK_BUSY:.2f} or vram_peak>={ELASTIC_PACK_VRAM_GIB:g} GiB, '
                          f'or when free_cards >= shards with gpu_busy>={BUSY_MIN:.2f}); '
                          f'otherwise specify `# pack_exempt=<reason: dependent runs / dynamic shapes / card saturated>`')
+    elif rule.get('gpu') and exempt_ok(d.get('pack_exempt')):
+        dz_prob = _dead_zone_pack_exempt_problem(name, d, root, h)
+        if dz_prob:
+            probs.append(dz_prob)
     if rule.get('ckpts'):
         n, parent = as_int(d.get('ckpts')), max(as_int(d.get('parent_ckpts')) or 0, n_eval)
         if exempt_ok(d.get('ckpt_exempt')):
@@ -987,6 +997,83 @@ def _probe_count(tasks, card, root, now):
     return n
 
 
+def _job_est_h(h, *, is_probe_job=False):
+    raw_h = h.get('est_h')
+    if raw_h is not None and str(raw_h).strip() != '':
+        try:
+            return float(raw_h)
+        except (TypeError, ValueError):
+            pass
+    raw_s = h.get('est_s')
+    if raw_s is not None and str(raw_s).strip() != '':
+        try:
+            return float(raw_s) / 3600.0
+        except (TypeError, ValueError):
+            pass
+    return None if is_probe_job else 1.0
+
+
+def _signed_probe_bypass_reason():
+    if os.environ.get('XSCHED_REQUIRE_SIGNED_PROBE', '1').strip() == '0':
+        return 'XSCHED_REQUIRE_SIGNED_PROBE=0'
+    leg = os.environ.get('XSCHED_ALLOW_LEGACY_RECEIPT', '').strip().lower()
+    if leg in ('1', 'true', 'yes', 'on'):
+        return f'XSCHED_ALLOW_LEGACY_RECEIPT={leg}'
+    return ''
+
+
+def _signed_probe_enforced(d, rec, root):
+    rec_abs = _resolve(rec, root) if (rec and root) else rec
+    is_json = bool(rec and _probe_gate.is_signed_receipt_candidate(rec_abs))
+    opted_in = (
+        str(d.get('perf_runner') or '').strip().lower() == 'train_runner'
+        or str(d.get('signed_probe') or '').strip().lower() in ('1', 'true', 'yes', 'on')
+    )
+    default_req = not _signed_probe_bypass_reason()
+    return (is_json or opted_in or default_req), is_json, rec_abs, opted_in
+
+
+def _check_signed_probe_for_job(name, h, d, rec, root, *, batch_count=1):
+    rec_abs = _resolve(rec, root) if (rec and root) else (rec or None)
+    is_json = bool(rec and _probe_gate.is_signed_receipt_candidate(rec_abs))
+    sp_raw = (d.get('probe_script') or '').strip()
+    sp_abs = _resolve(sp_raw, root) if (sp_raw and root) else (sp_raw or None)
+    slot_raw = _as_pos_float(h.get('slot_gib'))
+    res = _probe_gate.check_probe_receipt(
+        rec_abs,
+        script_path=sp_abs,
+        est_h=_job_est_h(h, is_probe_job=is_probe(name, d)),
+        batch_count=batch_count,
+        gpu_count=max(1, int(h.get('gpus') or 1)),
+        pack_exempt=d.get('pack_exempt'),
+        slot_gib=slot_raw,
+        require_signed=True,
+    )
+    code_tag = ','.join(res['codes']) if res['codes'] else 'PROBE_RECEIPT'
+    formatted = [f'{name} [{code_tag}]: {msg}' for msg in res['problems']]
+    return res, is_json, formatted
+
+
+def _dead_zone_pack_exempt_problem(name, d, root, h):
+    rec = (d.get('perf_receipt') or '').split()[0] if (d.get('perf_receipt') or '').strip() else ''
+    if not rec or not root:
+        return None
+    if _probe_gate.is_signed_receipt_candidate(_resolve(rec, root)):
+        return None
+    pk = receipt_vram_peak(rec, root)
+    sg = _as_pos_float(h.get('slot_gib')) or receipt_slot_gib(rec, root)
+    if pk is not None and sg is not None and sg > 0:
+        frac = pk / sg
+        lo, hi = _probe_gate.DEAD_ZONE
+        if lo <= frac <= hi:
+            return (
+                f'{name} [PACK_DEAD_ZONE_UNPROVEN]: vram_frac={frac:.3f} is in packing dead zone '
+                f'[{lo:.2f}, {hi:.2f}]; free-text # pack_exempt={d.get("pack_exempt")!r} is rejected '
+                f'(requires signed JSON receipt with valid two_slot_evidence)'
+            )
+    return None
+
+
 def all_gpu_problems(specs, hs, ds, root, tasks=None, now=None, ws=None, batch_gpu_h=None):
     """Validate performance receipts, probe quotas, idle-family re-verification, CPU utilization, and VRAM bounds.
 
@@ -994,9 +1081,12 @@ def all_gpu_problems(specs, hs, ds, root, tasks=None, now=None, ws=None, batch_g
     """
     now = now or time.time()
     tot_gpu_h = float(batch_gpu_h) if batch_gpu_h is not None else sum(job_gpu_h(h) for h in hs)
+    n_gpu_jobs = sum(1 for hh in hs if float(hh.get('gpu_gib') or 0) > 0)
     probs, grace, ex = [], [], []
     idle = idle_families(ws)
     cache, probes, missing = {}, {}, []
+    bypass_reason = _signed_probe_bypass_reason()
+    bypass_warned = False
     for sp, h, d in zip(specs, hs, ds):
         name = sp.get('name', '?')
         if float(h.get('gpu_gib') or 0) <= 0:
@@ -1005,6 +1095,11 @@ def all_gpu_problems(specs, hs, ds, root, tasks=None, now=None, ws=None, batch_g
         rec = (d.get('perf_receipt') or '').split()
         rec = rec[0] if rec else ''
         mark = idle.get(froot)
+        job_batch = max(n_gpu_jobs, max(1, int(h.get('items') or 1)))
+        enforced, is_json, rec_abs, opted_in = _signed_probe_enforced(d, rec, root)
+        if bypass_reason and not bypass_warned and not is_json and not opted_in:
+            print(f'perf_gate: WARNING signed probe receipt enforcement bypassed ({bypass_reason})', file=sys.stderr)
+            bypass_warned = True
         if is_probe(name, d):
             gh = job_gpu_h(h)
             if gh > PROBE_MAX_GPU_H + 1e-9:
@@ -1021,7 +1116,11 @@ def all_gpu_problems(specs, hs, ds, root, tasks=None, now=None, ws=None, batch_g
                 else:
                     probs.append(f'{name}: family {froot} on card {card or "-"} already used {probes[k] - 1} perf probes in 24h '
                                  f'(limit {PROBE_MAX_PER_FAMILY}): write `# perf_receipt=` from probe results, or add `# probe_exempt=<reason >=4 chars>` if prior probes failed without metrics')
-            if rec and int(h.get('gpus') or 1) <= 1:
+            if rec and (is_json or opted_in):
+                res, _, s_probs = _check_signed_probe_for_job(name, h, d, rec, root, batch_count=job_batch)
+                grace.extend(w for w in res['warnings'] if w not in grace)
+                probs.extend(x for x in s_probs if x not in probs)
+            elif rec and int(h.get('gpus') or 1) <= 1:
                 waiver = (d.get('underpacked_waiver') or d.get('perf_exempt') or d.get('vram_exempt') or d.get('pack_exempt') or '').strip()
                 pv = validate_probe_receipt_zero_valley(rec, root, waiver=waiver, name=name)
                 probs.extend(pv['problems'])
@@ -1029,6 +1128,19 @@ def all_gpu_problems(specs, hs, ds, root, tasks=None, now=None, ws=None, batch_g
                     if item not in ex:
                         ex.append(item)
             continue
+        if enforced and (not mark or is_json):
+            res, is_json_r, s_probs = _check_signed_probe_for_job(name, h, d, rec, root, batch_count=job_batch)
+            grace.extend(w for w in res['warnings'] if w not in grace)
+            if mark and is_json_r:
+                first = float(mark.get('first_ts') or 0)
+                if not os.path.isfile(rec_abs) or os.path.getmtime(rec_abs) < first:
+                    probs.append(f'{name}: family {froot} was flagged GPU-idle; signed receipt {rec} predates idle mark or is missing')
+                    continue
+            if not res['ok']:
+                probs.extend(x for x in s_probs if x not in probs)
+                continue
+            if is_json_r or res['verdict'] == 'EXEMPT_FAST_PROBE':
+                continue
         if mark:  # Families flagged idle at runtime must provide a receipt updated after the idle mark.
             first = float(mark.get('first_ts') or 0)
             ev = (mark.get('evidence') or [{}])[-1]
@@ -1852,7 +1964,34 @@ def check(specs, header_fn, root, extra=None, prior_gpu_h=0.0, tasks=None, now=N
             if job_gpu_h(h) > 0:
                 keys += [k for k in KIND_RULES.get(kind, {}).get('receipt', KEYS) if k not in keys]
         rec, ex = directives(specs, extra)
-        probs = [p for path in sorted(rec) for p in receipt_problems(path, root, tuple(keys or KEYS))]
+        batch_items = max(1, sum(max(1, as_int(hh.get('items')) or 1) for hh in hs if float(hh.get('gpu_gib') or 0) > 0))
+        probs = []
+        for path in sorted(rec):
+            p_abs = _resolve(path, root)
+            if _probe_gate.is_signed_receipt_candidate(p_abs):
+                refs = [
+                    (sp_i, h_i, d_i) for sp_i, h_i, d_i in zip(specs, hs, ds)
+                    if (d_i.get('perf_receipt') or '').split()[:1] == [path]
+                ]
+                seen_ctx = set()
+                if not refs:
+                    refs = [(None, {}, {})]
+                for sp_i, h_i, d_i in refs:
+                    sp_raw = ((d_i.get('probe_script') or '') or ((sp_i or {}).get('script_path') or '')).strip()
+                    sp_abs = _resolve(sp_raw, root) if (sp_raw and root) else (sp_raw or None)
+                    slot_raw = _as_pos_float(h_i.get('slot_gib'))
+                    ctx_key = (sp_abs, slot_raw, d_i.get('pack_exempt'))
+                    if ctx_key in seen_ctx:
+                        continue
+                    seen_ctx.add(ctx_key)
+                    sr = _probe_gate.check_probe_receipt(
+                        p_abs, script_path=sp_abs, batch_count=batch_items,
+                        pack_exempt=d_i.get('pack_exempt'), slot_gib=slot_raw, require_signed=True,
+                    )
+                    if not sr['ok']:
+                        probs.extend(f'{path}: {m}' for m in sr['problems'])
+            else:
+                probs.extend(receipt_problems(path, root, tuple(keys or KEYS)))
         if rec and not probs:
             pass
         elif any(exempt_ok(x) for x in ex):

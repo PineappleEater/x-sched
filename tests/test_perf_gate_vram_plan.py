@@ -2,6 +2,7 @@
 import os
 import tempfile
 import unittest
+from unittest import mock
 
 from x_sched.gates import perf_gate as pg
 
@@ -68,11 +69,12 @@ class TestPerfGateVramPlan(unittest.TestCase):
             self.assertAlmostEqual(peak, 14.5, places=2)
             self.assertAlmostEqual(weights, 8.2, places=2)
             self.assertEqual(mismatch, "")
-            res = pg.check_perf_receipt_readonly(
-                [{"name": "serve-4b", "script": "#!/bin/bash\n# kind=llm-serve\n# concurrency=16\n# gpu_gib=17\n# est_h=1\n# perf_receipt=smoke.perf.txt\n"}],
-                lambda s: {"kind": "llm-serve", "gpu_gib": 17, "est_h": 1, "perf_receipt": "smoke.perf.txt"},
-                td,
-            )
+            with mock.patch.dict(os.environ, {"XSCHED_ALLOW_LEGACY_RECEIPT": "1"}):
+                res = pg.check_perf_receipt_readonly(
+                    [{"name": "serve-4b", "script": "#!/bin/bash\n# kind=llm-serve\n# concurrency=16\n# gpu_gib=17\n# est_h=1\n# perf_receipt=smoke.perf.txt\n"}],
+                    lambda s: {"kind": "llm-serve", "gpu_gib": 17, "est_h": 1, "perf_receipt": "smoke.perf.txt"},
+                    td,
+                )
             self.assertTrue(res["ok"])
             self.assertIn("pin_soften_diagnostics", res)
 

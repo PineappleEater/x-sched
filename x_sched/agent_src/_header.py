@@ -26,6 +26,24 @@ def _pick_master_port() -> str:
         s.bind(('127.0.0.1', 0))
         return str(s.getsockname()[1])
 
+
+def _preflight_vram_fits(dispatch_vram_gib, declared_vram_gib, slot_free_gib, safety_margin_gib=1.0):
+    """Canonical Hub/Agent preflight VRAM check (pure stdlib mirror of vram_truth.preflight_vram_fits)."""
+    disp = float(dispatch_vram_gib) if dispatch_vram_gib is not None else 0.0
+    decl = float(declared_vram_gib) if declared_vram_gib is not None else 0.0
+    check_gib = round(disp if disp > 0.0 else max(0.0, decl), 3)
+    if check_gib <= 0.0:
+        return True, 0.0, 'cpu_or_zero_vram'
+    if slot_free_gib is None:
+        return True, check_gib, 'slot_free_unknown'
+    free = float(slot_free_gib)
+    if check_gib > free + 1e-6:
+        return False, check_gib, f'insufficient_vram: need={check_gib:g}G > free={free:g}G'
+    margin = max(0.0, float(safety_margin_gib))
+    if check_gib > free - margin + 1e-6:
+        return True, check_gib, f'ok_tight_margin: need={check_gib:g}G <= free={free:g}G (margin={margin:g}G)'
+    return True, check_gib, f'ok: need={check_gib:g}G <= free={free:g}G'
+
 TORCH_STARTUP = r'''
 # Limits + zero-overhead TF32 fast-path + multi-CUDA leak warning applied lazily when torch is imported.
 import builtins, os, sys
