@@ -91,7 +91,7 @@ In v3, the agent source is modularized into six files under `x_sched/agent_src/`
 
 | Module | Responsibility |
 |---|---|
-| `_header.py` | Constants, HMAC `sign()`, HTTP `Client`, file/tree SHA-256 helpers, process-group utilities |
+| `_header.py` | Constants, HMAC `sign()` / `sign_reply()`, HTTP `Client` that rejects unsigned replies, file/tree SHA-256 helpers, process-group utilities |
 | `telemetry.py` | `nvidia-smi` / `statusfile` GPU telemetry, exact PID attribution, `/proc` PSS/CPU/load sampling, effective available RAM |
 | `protect.py` | `memory_protect()` (sacrifices CPU jobs before GPU jobs), multi-mount disk floors, shared-FS NAS I/O stall probes, D-state zombie scan with `protected_processes`, WSL2 `bwrap` netns guard |
 | `code_sync.py` | Code tarball and Git mirror + diff checkout, atomic unpacking, SHA-256 verification |

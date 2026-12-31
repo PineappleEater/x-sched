@@ -1570,7 +1570,12 @@
   "ufde98152ac": "",
   "ufe1e6ff69d": "",
   "ufe98177d84": "",
-  "ufebcda4dba": ""
+  "ufebcda4dba": "",
+  "login_title": "Sign in to x-sched",
+  "login_hint": "Run `x-sched up` on the machine that runs the Hub and open the link it prints. You can also paste the token from that link here.",
+  "login_rejected": "This token is not valid for this dashboard. Run `x-sched up` again and use the link it prints.",
+  "login_field": "Token",
+  "login_button": "Open"
  },
  "zh": {
   "issuer_by": "发起：",
@@ -3150,6 +3155,11 @@
   "ufde98152ac": "<table class=\"th-t\"><tr><th>作业族</th><th>卡型</th><th>叠 n 个时整卡吞吐</th></tr>",
   "ufe1e6ff69d": "</dd><dt>认领方</dt><dd>",
   "ufe98177d84": "占用＝",
-  "ufebcda4dba": "不去 "
+  "ufebcda4dba": "不去 ",
+  "login_title": "登录 x-sched",
+  "login_hint": "在运行 Hub 的机器上执行 `x-sched up`，打开它打印的链接。也可以把链接里的 token 粘贴到这里。",
+  "login_rejected": "这个 token 不适用于当前面板。请重新执行 `x-sched up`，使用它打印的链接。",
+  "login_field": "Token",
+  "login_button": "打开"
  }
 }

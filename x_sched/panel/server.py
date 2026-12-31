@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""x-sched Web Panel server — HTTP adapter over hub `/v1/snapshot`, `/v1/stream`, and `/v1/policy`.
+"""x-sched Web Panel server — HTTP adapter over hub `/v1/snapshot`, `/v1/telemetry`, and `/v1/policy`.
 
 Serves the static UI (`static/index.html`) backed by hub state and a local SQLite ring/minute history DB:
 - Preview live machine profiles, sharing, card access and weights before writing a revision-checked patch.
@@ -8,10 +8,12 @@ Serves the static UI (`static/index.html`) backed by hub state and a local SQLit
 Usage: python3 server.py --hub http://127.0.0.1:18800 --port 8787 [--id panel --key-file KEY] [--dash-config dashboard.json]
 """
 import argparse, collections, copy, gzip, hashlib, hmac, ipaddress, json, mimetypes, os, secrets, signal, sqlite3, sys, threading, time
-import urllib.error, urllib.request
+import urllib.error
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from ..kernel import machine_policy
+from ..kernel.agent import Client
+from . import auth as _auth
 from . import line_palette as _line_palette
 from . import personal as _personal
 
@@ -26,7 +28,7 @@ class FastThreadingHTTPServer(ThreadingHTTPServer):
         if isinstance(exc, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)):
             return
         super().handle_error(request, client_address)
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, urlparse, urlencode
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 STATIC = os.path.join(HERE, 'static')
@@ -52,34 +54,19 @@ SHAPES = rj(os.path.join(HERE, 'shapes.json'))   # Default empty/constant fields
 r1 = lambda v, n=3: None if v is None else round(float(v), n)
 
 
-def sign(key, method, path, body, ts):
-    msg = f'{method}\n{path}\n{ts}\n{hashlib.sha256(body).hexdigest()}'.encode()
-    return hmac.new(key, msg, hashlib.sha256).hexdigest()
-
-
-class Hub:
-    """Hub HTTP client: signs requests with HMAC when a key is provided; bypasses system proxies."""
+class Hub(Client):
+    """Hub client for the panel. Only replies signed with the panel's key are shown."""
 
     def __init__(self, url, who, key):
-        self.url, self.who, self.key = url.rstrip('/'), who, key
-        self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-
-    def open(self, method, path, body=b'', timeout=20.0):
-        h = {'Content-Type': 'application/json'}
-        if self.key:
-            ts = repr(time.time())
-            h.update({'X-XK-Id': self.who, 'X-XK-Ts': ts, 'X-XK-Sig': sign(self.key, method, path, body, ts)})
-        req = urllib.request.Request(self.url + path, data=body if method == 'POST' else None, method=method, headers=h)
-        return self.opener.open(req, timeout=timeout)
+        super().__init__(url, who, key or b'')
+        self.url = self.hub
 
     def get(self, path, timeout=20.0):
-        with self.open('GET', path, timeout=timeout) as r:
-            return json.loads(r.read())
+        return self.call('GET', path, timeout=timeout)
 
     def post(self, path, obj):
         try:
-            with self.open('POST', path, json.dumps(obj, ensure_ascii=False).encode()) as r:
-                return r.status, json.loads(r.read() or b'{}')
+            return 200, self.call('POST', path, obj, timeout=20.0)
         except urllib.error.HTTPError as e:
             try:
                 return e.code, json.loads(e.read() or b'{}')
@@ -446,7 +433,7 @@ class State:
         self.ok, self.err, self.last_ok, self.version, self.snap_ver = False, 'Hub not yet connected', 0.0, 0, 0
         self.cv = threading.Condition()
         self._view = None
-        self.streaming = self.no_tele = False
+        self.no_tele = False
         self.mute = {'muted': False, 'until': 0.0, 'remaining_s': 0.0, 'minutes': 0, 'reason': '', 'by': '', 'ts': 0.0}
 
     def export_lines(self):
@@ -593,7 +580,7 @@ class State:
                 if time.time() - last >= every or self.snap is None:
                     snap, last = self.hub.get('/v1/snapshot'), time.time()
                     self.refresh_policy(False)
-                tele = None if self.streaming or self.no_tele else self.tele_once()
+                tele = None if self.no_tele else self.tele_once()
                 if snap is not None or tele is not None:
                     self.set(snap, tele)
             except Exception as e:  # noqa: BLE001
@@ -619,26 +606,6 @@ class State:
             if e.code != 404:
                 raise
             self.no_tele = True
-
-    def stream_loop(self):
-        """Hub SSE consumer for live telemetry `{ts, hosts}`; falls back to polling on 404."""
-        while True:
-            try:
-                with self.hub.open('GET', '/v1/stream', timeout=30) as r:
-                    self.streaming = True
-                    for line in r:
-                        if line.startswith(b'data:'):
-                            d = json.loads(line[5:])
-                            if isinstance(d.get('hosts'), dict):
-                                self.set(None, d['hosts'])
-            except urllib.error.HTTPError as e:
-                if e.code == 404:
-                    self.streaming = False
-                    return
-            except Exception:  # noqa: BLE001
-                pass
-            self.streaming = False
-            time.sleep(5)
 
 
 # ---------------------------------------------------------------- History endpoints
@@ -960,7 +927,8 @@ class Writes:
 
 
 # ---------------------------------------------------------------- HTTP
-def make_handler(st, wr, dash_cfg, origins=(), personal_cfg=None):
+def make_handler(st, wr, dash_cfg, origins=(), personal_cfg=None, login=None):
+    login = login or _auth.Login(None)
     personal_cfg = personal_cfg if personal_cfg is not None else _personal.PersonalPanelConfig(enabled=False)
     repo_root = os.path.realpath(os.path.join(HERE, '..', '..'))
     public_dash = {k: v for k, v in dash_cfg.items() if k != 'personal_panel'}
@@ -1004,6 +972,18 @@ def make_handler(st, wr, dash_cfg, origins=(), personal_cfg=None):
             u = urlparse(self.path)
             p, q = u.path, {k: v[0] for k, v in parse_qs(u.query).items()}
             rng = q.get('range', '30m')
+            if p == '/api/ping':
+                return self.js(login.ping(q.get('nonce', '')))
+            if p in ('/', '/index.html') and 'token' in q and (login.accepts(q['token']) or login.allowed(self.headers)):
+                rest = urlencode({k: v for k, v in q.items() if k != 'token'})          # keep the token out of the address bar
+                return self.head(303, {'Location': '/' + ('?' + rest if rest else ''), 'Set-Cookie': login.set_cookie(),
+                                       'Cache-Control': 'no-store', 'Content-Length': '0'})
+            public = p in ('/favicon.svg', '/favicon.ico') or p.startswith('/static/') and not p.endswith('.html')
+            if not public and not login.allowed(self.headers):
+                if p in ('/', '/index.html'):
+                    page = login.page(dash_cfg.get('i18n') or {}, self.headers.get('Accept-Language') or '', rejected='token' in q)
+                    return self.send(401, page, 'text/html; charset=utf-8')
+                return self.js({'error': 'Not signed in. Open the link that `x-sched up` prints.'}, 401)
             if p.startswith('/api/') and p not in ('/api/config.js', '/api/dashboard-events', '/api/personal') and rng not in SPANS and p != '/api/timeline':
                 return self.js({'error': 'Invalid range'}, 400)
             if p == '/api/personal':
@@ -1077,7 +1057,8 @@ def make_handler(st, wr, dash_cfg, origins=(), personal_cfg=None):
                 with open(f, 'r', encoding='utf-8') as fh:
                     html_txt = fh.read()
                 cfg_s = json.dumps(dict(public_dash, lines=st.export_lines()), ensure_ascii=False, separators=(',', ':')).replace('</', '<\\/')
-                html_txt = html_txt.replace('<script src="/api/config.js"></script>', f'<script>window.__DASH_CONFIG={cfg_s};</script>', 1)
+                boot = f'window.__DASH_CONFIG={cfg_s};' + (_auth.RELOAD_ON_401_JS if login.required else '')
+                html_txt = html_txt.replace('<script src="/api/config.js"></script>', f'<script>{boot}</script>', 1)
                 if 'trend-chart.css' not in html_txt and '</head>' in html_txt:
                     tc_p = os.path.join(STATIC, 'trend-chart.css')
                     tc_v = format(os.stat(tc_p).st_mtime_ns ^ os.stat(tc_p).st_size, 'x')[-10:] if os.path.exists(tc_p) else '1'
@@ -1109,6 +1090,9 @@ def make_handler(st, wr, dash_cfg, origins=(), personal_cfg=None):
 
         def do_POST(self):
             p = urlparse(self.path).path
+            if not login.allowed(self.headers):
+                self.close_connection = True             # the body stays unread
+                return self.js({'error': 'Not signed in. Open the link that `x-sched up` prints.'}, 401)
             if p == '/api/demo/action' and dash_cfg.get('demo') and hasattr(st.hub, 'trigger'):
                 try:
                     n = int(self.headers.get('Content-Length') or 0)
@@ -1156,6 +1140,8 @@ def make_server(argv=None):
     ap.add_argument('--id', default=os.environ.get('XK_ID', 'panel'))
     ap.add_argument('--key-file', default=os.environ.get('XK_KEY_FILE', '~/.xkernel/keys/panel.key'))
     ap.add_argument('--bind', default='127.0.0.1')
+    ap.add_argument('--no-login', action='store_true',
+                    help='Serve without sign-in. Anyone who can reach the port can then lend GPUs and change policy')
     ap.add_argument('--port', type=int, default=8787)
     ap.add_argument('--db', default=os.path.expanduser('~/.xkernel/panel-history.sqlite'))
     ap.add_argument('--dash-config', default=os.environ.get('CS_DASH_CONFIG', ''),
@@ -1172,6 +1158,7 @@ def make_server(argv=None):
     a = ap.parse_args(argv)
     i18n = _default_i18n()
 
+    key = None
     if a.demo:
         from . import demo as _demo
         dash = _demo.demo_dash_config(i18n)
@@ -1198,7 +1185,6 @@ def make_server(argv=None):
         pal_path = None if a.db == ':memory:' else os.path.join(os.path.dirname(os.path.abspath(a.db)), 'line-colors.json')
         pal = _line_palette.LinePaletteRegistry(path=pal_path, seeds=dash.get('lines'))
         st = State(Hub(a.hub, a.id, key), History(a.db), Adapter(dash, dict(x.split('=', 1) for x in a.host_alias if '=' in x)), tmpl, palette=pal)
-        threading.Thread(target=st.stream_loop, daemon=True).start()
         threading.Thread(target=st.poll_loop, args=(a.snap_every,), daemon=True).start()
 
     from .. import __version__ as _xs_version
@@ -1211,14 +1197,16 @@ def make_server(argv=None):
         cli_allow_remote=a.allow_remote_personal,
         demo=a.demo,
     )
+    login = _auth.Login(key, required=not (a.demo or a.no_login))
     srv = FastThreadingHTTPServer(
         (a.bind, a.port),
-        make_handler(st, Writes(st), dash, tuple(a.public_origin), personal_cfg=personal_cfg),
+        make_handler(st, Writes(st), dash, tuple(a.public_origin), personal_cfg=personal_cfg, login=login),
     )
     srv.daemon_threads = True
     srv.state = st
     mode = 'DEMO (synthetic 4-node lab)' if a.demo else f'hub={a.hub} db={a.db}'
-    print(f'x-sched Panel: http://{a.bind}:{srv.server_port}/  [{mode}]', flush=True)
+    query = f'?token={login.token}' if login.required else ''
+    print(f'x-sched Panel: http://{a.bind}:{srv.server_port}/{query}  [{mode}]', flush=True)
     return srv
 
 

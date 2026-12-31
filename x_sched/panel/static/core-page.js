@@ -2,6 +2,9 @@
    Read-only sources: /api/brief and /api/metrics (scheduler core metrics.db). */
 (() => {
   "use strict";
+  // This page needs event and chat endpoints that a deployment has to provide itself, so its tab is opt-in.
+  const tab = document.querySelector('[data-v8tab="core"]');
+  if (tab) tab.hidden = !(window.__DASH_CONFIG || {}).core_page;
   const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
   const f = (v, n = 0) => (v == null || !Number.isFinite(+v) ? "–" : Number(v).toFixed(n));
   const RANGES = [["1h", 3600], ["6h", 21600], ["24h", 86400], ["Overnight", -1], ["7d", 604800]];

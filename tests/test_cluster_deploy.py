@@ -205,7 +205,8 @@ class ClusterConfigAndDeployTests(unittest.TestCase):
             fake_ssh.write_text(
                 "#!/usr/bin/env bash\n"
                 "for arg in \"$@\"; do\n"
-                "  if [ \"$arg\" = \"-N\" ]; then exec sleep 30; fi\n"
+                # Keep the arguments in the command line, as ssh does: a tunnel is recognized by them.
+                f"  if [ \"$arg\" = \"-N\" ]; then exec {sys.executable} -c 'import time; time.sleep(30)' \"$@\"; fi\n"
                 "done\n"
                 "cmd=\"${@: -1}\"\n"
                 f"HOME={remote_home} exec bash -c \"$cmd\"\n",

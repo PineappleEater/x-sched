@@ -5,6 +5,27 @@ All notable changes to `x-sched` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.5.0] - Unreleased
+
+### Security
+
+- **Agents, CLI, MCP server and dashboard accept only replies signed by their own Hub.** Requests were already signed, replies were not. On a shared server another account could listen on the Hub's port while the Hub or its SSH tunnel was down and have agents run commands or install code as you.
+- **The dashboard needs a sign-in link.** `x-sched up` prints it. Before, every account on the machine that runs the Hub could open the dashboard, see job commands and change policy. `hub.panel_login: false` turns this off. `x-sched demo` still opens without it.
+- `~/.xkernel` is readable only by its owner. It holds job commands, logs and the job database.
+
+### Changed
+
+- After an upgrade, `x-sched up` restarts a Hub or dashboard of an older version. Running jobs continue. Agents that already run update themselves as before, and an older agent keeps working with the new Hub.
+- Local agents run from `~/.xkernel/agent.py`. Self-update no longer rewrites the installed package.
+- The dashboard's Scheduler Core page is hidden unless `core_page` is set in the dashboard config. The endpoints it needs are not part of x-sched.
+
+### Fixed
+
+- `x-sched up` reports why it failed. It printed "x-sched is up" even when the Hub could not start.
+- `x-sched up` explains when another program uses the Hub's or the dashboard's port, and restarts its own Hub after a port or key change.
+- `x-sched up`, `down` and `node rm` recognize their processes by command line. After a reboot they could take another process with the same PID for an agent, or stop it.
+- The dashboard counted nodes without a GPU as offline.
+
 ## [3.4.1] - 2026-12-26
 
 - Wait for a committed policy revision before reloading the browser in release verification. A preview alone cannot satisfy the check.

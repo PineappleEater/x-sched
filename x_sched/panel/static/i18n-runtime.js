@@ -324,6 +324,7 @@
     [/^更新于\s*(.+)$/, "Updated $1"],
     [/^他人\s*([\d.]+)\s*·\s*空闲\s*([\d.]+)\s*GiB$/, "Others $1 · Free $2 GiB"],
     [/^≥50% 的卡\s*(\d+)\s*\/\s*(\d+)\s*·\s*CPU\s*([\d.]+)%$/, "≥50% util: $1/$2 GPUs · CPU $3%"],
+    [/^≥50% 的卡\s*(\d+)\s*\/\s*(\d+)\s*·\s*CPU\s*缺测$/, "≥50% util: $1/$2 GPUs · CPU –"],
     [/^最大空块\s*([\d.]+)\s*GiB$/, "Largest free block $1 GiB"],
     [/^\/\s*(\d+)\s*张$/, "/ $1 GPUs"],
     [/^待调度\s*(\d+)\s*·\s*等依赖\s*(\d+)$/, "$1 queued · $2 waiting dep"],

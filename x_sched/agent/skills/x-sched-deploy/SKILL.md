@@ -32,7 +32,7 @@ x-sched up
 ```
 Auto-probes local GPUs, writes `~/.xkernel/cluster.json` + `~/.xkernel/xctl.json` (no `source env.sh` needed in future terminals), and launches:
 - Hub API at `http://127.0.0.1:18800`
-- Bilingual Web Dashboard at `http://127.0.0.1:8791`
+- Bilingual Web Dashboard at `http://127.0.0.1:8791`. `up` prints its sign-in link (`/?token=...`); `x-sched up --json` has it in `panel.url`
 
 ### 3. Onboard Remote SSH GPU Servers in One Command
 If the user hasn't named their servers, list aliases with `grep -E '^Host ' ~/.ssh/config` (ignore `*`) and confirm which hosts to add. Then run (or call MCP tool `add_node`):
@@ -57,7 +57,7 @@ x-sched install-agent --antigravity        # Antigravity (~/.agents/skills + MCP
 x-sched status
 x-sched run --cpu-only --wait -- hostname
 ```
-Tell the user the Dashboard URL (`http://127.0.0.1:8791`; if Hub is on a remote server, forward with `ssh -L 8791:127.0.0.1:8791 <hub-host>`). Hovering the agent badge next to the job name confirms the agent name and session ID.
+Give the user the Dashboard link that `x-sched up` printed, including its token (if Hub is on a remote server, forward the port first with `ssh -L 8791:127.0.0.1:8791 <hub-host>`). Without the link the Dashboard only shows a sign-in page. Do not post the link anywhere else. Hovering the agent badge next to the job name confirms the agent name and session ID.
 
 ## Day-2 Cheat Sheet
 - **Add / remove a node**: `x-sched node add <host>` / `x-sched node rm <host>`

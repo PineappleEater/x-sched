@@ -306,6 +306,9 @@ def _cmd_up(argv: list[str]) -> int:
             print(f"Dry-run OK: {res.get('cluster_config')}")
             print(f"  Hosts: {', '.join(res.get('hosts') or [])}")
             return 0 if res.get("ok") else 1
+        if res.get("error"):
+            print(f"x-sched did not start: {res['error']}", file=sys.stderr)
+            return 1
         mark = "OK" if res.get("ok") else "WARN"
         note = " (auto-initialized ~/.xkernel)" if auto_created else ""
         print(f"[{mark}] x-sched is up{note}")
@@ -314,6 +317,8 @@ def _cmd_up(argv: list[str]) -> int:
         panel_info = res.get("panel") or {}
         if panel_info.get("url"):
             print(f"  Dashboard: {panel_info['url']} ({panel_info.get('status', 'up')})")
+        elif panel_info.get("error"):
+            print(f"  Dashboard: not started: {panel_info['error']}", file=sys.stderr)
         if guard := res.get("guard"):
             print(f"  GPU guard: {guard.get('error') or guard['status']}")
         online = res.get("nodes_online") or []

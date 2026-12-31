@@ -603,7 +603,8 @@ def main(argv: list[str] | None = None) -> int:
         drv.start()
     state = lab_paths(root)["state"]
     print("x-sched live demo lab is running (real Hub, panel and agents; emulated GPUs)")
-    print(f"  Dashboard: http://127.0.0.1:{a.panel_port}")
+    panel = res.get("panel") or {}
+    print(f"  Dashboard: {panel.get('url') or panel.get('error') or 'not started'}")
     node_desc = ", ".join("{} ({}x {})".format(h, hw["n"], hw["gpu"].replace("NVIDIA ", "")) for h, hw in NODES.items())
     print(f"  Nodes:     {node_desc}")
     print("  Try it in another terminal:")

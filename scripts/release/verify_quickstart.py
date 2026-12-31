@@ -4,12 +4,14 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -55,17 +57,24 @@ def verify(root, cli, browser):
     port, panel = ports()
     lab = root / "lab"
     url = f"http://127.0.0.1:{panel}"
-    proc = subprocess.Popen([cli, "demo", "--live", "--dir", str(lab), "--port", port,
-                             "--panel-port", panel, "--no-workload"], cwd=root, env=env)
+    printed = root / "demo.log"
+    with printed.open("w") as out:
+        proc = subprocess.Popen([cli, "demo", "--live", "--dir", str(lab), "--port", port,
+                                 "--panel-port", panel, "--no-workload"], cwd=root, env=env, stdout=out)
     env["XK_STATE_DIR"] = str(lab / "state")
     try:
+        link = token = ""
+
         def get(path):
-            with urllib.request.urlopen(url + path, timeout=5) as response:
+            request = urllib.request.Request(url + path, headers={"Authorization": f"Bearer {token}"})
+            with urllib.request.urlopen(request, timeout=5) as response:
                 return json.load(response)
 
         deadline = time.monotonic() + 60
         while time.monotonic() < deadline and proc.poll() is None:
             try:
+                if found := re.search(r"Dashboard: (\S+[?]token=(\S+))", printed.read_text()):
+                    link, token = found.groups()
                 hosts = get("/api/live")["machines"]
                 if len(hosts) == 4 and sum(len(h["gpus"]) for h in hosts.values()) == 15:
                     break
@@ -76,12 +85,19 @@ def verify(root, cli, browser):
             raise RuntimeError("Expected 4 demo agents and 15 emulated GPUs")
         assert get("/api/timeline?range=24h")
         print("Four agents, 15 emulated GPUs and timeline passed", flush=True)
+        try:
+            urllib.request.urlopen(url + "/api/live", timeout=5)
+            raise AssertionError("The dashboard answered without a sign-in")
+        except urllib.error.HTTPError as error:
+            assert error.code == 401, error.code
+        print("Dashboard sign-in passed", flush=True)
         if browser:
             from playwright.sync_api import expect, sync_playwright
             with sync_playwright() as pw:
                 chrome = pw.chromium.launch(executable_path=browser)
                 try:
                     page = chrome.new_page(viewport={"width": 1536, "height": 960})
+                    page.goto(link)
                     for label in ("gentle", "greedy", "balanced"):
                         page.goto(url + "/?lang=en")
                         page.locator('[data-v8tab="policy"]').first.click()

@@ -6,6 +6,7 @@ import hashlib, json, os, signal, subprocess, sys, threading, time, uuid
 from ._header import (
     CPU_RCPT_V,
     Client,
+    UnverifiedHub,
     _job_gpu_list,
     _read_json,
     _safe_log,
@@ -30,8 +31,11 @@ class Agent(TelemetryMixin, ProtectMixin, CodeSyncMixin, RunnerMixin):
                 os.environ['PATH'] = (os.environ.get('PATH', '') + os.pathsep + d).lstrip(os.pathsep)
         for d in ('running', 'logs', 'checkpoints', 'progress', 'peaks', 'scripts', 'memory', 'data'):
             os.makedirs(os.path.join(self.root, d), exist_ok=True)
-        key = open(os.path.expanduser(cfg['key_file']), 'rb').read().strip()
-        self.client = Client(cfg['hub'], cfg.get('id', self.host), key)
+        try:
+            os.chmod(self.root, 0o700)       # job commands and logs live here; other accounts on a shared server must not read them
+        except OSError:
+            pass
+        self.client = Client(cfg['hub'], cfg.get('id', self.host), self._read_key())
         total = float(cfg.get('gpu_total_gib', 24.0))
         self.gpus = {}
         for idx, v in (cfg.get('gpus') or {}).items():
@@ -214,13 +218,27 @@ class Agent(TelemetryMixin, ProtectMixin, CodeSyncMixin, RunnerMixin):
                 cap = round(min(cap, max(floor, ours)), 1)
         return cap
 
+    def _read_key(self):
+        with open(os.path.expanduser(self.cfg['key_file']), 'rb') as f:
+            return f.read().strip()
+
     def sync(self, wait):
         with self.lock:
             events, acks, hb = list(self.outbox), sorted(self.acks), self.heartbeat()
         try:
             resp = self.client.call('POST', '/v1/poll', dict(host=self.host, hb=hb, events=events, acks=acks, wait=wait), timeout=wait + 20)
-        except Exception:  # noqa: BLE001 — offline: keep jobs running and buffer events in local outbox
+        except UnverifiedHub as e:
+            if self.connected is not None:               # log once per episode, not on every retry
+                _safe_log(dict(event='hub_unverified', error=str(e)))
+            self.connected = None
+            return False
+        except Exception as e:  # noqa: BLE001 — offline: keep jobs running and buffer events in local outbox
             self.connected = False
+            if getattr(e, 'code', None) == 401:          # `x-sched up` may have issued new keys while this agent was running
+                try:
+                    self.client.key = self._read_key()
+                except OSError:
+                    pass
             return False
         self.connected = True
         with self.lock:
@@ -369,9 +387,10 @@ class Agent(TelemetryMixin, ProtectMixin, CodeSyncMixin, RunnerMixin):
         if hashlib.sha256(code).hexdigest() != want:
             return
         me = os.path.abspath(__file__)
-        with open(me + '.new', 'wb') as f:
+        tmp = f'{me}.{os.getpid()}.new'      # several local agents may share this file
+        with open(tmp, 'wb') as f:
             f.write(code)
-        os.replace(me + '.new', me)
+        os.replace(tmp, me)
         with self.lock:
             for j in self.jobs.values():
                 self.save_job(j)
