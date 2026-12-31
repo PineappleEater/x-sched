@@ -54,20 +54,24 @@ class PackCodeTests(PackingCase):
         code = ["src/tokenizer.py", "src/token_utils.py", "src/mimic_loader.py", "src/tests/helper.py", "src/private/x.py", "src/keys.py", "src/venv_check.py",
                 "src/tokenizer.json", "src/credentials.py", "src/special_tokens_map.json", "src/keymap.json", "src/api_keys.py", "src/.env.example",
                 "src/.env_sample", "src/.env.local.template", "src/.environment", "src/train.py.bak",
-                "src/max_token.yaml", "src/eos_token.txt", "src/stop_token.yaml", "src/special_token.json", "src/sort_key.json", "src/primary_key.json"]
+                "src/max_token.yaml", "src/eos_token.txt", "src/stop_token.yaml", "src/special_token.json", "src/sort_key.json", "src/primary_key.json",
+                "src/token_counts.json", "src/token_type_ids_2.json", "src/eos_token_2.txt", "src/maxtokens.yaml", "src/train_tokens.txt", "src/pretokenized.json",
+                "src/tokens/train.txt", "src/eye.asc"]                    # recordings of eye trackers and maps have this ending
         secret = ["src/.env", "src/.env.local", "src/.envrc", "src/server.key", "src/id_ed25519.pub", "src/.aws/config", "src/.npmrc", "src/.kube/config", "src/kaggle.json",
                   "src/.config/gh/hosts.yml", "src/.zsh_history", "src/.pgpass", "src/_netrc", "src/.my.cnf", "src/.htpasswd", "src/.s3cfg", "src/kubeconfig",
-                  "src/.cache/huggingface/stored_tokens", "src/terraform.tfstate", "src/prod.tfvars", "src/release.keystore", "src/key.asc", "src/id.ppk", "src/rclone.conf",
+                  "src/.cache/huggingface/stored_tokens", "src/terraform.tfstate", "src/prod.tfvars", "src/release.keystore", "src/id.ppk", "src/rclone.conf",
                   "src/.databrickscfg", "src/.mcp.json", "src/.claude/settings.local.json", "src/.env_local", "src/.env-prod", "src/.env~", "src/.env.bak", "src/.env2",
                   "src/.envs/production/db", "src/.dockercfg", "src/openai.key.bak"]
         like = ["src/hf_token", "src/token.json", "src/credentials.json", "src/prod.env", "src/.streamlit/secrets.toml", "src/my-service-account.json", "src/gcp-key.json",
                 "src/api_key.txt", "src/client_secret_12-ab.apps.googleusercontent.com.json", "src/openai_key.txt", "src/private_key", "src/secrets/db.yaml", "src/key.json",
-                "src/passwords.txt", "src/.ssh_key", "src/deploy_key", "src/keys/prod.txt", "src/private/x.txt", "src/tokens.json", "src/cookies.txt", "src/token.json.old"]
+                "src/passwords.txt", "src/.ssh_key", "src/deploy_key", "src/keys/prod.txt", "src/private/x.txt", "src/tokens.json", "src/cookies.txt", "src/token.json.old",
+                "src/hf_tokens", "src/hftoken.txt", "src/wandb_tokens.yaml", "src/api_tokens.txt", "src/access_token2", "src/mytoken", "src/token_hf.txt", "src/token-prod",
+                "src/token.prod", "src/token_2.txt", "src/hf_tokens2/a.txt"]
         self.write(**{n: "x" for n in [*code, *secret, *like, "src/mean.npy", "src/mean.npy.1", "src/__pycache__/a.pyc", "src/venv/pyvenv.cfg", "src/myenv/pyvenv.cfg", "src/myenv/a.py"]})
-        self.write(**{"src/notes.txt": "-----BEGIN OPENSSH " + "PRIVATE KEY-----\nx"})
+        self.write(**{"src/notes.txt": "-----BEGIN OPENSSH " + "PRIVATE KEY-----\nx", "src/key.asc": "-----BEGIN PGP " + "PRIVATE KEY BLOCK-----\nx"})
         names, left = self.packed("src")
         self.assertEqual(names, sorted(code))
-        self.assertEqual(left, {**dict.fromkeys([*secret, "src/notes.txt"], "secret"), **dict.fromkeys(like, "looks like a secret"), "src/mean.npy": "data", "src/mean.npy.1": "data"})
+        self.assertEqual(left, {**dict.fromkeys([*secret, "src/notes.txt", "src/key.asc"], "secret"), **dict.fromkeys(like, "looks like a secret"), "src/mean.npy": "data", "src/mean.npy.1": "data"})
         self.assertEqual(self.packed("src/mean.npy", "src/.env"), (["src/mean.npy"], {"src/.env": "secret"}), "a data file goes along if it is named")
 
         self.settings["code_exclude"] = ["(^|/)private/", "mimic"]

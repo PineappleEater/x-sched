@@ -19,6 +19,7 @@ import argparse, base64, functools, gzip, hashlib, io, json, os, re, sys, tarfil
 
 from . import workdir
 from .agent import Client, dir_id, tree_sha256
+from .secret_names import SECRET, SOURCE_EXT, looks_secret
 
 
 def _state_dir():
@@ -156,32 +157,9 @@ CODE_MAX_TOTAL = 64 * 2**20
 _CODE_CACHE = re.compile(r'(^|/)(\.git|\.hg|\.svn|\.x-sched|__pycache__|\.?venv|\.tox|\.(mypy|pytest|ruff)_cache|\.ipynb_checkpoints|node_modules)(/|$)|'
                          r'\.py[co]$|(^|/)\.DS_Store$')
 _BACKUP = re.compile(r'(~|\.(bak|backup|old|orig|save|sw[a-p]|\d+))+$', re.I)
-_CODE_SECRET = re.compile(r'(^|/)(\.(ssh|gnupg|aws|azure|oci|kube|docker|secrets|envs|xkernel)|\.config/(gh|gcloud|rclone)|\.cache/huggingface)(/|$)|'
-                          r'(^|/)(\.env(rc|(?![a-z])(?![^/]*(example|sample|template|dist)$)[^/]*)|[._]netrc|\.(npmrc|pypirc|boto|pgpass|my\.cnf|htpasswd|'
-                          r's3cfg|databrickscfg|dockercfg|git-credentials|mcp\.json)|\.claude/settings\.local\.json|\.[^/]*_history|(kaggle|auth)\.json|kubeconfig|rclone\.conf|'
-                          r'id_(rsa|dsa|ecdsa|ed25519)[^/]*|[^/]*\.(pem|p12|pfx|ppk|jks|keystore|key|asc|tfvars|tfstate(\.[^/]*)?))$', re.I)
 LIKE_SECRET, LIKE_RESULT, WRITTEN, IGNORED, UNSURE = 'looks like a secret', 'probably a result', 'the code writes it', 'ignored by Git', 'Git cannot say if it is ignored'
-_SECRET_WORDS = frozenset('secret secrets credential credentials password passwords passwd apikey apikeys serviceaccount cookie cookies'.split())
-_NOT_KEYS = frozenset('primary foreign sort partition group answer hash cache lookup index join map'.split())                # sort_key.json
-_NOT_TOKENS = frozenset('max min num n eos bos pad unk mask sep cls stop start end special added new extra reserved image audio video text '
-                        'visual vocab word prompt total bad forced suppress begin'.split())                                       # eos_token.txt
-_PLAIN_EXT = ('', '.json', '.txt', '.yaml', '.yml', '.toml', '.ini', '.cfg', '.conf', '.csv', '.env')
-_SOURCE_EXT = ('.py', '.pyi', '.pyx', '.ipynb', '.sh', '.md', '.rst', '.c', '.cc', '.cpp', '.cu', '.h', '.hpp', '.js', '.ts', '.tsx', '.go', '.rs', '.java', '.jl', '.r')
 _CODE_DATA = re.compile(r'\.(pt|pth|ckpt|safetensors|bin|gguf|onnx|npy|npz|h5|hdf5|parquet|arrow|feather|tfrecord|lmdb|mdb|mat|nii|dcm|edf|tiff?|'
                         r'tar|tgz|zst|zip|gz|7z|mp4|mov|avi|mkv|mp3|wav|flac|db|sqlite|sqlite3|pkl|pickle|joblib)$', re.I)
-
-
-def _looks_secret(rel):
-    """Whether a name suggests a password, key or token. Source code does not count, nor do settings such as `eos_token.json`."""
-    *dirs, name = rel.lower().split('/')
-    stem, ext = os.path.splitext(name.lstrip('.'))
-    if ext in _SOURCE_EXT:
-        return False
-    words = re.split(r'[-_. ]+', stem)
-    last, before = words[-1], words[-2] if len(words) > 1 else ''
-    return bool({'secret', 'secrets', 'keys', 'private', 'credentials'}.intersection(dirs) or ext in _PLAIN_EXT and (
-        ext == '.env' or _SECRET_WORDS.intersection(words) or {'service', 'account'} <= set(words) or last in ('key', 'keys') and before not in _NOT_KEYS
-        or last == 'token' and before not in _NOT_TOKENS or last == 'tokens' and before in ('', 'access', 'api', 'auth', 'refresh', 'stored')))
 
 
 def _not_code(rel):
@@ -195,7 +173,7 @@ def _not_code(rel):
                 return 'excluded'
         except (re.error, TypeError) as e:
             raise SystemExit(f'code_exclude in cluster.json has {rx!r}, which is not a regular expression: {e}') from None
-    return 'secret' if _CODE_SECRET.search(rel) else LIKE_SECRET if _looks_secret(rel) else 'data' if _CODE_DATA.search(rel) else ''
+    return 'secret' if SECRET.search(rel) else LIKE_SECRET if looks_secret(rel) else 'data' if _CODE_DATA.search(rel) else ''
 
 
 def _norm_code_rel(rel: str) -> str | None:
@@ -326,7 +304,7 @@ def pack_code(paths, root, left_out=None, chosen=(), inputs=(), skip=(), used=()
         named = os.path.isfile(p) or raw in inputs
         for f in [rel] if os.path.isfile(p) else [os.path.normpath(os.path.join(rel, x)) for x in (_files_below if named else _project_files)(p)]:
             if not named and (made := next((out for out in skip if _below(f, out)), None)):
-                source = f.lower().endswith(_SOURCE_EXT)
+                source = f.lower().endswith(SOURCE_EXT)
                 if not (source and any(_below(d, made) and f.startswith(d + '/') for d in used)):
                     if source or '*' in made and f.lower().endswith(_SETTINGS_EXT):      # maybe not a result
                         left[f] = 'below # outputs='
@@ -1141,12 +1119,12 @@ def ship_code(specs, root=None, say=lambda text: print(text, file=sys.stderr)):
         small = [p for p in inputs if _is_small(os.path.join(root, p))]
         mine, others = ([o.removeprefix(prefix) for job in jobs_ for o in results.get(job) or () if o.startswith(prefix)] for jobs_ in ([name], h.get('after') or ()))
         # The job, or one before it, writes these. An old copy from here could pass for the result.
-        old = {f for f in used['paths'] if f in mine + others or not f.lower().endswith(_SOURCE_EXT) and any(
+        old = {f for f in used['paths'] if f in mine + others or not f.lower().endswith(SOURCE_EXT) and any(
             _below(f, out) for out in (others if f in used['settings'] else mine + others))}
         paths = list(dict.fromkeys(code + small + [f for f in sorted(used['paths'], key=lambda f: f not in used['scripts']) if f not in old]))
         if has_perf_kit and 'tools/perf_kit' not in paths and _uses_perf_kit(script, paths, root):
             paths.append('tools/perf_kit')
-        dirs = sorted({os.path.dirname(f) for f in used['paths'] if '/' in f and f.lower().endswith(_SOURCE_EXT)})
+        dirs = sorted({os.path.dirname(f) for f in used['paths'] if '/' in f and f.lower().endswith(SOURCE_EXT)})
         plan.append((sp, h, paths, used['maybe'], dict(chosen=code, inputs=small, skip=mine + others, used=dirs)))
         left_out.update({f: 'below # outputs=' for f in old - used['maybe'] if f not in paths})
         left_out.update({f: 'outside of this directory' for f in used['outside']})
