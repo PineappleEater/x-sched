@@ -14,9 +14,14 @@ from ._header import (
     _FNF_PATH_RE,
     _job_gpu_list,
     _pick_master_port,
+    _proc_attempt_env,
+    _proc_stat_fields,
+    _proc_uid,
     _read_json,
     attempt_procs,
+    collect_job_descendants,
     group_alive,
+    job_group,
     kill_strays,
     tree_sha256,
 )
@@ -233,6 +238,7 @@ class RunnerMixin:
         job_base = re.sub(r'-r\d+$', '', str(c['name'] or ''))
         cuda_vis = ','.join(gids)
         env.update(XP_MACHINE=cfg.get('job_machine', self.host), XP_WORK=self.work, XP_JOB=c['name'], XP_JOB_BASE=job_base, XP_CPU=cpu_s, XP_CPU_DECLARED=str(c.get('cpu', 1)), XP_GPU_GIB=str(gib),
+                   XP_LOCAL_HOST=('127.0.0.2' if self._is_wsl_mirrored_loopback() else '127.0.0.1'),
                    XP_GPU_BURST_GIB=str(cap_gib), XP_GPU_FRACTION=frac_s, SM_GPU_FRACTION=frac_s, WIN_GPU_GIB=str(gib),
                    CUDA_VISIBLE_DEVICES=cuda_vis,
                    JOB_PROGRESS=self.path('progress', c['name'] + '.json'), XP_PEAK_FILE=self.path('peaks', c['name'] + '.peak.json'),
@@ -689,8 +695,12 @@ class RunnerMixin:
             tail = ''
         non_empty = [ln.rstrip() for ln in tail.splitlines() if ln.strip()]
         last_50 = non_empty[-50:]
-        last_line = last_50[-1].strip() if last_50 else ''
-        tail_excerpt = '\n'.join(last_50[-12:])[-500:]
+        meaningful = [
+            ln for ln in last_50
+            if not ln.lstrip().startswith(('[colab] timing ', '[colab] 计时 '))
+        ] or last_50
+        last_line = meaningful[-1].strip() if meaningful else ''
+        tail_excerpt = '\n'.join(meaningful[-12:])[-1200:]
         elapsed = round(max(0.0, time.time() - float(j.get('t0') or time.time())), 1)
         src_log = ''
         try:

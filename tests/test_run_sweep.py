@@ -14,6 +14,9 @@ from x_sched import cli
 from x_sched.kernel import xctl
 
 
+SESSION = "codex:00000000-0000-4000-8000-000000000001"
+
+
 class RunSweep(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -21,14 +24,14 @@ class RunSweep(unittest.TestCase):
         self.addCleanup(os.chdir, os.getcwd())
         os.chdir(tmp.name)
         env = patch.dict(os.environ, HOME=tmp.name, XK_STATE_DIR=str(Path.cwd() / "state"),
-                         CUDA_VISIBLE_DEVICES="", NVIDIA_VISIBLE_DEVICES="none")
+                         CUDA_VISIBLE_DEVICES="", NVIDIA_VISIBLE_DEVICES="none", XSCHED_SESSION_KEY=SESSION)
         env.start()
         self.addCleanup(env.stop)
         for key in ("post", "get"):
             mock = patch.object(xctl, key)
             setattr(self, key, mock.start())
             self.addCleanup(mock.stop)
-        self.post.side_effect = lambda _, data: {"accepted": [t["name"] for t in data["tasks"]]}
+        self.post.side_effect = lambda _, data, actor=None: {"accepted": [t["name"] for t in data["tasks"]]}
         Path("configs").mkdir()
         self.paths = [f"configs/{i:02}.yaml" for i in range(24)]
         for path in self.paths:
@@ -65,13 +68,17 @@ class RunSweep(unittest.TestCase):
         self.post.assert_called_once()
         route, body = self.post.call_args.args
         self.assertEqual(route, "/v1/submit")
+        self.assertIn("Codex", self.post.call_args.kwargs["actor"])
         tasks = body["tasks"]
         self.assertEqual(len({t["name"] for t in tasks}), 2)
         for task, path in zip(tasks, ["00.yaml", self.paths[0]]):
             self.assertTrue(task["name"].startswith("trial-"))
             self.assertEqual(task["script"].splitlines()[-1], f"python train.py --config {path}")
-            self.assertEqual(task["header"], dict(line="demo", priority=3, cpu=6, gpu_gib=8,
-                             gpus=2, host_mem_gib=4, exclusive_gpu="1", after=["a", "b"], pools=["p", "q"]))
+            header = dict(task["header"])
+            self.assertIn("Codex", header.pop("issuer_label"))
+            self.assertEqual(header, dict(line="demo", priority=3, cpu=6, gpu_gib=8,
+                             gpus=2, host_mem_gib=4, exclusive_gpu="1", after=["a", "b"], pools=["p", "q"],
+                             issuer_session=SESSION, submitted_via="direct"))
 
     def test_config_is_data_in_every_argument(self):
         path = "a '$(touch injected); [x] & b.yaml"
@@ -105,7 +112,7 @@ class RunSweep(unittest.TestCase):
         self.post.assert_not_called()
 
     def test_wait_only_for_confirmed_jobs_on_partial_submission(self):
-        def partial(_, data):
+        def partial(_, data, actor=None):
             a, b, c, d = [t["name"] for t in data["tasks"]]
             return {"accepted": [a, d, d], "rejected": {b: ["already running"]}}
 

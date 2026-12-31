@@ -1,7 +1,7 @@
 """GPU/CPU/process/PSS/D-state/rate sampling and host-side receipts."""
 from __future__ import annotations
 
-import json, os, re, shutil, subprocess, threading, time
+import json, os, re, shutil, subprocess, sys, threading, time
 
 from ._header import (
     CPU_RCPT_V,
@@ -150,6 +150,62 @@ def _nvidia_smi_exe(src):
     return exe or shutil.which('nvidia-smi')
 
 
+_LIBCUDA_VRAM_PROBE = (
+    "import ctypes, json, sys\n"
+    "ids = sys.argv[1:]\n"
+    "cu = ctypes.CDLL('libcuda.so.1')\n"
+    "if cu.cuInit(0) != 0: sys.exit(2)\n"
+    "cnt = ctypes.c_int()\n"
+    "if cu.cuDeviceGetCount(ctypes.byref(cnt)) != 0 or cnt.value <= 0: sys.exit(3)\n"
+    "out = {}\n"
+    "for pos, gid in enumerate(ids):\n"
+    "    if pos >= cnt.value: break\n"
+    "    dev = ctypes.c_int()\n"
+    "    if cu.cuDeviceGet(ctypes.byref(dev), pos) != 0: continue\n"
+    "    nbuf = ctypes.create_string_buffer(128)\n"
+    "    name = nbuf.value.decode('utf-8', 'replace').strip() if (hasattr(cu, 'cuDeviceGetName') and cu.cuDeviceGetName(nbuf, 128, dev) == 0) else 'GPU'\n"
+    "    ctx = ctypes.c_void_p()\n"
+    "    if cu.cuCtxCreate_v2(ctypes.byref(ctx), 0, dev) != 0: continue\n"
+    "    try:\n"
+    "        free, total = ctypes.c_size_t(), ctypes.c_size_t()\n"
+    "        if cu.cuMemGetInfo_v2(ctypes.byref(free), ctypes.byref(total)) == 0 and total.value > 0:\n"
+    "            tm = total.value / (1024.0 * 1024.0)\n"
+    "            fm = free.value / (1024.0 * 1024.0)\n"
+    "            out[gid] = {'total_mib': round(tm, 2), 'used_mib': round(max(0.0, tm - fm), 2), 'free_mib': round(fm, 2), 'name': name or 'GPU'}\n"
+    "    finally:\n"
+    "        cu.cuCtxDestroy_v2(ctx)\n"
+    "print(json.dumps(out))\n"
+)
+
+
+def _is_nvml_mismatch_output(stdout, stderr):
+    """True only when nvidia-smi specifically failed due to NVML driver/library version mismatch."""
+    txt = f"{stderr or ''}\n{stdout or ''}".lower()
+    return 'driver/library version mismatch' in txt or ('nvml' in txt and 'version mismatch' in txt)
+
+
+def _probe_gpus_via_libcuda(gpu_ids, *, timeout_s=12):
+    """Query GPU VRAM via libcuda.so.1 in a short-lived subprocess so the agent never retains a CUDA context."""
+    ids = [str(g) for g in (gpu_ids or ()) if re.fullmatch(r'[0-9]+', str(g))]
+    if not ids:
+        return None
+    env = dict(os.environ)
+    env['CUDA_VISIBLE_DEVICES'] = ','.join(ids)
+    try:
+        proc = subprocess.run(
+            [sys.executable, '-I', '-B', '-c', _LIBCUDA_VRAM_PROBE, *ids],
+            capture_output=True, text=True, timeout=timeout_s, env=env,
+        )
+        if proc.returncode != 0:
+            return None
+        data = json.loads((proc.stdout or '').strip() or '{}')
+        if not isinstance(data, dict) or not data:
+            return None
+        return data
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+
+
 class TelemetryMixin:
     """Sampling, GPU/CPU telemetry, progress rates, and resource receipts."""
 
@@ -169,8 +225,30 @@ class TelemetryMixin:
             exe = _nvidia_smi_exe(src)
             if not exe:
                 return {} if not self.gpus else None
-            out = subprocess.run([exe, '--query-gpu=index,memory.used,utilization.gpu,temperature.gpu,uuid', '--format=csv,noheader,nounits'],
-                                 capture_output=True, text=True, timeout=25).stdout
+            sample = subprocess.run([exe, '--query-gpu=index,memory.used,utilization.gpu,temperature.gpu,uuid', '--format=csv,noheader,nounits'],
+                                    capture_output=True, text=True, timeout=25)
+            if sample.returncode != 0:
+                if _is_nvml_mismatch_output(sample.stdout, sample.stderr):
+                    first_line = ((sample.stderr or sample.stdout or '').strip().splitlines() or ['NVML version mismatch'])[0]
+                    self.nvml_mismatch = first_line[:200]
+                    if self.cfg.get('allow_nvml_mismatch_fallback'):
+                        obs_ts, raw = self._libcuda_gpu_rows()
+                        if raw:
+                            return {
+                                gid: dict(
+                                    used=round(float(row['used_mib']) / 1024.0, 4),
+                                    free=round(float(row['free_mib']) / 1024.0, 4),
+                                    total=round(float(row['total_mib']) / 1024.0, 4),
+                                    util=0.0, temp=0.0, ext=None, obs_ts=obs_ts,
+                                    nvml_fallback='libcuda',
+                                )
+                                for gid, row in raw.items()
+                            }
+                else:
+                    self.nvml_mismatch = None
+                return None
+            self.nvml_mismatch = None
+            out = sample.stdout
             r, uuids = {}, {}
             for line in out.strip().splitlines():
                 i, m, u, t, uid = [x.strip() for x in line.split(',')][:5]
@@ -775,6 +853,53 @@ class TelemetryMixin:
         hz = os.sysconf('SC_CLK_TCK')
         return (sum(v) - v[3] - v[4]) / hz, sum(v) / hz, float(os.cpu_count() or 1)
 
+    @staticmethod
+    def _parse_proc_stat_line(line):
+        """Parse Linux /proc/stat first line into (non_nice_ticks, reclaimable_ticks, total_ticks).
+        Fields: cpu user nice system idle iowait irq softirq steal [guest guest_nice].
+        Sum v[:8] because guest/guest_nice are already accounted in user/nice."""
+        parts = (line or '').split()
+        if len(parts) < 5 or parts[0] != 'cpu':
+            return None
+        try:
+            v = [int(x) for x in parts[1:9]]
+        except ValueError:
+            return None
+        total = sum(v)
+        if total <= 0:
+            return None
+        nice = v[1]
+        idle = v[3]
+        iowait = v[4] if len(v) > 4 else 0
+        non_nice = max(0, total - nice - idle - iowait)
+        reclaimable = max(0, nice + idle)
+        return non_nice, reclaimable, total
+
+    def _proc_stat_sample(self):
+        """Read host-wide /proc/stat CPU priority breakdown, or None when unavailable."""
+        try:
+            if not os.path.exists('/proc/stat'):
+                return None
+            with open('/proc/stat') as f:
+                return self._parse_proc_stat_line(f.readline())
+        except OSError:
+            return None
+
+    def _libcuda_gpu_rows(self, *, ttl_s=10.0):
+        """Cached short-lived libcuda.so.1 VRAM probe for NVML version mismatch fallback."""
+        now = time.time()
+        cache = getattr(self, '_libcuda_cache', None)
+        if cache and now - cache[0] <= ttl_s and cache[1]:
+            return cache[0], cache[1]
+        ids = sorted((str(k) for k in (getattr(self, 'gpus', None) or {}).keys() if str(k).isdigit()), key=int)
+        if not ids:
+            return None, None
+        raw = _probe_gpus_via_libcuda(ids)
+        if not raw:
+            return None, None
+        self._libcuda_cache = (now, raw)
+        return now, raw
+
     def _gpu_basic(self):
         src = self.cfg.get('gpu_source', '')
         if not src and self.cfg.get('telemetry_statusfile'):
@@ -800,8 +925,17 @@ class TelemetryMixin:
         exe = _nvidia_smi_exe(src)
         if not exe:
             return [], {}
-        out = subprocess.run([exe, '--query-gpu=index,memory.used,memory.total,utilization.gpu,temperature.gpu,name,uuid',
-                              '--format=csv,noheader,nounits'], capture_output=True, text=True, timeout=5).stdout   # short timeout so driver stalls drop fewer samples
+        proc = subprocess.run([exe, '--query-gpu=index,memory.used,memory.total,utilization.gpu,temperature.gpu,name,uuid',
+                               '--format=csv,noheader,nounits'], capture_output=True, text=True, timeout=5)   # short timeout so driver stalls drop fewer samples
+        if proc.returncode != 0:
+            if self.cfg.get('allow_nvml_mismatch_fallback') and _is_nvml_mismatch_output(proc.stdout, proc.stderr):
+                _, raw = self._libcuda_gpu_rows()
+                if raw:
+                    return [dict(i=gid, used=float(row['used_mib']), total=float(row['total_mib']),
+                                 util=None, temp=None, name=str(row.get('name') or 'GPU'))
+                            for gid, row in raw.items()], {}
+            return [], {}
+        out = proc.stdout
         rows, uu = [], {}
         for line in out.strip().splitlines():
             f = [x.strip() for x in line.split(',')]
@@ -864,7 +998,7 @@ class TelemetryMixin:
     def telemetry_loop(self):
         period, gp_every = float(self.cfg.get('tele_s', 1)), float(self.cfg.get('gproc_s', 10))
         gp_min_gap = float(self.cfg.get('gproc_min_gap_s', 1.5))
-        prev, fails = None, 0
+        prev, prev_ps, fails = None, None, 0
         gpx = dict(uu={}, gp={}, ts=0.0)
         gp_ev = threading.Event()
         last_used, last_jids, last_gp_trig = {}, None, 0.0
@@ -927,11 +1061,17 @@ class TelemetryMixin:
                 if prev and cur[1] > prev[1]:
                     busy = round(100 * min(1.0, max(0.0, (cur[0] - prev[0]) / (cur[1] - prev[1]))), 1)
                     self.cpu_view = (busy, cur[2])
+                cur_ps = self._proc_stat_sample()
+                if prev_ps and cur_ps and cur_ps[2] > prev_ps[2]:
+                    dt = float(cur_ps[2] - prev_ps[2])
+                    nn_pct = round(100.0 * min(1.0, max(0.0, (cur_ps[0] - prev_ps[0]) / dt)), 1)
+                    rec_pct = round(100.0 * min(1.0, max(0.0, (cur_ps[1] - prev_ps[1]) / dt)), 1)
+                    self.cpu_nice_view = (nn_pct, rec_pct)
                 try:
                     self.host_load1m = round(os.getloadavg()[0], 2)
                 except OSError:
                     self.host_load1m = None
-                prev = cur
+                prev, prev_ps = cur, cur_ps
                 avail, total = effective_available_gib()
                 ho = self.cfg.get('host_override') or {}    # virtual/emulated hosts: report configured size, keep real usage
                 if ho.get('mem_total_gb'):

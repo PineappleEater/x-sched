@@ -655,7 +655,7 @@ class VerifyOutputsGuards(Base):
         ag.connected = True
         ag.paused = lambda: False
         ag.cards = lambda: []
-        ag.cpu_cap = lambda: 8.0
+        ag.cpu_cap = lambda cards=None: 8.0
         ag.client = mock.Mock()
         ag.client.call.return_value = dict(cmds=[])
 

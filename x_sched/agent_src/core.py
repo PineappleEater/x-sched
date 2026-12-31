@@ -117,25 +117,61 @@ class Agent(TelemetryMixin, ProtectMixin, CodeSyncMixin, RunnerMixin):
         for aid in self.waiting:
             running[aid] = dict(pid=None, waiting='stage')
         c = self.cfg
-        return dict(seq=self.seq, elastic_yield=not c.get('exec_wrapper'),
-                    pool=c.get('pool', 'pool:' + self.host), cpu=self.cpu_cap(), ram_gib=c.get('ram_gib', 0),
-                    paused=self.paused(), caps=self.caps, cards=self.cards(), running=running, agent_sha=self.sha,
+        cards = self.cards()
+        cpu_c = self.cpu_cap(cards=cards)
+        is_remote = bool(c.get('exec_wrapper'))
+        hb_caps = list(self.caps)
+        if not is_remote and self._is_wsl_mirrored_loopback() and 'wsl_mirrored_loopback' not in hb_caps:
+            hb_caps.append('wsl_mirrored_loopback')
+        return dict(seq=self.seq, elastic_yield=not is_remote,
+                    pool=c.get('pool', 'pool:' + self.host), cpu=cpu_c, ram_gib=c.get('ram_gib', 0),
+                    paused=self.paused(), caps=hb_caps, cards=cards, running=running, agent_sha=self.sha,
                     acquire_cost=c.get('acquire_cost', 0), boot_s=c.get('boot_s', 0), quota_group=c.get('quota_group', ''),
                     release_idle_s=c.get('release_idle_s', 600), mem=getattr(self, 'memrow', None), shared_pools=c.get('shared_pools', []),
-                    cpu_phys=(self.cfg.get('cpu_phys') or getattr(self, 'cpu_view', (None, None))[1] or os.cpu_count() or 0),   # cfg override for emulation/containers
-                    load1m=getattr(self, 'host_load1m', None),
-                    d_zombies=getattr(self, 'd_zombies', None) or [],
+                    cpu_phys=(float(c.get('cpu_phys') or cpu_c) if is_remote
+                              else (c.get('cpu_phys') or getattr(self, 'cpu_view', (None, None))[1] or os.cpu_count() or 0)),   # cfg override for emulation/containers
+                    load1m=(None if is_remote else getattr(self, 'host_load1m', None)),
+                    d_zombies=([] if is_remote else (getattr(self, 'd_zombies', None) or [])),
                     disk_write_err=getattr(self, '_disk_write_err', None),
                     io_health=getattr(self, 'io_health', None),
+                    **({'nvml_mismatch': self.nvml_mismatch} if getattr(self, 'nvml_mismatch', None) else {}),
                     pause_reason=self.pause_reason())
 
-    def cpu_cap(self):
+    def _remote_slot_cpu(self, cards=None):
+        """Aggregate remote VM CPU cores for exec_wrapper proxy hosts (e.g. Colab).
+        Uses fresh telemetry_statusfile per-slot cpu_n when present, else exec_wrapper_cpu_per_slot (default 8)."""
+        c = self.cfg
+        per_slot = max(1.0, float(c.get('exec_wrapper_cpu_per_slot', 8.0)))
+        telem_cpu = {}
+        tf = c.get('telemetry_statusfile')
+        if tf:
+            st = _read_json(tf, {}) or {}
+            if st.get('ok', True) and time.time() - float(st.get('ts') or 0) <= 300:
+                for k, v in (st.get('gpus') or {}).items():
+                    if isinstance(v, dict) and v.get('cpu_n'):
+                        try:
+                            cn = float(v['cpu_n'])
+                            if cn > 0:
+                                telem_cpu[str(k)] = cn
+                        except (TypeError, ValueError):
+                            pass
+        card_map = cards if isinstance(cards, dict) else self.cards()
+        up_ids = [str(k) for k, v in card_map.items() if isinstance(v, dict) and v.get('state') == 'up']
+        return sum(max(per_slot, telem_cpu.get(k, per_slot)) for k in up_ids)
+
+    def cpu_cap(self, cards=None):
         """Reported CPU accounting cap. With cpu_auto on shared hosts, expand from base up to cpu_max using
         currently free cores (total - load1m - margin) and yield automatically as host load rises.
-        When 1m load >= cpu_overload_mult * phys_cores (default 1.35), clamp cap to current job usage to shed new load."""
+        When 1m load >= cpu_overload_mult * phys_cores (default 1.35), clamp cap to current job usage to shed new load.
+        For exec_wrapper proxy hosts (remote VMs), never apply the proxy host's local load brake."""
         c = self.cfg
-        base = float(c.get('cpu', os.cpu_count() or 1))
         ours = sum(max(float(j.get('cpu') or 1), float(j.get('cpu_cores') or 0)) for j in self.jobs.values())
+        if c.get('exec_wrapper'):
+            base = float(c.get('cpu') or 0)
+            remote = self._remote_slot_cpu(cards=cards)
+            per_slot = max(1.0, float(c.get('exec_wrapper_cpu_per_slot', 8.0)))
+            return round(max(base, remote, ours, per_slot), 1)
+        base = float(c.get('cpu', os.cpu_count() or 1))
         cap = base
         if c.get('cpu_auto'):
             try:
@@ -148,8 +184,34 @@ class Agent(TelemetryMixin, ProtectMixin, CodeSyncMixin, RunnerMixin):
         mult = float(c.get('cpu_overload_mult', 1.35))
         phys = float((getattr(self, 'cpu_view', (None, None)) or (None, None))[1] or os.cpu_count() or 0)
         if load1m is not None and phys > 0 and mult > 0 and load1m >= phys * mult:
-            floor = float(c.get('cpu_overload_floor', 1.0))
-            cap = round(min(cap, max(floor, ours)), 1)
+            nice_view = getattr(self, 'cpu_nice_view', None)
+            nn_pct = rec_pct = None
+            if isinstance(nice_view, (tuple, list)) and len(nice_view) >= 2:
+                try:
+                    nn_pct = float(nice_view[0]) if nice_view[0] is not None else None
+                    rec_pct = float(nice_view[1]) if nice_view[1] is not None else None
+                except (TypeError, ValueError):
+                    nn_pct = rec_pct = None
+            nn_max = float(c.get('cpu_overload_non_nice_max_pct', 50.0))
+            rec_min = float(c.get('cpu_overload_reclaimable_min_pct', 30.0))
+            iow_pct = (max(0.0, 100.0 - nn_pct - rec_pct)
+                       if (nn_pct is not None and rec_pct is not None) else None)
+            # Bypass 1-core lockdown when /proc/stat shows preemptible (nice + idle) CPU headroom
+            # rather than genuine NI=0 CPU saturation or a D-state iowait storm.
+            reclaimable_headroom = (
+                rec_pct is not None and nn_pct is not None
+                and (rec_pct >= rec_min or (nn_pct < nn_max and iow_pct is not None and iow_pct < 30.0))
+            )
+            if reclaimable_headroom:
+                reclaimable_cores = round(phys * (rec_pct / 100.0), 1)
+                card_map = cards if isinstance(cards, dict) else (self.cards() if hasattr(self, 'cards') else {})
+                up_gpus = sum(1 for v in (card_map or {}).values()
+                              if isinstance(v, dict) and v.get('state') == 'up')
+                gpu_floor = float(c.get('cpu_overload_gpu_floor', 8.0)) * max(1, up_gpus) if up_gpus > 0 else 0.0
+                cap = round(min(cap, max(ours, reclaimable_cores, gpu_floor)), 1)
+            else:
+                floor = float(c.get('cpu_overload_floor', 1.0))
+                cap = round(min(cap, max(floor, ours)), 1)
         return cap
 
     def sync(self, wait):

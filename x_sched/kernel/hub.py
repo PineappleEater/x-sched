@@ -17,7 +17,7 @@ from .schema import (GPU_CPU_MIN, Req, SlotV, HostV, TaskV, RunV, Snapshot, Task
 from . import runstats
 from . import elastic_yield
 from . import solver
-from . import machine_policy, policy_limits
+from . import env_locks, machine_policy, policy_limits
 from .machine_policy import MODE_RANK, MODE_TABLE, _MODE_ALIASES
 from .portable import PortableHub     # Portable task output registration, input resolution, and relay transfers
 from .hub_array import HubArrayMixin
@@ -1626,75 +1626,10 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
     def colab_script(self, t):
         return self.colab.colab_script(t)
 
-    def _per_host_env_lock_sha(self, tag, host='', expected_path=''):
-        """Resolve verified per-host lock_sha256 from envs/<tag>/hosts.json or import_machines per_host."""
-        if not host or not tag or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*', str(tag)):
-            return ''
-        envs_root = (getattr(self, 'cfg', None) or {}).get('envs_dir') or os.path.join(
-            os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'envs'
-        )
-        hosts_p = os.path.join(envs_root, tag, 'hosts.json')
-        try:
-            with open(hosts_p, encoding='utf-8') as f:
-                hdoc = json.load(f)
-            row = hdoc.get(host) if isinstance(hdoc, dict) else None
-            if isinstance(row, dict) and row.get('status') == 'ok':
-                sha = str(row.get('lock_sha256') or '').strip().lower()
-                if re.fullmatch(r'[0-9a-f]{64}', sha):
-                    return sha
-        except (OSError, ValueError):
-            pass
-        imp = (getattr(self, 'cfg', None) or {}).get('import_machines')
-        if imp and os.path.isfile(imp):
-            try:
-                with open(imp, encoding='utf-8') as f:
-                    mdoc = json.load(f)
-                if isinstance(mdoc, dict):
-                    for sec in ('_label_paths', 'envs', 'data_tags'):
-                        ent = (mdoc.get(sec) or {}).get(tag) if isinstance(mdoc.get(sec), dict) else None
-                        per = ent.get('per_host') if isinstance(ent, dict) else None
-                        row = per.get(host) if isinstance(per, dict) else None
-                        if not isinstance(row, dict):
-                            continue
-                        rpath = str(row.get('path') or '').strip()
-                        if expected_path and rpath and os.path.normpath(rpath) != os.path.normpath(str(expected_path)):
-                            continue
-                        sha = str(row.get('lock_sha256') or '').strip().lower()
-                        if re.fullmatch(r'[0-9a-f]{64}', sha):
-                            return sha
-            except (OSError, ValueError):
-                pass
-        return ''
-
     def env_lock_sha(self, tag, *, host='', expected_path=''):
-        """Return per-host verified lock_sha256 when registered, else sha256 of envs/<tag>/lock.txt, or ''."""
-        if not tag:
-            return ''
-        if host:
-            per_host_sha = self._per_host_env_lock_sha(tag, host=host, expected_path=expected_path)
-            if per_host_sha:
-                return per_host_sha
-        envs_root = (getattr(self, 'cfg', None) or {}).get('envs_dir') or os.path.join(
-            os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'envs'
-        )
-        p = os.path.join(envs_root, tag, 'lock.txt')
-        try:
-            st = os.stat(p)
-        except OSError:
-            return ''
-        cache = self.__dict__.setdefault('_env_lock_sha_cache', {})
-        hit = cache.get(tag)
-        if hit and hit[0] == (st.st_mtime, st.st_size):
-            return hit[1]
-        h = hashlib.sha256()
-        try:
-            with open(p, 'rb') as f:
-                for b in iter(lambda: f.read(1 << 20), b''):
-                    h.update(b)
-        except OSError:
-            return ''
-        cache[tag] = ((st.st_mtime, st.st_size), h.hexdigest())
-        return cache[tag][1]
+        """Per-host verified environment lock hash, else the hash of envs/<tag>/lock.txt, or ''."""
+        return env_locks.lock_sha(getattr(self, 'cfg', None) or {}, tag, host=host, expected_path=expected_path,
+                                  cache=self.__dict__.setdefault('_env_lock_sha_cache', {}))
 
     def colab_env_block(self, tag):
         return self.colab.colab_env_block(tag)

@@ -54,6 +54,7 @@ REQUIRED_WHEEL_PATHS = [
     "x_sched/__init__.py",
     "x_sched/cli.py",
     "x_sched/kernel/agent.py",
+    "x_sched/kernel/env_locks.py",
     "x_sched/kernel/hub.py",
     "x_sched/kernel/hub_breaker.py",
     "x_sched/kernel/hub_drive.py",
