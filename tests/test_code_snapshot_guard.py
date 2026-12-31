@@ -10,10 +10,12 @@ from __future__ import annotations
 import os
 import tempfile
 import unittest
+from unittest import mock
 
 from x_sched.gates import gpu_idle_guard as GIG
 from x_sched.kernel import hub as H
 from x_sched.kernel import xctl as XC
+from own_home import setUpModule  # noqa: F401
 from test_nas_io_stall_guard import _make_agent, _make_hub
 
 
@@ -82,13 +84,11 @@ class CodeSnapshotAndStageEnvLintTests(unittest.TestCase):
             self.assertIn(exp, paths)
         self.assertEqual(res['unresolved'], [])
 
-        warns = XC.check_code_imports(
-            [{'name': 'demo-job', 'script': '# code=topics/demo/experiments/phase6\n' + script, 'header': {}}],
-            root=self.td,
-        )
-        hints = [w['hint'] for w in warns]
-        self.assertTrue(any('LINT_CODE_IMPORT_UNRESOLVED' in h and 'v6_models.py' in h for h in hints), hints)
-        self.assertTrue(any('protocol-v6.md' in h for h in hints), hints)
+        spec = {'name': 'demo-job', 'script': '# code=topics/demo/experiments/phase6\n' + script, 'header': {}}
+        self.assertEqual(XC.check_code_imports([spec], root=self.td), [])
+        with mock.patch.object(XC, 'post'):
+            XC.ship_code([spec], root=self.td, say=lambda text: None)
+        self.assertLessEqual({'topics/demo/src/v6_models.py', 'topics/demo/proposal/protocol-v6.md'}, set(spec['header']['code']), 'they are sent as well')
 
         fp = os.path.join(self.td, 'topics/demo/experiments/phase6/dyn_entry.py')
         with open(fp, 'w', encoding='utf-8') as f:

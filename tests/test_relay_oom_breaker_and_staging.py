@@ -18,6 +18,7 @@ import unittest
 import importlib.util
 _HAS_NUMPY = importlib.util.find_spec("numpy") is not None
 
+from own_home import setUpModule  # noqa: E402, F401
 from x_sched.kernel import hub as H  # noqa: E402
 from x_sched.kernel import relay as R  # noqa: E402
 from x_sched.kernel.schema import Artifact, Attempt, Slot  # noqa: E402
@@ -207,8 +208,7 @@ class RelayOomBreakerStagingTest(unittest.TestCase):
         self.assertEqual((sha1, b1), (sha2, b2))
         posts = []
         specs = [dict(name=f's{i}', script='#!/usr/bin/env bash\n# code=proj\nexit 0\n', header={}) for i in range(5)]
-        with mock.patch.object(xctl, 'post', side_effect=lambda p, o, actor=None: posts.append(o['sha'])), \
-             mock.patch.object(xctl, 'git_snapshot_info', return_value=('', None, None)):
+        with mock.patch.object(xctl, 'post', side_effect=lambda p, o, actor=None: posts.append(o['sha'])):
             xctl.ship_code(specs, root=src)
         self.assertEqual(posts, [sha1])
         self.assertEqual({s['header']['code_sha'] for s in specs}, {sha1})
@@ -454,6 +454,10 @@ class RelayOomBreakerStagingTest(unittest.TestCase):
                 ti = tarfile.TarInfo(name=nm)
                 ti.size = len(body)
                 tf.addfile(ti, io.BytesIO(body))
+        ok_buf.seek(0)
+        with tarfile.open(fileobj=ok_buf, mode='r:gz') as tf:
+            self.assertIn('would replace dangling_dir', ag._apply_tar_stream(tf)[1])      # the link may be the user's
+        ag.cfg['code_sync'] = True                                                       # the workspace belongs to x-sched
         ok_buf.seek(0)
         with tarfile.open(fileobj=ok_buf, mode='r:gz') as tf:
             written_n, err = ag._apply_tar_stream(tf)

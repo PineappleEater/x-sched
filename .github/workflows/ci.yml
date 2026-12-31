@@ -25,7 +25,10 @@ jobs:
       - name: Verify standalone agent bundle
         run: python scripts/build_agent.py --check
       - name: Run unit test suite
-        run: python -W ignore::ResourceWarning -m unittest discover -s tests -p "test_*.py"
+        run: |
+          mkdir ~/.xkernel
+          python -W ignore::ResourceWarning -m unittest discover -s tests -p "test_*.py"
+          test -z "$(ls -A ~/.xkernel)" || { ls -A ~/.xkernel; echo "The tests wrote into ~/.xkernel. See tests/own_home.py"; exit 1; }
       - name: Hygiene & secret scan
         run: python scripts/scan_hygiene.py .
       - name: CLI & package smoke

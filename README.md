@@ -76,7 +76,7 @@ x-sched up                                # Hub + dashboard + local agent; detec
 x-sched run --cpu-only --wait -- python3 -c 'print(sum(range(1001)))'
 x-sched node add gpu01                    # optional: add any SSH host, hardware is probed
 
-x-sched run --gpu 24G -- python train.py  # submit (VRAM defaults to 4G if omitted)
+x-sched run --gpu 24G -- python train.py  # submit from your project (VRAM defaults to 4G if omitted)
 x-sched ps                                # running, pending, and recently finished jobs
 x-sched logs <job> -f                     # follow logs, local or remote
 x-sched why <job>                         # why a job is pending, or where it ran
@@ -85,7 +85,9 @@ x-sched why <job>                         # why a job is pending, or where it ra
 x-sched run --gpus 2 -- torchrun --nproc_per_node=2 train.py
 ```
 
-**Sweeps and sharing.** Preview with `x-sched run --dry-run --sweep "configs/*.yaml" -- python train.py --config "{config}"`. Remove `--dry-run` to submit. Workers must see the same paths. Try the [24-config example](examples/sweep/train.py). The Rules page saves three per-host modes and VRAM margins. To lend a running GPU cooperatively, opt into [checkpoint handoff](docs/operations.md#cooperative-checkpoints).
+**Where jobs run.** In the directory and environment you submit from, on a node that has that directory. Files are not copied. Add [`--code .`](docs/concepts.md#10-where-a-job-runs) to send the project to nodes without a copy. There it runs in `~/workspace`, in a directory for each project.
+
+**Sweeps and sharing.** Preview with `x-sched run --dry-run --sweep "configs/*.yaml" -- python train.py --config "{config}"`. Remove `--dry-run` to submit. Try the [24-config example](examples/sweep/train.py). The Rules page saves three per-host modes and VRAM margins. To lend a running GPU cooperatively, opt into [checkpoint handoff](docs/operations.md#cooperative-checkpoints).
 
 
 No `source env.sh`, no per-node install: remote agents are a single stdlib file pushed over HTTP and verified by SHA.

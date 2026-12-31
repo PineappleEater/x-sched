@@ -38,7 +38,7 @@ When the `x-sched` MCP server is connected (`x-sched install-agent --claude --co
 | Tool | Purpose |
 |---|---|
 | `cluster_status` | Live nodes, GPUs, free/booked VRAM, queue summary |
-| `run_job` | Submit `cmd` or `script_path` with `gpu_gib`, `gpus`, `cpu_only`, `cpu`, `ram_gib`, `after`, `line`, `agent`, `session_id` |
+| `run_job` | Submit `cmd` or `script_path` with `workdir`, `code`, `gpu_gib`, `gpus`, `cpu_only`, `cpu`, `ram_gib`, `after`, `line`, `agent`, `session_id` |
 | `list_jobs` | Running, pending, and recent jobs with receipts + session attribution |
 | `why_job` | Exact filter/blocker reason for pending runs + latest attempt/receipt |
 | `job_logs` | Tail stdout/stderr logs for local or remote SSH jobs |
@@ -61,6 +61,8 @@ x-sched why <job-name> --json
 x-sched logs <job-name> -n 100
 x-sched cancel <job-name>
 ```
+
+**Where a job runs**: in the current directory and environment (`-C DIR`, or `workdir` in `run_job`, names another directory), on a node that has the directory. Files are not copied. Check the `Runs in:` line or the `runs_in` field of the result. If a job fails with `has no directory`, copy the project to a node, or repeat the command with `--code .` (`code: ["."]` in `run_job`) to send the project with the job. On other nodes it then runs in its own directory of the workspace (`~/workspace/...`), and what it writes stays there: `why_job` shows the directory as `latest_attempt.directory`. If the job's `notes` (in `why_job` and `job_logs`) say that files on the node differ from your copy, the job is running another version of the code: tell the user.
 
 ---
 

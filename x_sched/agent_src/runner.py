@@ -238,7 +238,8 @@ class RunnerMixin:
         cpu_s = str(int(cpu) if float(cpu).is_integer() else cpu)
         job_base = re.sub(r'-r\d+$', '', str(c['name'] or ''))
         cuda_vis = ','.join(gids)
-        env.update(XP_MACHINE=cfg.get('job_machine', self.host), XP_WORK=self.work, XP_JOB=c['name'], XP_JOB_BASE=job_base, XP_CPU=cpu_s, XP_CPU_DECLARED=str(c.get('cpu', 1)), XP_GPU_GIB=str(gib),
+        cwd = c.get('_dir') or self.work
+        env.update(XP_MACHINE=cfg.get('job_machine', self.host), XP_WORK=cwd, PWD=cwd, XP_JOB=c['name'], XP_JOB_BASE=job_base, XP_CPU=cpu_s, XP_CPU_DECLARED=str(c.get('cpu', 1)), XP_GPU_GIB=str(gib),
                    XP_LOCAL_HOST=('127.0.0.2' if self._is_wsl_mirrored_loopback() else '127.0.0.1'),
                    XP_GPU_BURST_GIB=str(cap_gib), XP_GPU_FRACTION=frac_s, SM_GPU_FRACTION=frac_s, WIN_GPU_GIB=str(gib),
                    CUDA_VISIBLE_DEVICES=cuda_vis,
@@ -308,17 +309,34 @@ class RunnerMixin:
                 env['XK_STAGE_PATHS'] = json.dumps(resolved_sp, ensure_ascii=False, sort_keys=True)
         rt = self.runtime_dir()
         pp = [rt] + ([env['PYTHONPATH']] if env.get('PYTHONPATH') else [])
-        if self.work and self.work not in pp:
-            pp.append(self.work)              # ensure workspace packages are importable on all hosts
+        pp += [cwd] if cwd not in pp else []         # packages in the job's directory, not those of another project
         env['PYTHONPATH'] = os.pathsep.join(pp)
         return env
     job_env = job_environment
+
+    def _use_submitted_env(self, env, c):
+        """Put the virtual or conda environment that was active at submission first on PATH."""
+        if not c.get('venv') or c.get('xp_py') or self.cfg.get('exec_wrapper'):
+            return
+        for p in c['venv']:                              # absolute, ~/..., or relative to the job's directory
+            p = os.path.normpath(os.path.join(c.get('_dir') or self.work, os.path.expanduser(p)))
+            if os.access(os.path.join(p, 'bin', 'python'), os.X_OK):
+                for k in ('VIRTUAL_ENV', 'CONDA_PREFIX', 'CONDA_DEFAULT_ENV', 'PYTHONHOME'):
+                    env.pop(k, None)
+                env['PATH'] = os.path.join(p, 'bin') + os.pathsep + env.get('PATH', '')
+                if os.path.isdir(os.path.join(p, 'conda-meta')):
+                    env.update(CONDA_PREFIX=p, CONDA_DEFAULT_ENV='base' if os.path.isdir(os.path.join(p, 'condabin')) else os.path.basename(p))
+                else:
+                    env['VIRTUAL_ENV'] = p
+                return
+        self._note(c, f"{self.host} does not have the environment that was active when this job was submitted ({c['venv'][0]}). "
+                      'The job uses the default PATH of this node.')
 
     def _checkpoint_identity(self, job):
         """Check a task-private regular file without reading GBs under the agent lock."""
         import stat
         rel, = job['checkpoint_files']
-        root = os.path.realpath(self.work)
+        root = os.path.realpath(job.get('cwd') or self.work)
         path = os.path.join(root, rel)
         if (not rel or rel.startswith(('~', '/')) or '\\' in rel or '..' in rel.split('/')
                 or os.path.realpath(path) != path or os.path.commonpath((root, path)) != root):
@@ -396,6 +414,18 @@ class RunnerMixin:
         return _preflight_vram_fits(disp_gib, decl_gib, slot_free, safety_margin_gib=margin)
 
     def launch(self, c):
+        """Start a job. If that fails, tell the Hub, which would otherwise count the job as running forever."""
+        aid, cwd = c['attempt'], c.get('_dir') or self.work
+        try:
+            self._launch(c)
+        except Exception as e:  # noqa: BLE001 - for example the directory was moved, or its disk is gone
+            if (self.jobs.get(aid) or {}).get('pid'):
+                raise
+            self.jobs.pop(aid, None)
+            why = f'cannot start the job: {type(e).__name__}: {str(e)[:160]}' if os.path.isdir(cwd) else f'workdir missing on host: {cwd}'
+            self.emit('exit', attempt=aid, rc=None, reason='lost: ' + why)
+
+    def _launch(self, c):
         aid, now = c['attempt'], time.time()
         fits, _, vram_why = self._preflight_vram_check(c)
         if not fits:
@@ -403,7 +433,8 @@ class RunnerMixin:
                 self.acks.add(c['id'])
             self.emit('exit', attempt=aid, rc=None, reason=f'lost: vram preflight rejected ({vram_why})')
             return
-        env = self.job_environment(c)
+        env, cwd = self.job_environment(c), c.get('_dir') or self.work
+        self._use_submitted_env(env, c)
         script_text = c['script']
         aliases = c.get('path_aliases') or {}
         if aliases and env.get('XK_STAGE_PATHS') and not self.cfg.get('exec_wrapper'):
@@ -437,7 +468,7 @@ class RunnerMixin:
         j_gids = _job_gpu_list(c)
         j = dict(attempt=aid, task=c['task'], name=c['name'], t0=now, gpu=c.get('gpu'), gpus=j_gids, gpu_gib=c.get('gpu_gib', 0), cpu=c.get('cpu', 1),
                  line=c.get('line', ''), array=c.get('array', False), proto=c.get('item_proto', 'env'), resumable=c.get('resumable'),
-                 filler=c.get('filler'), checkpoint_files=c.get('checkpoint_files') or [], script=sp, rcpt={},
+                 filler=c.get('filler'), checkpoint_files=c.get('checkpoint_files') or [], script=sp, rcpt={}, cwd=cwd, code=self._code_sig(c), _cmd=c,
                  cpu_granted=c.get('cpu_granted'), cpu_extra=max(0.0, float(c.get('cpu_granted') or 0) - float(c.get('cpu', 1) or 1)))
         resume = c.get('resume_checkpoint')
         if c.get('elastic_yield') or resume:
@@ -455,6 +486,12 @@ class RunnerMixin:
             j['yield_file'] = self.path('running', j['yield_id'] + '.yield')
             env.update(XK_YIELD_FILE=j['yield_file'], XK_RESUME_FROM=path if resume else '')
         self.jobs[aid] = j
+        if c.get('_notes'):
+            try:
+                with open(self.path('logs', c['name'] + '.log'), 'a') as log:
+                    log.writelines(f'[x-sched] {note}\n' for note in c['_notes'])
+            except OSError:
+                pass
         if j['array']:
             j['_drain'] = threading.Event()
             threading.Thread(target=self.worker, args=(j, env), daemon=True).start()
@@ -464,20 +501,20 @@ class RunnerMixin:
             rcf = self.path('running', aid + '.rc')
             try:
                 with open(self.path('logs', c['name'] + '.log'), 'ab') as log:
-                    p = subprocess.Popen(self.nice_prefix(j) + ['bash', '-c', WRAP, sp, rcf], cwd=self.work, env=env, stdin=subprocess.DEVNULL,
+                    p = subprocess.Popen(self.nice_prefix(j) + ['bash', '-c', WRAP, sp, rcf], cwd=cwd, env=env, stdin=subprocess.DEVNULL,
                                          stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
             except OSError as e:
                 now_e = time.time()
                 prev = getattr(self, '_disk_write_err', None)
                 since = float(prev.get('since') or now_e) if isinstance(prev, dict) else now_e
                 self._disk_write_err = dict(since=round(since, 1), ts=round(now_e, 1), label='job_log', errno=getattr(e, 'errno', None), err=str(e)[:180])
-                p = subprocess.Popen(self.nice_prefix(j) + ['bash', '-c', WRAP, sp, rcf], cwd=self.work, env=env, stdin=subprocess.DEVNULL,
+                p = subprocess.Popen(self.nice_prefix(j) + ['bash', '-c', WRAP, sp, rcf], cwd=cwd, env=env, stdin=subprocess.DEVNULL,
                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
             self.procs[aid], j['pid'], j['rcf'] = p, p.pid, rcf
             self._record_job_start_ticks(j, p.pid)
             self.watch_exit(p)
         self.save_job(j)
-        self.emit('started', attempt=aid, pid=j.get('pid'), ts=now)
+        self.emit('started', attempt=aid, pid=j.get('pid'), ts=now, cwd=cwd, **({'notes': c['_notes']} if c.get('_notes') else {}))
 
     def watch_exit(self, p):
         """Wake monitor immediately when a job exits (reaping still happens in monitor).
@@ -515,7 +552,7 @@ class RunnerMixin:
             if j['proto'] == 'stdin':
                 r_fd, w_fd = os.pipe()
                 env = dict(env, XK_ACK_FD=str(w_fd), XK_ITEM_PROTO='stdin')
-                p = subprocess.Popen(self.nice_prefix(j) + ['bash', '-c', WRAP_ARRAY, j['script']], cwd=self.work, env=env, stdin=subprocess.PIPE,
+                p = subprocess.Popen(self.nice_prefix(j) + ['bash', '-c', WRAP_ARRAY, j['script']], cwd=j['cwd'], env=env, stdin=subprocess.PIPE,
                                      stdout=log, stderr=subprocess.STDOUT, start_new_session=True, pass_fds=(w_fd,), text=True)
                 os.close(w_fd)
                 acks = os.fdopen(r_fd)
@@ -549,9 +586,10 @@ class RunnerMixin:
                     i = self.lease(j)
                     if i is None:
                         break
-                    t0 = j['item_t0'] = time.time()
-                    p = subprocess.Popen(self.nice_prefix(j) + ['bash', '-c', WRAP_ARRAY, j['script']], cwd=self.work, env=dict(env, XK_ITEM=str(i)),
-                                         stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+                    p = self._start_item(j, dict(env, XK_ITEM=str(i)), log)
+                    if p is None:                            # stopped in the meantime: the Hub gives the item to another worker
+                        break
+                    t0 = j['item_t0']
                     self.procs[j['attempt']], j['pid'] = p, p.pid
                     self._record_job_start_ticks(j, p.pid)
                     rc_i = p.wait()
@@ -563,6 +601,19 @@ class RunnerMixin:
             with self.lock:
                 j['ended'] = True
                 self.finish(j, rc, 'drained' if j.get('draining') else '')
+
+    def _start_item(self, j, env, log):
+        """Start the script of an array for one item, with the code of the array: another job may have replaced it since the last item."""
+        def start(cwd, err):
+            if err:
+                log.write(f'[x-sched] {err}\n'.encode())
+                log.flush()
+            j['item_t0'] = time.time()
+            return subprocess.Popen(self.nice_prefix(j) + ['bash', '-c', 'exit 1' if err else WRAP_ARRAY, j['script']], cwd=cwd or j['cwd'], env=env,
+                                    stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+        if j['cwd'] != self._project_dir(j['_cmd']):         # it runs in place, where nothing is ever unpacked
+            return start(j['cwd'], None)
+        return self._with_code(dict(j['_cmd'], in_workspace=True, rerun=True), start, lambda: not (j.get('term_at') or j.get('draining')))
 
     RUN_LOG_RE = re.compile(r'Review (\S+)/run\.json and stdout-stderr\.log')
 
@@ -761,7 +812,7 @@ class RunnerMixin:
         except Exception:  # noqa: BLE001
             pass
         work = getattr(self, 'work', '') or ''
-        if work and os.path.isdir(work):
+        if work and os.path.isdir(work) and j.get('cwd', work) == work:      # keep other project directories clean
             targets.append(os.path.join(work, '.xk_failed_logs', safe_aid + '.txt'))
         for tp in targets:
             try:
@@ -1039,4 +1090,4 @@ class RunnerMixin:
                 self.emit('exit', attempt=aid, rc=-1, reason='stage failed: ' + ','.join(c['wait_stage']))
             elif all(s == 'ok' for s in states):
                 del self.waiting[aid]
-                self.launch(c)
+                self.handle({k: v for k, v in c.items() if k != '_dir'})      # another job may have replaced the code meanwhile

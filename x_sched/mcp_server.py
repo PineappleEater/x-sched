@@ -21,10 +21,11 @@ from pathlib import Path
 from typing import Any, BinaryIO
 
 from . import __version__
-from .cli import _auto_job_name, _parse_gib, job_log, remote_quote
+from .cli import _auto_job_name, _never_ran, _parse_gib, failure_notes, job_log, locate, remote_quote, start_notes
 from .kernel import cluster as cluster_mod
 from .kernel import provenance as prov_mod
 from .kernel import schema as schema_mod
+from .kernel import workdir as workdir_mod
 from .kernel import xctl as xctl_mod
 
 PROTOCOL_VERSION = "2024-11-05"
@@ -55,6 +56,13 @@ TOOLS: list[dict[str, Any]] = [
             "properties": {
                 "cmd": {"type": "string", "description": "Shell command to run (mutually exclusive with script_path)."},
                 "script_path": {"type": "string", "description": "Path to a local .sh script to submit (honors # key=value headers)."},
+                "workdir": {"type": "string", "description": "Absolute path of the directory to run in. Default: the project of this session. "
+                                                             "The job goes to a node that has this directory, unless you pass `code`."},
+                "code": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Files or directories to send with the job, and what the command uses, for nodes without a copy. [\".\"] sends the whole project.",
+                },
                 "name": {"type": "string", "description": "Optional job name (auto-generated if omitted)."},
                 "gpu_gib": {"type": "number", "description": "VRAM per GPU in GiB (0 for CPU-only; default 4.0 for GPU jobs)."},
                 "gpus": {"type": "integer", "description": "Number of GPUs on a single host for gang scheduling (default 1)."},
@@ -242,6 +250,14 @@ def _tool_cluster_status(_args: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _project_dir() -> str:
+    """The directory of the coding session. Clients start this server there, or name it in CLAUDE_PROJECT_DIR."""
+    path = os.environ.get("CLAUDE_PROJECT_DIR") or workdir_mod.here()
+    if os.path.realpath(path) in ("/", os.path.realpath(os.path.expanduser("~"))):
+        raise ValueError("Cannot tell which project this job belongs to. Pass `workdir`, the absolute path of the directory to run in.")
+    return path
+
+
 def _tool_run_job(args: dict[str, Any]) -> dict[str, Any]:
     cmd = str(args.get("cmd") or "").strip()
     script_path = str(args.get("script_path") or "").strip()
@@ -250,6 +266,8 @@ def _tool_run_job(args: dict[str, Any]) -> dict[str, Any]:
 
     if script_path:
         p = Path(script_path).expanduser()
+        if not p.is_absolute():
+            p = Path(workdir_mod.absolute(str(args.get("workdir") or "") or _project_dir())) / p
         if not p.is_file():
             raise ValueError(f"Script file not found: {script_path}")
         script_text = p.read_text(encoding="utf-8")
@@ -271,9 +289,9 @@ def _tool_run_job(args: dict[str, Any]) -> dict[str, Any]:
     elif args.get("gpu_gib") is not None:
         gpu_gib = _parse_gib(args["gpu_gib"])
         gpus = int(args["gpus"]) if args.get("gpus") is not None else (1 if gpu_gib > 0 else 0)
-    elif script_path and parsed_hdr.get("gpu_gib"):
+    elif script_path and schema_mod.declares(script_text, "gpu_gib"):
         gpu_gib = float(parsed_hdr["gpu_gib"])
-        gpus = int(args["gpus"]) if args.get("gpus") is not None else int(parsed_hdr.get("gpus") or 1)
+        gpus = int(args["gpus"]) if args.get("gpus") is not None else int(parsed_hdr.get("gpus") or 1) if gpu_gib > 0 else 0
     else:
         gpu_gib = 4.0
         gpus = int(args["gpus"]) if args.get("gpus") is not None else 1
@@ -297,6 +315,12 @@ def _tool_run_job(args: dict[str, Any]) -> dict[str, Any]:
         hdr["pools"] = [str(args["pool"]).strip()]
     elif args.get("node"):
         hdr["machines"] = [str(args["node"]).strip()]
+    if args.get("code"):
+        hdr["code"] = [str(x).strip() for x in args["code"] if str(x).strip()]
+    wanted = str(args.get("workdir") or "")
+    project = "" if wanted or parsed_hdr.get("workdir") else _project_dir()
+    location, where = locate({**parsed_hdr, **hdr}, script_text, wanted, project)
+    hdr.update(location)
 
     explicit_issuer = str(args.get("issuer") or "").strip() or None
     agent_arg = str(args.get("agent") or "").strip() or None
@@ -320,13 +344,18 @@ def _tool_run_job(args: dict[str, Any]) -> dict[str, Any]:
     )
 
     cli, _ = _hub_client_or_hint()
-    res = cli.call("POST", "/v1/submit", {"tasks": [{"name": job_name, "script": script_text, "header": hdr}], "actor": actor})
+    task = {"name": job_name, "script": script_text, "header": hdr}
+    warnings: list[str] = []
+    if not location.get("workdir"):
+        xctl_mod.ship_code([task], wanted or project, say=warnings.append)
+    res = cli.call("POST", "/v1/submit", {"tasks": [task], "actor": actor})
     rejected = res.get("rejected") or {}
     if job_name in rejected:
         return {"ok": False, "name": job_name, "rejected": rejected[job_name]}
     return {
         "ok": True,
         "name": job_name,
+        "runs_in": where,
         "gpu_gib": gpu_gib,
         "gpus": gpus,
         "cpu": cpu,
@@ -334,6 +363,7 @@ def _tool_run_job(args: dict[str, Any]) -> dict[str, Any]:
         "issuer_label": hdr.get("issuer_label", ""),
         "submitted_via": hdr.get("submitted_via", "mcp"),
         "accepted": res.get("accepted") or [job_name],
+        **({"warnings": warnings} if warnings else {}),
     }
 
 
@@ -403,13 +433,13 @@ def _tool_job_logs(args: dict[str, Any]) -> dict[str, Any]:
     doc = cli.call("GET", f"/v1/task/{name}")
     if not doc.get("task"):
         raise ValueError(f"Job not found: {name}")
-    atts = doc.get("attempts") or []
+    atts = [a for a in doc.get("attempts") or [] if not _never_ran(a)]
     if not atts:
-        return {"name": name, "state": doc["task"].get("state"), "lines": [], "note": "Job has not started yet."}
+        return {"name": name, "state": doc["task"].get("state"), "lines": [], "note": "The job has not run on any node.", "problems": failure_notes(doc)}
 
     host = str(atts[-1].get("host") or "")
     ssh_alias, log_path = job_log(name, host)
-    found = {"name": name, "host": host, "log_path": log_path}
+    found = {"name": name, "host": host, "log_path": log_path, "directory": atts[-1].get("cwd"), "notes": start_notes(atts[-1])}
     if not ssh_alias:
         if not os.path.isfile(log_path):
             return {**found, "lines": [], "note": "Log file not found yet."}
@@ -438,6 +468,7 @@ def _tool_why_job(args: dict[str, Any]) -> dict[str, Any]:
         "name": name,
         "state": (task_doc.get("task") or {}).get("state"),
         "why": why_doc,
+        "problems": failure_notes(task_doc),
         "latest_attempt": {
             "id": latest.get("id"),
             "host": latest.get("host"),
@@ -445,6 +476,8 @@ def _tool_why_job(args: dict[str, Any]) -> dict[str, Any]:
             "state": latest.get("state"),
             "rc": latest.get("rc"),
             "reason": latest.get("reason"),
+            "directory": latest.get("cwd"),
+            "notes": start_notes(latest),
             "receipt": latest.get("receipt"),
         } if latest else None,
     }
@@ -548,7 +581,7 @@ def handle_request(msg: dict[str, Any]) -> dict[str, Any] | None:
                 "content": [{"type": "text", "text": json.dumps(res, ensure_ascii=False, indent=2)}],
                 "isError": is_err,
             })
-        except Exception as exc:  # noqa: BLE001
+        except (Exception, SystemExit) as exc:  # noqa: BLE001 - helpers shared with the CLI exit on bad input
             return ok({
                 "content": [{"type": "text", "text": json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False, indent=2)}],
                 "isError": True,

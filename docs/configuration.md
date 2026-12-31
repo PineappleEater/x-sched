@@ -21,7 +21,8 @@ Search order for `load_cluster_profile()`:
 | `state_dir` | `str` | Local directory for compiled configs, keys, SQLite DB, logs, and PID files (default `"~/.xkernel"`). |
 | `hub` | `dict` | Hub settings: `host`, `ssh`, `listen` (default `"127.0.0.1:18800"`), `panel_port` (default `8791`), `panel_login` (default `true`; `false` serves the dashboard without sign-in to anyone who can reach the port), `work`, optional `stats_remote`, `colab_relay_pool`. |
 | `defaults` | `dict` | Cluster-wide defaults: `slot_mode` (`"shared"`), `auto_update` (`true`), `policy_profile` (`"default"`), optional `perf_gate_mode`, `pin_gate_mode`, `gates`. |
-| `nodes` | `dict[str, dict]` | Per-host definitions (key = host name). Fields: `ssh` (`""` for local), `pool`, `shared_pools`, `work`, `data`, `slot_mode` (`"owned"` \| `"shared"` \| `"reserve"`), `tunnel` (`bool`), `baseline_cards`, `prime`, `cpu`, `ram_gib`, `mem_floor_gib`, `disk_floor_gib`, `disk_floors_gib`, `quota_group`, `extra_path`, `capabilities`, `gpu_source`, `label`, `mode`, `allowed_gpus`, `retired`, `gpus` (per-GPU `total_gib` / `limit_gib` / `tier` / `name`, filled in by `x-sched node add`), `gpu_total_gib`, `tier`, `env` (extra job environment), `agent_extra` (any other `agent.json` key). |
+| `nodes` | `dict[str, dict]` | Per-host definitions (key = host name). Fields: `ssh` (`""` for local), `pool`, `shared_pools`, `work` (default `"~/workspace"`), `data`, `slot_mode` (`"owned"` \| `"shared"` \| `"reserve"`), `tunnel` (`bool`), `baseline_cards`, `prime`, `cpu`, `ram_gib`, `mem_floor_gib`, `disk_floor_gib`, `disk_floors_gib`, `quota_group`, `extra_path`, `capabilities`, `gpu_source`, `label`, `mode`, `allowed_gpus`, `retired`, `gpus` (per-GPU `total_gib` / `limit_gib` / `tier` / `name`, filled in by `x-sched node add`), `gpu_total_gib`, `tier`, `env` (extra job environment), `code_sync`, `agent_extra` (any other `agent.json` key). |
+| `code_exclude` | `list[str]` | Regular expressions for paths that are never sent with a job, for example `["(^\|/)private/"]` ([details](concepts.md#10-where-a-job-runs)). |
 | `lines` | `dict[str, float]` | Project line fair-share weights (for example `{"vision": 1.0, "llm": 1.5}`). |
 | `line_rules`, `line_exact`, `line_prefixes` | `list` / `dict` | Automatic line-name normalization rules applied to incoming jobs. |
 | `line_home` | `dict[str, str]` | Default home storage pool per line for `# outputs=` sync. |
@@ -110,6 +111,7 @@ Custom gates implement `name: str` and `check(specs: list[dict], ctx: dict) -> G
 | `stack_heavy`, `heavy_sm`, `stack_util_max` | `true`, `0.35`, `0.80` | Heavy-job stacking gate thresholds. |
 | `prime_hosts`, `host_baseline` | `()`, `{}` | Dedicated hosts preferred first and per-host baseline card counts. |
 | `big_card_gib`, `h200_only_gib` | `100.0`, `78.0` | Large-VRAM card protection and oversized-job reservation thresholds. |
+| `allow_stage` | `false` | Copy the declared outputs of a job to the node of a job that needs them. Otherwise that job runs where the outputs are. |
 | `cpu_control_hosts`, `cpu_low_ram_gib` | `()`, `200.0` | Hosts shielded from pure-CPU bursts. |
 | `foreign_util_penalty`, `foreign_vram_gib` | `3.0`, `5.0` | Penalties for cards occupied by external non-pool processes. |
 
@@ -122,7 +124,8 @@ Custom gates implement `name: str` and `check(specs: list[dict], ctx: dict) -> G
 | `host`, `id` | `str` | required | Node identity matching Hub `keys`. |
 | `hub` | `str` | required | Hub HTTP URL (typically `http://127.0.0.1:18800` via SSH reverse tunnel). |
 | `key_file` | `str` | required | Path to node HMAC key file (`0600`). |
-| `root`, `work` | `str` | required | Agent state directory and job workspace root (`$XP_WORK`). |
+| `root`, `work` | `str` | required | Agent state directory and workspace. The workspace has a directory for each project that jobs bring along ([details](concepts.md#10-where-a-job-runs)). `~` is expanded on the node. |
+| `code_sync` | `bool` | `false` | `true` if the workspace belongs to x-sched alone: the code of a job is always unpacked there and may replace any file. |
 | `pool`, `shared_pools` | `str`, `list[str]` | required, `[]` | Primary local storage pool and directly readable shared pools. |
 | `slot_mode` | `str` | `"owned"` | `"owned"`, `"shared"`, or `"reserve"`. |
 | `gpu_source` | `str` | `"nvidia-smi:"` | Telemetry source (`"nvidia-smi:"`, `"statusfile:/path"`, or `""` for virtual/CPU-only hosts). |

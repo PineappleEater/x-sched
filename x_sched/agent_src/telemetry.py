@@ -490,7 +490,7 @@ class TelemetryMixin:
             if os.path.isabs(p) or '..' in p.split('/'):
                 continue
             try:
-                st = os.stat(os.path.join(self.work, p))
+                st = os.stat(os.path.join(j.get('cwd') or self.work, p))
                 if st.st_size > 0 and j['t0'] <= st.st_mtime <= now - 5:
                     best = max(best or 0, st.st_mtime)
             except OSError:

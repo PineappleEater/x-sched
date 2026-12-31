@@ -15,26 +15,38 @@ XK_KEY_FILE (default ~/.xkernel/keys/admin.key). Actor identity: XP_ACTOR env va
   portable status | rollout PREFIX...|all|none | revert PREFIX | env-register TAG PATH --pool P | env-build TAG --pool P | sync NAME | adopt PREFIX...
           (portable jobs transfer checkpoints, artifacts, and envs via the hub; hard pins require a valid pin_reason
            under strict-lab (x_sched/gates/pin_policy.py); adopt registers done-job artifacts and copies them add-only back to home)"""
-import argparse, base64, gzip, hashlib, io, json, os, re, sys, tarfile, time
+import argparse, base64, functools, gzip, hashlib, io, json, os, re, sys, tarfile, time
 
-from .agent import Client, tree_sha256
+from . import workdir
+from .agent import Client, dir_id, tree_sha256
+
+
+def _state_dir():
+    return os.path.expanduser(os.environ.get('XK_STATE_DIR', '~/.xkernel'))
+
+
+@functools.lru_cache(maxsize=8)
+def _settings(path, _mtime_ns):
+    try:
+        with open(path, encoding='utf-8') as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def client_file():
+    """Settings that `x-sched up` saves for clients in ~/.xkernel/xctl.json, with `code_exclude` as it is in cluster.json now."""
+    saved, cluster = (_settings(p, os.stat(p).st_mtime_ns) if os.path.isfile(p) else None for p in (
+        os.path.join(_state_dir(), 'xctl.json'), os.path.expanduser(os.environ.get('XK_CLUSTER_CONFIG') or os.path.join(_state_dir(), 'cluster.json'))))
+    return {**(saved or {}), **({} if cluster is None else {'code_exclude': cluster.get('code_exclude')})}
 
 
 def resolve_client_config():
     """Resolve (hub_url, principal_id, key_file) from env vars, ~/.xkernel/xctl.json, or cluster.json.
     Eliminates the need to `source ~/.xkernel/env.sh` in every new shell while keeping explicit env vars highest priority."""
-    state_dir = os.path.expanduser(os.environ.get('XK_STATE_DIR', '~/.xkernel'))
-    cfg_hub, cfg_id, cfg_key = '', '', ''
-    xctl_json = os.path.join(state_dir, 'xctl.json')
-    if os.path.isfile(xctl_json):
-        try:
-            with open(xctl_json, encoding='utf-8') as fh:
-                d = json.load(fh) or {}
-            cfg_hub = str(d.get('hub') or '').strip()
-            cfg_id = str(d.get('id') or '').strip()
-            cfg_key = str(d.get('key_file') or '').strip()
-        except (OSError, ValueError):
-            pass
+    state_dir, d = _state_dir(), client_file()
+    cfg_hub, cfg_id, cfg_key = (str(d.get(k) or '').strip() for k in ('hub', 'id', 'key_file'))
     if not cfg_hub or not cfg_key:
         cluster_json = os.environ.get('XK_CLUSTER_CONFIG') or os.path.join(state_dir, 'cluster.json')
         if cluster_json and os.path.isfile(os.path.expanduser(cluster_json)):
@@ -127,57 +139,51 @@ def _resolve_stage_pool(a, snap_fn=get):
 
 
 # ---------------------------------------------------------------- Code shipping with jobs
-CODE_MAX_FILE = 20 * 2**20          # Files >20 MiB are treated as data and excluded from code snapshots
+CODE_MAX_FILE = 20 * 2**20          # Larger files are data and stay behind
 CODE_MAX_TOTAL = 64 * 2**20
-CODE_DENY = re.compile(r'(^|/)(tests?|sealed[^/]*|private|keys|\.ssh|\.git|__pycache__|\.venv[^/]*|venv[^/]*)(/|$)|'
-                       r'(^|/)\.env|token|credential|id_ed25519|mimic|'
-                       r'\.(pt|pth|ckpt|safetensors|bin|npy|npz|h5|parquet|tar|zst|zip|gz|mp4|mov|avi|mkv|wav|db|sqlite|sqlite3|pkl|pickle)$', re.I)
-GIT_DIFF_ALLOW_EXT = ('.py', '.sh', '.json', '.yaml', '.yml', '.toml', '.cfg', '.ini', '.txt', '.sql', '.c', '.cc', '.cpp', '.cu', '.h', '.hpp', '.mjs', '.js')
+_CODE_CACHE = re.compile(r'(^|/)(\.git|\.hg|\.svn|\.x-sched|__pycache__|\.?venv|\.tox|\.(mypy|pytest|ruff)_cache|\.ipynb_checkpoints|node_modules)(/|$)|'
+                         r'\.py[co]$|(^|/)\.DS_Store$')
+_BACKUP = re.compile(r'(~|\.(bak|backup|old|orig|save|sw[a-p]|\d+))+$', re.I)
+_CODE_SECRET = re.compile(r'(^|/)(\.(ssh|gnupg|aws|azure|oci|kube|docker|secrets|envs|xkernel)|\.config/(gh|gcloud|rclone)|\.cache/huggingface)(/|$)|'
+                          r'(^|/)(\.env(rc|(?![a-z])(?![^/]*(example|sample|template|dist)$)[^/]*)|[._]netrc|\.(npmrc|pypirc|boto|pgpass|my\.cnf|htpasswd|'
+                          r's3cfg|databrickscfg|dockercfg|git-credentials|mcp\.json)|\.claude/settings\.local\.json|\.[^/]*_history|(kaggle|auth)\.json|kubeconfig|rclone\.conf|'
+                          r'id_(rsa|dsa|ecdsa|ed25519)[^/]*|[^/]*\.(pem|p12|pfx|ppk|jks|keystore|key|asc|tfvars|tfstate(\.[^/]*)?))$', re.I)
+LIKE_SECRET, LIKE_RESULT, WRITTEN, IGNORED = 'looks like a secret', 'probably a result', 'the code writes it', 'ignored by Git'
+_SECRET_WORDS = frozenset('secret secrets credential credentials password passwords passwd apikey apikeys serviceaccount cookie cookies'.split())
+_NOT_KEYS = frozenset('primary foreign sort partition group answer hash cache lookup index join map'.split())                # sort_key.json
+_NOT_TOKENS = frozenset('max min num n eos bos pad unk mask sep cls stop start end special added new extra reserved image audio video text '
+                        'visual vocab word prompt total bad forced suppress begin'.split())                                       # eos_token.txt
+_PLAIN_EXT = ('', '.json', '.txt', '.yaml', '.yml', '.toml', '.ini', '.cfg', '.conf', '.csv', '.env')
+_SOURCE_EXT = ('.py', '.pyi', '.pyx', '.ipynb', '.sh', '.md', '.rst', '.c', '.cc', '.cpp', '.cu', '.h', '.hpp', '.js', '.ts', '.tsx', '.go', '.rs', '.java', '.jl', '.r')
+_CODE_DATA = re.compile(r'\.(pt|pth|ckpt|safetensors|bin|gguf|onnx|npy|npz|h5|hdf5|parquet|arrow|feather|tfrecord|lmdb|mdb|mat|nii|dcm|edf|tiff?|'
+                        r'tar|tgz|zst|zip|gz|7z|mp4|mov|avi|mkv|mp3|wav|flac|db|sqlite|sqlite3|pkl|pickle|joblib)$', re.I)
 
 
-def git_snapshot_info(root):
-    """Capture current Git HEAD commit and uncommitted small code/config diff archive (git_commit, diff_sha, diff_bytes)."""
-    import subprocess
-    if os.environ.get('XK_NO_GIT_SHIP'):
-        return '', None, None
-    try:
-        r = subprocess.run(['git', '-C', root, 'rev-parse', '--verify', 'HEAD'],
-                           capture_output=True, text=True, timeout=5)
-        if r.returncode != 0:
-            return '', None, None
-        commit = r.stdout.strip()
-        if not re.fullmatch(r'[0-9a-f]{40}', commit):
-            return '', None, None
-        st = subprocess.run(['git', '-C', root, 'status', '--porcelain', '-z', '-unormal'],
-                            capture_output=True, timeout=10)
-        dirty = []
-        if st.returncode == 0 and st.stdout:
-            entries = st.stdout.split(b'\x00')
-            i = 0
-            while i < len(entries):
-                ent = entries[i]
-                i += 1
-                if len(ent) < 4:
-                    continue
-                xy = ent[:2].decode('ascii', errors='ignore')
-                rel = ent[3:].decode('utf-8', errors='surrogateescape')
-                if 'R' in xy or 'C' in xy:
-                    if i < len(entries):
-                        rel = entries[i].decode('utf-8', errors='surrogateescape')
-                        i += 1
-                if 'D' in xy or not rel or CODE_DENY.search(rel):
-                    continue
-                if not rel.endswith(GIT_DIFF_ALLOW_EXT):
-                    continue
-                fp = os.path.join(root, rel)
-                if os.path.isfile(fp) and os.path.getsize(fp) <= 2 * 2**20:
-                    dirty.append(rel)
-        if not dirty or len(dirty) > 256:
-            return commit, None, None
-        dsha, ddata = pack_code(dirty, root)
-        return commit, dsha, ddata
-    except Exception:  # noqa: BLE001
-        return '', None, None
+def _looks_secret(rel):
+    """Whether a name suggests a password, key or token. Source code does not count, nor do settings such as `eos_token.json`."""
+    *dirs, name = rel.lower().split('/')
+    stem, ext = os.path.splitext(name.lstrip('.'))
+    if ext in _SOURCE_EXT:
+        return False
+    words = re.split(r'[-_. ]+', stem)
+    last, before = words[-1], words[-2] if len(words) > 1 else ''
+    return bool({'secret', 'secrets', 'keys', 'private', 'credentials'}.intersection(dirs) or ext in _PLAIN_EXT and (
+        ext == '.env' or _SECRET_WORDS.intersection(words) or {'service', 'account'} <= set(words) or last in ('key', 'keys') and before not in _NOT_KEYS
+        or last == 'token' and before not in _NOT_TOKENS or last == 'tokens' and before in ('', 'access', 'api', 'auth', 'refresh', 'stored')))
+
+
+def _not_code(rel):
+    """Why a path is not packed with the code of a job: 'cache', 'excluded' (in cluster.json), 'secret', LIKE_SECRET, 'data', or '' if it is."""
+    rel = _BACKUP.sub('', rel)                       # `.env~` and `server.key.bak` hold what the originals held
+    if _CODE_CACHE.search(rel):
+        return 'cache'
+    for rx in client_file().get('code_exclude') or ():
+        try:
+            if re.search(rx, rel, re.I):
+                return 'excluded'
+        except (re.error, TypeError) as e:
+            raise SystemExit(f'code_exclude in cluster.json has {rx!r}, which is not a regular expression: {e}') from None
+    return 'secret' if _CODE_SECRET.search(rel) else LIKE_SECRET if _looks_secret(rel) else 'data' if _CODE_DATA.search(rel) else ''
 
 
 def _norm_code_rel(rel: str) -> str | None:
@@ -194,50 +200,140 @@ def _norm_code_rel(rel: str) -> str | None:
     return norm
 
 
-def pack_code(paths, root):
-    """Pack job code paths (relative to root) into a deterministic tar.gz (sorted, mtime=0, uid=0) -> (sha256, bytes)."""
-    root_abs = os.path.abspath(root)
-    files = []
-    for raw_rel in paths:
-        rel = _norm_code_rel(raw_rel)
-        if not rel:
+def _project_files(root):
+    """Paths of all files of a project: those that Git does not ignore, or every file if it is not in a Git repository."""
+    import subprocess
+    try:
+        r = subprocess.run(['git', '-C', root, 'ls-files', '-co', '--exclude-standard', '-z'], capture_output=True, timeout=60)
+        listed = r.stdout.decode('utf-8', 'surrogateescape').split('\0') if r.returncode == 0 else []
+    except (OSError, subprocess.SubprocessError):
+        listed = []
+    if not any(listed):
+        return _files_below(root)
+    out, envs = [], {rel[:-len('pyvenv.cfg')] for rel in listed if rel.endswith('/pyvenv.cfg')}
+    for rel in filter(None, listed):
+        if any(rel.startswith(env) for env in envs):                           # a virtual environment that Git does not ignore
             continue
-        p = os.path.join(root_abs, rel)
-        if os.path.isdir(p):
-            for d, ds, fs in os.walk(p):
-                rel_d = _norm_code_rel(os.path.relpath(d, root_abs))
-                if rel_d is None and os.path.abspath(d) != root_abs:
-                    ds[:] = []
+        path = os.path.join(root, rel)
+        if os.path.isdir(path) and not os.path.islink(path):                   # a submodule or another repository
+            out += [os.path.join(rel, f) for f in _project_files(path)]
+        elif os.path.lexists(path):
+            out.append(rel)
+    return out
+
+
+def _ignored_by_git(root, files):
+    import subprocess
+    try:
+        r = subprocess.run(['git', '-C', root, 'check-ignore', '-z', '--stdin'], input='\0'.join(files).encode('utf-8', 'surrogateescape'),
+                           capture_output=True, timeout=60) if files else None
+    except (OSError, subprocess.SubprocessError):
+        r = None
+    return [f for f in r.stdout.decode('utf-8', 'surrogateescape').split('\0') if f] if r else []
+
+
+def _files_below(top):
+    out = []
+    for d, ds, fs in os.walk(top):
+        rel_d = '' if d == top else os.path.relpath(d, top)
+        links = [x for x in ds if os.path.islink(os.path.join(d, x))]
+        ds[:] = sorted(x for x in ds if x not in links and not _CODE_CACHE.search(os.path.join(rel_d, x) + '/')
+                       and not os.path.exists(os.path.join(d, x, 'pyvenv.cfg')))
+        out += [os.path.join(rel_d, f) for f in sorted(fs + links)]
+    return out
+
+
+def _below(rel, out):
+    """Whether a path is the declared output `out` or below it. As in a shell, `*` stands for part of one name."""
+    import fnmatch
+    names, pattern = rel.split('/'), out.rstrip('/').split('/')
+    return len(names) >= len(pattern) and all(map(fnmatch.fnmatchcase, names, pattern))
+
+
+def pack_code(paths, root, left_out=None, chosen=(), inputs=(), skip=(), used=()):
+    """Pack job code paths (relative to root) into a deterministic tar.gz (sorted, mtime=0, uid=0) -> (sha256, bytes).
+
+    Directories are packed without caches, secrets, data, large files and what Git ignores. A data file is packed if `paths` names the
+    file itself or is below a directory in `inputs`, one that only looks like a secret if it is in `chosen`. What is found below a path
+    or pattern in `skip` is a result and not packed, except for source code in the directories `used`, such as `models/net.py`.
+    `left_out` collects {path: why} of what stays behind."""
+    root_abs, home, state = os.path.abspath(root), os.path.realpath(os.path.expanduser('~')), os.path.join(os.path.realpath(_state_dir()), '')
+    top, real_dirs = os.path.realpath(root_abs), {}
+
+    def reason(rel, named):
+        full = os.path.join(root_abs, rel)
+        folder, name = os.path.split(full)
+        if folder not in real_dirs:
+            real_dirs[folder] = os.path.realpath(folder)
+        real = os.path.realpath(full) if os.path.islink(full) else os.path.join(real_dirs[folder], name)
+        base = next(d for d in (top, home, '/private' if sys.platform == 'darwin' else home, '') if real.startswith(d + os.sep))
+        whys = {_not_code(f) for f in {rel, os.path.relpath(real, base or os.sep)}}                    # a link is sent as the file it leads to
+        why = 'secret' if (real + os.sep).startswith(state) else next((w for w in ('secret', 'excluded', 'cache', LIKE_SECRET, 'data') if w in whys), '')
+        if why and not (why == 'data' and named or why == LIKE_SECRET and rel in chosen):
+            return why
+        if os.path.isdir(full):
+            return 'a link to a directory'
+        if not os.path.isfile(full):
+            return 'a broken link' if os.path.islink(full) else 'not a file'
+        if base != top and (os.stat(real).st_uid != os.getuid() or any(part.startswith('.') for part in os.path.relpath(real, home).split(os.sep) if part != '..')):
+            return 'a link out of the project'
+        if os.path.getsize(full) > CODE_MAX_FILE:
+            return f'{os.path.getsize(full) / 2**20:.0f} MiB'
+        with open(full, 'rb') as fh:
+            return 'secret' if re.match(rb'\s*-----BEGIN [A-Z ]*PRIVATE KEY', fh.read(64)) else ''
+    files, left = set(), {}
+    for raw in paths:
+        p = os.path.normpath(os.path.join(root_abs, str(raw).strip().replace('\\', '/').lstrip('/')))
+        rel = os.path.relpath(p, root_abs)
+        if rel == '..' or rel.startswith('../'):
+            continue
+        named = os.path.isfile(p) or raw in inputs
+        for f in [rel] if os.path.isfile(p) else [os.path.normpath(os.path.join(rel, x)) for x in (_files_below if named else _project_files)(p)]:
+            if not named and (made := next((out for out in skip if _below(f, out)), None)):
+                source = f.lower().endswith(_SOURCE_EXT)
+                if not (source and any(_below(d, made) and f.startswith(d + '/') for d in used)):
+                    if source or '*' in made and f.lower().endswith(_SETTINGS_EXT):      # maybe not a result
+                        left[f] = 'below # outputs='
                     continue
-                ds[:] = sorted(x for x in ds if _norm_code_rel(os.path.relpath(os.path.join(d, x), root_abs))
-                               and not CODE_DENY.search(os.path.relpath(os.path.join(d, x), root_abs).replace('\\', '/') + '/'))
-                for f in sorted(fs):
-                    rf = _norm_code_rel(os.path.relpath(os.path.join(d, f), root_abs))
-                    if rf:
-                        files.append(rf)
-        elif os.path.isfile(p):
-            files.append(rel)
-    files = sorted({f for f in files if not CODE_DENY.search(f) and os.path.getsize(os.path.join(root_abs, f)) <= CODE_MAX_FILE})
+            if why := reason(f, named):
+                left[f] = why
+            else:
+                files.add(f)
+    if left_out is not None:
+        left_out.update({f: why for f, why in left.items() if f not in files and why not in ('cache', 'excluded')})
     if not files:
         return None, None
+    sizes = {}
+    for f in files:
+        part = '/'.join(f.split('/')[:-1][:2]) or f
+        sizes[part] = sizes.get(part, 0) + os.path.getsize(os.path.join(root_abs, f))
+
+    def too_large(size):
+        most = ', '.join(f'{k} ({v / 2**20:.0f} MiB)' for k, v in sorted(sizes.items(), key=lambda kv: (-kv[1], kv[0]))[:3])
+        return SystemExit(f'code snapshot {size / 2**20:.0f} MiB exceeds the limit of {CODE_MAX_TOTAL / 2**20:.0f} MiB. Largest parts: {most}. '
+                          'Name fewer paths in --code (# code=, # needs_files=), or leave data out with .gitignore when you send the whole project')
+    if sum(sizes.values()) > 8 * CODE_MAX_TOTAL:                               # do not read a dataset only to refuse it
+        raise too_large(sum(sizes.values()))
     buf = io.BytesIO()
     with gzip.GzipFile(filename='', mode='wb', fileobj=buf, compresslevel=6, mtime=0) as gz:
-        with tarfile.open(fileobj=gz, mode='w') as tf:
-            for f in files:
-                ti = tf.gettarinfo(os.path.join(root_abs, f), arcname=f)
-                ti.mtime, ti.uid, ti.gid, ti.uname, ti.gname = 0, 0, 0, '', ''
-                ti.pax_headers = {}
+        with tarfile.open(fileobj=gz, mode='w', dereference=True) as tf:       # a link is sent as the file it points to
+            for f in sorted(files):
                 with open(os.path.join(root_abs, f), 'rb') as fh:
+                    ti = tf.gettarinfo(fileobj=fh, arcname=f)
+                    ti.mtime, ti.uid, ti.gid, ti.uname, ti.gname = 0, 0, 0, '', ''
+                    ti.pax_headers = {}
                     tf.addfile(ti, fh)
     data = buf.getvalue()
     if len(data) > CODE_MAX_TOTAL:
-        raise SystemExit(f'code snapshot {len(data) / 2**20:.0f} MiB exceeds {CODE_MAX_TOTAL / 2**20:.0f} MiB limit: narrow # code= / # needs_files= to code directories')
+        raise too_large(len(data))
     return hashlib.sha256(data).hexdigest(), data
 
 
+_OUTPUT_FLAG = re.compile(r'^-o$|^--?([a-z]+[-_])*(save|dump|out|output|log|result|metric|report|pred|prediction)s?([-_]|$)')
+_SETTINGS_EXT = ('.yaml', '.yml', '.toml', '.cfg', '.ini', '.conf', '.gin', '.json')
 _CODE_STATIC_EXT = ('.md', '.json', '.yaml', '.yml', '.toml', '.cfg', '.ini', '.txt', '.csv')
 _CODE_STATIC_SKIP_DIRS = frozenset({
-    'outputs', 'output', 'runs', 'results', 'logs', '_scratch', 'scratch',
+    'outputs', 'output', 'runs', 'results', 'logs', '_scratch', 'scratch', 'wandb', 'mlruns', 'multirun',
     'cache', 'checkpoints', 'ckpt', 'tmp', 'data', '__pycache__', '.git',
 })
 _CODE_STATIC_MAX_BYTES = 1024 * 1024
@@ -373,14 +469,43 @@ def _in_root_rel(path_abs, root_abs):
         return None
 
 
-def _inspect_py_ast(file_abs, root_abs):
-    """Parse a .py file for sys.path sibling directories, static text/config file references, and import statements."""
+def _file_args(node, env, file_abs):
+    """(paths that an expression probably reads, paths that it probably writes).
+
+    Reads: `open('a.json')`, `Path('a.txt').read_text()`, `read_csv('a.csv')`, 'conf/a.yaml', or the default in
+    `add_argument('--config', default='a.json')`. Writes: `open('a.txt', 'w')`, `to_csv('a.csv')`, `torch.save(x, 'a.json')`."""
+    import ast
+    if isinstance(node, ast.Constant):                       # not JSON, which may be a result
+        return [node.value] if isinstance(node.value, str) and node.value.lower().endswith(_SETTINGS_EXT[:-1]) else [], []
+    if not isinstance(node, ast.Call):
+        return [], []
+    fn = node.func
+    name = fn.attr if isinstance(fn, ast.Attribute) else getattr(fn, 'id', '')
+    keys, owner = {k.arg: k.value for k in node.keywords}, [fn.value] if isinstance(fn, ast.Attribute) else []
+    texts = [a.value for a in (*node.args, keys.get('mode')) if isinstance(a, ast.Constant) and isinstance(a.value, str)]
+    reads, writes = [], []
+    if name in ('add_argument', 'option'):
+        reads = [] if any(_OUTPUT_FLAG.search(t.lower()) for t in texts) else [keys.get('default')]
+    elif name in ('write_text', 'write_bytes'):
+        writes = owner
+    elif re.match(r'(to_|write_|save|dump|imwrite|imsave)', name) or name == 'open' and any(re.fullmatch(r'[wax][bt+]*|r[bt]*\+[bt]*', t) for t in texts):
+        writes = [*node.args, *keys.values(), *owner]
+    elif re.match(r'(safe_|full_)?(open|load|read|parse|from)', name):
+        reads = [*node.args[:1], *owner]
+    return tuple([p for p in (_ast_eval_path(x, env, file_abs) for x in found) if isinstance(p, str)] for found in (reads, writes))
+
+
+def _inspect_py_ast(file_abs, root_abs, start=''):
+    """Parse a .py file for sys.path sibling directories, import statements, the files that it writes (`written`) and `extra_files`, the
+    small text files and settings that it reads: {path: why it is not sent, or ''}. Relative paths begin at `start`, where the job does,
+    by default the root."""
+    import collections
     import ast
     try:
         with open(file_abs, encoding='utf-8', errors='replace') as fh:
             tree = ast.parse(fh.read(), filename=file_abs)
     except (OSError, SyntaxError, ValueError):
-        return dict(sys_dirs=[], broken_sys_dirs=[], extra_files=[], imports=[])
+        return dict(sys_dirs=[], broken_sys_dirs=[], extra_files={}, written=set(), imports=[])
 
     env = {'__file__': file_abs}
     sys_raw = []
@@ -431,6 +556,8 @@ def _inspect_py_ast(file_abs, root_abs):
 
     sys_dirs, broken_sys_dirs = [], []
     for sp in sys_raw:
+        if sp and not os.path.isabs(sp) and os.path.isdir(os.path.join(root_abs, sp)):
+            sp = os.path.join(root_abs, sp)                  # relative to the directory the job starts in
         if not sp or not os.path.isabs(sp):
             continue
         rel = _in_root_rel(sp, root_abs)
@@ -440,53 +567,70 @@ def _inspect_py_ast(file_abs, root_abs):
         if os.path.isdir(ap):
             if ap not in sys_dirs:
                 sys_dirs.append(ap)
-        elif rel and not CODE_DENY.search(rel):
+        elif rel and not _not_code(rel):
             if rel not in broken_sys_dirs:
                 broken_sys_dirs.append(rel)
 
-    extra_files = []
-    imports = []
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for al in node.names:
-                if al.name:
-                    imports.append((0, al.name, ()))
-        elif isinstance(node, ast.ImportFrom):
-            imports.append((int(node.level or 0), node.module or '', tuple(al.name for al in node.names if al.name and al.name != '*')))
-        elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
-            val = _ast_eval_path(node, env, file_abs)
-            if isinstance(val, str) and os.path.isabs(val) and os.path.isfile(val):
-                rel = _in_root_rel(val, root_abs)
-                if (rel and not rel.startswith('tools/') and not CODE_DENY.search(rel)
-                        and rel.lower().endswith(_CODE_STATIC_EXT)
-                        and not (set(rel.lower().split('/')[:-1]) & _CODE_STATIC_SKIP_DIRS)):
-                    try:
-                        if os.path.getsize(val) <= _CODE_STATIC_MAX_BYTES and rel not in extra_files:
-                            extra_files.append(rel)
-                    except OSError:
-                        pass
-        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == 'join':
-            val = _ast_eval_path(node, env, file_abs)
-            if isinstance(val, str) and os.path.isabs(val) and os.path.isfile(val):
-                rel = _in_root_rel(val, root_abs)
-                if (rel and not rel.startswith('tools/') and not CODE_DENY.search(rel)
-                        and rel.lower().endswith(_CODE_STATIC_EXT)
-                        and not (set(rel.lower().split('/')[:-1]) & _CODE_STATIC_SKIP_DIRS)):
-                    try:
-                        if os.path.getsize(val) <= _CODE_STATIC_MAX_BYTES and rel not in extra_files:
-                            extra_files.append(rel)
-                    except OSError:
-                        pass
+    extra_files, written, imports = {}, set(), []
 
-    return dict(sys_dirs=sys_dirs, broken_sys_dirs=broken_sys_dirs, extra_files=extra_files, imports=imports)
+    def reads(path, results=_CODE_STATIC_SKIP_DIRS - {'data'}, data=('data',)):
+        full = os.path.join(start or root_abs, path)
+        rel = _in_root_rel(full, root_abs) if path.lower().endswith(_CODE_STATIC_EXT + _SETTINGS_EXT) and os.path.isfile(full) else None
+        if rel:
+            dirs = set(rel.lower().split('/')[:-1])
+            why = _not_code(rel) or (LIKE_RESULT if dirs & set(results) else
+                                     'data' if dirs & set(data) or os.path.getsize(full) > _CODE_STATIC_MAX_BYTES else '')
+            extra_files[rel] = why and extra_files.get(rel, why)
+
+    def scan(body, env):
+        """Go through statements in their order. A function knows the paths in variables of its module, but not those of other functions."""
+        todo, functions = collections.deque(body), []
+        while todo:
+            node = todo.popleft()
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                functions.append(node)
+                todo.extendleft(reversed(node.decorator_list))
+                continue
+            todo.extendleft(reversed(list(ast.iter_child_nodes(node))))
+            if isinstance(node, ast.Import):
+                imports.extend((0, al.name, ()) for al in node.names if al.name)
+            elif isinstance(node, ast.ImportFrom):
+                imports.append((int(node.level or 0), node.module or '', tuple(al.name for al in node.names if al.name and al.name != '*')))
+            elif isinstance(node, (ast.Assign, ast.AnnAssign)):
+                val = _ast_eval_path(node.value, env, file_abs)
+                for tgt in node.targets if isinstance(node, ast.Assign) else [node.target]:
+                    if isinstance(tgt, ast.Name):
+                        env[tgt.id] = val
+            elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div) or isinstance(node, ast.Call) and getattr(node.func, 'attr', '') == 'join':
+                val = _ast_eval_path(node, env, file_abs)
+                if isinstance(val, str) and (os.path.isabs(val) or val.lower().endswith(_SETTINGS_EXT[:-1])):          # else it may be a result
+                    reads(val)
+            else:
+                read, wrote = _file_args(node, env, file_abs)
+                written.update(_in_root_rel(os.path.join(start or root_abs, path), root_abs) for path in wrote)
+                for path in read:
+                    reads(path)
+            for key in node.keywords if isinstance(node, ast.Call) else ():      # Hydra: a directory next to the file that names it
+                if key.arg == 'config_path' and isinstance(key.value, ast.Constant) and isinstance(key.value.value, str):
+                    conf = os.path.normpath(os.path.join(os.path.dirname(file_abs), key.value.value))
+                    rel = _in_root_rel(conf, root_abs)
+                    for f in _files_below(conf) if rel else _project_files(conf) if rel == '' else ():
+                        if f.lower().endswith(('.yaml', '.yml')) and not any(part.startswith('.') for part in f.split('/')):
+                            reads(os.path.join(conf, f), **(dict(results=()) if rel else {}), data=())       # conf/data/ is a config group
+        for fn in functions:
+            scan(fn.body, dict(env))
+
+    scan(tree.body, dict(env))
+    extra_files.update(dict.fromkeys(_ignored_by_git(root_abs, [rel for rel, why in extra_files.items() if not why]), IGNORED))
+    return dict(sys_dirs=sys_dirs, broken_sys_dirs=broken_sys_dirs, extra_files=extra_files, written=written, imports=imports)
 
 
 def _resolve_mod_in_dirs(mod_name, names, search_dirs, root_abs):
-    """Resolve a module import against search_dirs; return (resolved_rels, in_tools_bool)."""
+    """Resolve a module import against search_dirs; return the paths relative to the root."""
     parts = [p for p in str(mod_name or '').split('.') if p]
     if not parts and not names:
-        return [], False
-    found, in_tools = [], False
+        return []
+    found = []
     cands = []
     if parts:
         cands.append(parts)
@@ -504,11 +648,7 @@ def _resolve_mod_in_dirs(mod_name, names, search_dirs, root_abs):
             for target in (py_p, pkg_p):
                 if os.path.isfile(target):
                     rel = _in_root_rel(target, root_abs)
-                    if not rel or CODE_DENY.search(rel):
-                        continue
-                    if rel.startswith('tools/'):
-                        in_tools = True
-                        hit_here = True
+                    if not rel or _not_code(rel):
                         continue
                     if rel not in found:
                         found.append(rel)
@@ -518,15 +658,15 @@ def _resolve_mod_in_dirs(mod_name, names, search_dirs, root_abs):
                         init_f = os.path.join(cur_d, '__init__.py')
                         if os.path.isfile(init_f):
                             irel = _in_root_rel(init_f, root_abs)
-                            if irel and not irel.startswith('tools/') and not CODE_DENY.search(irel) and irel not in found:
+                            if irel and not _not_code(irel) and irel not in found:
                                 found.append(irel)
                         if cur_d == sd:
                             break
                         cur_d = os.path.dirname(cur_d)
                     hit_here = True
-        if hit_here and (found or in_tools):
+        if hit_here and found:
             break
-    return found, in_tools
+    return found
 
 
 def _index_local_modules(seed_rels, root_abs, max_files=2000):
@@ -550,7 +690,7 @@ def _index_local_modules(seed_rels, root_abs, max_files=2000):
             ds[:] = sorted(
                 x for x in ds
                 if x.lower() not in _CODE_STATIC_SKIP_DIRS
-                and not CODE_DENY.search((rel_d + '/' + x + '/').lstrip('/'))
+                and not _CODE_CACHE.search((rel_d + '/' + x + '/').lstrip('/'))
             )
             for f in sorted(fs):
                 if not f.endswith('.py'):
@@ -559,7 +699,7 @@ def _index_local_modules(seed_rels, root_abs, max_files=2000):
                 if scanned > max_files:
                     return mod_map
                 rf = _in_root_rel(os.path.join(d, f), root_abs)
-                if not rf or rf.startswith('tools/') or CODE_DENY.search(rf):
+                if not rf or _not_code(rf):
                     continue
                 if f == '__init__.py':
                     mname = os.path.basename(d)
@@ -575,6 +715,8 @@ def _path_covered_by(rel, declared_code):
     if not r:
         return True
     for raw in declared_code or ():
+        if os.path.normpath(str(raw)) == '.':
+            return True
         c = _norm_code_rel(raw)
         if not c:
             continue
@@ -583,79 +725,127 @@ def _path_covered_by(rel, declared_code):
     return False
 
 
-def analyze_code_imports(script, root, declared_code=None, max_files=256):
-    """Recursively analyze imports, sys.path sibling directories, and small static config files via AST;
-    returns dict(paths=[...], unresolved=[dict(src, module, candidate, hint), ...])."""
-    root_abs = os.path.abspath(root or os.getcwd())
-    out = set()
-    queue = []
-    seen_py = set()
-    seed_rels = []
+_RUNS_FILES = re.compile(r'(python[\d.]*|(ba|z|da|k)?sh|source|\.|torchrun|accelerate|deepspeed|srun|mpirun|mpiexec|uv|poetry|conda|mamba|'
+                         r'env|time|timeout|nohup|nice|exec|\S+\.(py|sh))')
 
-    def _enqueue_py(rel):
+
+def _named_files(script, root_abs, cwd=''):
+    """The files that a shell script names, relative to the root: `scripts`, `settings` and `data`, and the directories that it adds to
+    PYTHONPATH as `imports`. `outside`: scripts and settings that are not below the root, `absent`: scripts that do not exist, both as
+    the script names them.
+
+    `cwd` is where the script starts, by default at the root."""
+    cwd = cwd or root_abs
+    text = '\n'.join(line for line in (script or '').splitlines() if not line.lstrip().startswith('#'))
+    text = re.sub(r'\$\{?(?:XP_WORK|PWD)\}?/', '', re.sub(r'>+\s*\S+', ' ', text))              # what it writes is not code
+    bases = [cwd] + [os.path.join(cwd, d) for d in re.findall(r'(?:^|[;&|({\n]|\b(?:then|do|else)\s)[^\S\n]*cd\s+["\']?([^\s"\';&|)]+)', text)]
+    imports = [os.path.normpath(os.path.join(cwd, d)) for v in re.findall(r'PYTHONPATH=["\']?([^\s"\']+)', text) for d in v.split(':') if d]
+    imports = [d for d in imports if os.path.isdir(d) and _in_root_rel(d, root_abs) is not None]
+    found, words, before = dict(scripts=[], settings=[], data=[], outside=[], absent=[]), [], ''
+    for word in re.findall(r'[^\s\'"`=;:|&<>(){}\[\],$]+', text):
+        words.append((before, word))
+        before = word
+    words += [(before, a or b) for before, a, b in re.findall(r'(\S{0,64})[\s=](?:"([^"\n]+)"|\'([^\'\n]+)\')', text)]      # with spaces, for example
+    for before, word in words:
+        *dirs, low = word.lower().split('/')
+        kind = 'scripts' if low.endswith(('.py', '.sh')) else 'settings' if low.endswith(_SETTINGS_EXT) else 'data'
+        if kind != 'scripts' and _OUTPUT_FLAG.search(before.lower()):
+            continue
+        if low.endswith('.json') and _CODE_STATIC_SKIP_DIRS.intersection(dirs):
+            kind = 'data'
+        for base in bases:
+            path = os.path.join(base, word)
+            if os.path.isfile(path):
+                rel = _in_root_rel(path, root_abs)
+                if rel:
+                    found[kind].append(rel)
+                elif rel is None and kind != 'data' and not os.path.isabs(word):
+                    found['outside'].append(word)
+                break
+    runs, brought = [], set(re.findall(r'>\s*["\']?([\w./+-]+)', script or ''))
+    for part in re.split(r'[;&|\n(){}]+', re.sub(r'(?m)(^|\s)#.*$', '', text)):
+        words = re.sub(r'^(\s*(then|do|else|if|while|until|!|\w+=\S*)(?=\s))*', '', part).split()
+        files = [w for w in words if re.fullmatch(r'[\w.+-][\w./+-]*\.(py|sh)', w)]
+        if files and _RUNS_FILES.fullmatch(os.path.basename(words[0])):
+            runs += [w for w in files if w not in brought]
+        brought.update(files)                                # curl, cp or git may bring one that is not here
+    if all(map(os.path.isdir, bases)):                       # else the script goes to a directory that is not here or not known
+        found['absent'] = [w for w in runs if not any(os.path.lexists(os.path.join(base, w)) for base in bases)]
+    for mod in re.findall(r'\s-m\s+([A-Za-z_][\w.]*)', text):
+        found['scripts'] += _resolve_mod_in_dirs(mod, ('__main__',), bases + imports, root_abs)
+    return {**{kind: list(dict.fromkeys(files)) for kind, files in found.items()}, 'imports': imports}
+
+
+def _trace_code(script, root_abs, declared_code=None, siblings=True, max_files=256, cwd='', cache=None):
+    """Follow a job script to the local code it uses: scripts, settings files, imported modules and small files that they open.
+
+    `siblings` adds the other modules next to each script and what they use, in case one is imported in a way that this cannot see. They are
+    also in `maybe`. `refused`: {path: why} of files that the code reads and that are not sent. `cache`: a dict that calls for the same
+    directory share, to read each file once."""
+    out, queue, seen_py, seed_rels, shells, beside, cache = set(), [], set(), [], set(), [], {} if cache is None else cache
+
+    def enqueue(rel):
         nr = _norm_code_rel(rel)
-        if not nr or nr.startswith('tools/') or CODE_DENY.search(nr):
-            return
-        fp = os.path.join(root_abs, nr)
-        if not os.path.isfile(fp):
+        if not nr or _not_code(nr) or not os.path.isfile(os.path.join(root_abs, nr)):
             return
         out.add(nr)
         if nr.endswith('.py') and nr not in seen_py and len(seen_py) < max_files:
             seen_py.add(nr)
             queue.append(nr)
 
-    for tok in re.findall(r'[\w./-]+\.(?:py|sh)\b', script or ''):
-        tok = tok.lstrip('./')
-        p = os.path.join(root_abs, tok)
-        if tok and not tok.startswith(('tools/', '/')) and os.path.isfile(p):     # tools/ is managed separately by node sync
-            nr = _norm_code_rel(tok)
-            if not nr or CODE_DENY.search(nr):
-                continue
-            seed_rels.append(nr)
-            out.add(nr)
-            if nr.endswith('.py'):
-                _enqueue_py(nr)
-            d = os.path.dirname(nr)
+    named = _named_files(script, root_abs, cwd)
+    todo, sys_dirs = list(named['scripts']), named['imports']
+    out.update(named['settings'])
+    while todo:
+        nr = todo.pop(0)
+        seed_rels.append(nr)
+        enqueue(nr)
+        if nr.endswith('.sh') and nr not in shells:                          # a shell script may start others
+            shells.add(nr)
             try:
-                for f in sorted(os.listdir(os.path.dirname(p))):
-                    if f.endswith('.py'):
-                        _enqueue_py(os.path.join(d, f) if d else f)
+                with open(os.path.join(root_abs, nr), encoding='utf-8', errors='replace') as fh:
+                    more = _named_files(fh.read(), root_abs, cwd)
             except OSError:
-                pass
-
-    if declared_code:
-        for raw in declared_code:
-            nr = _norm_code_rel(raw)
-            if not nr or nr.startswith('tools/') or CODE_DENY.search(nr):
                 continue
-            fp = os.path.join(root_abs, nr)
-            if os.path.isfile(fp) and nr.endswith('.py'):
-                seed_rels.append(nr)
-                _enqueue_py(nr)
-            elif os.path.isdir(fp):
-                for f in sorted(os.listdir(fp)):
-                    if f.endswith('.py'):
-                        seed_rels.append(nr + '/' + f)
-                        _enqueue_py(nr + '/' + f)
+            todo += [x for x in more['scripts'] if x not in seed_rels]
+            out.update(more['settings'])
+            sys_dirs += [x for x in more['imports'] if x not in sys_dirs]
+        if siblings:
+            d = os.path.dirname(nr)
+            beside += [os.path.join(d, f) for f in sorted(os.listdir(os.path.join(root_abs, d))) if f.endswith('.py')]
 
-    unresolved_raw = []
-    broken_sys = []
-    resolved_edges = []  # (src_rel, mod_name, target_rel)
-    qi = 0
-    while qi < len(queue):
+    for raw in declared_code or ():
+        nr = _norm_code_rel(raw)
+        if not nr or _not_code(nr):
+            continue
+        fp = os.path.join(root_abs, nr)
+        for f in [nr] if os.path.isfile(fp) else [nr + '/' + x for x in sorted(os.listdir(fp))] if os.path.isdir(fp) else []:
+            if f.endswith('.py'):
+                seed_rels.append(f)
+                enqueue(f)
+
+    unresolved_raw, broken_sys, read, sure, written = [], [], {}, set(), set()
+    qi, used = 0, None                                                       # what the command certainly uses, once that is known
+    while qi < len(queue) or used is None:
+        if qi == len(queue):
+            used = set(out)
+            for f in beside:
+                enqueue(f)
+            continue
         cur_rel = queue[qi]
         qi += 1
         cur_abs = os.path.join(root_abs, cur_rel)
         cur_dir = os.path.dirname(cur_abs)
-        info = _inspect_py_ast(cur_abs, root_abs)
+        info = cache[cur_abs] = cache.get(cur_abs) or _inspect_py_ast(cur_abs, root_abs, cwd)
         for bd in info['broken_sys_dirs']:
             broken_sys.append((cur_rel, bd))
-        for ef in info['extra_files']:
-            out.add(ef)
-            resolved_edges.append((cur_rel, os.path.basename(ef), ef))
-        search_dirs = [cur_dir] + [d for d in info['sys_dirs'] if d != cur_dir]
-        if root_abs not in search_dirs:
-            search_dirs.append(root_abs)
+        for ef, why in info['extra_files'].items():
+            read[ef] = why and read.get(ef, why)
+        if used is None:
+            sure.update(info['extra_files'])
+            written |= info['written']
+        sys_dirs += [d for d in info['sys_dirs'] if d not in sys_dirs]        # sys.path is shared by all modules of the process
+        search_dirs = list(dict.fromkeys([cur_dir, *sys_dirs, root_abs]))
         for level, mod, names in info['imports']:
             if level > 0:
                 base = cur_dir
@@ -664,40 +854,37 @@ def analyze_code_imports(script, root, declared_code=None, max_files=256):
                 if _in_root_rel(base, root_abs) is None:
                     unresolved_raw.append((cur_rel, '.' * level + mod, 'relative'))
                     continue
-                rels, in_tools = _resolve_mod_in_dirs(mod, names, [base], root_abs)
+                rels = _resolve_mod_in_dirs(mod, names, [base], root_abs)
                 if rels:
                     for r in rels:
-                        _enqueue_py(r)
-                        resolved_edges.append((cur_rel, '.' * level + (mod or (names[0] if names else '')), r))
-                elif not in_tools:
+                        enqueue(r)
+                elif used is None:
                     unresolved_raw.append((cur_rel, '.' * level + (mod or (names[0] if names else '')), 'relative'))
             else:
                 top = (mod or '').split('.')[0]
                 if not top or top in _STDLIB_NAMES:
                     continue
-                rels, in_tools = _resolve_mod_in_dirs(mod, names, search_dirs, root_abs)
+                rels = _resolve_mod_in_dirs(mod, names, search_dirs, root_abs)
                 if rels:
                     for r in rels:
-                        _enqueue_py(r)
-                        resolved_edges.append((cur_rel, mod, r))
-                elif not in_tools:
+                        enqueue(r)
+                elif used is None:
                     unresolved_raw.append((cur_rel, mod, 'abs'))
+    read.update({f: WRITTEN for f in written & read.keys() if not read[f]})
+    out.update(f for f, why in read.items() if not why)
+    return dict(named, paths=sorted(out), maybe=out - used - sure, refused={f: read[f] for f in sorted(sure - out)}, seeds=seed_rels,
+                unresolved=unresolved_raw, broken_sys=broken_sys)
 
+
+def analyze_code_imports(script, root, declared_code=None, max_files=256, cache=None):
+    """Recursively analyze imports, sys.path sibling directories, and small static config files via AST;
+    returns dict(paths=[...], scripts=[...], settings=[...], unresolved=[dict(src, module, candidate, hint), ...])."""
+    root_abs = os.path.abspath(root or os.getcwd())
+    seen = _trace_code(script, root_abs, declared_code, max_files=max_files, cache=cache)
+    out, seed_rels, unresolved_raw, broken_sys = (seen[k] for k in ('paths', 'seeds', 'unresolved', 'broken_sys'))
     warnings = []
     seen_warn = set()
-    # 1) Explicit # code= omitted a local module or config file discovered by AST
-    if declared_code:
-        for src_rel, mod_name, tgt_rel in resolved_edges:
-            if not _path_covered_by(tgt_rel, declared_code):
-                key = ('missing_in_code', tgt_rel)
-                if key not in seen_warn:
-                    seen_warn.add(key)
-                    warnings.append(dict(
-                        src=src_rel, module=mod_name, candidate=tgt_rel,
-                        hint=f"LINT_CODE_IMPORT_UNRESOLVED: {src_rel} references local file {tgt_rel} ({mod_name}), which is not covered by # code=; add # code={tgt_rel}",
-                    ))
-
-    # 2) Static sys.path entries in the job script pointing at a nonexistent workspace directory
+    # 1) Static sys.path entries in the job script pointing at a nonexistent workspace directory
     for src_rel, bd in broken_sys:
         key = ('broken_sys', bd)
         if key not in seen_warn:
@@ -707,7 +894,7 @@ def analyze_code_imports(script, root, declared_code=None, max_files=256):
                 hint=f"LINT_CODE_IMPORT_UNRESOLVED: {src_rel} adds nonexistent workspace directory {bd} to sys.path; verify the path or add # code=",
             ))
 
-    # 3) Unresolved relative imports, or unresolved absolute imports matching a local workspace module (ignore third-party packages)
+    # 2) Unresolved relative imports, or unresolved absolute imports matching a local workspace module (ignore third-party packages)
     local_mod_index = None
     for src_rel, mod_name, kind in unresolved_raw:
         if kind == 'relative':
@@ -727,12 +914,41 @@ def analyze_code_imports(script, root, declared_code=None, max_files=256):
             key = ('local_cand', top, cand)
             if key not in seen_warn:
                 seen_warn.add(key)
+                gone = mod_name != top and cand.endswith('/__init__.py')         # the package is here but not this part of it
                 warnings.append(dict(
                     src=src_rel, module=mod_name, candidate=cand,
-                    hint=f"LINT_CODE_IMPORT_UNRESOLVED: {src_rel} imports '{mod_name}', which was not packed via static sys.path (found {cand} in workspace); add # code={cand}",
+                    hint=f"LINT_CODE_IMPORT_UNRESOLVED: {src_rel} imports '{mod_name}', " + (
+                        f'which is not in {os.path.dirname(cand)}/. A node may still have an old copy from an earlier job' if gone else
+                        f'which was not packed via static sys.path (found {cand} in workspace); add # code={cand}'),
                 ))
 
-    return dict(paths=sorted(out), unresolved=warnings)
+    return dict(paths=out, scripts=seen['scripts'], settings=seen['settings'], unresolved=warnings)
+
+
+def _holds_home(path):
+    """True for the home directory and those above it: too much to treat as one project."""
+    return path == os.sep or _in_root_rel(os.path.expanduser('~'), path) is not None
+
+
+def dir_files(script, root, limit=64):
+    """What lets a node check its own copy of a project: {path: short sha256} of the code and settings that a job uses, and
+    `dir_needs`, the scripts that it cannot run without. A command may name `../train.py`, if that is not above the home directory."""
+    top = cwd = os.path.abspath(root)
+    for _ in range(max((up.count('..') for up in re.findall(r'(?:\.\./)+', script or '')), default=0)):
+        if _holds_home(os.path.dirname(top)):
+            break
+        top = os.path.dirname(top)
+    seen = _trace_code(script, top, siblings=False, cwd=cwd)
+    out, needs = {}, []
+    for rel in list(dict.fromkeys(seen['scripts'] + seen['settings'] + seen['paths']))[:limit]:
+        path = os.path.join(top, rel)
+        try:
+            with open(path, 'rb') as fh:
+                out[os.path.relpath(path, cwd)] = hashlib.sha256(fh.read()).hexdigest()[:16]
+        except OSError:
+            continue
+        needs += [os.path.relpath(path, cwd)] if rel in seen['scripts'] else []
+    return dict(dir_files=out, dir_needs=needs) if out else {}
 
 
 def auto_code(script, root):
@@ -741,10 +957,10 @@ def auto_code(script, root):
 
 
 def check_code_imports(specs, root=None):
-    """Check job specs for unresolved local imports or modules omitted from # code=; return structured warnings."""
+    """Check job specs for local imports that cannot be found; return structured warnings."""
     from .schema import header
     root_abs = os.path.abspath(root or os.environ.get('XK_CODE_ROOT') or os.getcwd())
-    warns = []
+    warns, cache = [], {}
     for sp in specs:
         name = sp.get('name') or '?'
         script = sp.get('script') or ''
@@ -753,7 +969,7 @@ def check_code_imports(specs, root=None):
         decl = h.get('code') or h.get('needs_files') or None
         if isinstance(decl, str):
             decl = [x.strip() for x in decl.split(',') if x.strip()]
-        res = analyze_code_imports(script, root_abs, declared_code=decl)
+        res = analyze_code_imports(script, root_abs, declared_code=decl, cache=cache)
         for u in res['unresolved']:
             warns.append(dict(u, job=name, hint=f"{name}: {u['hint']}"))
     return warns
@@ -777,7 +993,7 @@ def _uses_perf_kit(script, paths, root):
                 break
         elif os.path.isdir(p):
             for d, ds, fs in os.walk(p):
-                ds[:] = [x for x in ds if not CODE_DENY.search(os.path.relpath(os.path.join(d, x), root) + '/')]
+                ds[:] = [x for x in ds if not _CODE_CACHE.search(os.path.relpath(os.path.join(d, x), root) + '/')]
                 for f in fs:
                     if not f.endswith('.py'):
                         continue
@@ -792,45 +1008,165 @@ def _uses_perf_kit(script, paths, root):
     return False
 
 
-def ship_code(specs, root=None):
-    """Attach Git HEAD commit + uncommitted diff (git_commit / git_diff_sha), plus # code= tarball fallback."""
+def run_location(h, directory='', script='', send=False):
+    """Header fields that run a job in an existing directory, by default the current one, with the active environment.
+
+    With `send`, only the environment: the job brings its code along (see `ship_code`) and runs in the workspace of a node."""
+    fields = workdir.submission(directory or h.get('workdir') or '', client_file().get('work') or '', h.get('venv') or '')
+    if send:
+        fields.pop('workdir')
+    elif os.path.isdir(here := fields['workdir'][0]):
+        fields.update(dir_id=dir_id(here), **dir_files(script, here))
+    workdir.task_fields({**h, **fields})             # ValueError if the Hub would reject the combination
+    return fields
+
+
+def sweep_input(fields, path):
+    """`dir_files` and `dir_needs` of a job that also reads the settings file `path`. `fields`: from `run_location`."""
+    root = (fields.get('workdir') or [''])[0]
+    rel = _in_root_rel(os.path.join(root, path), root) if root else None
+    if not rel or not os.path.isfile(os.path.join(root, rel)):
+        return {}
+    with open(os.path.join(root, rel), 'rb') as fh:
+        files = {rel: hashlib.sha256(fh.read()).hexdigest()[:16], **(fields.get('dir_files') or {})}
+    return dict(dir_files=dict(list(files.items())[:64]), dir_needs=[rel, *(fields.get('dir_needs') or [])])
+
+
+def _is_small(path):
+    """Whether an input exists here and can travel with the code of a job. The Hub moves larger ones between nodes."""
+    size, files = 0, [path] if os.path.isfile(path) else [os.path.join(path, f) for f in _files_below(path)]
+    for f in files:
+        size += os.path.getsize(f) if os.path.isfile(f) else 0
+        if size > CODE_MAX_FILE:
+            return False
+    return bool(files)
+
+
+def _listed(left):
+    """{path: why} as text. Files that stay behind for the same reason in one directory are counted, not named."""
+    groups, out = {}, []
+    for f, why in sorted(left.items()):
+        groups.setdefault((f.split('/')[0] + '/' if '/' in f else '', why), []).append(f)
+    for (top, why), files in groups.items():
+        n = len(files)
+        out.append(f'{top} ({n} files, {why})' if top and n > 3 else f"{', '.join(files[:5])}{f' and {n - 5} more' if n > 5 else ''} ({why})")
+    return '; '.join(out[:12]) + (f'; and more in {len(out) - 12} other places' if len(out) > 12 else '')
+
+
+def ship_code(specs, root=None, say=lambda text: print(text, file=sys.stderr)):
+    """Send the code of each job to the Hub as a snapshot: the files that its command uses and the paths in `# code=`.
+
+    `code_dir` tells the machine that submits the job to run it there, without unpacking a copy. Other nodes unpack it below `place`.
+    `say` reports what was sent and what stays behind."""
+    from .agent import link_dir
     from .schema import header
-    root = root or os.environ.get('XK_CODE_ROOT') or os.getcwd()
-    if os.environ.get('XK_NO_CODE_SHIP'):
-        return specs
-    has_perf_kit = os.path.isdir(os.path.join(root, 'tools', 'perf_kit'))
-    sent = set()
-    packed = {}
-    g_commit, g_diff_sha, g_diff_data = git_snapshot_info(root)
-    if g_diff_sha and g_diff_data:
-        post('/v1/code', dict(sha=g_diff_sha, data=base64.b64encode(g_diff_data).decode()))
-        sent.add(g_diff_sha)
+    root, work = workdir.absolute(root or os.environ.get('XK_CODE_ROOT') or ''), client_file().get('work') or ''
+    jobs = []
     for sp in specs:
-        script = sp.get('script') or ''
-        h = header(script)
+        h = header(sp.get('script') or '')
         h.update({k: v for k, v in (sp.get('header') or {}).items() if v is not None})
-        hdr_out = sp.setdefault('header', {})
-        if g_commit and not h.get('git_commit'):
-            hdr_out['git_commit'] = g_commit
-            if g_diff_sha and not h.get('git_diff_sha'):
-                hdr_out['git_diff_sha'] = g_diff_sha
-        paths = list(h.get('code') or h.get('needs_files') or auto_code(script, root))
+        if h.get('workdir'):                         # Runs where its files already are: nothing to pack
+            try:
+                sp.setdefault('header', {}).update(run_location(h, script=sp.get('script') or ''))
+            except ValueError as e:
+                raise SystemExit(f"{sp.get('name')}: {e}") from None
+        else:
+            jobs.append((sp, h))
+    if not jobs or os.environ.get('XK_NO_CODE_SHIP'):
+        return specs
+    has_perf_kit, place = os.path.isdir(os.path.join(root, 'tools', 'perf_kit')), workdir.place(root, work, os.path.join(_state_dir(), 'places.json'))
+    results = {sp.get('name'): workdir.placed(dict(place=place), h.get('outputs') or ()) for sp, h in jobs}
+    results.update(parent_outputs({p for _, h in jobs for p in h.get('after') or () if p not in results}))
+    plan, left_out, prefix, cache = [], {}, place and place + '/', {}
+    for sp, h in jobs:                               # Look for mistakes before anything is uploaded
+        name, script, inputs = sp.get('name'), sp.get('script') or '', h.get('needs_files') or []
+        code = [os.path.relpath(os.path.join(root, os.path.expanduser(p)), root) for p in h.get('code') or ()]
+        if gone := [p for p in code if p.startswith('..') or not os.path.exists(os.path.join(root, p))]:
+            raise SystemExit(f"{name}: --code names {', '.join(gone)}, which is not in {root}. Paths are relative to the directory you submit from.")
+        if '.' in code and _holds_home(root):
+            raise SystemExit(f'{name}: this would send your whole home directory. Submit from the directory of the project, or name the files to send in --code.')
+        used = _trace_code(script, root, siblings=not code, cache=cache)
+        if code and (above := [f for f in used['outside'] if not f.endswith('.json')]):
+            top = os.path.commonpath([root, *(os.path.normpath(os.path.join(root, f)) for f in above)])
+            raise SystemExit(f"{name}: the command uses {', '.join(above[:3])}, but only files below {workdir.tilde(root)} can be sent. "
+                             f'Submit from {workdir.tilde(top)} instead, or name it with -C, and write the paths in the command relative to it.')
+        small = [p for p in inputs if _is_small(os.path.join(root, p))]
+        mine, others = ([o.removeprefix(prefix) for job in jobs_ for o in results.get(job) or () if o.startswith(prefix)] for jobs_ in ([name], h.get('after') or ()))
+        # The job, or one before it, writes these. An old copy from here could pass for the result.
+        old = {f for f in used['paths'] if f in mine + others or not f.lower().endswith(_SOURCE_EXT) and any(
+            _below(f, out) for out in (others if f in used['settings'] else mine + others))}
+        paths = list(dict.fromkeys(code + small + [f for f in sorted(used['paths'], key=lambda f: f not in used['scripts']) if f not in old]))
         if has_perf_kit and 'tools/perf_kit' not in paths and _uses_perf_kit(script, paths, root):
             paths.append('tools/perf_kit')
-        if not paths or h.get('code_sha'):
+        dirs = sorted({os.path.dirname(f) for f in used['paths'] if '/' in f and f.lower().endswith(_SOURCE_EXT)})
+        plan.append((sp, h, paths, dict(chosen=code, inputs=small, skip=mine + others, used=dirs)))
+        left_out.update({f: 'below # outputs=' for f in old - used['maybe'] if f not in paths})
+        left_out.update({f: 'outside of this directory' for f in used['outside']})
+        left_out.update({f: 'not found here' for f in used['absent']})
+        left_out.update({f: 'data' for f in used['data'] if f not in paths and not _path_covered_by(f, inputs + mine + others)})
+        left_out.update({f: why for f, why in used['refused'].items() if f not in paths and why not in ('cache', 'excluded')})
+        left_out.update({f: f'over {CODE_MAX_FILE >> 20} MiB' if os.path.exists(os.path.join(root, f)) else 'not found here' for f in inputs
+                         if f not in small and not any(_below(f, out) for out in others)})
+        if prefix and work and (inputs or any(results.get(job) for job in (name, *(h.get('after') or ())))):
+            link_dir(root, os.path.join(os.path.expanduser(work), place))      # where the Hub looks for files of the project on this machine
+    sent, packed, found = set(), {}, {}
+    here = dir_id(root)
+    for sp, h, paths, how in plan:
+        hdr_out = sp.setdefault('header', {})
+        hdr_out.update(code_dir=root, dir_id=here, place=place)
+        if absent := [p for p in h.get('needs_files') or [] if not os.path.exists(os.path.join(root, p))]:      # a node may have the only copy
+            hdr_out['keep_files'] = absent
+        if h.get('code_sha'):
             continue
-        pkey = tuple(sorted({str(p).strip().strip('/') for p in paths if str(p).strip().strip('/')}))
+        if not paths:
+            found.update({(False, ''): None} if any(not f.startswith('.') for f in os.listdir(root)) else {})
+            continue
+        pkey = json.dumps([sorted(paths), how])
         if pkey not in packed:
-            packed[pkey] = pack_code(paths, root)
+            left = {}
+            packed[pkey] = pack_code(paths, root, left, **how)
+            left_out.update(left)
         sha, data = packed[pkey]
         if not sha:
+            say(f'Nothing was sent: {workdir.tilde(root)} has no files that go along with a job.')
             continue
+        names = set(tarfile.open(fileobj=io.BytesIO(data)).getnames())
+        for f in names:
+            left_out.pop(f, None)
+        code = [os.path.normpath(p) for p in h.get('code') or ()]
+        brought = [p for p in paths if (p in names or any(f.startswith(p.rstrip('/') + '/') for f in names)) and not (code and _path_covered_by(p, code))]
+        if brought or not code:
+            found[bool(code), ', '.join(brought[:3]) + (f' and {len(brought) - 3} more' if len(brought) > 3 else '')] = None
         if sha not in sent:
             post('/v1/code', dict(sha=sha, data=base64.b64encode(data).decode()))
             sent.add(sha)
         hdr_out['code_sha'] = sha
         hdr_out['code'] = paths
+    if left_out:
+        reasons = set(left_out.values())
+        say(f'Not sent with the code: {_listed(left_out)}.'
+            + (' To send such a file anyway, name the file itself in --code.' if {'data', 'below # outputs=', LIKE_SECRET, LIKE_RESULT, WRITTEN, IGNORED} & reasons else
+               ' x-sched does not send secrets.' if 'secret' in reasons else '')
+            + (f' Put files over {CODE_MAX_FILE >> 20} MiB into the directory of the project on the node yourself.' if any(why.endswith('MiB') for why in reasons) else ''))
+    for declared, files in found:                    # What a job reads in other ways cannot be seen from here: `_base_` configs, make, ...
+        say(f'Also sent what the command uses: {files}.' if declared else
+            f'Sent the code that the command uses: {files}. A node has other files only as earlier jobs brought them. To send the whole project, add --code .' if files else
+            'No code was sent. If the job needs files of the project, add --code .')
     return specs
+
+
+def parent_outputs(names):
+    """{job: the outputs that it declares, relative to the workspace of a node}. A job that reads them has to run in the workspace as well."""
+    out = {}
+    for name in names:
+        try:
+            hdr = (get(f'/v1/task/{name}').get('task') or {}).get('hdr') or {}
+        except (OSError, ValueError, SystemExit):    # the Hub rejects unknown names when the job is submitted
+            continue
+        if hdr.get('outputs'):
+            out[name] = workdir.placed(hdr, hdr['outputs'])
+    return out
+
 
 PLAN_META_KEYS = ('issuer', 'watch_eta', 'on_timeout')
 GATE_FLAGS = ('kind', 'kind_exempt', 'packed', 'pack_rng', 'pack_exempt', 'ckpts', 'parent_ckpts', 'ckpt_exempt', 'workers',
@@ -969,7 +1305,7 @@ def submit_args(p):
     p.add_argument('--script')
     p.add_argument('--cmd')
     for k in ('--card', '--line', '--needs', '--machines', '--after', '--why', '--pin-reason', '--probe', '--util-waiver',
-              '--item-proto', '--fairness-group', '--privacy', '--pools', '--requires-cap', '--outputs', '--code', '--needs-files',
+              '--item-proto', '--fairness-group', '--privacy', '--pools', '--requires-cap', '--outputs', '--code', '--needs-files', '--workdir',
               '--halving', '--issuer', '--agent', '--session', '--watch-eta', '--on-timeout') + tuple('--' + g.replace('_', '-') for g in GATE_FLAGS):
         p.add_argument(k)
     p.add_argument('--priority', type=int, help='Priority (smaller number = higher priority: 1=urgent, 3/5=normal, 9=low)')
@@ -1026,10 +1362,15 @@ def spec_from_args(a, filler=False):
     --probe/--smoke-util/--util-waiver are accepted as no-ops for backwards compatibility)."""
     if bool(a.script) == bool(a.cmd):
         raise SystemExit('submit: give exactly one of --script / --cmd')
-    script = open(a.script).read() if a.script else f'#!/usr/bin/env bash\nset -e\ncd "$XP_WORK"\n{a.cmd}\n'
+    from .schema import header
+    try:
+        script = open(a.script).read() if a.script else f'#!/usr/bin/env bash\nset -e\ncd "$XP_WORK"\n{a.cmd}\n'
+        header(script)
+    except (OSError, ValueError) as e:
+        raise SystemExit(f'submit: {e}' if isinstance(e, OSError) else f'submit: {a.script or "--cmd"}: {e}') from None
     h = dict(gpu_gib=a.gpu_gib, gpus=a.gpus, cpu=a.cpu, priority=a.priority, line=a.line, card=a.card, est_h=a.est_h, host_mem_gib=a.host_mem_gib,
              max_retries=a.max_retries, why=a.why, pin_reason=a.pin_reason, items=a.array, item_proto=a.item_proto,
-             fairness_group=a.fairness_group, privacy=a.privacy, max_workers=a.max_workers, sm=a.sm)
+             fairness_group=a.fairness_group, privacy=a.privacy, max_workers=a.max_workers, sm=a.sm, workdir=getattr(a, 'workdir', None))
     _warn_priority_polarity(a.priority, op='submit', task=getattr(a, 'name', ''), script=script)
     for k in ('needs', 'machines', 'after', 'pools', 'requires_cap', 'outputs', 'code', 'needs_files'):
         v = getattr(a, k, None)
@@ -1114,7 +1455,7 @@ def plan_halving(raw):
 
 PLAN_HEADER = ('gpu_gib', 'gpus', 'cpu', 'priority', 'line', 'card', 'est_h', 'est_s', 'host_mem_gib', 'after', 'needs', 'needs_files',
                'checkpoint_files', 'machines', 'max_retries', 'why', 'output_key', 'pin_reason', 'fairness_group',
-               'pools', 'requires_cap', 'outputs', 'sm', 'issuer_session', 'issuer_label', 'submitted_via')
+               'pools', 'requires_cap', 'outputs', 'sm', 'issuer_session', 'issuer_label', 'submitted_via', 'workdir', 'venv')
 PLAN_LISTS = ('after', 'needs', 'needs_files', 'checkpoint_files', 'machines', 'pools', 'requires_cap', 'outputs')
 
 

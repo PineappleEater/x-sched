@@ -386,6 +386,11 @@ class HostCapsFilter(Filter):
             return 'WSL2 mirrored loopback0 RST risk: llm-serve binds 127.0.0.1 (use 127.0.0.2 or $XP_LOCAL_HOST to run on this host)'
         miss = task.requires_cap - ctx.host.caps - _SOFT_CAPS   # Soft caps (colab/a100/colab_auto) allow local placement too
         if miss:
+            if 'workdir' in miss:
+                return ('does not have your project, because it is a temporary machine, or its agent has not updated itself yet; '
+                        'x-sched run --code sends the project with the job')
+            if 'keeps_files' in miss:
+                return 'its agent is from an older x-sched and could overwrite your files; it updates itself when its array jobs are done'
             if 'drive' in miss and 'no_drive' in ctx.host.caps:
                 return f'missing capability {sorted(miss)} (host marked no_drive: Drive/proxy unreachable)'
             return f'missing capability {sorted(miss)}'

@@ -3,7 +3,7 @@ Long-polls the hub outbound, launches job process groups with setsid + oom_score
 collects GPU/memory/host receipts, enforces host OOM protection, and operates autonomously while offline.
 Usage: python3 agent.py agent.json"""
 from __future__ import annotations
-import hashlib, hmac, json, os, re, shlex, shutil, signal, socket, subprocess, sys, threading, time, uuid
+import contextlib, hashlib, hmac, json, os, re, shlex, shutil, signal, socket, subprocess, sys, threading, time, unicodedata, uuid
 import urllib.request
 
 
@@ -150,6 +150,59 @@ def fsha(path: str) -> str:
     return h.hexdigest()
 
 
+def dir_id(path: str) -> str:
+    """Identify a directory, so that the same path on another machine is not taken for it."""
+    st, machine = os.stat(path), ''
+    try:
+        with open('/etc/machine-id', encoding='ascii') as f:
+            machine = f.read().strip()               # cloned machines and containers may share it
+    except (OSError, ValueError):
+        pass
+    born = getattr(st, 'st_birthtime', '')           # macOS: the hostname there can change with the network
+    return hashlib.sha256(f"{machine}:{born or socket.gethostname()}:{st.st_ino}".encode()).hexdigest()[:24]
+
+
+def same_dir(a: str, b: str) -> bool:
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return False
+
+
+def link_dir(src: str, dst: str) -> bool:
+    """Make `dst` a link to the directory `src`, unless something is there already. Return whether both are the same directory.
+
+    The link ends in `/.`, which tells it from links that a user made (see `own_link`). It takes the place of links that were made for
+    directories below `src`, because it leads there as well."""
+    with contextlib.suppress(OSError):
+        if (below := links_in(dst)) and all(same_dir(p, os.path.join(src, os.path.relpath(p, dst))) for p in below):
+            for p in below:
+                os.unlink(p)
+            for d, _, _ in os.walk(dst, topdown=False):
+                os.rmdir(d)
+        if not os.path.lexists(dst) and not os.path.realpath(dst).startswith(os.path.join(os.path.realpath(src), '')):     # no loops
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            os.symlink(os.path.join(src, '.'), dst)
+    return same_dir(src, dst)
+
+
+def own_link(path: str) -> str:
+    """The directory that `path` leads to if `link_dir` made it, or ''."""
+    target = os.readlink(path) if os.path.islink(path) else ''
+    return target[:-2] if target.endswith('/.') else ''
+
+
+def links_in(top: str) -> list[str]:
+    """The links that `link_dir` made below the directory `top`, or [] if it holds anything else."""
+    out: list[str] = []
+    for d, dirs, files in os.walk(top) if not os.path.islink(top) else ():
+        links = [p for p in (os.path.join(d, name) for name in dirs + files) if os.path.islink(p)]
+        if files and set(files) - {os.path.basename(p) for p in links} or not all(map(own_link, links)):
+            return []
+        out += links
+    return out
+
+
 def tree_sha256(path: str) -> str:
     """File: content sha256; directory: sha256 of sorted (relpath, file sha256) manifest."""
     if os.path.isfile(path):
@@ -169,11 +222,16 @@ class Client:
     Replies are verified too. On a shared server any local account can listen on the Hub's port while the Hub or its
     SSH tunnel is down, and the agent runs whatever its Hub tells it to."""
 
+    proven = set()                                       # (address, key) of each Hub whose last reply to this process was verified
+
     def __init__(self, hub: str, who: str, key: bytes):
         self.hub, self.who, self.key = hub.rstrip('/'), who, key
         self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
     def call(self, method, path, obj=None, timeout=30.0, raw=False):
+        me = (self.hub, self.key)
+        if method == 'POST' and me not in self.proven:   # a Hub up to 3.4.1 would act on this request before its reply gives it away
+            self.call('GET', '/v1/attempts?since=inf', timeout=timeout)
         body = json.dumps(obj).encode() if obj is not None else b''
         ts = repr(time.time())
         sig = sign(self.key, method, path, body, ts)
@@ -182,8 +240,10 @@ class Client:
         with self.opener.open(req, timeout=timeout) as r:
             data, status, got = r.read(), r.status, r.headers.get('X-XK-Reply-Sig') or ''
         if not self.key or not hmac.compare_digest(got.encode('utf-8', 'replace'), sign_reply(self.key, sig, status, data).encode()):
+            self.proven.discard(me)
             raise UnverifiedHub(f"the reply from {self.hub} is not signed with this cluster's key: "
                                 'an older Hub is still running, or another program is using its port')
+        self.proven.add(me)
         return data if raw else json.loads(data)
 
 

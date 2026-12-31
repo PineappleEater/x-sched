@@ -37,6 +37,33 @@ class Base(unittest.TestCase):
                     root='work', rels=rels, sha=sha, **kwargs)
 
 
+class LinkedProject(Base):
+    def test_results_reach_a_project_behind_a_link(self):
+        """On the machine that submits a job, its directory in the workspace is a link to the project. macOS tar does not follow it."""
+        source, target = (Path(self.dirs['pool:' + node]['work']) for node in 'ab')
+        project = Path(self.td, 'project')
+        (project / 'out').mkdir(parents=True)
+        (project / 'out' / 'old.txt').write_text('mine')
+        (target / 'p').mkdir()
+        (target / 'p' / 'a').symlink_to(str(project) + '/.')
+        rels = ['p/a/out/x', 'p/a/log.txt']
+        for add_only, size in ((False, 0), (True, 0), (False, 2 ** 20)):
+            for name, text in (('p/a/out/x/1.txt', f'{add_only}{size}' + 'x' * size), ('p/a/log.txt', f'{size}')):
+                (source / name).parent.mkdir(parents=True, exist_ok=True)
+                (source / name).write_text(text)
+            for direct in (None, {}):
+                with self.subTest(add_only=add_only, size=size, direct=direct):
+                    self.rl = self.make(direct)
+                    got = self.rl.do_copy(self.job('pool:a', 'pool:b', rels, self.sha('pool:a', rels), add_only=add_only, bytes=size))
+                    self.assertTrue(got['ok'], got)
+                    self.assertEqual((project / 'out' / 'x' / '1.txt').read_text(), (source / rels[0] / '1.txt').read_text())
+                    shutil.rmtree(project / 'out' / 'x')
+                    (project / 'log.txt').unlink()
+        self.assertEqual((project / 'out' / 'old.txt').read_text(), 'mine')
+        self.assertTrue((target / 'p' / 'a').is_symlink())
+        self.assertEqual(sorted(p.name for p in target.iterdir()), ['p'])
+
+
 class CutOnceRunner(FakeRunner):
     def __init__(self, cut_command):
         super().__init__()

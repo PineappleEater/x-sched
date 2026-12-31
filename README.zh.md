@@ -76,7 +76,7 @@ x-sched up                                # 启动 Hub、面板和本机 Agent�
 x-sched run --cpu-only --wait -- python3 -c 'print(sum(range(1001)))'
 x-sched node add gpu01                    # 可选：加入任意 SSH 主机，硬件信息自动探测
 
-x-sched run --gpu 24G -- python train.py  # 提交作业（不指定显存时默认 4G）
+x-sched run --gpu 24G -- python train.py  # 在项目目录里提交（不指定显存时默认 4G）
 x-sched ps                                # 查看运行中、排队中和最近完成的作业
 x-sched logs <job> -f                     # 实时查看日志，本机和远程节点都支持
 x-sched why <job>                         # 查看作业为什么在排队，或者在哪里运行
@@ -85,7 +85,9 @@ x-sched why <job>                         # 查看作业为什么在排队，或
 x-sched run --gpus 2 -- torchrun --nproc_per_node=2 train.py
 ```
 
-**批量扫参和共享卡。** 先用 `x-sched run --dry-run --sweep "configs/*.yaml" -- python train.py --config "{config}"` 预览，再去掉 `--dry-run` 提交。所有候选节点需要能读取配置与脚本。[24 个配置的示例](examples/sweep/train.py)使用标准库。面板的用卡规则支持切换三档与修改显存余量。弹性让卡需要作业主动保存检查点，见[接入示例](docs/operations.md#cooperative-checkpoints)。
+**作业在哪里运行。** 在你提交时所在的目录和环境里运行，只会分到有这个目录的节点，不复制文件。节点上没有这个项目时，加 [`--code .`](docs/concepts.md#10-where-a-job-runs) 把项目随作业发过去，放在该节点的 `~/workspace` 下，每个项目一个目录。
+
+**批量扫参和共享卡。** 先用 `x-sched run --dry-run --sweep "configs/*.yaml" -- python train.py --config "{config}"` 预览，再去掉 `--dry-run` 提交。[24 个配置的示例](examples/sweep/train.py)使用标准库。面板的用卡规则支持切换三档与修改显存余量。弹性让卡需要作业主动保存检查点，见[接入示例](docs/operations.md#cooperative-checkpoints)。
 
 
 不需要 `source env.sh`，远程节点也不需要逐台安装：节点 Agent 是一个纯标准库的单文件，由 Hub 通过 HTTP 下发并做 SHA 校验。

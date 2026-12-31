@@ -149,7 +149,7 @@ def manifest_script(items):
                 f'fi\n'
             )
         out.append(f"""(
-cd {shlex.quote(base)} 2>/dev/null || {{ echo "ITEM {key} 4 - 0 0 -"; exit 0; }}
+cd {qpath(base)} 2>/dev/null || {{ echo "ITEM {key} 4 - 0 0 -"; exit 0; }}
 L=""; MISS=""
 for r in {pats}; do if [ -e "$r" ]; then case " $L " in *" $r "*) ;; *) L="$L $r";; esac; else MISS="$MISS $r"; fi; done
 if {miss_cond}; then echo "ITEM {key} 3 - 0 0 $(echo $MISS | tr ' ' '|')"; exit 0; fi
@@ -207,6 +207,19 @@ def _tar_c_parts(rels):
     else:
         setup = f'XK_FL=$(mktemp /tmp/xk-tar-XXXXXX)\ncat <<\'{eof}\' > "$XK_FL"\n{body}{eof}\n'
     return setup, 'tar --format=pax -chf - --exclude=__pycache__ --exclude=*.pyc -T "$XK_FL"', 'rm -f "$XK_FL"', True
+
+
+def _untar_cmd(rels, keep=''):
+    """The command that unpacks `rels` below the current directory.
+
+    macOS tar does not unpack through a symlink. One leads from the workspace to a project on the machine that submits its jobs, so
+    this starts behind the last symlink above `rels`."""
+    above = [d for d in os.path.commonpath([os.path.dirname(r) for r in rels]).split('/') if d] if rels else []
+    links = [shlex.quote('/'.join(above[:n])) for n in range(len(above), 0, -1)]
+    if not links:
+        return f'tar -xf -{keep}'
+    find = ' el'.join(f'if [ -L {d} ]; then cd {d} && N=--strip-components={len(above) - i};' for i, d in enumerate(links))
+    return f'(N=; {find} fi && tar -xf - $N{keep})'
 
 
 def qpath(p):
@@ -304,7 +317,7 @@ def direct_kill_script(tag):
 def aside_script(base, rels, ts):
     """Move existing differing destination paths aside to <rel>.pre-xk-<ts> without deleting anything."""
     q = ' '.join(shlex.quote(r) for r in rels)
-    return (f'set -eu\nmkdir -p {shlex.quote(base)}\ncd {shlex.quote(base)}\n'
+    return (f'set -eu\nmkdir -p {qpath(base)}\ncd {qpath(base)}\n'
             f'for r in {q}; do if [ -e "$r" ] || [ -L "$r" ]; then mv "$r" "$r.pre-xk-{ts}"; echo "ASIDE $r"; fi; done\n')
 
 
@@ -846,7 +859,9 @@ class Relay:
             for sp in ac.get('shared_pools') or []:          # Shared pools inherit XP_DATA from the hosting agent config
                 pools.setdefault(sp, {}).setdefault('data', (ac.get('env') or {}).get('XP_DATA'))
         for pool, v in (cfg.get('pools') or {}).items():
-            pools.setdefault(pool, {})['ssh'] = v.get('ssh', '')
+            d = pools.setdefault(pool, {})
+            d['ssh'] = v.get('ssh', '')
+            d.update({k: v[k] if d['ssh'] else os.path.expanduser(v[k]) for k in ('work', 'data') if v.get(k)})
         for pool, v in (rc.get('pool_dirs') or {}).items():
             pools.setdefault(pool, {}).update(v)
         for pool, d in pools.items():
@@ -1267,12 +1282,12 @@ class Relay:
         tar_setup, tar_c, tar_clean, uses_tar_list = _tar_c_parts(rels)
         # Use --skip-old-files instead of --keep-old-files so partial retries skip existing files without exiting 2;
         # post-transfer SHA verification catches any content discrepancy.
-        keep = ' $K' if add_only else ''
+        untar = _untar_cmd(rels, ' $K' if add_only else '')
         probe = ('K=$(tar --skip-old-files -cf /dev/null /dev/null 2>/dev/null && echo --skip-old-files || echo -k); '
                  if add_only else '')                     # GNU tar uses --skip-old-files; bsdtar uses -k
         resumed = None
         if rkind != 'shared' and exp and 2**20 <= int(job.get('bytes') or 0) <= int(self.rc.get('resume_max_bytes', 512 * 2**20)):
-            resumed = self._resumable_copy(job, route, via_drive, sa, da, sb, db, tar_setup, tar_c, tar_clean, enc, dec, probe, keep, cz)
+            resumed = self._resumable_copy(job, route, via_drive, sa, da, sb, db, tar_setup, tar_c, tar_clean, enc, dec, probe, untar, cz)
         if resumed is not None:
             rc, n, secs, err, fb = resumed
             if fb:
@@ -1281,7 +1296,7 @@ class Relay:
             if rc:
                 return dict(ok=False, err=f'transfer {src}->{dst}: {err}', bytes=n, secs=secs, route=rkind or ('drive' if via_drive else 'hub'))
         elif route:
-            rc, n, secs, err, fb = self._bypass(route, src, dst, sb, db, tar_c, enc, dec, probe, keep,
+            rc, n, secs, err, fb = self._bypass(route, src, dst, sb, db, tar_c, enc, dec, probe, untar,
                                                 tar_setup=tar_setup, tar_clean=tar_clean)
             if fb:
                 self.degrade(route[1], err)
@@ -1289,19 +1304,19 @@ class Relay:
             if rc:
                 return dict(ok=False, err=f'transfer {src}->{dst} ({rkind}): {err}', bytes=n, secs=secs, route=rkind)
         elif via_drive:
-            rc, n, secs, err = self._copy_via_drive(src, dst, sa, da, sb, db, tar_c, enc, dec, probe, keep, cz,
+            rc, n, secs, err = self._copy_via_drive(src, dst, sa, da, sb, db, tar_c, enc, dec, probe, untar, cz,
                                                     tar_setup=tar_setup, tar_clean=tar_clean,
                                                     size_bytes=int(job.get('bytes') or 0))
             if rc:
                 return dict(ok=False, err=f'transfer {src}->{dst} (via drive): {err}', bytes=n, secs=secs, route='drive')
         else:
-            d_cmd = f'{probe}mkdir -p {shlex.quote(db)} && cd {shlex.quote(db)} && {dec} | tar -xf -{keep}'
+            d_cmd = f'{probe}mkdir -p {qpath(db)} && cd {qpath(db)} && {dec} | {untar}'
             if uses_tar_list:
-                s_script = f'set -o pipefail\ncd {shlex.quote(sb)} || exit 3\n{tar_setup}trap {shlex.quote(tar_clean)} EXIT\n{tar_c} | {enc}\n'
+                s_script = f'set -o pipefail\ncd {qpath(sb)} || exit 3\n{tar_setup}trap {shlex.quote(tar_clean)} EXIT\n{tar_c} | {enc}\n'
                 rc, n, secs, err = self.runner.pipe(self.runner.argv(sa, 'bash -s'), self.runner.argv(da, d_cmd),
                                                     self.hub_bps_cap(src, dst), self.timeout_s, src_input=s_script)
             else:
-                s_cmd = f'cd {shlex.quote(sb)} && {tar_c} | {enc}'
+                s_cmd = f'cd {qpath(sb)} && {tar_c} | {enc}'
                 rc, n, secs, err = self.runner.pipe(self.runner.argv(sa, s_cmd), self.runner.argv(da, d_cmd),
                                                     self.hub_bps_cap(src, dst), self.timeout_s)
             if rc:
@@ -1313,7 +1328,7 @@ class Relay:
             res['route'] = 'drive'
         return res
 
-    def _resumable_copy(self, job, route, via_drive, sa, da, sb, db, tar_setup, tar_c, tar_clean, enc, dec, probe, keep, cz):
+    def _resumable_copy(self, job, route, via_drive, sa, da, sb, db, tar_setup, tar_c, tar_clean, enc, dec, probe, untar, cz):
         """Freeze the transport representation separately from the content manifest."""
         q = shlex.quote
         src, dst = job['src'], job['dst']
@@ -1335,7 +1350,7 @@ class Relay:
         freeze = (
             f'set -euo pipefail\n{prep}if [ ! -f {packed} ]; then\n'
             f'TMP=$(mktemp "$S/bundle.XXXXXXXX"); trap {cleanup} EXIT\n'
-            f'cd {q(sb)}\n{tar_setup}{tar_c} | {enc} > "$TMP"\n'
+            f'cd {qpath(sb)}\n{tar_setup}{tar_c} | {enc} > "$TMP"\n'
             f'mv -f "$TMP" {packed}\nfi\n'
             f'wc -c < {packed}\n{_transfer.stream_sha(packed)}\n'
         )
@@ -1365,8 +1380,8 @@ class Relay:
             )
         if rc:
             return rc, n, secs, err, fallback
-        extract = (f'set -o pipefail; {probe}mkdir -p {q(db)} && cd {q(db)} '
-                   f'&& {dec} < {part} | tar -xf -{keep}')
+        extract = (f'set -o pipefail; {probe}mkdir -p {qpath(db)} && cd {qpath(db)} '
+                   f'&& {dec} < {part} | {untar}')
         rc, _, err = self.runner.run(self.runner.argv(da, 'bash -c ' + q(extract)), timeout=self.timeout_s)
         if not rc:
             for alias, path in ((sa, packed), (da, part)):
@@ -1566,7 +1581,7 @@ class Relay:
             return False
         return True
 
-    def _copy_via_drive(self, src, dst, sa, da, sb, db, tar_c, enc, dec, probe, keep, cz, tar_setup='', tar_clean='', size_bytes=0):
+    def _copy_via_drive(self, src, dst, sa, da, sb, db, tar_c, enc, dec, probe, untar, cz, tar_setup='', tar_clean='', size_bytes=0):
         """Transfer via temporary Drive object: upload directly from source (if drive_hub and under size cap) or via hub, then extract on dst.
         Always deletes the temporary object in finally. Returns (rc, bytes, secs, err)."""
         q = shlex.quote
@@ -1580,20 +1595,20 @@ class Relay:
         t0, n = self.clock(), 0
         def _hub_upload():
             if tar_setup:
-                s_script = f'set -o pipefail\ncd {q(sb)} || exit 3\n{tar_setup}trap {q(tar_clean)} EXIT\n{tar_c} | {enc}\n'
+                s_script = f'set -o pipefail\ncd {qpath(sb)} || exit 3\n{tar_setup}trap {q(tar_clean)} EXIT\n{tar_c} | {enc}\n'
                 return self.runner.pipe(self.runner.argv(sa, 'bash -s'),
                                         self.runner.argv('', f'{rcl} rcat {q(tmp)}'),
                                         self.hub_bps_cap(src, 'pool:drive'), self.timeout_s, src_input=s_script, env=ld_env)
-            return self.runner.pipe(self.runner.argv(sa, f'cd {q(sb)} && {tar_c} | {enc}'),
+            return self.runner.pipe(self.runner.argv(sa, f'cd {qpath(sb)} && {tar_c} | {enc}'),
                                     self.runner.argv('', f'{rcl} rcat {q(tmp)}'),
                                     self.hub_bps_cap(src, 'pool:drive'), self.timeout_s, env=ld_env)
 
         if self.drive_hub and scfg and not scfg.get('local') and self._allow_remote_drive_upload(src, size_bytes) and self._eph_push(src):
             if tar_setup:
-                up = f'set -o pipefail\ncd {q(sb)} || exit 3\n{tar_setup}trap {q(tar_clean)} EXIT\n{tar_c} | {enc} | {on(scfg)} rcat {q(tmp)}\n'
+                up = f'set -o pipefail\ncd {qpath(sb)} || exit 3\n{tar_setup}trap {q(tar_clean)} EXIT\n{tar_c} | {enc} | {on(scfg)} rcat {q(tmp)}\n'
                 rc, out, err = self.runner.run(self.runner.argv(sa, 'bash -s'), input=up, timeout=self.timeout_s)
             else:
-                up = f'set -o pipefail; cd {q(sb)} && {tar_c} | {enc} | {on(scfg)} rcat {q(tmp)}'
+                up = f'set -o pipefail; cd {qpath(sb)} && {tar_c} | {enc} | {on(scfg)} rcat {q(tmp)}'
                 rc, out, err = self.runner.run(self.runner.argv(sa, 'bash -c ' + q(up)), timeout=self.timeout_s)
             if rc and self._note_remote_drive_err(src, err):
                 rc, n, _, err = _hub_upload()
@@ -1605,20 +1620,20 @@ class Relay:
             if not n:
                 r2, out2, _ = self.runner.run(self.runner.argv('', f'{rcl} lsf --format s {q(tmp)}'), timeout=120, env=ld_env)
                 n = int(out2.strip().splitlines()[0]) if r2 == 0 and out2.strip().splitlines() and out2.strip().splitlines()[0].isdigit() else 0
-            body = lambda r: f'set -o pipefail; {probe}mkdir -p {q(db)} && cd {q(db)} && {r} cat {q(tmp)} | {dec} | tar -xf -{keep}'
+            body = lambda r: f'set -o pipefail; {probe}mkdir -p {qpath(db)} && cd {qpath(db)} && {r} cat {q(tmp)} | {dec} | {untar}'
             if dcfg.get('local'):
                 rc2, out, err2 = self.runner.run(self.runner.argv('', 'bash -c ' + q(body(rcl))), timeout=self.timeout_s, env=ld_env)
             elif dcfg and self._eph_push(dst):
                 rc2, out, err2 = self.runner.run(self.runner.argv(da, 'bash -c ' + q(body(on(dcfg)))), timeout=self.timeout_s)
                 if rc2 and self._note_remote_drive_err(dst, err2):
-                    d_cmd = f'set -o pipefail; {probe}mkdir -p {q(db)} && cd {q(db)} && {dec} | tar -xf -{keep}'
+                    d_cmd = f'set -o pipefail; {probe}mkdir -p {qpath(db)} && cd {qpath(db)} && {dec} | {untar}'
                     rc2, _, _, err2 = self.runner.pipe(
                         [self.drive['rclone'], '--config', self.drive['conf'], 'cat', tmp],
                         self.runner.argv(da, 'bash -c ' + q(d_cmd)),
                         self.link_bps_cap('pool:drive', dst), self.timeout_s, env=ld_env,
                     )
             else:
-                d_cmd = f'set -o pipefail; {probe}mkdir -p {q(db)} && cd {q(db)} && {dec} | tar -xf -{keep}'
+                d_cmd = f'set -o pipefail; {probe}mkdir -p {qpath(db)} && cd {qpath(db)} && {dec} | {untar}'
                 rc2, _, _, err2 = self.runner.pipe(
                     [self.drive['rclone'], '--config', self.drive['conf'], 'cat', tmp],
                     self.runner.argv(da, 'bash -c ' + q(d_cmd)),
@@ -1628,7 +1643,7 @@ class Relay:
         finally:
             self.runner.run(self.runner.argv('', f'{rcl} deletefile {q(tmp)}'), timeout=120, env=ld_env)
 
-    def _bypass(self, route, src, dst, sb, db, tar_c, enc, dec, probe, keep, tar_setup='', tar_clean='', sink=None):
+    def _bypass(self, route, src, dst, sb, db, tar_c, enc, dec, probe, untar, tar_setup='', tar_clean='', sink=None):
         """Execute a direct pull/push or shared-FS local copy. Returns (rc, bytes, secs, err, should_fallback)."""
         kind, rkey, cfg = route
         tag = 'xkd-' + os.urandom(6).hex()
@@ -1638,8 +1653,8 @@ class Relay:
         trap_clean = f'rm -f "$PF"; {tar_clean}' if tar_clean else 'rm -f "$PF"'
         if kind == 'shared':
             cpool, far, mode = cfg['run_on'], None, 'shared'
-            body = (f'{probe}mkdir -p {q(db)} || exit 3\ncd {q(sb)} || exit 3\n'
-                    f'{tar_setup}{tar_c} | {cnt} | (cd {q(db)} && tar -xf -{keep})\n')
+            body = (f'{probe}mkdir -p {qpath(db)} || exit 3\ncd {qpath(sb)} || exit 3\n'
+                    f'{tar_setup}{tar_c} | {cnt} | (cd {qpath(db)} && {untar})\n')
             ssh_i = None
         else:
             cpool = cfg['client_pool']
@@ -1665,20 +1680,20 @@ class Relay:
                 if tar_setup:
                     # Pass long pull scripts via bash -s stdin to avoid inner SSH argv limits
                     fe = '__XK_FAR_' + os.urandom(5).hex() + '__'
-                    far_s = (pid_head(tag, 'far') + f'set -o pipefail\ncd {q(sb)} || exit 3\n{tar_setup}'
+                    far_s = (pid_head(tag, 'far') + f'set -o pipefail\ncd {qpath(sb)} || exit 3\n{tar_setup}'
                              f'trap \'rm -f "$PF"; {tar_clean}\' EXIT\n{tar_c} | {enc}\n')
                     ssh_no_n = ssh.replace('ssh -n ', 'ssh ', 1)
-                    body = (f'{probe}mkdir -p {q(db)} && cd {q(db)} || exit 3\n'
-                            f'{ssh_no_n} {q(far_wrap("bash -s"))} <<\'{fe}\' | {cnt} | {dec} | tar -xf -{keep}\n{far_s}{fe}\n')
+                    body = (f'{probe}mkdir -p {qpath(db)} && cd {qpath(db)} || exit 3\n'
+                            f'{ssh_no_n} {q(far_wrap("bash -s"))} <<\'{fe}\' | {cnt} | {dec} | {untar}\n{far_s}{fe}\n')
                 else:
-                    far_s = (pid_head(tag, 'far') + f'set -o pipefail; cd {q(sb)} && {tar_c} | {enc}; r=$?; rm -f "$PF"; exit $r')
-                    body = (f'{probe}mkdir -p {q(db)} && cd {q(db)} || exit 3\n'
-                            f'{ssh} {q(far_wrap("bash -c " + q(far_s)))} | {cnt} | {dec} | tar -xf -{keep}\n')
+                    far_s = (pid_head(tag, 'far') + f'set -o pipefail; cd {qpath(sb)} && {tar_c} | {enc}; r=$?; rm -f "$PF"; exit $r')
+                    body = (f'{probe}mkdir -p {qpath(db)} && cd {qpath(db)} || exit 3\n'
+                            f'{ssh} {q(far_wrap("bash -c " + q(far_s)))} | {cnt} | {dec} | {untar}\n')
                 ssh_i = 0
             else:
-                far_s = (pid_head(tag, 'far') + f'set -o pipefail; {probe}mkdir -p {q(db)} && cd {q(db)} && {dec} | tar -xf -{keep}; '
+                far_s = (pid_head(tag, 'far') + f'set -o pipefail; {probe}mkdir -p {qpath(db)} && cd {qpath(db)} && {dec} | {untar}; '
                          f'r=$?; rm -f "$PF"; exit $r')
-                body = f'cd {q(sb)} || exit 3\n{tar_setup}{tar_c} | {enc} | {cnt} | {ssh} {q(far_wrap("bash -c " + q(far_s)))}\n'
+                body = f'cd {qpath(sb)} || exit 3\n{tar_setup}{tar_c} | {enc} | {cnt} | {ssh} {q(far_wrap("bash -c " + q(far_s)))}\n'
                 ssh_i = -1
         script = pid_head(tag, 'client') + f"trap '{trap_clean}' EXIT\n" + body + PS_TAIL
         alias = self.pools[cpool]['ssh']
@@ -1898,7 +1913,7 @@ class Relay:
         if is_work:
             if not packed:
                 return dict(ok=False, err='work replica on Drive must be packed .tar/.tar.zst/.tar.gz')
-            resumed = self._try_resumable_drive_pull(dst, da, remote, on, dec_stream, f'mkdir -p {q(base_dir)} && tar -xf - -C {q(base_dir)}')
+            resumed = self._try_resumable_drive_pull(dst, da, remote, on, dec_stream, f'mkdir -p {qpath(base_dir)} && tar -xf - -C {qpath(base_dir)}')
             if resumed is not None:
                 rc, err = resumed
                 if rc:
@@ -1907,13 +1922,13 @@ class Relay:
                 rc, err = 1, ''
                 if on:
                     rcl = _transfer.rclone_cmd_prefix(on)
-                    cmd = f'set -o pipefail; mkdir -p {q(base_dir)} && {rcl} cat {q(remote)} | {dec} tar -xf - -C {q(base_dir)}'
+                    cmd = f'set -o pipefail; mkdir -p {qpath(base_dir)} && {rcl} cat {q(remote)} | {dec} tar -xf - -C {qpath(base_dir)}'
                     rc, out, err = self.runner.run(self.runner.argv(da, 'bash -c ' + q(cmd)), timeout=self.timeout_s)
                     if rc and not self._note_remote_drive_err(dst, err):
                         return dict(ok=False, err=f'rclone work on {dst}: {self.summarize_rclone_err(err)}')
                 if rc:
                     env = self._local_drive_env()
-                    d_cmd = f'set -o pipefail; mkdir -p {q(base_dir)} && {dec} tar -xf - -C {q(base_dir)}'
+                    d_cmd = f'set -o pipefail; mkdir -p {qpath(base_dir)} && {dec} tar -xf - -C {qpath(base_dir)}'
                     rc, n, secs, err = self.runner.pipe([self.drive['rclone'], '--config', self.drive['conf'], 'cat', remote],
                                                         self.runner.argv(da, 'bash -c ' + q(d_cmd)), self.link_bps_cap('pool:drive', dst),
                                                         self.timeout_s, env=env)
@@ -2017,11 +2032,11 @@ class Relay:
 
         def _pipe_push():
             if uses_tar_list:
-                s_script = f'set -o pipefail\ncd {q(sb)} || exit 3\n{tar_setup}trap {q(tar_clean)} EXIT\n{tar_c} | {enc}\n'
+                s_script = f'set -o pipefail\ncd {qpath(sb)} || exit 3\n{tar_setup}trap {q(tar_clean)} EXIT\n{tar_c} | {enc}\n'
                 return self.runner.pipe(self.runner.argv(sa, 'bash -s'),
                                         self.runner.argv('', f'{rcl_local} rcat {q(rem_arc)}{tps_sfx}'),
                                         0, self.timeout_s, src_input=s_script, env=ld_env)
-            s_cmd = f'cd {q(sb)} && {tar_c} | {enc}'
+            s_cmd = f'cd {qpath(sb)} && {tar_c} | {enc}'
             return self.runner.pipe(self.runner.argv(sa, s_cmd),
                                     self.runner.argv('', f'{rcl_local} rcat {q(rem_arc)}{tps_sfx}'),
                                     0, self.timeout_s, env=ld_env)
@@ -2031,16 +2046,16 @@ class Relay:
                 and self._allow_remote_drive_upload(src, int(job.get('bytes') or 0))
                 and self._eph_push(src)):
             if uses_tar_list:
-                up = f'set -o pipefail\ncd {q(sb)} || exit 3\n{tar_setup}trap {q(tar_clean)} EXIT\n{tar_c} | {enc} | {on_fn(scfg)} rcat {q(rem_arc)}{tps_sfx}\n'
+                up = f'set -o pipefail\ncd {qpath(sb)} || exit 3\n{tar_setup}trap {q(tar_clean)} EXIT\n{tar_c} | {enc} | {on_fn(scfg)} rcat {q(rem_arc)}{tps_sfx}\n'
                 rc, _, err = self.runner.run(self.runner.argv(sa, 'bash -s'), input=up, timeout=self.timeout_s)
             else:
-                up = f'set -o pipefail; cd {q(sb)} && {tar_c} | {enc} | {on_fn(scfg)} rcat {q(rem_arc)}{tps_sfx}'
+                up = f'set -o pipefail; cd {qpath(sb)} && {tar_c} | {enc} | {on_fn(scfg)} rcat {q(rem_arc)}{tps_sfx}'
                 rc, _, err = self.runner.run(self.runner.argv(sa, 'bash -c ' + q(up)), timeout=self.timeout_s)
             if rc and self._note_remote_drive_err(src, err):
                 used_pipe = True
                 rc, _, _, err = _pipe_push()
         elif scfg and scfg.get('local'):
-            up = f'set -o pipefail; cd {q(sb)} && {tar_setup}{tar_c} | {enc} | {rcl_local} rcat {q(rem_arc)}{tps_sfx}'
+            up = f'set -o pipefail; cd {qpath(sb)} && {tar_setup}{tar_c} | {enc} | {rcl_local} rcat {q(rem_arc)}{tps_sfx}'
             rc, _, err = self.runner.run(self.runner.argv('', 'bash -c ' + q(up)), timeout=self.timeout_s, env=ld_env)
         else:
             used_pipe = True

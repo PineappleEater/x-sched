@@ -580,7 +580,7 @@ def render_cluster(doc_or_path: dict | str | os.PathLike[str], dry_run: bool = F
         # GPU inventory probed by `x-sched node add` / first-run `up` must reach the agent, otherwise it registers zero GPU slots.
         if isinstance(ncfg.get("gpus"), dict) and ncfg["gpus"]:
             acfg["gpus"] = {str(i): (dict(v) if isinstance(v, dict) else {"limit_gib": float(v)}) for i, v in ncfg["gpus"].items()}
-        for k in ("tier", "gpu_total_gib", "sample_s", "job_machine"):
+        for k in ("tier", "gpu_total_gib", "sample_s", "job_machine", "code_sync"):
             if ncfg.get(k) not in (None, ""):
                 acfg[k] = ncfg[k]
         if isinstance(ncfg.get("env"), dict) and ncfg["env"]:
@@ -750,6 +750,8 @@ def render_cluster(doc_or_path: dict | str | os.PathLike[str], dry_run: bool = F
             "state_dir": str(state_dir),
             "cluster_config": str(cluster_out),
             "panel_port": panel_port,
+            "work": os.path.abspath(os.path.expanduser(hub_work)),
+            **({"code_exclude": [re.compile(str(x)).pattern for x in doc["code_exclude"]]} if doc.get("code_exclude") else {}),
         }
         _atomic_json(xctl_cfg_path, xctl_doc)
         open_to_others = _make_private(state_dir)
@@ -1399,6 +1401,9 @@ def stop_cluster(doc_or_path: dict | str | os.PathLike[str], ssh_bin: str = "ssh
                 f.unlink(missing_ok=True)
 
     tunnels = manage_tunnels(doc, action="stop", ssh_bin=ssh_bin)
+    deadline = time.time() + 10
+    while any(s["status"] == "stopped" and _pid_alive(s["pid"]) for s in stopped) and time.time() < deadline:
+        time.sleep(0.05)                             # the next `up` needs their ports
     return {"ok": True, "state_dir": str(state_dir), "stopped": stopped, "tunnels": tunnels}
 
 
@@ -1436,15 +1441,13 @@ except OSError:
             ram_gib = round(int(r.stdout.strip()) / (1024 ** 3), 1)
     except Exception:
         pass
-home = os.path.expanduser("~")
-ws = os.path.join(home, "workspace")
 print(json.dumps({
     "ok": True,
     "hostname": socket.gethostname().split(".")[0],
     "cpus": os.cpu_count() or 1,
     "ram_gib": ram_gib,
     "gpus": gpus,
-    "work": ws if os.path.isdir(ws) else home,
+    "work": os.path.join(os.path.expanduser("~"), "workspace"),
     "python": shutil.which("python3") or "python3",
 }))
 """.strip()
@@ -1502,7 +1505,7 @@ def ensure_default_cluster(
     import socket
     local_host = (host or socket.gethostname().split(".")[0] or "workstation").strip()
     local_host = re.sub(r"[^a-zA-Z0-9._-]+", "-", local_host).strip("-") or "workstation"
-    local_work = str(Path(work or os.getcwd()).expanduser().resolve())
+    local_work = str(Path(work or "~/workspace").expanduser().resolve())
     doc = scaffold_cluster_doc(
         host=local_host,
         nodes=(),

@@ -20,6 +20,7 @@ import json, os, re, time
 
 from . import relay as R
 from .lifecycle import transition_task
+from .workdir import placed
 
 try:
     from .runstats import DETERMINISTIC_ERRS, err_kind
@@ -57,6 +58,7 @@ _RED = re.compile(r'(^|/)(tests?|test[-_][^/]*|[^/]*[-_]tests?|holdout|held-?out
 _ABS = re.compile(r'(?<![\w$}.~-])/(data|storage|home|root|mnt|nfs|opt|srv|scratch|Users|media|public|share|workspace)(/|\b)')
 MIGRATE_EVERY_S = 60.0
 RETRY_S = 600.0
+ABSENT = (3, 4)                 # results of `relay.manifest_script`: a file or the whole workspace is not there
 NF_GATE_MAX_S = 3600.0
 BACKFILL_EVERY_S = 60.0
 BACKFILL_MAX = 40
@@ -165,7 +167,8 @@ class PortableHub:
 
     # -------------------------------------------------------------- Outputs and inputs
     def task_outputs(self, t):
-        if (t.hdr or {}).get('outputs_none'):
+        """The paths that a task writes, relative to the workspace of a node."""
+        if (t.hdr or {}).get('outputs_none') or (t.hdr or {}).get('workdir'):
             return []
         k = (t.id, len(t.script or ''))
         if k not in self._outs:
@@ -176,8 +179,15 @@ class PortableHub:
                     decl = header(t.script or '').get('outputs') or []
                 except ValueError:
                     decl = []
-            self._outs[k] = R.outputs_of(t.script, decl)
+            self._outs[k] = placed(t.hdr, R.outputs_of(t.script, decl))
         return self._outs[k]
+
+    def uses_workspace(self, t):
+        """True if the Hub or another job looks up files of this job in the workspace of a node."""
+        h = t.hdr or {}
+        return bool(self.is_portable(t) or h.get('outputs') or h.get('needs_files') or h.get('checkpoint_files')
+                    or self.task_home(t) and self.task_outputs(t)
+                    or any(self.declared_parent_outputs(self.tasks.get(p)) for p in t.after))
 
     def is_portable(self, t):
         h = t.hdr or {}
@@ -216,7 +226,7 @@ class PortableHub:
         return reps
 
     def unbundled_needs_files(self, t):
-        """Return `needs_files` not bundled in the code snapshot (`code_sha` / `git_commit`)."""
+        """Return `needs_files` not bundled in the code snapshot (`code_sha`), relative to the workspace of a node."""
         h = t.hdr or {}
         if h.get('nf_gate_expired'):
             return []
@@ -225,34 +235,31 @@ class PortableHub:
             return []
         outs = self.task_outputs(t)
         csha = str(h.get('code_sha') or '').strip()
-        gc = str(h.get('git_commit') or '').strip()
         has_blob = bool(csha and hasattr(self, 'code_bytes') and self.code_bytes(csha) > 0)
         members = self.code_members(csha) if has_blob and hasattr(self, 'code_members') else frozenset()
         code_dirs = [c.rstrip('/') for c in (h.get('code') or []) if c]
         out = []
         for raw in raw_list:
             r = R.norm(raw)
-            if not r or R.under(r, outs) or r in out:
+            if not r or R.under(*placed(h, [r]), outs) or r in out:
                 continue
             if has_blob:
                 if r in members:
                     continue
-                if gc and r.startswith('tools/') and not R.BLOB.search(r):
-                    continue
             elif csha:
-                if not R.BLOB.search(r) and (r.startswith('tools/') or any(r == c or r.startswith(c + '/') for c in code_dirs)):
+                if not R.BLOB.search(r) and any(c == '.' or r == c or r.startswith(c + '/') for c in code_dirs):
                     continue
-            elif gc and r.startswith('tools/') and not R.BLOB.search(r):
-                continue
             out.append(r)
-        return out
+        return placed(h, out)
 
     def work_inputs(self, t):
         """Return [(artifact_id, kind, rels, producer)] for `$XP_WORK` inputs (`work:<p>` or `work-static:<line>:<rel>`)."""
         h = t.hdr or {}
-        outs = self.task_outputs(t)
-        _all, refs = R.inputs_of(t.script, outs, h.get('code') or [])
-        refs = [r for r in refs if not r.endswith(('.py', '.sh'))]            # Scripts travel via code snapshot / needs_files, not data staging
+        if h.get('workdir'):                  # Paths in its script are relative to its own directory, not to the workspace
+            return []
+        here = (h.get('place') or '') + '/'
+        _all, refs = R.inputs_of(t.script, [r.removeprefix(here) for r in self.task_outputs(t)], h.get('code') or [])
+        refs = placed(h, [r for r in refs if not r.endswith(('.py', '.sh'))])  # Scripts travel via code snapshot / needs_files, not data staging
         for r in self.unbundled_needs_files(t):
             if r not in refs:
                 refs.append(r)
@@ -326,8 +333,7 @@ class PortableHub:
             if from_nf and self.relay.enabled:
                 me = self.port_measure_err.get(aid)
                 if me:
-                    miss = ', '.join((me.get('missing') or rels)[:4])
-                    return ids, None, f"needs_files missing on {me.get('pool') or pool}: {miss} (measure rc={me.get('rc')}; {me.get('err') or 'file not found'})"
+                    return ids, None, self._input_missing(me, me.get('pool') or pool, rels)
                 return ids, None, f'needs_files input {aid} not yet registered in hub replicas; queued measurement on {pool}'
             notes.append(f'{aid} registering -> restricted to {pool}')
             restrict = {pool} if restrict is None else restrict & {pool}
@@ -403,7 +409,7 @@ class PortableHub:
         if decl:
             rels = [r for r in (R.norm(x) for x in decl) if r]
             if rels:
-                return rels
+                return placed(p.hdr, rels)
         aid = 'work:' + p.id
         art = self.artifacts.get(aid)
         if art is not None and art.rels and self.replicas.get(aid):
@@ -444,6 +450,13 @@ class PortableHub:
                     prefer_pools.add(pool)
         return tuple(extra_ids), (frozenset(local_pools) if local_pools else None), prefer_pools
 
+    def _input_missing(self, me, pool, rels):
+        """Say which input a job waits for, and where."""
+        files, base = (me.get('missing') or rels)[:4], self.relay.base(pool, 'work')
+        if me.get('rc') not in ABSENT or not base:
+            return f"needs_files missing on {pool}: {', '.join(files)} (measure rc={me.get('rc')}; {me.get('err') or 'file not found'})"
+        return f"needs_files missing on {pool}: {', '.join(os.path.join(base, f) for f in files)}. x-sched looks for this every minute"
+
     def resolve_needs_files(self, t, now):
         """For non-portable tasks, verify that unbundled needs_files have registered replicas before placement."""
         unb = self.unbundled_needs_files(t)
@@ -468,16 +481,17 @@ class PortableHub:
                 pool = (self.out_pool(self.done_host.get(pid)) or self.task_home(p)) if (p and p.state == 'done') else (self.task_home(p) if p else self.line_home(t.line))
                 if pool and p is not None and p.state == 'done':
                     self.request_measure(aid, pool, rels, kind='work', task=pid, now=now)
+            elif t.status.has('pools0'):          # some nodes do not have it: ask those that are left, or give up
+                pool = None
             else:
                 pool = (orig_pools[0] if len(orig_pools) == 1 else self.task_home(t)) or (orig_pools[0] if orig_pools else None)
                 if pool:
                     self.request_measure(aid, pool, rels, kind='work-static', now=now)
-            if not pool:
-                return tuple(ids), None, f'needs_files {r} has no registered replica and no resolvable source pool'
+            if not pool:                          # nobody knows where it is: each node looks for it when the job arrives
+                continue
             me = self.port_measure_err.get(aid)
             if me:
-                miss = ', '.join((me.get('missing') or rels)[:4])
-                return tuple(ids), None, f"needs_files missing on {me.get('pool') or pool}: {miss} (measure rc={me.get('rc')}; {me.get('err') or 'file not found'})"
+                return tuple(ids), None, self._input_missing(me, me.get('pool') or pool, rels)
             return tuple(ids), None, f'needs_files {r} not yet registered; queued measurement on {pool}'
         return tuple(ids), None, ''
 
@@ -565,6 +579,7 @@ class PortableHub:
                 t.hdr['outputs'] = outs
                 self._outs = {k: v for k, v in self._outs.items() if k[0] != t.id}
                 self.db.put_task(t)
+                outs = self.task_outputs(t)
         gated = t.state == 'verifying_outputs'
         if not gated and (not outs or not (self.is_portable(t) or self.task_home(t))):
             return
@@ -654,9 +669,7 @@ class PortableHub:
                 if sp.startswith(pre):
                     sp = sp[len(pre):]
                     break
-            nr = R.norm(sp)
-            if nr and nr not in outs:
-                outs.append(nr)
+            outs += [r for r in placed(t.hdr, filter(None, [R.norm(sp)])) if r not in outs]
         home = self.task_home(t)
         pool = self.out_pool(host)
         if not outs or not home or not pool or pool == home or not self.relay.reachable(pool):
@@ -688,7 +701,9 @@ class PortableHub:
                             or not self.output_measure_passed(t, r, pool, now)):
                         continue
                 if not r.get('ok'):
-                    self.port_cool[aid] = now + RETRY_S
+                    absent = it['kind'] == 'work-static' and r.get('rc') in ABSENT                  # somebody may put it there any time
+                    self.port_cool[aid] = now + (60 if absent else RETRY_S)
+                    again = absent and (self.port_measure_err.get(aid) or {}).get('rc') == r['rc']
                     self.port_measure_err[aid] = dict(
                         pool=pool,
                         rc=r.get('rc'),
@@ -696,7 +711,8 @@ class PortableHub:
                         err=str(r.get('err') or res.get('err') or '')[:200],
                         ts=round(now),
                     )
-                    self.log('relay_measure_failed', artifact=aid, pool=pool, rc=r.get('rc'), missing=r.get('rels'), err=res.get('err'))
+                    if not again:
+                        self.log('relay_measure_failed', artifact=aid, pool=pool, rc=r.get('rc'), missing=r.get('rels'), err=res.get('err'))
                     if t is not None and it.get('kind') == 'work-partial':
                         t.hdr['partial_sync'] = dict(state='none', pool=pool, ts=round(now))
                         self.db.put_task(t)
@@ -744,7 +760,7 @@ class PortableHub:
                     ))
                 )
                 no_priv = bool(hasattr(self, 'no_privacy_rules') and self.no_privacy_rules()) and not hard_ex
-                priv = 'restricted' if hard_ex else ('normal' if no_priv else ('restricted' if (t and t.privacy_tier != 'normal') or any(_RED.search(x) for x in r['rels']) else 'normal'))
+                priv = 'restricted' if hard_ex else ('normal' if no_priv else ('restricted' if (t and t.privacy_tier != 'normal') or any(_RED.search(x.removeprefix(f"{(t and t.hdr or {}).get('place') or ''}/")) for x in r['rels']) else 'normal'))
                 art = Artifact(aid, r['sha'], int(r['bytes']), priv, it['kind'], [pool] if priv != 'normal' else None,
                                rels=r['rels'], root='work', ts=now, rep_sha=dict((old.rep_sha if old else {}) or {}))
                 art.rep_sha[pool] = r['sha']

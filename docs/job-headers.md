@@ -58,12 +58,12 @@ Parsing rules (`x_sched/kernel/schema.py:header()`):
 | `# after=` | `list[str]` | `[]` | Upstream task IDs that must finish (`done`) before this task enters the ready queue. |
 | `# dep_local=` | `0 \| 1` | auto | Whether to prefer the parent task's storage pool (`1` by default when `# after=` is set without `# anywhere=`, except for automatically detected pure logic-gate parents). |
 | `# needs=` | `list[str]` | `[]` | Registered dataset or artifact IDs required before launch (staged across pools if missing locally). |
+| `# workdir=` | `str` | current directory | Directory to run in, like `x-sched run -C`. The node must have it ([details](concepts.md#10-where-a-job-runs)). Cannot be combined with the headers below that name files. |
+| `# venv=` | `str` | active one | Virtual or conda environment to use with `# workdir=` and `x-sched run`. Relative paths start at the job's directory. |
 | `# needs_files=` | `list[str]` | `[]` | Relative paths under `$XP_WORK` required before launch (must not start with `/` or contain `..`). |
 | `# checkpoint_files=` | `list[str]` | `[]` | Relative checkpoint paths under `$XP_WORK` required for resume (must not start with `/` or contain `..`). |
-| `# code=` | `list[str]` | `[]` | Relative source paths bundled into a `code:<sha256>` snapshot by `xctl submit`. |
+| `# code=` | `list[str]` | `[]` | Paths to send with the job besides the files that the script uses, relative to the directory you submit from (`.` for the whole project, [details](concepts.md#10-where-a-job-runs)). |
 | `# code_sha=` | `str` | `""` | SHA-256 of an already-uploaded code tarball (usually populated by `xctl submit`). |
-| `# git_commit=` | `str` | `""` | Git commit SHA for mirror-based fast code checkout on synced nodes. |
-| `# git_diff_sha=` | `str` | `""` | SHA-256 of uncommitted Git patch applied on top of `git_commit`. |
 | `# env=` | `str` | `""` | Locked Python environment tag under `envs/<tag>/` (rebuilt or staged automatically as `env:<tag>`). |
 | `# outputs=` | `list[str]` | `[]` | Relative output file/directory paths under `$XP_WORK` verified after `rc=0`, registered as `work:<task>`, and synced back to `# home=`. Set `# outputs=none` to explicitly skip output verification. |
 | `# output_key=` | `str` | `""` | Optional logical artifact key for task outputs when `# outputs=` is empty. |
@@ -109,7 +109,7 @@ When `agent.py` launches an attempt, it exports the following environment variab
 | `MASTER_ADDR`, `MASTER_PORT` | `"127.0.0.1"`, `"43127"` | Exported automatically for multi-GPU gang jobs (`gpus >= 2`) for PyTorch DDP / `torchrun`. |
 | `XP_GPU_GIB`, `XP_GPU_BURST_GIB`, `XP_GPU_FRACTION` | `"20"`, `"24"`, `"0.3000"` | Declared VRAM, effective burst cap, and card fraction. |
 | `XP_CPU`, `XP_CPU_DECLARED` | `"8"`, `"8"` | Effective granted CPU cores and originally declared cores (also sets `OMP_NUM_THREADS`, `MKL_NUM_THREADS`, `OPENBLAS_NUM_THREADS`, `TORCH_NUM_THREADS`, `OMP_WAIT_POLICY=PASSIVE`, `TOKENIZERS_PARALLELISM=false`). |
-| `XP_WORK`, `XP_MACHINE`, `XP_JOB`, `XP_JOB_BASE` | `"/data/ws"`, `"gpu01"`, `"train-f0"`, `"train-f0"` | Workspace root, host identity, task name, and base job name. |
+| `XP_WORK`, `XP_MACHINE`, `XP_JOB`, `XP_JOB_BASE` | `"/data/ws"`, `"gpu01"`, `"train-f0"`, `"train-f0"` | Directory the job runs in ([details](concepts.md#10-where-a-job-runs)), host identity, task name, and base job name. |
 | `XK_TASK`, `XK_ATTEMPT` | `"train-f0"`, `"train-f0~1"` | Task ID and current attempt ID. |
 | `JOB_PROGRESS`, `XK_CHECKPOINT_FILE`, `XP_PEAK_FILE` | `~/.xkernel/agent-.../progress/...json` | Paths for optional structured progress, checkpoint, and peak-memory reporting. |
 

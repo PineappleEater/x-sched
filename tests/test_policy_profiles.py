@@ -14,6 +14,8 @@ from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
+from own_home import setUpModule  # noqa: F401
+
 from x_sched import cli as xcli
 from x_sched.gates import perf_gate, profiles, registry
 from x_sched.gates.registry import Gate, GateRegistry, GateResult

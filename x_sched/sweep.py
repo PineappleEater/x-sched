@@ -8,8 +8,11 @@ import re
 import shlex
 from pathlib import Path
 
+from .kernel.workdir import absolute
 
-def _configs(patterns: list[str]) -> list[str]:
+
+def _configs(patterns: list[str], workdir: str = "") -> list[str]:
+    """Return the matching files as the job will name them: relative paths start at `workdir`, if one is given."""
     files = {}
     for pattern in patterns:
         # An already expanded filename can itself contain glob characters.
@@ -26,11 +29,13 @@ def _configs(patterns: list[str]) -> list[str]:
             key = (info.st_dev, info.st_ino)
             if key in files:
                 raise ValueError(f"duplicate config: {path!r} and {files[key]!r}")
+            if workdir and not os.path.isabs(path):
+                path = os.path.relpath(absolute(path), workdir)
             files[key] = "./" + path if path.startswith("-") else path
     return sorted(files.values())
 
 
-def plan(patterns: list[str], tokens: list[str], prefix: str, script: str | None) -> list[tuple[str, str, str]]:
+def plan(patterns: list[str], tokens: list[str], prefix: str, script: str | None, workdir: str = "") -> list[tuple[str, str, str]]:
     """Return (name, config, Bash body) rows, validating the entire batch first."""
     # The Hub allows 160 characters, including two separators and the path tag.
     if not re.fullmatch(r"[\w.@+-]{1,145}", prefix):
@@ -43,7 +48,7 @@ def plan(patterns: list[str], tokens: list[str], prefix: str, script: str | None
         tokens = [*tokens, "--config", "{config}"]
 
     rows = []
-    for path in _configs(patterns):
+    for path in _configs(patterns, workdir):
         stem = re.sub(r"[^a-zA-Z0-9]+", "-", Path(path).stem).strip("-")[:36] or "config"
         # Keep names stable when retrying only a subset, even for identical stems.
         tag = hashlib.sha256(os.fsencode(path)).hexdigest()[:12]

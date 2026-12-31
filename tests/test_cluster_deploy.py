@@ -13,6 +13,8 @@ import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 
+from own_home import setUpModule  # noqa: F401
+
 from x_sched import cli as xcli
 from x_sched.kernel import cluster, view, xctl
 
@@ -103,6 +105,14 @@ class ClusterConfigAndDeployTests(unittest.TestCase):
             ag_a = json.loads((sdir / "agent-box-a.json").read_text(encoding="utf-8"))
             self.assertNotIn("gpus", ag_a)
             self.assertEqual(ag_a["gpu_total_gib"], 32.0)
+
+    def test_a_new_cluster_does_not_take_the_current_directory_for_its_workspace(self):
+        with tempfile.TemporaryDirectory() as td:
+            os.environ.update(HOME=td, XK_STATE_DIR=str(Path(td) / "xk"))
+            path, created = cluster.ensure_default_cluster(probe_local=False)
+            doc = json.loads(path.read_text(encoding="utf-8"))
+            self.assertTrue(created)
+            self.assertEqual({doc["hub"]["work"], *(n["work"] for n in doc["nodes"].values())}, {str(Path(td).resolve() / "workspace")})
 
     def test_normalize_line_rules_and_prefixes(self):
         prof = {
