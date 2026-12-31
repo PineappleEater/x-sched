@@ -1026,14 +1026,17 @@ def _signed_probe_bypass_reason():
     return ''
 
 
-def _signed_probe_enforced(d, rec, root):
+def _signed_probe_enforced(d, rec, root, kind=''):
     rec_abs = _resolve(rec, root) if (rec and root) else rec
     is_json = bool(rec and _probe_gate.is_signed_receipt_candidate(rec_abs))
     opted_in = (
         str(d.get('perf_runner') or '').strip().lower() == 'train_runner'
         or str(d.get('signed_probe') or '').strip().lower() in ('1', 'true', 'yes', 'on')
     )
-    default_req = not _signed_probe_bypass_reason()
+    kind_s = str(kind or d.get('kind') or '').strip().lower()
+    # kind=llm-serve runs HTTP serving engines (vLLM/SGLang) rather than PyTorch train_runner,
+    # so it uses the serving receipt gate unless a signed JSON receipt or opt-in is supplied.
+    default_req = (kind_s != 'llm-serve') and (not _signed_probe_bypass_reason())
     return (is_json or opted_in or default_req), is_json, rec_abs, opted_in
 
 
@@ -1100,7 +1103,8 @@ def all_gpu_problems(specs, hs, ds, root, tasks=None, now=None, ws=None, batch_g
         rec = rec[0] if rec else ''
         mark = idle.get(froot)
         job_batch = max(n_gpu_jobs, max(1, int(h.get('items') or 1)))
-        enforced, is_json, rec_abs, opted_in = _signed_probe_enforced(d, rec, root)
+        job_kind = (d.get('kind') or h.get('kind') or '').strip().lower()
+        enforced, is_json, rec_abs, opted_in = _signed_probe_enforced(d, rec, root, kind=job_kind)
         if bypass_reason and not bypass_warned and not is_json and not opted_in:
             print(f'perf_gate: WARNING signed probe receipt enforcement bypassed ({bypass_reason})', file=sys.stderr)
             bypass_warned = True
