@@ -24,7 +24,7 @@ class WslMirroredLoopbackLlmServeTest(unittest.TestCase):
 
     def test_non_llm_serve_or_explicitly_pinned_is_not_flagged(self):
         t_train = SimpleNamespace(hdr={'kind': 'train-small'}, pools=None, script='curl http://127.0.0.1:8000\n')
-        t_pinned = SimpleNamespace(hdr={'kind': 'llm-serve'}, pools=['pool:win5090'], script='vllm serve --host 127.0.0.1\n')
+        t_pinned = SimpleNamespace(hdr={'kind': 'llm-serve'}, pools=['pool:gpu-node-a'], script='vllm serve --host 127.0.0.1\n')
         self.assertFalse(_llm_serve_hardcodes_127_0_0_1(t_train))
         self.assertFalse(_llm_serve_hardcodes_127_0_0_1(t_pinned))
 

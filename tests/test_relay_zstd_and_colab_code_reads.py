@@ -44,7 +44,7 @@ class RelayZstdAndColabCodeReadsTest(unittest.TestCase):
             rq = SimpleNamespace(vram=16.0, gpus=1)
             t = SimpleNamespace(
                 id='t-code-snap',
-                line='rppg',
+                line='line-a',
                 family='t-code-snap',
                 requires_cap=[],
                 artifacts_in=[],
