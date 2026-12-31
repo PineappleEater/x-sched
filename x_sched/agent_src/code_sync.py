@@ -69,7 +69,7 @@ class CodeSyncMixin:
             if here and not sync:                        # the user would look for the results in `src`
                 inside = os.path.realpath(home).startswith(os.path.join(os.path.realpath(src), ''))
                 self._note(c, f'This job runs in {home} and not in {src}, because ' + (
-                    'the workspace is inside the project.' if inside else f'{home} has other files. To have jobs run in {src}, move {home} away.'))
+                    'the workspace is inside the project.' if inside else f'{home} is another directory. To have jobs run in {src}, move it away.'))
         if not came:
             os.makedirs(home, exist_ok=True)
             if src:

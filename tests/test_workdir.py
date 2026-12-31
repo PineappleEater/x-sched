@@ -546,7 +546,7 @@ class SettleDirTests(unittest.TestCase):
         self.assertRegex("".join(inside["_notes"]), f"runs in {self.src}/ws/p and not in {self.src}, because the workspace is inside the project")
 
     def test_a_job_that_does_not_run_in_the_project_says_so(self):
-        for n, (left, runs, says) in enumerate(((None, self.src, ""), (".DS_Store", self.src, ""), ("notes.txt", None, "because .* has other files. To have jobs run in"))):
+        for n, (left, runs, says) in enumerate(((None, self.src, ""), ("notes.txt", None, "because .* is another directory. To have jobs run in"))):
             for came in (True, False):
                 with self.subTest(left, came=came):
                     home = self.work / f"p{n}{came}"
@@ -833,7 +833,7 @@ class SubmissionTests(unittest.TestCase):
                 return where
             outside = os.path.join(os.path.dirname(home), "data", "a")
             paths = ["my proj", "my_proj", "my-proj", "exp (1)", "exp__1_", "ws/dup", "dup", "ws/my proj", "late", "ws/late", outside, outside.lstrip("/"),
-                     "top", "ws/top/sub", "top/sub", "deep/a/b", "ws/deep"]
+                     "top", "top/sub", "ws/top/sub", "deep/a/b", "ws/deep"]
             places = {path: place(path) for path in paths}
             self.assertEqual(len(set(places.values())), len(paths), places)
             self.assertEqual([places[p] for p in ("my_proj", "ws/dup", "late", outside, "top", "top/sub", "deep/a/b")],
@@ -858,6 +858,18 @@ class SubmissionTests(unittest.TestCase):
             self.assertEqual([versions["v1"], versions["v4"][0][:8]], [["current"] * 2, "current-"])
             self.assertEqual((versions["v2"][0], versions["v3"][0], len({p for ps in versions.values() for p in ps})), (versions["v2"][1], versions["v3"][1], 4), versions)
 
+            os.makedirs(os.path.join(home, "disk", "exp"))                # on a disk that is away while `x` gets its place
+            os.makedirs(os.path.join(home, "x"))
+            os.symlink(os.path.join(home, "disk", "exp"), os.path.join(os.environ["HOME"], "x", "data"))
+            data = os.path.join(os.environ["HOME"], "x", "data")
+            self.assertEqual(workdir.place(data, work, record), "x/data")
+            os.rename(os.path.join(home, "disk"), os.path.join(home, "away"))
+            self.assertEqual(place("x"), "x")
+            os.rename(os.path.join(home, "away"), os.path.join(home, "disk"))
+            moved = workdir.place(data, work, record)
+            self.assertRegex(moved, r"^data-\w{6}$", "not inside the other project")
+            self.assertEqual([place("x"), workdir.place(data, work, record), place("x")], ["x", moved, "x"])
+
     def test_files_of_the_user_in_the_workspace_are_not_a_place_for_another_project(self):
         with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, HOME=td):
             home, work = os.path.realpath(td), os.path.join(os.path.realpath(td), "ws")
@@ -869,7 +881,8 @@ class SubmissionTests(unittest.TestCase):
             self.assertTrue(A.link_dir(os.path.join(home, "top/sub"), os.path.join(work, "top/sub")))
             self.assertRegex(workdir.place(os.path.join(home, "a"), work), r"^a-\w{6}$")
             self.assertEqual(workdir.place(os.path.join(work, "a"), work), "a")
-            self.assertEqual([workdir.place(os.path.join(home, d), work) for d in ("b", "copied", "top")], ["b", "copied", "top"], "nothing, copies and links of x-sched")
+            self.assertEqual([workdir.place(os.path.join(home, d), work) for d in ("copied", "top")], ["copied", "top"], "copies and links of x-sched")
+            self.assertRegex(workdir.place(os.path.join(home, "b"), work), r"^b-\w{6}$", "a new project may still be empty")
             os.makedirs(os.path.join(home, "c"))
             Path(home, "c", "t.py").touch()
             os.symlink(os.path.join(home, "c"), os.path.join(work, "c"))
@@ -892,30 +905,65 @@ class SubmissionTests(unittest.TestCase):
                 self.assertTrue(A.link_dir(str(top / "x"), str(work / keep / ("x" if keep == "file" else "y"))))
                 (work / "file" / "notes.txt").touch()
                 self.assertFalse(A.link_dir(str(top), str(work / keep)), keep)
-                self.assertEqual(len(A.links_in(str(work / keep)) or ()), 1 if keep == "other" else 0)
+                self.assertEqual(len(A.links_in(str(work / keep))), 1 if keep == "other" else 0)
                 self.assertTrue(any(p.is_symlink() for p in (work / keep).iterdir()))
             (work / "other" / "mine").symlink_to(top)
-            self.assertIsNone(A.links_in(str(work / "other")), "a link of the user")
+            self.assertEqual(A.links_in(str(work / "other")), [], "a link of the user")
 
     def test_leftovers_do_not_stop_the_link_to_a_project(self):
         with tempfile.TemporaryDirectory() as td:
             top, work = Path(td, "top").resolve(), Path(td, "ws").resolve()
-            for name, leave in dict(nothing=lambda d: d.mkdir(), finder=lambda d: (d.mkdir(), (d / ".DS_Store").touch()),
-                                    renamed=lambda d: ((top / "a" / "old").mkdir(), A.link_dir(str(top / "a" / "old"), str(d / "x" / "old")),
-                                                       (d / "x" / ".DS_Store").touch(), (top / "a" / "old").rename(top / "a" / "new")),
-                                    moved=lambda d: ((top / "b").mkdir(), A.link_dir(str(top / "b"), str(d)), (top / "b").rmdir())).items():
-                with self.subTest(name):
-                    (top / "a").mkdir(parents=True, exist_ok=True)
-                    work.mkdir(exist_ok=True)
-                    leave(work / name)
-                    self.assertTrue(A.link_dir(str(top / "a"), str(work / name)))
-                    self.assertEqual(A.own_link(str(work / name)), str(top / "a"))
-            (work / "mine" / "out").mkdir(parents=True)
-            self.assertFalse(A.link_dir(str(top / "a"), str(work / "mine")), "somebody made these directories")
-            self.assertTrue((work / "mine" / "out").is_dir())
-            (work / "here").mkdir()
-            self.assertTrue(A.link_dir(str(work / "here"), str(work / "here")), "an empty project inside the workspace")
-            self.assertEqual(((work / "here").is_dir(), A.own_link(str(work / "here"))), (True, ""))
+            (top / "a" / "old").mkdir(parents=True)
+            (top / "b").mkdir()
+            self.assertTrue(A.link_dir(str(top / "a" / "old"), str(work / "a" / "x" / "old")))
+            self.assertTrue(A.link_dir(str(top / "b"), str(work / "b")))
+            (work / "a" / "x" / ".DS_Store").touch()
+            (top / "a" / "old").rename(top / "a" / "new")
+            (top / "b").rmdir()
+            for name in "ab":
+                self.assertTrue(A.link_dir(str(top / "a"), str(work / name)))
+                self.assertEqual(A.own_link(str(work / name)), str(top / "a"))
+
+    def test_making_a_link_removes_nothing_else(self):
+        with tempfile.TemporaryDirectory() as td:
+            top, work = Path(td, "top").resolve(), Path(td, "top", "ws").resolve()
+            for d in ("top/a/out", "top/a/sub", "top/ws/empty", "top/ws/made/out", "top/ws/here"):
+                (Path(td) / d).mkdir(parents=True)
+            (top / "a" / ".DS_Store").touch()
+            (top / "a" / "mine").symlink_to("out")
+            a, sub = str(top / "a"), str(top / "a" / "sub")
+            self.assertTrue(A.link_dir(sub, str(work / "p" / "sub")))
+            before = sorted(str(p) for p in Path(td).rglob("*"))
+            for src, dst in ((a, work / "empty"), (a, work / "made"), (str(top), work), (str(top), work / "p"), (str(work / "here"), work / "here")):
+                self.assertEqual(A.link_dir(src, str(dst)), src == str(dst), dst)          # the workspace is inside `top`
+            self.assertEqual(sorted(str(p) for p in Path(td).rglob("*")), before)
+
+            def meanwhile(path, *, real=A.links_in):                      # another process comes first
+                found = real(path)
+                with mock.patch.object(A, "links_in", real):
+                    A.link_dir(a, path)
+                return found
+            with mock.patch.object(A, "links_in", side_effect=meanwhile):
+                self.assertTrue(A.link_dir(a, str(work / "p")))
+            self.assertEqual(sorted(p.name for p in (top / "a").iterdir()), [".DS_Store", "mine", "out", "sub"])
+
+            def writes(path, *, real=A.links_in):                         # a job does
+                found = real(path)
+                (work / "q" / "result.txt").touch()
+                return found
+            self.assertTrue(A.link_dir(sub, str(work / "q" / "sub")))
+            with mock.patch.object(A, "links_in", side_effect=writes):
+                self.assertFalse(A.link_dir(a, str(work / "q")))
+            self.assertTrue((work / "q" / "result.txt").exists())
+
+            busy = [work / "r", work / "r" / "a"]                          # another process is removing the links there and makes a new one
+            busy[1].mkdir(parents=True)
+            with mock.patch.object(A.time, "sleep", side_effect=lambda s: s and [d.rmdir() for d in reversed(busy)]):
+                self.assertTrue(A.link_dir(a, str(work / "r")))
+
+            (top / "other").mkdir()
+            self.assertFalse(A.link_dir(str(top / "other"), str(work / "p" / "x")), "this would be a link in the project")
+            self.assertFalse((top / "a" / "x").is_symlink())
 
     def test_scripts_with_workspace_headers_bring_their_code(self):
         for script, sends in (("# outputs=out\n", True), ("# code=a\n", True), ("# outputs=none\n", False)):

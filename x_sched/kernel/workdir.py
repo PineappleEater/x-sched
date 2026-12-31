@@ -71,10 +71,11 @@ def _read_json(path: str) -> dict:
 
 
 def _in_use(work: str, where: str, real: str) -> bool:
-    """True if this machine has something at `where` in its workspace that is neither the directory `real` nor put there by x-sched."""
+    """True if this machine has a directory at `where` in its workspace that is neither `real` nor put there by x-sched. It may be a new
+    project that is still empty."""
     there = os.path.join(work, where)
     records = glob.glob(os.path.join(glob.escape(work), '.x-sched', 'code-*.json'))
-    return os.path.isdir(there) and os.path.realpath(there) != real and links_in(there) is None and not any(where in _read_json(r) for r in records)
+    return os.path.isdir(there) and os.path.realpath(there) != real and not links_in(there) and not any(where in _read_json(r) for r in records)
 
 
 def _agree(a: str, dir_a: str, b: str, dir_b: str) -> bool:
@@ -92,13 +93,15 @@ def place(path: str, work_root: str = '', record: str = '') -> str:
     second one goes to a place like `a-3f9a1c`, and so does one whose path has special characters. The file `record` keeps what was
     decided, because a project whose place changed would leave its results behind."""
     work, real, places = os.path.expanduser(work_root), os.path.realpath(path), _read_json(record) if record else {}
-    if known := next((where for where, d in places.items() if d == real), ''):
+    others = {where: d for where, d in places.items() if d != real and os.path.isdir(d)}
+    known = next((where for where, d in places.items() if d == real), '')
+    if known and all(_agree(known, real, w, d) for w, d in others.items()):
         return known
     first, rel = next((i, r) for i, root in enumerate((work, os.path.expanduser('~'), os.sep)) if (r := _inside(path, root)) is not None)
     where = rel = '' if rel == '.' else unicodedata.normalize('NFC', rel)
 
     def free(name):
-        return not (work and _in_use(work, name, real)) and all(_agree(name, real, w, d) or not os.path.isdir(d) for w, d in places.items())
+        return not (work and _in_use(work, name, real)) and all(_agree(name, real, w, d) for w, d in others.items())
 
     if where and not (re.fullmatch(r'(?!-)[\w.-]+(/(?!-)[\w.-]+)*', where) and free(where)):
         short = re.sub(r'[^\w.-]|^-', '_', os.path.basename(rel))[:64]
@@ -107,7 +110,7 @@ def place(path: str, work_root: str = '', record: str = '') -> str:
     if where and record:
         with contextlib.suppress(OSError):
             with open(tmp := f'{record}.{os.getpid()}', 'w', encoding='utf-8') as f:
-                json.dump({**_read_json(record), where: real}, f, ensure_ascii=False, indent=1)
+                json.dump({**{w: d for w, d in _read_json(record).items() if d != real}, where: real}, f, ensure_ascii=False, indent=1)
             os.replace(tmp, record)
     return where
 

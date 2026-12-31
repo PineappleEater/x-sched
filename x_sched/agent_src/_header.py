@@ -172,41 +172,54 @@ def same_dir(a: str, b: str) -> bool:
 def link_dir(src: str, dst: str) -> bool:
     """Make `dst` a link to the directory `src`, unless something is there already. Return whether both are the same directory.
 
-    The link ends in `/.`, which tells it from links that a user made (see `own_link`). It takes the place of an empty directory and of
-    earlier links that lead nowhere or to directories below `src`, because it leads there as well."""
+    The link ends in `/.`, which tells it from links that a user made (see `own_link`). It takes the place of earlier links that lead
+    nowhere or to directories below `src`, because it leads there as well. Nothing else is removed, not even an empty directory."""
     if same_dir(src, dst):
         return True
-    with contextlib.suppress(OSError):
-        if own_link(dst) and not os.path.exists(dst):
-            os.unlink(dst)
-        below = links_in(dst)
-        if below is not None and all(not os.path.exists(p) or same_dir(p, os.path.join(src, os.path.relpath(p, dst))) for p in below):
-            for p in below:
-                os.unlink(p)
-            for d, _, files in os.walk(dst, topdown=False):
-                for name in {'.DS_Store'}.intersection(files):
-                    os.unlink(os.path.join(d, name))
-                os.rmdir(d)
-        if not os.path.lexists(dst) and not os.path.realpath(dst).startswith(os.path.join(os.path.realpath(src), '')):     # no loops
+    above = [os.path.dirname(dst)]
+    while (up := os.path.dirname(above[-1])) != above[-1]:
+        above.append(up)
+    if os.path.join(os.path.realpath(dst), '').startswith(os.path.join(os.path.realpath(src), '')) or any(map(own_link, above)):
+        return False                                     # a link there would lead in circles, or get into another project
+    for pause in (0, 0.05):                              # once more, in case another process was doing the same
+        time.sleep(pause)
+        with contextlib.suppress(OSError):
+            if own_link(dst) and not os.path.exists(dst):
+                os.unlink(dst)
+        with contextlib.suppress(OSError):
+            if (links := links_in(dst)) and all(not os.path.exists(p) or same_dir(p, os.path.join(src, os.path.relpath(p, dst))) for p in links):
+                for _, dirs, files, here in os.fwalk(dst, topdown=False):    # does not follow a link that another process puts there now
+                    for name in dirs + files:
+                        if name == '.DS_Store' or own_link(name, here):
+                            os.unlink(name, dir_fd=here)
+                        elif name in dirs:
+                            os.rmdir(name, dir_fd=here)
+                os.rmdir(dst)
+        with contextlib.suppress(OSError):
             os.makedirs(os.path.dirname(dst), exist_ok=True)
-            os.symlink(os.path.join(src, '.'), dst)
-    return same_dir(src, dst)
+            os.symlink(os.path.join(src, '.'), dst)      # fails if anything is there
+        if same_dir(src, dst):
+            return True
+    return False
 
 
-def own_link(path: str) -> str:
+def own_link(path: str, dir_fd: int | None = None) -> str:
     """The directory that `path` leads to if `link_dir` made it, or ''."""
-    target = os.readlink(path) if os.path.islink(path) else ''
+    try:
+        target = os.readlink(path, dir_fd=dir_fd)
+    except OSError:                                      # not a link
+        return ''
     return target[:-2] if target.endswith('/.') else ''
 
 
-def links_in(top: str) -> list[str] | None:
-    """The links that `link_dir` made below the directory `top`, or None if it holds anything else, apart from what the Finder leaves."""
+def links_in(top: str) -> list[str]:
+    """The links that `link_dir` made below the directory `top`, or [] if it holds anything else, apart from what the Finder leaves."""
     out: list[str] = []
     if os.path.islink(top) or not os.path.isdir(top) or not os.access(top, os.R_OK | os.X_OK):
-        return None
+        return out
     for p in (os.path.join(top, name) for name in os.listdir(top) if name != '.DS_Store'):
         if not (below := [p] if own_link(p) else links_in(p)):
-            return None
+            return []
         out += below
     return out
 
