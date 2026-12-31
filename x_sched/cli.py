@@ -623,7 +623,7 @@ def _wait_for_jobs(names: list[str], as_json: bool) -> dict:
     from .kernel import schema, xctl
 
     pending = dict.fromkeys(names, "")
-    results, told = {}, set()
+    results, told, seconds = {}, set(), 0
     while pending:
         for name in list(pending):
             doc = xctl.get(f"/v1/task/{name}")
@@ -647,8 +647,16 @@ def _wait_for_jobs(names: list[str], as_json: bool) -> dict:
                     if not as_json:
                         print("\n".join(f"  {line}" for line in notes), file=sys.stderr)
                 del pending[name]
+        waiting = [name for name, st in pending.items() if st == "pending"]
+        if waiting and seconds % 5 == 3:                 # one job at a time: with many jobs, this is a costly question
+            name = waiting[seconds // 5 % len(waiting)]
+            why = str(xctl.get(f"/v1/why/{name}").get("blocked_reason") or "")
+            if why and (seen := re.sub(r"\d+", "#", why)) not in told:
+                told.add(seen)
+                print(f"[{name}] waits: {why}", file=sys.stderr, flush=True)
         if pending:
             time.sleep(1.0)
+            seconds += 1
     return results
 
 
@@ -777,6 +785,8 @@ def failure_notes(doc: dict) -> list[str]:
                      "do not send them: add them to .gitignore, or to code_exclude in cluster.json if the command names them. "
                      "If x-sched may overwrite that workspace, set code_sync: true for the node.")
     task = doc.get("task") or {}
+    if (task.get("status") or {}).get("last_transition_reason") == "family_hold" and len(doc.get("attempts") or []) <= int(task.get("max_retries") or 0):
+        lines.append("It was not tried again, because this and similar jobs kept failing in the same way.")
     if parent := lost_parent(task):
         lines.append(f"It did not start, because {parent} failed or was cancelled. When that is fixed, retry both: "
                      f"x-sched ctl retry {parent} --cascade. If {parent} is done by now: x-sched ctl retry {task.get('id')}")
@@ -878,8 +888,9 @@ def _humanize_reason(r: str) -> str:
         return what if re.search(" has no | is only a copy ", what) else f"has no directory {what}"
     if r.startswith("lost: needs_files missing on host: "):
         return f"does not have {r.removeprefix('lost: needs_files missing on host: ')}"
-    if m := re.match(r"rc=(-?\d+)(?:: *(?:\S+/scripts/\S+: line \d+: )?)?", r):
-        return f"exit code {m.group(1)}" + (f": {r[m.end():]}" if r[m.end():] else "")
+    if m := re.match(r"rc=(-?\d+(?: \(\w+\))?)(?:: *(?:\S+/scripts/\S+: line \d+: )?)?", r):
+        rest = r[m.end():]
+        return f"exit code {m.group(1)}" + (", without any output" if rest.startswith(" [log: ") else f": {rest}" if rest else "")
     r = r.removeprefix("lost: ")
     m = re.match(r"in use ([\d.]+) GiB/(\d+) jobs?; need ([\d.]+) GiB within ([\d.]+)x([\d.]+)", r)
     if m:

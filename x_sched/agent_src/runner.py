@@ -781,10 +781,11 @@ class RunnerMixin:
             tail = ''
         non_empty = [ln.rstrip() for ln in tail.splitlines() if ln.strip()]
         last_50 = non_empty[-50:]
+        own = [ln for ln in last_50 if not ln.startswith('[x-sched] ')]      # what x-sched says about the start is not why the job failed
         meaningful = [
-            ln for ln in last_50
+            ln for ln in own
             if not re.match(r'\[colab\] \S+ \{"', ln.lstrip())  # bridge timing record: "[colab] <label> {json}"
-        ] or last_50
+        ] or own
         last_line = meaningful[-1].strip() if meaningful else ''
         tail_excerpt = '\n'.join(meaningful[-12:])[-1200:]
         elapsed = round(max(0.0, time.time() - float(j.get('t0') or time.time())), 1)

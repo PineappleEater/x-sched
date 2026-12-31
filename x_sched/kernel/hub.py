@@ -466,17 +466,18 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
             has_static_pools = bool(self.cfg.get('pools_of_host') or self.cfg.get('pools'))
             if has_static_pools and t.pools:
                 known_p = self.known_pools()
+                here_p = sorted(known_p - (set() if COLAB_POOL in (self.cfg.get('pools') or {}) else {COLAB_POOL}))
                 bad_p = [p for p in t.pools if p not in known_p]
                 if bad_p:
                     import difflib
                     hints = []
                     for bp in bad_p:
-                        cl = difflib.get_close_matches(bp, sorted(known_p), n=1, cutoff=0.5)
+                        cl = difflib.get_close_matches(bp, here_p, n=1, cutoff=0.5)
                         if cl:
                             hints.append(f'{bp} -> did you mean {cl[0]}?')
                     hint_s = f' ({"; ".join(hints)})' if hints else ''
                     why_p = [f"UNKNOWN_POOL: no node or pool named {', '.join(bad_p)}{hint_s}; nodes: {', '.join(sorted({*self.hosts, *self.pool_of})) or 'none yet'}; "
-                             f"pools: {', '.join(sorted(known_p - (set() if COLAB_POOL in (self.cfg.get('pools') or {}) else {COLAB_POOL})))}"]
+                             f"pools: {', '.join(here_p)}"]
                     rejected[name] = why_p
                     self.log('rejected', task=name, why=why_p)
                     continue
@@ -2003,7 +2004,7 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
             self.check_array(t, now)
         elif a.state == 'done':
             self.finish_successful_task(t, a.host, now, started_ts=a.started_ts)
-        elif a.state == 'failed' and self.breaker.tripped(t.family):      # no other attempt would start before someone fixes the cause
+        elif a.state == 'failed' and self.breaker.hopeless(t, a):
             self._give_up(t, a.host, now, 'family_hold')
         else:
             # Billable kind=api tasks count every non-preempted retry against max_retries to prevent runaway API spend.

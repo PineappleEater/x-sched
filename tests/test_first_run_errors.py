@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 from contextlib import redirect_stderr, redirect_stdout
@@ -20,7 +21,7 @@ from test_nas_io_stall_guard import _make_hub
 from test_remote_node import ClusterCase
 
 from x_sched import cli, mcp_server, user_errors
-from x_sched.kernel import agent, cluster, solver, xctl
+from x_sched.kernel import agent, cluster, hub_http, solver, xctl
 from x_sched.kernel import hub as hub_mod
 from x_sched.kernel.schema import Attempt, Req, Slot, Task
 
@@ -130,6 +131,9 @@ class StoppedHubTests(_Cluster):
             self.assertIn(said, err)
             self.assertIn("XK_HUB", err)
             self.assertNotIn("x-sched up", err)              # that would start another Hub on this machine
+        for url, said in ((f"http://127.0.0.1:{_free_port()}", "and the XK_HUB setting"), (f"http://127.0.0.1:{self.port}/", "Start it with: x-sched up")):
+            os.environ["XK_HUB"] = url                       # the second one is the own Hub
+            self.assertIn(said, _run(["ps"])[2])
 
     def test_what_the_program_on_the_port_is(self):
         def said(exc, url="http://127.0.0.1:18800"):
@@ -222,6 +226,34 @@ class LiveHubTests(_Cluster):
         rc, _, err = _run(["run", "--node", "nope", "--", "true"])
         self.assertEqual(rc, 1)
         self.assertIn("no node or pool named nope; nodes: devbox; pools: pool:local", err)
+        self.assertNotIn("pool:drive", _run(["run", "--node", "nonode", "--", "true"])[2], "there is no such pool in this cluster")
+
+    def test_names_in_any_language(self):
+        self.init()
+        hub = self.start_hub()
+        name = "\u8bad\u7ec3-\u00e9"
+        self.assertEqual(_run(["run", "-n", name, "--", "true"])[0], 0)
+        for _ in range(100):
+            if name in hub.view.get("tasks", {}):
+                break
+            time.sleep(0.05)
+        self.assertIn(name, _run(["why", name])[1])
+        self.assertIn(f"Job {name} has no log", _run(["logs", name])[2])
+        for unknown in ("a b", "\u8bad", "a#b", "x/y", name + "/y"):
+            for command in ("why", "logs", "cancel"):
+                self.assertIn(f"No job named {unknown}. List jobs with", _run([command, unknown])[2])
+
+    def test_wait_says_why_a_job_does_not_start(self):
+        def get(path):
+            if path.startswith("/v1/why/"):
+                return dict(blocked_reason=f"jobs of the family x are on hold: {3 + len(asked)} attempts failed the same way") if asked.append(path) or len(asked) > 1 else {}
+            return dict(task=dict(state=next(answers)), attempts=[dict(id="x~1", rc=0)])
+        for as_json in (False, True):
+            asked, answers = [], iter(["pending"] * 17 + ["done"])
+            out, err = io.StringIO(), io.StringIO()
+            with mock.patch.object(xctl, "get", side_effect=get), mock.patch.object(cli.time, "sleep"), redirect_stdout(out), redirect_stderr(err):
+                self.assertTrue(cli._wait_for_jobs(["x"], as_json)["x"]["ok"])
+            self.assertEqual((err.getvalue(), len(asked)), ("[x] waits: jobs of the family x are on hold: 5 attempts failed the same way\n", 3))
 
     def test_mcp_cancels_the_other_jobs_when_one_name_is_wrong(self):
         self.init()
@@ -309,22 +341,35 @@ class FailingJobTests(ClusterCase):
         def submit(name):
             return hub.op_submit([dict(name=name, script="#!/bin/bash\n# family=fold\ntrue\n")], now)
 
-        def fail(name, n):
+        def fail(name, n, why="IMPORT_ERR: No module named 'x'"):
             hub.tasks[name].state = "running"
             a = Attempt(f"{name}~{n}", name, "box", "box/cpu", None, Req(), "running", now, now)
             hub.attempts[a.id] = a
-            hub.end_attempt(a, 1, now + 1, "IMPORT_ERR: No module named 'x'")
+            hub.end_attempt(a, 1, now + 1, why)
 
         for name in ("fold-s1", "fold-s2", "fold-s3"):
             submit(name)
         fail("fold-s1", 1)
         self.assertEqual(hub.tasks["fold-s1"].state, "pending")
+        hub.tasks["fold-s3"].state = "running"
         fail("fold-s1", 2)
         self.assertEqual(hub.tasks["fold-s1"].state, "failed", "a third attempt would never start")
+        fail("fold-s3", 1, "exit code 1: ConnectionResetError")
+        self.assertEqual(hub.tasks["fold-s3"].state, "pending", "another problem: tried again when the hold ends")
+        fail("fold-s3", 2)
+        self.assertEqual(hub.tasks["fold-s3"].state, "failed")
+        said = "\n".join(cli.failure_notes(hub_http.show(hub, "fold-s3")))
+        self.assertIn("It was not tried again, because this and similar jobs kept failing in the same way.", said)
+        self.assertNotIn("not tried again", "\n".join(cli.failure_notes(dict(hub_http.show(hub, "fold-s3"), attempts=[{}] * 3))), "it had all its tries")
+        self.assertIn("No module named 'x'", said)
         hub.publish(now, 0.0, 0)
         family = hub.tasks["fold-s2"].family
         self.assertIn(f"No module named 'x'. When the cause is fixed, run: x-sched ctl family resume {family}", hub_mod.why(hub, "fold-s2")["blocked_reason"])
         self.assertIn("FAMILY_HOLD_ACTIVE", submit("fold-s4")["warnings"]["fold-s4"])
+        for detail, said in {"rc=1: NameError: x": "exit code 1: NameError: x", "rc=137 (SIGKILL) [log: /s/f/a~1.txt]": "exit code 137 (SIGKILL)"}.items():
+            hold = dict(hub.fam_hold, **{family: dict(hub.fam_hold[family], detail=detail)})
+            with mock.patch.object(hub.breaker, "fam_hold", hold):
+                self.assertIn(f"the last one with {said}. When the cause", hub.breaker.explain(family))
         hub.op_retry("fold-s1", now)
         self.assertNotIn(family, hub.fam_hold)
 
@@ -340,6 +385,13 @@ class FailingJobTests(ClusterCase):
         hub.op_cancel("fold-s7", now)
         hub.op_retry("fold-s7", now)
         self.assertIn(family, hub.fam_hold)
+
+
+class ReasonTests(unittest.TestCase):
+    def test_exit_codes(self):
+        for raw, said in {"rc=1: ValueError: x": "exit code 1: ValueError: x", "rc=1 [log: /s/f/a~1.txt]": "exit code 1, without any output", "rc=127": "exit code 127",
+                          "rc=137 (SIGKILL): Killed": "exit code 137 (SIGKILL): Killed", "rc=2: /s/scripts/a~1.sh: line 3: foo: command not found": "exit code 2: foo: command not found"}.items():
+            self.assertEqual(cli._humanize_reason(raw), said)
 
 
 class NoGpuWarningTests(unittest.TestCase):

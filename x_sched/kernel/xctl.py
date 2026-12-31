@@ -56,7 +56,7 @@ def _code_exclude():
         raise SystemExit(f'Nothing was sent, because {path} cannot be read and may name files to leave out: {e}') from None
 
 
-def resolve_client_config():
+def resolve_client_config(env=os.environ):
     """Resolve (hub_url, principal_id, key_file) from env vars, ~/.xkernel/xctl.json, or cluster.json.
     Eliminates the need to `source ~/.xkernel/env.sh` in every new shell while keeping explicit env vars highest priority."""
     state_dir, d = _state_dir(), client_file()
@@ -77,9 +77,9 @@ def resolve_client_config():
                     cfg_key = os.path.join(c_state, 'keys', 'admin.key')
             except (OSError, ValueError):
                 pass
-    hub_url = os.environ.get('XK_HUB') or cfg_hub or 'http://127.0.0.1:18800'
-    who = os.environ.get('XK_ID') or cfg_id or 'admin'
-    key_file = os.path.expanduser(os.environ.get('XK_KEY_FILE') or cfg_key or os.path.join(state_dir, 'keys', 'admin.key'))
+    hub_url = env.get('XK_HUB') or cfg_hub or 'http://127.0.0.1:18800'
+    who = env.get('XK_ID') or cfg_id or 'admin'
+    key_file = os.path.expanduser(env.get('XK_KEY_FILE') or cfg_key or os.path.join(state_dir, 'keys', 'admin.key'))
     return hub_url, who, key_file
 
 

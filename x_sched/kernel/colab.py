@@ -41,10 +41,10 @@ REMOTE = '/content/xk'
 # under CACHE so VMs pull directly from Google Drive and verify sha256.
 from . import cluster as _cluster_mod  # noqa: E402
 from . import hooks  # noqa: E402
+from .secret_names import SECRET, looks_secret  # noqa: E402
 _COLAB_CFG = _cluster_mod.colab_settings()
 _PATH_GUARD = _cluster_mod.script_path_guard()
-DENIED = re.compile(r'(^|/)(private|keys|\.ssh|\.config|\.git' + ('|tests?' if _PATH_GUARD else '') + r')(/|$)|(^|/)\.env|credential|id_ed25519|'
-                    r'(^|/)([^/]*[-_.])?token(\.[^/]*)?(/|$)', re.I)      # `hf_token`, but not `tokenizer.json` or `special_tokens_map.json`
+DENIED = re.compile(r'(^|/)(private|keys|\.ssh|\.config|\.git' + ('|tests?' if _PATH_GUARD else '') + r')(/|$)|(^|/)\.env|credential|id_ed25519', re.I)
 
 RCLONE = os.path.expanduser(os.environ.get('XK_RCLONE') or str(_COLAB_CFG['rclone']))
 RCLONE_CONF = os.path.expanduser('~/.config/rclone/own-client.conf')
@@ -928,11 +928,13 @@ if p.exists():
 '''
 
 
-def safe_rel(p, code=False):
-    """Whether a path may go to a Colab VM. Snapshots hold `code` that was already filtered when the job was submitted."""
-    q = PurePosixPath(p)
-    rx = DENIED_CRED_ONLY if (code and not _PATH_GUARD) or _no_privacy_enabled() else DENIED
-    if not p or q.is_absolute() or '..' in q.parts or '\\' in p or rx.search(p):
+def safe_rel(p, chosen=False):
+    """Whether a path may go to a Colab VM or come back from it. `chosen`: its name alone does not keep it back, because the submission has
+    already sorted out the secrets, as in the code of a job, or because it is a result."""
+    q, private = PurePosixPath(p), not _no_privacy_enabled()
+    if not p or q.is_absolute() or '..' in q.parts or '\\' in p or DENIED_CRED_ONLY.search(p):
+        return False
+    if private and (_PATH_GUARD or not chosen) and DENIED.search(p) or private and not chosen and (SECRET.search(p) or looks_secret(p)):
         return False
     pl = str(p).lower()
     if any(pat in pl for pat in _hard_exclude_patterns()):
@@ -951,7 +953,7 @@ def collect_inputs(work, needs):
     files, left_out = [], []
     for n in needs:
         if not safe_rel(n):
-            raise ValueError(f'input path denied: {n}')
+            raise ValueError(f'{n} does not go to Colab, because its name looks like a credential or private data')
         p = Path(work) / n
         if p.is_symlink() and not p.resolve().exists() or not p.exists():
             raise FileNotFoundError(f'input missing: {n}')
@@ -1005,7 +1007,7 @@ def code_snapshot(sha, dst):
         out = []
         with tarfile.open(c) as tf:
             packed = [m for m in tf.getmembers() if m.isfile() and '__pycache__' not in m.name]
-            ms = [m for m in packed if safe_rel(m.name, code=True)]
+            ms = [m for m in packed if safe_rel(m.name, chosen=True)]
             tf.extractall(dst, members=ms, filter='data')
         say_left_out([m.name for m in packed if m not in ms])
         for m in ms:
@@ -1124,7 +1126,7 @@ def run(script, be=None, poll_s=15):
     # Ship configured common workspace helper scripts into the empty Colab VM.
     needs = list(needs) + [x for x in COMMON_HELPERS if x not in needs and (Path(work) / x).is_file()]
     outputs = h['outputs']                 # Optional; if omitted, VM auto-collects files modified after t0
-    if not all(safe_rel(o) for o in outputs):
+    if not all(safe_rel(o, chosen=True) for o in outputs):
         print('[colab] rejected: invalid # outputs= path (must be workspace-relative)'); return 2
     m_code = re.search(r'^\s*#\s*xk_code=(\S+)', text, re.M)
     m_sha = re.search(r'^\s*#\s*xk_code_sha=([0-9a-f]{64})\s*$', text, re.M)
@@ -1358,15 +1360,15 @@ def run(script, be=None, poll_s=15):
                 inputs = {f['path'] for f in man['files']}
                 with tarfile.open(tmp / arc_name, 'r:*') as t:
                     if outputs:
-                        members = [m for m in t.getmembers() if safe_rel(m.name) and (m.isfile() or m.isdir())
+                        members = [m for m in t.getmembers() if safe_rel(m.name, chosen=True) and (m.isfile() or m.isdir())
                                    and any(m.name == o or m.name.startswith(o.rstrip('/') + '/')
                                            or (any(ch in o for ch in '*?[') and fnmatch.fnmatchcase(m.name, o)) for o in outputs)]   # Match glob patterns on extraction to mirror VM-side packing
                     else:                  # Auto-collected outputs: never overwrite uploaded inputs, data/, or _xkenv/
-                        members = [m for m in t.getmembers() if safe_rel(m.name) and m.isfile() and m.name not in inputs
+                        members = [m for m in t.getmembers() if safe_rel(m.name, chosen=True) and m.isfile() and m.name not in inputs
                                    and not m.name.startswith(('data/', '_xkenv/'))]
                     t.extractall(work, members=members, filter='data')
                     _refresh_extracted_mtimes(work, members, floor_ts=t0)
-                roots = [r for r in (res.get('collected') or outputs) if safe_rel(r)]
+                roots = [r for r in (res.get('collected') or outputs) if safe_rel(r, chosen=True)]
                 write_json(STATE / 'outputs' / f'{task}.json', dict(task=task, attempt=attempt, outputs=roots, files=len(members),
                                                                    bytes=res['bytes'], auto=not outputs, ts=now()))
                 tim.update(return_s=round(now() - tr, 1), result_mib=round(res['bytes'] / 2**20, 2), outputs=roots[:20])

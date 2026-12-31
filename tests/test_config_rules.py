@@ -101,8 +101,9 @@ class HubPrivacyConfigTests(unittest.TestCase):
             hub = _make_hub(os.path.join(self.td, f'guard-{guard}'), extra_cfg={'script_path_guard': guard})
             try:
                 self.assertEqual([bool(why(hub, s)) for s in ordinary], [guard, False, guard])
-                for secret in ('src/hf_token', 'src/token.json', 'private/x.py', 'src/.env.local'):
+                for secret in ('src/hf_token', 'src/token.json', 'src/api_tokens.txt', 'src/hftoken.txt', 'src/token-prod', 'src/server.pem', 'private/x.py', 'src/.env.local'):
                     self.assertTrue(why(hub, f'python src/run.py {secret}\n'), secret)
+                self.assertFalse(why(hub, '# outputs=out/tokens.json\npython src/run.py --out out/tokens.json\n'), 'a result')
             finally:
                 hub.db.con.close()
 
@@ -110,7 +111,8 @@ class HubPrivacyConfigTests(unittest.TestCase):
         code = ('src/run.py', 'src/tokenizer.py', 'src/tests/util.py', 'src/keys/map.py', 'src/special_tokens_map.json')
         home = os.path.join(self.td, 'home')
         os.makedirs(os.path.join(home, '.xkernel', 'code'))
-        for rel in (*code, 'src/.env', 'data/in.csv', 'data/hf_token'):
+        secrets = ('data/api_tokens.txt', 'data/hf_tokens', 'data/hftoken.txt', 'data/passwords.txt', 'data/server.pem', 'data/token-prod')
+        for rel in (*code, 'src/.env', 'src/my_token.yaml', 'data/in.csv', 'data/token_counts.json', *secrets):
             os.makedirs(os.path.dirname(os.path.join(self.td, 'w', rel)), exist_ok=True)
             with open(os.path.join(self.td, 'w', rel), 'w', encoding='utf-8') as f:
                 f.write('x')
@@ -120,12 +122,16 @@ class HubPrivacyConfigTests(unittest.TestCase):
         os.rename(os.path.join(home, 'c.tgz'), os.path.join(home, '.xkernel', 'code', f'{sha}.tgz'))
         out = io.StringIO()
         with mock.patch.dict(os.environ, HOME=home), mock.patch.object(colab, 'POLICY', os.path.join(self.td, 'none.json')), redirect_stdout(out):
-            self.assertEqual({r for r, _ in colab.code_snapshot(sha, os.path.join(self.td, 'x'))}, set(code))
-            self.assertEqual([r for r, _ in colab.collect_inputs(os.path.join(self.td, 'w'), ['data'])], ['data/in.csv'])
+            self.assertEqual({r for r, _ in colab.code_snapshot(sha, os.path.join(self.td, 'x'))}, {*code, 'src/my_token.yaml'}, 'only packed if it was named')
+            self.assertEqual([r for r, _ in colab.collect_inputs(os.path.join(self.td, 'w'), ['data'])], ['data/in.csv', 'data/token_counts.json'])
+            with self.assertRaisesRegex(ValueError, 'data/hf_tokens does not go to Colab'):
+                colab.collect_inputs(os.path.join(self.td, 'w'), ['data/hf_tokens'])
+            self.assertTrue(colab.safe_rel('out/tokens.json', chosen=True), 'a result comes back')
+            self.assertFalse(any(colab.safe_rel(p, chosen=True) for p in ('out/.ssh/id', '../x', '/etc/x', '.env', 'a/.git/config')))
             self.assertTrue(colab.safe_rel('ckpt/special_tokens_map.json') and colab.safe_rel('ckpt/tokenizer_config.json') and colab.safe_rel('out/tests/a.json'))
-            self.assertFalse(colab.safe_rel('ckpt/token') or colab.safe_rel('private/a.csv'))
+            self.assertFalse(colab.safe_rel('ckpt/token') or colab.safe_rel('private/a.csv') or colab.safe_rel('a/.config/b.yaml'))
         self.assertIn('private data: src/.env\n', out.getvalue())
-        self.assertIn('private data: data/hf_token\n', out.getvalue())
+        self.assertIn('private data: ' + ', '.join(secrets[:5]) + ' and 1 more\n', out.getvalue())
 
     def test_colab_red_patterns_configurable_and_respects_no_privacy_rules(self):
         hub = _make_hub(

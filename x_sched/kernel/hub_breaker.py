@@ -67,6 +67,11 @@ class FamilyBreaker:
         for k in [k for k in self.fam_fail if k[0] == family]:
             self.fam_fail.pop(k)
 
+    @staticmethod
+    def _cause(reason: str) -> str:
+        """The same text for failures that count as the same."""
+        return reason[:160] if reason.startswith(('IMPORT_ERR', 'CODE_MISSING_FILE')) else re.sub(r'\d+', '#', reason)[:80]
+
     def record_failure(self, t, a, now: float) -> None:
         """Trip the family circuit breaker if repeated identical failures exceed threshold."""
         if not t or not t.family or t.family in self.fam_hold:
@@ -77,7 +82,7 @@ class FamilyBreaker:
         dur = (a.finished_ts or now) - a.started_ts if a.started_ts else 1e9
         quick = (not imp and not cmf and 'HOST_OOM' not in raw_reason
                  and 0 <= dur < float(self.cfg.get('quick_fail_s', 120)))
-        reason = raw_reason[:160] if (imp or cmf) else re.sub(r'\d+', '#', raw_reason)[:80]
+        reason = self._cause(raw_reason)
         k = (t.family, reason)
         if imp or cmf:
             win, need = 86400, int(self.cfg.get('import_breaker_n', 2))
@@ -199,12 +204,17 @@ class FamilyBreaker:
         """True if repeated failures, and not a person or the GPU guard, put this family on hold."""
         return bool((self.fam_hold.get(family) or {}).get('n'))
 
+    def hopeless(self, t, a) -> bool:
+        """True if this attempt failed for the reason that put its family on hold: another try would only start, and fail, after a fix."""
+        return self.tripped(t.family) and self.fam_hold[t.family].get('reason') == self._cause(a.reason or '')
+
     def explain(self, family: str) -> str:
         """Why jobs of this family do not start, and how to go on. '' if they are not on hold."""
         h = self.fam_hold.get(family)
         if not h:
             return ''
-        why = f"{h['n']} attempts failed the same way, the last one with {h.get('detail') or h.get('reason')}" if h.get('n') else h.get('reason')
+        last = re.sub(r'^rc=| \[log: .*', lambda m: 'exit code ' if m[0] == 'rc=' else '', str(h.get('detail') or h.get('reason')))
+        why = f"{h['n']} attempts failed the same way, the last one with {last}" if h.get('n') else h.get('reason')
         return f'jobs of the family {family} are on hold: {why}. When the cause is fixed, run: x-sched ctl family resume {family}'
 
     def clear_orphan_on_cancel(self, fam: str, tasks: dict, why: str = 'cancelled_no_active_tasks') -> bool:

@@ -23,12 +23,13 @@ def no_job(name: str) -> str:
     return f"No job named {name}. List jobs with: x-sched ps --all"
 
 
-def _local(url: str) -> bool:
-    return urllib.parse.urlsplit(url).hostname in ("127.0.0.1", "localhost", "::1")
+def _own(url: str) -> bool:
+    """Whether this is the Hub that `x-sched up` starts on this machine, and not another one that XK_HUB names."""
+    return urllib.parse.urlsplit(url).hostname in ("127.0.0.1", "localhost", "::1") and url == xctl.resolve_client_config({})[0].rstrip("/")
 
 
 def _fix(url: str) -> str:
-    if _local(url):
+    if _own(url):
         return "Run `x-sched up`. It starts or restarts the Hub, or names the program that uses its port. Running jobs continue."
     return "Check the XK_HUB and XK_KEY_FILE settings, or run `x-sched up` on the machine of the Hub."
 
@@ -40,10 +41,10 @@ def _no_answer(url: str, exc: BaseException) -> str:
     log = os.path.join(xctl._state_dir(), "logs", "hub.log")
     if isinstance(cause, TimeoutError):
         return f"The Hub at {url} did not answer in time. Try again. " + (
-            f"If this goes on, look at {log}." if _local(url) else "If this goes on, check the connection to that machine.")
-    if isinstance(cause, ConnectionRefusedError) and _local(url):
+            f"If this goes on, look at {log}." if _own(url) else "If this goes on, check the connection to that machine.")
+    if isinstance(cause, ConnectionRefusedError) and _own(url):
         return f"x-sched is not running (could not reach the Hub at {url}). Start it with: x-sched up"
-    if isinstance(exc, urllib.error.URLError) or not _local(url):
+    if isinstance(exc, urllib.error.URLError) or not _own(url):
         return f"Could not reach the Hub at {url} ({cause}). Check that it is running there, and the XK_HUB setting."
     return f"The program at {url} closed the connection without an answer. If it is the Hub, {log} says why. {_fix(url)}"
 

@@ -17,6 +17,7 @@ from typing import Any
 
 from ..kernel import cluster as _cluster_mod
 from ..kernel.schema import header
+from ..kernel.secret_names import SECRET, looks_secret
 from ..kernel.workdir import placed
 from .base import Provider
 from .shell import ShellProvider
@@ -42,8 +43,8 @@ _CA_ENV = re.compile(r'^\s*#\s*colab_env=\S+', re.M)
 # cfg.privacy_hard_exclude and cfg.colab.red_patterns.
 _CA_RED = re.compile(r'id_ed25519|id_rsa|\.ssh/|\.secrets/|credential|rclone[^/\s]*\.conf|(?:^|[\s"\'/=])\.env(?:\.|$|[\s"\'/])', re.I)
 _CA_CRED_ONLY = re.compile(r'id_ed25519|id_rsa|\.ssh/|\.secrets/|rclone[^/\s]*\.conf|(?:^|[\s"\'/=])\.env(?:\.|$|[\s"\'/])', re.I)
-# Path/label segments that keep a job off Colab: private directories and secrets (`hf_token`, not `tokenizer`)
-_CA_SEG = re.compile(r'^(private|keys?|secrets?|\.env.*|(.*[-_.])?token(\..*)?)$', re.I)
+# Path/label segments that keep a job off Colab. Names of secrets do as well, see secret_names.py.
+_CA_SEG = re.compile(r'^(private|keys?|secrets?|\.env.*)$', re.I)
 _CA_HELD_OUT = re.compile(r'^(tests?|test[-_.].*|.*[-_]tests?|holdout|held-?out)$', re.I)      # Only with script_path_guard
 # Host-local absolute paths absent on Colab VMs (tasks should use $XP_WORK / $XP_DATA / relative paths)
 _CA_ABS = re.compile(r'(?<![\w$}.~-])/(data|storage|home|root|mnt|nfs|opt|srv|scratch|Users|media|public|share|workspace)(/|\b)')
@@ -89,9 +90,13 @@ def script_unaliased_abs_paths(script, path_aliases=None):
     return seen
 
 
-def _ca_bad_path(p, held_out=False):
+def _ca_bad_path(p, held_out=False, results=()):
+    """The part of a path that keeps a job off Colab, or None. A result may have a name like a secret."""
     segs = str(p).replace('\\', '/').split('/')
-    return next((seg for seg in segs if seg and (_CA_SEG.match(seg) or (held_out and _CA_HELD_OUT.match(seg)))), None)
+    bad = next((seg for seg in segs if seg and (_CA_SEG.match(seg) or (held_out and _CA_HELD_OUT.match(seg)))), None)
+    if bad or any((str(p) + '/').startswith(o.rstrip('/') + '/') for o in results):
+        return bad
+    return segs[-1] if SECRET.search(str(p)) or looks_secret(str(p)) else None
 
 
 def colab_static_block(t, no_privacy=False, hard_exclude=(), red_patterns=(), held_out=False):
@@ -125,7 +130,7 @@ def colab_static_block(t, no_privacy=False, hard_exclude=(), red_patterns=(), he
         return f'failed to parse script header: {e}'
     outs = h.get('outputs') or []       # Optional; when omitted, Colab collects files modified after t0
     for o in outs:
-        if o.startswith('/') or '..' in o.split('/') or (not no_privacy and _ca_bad_path(o, held_out)):
+        if o.startswith('/') or '..' in o.split('/') or (not no_privacy and _ca_bad_path(o, held_out, outs)):
             return f'invalid outputs path for Colab: {o}'
     hdr = t.hdr or {}
     code = [c.rstrip('/') for c in (hdr.get('code') or []) if c]
@@ -143,13 +148,13 @@ def colab_static_block(t, no_privacy=False, hard_exclude=(), red_patterns=(), he
                     return f'path/label {p} matches privacy_hard_exclude pattern {pat!r} (blocked from Colab/Drive)'
     if not no_privacy:
         for p in list(t.artifacts_in) + code + nf + outs:
-            bad = _ca_bad_path(p, held_out) or (_CA_RED.search(p) and p) or (_match_red_patterns(p, red_patterns) and p)
+            bad = _ca_bad_path(p, held_out, outs) or (_CA_RED.search(p) and p) or (_match_red_patterns(p, red_patterns) and p)
             if bad:
                 return f'needs/code path {p} matches privacy blocklist ({bad})'
         for tok in _CA_PATH.findall(text):
             if tok.startswith('#!'):
                 continue
-            bad = _ca_bad_path(tok, held_out)
+            bad = _ca_bad_path(tok, held_out, outs)
             if bad:
                 return f'script path {tok} matches restricted segment {bad!r}'
     unaliased_abs = script_unaliased_abs_paths(text, hdr.get('path_aliases'))
