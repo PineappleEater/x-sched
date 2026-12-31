@@ -687,18 +687,19 @@ class TelemetryMixin:
                 if _is_nvml_mismatch_output(sample.stdout, sample.stderr):
                     first_line = ((sample.stderr or sample.stdout or '').strip().splitlines() or ['NVML version mismatch'])[0]
                     self.nvml_mismatch = first_line[:200]
-                    obs_ts, raw = self._libcuda_gpu_rows()
-                    if raw:
-                        return {
-                            gid: dict(
-                                used=round(float(row['used_mib']) / 1024.0, 4),
-                                free=round(float(row['free_mib']) / 1024.0, 4),
-                                total=round(float(row['total_mib']) / 1024.0, 4),
-                                util=0.0, temp=0.0, ext=None, obs_ts=obs_ts,
-                                nvml_fallback='libcuda',
-                            )
-                            for gid, row in raw.items()
-                        }
+                    if self.cfg.get('allow_nvml_mismatch_fallback'):
+                        obs_ts, raw = self._libcuda_gpu_rows()
+                        if raw:
+                            return {
+                                gid: dict(
+                                    used=round(float(row['used_mib']) / 1024.0, 4),
+                                    free=round(float(row['free_mib']) / 1024.0, 4),
+                                    total=round(float(row['total_mib']) / 1024.0, 4),
+                                    util=0.0, temp=0.0, ext=None, obs_ts=obs_ts,
+                                    nvml_fallback='libcuda',
+                                )
+                                for gid, row in raw.items()
+                            }
                 else:
                     self.nvml_mismatch = None
                 return None
@@ -1383,7 +1384,7 @@ class TelemetryMixin:
         proc = subprocess.run([exe, '--query-gpu=index,memory.used,memory.total,utilization.gpu,temperature.gpu,name,uuid',
                                '--format=csv,noheader,nounits'], capture_output=True, text=True, timeout=5)   # short timeout so driver stalls drop fewer samples
         if proc.returncode != 0:
-            if _is_nvml_mismatch_output(proc.stdout, proc.stderr):
+            if self.cfg.get('allow_nvml_mismatch_fallback') and _is_nvml_mismatch_output(proc.stdout, proc.stderr):
                 _, raw = self._libcuda_gpu_rows()
                 if raw:
                     return [dict(i=gid, used=float(row['used_mib']), total=float(row['total_mib']),
