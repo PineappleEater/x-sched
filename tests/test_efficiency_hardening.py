@@ -22,7 +22,7 @@ XK = os.path.join(os.path.dirname(HERE), 'x_sched', 'kernel')
 SCRIPTS = os.path.join(os.path.dirname(XK), 'gates')
 
 from x_sched.client import hub_api, send_code
-from x_sched.kernel import hub as H  # noqa: E402
+from x_sched.kernel import hub as H, hub_http, schema  # noqa: E402
 from x_sched.kernel import relay as R  # noqa: E402
 from x_sched.kernel import solver  # noqa: E402
 from x_sched.kernel.schema import DB, Req, Slot, Task  # noqa: E402
@@ -271,7 +271,7 @@ class Round2ComputeUtilization(Base):
         from x_sched.kernel import agent as A
         self.hub.slots['a/0'].vram = 80.0
         t = submit(self.hub, 'eval-lowcpu-s1', self.now, gpu_gib=40, cpu=16)
-        self.hub.fam[(H.fam_key(t), '24g')] = dict(vram=[8.0, 9.0, 10.0], cpu=[1.0, 1.1, 1.2])
+        self.hub.fam[(schema.fam_key(t), '24g')] = dict(vram=[8.0, 9.0, 10.0], cpu=[1.0, 1.1, 1.2])
         s = round_(self.hub, self.now)
         # 1. apply() dispatches calibrated cpu=4, cpu_calibrated=True, and +25% buffered VRAM limit (not raw 40G/16-core)
         self.hub.apply(H.solver.Decision('run', t.id, 'a/0'), self.now)
@@ -326,7 +326,7 @@ class Round2ComputeUtilization(Base):
         self.assertEqual(inp, ['frozen/val.json'])
         # While cooling, do not dispatch stale stage/run; why reports cooling instead of fits now
         self.hub.cfg['solver'] = {'allow_stage': True}
-        self.hub.artifacts['work-static:sm:foo'] = H.Artifact('work-static:sm:foo', bytes=1024, kind='work-static', rels=['foo'])
+        self.hub.artifacts['work-static:sm:foo'] = schema.Artifact('work-static:sm:foo', bytes=1024, kind='work-static', rels=['foo'])
         self.hub.replicas['work-static:sm:foo'] = {'pool:a': '$XP_WORK'}
         self.hub.port_cool[('work-static:sm:foo', 'pool:b')] = self.now + 600
         self.hub.port_err[('work-static:sm:foo', 'pool:b')] = 'sha mismatch'
@@ -334,7 +334,7 @@ class Round2ComputeUtilization(Base):
                    needs=['work-static:sm:foo'])
         s = round_(self.hub, self.now)
         self.assertEqual(H.solver.solve(s, self.now), [])
-        w = H.why(self.hub, t.id)
+        w = hub_http.why(self.hub, t.id)
         hb = {r['host']: r['reason'] for r in w['hosts']}['b']
         self.assertIn('cooling', hb)
         self.assertIn('sha mismatch', hb)
@@ -477,7 +477,7 @@ class Round3NorthStar(Base):
         self.assertEqual(ts.pools, ['pool:a'])
         # why() surfaces pin_softened details
         round_(self.hub, self.now)
-        w = H.why(self.hub, tf.id)
+        w = hub_http.why(self.hub, tf.id)
         self.assertIn('pin_softened', w)
 
     def test_perf_family_hold_not_blindly_autoresumed(self):
@@ -486,7 +486,7 @@ class Round3NorthStar(Base):
         self.assertEqual(self.hub.fam_hold['slow-fam']['kind'], 'perf')
         t = submit(self.hub, 'slow-fam-f0', self.now, gpu_gib=8)
         t.family = 'slow-fam'
-        a = H.Attempt('slow-fam-f0~1', t.id, 'a', 'a/0', '0', 'done', self.now, self.now, self.now + 60, rc=0)
+        a = schema.Attempt('slow-fam-f0~1', t.id, 'a', 'a/0', '0', 'done', self.now, self.now, self.now + 60, rc=0)
         self.hub.family_autoresume(t, a, self.now + 60)
         self.assertIn('slow-fam', self.hub.fam_hold, 'kind=perf hold must not auto-release on an arbitrary rc=0')
 

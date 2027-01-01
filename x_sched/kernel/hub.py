@@ -12,8 +12,8 @@ import collections, copy, dataclasses, hashlib, hmac, json, math, os, queue, re,
 from ..cluster import cluster_json
 from .lifecycle import transition_task
 from .schema import (
-    GPU_CPU_MIN, Req, SlotV, HostV, TaskV, RunV, Snapshot, Attempt, Slot, Artifact, DB, TERMINAL, declares, header,
-    task_from_header, to_doc,
+    ALIVE, GPU_CPU_MIN, Req, SlotV, HostV, TaskV, RunV, Snapshot, Attempt, Slot, Artifact, DB, TERMINAL, calib_key, declares, fam_key,
+    header, task_from_header, to_doc,
 )
 from . import runstats
 from . import elastic_yield
@@ -26,7 +26,7 @@ from .hub_breaker import FamilyBreaker, _family_hold_submit_warning
 from .hub_drive import DriveLeaseCoordinator
 from .hub_metrics import HubMetricsMixin
 from .hub_rerun import HubRerunMixin, SENT_CODE
-from .hub_http import note_silence, offline_now, run_hub_main, task_doc, why
+from .hub_http import note_silence, offline_now, run_hub_main, task_doc
 from ..gates import halving, pin_policy as PIN, profiles as policy_profiles
 from ..providers import ProviderRegistry, ColabProvider, ShellProvider, build_shell_providers
 from ..providers.colab import COLAB_POOL, COLAB_AUTO, COLAB_RELAY_POOL, script_unaliased_abs_paths
@@ -37,20 +37,16 @@ GPU_OOM_MAX = 2           # Max automatic VRAM escalations on genuine GPU OOM
 CO_LOC_OOM_MAX = 3        # Co-location GPU OOM free re-schedule cap (keeps original VRAM quota, avoids congested slot)
 FAM_MIN_RUN_S = 600.0     # Min runtime for incomplete/failed attempts to enter family calibration (avoids 0-peak fast fails)
 FAM_MIN_DONE_S = 45.0     # Min runtime for successful short tasks with valid peaks to enter family calibration
-FAM_RAM_MARGIN = 1.2      # Family host RAM estimate = P95 PSS peak * 1.2
 FAM_CPU_MARGIN = 1.5      # Family CPU calibration margin (P95 * 1.5, floored at GPU_CPU_MIN)
 QUOTA_COOLDOWN_S = 180.0  # Group-wide cooldown when an acquirable quota_group hits its account cap (rc=2)
-CODE_GC_KEEP_S = 3 * 86400.0  # Code snapshot TTL for unreferenced archives in ~/.xkernel/code
 STATIC_LOST_PREFIXES = ('lost: code snapshot unsafe path', 'lost: code snapshot sha256 mismatch')
 RAM_OVER_X = 1.5          # Flag ram_over when running attempt P95 host RAM exceeds 1.5x declared RAM
 CARD_UTIL_S = 120.0       # Rolling window for slot GPU utilization average (smooths transient spikes)
 CPU_LEND_WINDOW_S, CPU_LEND_FRAC, CPU_LEND_RESTORE = 900.0, 0.25, 0.8    # Idle CPU lending defaults (overridable via cfg.cpu_lend)
-SAMPLES_KEEP_S, SAMPLES_FLUSH_S = 14 * 86400.0, 60.0    # Persist calibration/throughput/util samples to SQLite (<=1/min, 14d retention)
 PIN_UNPIN_S = 1800.0      # Auto-soften legacy --machines pins without pin_reason after 30 min ready wait
 from .agent import sign
 from . import hooks
 
-ALIVE = ('starting', 'running')
 POLICY_HOST, POLICY_TWINS = cluster_json.policy_host_maps()
 
 DEFAULT_HARD_EXCLUDE = ()
@@ -77,9 +73,6 @@ def script_needs_drive(script):
     return bool(_DRIVE_SCRIPT_RE.search(body))
 
 
-_CALIB_TOK = re.compile(r'((?:^|(?<=-))(?:p\d+r\d+|v\d+(?:\.\d+)?|r\d+)(?=-|$))|\d+', re.I)
-
-
 def _llm_serve_hardcodes_127_0_0_1(t):
     """True when an unpinned llm-serve script hardcodes 127.0.0.1/localhost without 127.0.0.2 or $XP_LOCAL_HOST."""
     hdr = getattr(t, 'hdr', None) or {}
@@ -98,18 +91,6 @@ def _effective_push_vram(declared_vram, calib_vram, slot_headroom_gib, safety_ma
     return vram_truth.effective_vram_gib(
         declared_vram, calib_vram, slot_headroom_gib, safety_margin_gib=safety_margin_gib,
     )
-
-
-def calib_key(fam):
-    """Coarse calibration family key: normalizes numeric shard indices while preserving version/revision tokens (p3r3, v2, r3) and :packK."""
-    base, sep, k = (fam or '').partition(':pack')
-    return _CALIB_TOK.sub(lambda m: m.group(1) if m.group(1) else '#', base) + sep + k
-
-
-def fam_key(t):
-    """Calibration/stacking family key; appends :packK for packed tasks (# packed=K>1) so they do not reuse single-run estimates."""
-    k = int((t.hdr or {}).get('packed') or 0)
-    return f'{t.family}:pack{k}' if k > 1 else t.family
 
 
 def task_kind(t):
@@ -2087,7 +2068,6 @@ class Hub(PortableHub, HubArrayMixin, HubRerunMixin, HubMetricsMixin):
         self.prune_stale_holds(now)
         active_policy = self.effective_policy(now)
         stats = self._runstats(now)
-        historical = stats.get('families') or {}
         access = self.policy.get('gpu_access', {})
         stalled_shared = {}
         for src_h, hh in self.hosts.items():

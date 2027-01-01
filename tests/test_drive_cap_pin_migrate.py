@@ -19,8 +19,8 @@ from unittest import mock
 
 
 from x_sched.client import hub_api
-from x_sched.kernel import agent as A  # noqa: E402
-from x_sched.kernel import hub as H  # noqa: E402
+from x_sched.kernel import agent as A, schema  # noqa: E402
+from x_sched.kernel import hub as H, hub_http  # noqa: E402
 from x_sched.kernel import solver  # noqa: E402
 from x_sched.kernel import xctl  # noqa: E402
 from x_sched.kernel.schema import Req, SlotV, TaskV  # noqa: E402
@@ -234,7 +234,7 @@ class DriveCapPinMigrateTests(unittest.TestCase):
         self.assertIsNone(t3.pools)
         self.assertIn('pin_softened', t3.hdr)
 
-        att = H.Attempt(
+        att = schema.Attempt(
             id='api-soft-restore~1', task='api-soft-restore', host='other-1', slot='other-1/cpu',
             state='running', dispatched_ts=self.now, started_ts=self.now + 1,
         )
@@ -292,7 +292,7 @@ class DriveCapPinMigrateTests(unittest.TestCase):
         # why() exposes target_hosts and per-host rejection reason
         self.hub.snap = snap
         self.hub.publish(self.now, 0.0, 0)
-        w = H.why(self.hub, 'cpu-pin', unpin=True)
+        w = hub_http.why(self.hub, 'cpu-pin', unpin=True)
         self.assertEqual(w.get('target_hosts'), ['node-1'])
         n2_row = next(r for r in w['hosts'] if r['host'] == 'node-2')
         self.assertIn('not in target hosts', n2_row['reason'])

@@ -276,6 +276,21 @@ def family(name: str) -> str:
     return '-'.join('N' if p.isdigit() else p for p in base.split('-'))
 
 
+def fam_key(t) -> str:
+    """The family whose measurements count for a task. Packed jobs (`# packed=K`) use more than one job does, so they are a family of their own."""
+    k = int((t.hdr or {}).get('packed') or 0)
+    return f'{t.family}:pack{k}' if k > 1 else t.family
+
+
+_NUMBER_OR_VERSION = re.compile(r'((?:^|(?<=-))(?:p\d+r\d+|v\d+(?:\.\d+)?|r\d+)(?=-|$))|\d+', re.I)
+
+
+def calib_key(fam: str) -> str:
+    """A wider family, for when one has too few measurements: numbers become `#`. Versions (`p3r3`, `v2`, `r3`) and `:packK` stay."""
+    base, sep, k = (fam or '').partition(':pack')
+    return _NUMBER_OR_VERSION.sub(lambda m: m.group(1) if m.group(1) else '#', base) + sep + k
+
+
 _LISTS = ('after', 'machines', 'needs', 'needs_files', 'checkpoint_files', 'pools', 'requires_cap', 'outputs', 'code')
 _FLOATS = ('gpu_gib', 'est_h', 'est_s', 'host_mem_gib', 'sm')
 _INTS = ('cpu', 'priority', 'filler', 'items', 'max_retries', 'max_workers', 'packed', 'expect_files', 'gpus')
@@ -474,6 +489,7 @@ CREATE INDEX IF NOT EXISTS attempts_task ON attempts(task);
 CREATE TABLE IF NOT EXISTS samples(kind TEXT, key TEXT, ts REAL, doc TEXT, PRIMARY KEY(kind, key));
 CREATE INDEX IF NOT EXISTS samples_ts ON samples(ts);
 """
+ALIVE = ('starting', 'running')      # states of an attempt that holds its place on a node
 ARCHIVABLE = ('done', 'failed', 'cancelled')
 TERMINAL = (*ARCHIVABLE, 'outputs_missing')
 

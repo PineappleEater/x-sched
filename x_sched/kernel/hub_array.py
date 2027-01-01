@@ -10,9 +10,8 @@ import traceback
 
 from . import workdir
 from .lifecycle import transition_task
-from .schema import TERMINAL
+from .schema import ALIVE, TERMINAL
 
-ALIVE = ('starting', 'running')
 CODE_GC_KEEP_S = 3 * 86400.0
 
 

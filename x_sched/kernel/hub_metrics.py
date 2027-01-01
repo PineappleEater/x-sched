@@ -9,12 +9,11 @@ import os
 import time
 import traceback
 
-from . import runstats, solver
-from .schema import GPU_CPU_MIN, Req, TERMINAL
+from . import solver
+from .schema import ALIVE, GPU_CPU_MIN, Req, TERMINAL, calib_key, fam_key
 
 from ..gates import goodput as GP
 
-ALIVE = ('starting', 'running')
 FAM_MIN_RUN_S = 600.0
 FAM_RAM_MARGIN = 1.2
 FAM_CPU_MARGIN = 1.5
@@ -31,11 +30,6 @@ def _dispatched_runs(decisions):
         for d in decisions
         if d.kind == 'run'
     }
-
-
-def _fam_key(t):
-    k = int((t.hdr or {}).get('packed') or 0)
-    return f'{t.family}:pack{k}' if k > 1 else t.family
 
 
 class HubMetricsMixin:
@@ -74,9 +68,9 @@ class HubMetricsMixin:
             if t and now - (a.started_ts or now) >= FAM_MIN_RUN_S:
                 v = self.ram_peak(a)
                 if v:
-                    peaks[runstats.calib_key(_fam_key(t))].append(v)
+                    peaks[calib_key(fam_key(t))].append(v)
         for (f, _tier), st in self.fam.items():
-            peaks[runstats.calib_key(f)].extend(st.get('ram') or [])
+            peaks[calib_key(f)].extend(st.get('ram') or [])
         out = {}
         for f, v in peaks.items():
             if len(v) >= 3:
@@ -91,9 +85,9 @@ class HubMetricsMixin:
             t = self.tasks.get(a.task)
             c = (a.receipt or {}).get('cpu_cores_avg')
             if t and isinstance(c, (int, float)) and c > 0 and now - (a.started_ts or now) >= FAM_MIN_RUN_S:
-                vals[runstats.calib_key(_fam_key(t))].append(float(c))
+                vals[calib_key(fam_key(t))].append(float(c))
         for (f, _tier), st in self.fam.items():
-            vals[runstats.calib_key(f)].extend(st.get('cpu') or [])
+            vals[calib_key(f)].extend(st.get('cpu') or [])
         out = {}
         for f, v in vals.items():
             if len(v) >= 3:

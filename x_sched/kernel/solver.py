@@ -14,13 +14,12 @@ Each Filter exposes `.name` and `.check(rnd, task, ctx) -> str | None` (None = p
 """
 from __future__ import annotations
 import collections, heapq, math, re
-from .schema import Req, Decision
+from .schema import Req, Decision, calib_key
 from .solver_plugins import (
-    DRIVE, COLAB_CAP, COLAB_STABLE_S, COLAB_AUTO, KINDS, HEAVY_KINDS, WHOLE_KINDS, FILL_KINDS, stage_plan, Filter,
-    EvalCtx, SolverProviderPlugin, ColabProviderPlugin, DEFAULT_PROVIDER_PLUGINS, build_filter_pipeline,
-    STATIC_HOST_FILTERS, DYNAMIC_HOST_FILTERS, HOST_FILTERS, SLOT_FILTERS, legacy_score, cost_score, resolve_scoring,
+    DRIVE, KINDS, HEAVY_KINDS, WHOLE_KINDS, stage_plan, EvalCtx, SolverProviderPlugin, ColabProviderPlugin,
+    DEFAULT_PROVIDER_PLUGINS, build_filter_pipeline, STATIC_HOST_FILTERS, DYNAMIC_HOST_FILTERS, HOST_FILTERS, SLOT_FILTERS,
+    legacy_score, cost_score, resolve_scoring,
 )
-_COARSE_RE = re.compile(r'((?:^|(?<=-))(?:p\d+r\d+|v\d+(?:\.\d+)?|r\d+)(?=-|$))|\d+', re.I)
 
 DEFAULTS = dict(
     pack=0.92,                     # Max booked VRAM fraction when co-locating multiple jobs on a GPU
@@ -914,9 +913,7 @@ class _Round:
         c = self._coarse_cache.get(fam)
         if c is not None:
             return c
-        base, sep, k = (fam or '').partition(':pack')
-        c = _COARSE_RE.sub(lambda m: m.group(1) if m.group(1) else '#', base) + sep + k
-        self._coarse_cache[fam] = c
+        c = self._coarse_cache[fam] = calib_key(fam)
         return c
 
     def _lookup_pair_factor(self, tier_map, fam, kind, peer_fam, peer_kind):

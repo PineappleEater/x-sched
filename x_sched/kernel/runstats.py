@@ -13,7 +13,7 @@ Aggregates existing scheduler measurements without modifying the hub:
 
 Run `runstats.py build` periodically on the hub host to write ~/.xkernel/runstats.json.
 Query via `runstats.py family <task-or-family>` / `link [src] [dst]` / `node [host]`.
-Family keys match hub.calib_key(fam_key(t)) (digits -> #, packed jobs add :packK).
+Families are named as in the Hub: `fam_key_of`, and `schema.calib_key` for the wider one.
 """
 from __future__ import annotations
 
@@ -22,36 +22,27 @@ import collections
 import glob
 import json
 import os
-import re
 import sqlite3
 import subprocess
 import sys
 import time
 
 from ..cluster import cluster_json
-from .schema import family as task_family
+from .schema import calib_key, family as task_family
 
 XK = os.path.expanduser(os.environ.get("XK_STATE_DIR", "~/.xkernel"))
 OUT_DEFAULT = os.path.join(XK, "runstats.json")
 CACHE_DEFAULT = os.path.join(XK, "runstats_cache.json")
 NODES_LEDGER = os.path.join(XK, "runstats_nodes.jsonl")
-TRANSFERS_LEDGER = os.path.join(XK, "transfers.jsonl")
+TRANSFERS_LEDGER = os.path.join(XK, "transfers.jsonl")    # Copies made by other tools. They append {ts, tool, src, dst, ok, bytes, secs, err}
 WINDOWS = dict(family_days=60.0, link_days=30.0, node_days=14.0)
 MIN_DUR_S = 30.0          # Exclude done attempts shorter than this from duration stats (smoke tests / quick exits)
 KEEP_EVENTS = ("relay_done", "relay_failed", "lost")
 CACHE_VERSION = 4          # Filter vram_unattributed noise and record coloc_n_avg
 
 
-# ---------------------------------------------------------------- Family key normalization (kept in sync with hub.calib_key / fam_key)
-_CALIB_TOK = re.compile(r'((?:^|(?<=-))(?:p\d+r\d+|v\d+(?:\.\d+)?|r\d+)(?=-|$))|\d+', re.I)
-
-
-def calib_key(fam: str) -> str:
-    base, sep, k = (fam or "").partition(":pack")
-    return _CALIB_TOK.sub(lambda m: m.group(1) if m.group(1) else "#", base) + sep + k
-
-
 def fam_key_of(task: dict) -> str:
+    """`schema.fam_key` for a task that is a row of the database or of an archive."""
     k = int(((task.get("hdr") or {}).get("packed")) or task.get("packed") or 0)
     f = task.get("family") or task.get("id") or ""
     return f"{f}:pack{k}" if k > 1 else f
@@ -518,17 +509,6 @@ def sample_nodes(ledger: str, now: float, cmd: list | None = None) -> bool:
     with open(ledger, "a", encoding="utf-8") as fh:
         fh.write(json.dumps(dict(ts=round(now), hosts=hosts)) + "\n")
     return True
-
-
-def record_transfer(src: str, dst: str, ok: bool, nbytes: float = 0, secs: float = 0, err: str = "", tool: str = "tool",
-                    ledger: str = TRANSFERS_LEDGER, now: float | None = None) -> dict:
-    """Append a cross-host transfer record from external sync tools (callers off the hub host forward separately)."""
-    rec = dict(ts=round(time.time() if now is None else now, 2), tool=tool, src=src, dst=dst, ok=bool(ok),
-               bytes=int(nbytes or 0), secs=round(float(secs or 0), 2), err=(err or "")[:200])
-    os.makedirs(os.path.dirname(os.path.abspath(ledger)), exist_ok=True)
-    with open(ledger, "a", encoding="utf-8") as fh:
-        fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
-    return rec
 
 
 # ---------------------------------------------------------------- Queries

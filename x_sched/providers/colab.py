@@ -49,10 +49,8 @@ _CA_HELD_OUT = re.compile(r'^(tests?|test[-_.].*|.*[-_]tests?|holdout|held-?out)
 # Host-local absolute paths absent on Colab VMs (tasks should use $XP_WORK / $XP_DATA / relative paths)
 _CA_ABS = re.compile(r'(?<![\w$}.~-])/(data|storage|home|root|mnt|nfs|opt|srv|scratch|Users|media|public|share|workspace)(/|\b)')
 _CA_PATH = re.compile(r'[\w.$/{}~-]*/[\w.$/{}~-]*')
-# Relative $XP_WORK and $XP_DATA references inside scripts
-_CA_WORK = re.compile(r'\$\{?XP_WORK\}?/([\w./-]+)')
+# Relative $XP_DATA references inside scripts
 _CA_DATA = re.compile(r'\$\{?XP_DATA\}?/([\w.-]+)')
-_CA_BLOB = re.compile(r'\.(pt|pth|ckpt|safetensors|bin|npy|npz|h5|parquet|tar|zst|zip|gz|pkl|joblib|onnx)$', re.I)
 # Portable env fallback expressions (${XK_STAGE_...:-/storage/...}) are not hardcoded host paths
 _ENV_FALLBACK_RE = re.compile(r'\$\{(?:XK_STAGE_[A-Za-z0-9_]+|XP_STAGE_[A-Za-z0-9_]+|XP_DATA|XP_WORK|XP_PY):-[^}]+\}')
 

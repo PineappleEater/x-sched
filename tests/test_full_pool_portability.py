@@ -27,7 +27,7 @@ from unittest import mock
 
 from x_sched.kernel import agent as A  # noqa: E402
 from x_sched.kernel import hub as H  # noqa: E402
-from x_sched.kernel import solver  # noqa: E402
+from x_sched.kernel import solver, solver_plugins  # noqa: E402
 from x_sched.kernel.schema import Artifact, HostV, Req, RunV, SlotV, Snapshot, TaskV  # noqa: E402
 from x_sched.providers.colab import colab_static_block  # noqa: E402
 from test_calib_pin import add_host, mk_hub, run_att, submit  # noqa: E402
@@ -387,7 +387,7 @@ class ColabExpiryAndNoPrivacyTests(unittest.TestCase):
         t_auto = TaskV(
             id='t_auto', line='line-a', req=Req(12.0, 0.0, 4.0, 16.0),
             priority=5, submit_ts=1.0, pools=None, privacy_tier='normal',
-            requires_cap=frozenset({'colab', solver.COLAB_AUTO}), kind='eval', family='t_auto',
+            requires_cap=frozenset({'colab', solver_plugins.COLAB_AUTO}), kind='eval', family='t_auto',
         )
         s = Snapshot(slots=slots, hosts={h.name: h for h in hosts}, tasks=[t_auto], running=running, params=params)
         decs = [d for d in solver.solve(s, now=self.now) if d.kind == 'run']

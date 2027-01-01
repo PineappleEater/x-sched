@@ -375,7 +375,7 @@ class FailingJobTests(ClusterCase):
         self.assertIn("No module named 'x'", said)
         hub.publish(now, 0.0, 0)
         family = hub.tasks["fold-s2"].family
-        self.assertIn(f"No module named 'x'. When the cause is fixed, run: x-sched ctl family resume {family}", hub_mod.why(hub, "fold-s2")["blocked_reason"])
+        self.assertIn(f"No module named 'x'. When the cause is fixed, run: x-sched ctl family resume {family}", hub_http.why(hub, "fold-s2")["blocked_reason"])
         self.assertIn("FAMILY_HOLD_ACTIVE", submit("fold-s4")["warnings"]["fold-s4"])
         for detail, said in {"rc=1: NameError: x": "exit code 1: NameError: x", "rc=137 (SIGKILL) [log: /s/f/a~1.txt]": "exit code 137 (SIGKILL)"}.items():
             hold = dict(hub.fam_hold, **{family: dict(hub.fam_hold[family], detail=detail)})

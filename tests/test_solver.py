@@ -2,7 +2,7 @@
 import dataclasses, os, random, statistics, sys, time, unittest
 
 from x_sched.kernel.schema import Req, SlotV, HostV, TaskV, RunV, Snapshot, Task  # noqa: E402
-from x_sched.kernel import solver  # noqa: E402
+from x_sched.kernel import solver, solver_plugins  # noqa: E402
 
 NOW = 10000.0
 
@@ -914,7 +914,7 @@ class FilterScorePipelineTests(unittest.TestCase):
         names = [f.name for f in all_filters]
         self.assertEqual(len(names), len(set(names)), 'filter names must be unique')
         for f in all_filters:
-            self.assertIsInstance(f, solver.Filter)
+            self.assertIsInstance(f, solver_plugins.Filter)
             self.assertTrue(f.name)
             self.assertTrue(callable(f.check))
 
@@ -998,7 +998,7 @@ class FilterScorePipelineTests(unittest.TestCase):
         self.assertEqual(d_custom[0].slot, 'gpu-node-a/1')
 
         # Custom slot filter blocks slot 1 in BOTH solve() and explain() with the exact same reason.
-        no_slot_1 = solver.Filter('no_slot_1', lambda rnd, task_v, ctx: 'blocked by custom policy' if ctx.sid == 'gpu-node-a/1' else None)
+        no_slot_1 = solver_plugins.Filter('no_slot_1', lambda rnd, task_v, ctx: 'blocked by custom policy' if ctx.sid == 'gpu-node-a/1' else None)
         custom_slot_filters = solver.SLOT_FILTERS + (no_slot_1,)
         d_filt = solver.solve(s, NOW, scoring=prefer_higher, slot_filters=custom_slot_filters)
         self.assertEqual(d_filt[0].slot, 'gpu-node-a/0')

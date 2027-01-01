@@ -16,9 +16,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 from ..cluster import silent_nodes
 from . import job_env, machine_policy, solver
 from .agent import sign_reply
-from .schema import to_doc
-
-ALIVE = ('starting', 'running')
+from .schema import ALIVE, calib_key, to_doc
 
 
 def make_handler(hub):
@@ -246,7 +244,6 @@ def _paused(hub, host, now, stale_s):
 
 
 def why(hub, name, unpin=False):
-    from . import runstats
     t = hub.view.get('tasks', {}).get(name)
     if t is None:
         return dict(task=name, error='unknown task (or archived)')
@@ -298,7 +295,7 @@ def why(hub, name, unpin=False):
         if t.get('calib') and t['calib'].get('vram') != t.get('gpu_gib'):
             k = int((ht.hdr or {}).get('packed') or 0)
             fk = f'{ht.family}:pack{k}' if k > 1 else ht.family
-            v_src.append(f"family calibration {t.get('gpu_gib')}G->{t['calib'].get('vram')}G (calib_key={runstats.calib_key(fk)})")
+            v_src.append(f"family calibration {t.get('gpu_gib')}G->{t['calib'].get('vram')}G (calib_key={calib_key(fk)})")
         if v_src:
             out['vram_adjusted'] = '; '.join(v_src)
     if hub.snap is not None:
