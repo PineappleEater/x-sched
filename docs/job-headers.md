@@ -65,10 +65,10 @@ Parsing rules (`x_sched/kernel/schema.py:header()`):
 | `# code=` | `list[str]` | `[]` | Paths to send with the job besides the files that the script uses, relative to the directory you submit from (`.` for the whole project, [details](concepts.md#10-where-a-job-runs)). |
 | `# code_sha=` | `str` | `""` | SHA-256 of an already-uploaded code tarball (usually populated by `xctl submit`). |
 | `# env=` | `str` | `""` | Locked Python environment tag under `envs/<tag>/` (rebuilt or staged automatically as `env:<tag>`). |
-| `# outputs=` | `list[str]` | `[]` | Relative output file/directory paths under `$XP_WORK` verified after `rc=0`, registered as `work:<task>`, and synced back to `# home=`. Set `# outputs=none` to explicitly skip output verification. |
+| `# outputs=` | `list[str]` | `[]` | Files or directories that the job writes, relative to the directory it runs in. When the job has ended with exit code 0, x-sched looks for a new file in each of them, copies them to `# home=`, and lets jobs that come `--after` this one use them. Files of earlier jobs in the same directory do no harm. Jobs that run at the same time need directories of their own, such as `results/run1`: x-sched copies a directory as it is when a job ends, also files that another job has not finished. If something is missing, the job ends as `outputs_missing`, and `x-sched why` says what. `# outputs=none`: the job writes nothing that matters. |
 | `# output_key=` | `str` | `""` | Optional logical artifact key for task outputs when `# outputs=` is empty. |
-| `# home=` | `str` | `""` | Target home pool for output sync (defaults to `line_home[line]`). |
-| `# expect_files=` | `int` | `0` | Minimum expected output file count verified during `verifying_outputs`. |
+| `# home=` | `str` | `""` | Node (or pool) that gets a copy of the outputs, for example your laptop. If you submitted the job there, they arrive in your project, else in the project's directory in the workspace. x-sched never replaces a file there: if another version exists, `x-sched why` names it and says how to go on. Default: `line_home[line]` in `cluster.json`. Without either, the outputs stay on the node that ran the job. |
+| `# expect_files=` | `int` | `0` | The least number of new files in `# outputs=`. |
 | `# outputs_verify_exempt=` | `text` | `""` | Exempts declared outputs from strict post-run verification with a recorded reason. |
 | `# inherit_after_outputs=` | `text` | `""` | Controls automatic inheritance of upstream `# outputs=` artifacts. |
 | `# after_outputs_exempt=` | `text` | `""` | Exempts a task from automatic upstream output inheritance. |

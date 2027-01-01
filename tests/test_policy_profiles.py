@@ -70,22 +70,27 @@ class PolicyProfileResolutionTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             profiles.get_profile("nonexistent-profile")
 
-    def test_script_path_guard_follows_profile_and_cluster_override(self):
+    def test_switches_follow_the_profile_unless_the_cluster_sets_them(self):
+        for key in ("script_path_guard", "strict_outputs"):
+            with self.subTest(key):
+                self.check_switch(key)
+
+    def check_switch(self, key):
         def rendered(defaults, **extra):
             with tempfile.TemporaryDirectory() as td:
                 doc = cluster.scaffold_cluster_doc(host="devbox", state_dir=td)
                 doc["defaults"].update(defaults)
                 doc["hub_extra"] = extra
                 cluster.render_cluster(doc)
-                return json.loads((Path(td) / "hub.json").read_text(encoding="utf-8"))["script_path_guard"]
+                return json.loads((Path(td) / "hub.json").read_text(encoding="utf-8"))[key]
 
         self.assertFalse(rendered({"policy_profile": "default"}))
         self.assertFalse(rendered({"policy_profile": "warn"}))
         self.assertTrue(rendered({"policy_profile": "strict-lab"}))
-        self.assertFalse(rendered({"policy_profile": "strict-lab", "script_path_guard": False}))
-        self.assertTrue(rendered({"policy_profile": "default", "script_path_guard": True}))
+        self.assertFalse(rendered({"policy_profile": "strict-lab", key: False}))
+        self.assertTrue(rendered({"policy_profile": "default", key: True}))
         self.assertTrue(rendered({}, policy_profile="strict-lab"))
-        self.assertFalse(rendered({"policy_profile": "strict-lab"}, script_path_guard=False))
+        self.assertFalse(rendered({"policy_profile": "strict-lab"}, **{key: False}))
 
     def test_bare_cluster_defaults_are_permissive_and_consistent(self):
         self.assertEqual(cluster.policy_profile_name(), "default")

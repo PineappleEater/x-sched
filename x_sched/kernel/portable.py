@@ -20,35 +20,14 @@ import json, os, re, time
 
 from . import relay as R
 from .lifecycle import transition_task
+from .runstats import DETERMINISTIC_ERRS, err_kind
 from .workdir import placed
-
-try:
-    from .runstats import DETERMINISTIC_ERRS, err_kind
-except Exception:  # noqa: BLE001
-    DETERMINISTIC_ERRS = ('dst_conflict', 'arg_too_long', 'src_missing')
-    
-    
-    def err_kind(err: str) -> str:
-        e = (err or '').lower()
-        if 'add-only' in e or 'differing files' in e:
-            return 'dst_conflict'
-        if 'argument list too long' in e or 'e2big' in e:
-            return 'arg_too_long'
-        if 'missing' in e or 'no such file' in e or 'paths missing' in e or 'cannot stat' in e or 'does not exist' in e:
-            return 'src_missing'
-        if 'sha256 mismatch' in e:
-            return 'checksum'
-        if any(k in e for k in ('timed out', 'timeout', 'broken pipe', 'connection closed', 'connection reset', 'banner')):
-            return 'network'
-        if 'token' in e or 'drive' in e:
-            return 'drive'
-        return 'other' if e else 'unknown'
 
 
 DETERMINISTIC_ACTIONS = {
-    'dst_conflict': 'destination pool already has differing files at the same path (protected by add-only): rename the new output path or resolve manually and run `xctl portable sync`',
-    'src_missing': 'source output files are missing or were cleaned up: auto-retry stopped; rerun the upstream task or restore the source directory if needed',
-    'arg_too_long': 'archive path list exceeded OS argument limit (E2BIG): declare parent directories in `# outputs=` instead of enumerating individual files',
+    'dst_conflict': 'x-sched does not replace results. Move the old ones away and run `x-sched ctl portable sync JOB`, or let each job write to a directory of its own',
+    'src_missing': 'The files are no longer where the job wrote them. Run the job again',
+    'arg_too_long': 'Name the directories in `# outputs=`, and not all the files in them',
 }
 
 LEGACY_RETIRED = 'data_local_only'
@@ -138,32 +117,26 @@ class PortableHub:
             out['partial_sync'] = hdr['partial_sync']
         return out
 
-    def task_home(self, t):
-        """Resolve per-task `# home=<pool>` override; falls back to line_home if unknown or lacking a work dir."""
-        if t is None:
-            return None
-        h = str(((t.hdr or {}).get('home')) or '').strip()
-        if h:
-            try:
-                from . import cluster as _cl
-                base_alias = _cl.home_aliases()
-            except ImportError:
-                base_alias = {}
-            pool = h if h.startswith('pool:') else 'pool:' + h
-            alias = dict({'pool:gpu-node-c': 'pool:gpu-cluster'}, **base_alias, **((self.cfg.get('relay') or {}).get('home_alias') or {}))
-            pool = alias.get(pool, pool)          # Map shared data-only pools to their sibling pool that defines a work dir
-            pools = getattr(getattr(self, 'relay', None), 'pools', None) or {}
-            if not pools or (pool in pools and (pools[pool] or {}).get('work')):
+    def home_pool(self, name):
+        """The pool that `# home=` names by itself or by one of its nodes. None if it has no workspace."""
+        from . import cluster
+        name, pools = str(name or '').strip(), getattr(getattr(self, 'relay', None), 'pools', None) or {}
+        alias = {**cluster.home_aliases(), **((self.cfg.get('relay') or {}).get('home_alias') or {})}      # Map shared data-only pools to a pool with a work dir
+        for pool in ('pool:' + name.removeprefix('pool:'), getattr(self, 'pool_of', {}).get(name)):
+            pool = alias.get(pool, pool)
+            if pool and (not pools or (pools.get(pool) or {}).get('work')):
                 return pool
-            if not getattr(self, '_bad_home_logged', None):
-                self._bad_home_logged = set()
-            if t.id not in self._bad_home_logged:
-                self._bad_home_logged.add(t.id)
-                try:
-                    self.log('bad_home', task=t.id, home=h)
-                except Exception:                       # noqa: BLE001
-                    pass
-        return self.line_home(t.line)
+        return None
+
+    def unknown_home(self, name):
+        """[name] if `# home=` names nothing that the Hub knows."""
+        name = str(name or '').strip()
+        return [name] if name and not self.home_pool(name) and 'pool:' + name.removeprefix('pool:') not in self.known_pools() else []
+
+    def task_home(self, t):
+        """The pool that gets a copy of the outputs: `# home=`, or the one for the line."""
+        home = str(((t.hdr or {}).get('home')) or '').strip() if t is not None else ''
+        return None if t is None else home and self.home_pool(home) or self.line_home(t.line)
 
     # -------------------------------------------------------------- Outputs and inputs
     def task_outputs(self, t):
@@ -525,6 +498,7 @@ class PortableHub:
         if strict_after:
             item['strict_after'] = strict_after
             item['verify_mtime'] = verify_mtime
+            item['every_file'] = bool(self.cfg.get('strict_outputs'))
         return self.relay.submit(dict(kind='measure', pool=pool, items=[item]))
 
     def stageable(self, aid, a):
@@ -644,19 +618,26 @@ class PortableHub:
                         where=pool or '', dedup=f'outputs_missing:{t.id}')
 
     def output_measure_passed(self, t, r, pool, now, expected_sha=None):
-        expected = t.hdr.get('expect_files', 0)
+        expected, strict = t.hdr.get('expect_files', 0), bool(self.cfg.get('strict_outputs'))
         files = r.get('files', 0)
         if r.get('rc', 5) not in (0, 3, 4, 6) and not r.get('ok'):
             self._annotate_done_attempt_reason(t.id, f'pre_register_measure_retry(rc={r.get("rc")}): {r.get("err") or pool}')
             self.log('output_verification_retry', task=t.id, pool=pool, rc=r.get('rc'), err=r.get('err'))
             return False
-        if r.get('ok') and files and (not expected or files == expected) and (not expected_sha or r['sha'] == expected_sha):
+        if not strict:
+            expected_sha = None        # the files of this job were compared when they arrived at home, and others may write there too
+        if r.get('ok') and files and (r['sha'] == expected_sha if expected_sha else files == expected if strict and expected else files >= expected):
             return True
         stale = list(r.get('stale') or r.get('rels') or []) if r.get('rc') == 6 else []
         missing = list(r.get('rels') or []) if r.get('rc') in (3, 4) else []
-        detail = f'{pool}: measured {files} files, expected {expected or "at least one"}, rc={r.get("rc")}'
-        if expected_sha and r.get('ok') and r['sha'] != expected_sha:
-            detail += '; home content fingerprint differs'
+        if stale:
+            detail = f"{pool} has {'files from before this job' if strict else 'no new file'} in {', '.join(stale)}"
+        elif missing:
+            detail = f"{pool} does not have {', '.join(missing)}"
+        elif expected_sha and r.get('ok') and r['sha'] != expected_sha:
+            detail = f'the files on {pool} have changed since they were copied'
+        else:
+            detail = f"{pool} has {files} new file{'s' * (files != 1)}, and there should be {'' if strict and expected else 'at least '}{expected or 1}"
         self.fail_output_verification(t, now, pool, detail, missing=missing, stale=stale)
         return False
 
@@ -828,7 +809,8 @@ class PortableHub:
                         sync = t.hdr.get('sync') or {}
                         if sync.get('state') == 'syncing' and sync.get('pool') == dst and sync.get('src') == job['src']:
                             # A copy matching the original source manifest inherits its freshness check.
-                            verify_mtime = bool(res.get('skipped') or res.get('shared_same_dir') or res.get('resealed'))
+                            # Without strict_outputs, the same result may have been there since an earlier job.
+                            verify_mtime = bool(self.cfg.get('strict_outputs') and (res.get('skipped') or res.get('shared_same_dir') or res.get('resealed')))
                             t.hdr['sync'] = dict(sync, state='verifying_home', sha=res.get('sha'),
                                                  verify_mtime=verify_mtime, ts=round(now))
                             self.db.put_task(t)
@@ -845,7 +827,7 @@ class PortableHub:
                 err_s = res.get('err') or ''
                 ek = err_kind(err_s)
                 if ek in DETERMINISTIC_ERRS:
-                    act = DETERMINISTIC_ACTIONS.get(ek, 'deterministic transfer error; manual intervention required, auto-retry stopped')
+                    act = DETERMINISTIC_ACTIONS[ek].replace('JOB', job.get('task') or 'JOB')
                     self.port_det_fail[(aid, dst)] = dict(
                         err_kind=ek, err=err_s[:200], action=act,
                         sha=art.sha256 if art is not None else '', ts=round(now),
@@ -859,7 +841,7 @@ class PortableHub:
                                self.cfg.get('control_host', 'hub'))
                     if t is not None and job.get('purpose') == 'sync':
                         if t.state == 'verifying_outputs':
-                            self.fail_output_verification(t, now, dst, f'{ek}: {err_s[:220]}; {act}')
+                            self.fail_output_verification(t, now, dst, f'{err_s[:400]}. {act}')
                         else:
                             t.hdr['sync'] = dict(state='sync_failed', deterministic=True, err_kind=ek, action=act,
                                                  pool=dst, src=job.get('src'), err=err_s[:200], n=1, ts=round(now))
@@ -1108,7 +1090,7 @@ class PortableHub:
             job = dict(kind='copy', key=('copy', aid, dst), aid=aid, src=src, dst=dst, root='work', rels=list(a.rels or []),
                        sha=a.sha256 if a.ts else '', purpose=purpose, task=task)
             if purpose in ('sync', 'partial_sync'):
-                job['add_only'] = True
+                job.update(add_only=True, others_stay=not self.cfg.get('strict_outputs'))
             if src_base:
                 job['src_base'] = src_base
             if delta:

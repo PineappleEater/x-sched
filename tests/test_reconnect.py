@@ -53,9 +53,10 @@ class AttemptTests(TempCase):
 
     def test_login(self):
         for script, said in (("echo Warning >&2; echo 'me@a: Permission denied (publickey).' >&2; exit 255", "me@a: Permission denied (publickey)."),
-                             ("exit 255", "SSH could not connect"),
+                             ("exit 255", "SSH ended without a reason"),
                              ("echo 'true: command not found' >&2; exit 127", "")):           # it is in: what comes next says more
             self.assertEqual(cluster.login("a", self.ssh(script)), said)
+        self.assertEqual(cluster.login_result("SSH ended without a reason"), "refused", "maybe by a jump host, and that may lock the user out")
         self.assertIn("No such file", cluster.login("a", "/nowhere/ssh"))
 
     def run_for(self, nodes: list[str], hosts: dict | None, link: dict) -> tuple[dict, list]:
@@ -291,11 +292,12 @@ class PortTests(TempCase):
     def test_an_agent_that_does_not_start(self):
         for name in ("a.key", "a.json"):
             (self.state / name).write_text("{}")
-        for error, code, login in (("PermissionError: [Errno 13] Permission denied: '/data'", 1, "ok"), ("me@a: Permission denied (publickey).", 255, "refused"),
-                                   ("ssh: connect to host a port 22: Connection refused", 255, "failed")):
-            ssh = self.ssh(f"cat > /dev/null; printf '%s\\n' 'line 1' {shlex.quote(error)} >&2; exit {code}")
+        for said, code, error, login in (("PermissionError: [Errno 13] Permission denied: '/data'", 1, "", "ok"), ("me@a: Permission denied (publickey).", 255, "", "refused"),
+                                         ("ssh: connect to host a port 22: Connection refused", 255, "", "failed"),
+                                         ("", 255, "SSH ended without a reason", "refused"), ("", 1, "exit code 1", "ok")):
+            ssh = self.ssh(f"cat > /dev/null; printf '%s\\n' {shlex.join(['line 1', said] if said else [''])} >&2; exit {code}")
             res = cluster._bootstrap_remote_agent("a", "me@a", "~/.xkernel", "~/workspace", self.state / "a.key", self.state / "a.json", ssh_bin=ssh)
-            self.assertEqual((res["ok"], res["error"], res["login"]), (False, error, login))
+            self.assertEqual((res["ok"], res["error"], res["login"]), (False, error or said, login))
 
 
 SSHD = shutil.which("sshd", path="/usr/sbin:/usr/local/sbin:/usr/bin")

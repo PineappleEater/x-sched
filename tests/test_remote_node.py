@@ -32,7 +32,7 @@ for arg in "$@"; do
   if [ "$arg" = "-N" ]; then exec {python} {tunnel} "$@"; fi
   if [ "$arg" = "gpu99" ]; then echo "ssh: Could not resolve hostname gpu99" >&2; exit 255; fi
 done
-case "${{@: -1}}" in *xkr-*) ;; *$'\n'*) echo "csh would say: Unmatched quote" >&2; exit 1;; esac
+case "${{@: -1}}" in *$'\n'*) echo "csh would say: Unmatched quote" >&2; exit 1;; esac
 cd {home} && HOME={home} exec bash -c "${{@: -1}}"
 """
 
@@ -155,7 +155,7 @@ class RemoteNodeTests(ClusterCase):
         self.assertGreater(near, int(added["hub"]["url"].rpartition(":")[2]), "the port of the Hub is taken there")
 
         low_limits = dict(mem_floor_gib=0.1, disk_floor_gib=0.1)          # the default would pause a node with a full disk
-        res = self.edit(path, lambda doc: doc["nodes"]["gpu01"].update(low_limits))
+        res = self.edit(path, lambda doc: doc["nodes"]["gpu01"].update(low_limits, work="~/workspace"))
         self.assertEqual([a["status"] for a in res["agents"]], ["already_running", "restarted"], "only gpu01 changed")
         again = self.up(path)
         self.assertEqual({again["hub"]["status"], again["panel"]["status"], *(a["status"] for a in again["agents"])}, {"already_running"})
@@ -167,6 +167,8 @@ class RemoteNodeTests(ClusterCase):
         doc = self.finish("hello")
         self.assertEqual((doc["task"]["state"], doc["attempts"][-1]["host"]), ("done", "gpu01"), doc["attempts"])
         self.assertFalse((self.remote / "~").exists(), "~ in the state path must be expanded")
+        disks = self.wait(lambda: xctl.get("/v1/telemetry")["hosts"].get("gpu01", {}).get("disks"))
+        self.assertEqual([d["path"] for d in disks], ["~/workspace"], "the dashboard shows how full it is")
         shown, run = [], subprocess.run
         with mock.patch.object(subprocess, "run", side_effect=lambda cmd: shown.append(run(cmd, capture_output=True, text=True)) or shown[0]):
             self.assertEqual(cli.main(["logs", "hello"]), 0)

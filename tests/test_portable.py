@@ -8,11 +8,16 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 
 from x_sched.kernel import hub as H  # noqa: E402
 from x_sched.kernel import relay as R  # noqa: E402
 from x_sched.kernel import solver  # noqa: E402
 from x_sched.kernel.schema import Artifact, Attempt, Decision, Slot  # noqa: E402
+
+
+# Tests make files look old by changing their date. What the file system notes on its own says that they were written just now.
+by_date = mock.patch.object(R, 'WRITTEN', 'written = lambda s: s.st_mtime')
 
 
 class FakeSSH(R.Runner):
@@ -153,7 +158,7 @@ class RelayCopy(Base):
         write(os.path.join(B, 'z/f.txt'), 'old-keep\n')           # Existing differing file: add-only preserves it and flags sha mismatch
         res = self.hub.relay.do_copy(dict(kind='copy', key=2, aid='z', src='pool:a', dst='pool:b', root='work', rels=['z'], sha=sha, add_only=True))
         self.assertFalse(res['ok'])
-        self.assertIn('add-only', res['err'])
+        self.assertEqual(res['err'], 'pool:b already has another version of z/f.txt')
         self.assertEqual(open(os.path.join(B, 'z/f.txt')).read(), 'old-keep\n', 'never overwrite existing file')
 
     def test_source_changed_after_register_is_resealed(self):
@@ -309,11 +314,13 @@ class TaskHome(Base):
         self.assertEqual(sorted(self.hub.replicas['work:rl-train-hb']), ['pool:b'])
 
     def test_unknown_home_falls_back_to_line_home(self):
-        t = self.submit('rl-train-hx', self.TRAIN.replace('m3-f0', 'hx').replace('# line=rl\n', '# line=rl\n# home=nowhere\n'))
+        t = self.submit('rl-train-hx', self.TRAIN.replace('m3-f0', 'hx'))
+        t.hdr['home'] = 'nowhere'                             # A node that has been removed since the submission
         self.assertEqual(self.hub.task_home(t), 'pool:a')
 
     def test_shared_nas_alias(self):
         self.hub.relay.pools['pool:gpu-cluster'] = dict(work='/x/xk_work-gpu-cluster', ssh='gpu-cluster')
+        self.hub.cfg['relay']['home_alias'] = {'pool:gpu-node-c': 'pool:gpu-cluster'}
         t = self.submit('rl-train-hw', self.TRAIN.replace('m3-f0', 'hw').replace('# line=rl\n', '# line=rl\n# home=gpu-node-c\n'))
         self.assertEqual(self.hub.task_home(t), 'pool:gpu-cluster')
 
@@ -518,6 +525,7 @@ class Gate(Base):
                 os.environ['XK_POLICY_PROFILE'] = old_prof
 
 
+@by_date
 class VerifyOutputsGuards(Base):
     def test_stale_leftovers_rejected_alerted_and_retryable(self):
         script = '#!/bin/bash\n# line=rl\n# outputs=ng/runs/rl-eval-s0\necho "$XP_JOB"\n'
@@ -607,7 +615,7 @@ class VerifyOutputsGuards(Base):
         write(os.path.join(self.dirs['pool:a']['work'], 'results/one'), '1')
         self.finish_on(parent, 'a')
         self.assertEqual(parent.state, 'outputs_missing')
-        self.assertIn('expected 2', parent.hdr['sync']['detail'])
+        self.assertIn('there should be at least 2', parent.hdr['sync']['detail'])
         self.assertNotIn(parent.id, self.hub.db.archive(self.now + 100000))
         self.assertNotIn(child.id, {t.id for t in self.hub.build_snapshot(self.now + 3).tasks})
         self.assertEqual(child.hdr.get('sync_wait'), [parent.id])
@@ -618,6 +626,7 @@ class VerifyOutputsGuards(Base):
         self.assertIn(child.id, {t.id for t in self.hub.build_snapshot(self.now + 5).tasks})
 
     def test_cross_pool_unchanged_content_with_stale_home_mtime_is_held(self):
+        self.hub.cfg['strict_outputs'] = True
         parent = self.submit('stale-home', '# line=rl\n# outputs=results/one\n# expect_files=1\ntrue')
         child = self.submit('stale-child', '# line=rl\n# after=stale-home\ntrue')
         for pool in ('pool:a', 'pool:b'):
@@ -651,7 +660,6 @@ class VerifyOutputsGuards(Base):
 
     def test_agent_survives_edquot_on_outbox_and_state_writes(self):
         import errno
-        from unittest import mock
         from x_sched.kernel import agent as A
         ag = A.Agent.__new__(A.Agent)
         ag.host, ag.root, ag.work = 'n0', self.td, self.td

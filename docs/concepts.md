@@ -17,7 +17,7 @@ A **line** is a research project or team queue used for fair-share accounting an
 
 - Fair-share weights live in `policy.json -> line_weights` (configured via `cluster.json -> lines`).
 - `cluster.json` supports automatic line normalization via `line_rules`, `line_exact`, and `line_prefixes`.
-- `line_home` maps each line to its default home storage pool for portable output synchronization (`# outputs=` / `# home=`).
+- `line_home` names the pool that gets a copy of the outputs of each line, unless a job has its own `# home=`.
 
 ## 3. Job Families (`family`)
 

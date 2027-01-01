@@ -87,6 +87,8 @@ x-sched run --gpus 2 -- torchrun --nproc_per_node=2 train.py
 
 **Where jobs run.** In the directory and environment you submit from, on a node that has that directory. Files are not copied. Add [`--code .`](docs/concepts.md#10-where-a-job-runs) to send the project to nodes without a copy. There it runs in `~/workspace`, in a directory for each project.
 
+**Getting results back.** What a job writes stays in the directory where it ran, which `x-sched why <job>` shows. For a copy in your project, begin your script with `# outputs=results/run1` (files or directories that the job writes) and `# home=<node>` (your machine, as `x-sched status` calls it), and submit it with `x-sched run ./train.sh`. Files that you already have are never replaced.
+
 **Sweeps and sharing.** Preview with `x-sched run --dry-run --sweep "configs/*.yaml" -- python train.py --config "{config}"`. Remove `--dry-run` to submit. Try the [24-config example](examples/sweep/train.py). The Rules page saves three per-host modes and VRAM margins. To lend a running GPU cooperatively, opt into [checkpoint handoff](docs/operations.md#cooperative-checkpoints).
 
 

@@ -96,8 +96,7 @@ class OutputVerificationTransferTests(unittest.TestCase):
         self.hub.relay.pump()
 
         self.assertEqual(t.state, 'outputs_missing')
-        self.assertIn('dst_conflict', t.hdr['sync']['detail'])
-        self.assertIn(rel, t.hdr['sync']['detail'])
+        self.assertIn(f'pool:a already has another version of {rel}. x-sched does not replace results.', t.hdr['sync']['detail'])
         self.assertNotIn('check base task id', alerts[-1][1])
 
         t_tmo = self._sub('ml-tmo-check', line='ml', gpu_gib=4.0, home='a', outputs=['runs/ml-tmo-check/out.json'])

@@ -22,9 +22,10 @@ This module does not mutate hub state directly: `Relay.submit(job)` enqueues wor
 to `deliver(job)`. Pure stdlib; `runner` is injectable for tests.
 """
 from __future__ import annotations
-import glob, hashlib, json, math, os, re, shlex, signal, socket, subprocess, threading, time
+import glob, hashlib, json, math, os, re, shlex, signal, socket, subprocess, threading, time, unicodedata
 
 from . import resumable_transfer as _transfer
+from .cluster import _DENIED, _OWN, _shared
 
 # ------------------------------------------------------------------ Script inference (pure functions)
 _REL = r'[\w.*/-]+'
@@ -105,30 +106,39 @@ def inputs_of(script, outputs, code=()):
 # ------------------------------------------------------------------ Remote commands (fed via bash -s stdin)
 OUTPUT_MTIME_SLOP_S = 5
 
+SHA256 = 'H=sha256sum; command -v $H > /dev/null 2>&1 || H="shasum -a 256"'      # macOS up to 14 has only shasum
+WRITTEN = 'written = lambda s: max(s.st_mtime, s.st_ctime)'                      # `cp -p`, `rsync -a` and `tar x` keep an old mtime
+
 
 def manifest_script(items):
-    """Build a remote manifest script for items: (key, base, rels[, allow_partial[, min_mtime[, strict_after]]]).
-    rc=0 ok, 3=missing, 4=base missing, 6=failed the output freshness check."""
+    """Build a remote manifest script for items: (key, base, rels[, allow_partial[, min_mtime[, strict_after[, every_file]]]]).
+    rc=0 ok, 3=missing, 4=base missing, 6=failed the output freshness check. With strict_after, each path needs a file that is newer
+    (every_file: all files have to be), and only those are counted."""
     import time as _time
-    out = ['set -u', 'export LC_ALL=C']
+    out = ['set -u', 'export LC_ALL=C', SHA256]
     for row in items:
         key, base, rels = row[0], row[1], row[2]
         allow_partial = bool(row[3]) if len(row) > 3 else False
         min_mtime = int(row[4]) if len(row) > 4 and row[4] else 0
         strict_after = float(row[5] or 0) if len(row) > 5 else 0
+        every_file = bool(row[6]) if len(row) > 6 else False
         pats = ' '.join(rels)             # rels passed SAFE check ([\w.*/-]+); left unquoted so globs expand
         miss_cond = '[ -z "$L" ]' if allow_partial else '[ -n "$MISS" ] || [ -z "$L" ]'
         stale_check = ''
         if strict_after:
             # The hub and filesystem clocks can differ, and tar can truncate fractional seconds.
             oldest = strict_after - OUTPUT_MTIME_SLOP_S
-            checker = shlex.quote(
-                "import os, sys; paths = set(sys.stdin.buffer.read().rstrip(bytes([0])).split(bytes([0]))); "
-                "sys.exit(6 if any(p and os.stat(p).st_mtime < float(sys.argv[1]) for p in paths) else 0)"
+            count = shlex.quote(
+                f"import os, sys\n{WRITTEN}\n"
+                "paths = set(os.fsdecode(sys.stdin.buffer.read()).split(chr(0))) - {''}\n"
+                "new = {p for p in paths if written(os.stat(p)) >= float(sys.argv[1])}\n"
+                "has = lambda r, files: any(p == r or p.startswith(r.rstrip('/') + '/') for p in files)\n"
+                f"print(len(new), *(r for r in sys.argv[2:] if {'has(r, paths - new)' if every_file else 'not has(r, new)'}))\n"
             )
             stale_check = (
-                f'find -L $L $F -print0 | python3 -c {checker} {oldest!r}; CK=$?\n'
-                f'if [ "$CK" -ne 0 ]; then echo "ITEM {key} $CK - 0 0 $(echo $L | tr \' \' \'|\')"; exit 0; fi\n'
+                f'X=$(find -L $L $F -print0 | python3 -c {count} {oldest!r} $L) || {{ echo "ITEM {key} $? - 0 0 -"; exit 0; }}\n'
+                f'set -- $X; NEW=$1; shift\n'
+                f'if [ $# -gt 0 ]; then echo "ITEM {key} 6 - 0 0 $(echo $* | tr \' \' \'|\')"; exit 0; fi\n'
             )
         elif min_mtime > 0:
             t_stamp = _time.strftime('%Y%m%d%H%M.%S', _time.gmtime(max(1, min_mtime - 1)))
@@ -154,9 +164,9 @@ L=""; MISS=""
 for r in {pats}; do if [ -e "$r" ]; then case " $L " in *" $r "*) ;; *) L="$L $r";; esac; else MISS="$MISS $r"; fi; done
 if {miss_cond}; then echo "ITEM {key} 3 - 0 0 $(echo $MISS | tr ' ' '|')"; exit 0; fi
 set -f; F="-type f -not -path */__pycache__/* -not -name *.pyc"
-{stale_check}S=$(find -L $L $F -print0 | sort -z | xargs -0 -r sha256sum | sha256sum | cut -c1-64)
+{stale_check}S=$(find -L $L $F -print0 | sort -z | xargs -0 -r $H | $H | cut -c1-64)
 B=$(find -L $L $F -print0 | xargs -0 cat | wc -c | tr -d ' ')
-N=$(find -L $L $F -print0 | sort -zu | tr -cd '\\000' | wc -c | tr -d ' ')
+N=${{NEW:-$(find -L $L $F -print0 | sort -zu | tr -cd '\\000' | wc -c | tr -d ' ')}}
 echo "ITEM {key} 0 $S $B $N $(echo $L | tr ' ' '|')"
 )""")
     return '\n'.join(out) + '\n'
@@ -365,18 +375,20 @@ def remote_reap_script(tag: str) -> str:
 
 # ------------------------------------------------------------------ Runner
 class Runner:
-    """Subprocess/SSH runner (BatchMode, no ControlMaster multiplexing) with rate-limited pipe().
+    """Subprocess/SSH runner (BatchMode) with rate-limited pipe(). It uses a connection that the user's terminals share (ControlMaster) only for
+    servers that refuse one of its own, as cluster._ssh does.
     Each child runs in its own session so aborts kill the whole process group (SIGTERM -> 3s -> SIGKILL)."""
-    SSH = ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=20', '-o', 'ControlMaster=no', '-o', 'ControlPath=none',
+    SSH = ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=20', '-o', 'LogLevel=ERROR', '-o', 'ClearAllForwardings=yes',
            '-o', 'ServerAliveInterval=30']
 
     stall_s = float(os.environ.get('XK_RELAY_STALL_S', '300'))   # Abort stalled pipes with no bytes for this long (0 disables)
     ssh_pace_s = float(os.environ.get('XK_SSH_PACE_S', '0.5'))
     _pace_lock = threading.Lock()
     _pace_last: dict[str, float] = {}
+    use_shared: set[str] = set()
 
     def argv(self, alias, cmd='bash -s'):
-        return ['bash', '-c', cmd] if not alias else self.SSH + [alias, cmd]
+        return ['bash', '-c', cmd] if not alias else [*self.SSH, alias, cmd]
 
     def _pace_ssh(self, argv):
         if not argv or argv[0] != 'ssh' or self.ssh_pace_s <= 0 or len(argv) < 2:
@@ -420,9 +432,12 @@ class Runner:
     def _prepare_ssh(self, argv, timeout):
         if argv and argv[0] == 'ssh' and len(argv) >= 3:
             tag = 'xkr-' + os.urandom(6).hex()
-            alias = argv[-2]
-            return list(argv[:-1]) + [remote_wrap_cmd(argv[-1], timeout, tag)], alias, tag
+            *ssh, alias, cmd = argv
+            return [*ssh, *self._own(alias), alias, remote_wrap_cmd(cmd, timeout, tag)], alias, tag
         return argv, '', ''
+
+    def _own(self, alias):
+        return () if alias in self.use_shared else _OWN
 
     @staticmethod
     def _close_pipes(p):
@@ -438,8 +453,7 @@ class Runner:
         if not alias or not tag:
             return
         from .remote_exec import bounded_command
-        cmd = ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5', '-o', 'ControlMaster=no',
-               '-o', 'ControlPath=none', alias, bounded_command('bash -s', 12)]
+        cmd = ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5', *self._own(alias), alias, bounded_command('bash -s', 12)]
         try:
             p = self._spawn(cmd, subprocess.PIPE)
         except OSError:
@@ -467,6 +481,11 @@ class Runner:
                 out, err = p.communicate(input=input.encode() if input is not None else None, timeout=timeout)
                 rc = p.returncode
                 err_s = err.decode(errors='replace')[-800:]
+                if rc == 255 and _DENIED.search(err_s):      # again at once would only bring the server closer to locking us out
+                    if alias in self.use_shared or _shared('ssh', 'check', alias):
+                        return rc, '', err_s
+                    self.use_shared.add(alias)
+                    return self.run(argv, input, timeout, env)
                 if (rc == 255 and attempt < max_tries and (time.monotonic() - t0) < min(30.0, timeout * 0.5)
                         and (CONN_ERR.search(err_s) or '198.18.' in err_s)):
                     time.sleep(0.8 * attempt)
@@ -1186,7 +1205,7 @@ class Relay:
         script = manifest_script([
             (r[0], self.base(pool, r[1]) or '/nonexistent', r[2],
              bool(r[3]) if len(r) > 3 else False,
-             int(r[4]) if len(r) > 4 and r[4] else 0, r[5] if len(r) > 5 else 0)
+             int(r[4]) if len(r) > 4 and r[4] else 0, *r[5:7])
             for r in items
         ])
         rc, out, err = self.runner.run(self.runner.argv(alias), input=script, timeout=timeout)
@@ -1199,7 +1218,7 @@ class Relay:
         items = list(job['items'].values())
         res = self.measure(job['pool'], [
             (str(i), it.get('root', 'work'), it['rels'], bool(it.get('allow_partial')), int(it.get('min_mtime') or 0),
-             it.get('strict_after', 0) if it.get('verify_mtime', True) else 0)
+             it.get('strict_after', 0) if it.get('verify_mtime', True) else 0, bool(it.get('every_file')))
             for i, it in enumerate(items)
         ])
         out = {}
@@ -1734,54 +1753,26 @@ class Relay:
                 return dict(ok=True, sha=post['sha'], bytes=n, secs=secs, data_bytes=post.get('bytes', 0), base=db, codec=cz,
                             resealed=dict(old=exp, bytes=int(now_src.get('bytes') or post.get('bytes') or 0)))
         if exp and post['sha'] != exp:
-            extra = ''
-            if add_only and rels:
-                extra = self._conflict_detail(src, sb, dst, db, rels)
-            kept = (f' (add-only: existing differing files on destination were preserved{extra})') if add_only else ''
-            return dict(ok=False, err=f'sha256 mismatch on {dst}: {post["sha"][:12]} != {exp[:12]}{kept}', bytes=n, secs=secs)
+            # Without strict_outputs, all that matters is that the files of this job have arrived. Earlier jobs may have left others.
+            since = (job.get('generation') or 0) - OUTPUT_MTIME_SLOP_S if job.get('others_stay') else 0
+            sent, there = (self._files_at(src, sb, rels, since), self._files_at(dst, db, rels)) if add_only else ({}, {})
+            if others := sorted(p for p, sha in sent.items() if there.get(p, sha) != sha):
+                more = f' and {len(others) - 3} more' if len(others) > 3 else ''
+                return dict(ok=False, err=f'{dst} already has another version of {", ".join(others[:3])}{more}', bytes=n, secs=secs)
+            if not (sent and job.get('others_stay') and sent.keys() <= there.keys()):
+                kept = f' (add-only: {dst} also has other files there)' if add_only else ''
+                return dict(ok=False, err=f'sha256 mismatch on {dst}: {post["sha"][:12]} != {exp[:12]}{kept}', bytes=n, secs=secs)
         return dict(ok=True, sha=post['sha'], bytes=n, secs=secs, data_bytes=post.get('bytes', 0), base=db, codec=cz)
 
-    def _file_stats_at(self, pool, base, rels):
-        """Best-effort per-file sha256 + mtime lookup for dst_conflict diagnostics (never raises)."""
-        alias = (self.pools.get(pool) or {}).get('ssh')
-        if not alias or not base or not rels:
-            return {}
-        script = (
-            "python3 -c 'import hashlib,json,os,sys\n"
-            "base=sys.argv[1]; out={}\n"
-            "for r in sys.argv[2:]:\n"
-            " p=os.path.join(base,r)\n"
-            " if os.path.isfile(p):\n"
-            "  st=os.stat(p); h=hashlib.sha256()\n"
-            "  with open(p,\"rb\") as f:\n"
-            "   for b in iter(lambda: f.read(65536), b\"\"): h.update(b)\n"
-            "  out[r]=[h.hexdigest()[:12], int(st.st_mtime), int(st.st_size)]\n"
-            "print(json.dumps(out))' "
-            + shlex.quote(base) + ' ' + ' '.join(shlex.quote(r) for r in list(rels)[:16])
-        )
-        try:
-            rc, out, _ = self.runner.run(self.runner.argv(alias, script), timeout=30)
-            if rc == 0 and out:
-                doc = json.loads(out.strip().splitlines()[-1])
-                return doc if isinstance(doc, dict) else {}
-        except Exception:
-            pass
-        return {}
-
-    def _conflict_detail(self, src, sb, dst, db, rels, max_items=4):
-        s_map = self._file_stats_at(src, sb, rels)
-        d_map = self._file_stats_at(dst, db, rels)
-        if not s_map or not d_map:
-            return ''
-        diffs = []
-        fmt = lambda ts: time.strftime('%m-%d %H:%M', time.localtime(ts)) if ts else '?'
-        for r in rels:
-            sv, dv = s_map.get(r), d_map.get(r)
-            if sv and dv and sv[0] != dv[0]:
-                diffs.append(f'{r} [src={fmt(sv[1])}({sv[0]}) vs dst={fmt(dv[1])}({dv[0]}) @ {os.path.join(db, r)}]')
-                if len(diffs) >= max_items:
-                    break
-        return ('; conflicts: ' + ', '.join(diffs)) if diffs else ''
+    def _files_at(self, pool, base, rels, since=0):
+        """{path: sha256} of the files that manifest_script counts, if they are not older than `since`."""
+        newer = (f"import os, sys; {WRITTEN}; paths = sys.stdin.buffer.read().split(bytes(1)); "
+                 "sys.stdout.buffer.write(bytes(1).join(p for p in paths if p and written(os.stat(p)) >= float(sys.argv[1])))")
+        script = (f'set -o pipefail; export LC_ALL=C; {SHA256}; cd {qpath(base)} && find -L {qrels(rels)} -type f -not -path "*/__pycache__/*" '
+                  f'-not -name "*.pyc" -print0 | python3 -c {shlex.quote(newer)} {since} | xargs -0 -r $H\n')
+        rc, out, _ = self.runner.run(self.runner.argv((self.pools.get(pool) or {}).get('ssh')), input=script, timeout=900)
+        # A Mac may store a letter with an accent as two characters.
+        return {unicodedata.normalize('NFC', line[66:]): line[:64] for line in out.splitlines()} if rc == 0 else {}
 
     def _measure_at(self, pool, base, rels):
         alias = (self.pools.get(pool) or {}).get('ssh')

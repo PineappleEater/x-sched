@@ -14,7 +14,7 @@ Profiles:
     without rejecting submissions (retired pin tokens remain rejected).
   - ``strict-lab``: ``perf_gate_mode='enforce'``, ``pin_gate_mode='enforce'``
     Full lab efficiency preset enforcing all ``perf_gate`` and ``pin_policy`` rules,
-    plus ``script_path_guard`` (off in the other profiles).
+    plus ``script_path_guard`` and ``strict_outputs`` (off in the other profiles).
 """
 from __future__ import annotations
 
@@ -31,6 +31,7 @@ PROFILES: dict[str, dict[str, str | bool]] = {
         "perf_gate_mode": "off",
         "pin_gate_mode": "off",
         "script_path_guard": False,
+        "strict_outputs": False,
         "description": (
             "Permissive out-of-the-box defaults: hard pins work without pin_reason, "
             "and # kind= / # perf_receipt= are optional (still honored when provided)."
@@ -41,6 +42,7 @@ PROFILES: dict[str, dict[str, str | bool]] = {
         "perf_gate_mode": "warn",
         "pin_gate_mode": "warn",
         "script_path_guard": False,
+        "strict_outputs": False,
         "description": (
             "Advisory mode: warns on missing # kind=, # perf_receipt=, or pin_reason "
             "without rejecting submissions."
@@ -51,6 +53,7 @@ PROFILES: dict[str, dict[str, str | bool]] = {
         "perf_gate_mode": "enforce",
         "pin_gate_mode": "enforce",
         "script_path_guard": True,
+        "strict_outputs": True,
         "description": (
             "Strict lab efficiency preset: enforces perf_gate receipts/packing/kind rules "
             "and pin_policy reason enums, and rejects scripts that name test/private/key paths."
