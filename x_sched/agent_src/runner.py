@@ -1,92 +1,49 @@
-"""Job environment construction, launch, TaskArray workers, exit reaping, failure logs, and OOM/import classification."""
+"""Start jobs and the workers of arrays, wait for their end, and clean up after them."""
 from __future__ import annotations
 
-import json, os, re, shlex, shutil, signal, subprocess, threading, time, uuid
+import json
+import os
+import re
+import shlex
+import shutil
+import signal
+import subprocess
+import threading
+import time
+import uuid
 
-from ._header import (
-    FILE_NOT_FOUND_RE,
-    GPU_OOM_RE,
-    IMPORT_ERR_RE,
-    TORCH_STARTUP,
-    WRAP,
-    WRAP_ARRAY,
-    _CODE_MISSING_BLOB_RE,
-    _FNF_PATH_RE,
-    _job_gpu_list,
-    _pick_master_port,
-    _preflight_vram_fits,
-    _proc_attempt_env,
-    _proc_stat_fields,
-    _proc_uid,
-    _read_json,
-    attempt_procs,
-    collect_job_descendants,
-    group_alive,
-    job_group,
-    kill_strays,
-    tree_sha256,
-)
+from .files import tree_sha256
+from .gpus import _job_gpu_list
+from .processes import _proc_attempt_env, _proc_stat_fields, _proc_uid, attempt_procs, collect_job_descendants, group_alive, job_group, kill_strays
+
+
+def _preflight_vram_fits(dispatch_vram_gib, declared_vram_gib, slot_free_gib, safety_margin_gib=1.0):
+    """Canonical Hub/Agent preflight VRAM check (pure stdlib mirror of vram_truth.preflight_vram_fits)."""
+    disp = float(dispatch_vram_gib) if dispatch_vram_gib is not None else 0.0
+    decl = float(declared_vram_gib) if declared_vram_gib is not None else 0.0
+    check_gib = round(disp if disp > 0.0 else max(0.0, decl), 3)
+    if check_gib <= 0.0:
+        return True, 0.0, 'cpu_or_zero_vram'
+    if slot_free_gib is None:
+        return True, check_gib, 'slot_free_unknown'
+    free = float(slot_free_gib)
+    if check_gib > free + 1e-6:
+        return False, check_gib, f'insufficient_vram: need={check_gib:g}G > free={free:g}G'
+    margin = max(0.0, float(safety_margin_gib))
+    if check_gib > free - margin + 1e-6:
+        return True, check_gib, f'ok_tight_margin: need={check_gib:g}G <= free={free:g}G (margin={margin:g}G)'
+    return True, check_gib, f'ok: need={check_gib:g}G <= free={free:g}G'
+
+
+WRAP = '{ echo 1000 > /proc/self/oom_score_adj; } 2>/dev/null; bash "$0"; echo $? > "$1"'
+WRAP_ARRAY = '{ echo 1000 > /proc/self/oom_score_adj; } 2>/dev/null; exec bash "$0"'
 
 
 class RunnerMixin:
-    """Job execution environment, resource grants, launch/reap lifecycle, and failure diagnosis."""
-
-    def nice_prefix(self, j):
-        """Run CPU-only jobs at lower priority so GPU training and data loaders get CPU first. Set cfg cpu_job_nice=0 to disable."""
-        n = int(self.cfg.get('cpu_job_nice', 15))
-        return ['nice', '-n', str(n)] if n and j.get('gpu') in (None, '') else []
-
-    def local_env_dirs(self):
-        """Ordered search directories for local fast-disk venv mirrors: local_env_dirs, local_env_dir, then <root>/local_envs."""
-        raw = []
-        v_list = self.cfg.get('local_env_dirs')
-        if isinstance(v_list, str):
-            raw.extend(x.strip() for x in v_list.split(',') if x.strip())
-        elif isinstance(v_list, (list, tuple)):
-            raw.extend(str(x).strip() for x in v_list if str(x).strip())
-        if self.cfg.get('local_env_dir'):
-            raw.append(str(self.cfg['local_env_dir']).strip())
-        raw.append(self.path('local_envs'))
-        out = []
-        for d in raw:
-            ep = os.path.expanduser(d)
-            if ep and ep not in out:
-                out.append(ep)
-        return out
-
-    def env_python(self, c):
-        """Resolve env interpreter: prefer verified local mirror (local_env_dirs/<tag>/bin/python + .env_ok), else env_path or $XP_DATA/<tag>."""
-        tag = str(c.get('env') or '').strip()
-        want_sha = str(c.get('env_sha') or '').strip()
-        if tag:
-            for ld in self.local_env_dirs():
-                ed = os.path.join(ld, tag)
-                py = os.path.join(ed, 'bin', 'python')
-                ok_f = os.path.join(ed, '.env_ok')
-                if not (os.path.isfile(py) and os.access(py, os.X_OK) and os.path.isfile(ok_f)):
-                    continue
-                try:
-                    with open(ok_f, encoding='utf-8', errors='replace') as _of:
-                        ok_txt = _of.read(4096)
-                except OSError:
-                    continue
-                if 'lock_sha256=' not in ok_txt:
-                    continue
-                if want_sha and f'lock_sha256={want_sha}' not in ok_txt:
-                    continue
-                return py
-        data = (self.cfg.get('env') or {}).get('XP_DATA') or self.path('data')
-        cands = []
-        if c.get('env_path'):
-            cands.append(os.path.join(c['env_path'].replace('${XP_DATA}', data).replace('$XP_DATA', data), 'bin', 'python'))
-        if tag:
-            cands.append(os.path.join(data, tag, 'bin', 'python'))
-        return next((x for x in cands if os.path.isfile(x) and os.access(x, os.X_OK)), '')
-
     def stage(self, c):
         """Stage an artifact onto this host via rate-limited rsync (host:path) or local copy, verifying tree sha256 if provided."""
         aid = c['artifact']
-        dst = os.path.join(os.path.expandvars(self.job_env({'name': 'stage', 'cpu': 1, 'gpu_gib': 0}).get('XP_DATA') or self.path('data')), aid)
+        dst = os.path.join(os.path.expandvars(self.job_environment({'name': 'stage', 'cpu': 1, 'gpu_gib': 0}).get('XP_DATA') or self.path('data')), aid)
         src, err = c['src'], ''
         try:
             if ':' in src.split('/')[0]:
@@ -105,233 +62,6 @@ class RunnerMixin:
         with self.lock:
             self.stages[aid] = 'failed' if err else 'ok'
         self.emit('staged', artifact=aid, ok=not err, path=dst, error=err)
-
-    def runtime_dir(self):
-        # Write sitecustomize.py hook that enforces PyTorch memory fraction, thread limits, and VRAM sampling.
-        d = self.path('runtime')
-        os.makedirs(d, exist_ok=True)
-        p = os.path.join(d, 'sitecustomize.py')
-        if not os.path.exists(p) or open(p).read() != TORCH_STARTUP:
-            with open(p + '.tmp', 'w') as f:
-                f.write(TORCH_STARTUP)
-            os.replace(p + '.tmp', p)
-        return d
-
-    def cpu_grant(self, c):
-        """Compute elastic CPU grant above the declared --cpu floor up to cpu_burst_max (default 16),
-        sharing half of currently idle cores while deducting bursts granted in the last 120s.
-        Disables bursting when 1m load >= cpu_burst_load_max * cores (default 0.75) and splits per-card share when co-locating GPU jobs."""
-        cfg, declared = self.cfg, float(c.get('cpu', 1) or 1)
-        c_gids = set(_job_gpu_list(c))
-        gpu = (c.get('gpu_gib') or 0) > 0 and bool(c_gids)
-        if gpu:                                       # GPU jobs get at least gpu_cpu_min cores (default 4)
-            declared = max(declared, float(cfg.get('gpu_cpu_min', 4)))
-        if c.get('cpu_calibrated') or not cfg.get('cpu_burst', True) or cfg.get('exec_wrapper'):
-            return declared                           # skip bursting when CPU was already calibrated by hub or disabled
-        busy, cores = getattr(self, 'cpu_view', (None, None))
-        if busy is None or not cores:
-            return declared
-        load1m = getattr(self, 'host_load1m', None)
-        load_max = float(cfg.get('cpu_burst_load_max', 0.75))
-        now = time.time()
-        with self.lock:
-            recent = sum(j.get('cpu_extra', 0) for j in self.jobs.values() if now - j.get('t0', 0) < 120)
-            same_card = (1 + sum(1 for j in self.jobs.values() if c_gids & set(_job_gpu_list(j)))) if gpu else 1
-        if load1m is not None and load_max > 0 and load1m >= cores * load_max:
-            free = 0.0
-        else:
-            free_busy = cores * (1 - busy / 100.0)
-            free_load = (cores - load1m) if load1m is not None else free_busy
-            free = min(free_busy, free_load) - float(cfg.get('cpu_margin', 4)) - recent
-        burst_max = float(cfg.get('cpu_burst_max', 16))
-        ngpus = len(getattr(self, 'gpus', None) or {})
-        if gpu and same_card > 1 and ngpus > 0:
-            card_share = max(float(cfg.get('gpu_cpu_min', 4)), float(int(cores / ngpus / same_card)))
-            burst_max = min(burst_max, card_share)
-        cap = max(declared, burst_max)
-        want = max(free * 0.5, min(float(cfg.get('gpu_cpu_normal', 8)), free)) if gpu else free * 0.5
-        return float(int(min(cap, max(declared, want))))
-
-    def _card_safe_cap(self, g_id):
-        """Safe VRAM ceiling on one GPU for all agent jobs (after subtracting external peak, safety margin, and gpus_file cap)."""
-        g = (getattr(self, 'gpus', None) or {}).get(str(g_id)) or {}
-        total = float(g.get('total_gib', self.cfg.get('gpu_total_gib', 24.0)) or 24.0)
-        cap_ov = self._pol('gpu_cap_gib', None)
-        lim = min(float(g.get('limit_gib', total)), float(cap_ov)) if cap_ov is not None else float(g.get('limit_gib', total))
-        margin = float(self._pol('gpu_margin_gib', 2.0))
-        s = (getattr(self, 'gs', None) or {}).get(str(g_id))
-        mine = [j for j in (getattr(self, 'jobs', None) or {}).values() if str(g_id) in _job_gpu_list(j)]
-        if s:
-            own = sum(max(j.get('vram_gib') or 0, j.get('gpu_gib') or 0) for j in mine)
-            ext = s['ext'] if s.get('ext') is not None else max(s.get('ext_known') or 0.0, s['used'] - own)
-            if self.cfg.get('slot_mode') == 'shared':
-                ext = max(ext, self._share_ext_peak(str(g_id), None))
-            lim = max(0.0, min(lim, total - ext - margin))
-        if self.cfg.get('gpus_file'):
-            listed = _read_json(self.cfg['gpus_file'], {}) or {}
-            if str(g_id) in listed:
-                lim = min(lim, float(listed[str(g_id)]))
-        return lim, total, mine
-
-    def vram_grant(self, c):
-        """Dynamic transient VRAM burst cap: keeps XP_ALLOC_GIB at declared steady-state gib while allowing
-        PyTorch memory fraction to absorb short spikes up to min(75% unreserved headroom, max(0.5*gib, min(8G, 0.25*total)))."""
-        gib = float(c.get('gpu_gib') or 0.0)
-        gids = _job_gpu_list(c)
-        if gib <= 0 or not gids:
-            return 0.0
-        if c.get('vram_strict_cap') or self.cfg.get('vram_burst') is False:
-            return gib
-        caps = []
-        for gid in gids:
-            lim, total, mine = self._card_safe_cap(gid)
-            other = sum(max(j.get('vram_gib') or 0, j.get('gpu_gib') or 0) for j in mine if j.get('attempt') != c.get('attempt'))
-            avail_extra = max(0.0, (lim - other - gib) * 0.75)
-            want_extra = max(gib * 0.5, min(8.0, 0.25 * total))
-            caps.append(min(total, max(gib, min(lim, gib + min(want_extra, avail_extra)))))
-        return round(min(caps), 2)
-
-    def _write_vram_cap_file(self, name, cap_gib, total_gib):
-        if not name or cap_gib <= 0 or total_gib <= 0:
-            return
-        try:
-            mdir = self.path('memory', name)
-            os.makedirs(mdir, exist_ok=True)
-            p = os.path.join(mdir, '_cap.json')
-            frac = round(min(1.0, cap_gib / total_gib), 4)
-            with open(p + '.tmp', 'w') as f:
-                json.dump(dict(frac=frac, cap_gib=round(cap_gib, 2), total_gib=round(total_gib, 2)), f)
-            os.replace(p + '.tmp', p)
-        except OSError:
-            pass
-
-    def _refresh_vram_caps(self):
-        """Refresh per-job _cap.json files when co-located or external VRAM changes so runtime caps adjust smoothly."""
-        if self.cfg.get('vram_burst') is False:
-            return
-        for j in list(self.jobs.values()):
-            gib = float(j.get('gpu_gib') or 0.0)
-            gids = _job_gpu_list(j)
-            if gib <= 0 or not gids:
-                continue
-            gpus_map = getattr(self, 'gpus', None) or {}
-            total = min(float((gpus_map.get(gid) or {}).get('total_gib', self.cfg.get('gpu_total_gib', 24.0)) or 24.0) for gid in gids)
-            cap = self.vram_grant(j)
-            if abs(cap - float(j.get('vram_cap_gib') or 0.0)) >= 0.25:
-                j['vram_cap_gib'] = cap
-                self._write_vram_cap_file(j.get('name'), cap, total)
-
-    def job_environment(self, c):
-        cfg, gib = self.cfg, c.get('gpu_gib', 0)
-        cpu = c['cpu_granted'] = self.cpu_grant(c)
-        env = dict(os.environ, **cfg.get('env', {}))
-        env.update(cfg.get('env_by_line', {}).get(c.get('line', ''), {}))
-        env.update(c.get('env_vars') or {})              # from `x-sched run --env`
-        gpus_map = getattr(self, 'gpus', None) or {}
-        gids = _job_gpu_list(c)
-        gid0 = gids[0] if gids else ''
-        total = (min((gpus_map.get(gi) or {}).get('total_gib', cfg.get('gpu_total_gib', 24.0)) for gi in gids)
-                 if gids else cfg.get('gpu_total_gib', 24.0))
-        cap_gib = c['vram_cap_gib'] = self.vram_grant(c) if (gib and gids) else float(gib or 0.0)
-        frac_s = f'{min(1.0, cap_gib / total):.4f}' if (cap_gib and total) else '0.0000'
-        if cap_gib > 0 and not cfg.get('exec_wrapper'):
-            self._write_vram_cap_file(c.get('name'), cap_gib, total)
-        cpu_s = str(int(cpu) if float(cpu).is_integer() else cpu)
-        job_base = re.sub(r'-r\d+$', '', str(c['name'] or ''))
-        cuda_vis = ','.join(gids)
-        cwd = c.get('_dir') or self.work
-        env.update(XP_MACHINE=cfg.get('job_machine', self.host), XP_WORK=cwd, PWD=cwd, XP_JOB=c['name'], XP_JOB_BASE=job_base, XP_CPU=cpu_s, XP_CPU_DECLARED=str(c.get('cpu', 1)), XP_GPU_GIB=str(gib),
-                   XP_LOCAL_HOST=('127.0.0.2' if self._is_wsl_mirrored_loopback() else '127.0.0.1'),
-                   XP_GPU_BURST_GIB=str(cap_gib), XP_GPU_FRACTION=frac_s, SM_GPU_FRACTION=frac_s, WIN_GPU_GIB=str(gib),
-                   CUDA_VISIBLE_DEVICES=cuda_vis,
-                   JOB_PROGRESS=self.path('progress', c['name'] + '.json'), XP_PEAK_FILE=self.path('peaks', c['name'] + '.peak.json'),
-                   XP_MEMORY_DIR=self.path('memory', c['name']), XK_CHECKPOINT_FILE=self.path('checkpoints', c['name'] + '.json'),
-                   XK_TASK=c.get('task', c['name']), XK_ATTEMPT=c.get('attempt', ''),
-                   XK_GIT_COMMIT=str(c.get('git_commit') or ''), XK_GIT_DIFF_SHA=str(c.get('git_diff_sha') or ''))
-        if len(gids) >= 2:
-            env['XP_GPUS'] = str(len(gids))
-            env['XP_GPU_INDICES'] = cuda_vis
-            env['MASTER_ADDR'] = str(cfg.get('master_addr') or '127.0.0.1')
-            env['MASTER_PORT'] = str(c.get('master_port') or cfg.get('master_port') or _pick_master_port())
-        elif gids:
-            env['XP_GPUS'] = '1'
-            env['XP_GPU_INDICES'] = cuda_vis
-        # Cap BLAS/OpenMP/NumExpr/tokenizer thread pools and use passive OMP waiting to prevent thread oversubscription.
-        for k in ('OMP_NUM_THREADS', 'MKL_NUM_THREADS', 'TORCH_NUM_THREADS',
-                  'OPENBLAS_NUM_THREADS', 'BLIS_NUM_THREADS', 'NUMEXPR_NUM_THREADS', 'VECLIB_MAXIMUM_THREADS'):
-            env.setdefault(k, cpu_s)
-        env.setdefault('OMP_WAIT_POLICY', 'PASSIVE')
-        env.setdefault('TOKENIZERS_PARALLELISM', 'false')
-        # Avoid cold-start recompilation on slow shared filesystems by clearing PYTHONDONTWRITEBYTECODE
-        # and directing .pyc cache to a user-private local tmp dir (mode 0700). Opt out via keep_no_bytecode / XK_KEEP_NO_BYTECODE=1.
-        if not cfg.get('keep_no_bytecode') and env.get('XK_KEEP_NO_BYTECODE') != '1':
-            env.pop('PYTHONDONTWRITEBYTECODE', None)
-            if not env.get('PYTHONPYCACHEPREFIX'):
-                pc = os.path.join(cfg.get('local_tmp') or '/tmp', f'xk-pycache-{os.getuid()}')
-                try:
-                    os.makedirs(pc, mode=0o700, exist_ok=True)
-                    env['PYTHONPYCACHEPREFIX'] = pc
-                except OSError:
-                    pass
-        env.update(XP_ALLOC_GIB=str(gib), XP_ATTEMPT_ID=c.get('attempt', ''),
-                   XP_CARD_TIER=self.gpus.get(gid0, {}).get('tier', ''))      # legacy job env contract
-        if c.get('xp_py'):                    # resolved interpreter for requested env tag
-            env['XP_PY'] = c['xp_py']
-            # Prepend the env's bin/ to PATH (without dereferencing symlinks) so env CLI tools like ninja/nvcc resolve first.
-            b = os.path.dirname(c['xp_py'])
-            env['PATH'] = b + os.pathsep + env.get('PATH', '') if env.get('PATH') else b
-            env['VIRTUAL_ENV'] = os.path.dirname(b)
-        local_bin = os.path.expanduser('~/.local/bin')
-        if os.path.isdir(local_bin) and local_bin not in env.get('PATH', '').split(os.pathsep):
-            env['PATH'] = env['PATH'] + os.pathsep + local_bin if env.get('PATH') else local_bin
-        if self._forbid_bwrap_netns() and not cfg.get('exec_wrapper'):
-            try:
-                gb = self._ensure_bwrap_netns_guard()
-                if gb and gb not in env.get('PATH', '').split(os.pathsep):
-                    env['PATH'] = gb + os.pathsep + env.get('PATH', '') if env.get('PATH') else gb
-            except OSError:
-                pass
-        xp_data = os.path.expandvars(str(env.get('XP_DATA') or self.path('data')))
-        raw_sp = dict(c.get('stage_paths') or {})
-        for aid in c.get('wait_stage') or ():
-            if isinstance(aid, str) and aid and not aid.startswith('code:') and aid not in raw_sp:
-                raw_sp[aid] = os.path.join(xp_data, aid)
-        if raw_sp:
-            resolved_sp = {}
-            for aid, raw_dst in sorted(raw_sp.items()):
-                if not aid or not raw_dst:
-                    continue
-                dst = os.path.expanduser(str(raw_dst).replace('${XP_DATA}', xp_data).replace('$XP_DATA', xp_data))
-                resolved_sp[str(aid)] = dst
-                san = re.sub(r'[^A-Za-z0-9]+', '_', str(aid)).strip('_').upper()
-                if san:
-                    env[f'XK_STAGE_{san}'] = dst
-            if resolved_sp:
-                env['XK_STAGE_PATHS'] = json.dumps(resolved_sp, ensure_ascii=False, sort_keys=True)
-        rt = self.runtime_dir()
-        pp = [rt] + ([env['PYTHONPATH']] if env.get('PYTHONPATH') else [])
-        pp += [cwd] if cwd not in pp else []         # packages in the job's directory, not those of another project
-        env['PYTHONPATH'] = os.pathsep.join(pp)
-        return env
-    job_env = job_environment
-
-    def _use_submitted_env(self, env, c):
-        """Put the virtual or conda environment that was active at submission first on PATH."""
-        if not c.get('venv') or c.get('xp_py') or self.cfg.get('exec_wrapper'):
-            return
-        for p in c['venv']:                              # absolute, ~/..., or relative to the job's directory
-            p = os.path.normpath(os.path.join(c.get('_dir') or self.work, os.path.expanduser(p)))
-            if os.access(os.path.join(p, 'bin', 'python'), os.X_OK):
-                for k in ('VIRTUAL_ENV', 'CONDA_PREFIX', 'CONDA_DEFAULT_ENV', 'PYTHONHOME'):
-                    env.pop(k, None)
-                env['PATH'] = os.path.join(p, 'bin') + os.pathsep + env.get('PATH', '')
-                if os.path.isdir(os.path.join(p, 'conda-meta')):
-                    env.update(CONDA_PREFIX=p, CONDA_DEFAULT_ENV='base' if os.path.isdir(os.path.join(p, 'condabin')) else os.path.basename(p))
-                else:
-                    env['VIRTUAL_ENV'] = p
-                return
-        self._note(c, f"{self.host} does not have the environment that was active when this job was submitted ({c['venv'][0]}). "
-                      'The job uses the default PATH of this node.')
 
     def _checkpoint_identity(self, job):
         """Check a task-private regular file without reading GBs under the agent lock."""
@@ -626,219 +356,6 @@ class RunnerMixin:
         if j['cwd'] != self._project_dir(j['_cmd']):         # it runs in place, where nothing is ever unpacked
             return start(j['cwd'], None)
         return self._with_code(dict(j['_cmd'], in_workspace=True, rerun=True), start, lambda: not (j.get('term_at') or j.get('draining')))
-
-    RUN_LOG_RE = re.compile(r'Review (\S+)/run\.json and stdout-stderr\.log')
-
-    def run_log_tail(self, tail, nbytes=65536):
-        """Follow 'Review <run_dir>/run.json and stdout-stderr.log' pointers in wrapper logs to read the underlying traceback tail."""
-        for m in reversed(list(self.RUN_LOG_RE.finditer(tail))):
-            try:
-                with open(os.path.join(m.group(1), 'stdout-stderr.log'), 'rb') as f:
-                    f.seek(0, 2); f.seek(max(0, f.tell() - nbytes))
-                    return f.read().decode(errors='replace')
-            except OSError:
-                continue
-        return ''
-
-    def job_log_tail(self, j, nbytes=65536):
-        """The end of what this run has written to its log."""
-        try:
-            with open(self.path('logs', j['name'] + '.log'), 'rb') as f:
-                size, begin = f.seek(0, 2), j.get('log_at') or 0
-                f.seek(max(0, size - nbytes, begin if begin <= size else 0))
-                tail = f.read().decode(errors='replace')
-        except (OSError, KeyError):
-            return ''
-        return tail + '\n' + self.run_log_tail(tail, nbytes)
-
-    def gpu_oom_line(self, j, nbytes=65536):
-        """On non-zero exit, scan job and referenced run log tails for GPU OOM patterns (CUDA OOM / KV cache) and return the matching line."""
-        tail = self.job_log_tail(j, nbytes)
-        for ln in reversed(tail.splitlines()):
-            if GPU_OOM_RE.search(ln):
-                return ln.strip()[:160]
-        return ''
-
-    def import_err_line(self, j, nbytes=65536, last=40):
-        """On non-zero exit, return the last ModuleNotFoundError/ImportError line within the final `last` non-empty log lines, else ''."""
-        tail = self.job_log_tail(j, nbytes)
-        for ln in reversed([x for x in tail.splitlines() if x.strip()][-last:]):
-            if IMPORT_ERR_RE.search(ln):
-                return ln.strip()[:160]
-        return ''
-
-    def missing_file_err_line(self, j, nbytes=65536, last=40):
-        """On non-zero exit, detect workspace-relative FileNotFoundError lines in the log tail (excluding data blobs) and return '<relpath> | <line>'."""
-        tail = self.job_log_tail(j, nbytes)
-        work_abs = os.path.abspath(getattr(self, 'work', '') or '')
-        work_real = os.path.realpath(work_abs) if work_abs else ''
-        for ln in reversed([x for x in tail.splitlines() if x.strip()][-last:]):
-            if not FILE_NOT_FOUND_RE.search(ln):
-                continue
-            m = _FNF_PATH_RE.search(ln)
-            if not m:
-                continue
-            raw_p = m.group(1).strip()
-            if not raw_p:
-                continue
-            rel = ''
-            if not os.path.isabs(raw_p):
-                norm = os.path.normpath(raw_p).replace('\\', '/').lstrip('./')
-                if norm and not norm.startswith('../'):
-                    rel = norm
-            else:
-                for base in (work_abs, work_real):
-                    if base and raw_p.startswith(base.rstrip('/') + '/'):
-                        rel = raw_p[len(base.rstrip('/')) + 1:].lstrip('/')
-                        break
-                if not rel:
-                    m_ws = re.search(r'(?:^|/)((?:topics|projects|experiments|src|proposal|configs)/[^\s\'"]+)', raw_p)
-                    if m_ws:
-                        rel = m_ws.group(1)
-            if not rel or _CODE_MISSING_BLOB_RE.search(rel):
-                continue
-            return f'{rel} | {ln.strip()[:120]}'[:180]
-        return ''
-
-    OOM_ALLOWED_RE = re.compile(r'([0-9]+(?:\.[0-9]+)?)\s*(GiB|MiB)\s+(?:is\s+)?allowed', re.I)
-    OOM_FREE_RE = re.compile(r'of which\s+([0-9]+(?:\.[0-9]+)?)\s*(GiB|MiB)\s+is\s+free', re.I)
-    OOM_TOTAL_RE = re.compile(r'total capacity of\s+([0-9]+(?:\.[0-9]+)?)\s*(GiB|MiB)', re.I)
-    OOM_SELF_INUSE_RE = re.compile(r'(?:this process has\s+([0-9]+(?:\.[0-9]+)?)\s*(GiB|MiB)|([0-9]+(?:\.[0-9]+)?)\s*(GiB|MiB)\s+allocated\s+by\s+PyTorch)', re.I)
-    OOM_OTHER_PROC_RE = re.compile(r'Process\s+(\d+)\s+has\s+([0-9]+(?:\.[0-9]+)?)\s*(GiB|MiB)\s+memory\s+in\s+use', re.I)
-    OOM_INUSE_RE = re.compile(r'([0-9]+(?:\.[0-9]+)?)\s*(GiB|MiB)\s+(?:memory\s+in\s+use|allocated\s+by\s+PyTorch)', re.I)
-
-    @staticmethod
-    def _to_gib(val_s, unit):
-        v = float(val_s)
-        return v / 1024.0 if str(unit).lower() == 'mib' else v
-
-    def classify_gpu_oom(self, j, ln, peak_gib=0.0):
-        """Distinguish CO_LOCATION_OOM (shared card contention), OOM_QUOTA (memory fraction cap), and OOM_PHYSICAL."""
-        cap = float(j.get('gpu_gib') or 0.0)
-        gpus = getattr(self, 'gpus', None) or {}
-        total = float((gpus.get(str(j.get('gpu'))) or {}).get('total_gib') or 0.0)
-        m_allow = self.OOM_ALLOWED_RE.search(ln or '')
-        m_free = self.OOM_FREE_RE.search(ln or '')
-        m_total = self.OOM_TOTAL_RE.search(ln or '')
-        m_self = self.OOM_SELF_INUSE_RE.search(ln or '')
-        allowed_gib = self._to_gib(*m_allow.groups()) if m_allow else 0.0
-        free_gib = self._to_gib(*m_free.groups()) if m_free else 0.0
-        parsed_total = self._to_gib(*m_total.groups()) if m_total else 0.0
-        card_total = total or parsed_total
-        my_pid = int(j.get('pid') or -1)
-        other_proc_gib = 0.0
-        for m_op in self.OOM_OTHER_PROC_RE.finditer(ln or ''):
-            if int(m_op.group(1)) != my_pid:
-                other_proc_gib += self._to_gib(m_op.group(2), m_op.group(3))
-        used_gib = float(peak_gib or 0.0)
-        if used_gib <= 0 and m_self:
-            used_gib = self._to_gib(m_self.group(1) or m_self.group(3), m_self.group(2) or m_self.group(4))
-        elif used_gib <= 0 and other_proc_gib <= 0:
-            m_inuse = self.OOM_INUSE_RE.search(ln or '')
-            if m_inuse:
-                used_gib = self._to_gib(*m_inuse.groups())
-        if not m_allow and cap > 0 and used_gib < 0.85 * cap:
-            my_gids = set(_job_gpu_list(j))
-            aid = j.get('attempt')
-            peer_jobs = [
-                oid for oid, oj in (getattr(self, 'jobs', None) or {}).items()
-                if oid != aid and (my_gids & set(_job_gpu_list(oj))) and not oj.get('term_at')
-            ]
-            other_gib = max(other_proc_gib, max(0.0, card_total - used_gib - free_gib) if (card_total > 0 and m_free) else 0.0)
-            card_crammed = bool(m_free) and free_gib < 4.0 and (
-                (card_total > 0 and other_gib >= max(4.0, 0.20 * card_total)) or other_proc_gib >= 4.0
-            )
-            if peer_jobs or card_crammed:
-                if other_gib >= 1.0:
-                    return f'CO_LOCATION_OOM({used_gib:.1f}G/{cap:g}G,other={other_gib:.1f}G)'
-                return f'CO_LOCATION_OOM({used_gib:.1f}G/{cap:g}G)'
-        is_quota = False
-        if m_allow and (card_total <= 0 or allowed_gib < 0.95 * card_total):
-            is_quota = True
-        elif 0 < cap < 0.95 * card_total and (free_gib >= 1.0 or (0 < used_gib < 0.90 * card_total)):
-            is_quota = True
-        is_weights_cap = bool(re.search(r'No available memory for the cache blocks|larger than the available KV cache memory', ln or '', re.I))
-        w_sfx = ',weights_exceed_cap' if is_weights_cap else ''
-        if is_quota or (is_weights_cap and cap > 0 and (card_total <= 0 or cap < 0.95 * card_total)):
-            lim = allowed_gib or cap
-            if used_gib > 0 and lim > 0:
-                return f'OOM_QUOTA({used_gib:.1f}G/{lim:g}G{w_sfx})'
-            if lim > 0:
-                return f'OOM_QUOTA(cap={lim:g}G{w_sfx})'
-            return f'OOM_QUOTA({w_sfx.lstrip(",")})' if w_sfx else 'OOM_QUOTA'
-        phys = card_total or cap
-        if used_gib > 0 and phys > 0:
-            return f'OOM_PHYSICAL({used_gib:.1f}G/{phys:g}G{w_sfx})'
-        if phys > 0:
-            return f'OOM_PHYSICAL(phys={phys:g}G{w_sfx})'
-        return f'OOM_PHYSICAL({w_sfx.lstrip(",")})' if w_sfx else 'OOM_PHYSICAL'
-
-    @staticmethod
-    def _signal_label(rc):
-        if not isinstance(rc, int) or rc <= 128 or rc > 192:
-            return ''
-        sig_num = rc - 128
-        try:
-            return f' ({signal.Signals(sig_num).name})'
-        except ValueError:
-            return f' (SIG{sig_num})'
-
-    def retain_failure_log(self, j, rc, reason=''):
-        """Persist a compact failure summary (rc, signal, last 50 log lines) on every non-zero exit."""
-        aid = str(j.get('attempt') or 'unknown')
-        name = str(j.get('name') or aid)
-        sig_s = self._signal_label(rc)
-        tail = ''
-        try:
-            tail = self.job_log_tail(j, nbytes=16384)
-        except Exception:  # noqa: BLE001
-            tail = ''
-        non_empty = [ln.rstrip() for ln in tail.splitlines() if ln.strip()]
-        last_50 = non_empty[-50:]
-        own = [ln for ln in last_50 if not ln.startswith('[x-sched] ')]      # what x-sched says about the start is not why the job failed
-        meaningful = [
-            ln for ln in own
-            if not re.match(r'\[colab\] \S+ \{"', ln.lstrip())  # bridge timing record: "[colab] <label> {json}"
-        ] or own
-        last_line = re.sub(r'^\S+/scripts/\S+: line \d+: ', '', meaningful[-1].strip()) if meaningful else ''      # bash puts the path of our script first
-        tail_excerpt = '\n'.join(meaningful[-12:])[-1200:]
-        elapsed = round(max(0.0, time.time() - float(j.get('t0') or time.time())), 1)
-        src_log = ''
-        try:
-            src_log = self.path('logs', name + '.log')
-        except Exception:  # noqa: BLE001
-            src_log = ''
-        body = (
-            f"attempt: {aid}\n"
-            f"task: {name}\n"
-            f"host: {getattr(self, 'host', '')}\n"
-            f"rc: {rc}{sig_s}\n"
-            f"elapsed_s: {elapsed}\n"
-            f"reason: {reason}\n"
-            f"source_log: {src_log}\n"
-            f"--- last {len(last_50)} lines ---\n"
-            + '\n'.join(last_50) + '\n'
-        )
-        safe_aid = re.sub(r'[^A-Za-z0-9._~-]+', '_', aid)
-        saved_path = ''
-        targets = []
-        try:
-            targets.append(self.path('failed_logs', safe_aid + '.txt'))
-        except Exception:  # noqa: BLE001
-            pass
-        work = getattr(self, 'work', '') or ''
-        if work and os.path.isdir(work) and j.get('cwd', work) == work:      # keep other project directories clean
-            targets.append(os.path.join(work, '.xk_failed_logs', safe_aid + '.txt'))
-        for tp in targets:
-            try:
-                os.makedirs(os.path.dirname(tp), exist_ok=True)
-                with open(tp, 'w', encoding='utf-8') as fh:
-                    fh.write(body[:4096])
-                if not saved_path:
-                    saved_path = tp
-            except OSError:
-                continue
-        return saved_path, tail_excerpt, last_line, sig_s
 
     @staticmethod
     def _record_job_start_ticks(j, pid, proc='/proc'):

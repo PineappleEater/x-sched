@@ -1,22 +1,33 @@
-"""Core Agent orchestration: state persistence, hub sync/heartbeat, command dispatch, monitor loop, self-update, and CLI entry."""
+"""The x-sched agent: python3 agent.py agent.json
+
+One agent runs on each node, as the user whose jobs it starts. It asks the Hub for work over HTTP and needs no open port. It starts
+jobs in process groups of their own, reports what they use, and stops one before the node runs out of memory. Jobs continue
+while the Hub cannot be reached and, except for arrays, when the agent restarts."""
 from __future__ import annotations
 
-import hashlib, json, os, signal, subprocess, sys, threading, time, uuid
+import hashlib
+import json
+import os
+import signal
+import subprocess
+import sys
+import threading
+import time
+import uuid
 
-from ._header import (
-    CPU_RCPT_V,
-    Client,
-    UnverifiedHub,
-    _job_gpu_list,
-    _read_json,
-    _safe_log,
-    _write_json,
-    group_alive,
-)
+from .capabilities import CapabilityMixin
 from .code_sync import CodeSyncMixin
+from .failures import FailureMixin
+from .files import _read_json, _safe_log, _write_json
+from .gpus import _job_gpu_list, GpuMixin
+from .hub_client import Client, UnverifiedHub
+from .job_env import JobEnvMixin
+from .processes import group_alive, group_mem_gib
 from .protect import ProtectMixin
 from .runner import RunnerMixin
-from .telemetry import TelemetryMixin, group_mem_gib
+from .stale_processes import StaleProcessMixin
+from .storage import StorageMixin
+from .telemetry import CPU_RCPT_V, TelemetryMixin
 
 
 def _settle_root(root):
@@ -30,7 +41,7 @@ def _settle_root(root):
     return path
 
 
-class Agent(TelemetryMixin, ProtectMixin, CodeSyncMixin, RunnerMixin):
+class Agent(GpuMixin, TelemetryMixin, StorageMixin, StaleProcessMixin, CapabilityMixin, ProtectMixin, CodeSyncMixin, JobEnvMixin, FailureMixin, RunnerMixin):
     def __init__(self, cfg_path: str):
         self.cfg_path = os.path.abspath(cfg_path)
         cfg = self.cfg = json.load(open(cfg_path))

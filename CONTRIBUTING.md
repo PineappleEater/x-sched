@@ -78,7 +78,7 @@ themes, and English/Chinese toggling in the live demo (`x-sched demo`).
 2. **Do not edit `x_sched/kernel/agent.py`**: it is generated. Edit the parts in
    `x_sched/agent_src/` and run `python scripts/build_agent.py`. CI checks that both match.
    The agent is copied to the nodes as a single file, so it uses only the Python standard
-   library and no other `x_sched` module. A new import belongs in `_header.py`.
+   library and no other `x_sched` module.
 3. **Package imports only**: Use package-relative imports inside `x_sched/` (for example,
    `from .schema import ...`, `from ..kernel import solver`) and package imports in
    `tests/` (`from x_sched.kernel import solver`). Never use `sys.path.insert`.

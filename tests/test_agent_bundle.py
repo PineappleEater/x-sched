@@ -14,7 +14,7 @@ import types
 import unittest
 from pathlib import Path
 
-from x_sched.agent_src import Agent as SrcAgent
+from x_sched.agent_src.core import Agent as SrcAgent
 from x_sched.kernel import agent as BundledAgentModule
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -60,6 +60,25 @@ class AgentBundleTests(unittest.TestCase):
             )
             self.assertNotEqual(bad_proc.returncode, 0, msg="Expected --check to fail on drifted agent.py")
             self.assertIn("OUT OF DATE", bad_proc.stdout)
+
+    def test_build_refuses_parts_that_do_not_fit_into_one_file(self):
+        def build(name, old, new):
+            with tempfile.TemporaryDirectory(prefix="xsched-agent-parts-") as td:
+                parts = Path(td) / "x_sched" / "agent_src"
+                shutil.copytree(AGENT_SRC_DIR, parts)
+                text = (parts / name).read_text(encoding="utf-8") if (parts / name).exists() else ""
+                self.assertIn(old, text)
+                (parts / name).write_text(text.replace(old, new, 1) if old else text + new, encoding="utf-8")
+                proc = subprocess.run([sys.executable, str(BUILD_SCRIPT), "--check", "--root", td], capture_output=True, text=True, timeout=30)
+                self.assertNotEqual(proc.returncode, 0)
+                return proc.stderr.strip().splitlines()[-1]
+
+        self.assertIn("fsha is defined in files.py and in hub_client.py", build("hub_client.py", "", "\ndef fsha(path):\n    return path\n"))
+        self.assertIn("parts that import each other: core -> hub_client -> core", build("hub_client.py", "import json\n", "import json\nfrom .core import Agent\n"))
+        self.assertIn("no part of the agent imports extra", build("extra.py", "", "X = 1\n"))
+        self.assertIn("without `as`", build("files.py", "import json\n", "import json as j\n"))
+        self.assertIn("requests is not in the standard library", build("files.py", "import json\n", "import json\nimport requests\n"))
+        self.assertIn("the standard library and other parts", build("files.py", "import json\n", "import json\nfrom ..kernel import schema\n"))
 
     def test_bundle_header_and_zero_xsched_or_relative_imports(self):
         text = AGENT_BUNDLE.read_text(encoding="utf-8")
@@ -138,8 +157,7 @@ class AgentBundleTests(unittest.TestCase):
                     yield from used_globals(const)
 
         for path in sorted(AGENT_SRC_DIR.glob("*.py")):
-            name = "x_sched.agent_src" if path.stem == "__init__" else f"x_sched.agent_src.{path.stem}"
-            module = importlib.import_module(name)
+            module = importlib.import_module("x_sched.agent_src" if path.stem == "__init__" else f"x_sched.agent_src.{path.stem}")
             code = compile(path.read_text(encoding="utf-8"), str(path), "exec")
             missing = {n for n in used_globals(code) if n not in vars(module) and not hasattr(builtins, n)}
             self.assertEqual(missing, set(), f"{path.name} relies on names only the bundled agent.py provides")

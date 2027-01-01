@@ -36,7 +36,8 @@ x-sched consists of a Hub, which decides where jobs run, an agent on every node,
 
 **The agent on the nodes**
 
-- `x_sched/agent_src/` is its source. `scripts/build_agent.py` joins the parts to `x_sched/kernel/agent.py`, the one file that is copied to the nodes. Do not edit that file.
+- `x_sched/agent_src/` is its source. `core.py` is the main loop, and the other files are its parts. [This table](#5-the-agent-x_schedagent_src) has all of them.
+- `scripts/build_agent.py` joins them to `x_sched/kernel/agent.py`, the one file that is copied to the nodes. Do not edit that file.
 
 **Around them**
 
@@ -134,22 +135,28 @@ Backend-specific cloud/elastic behavior lives behind the `Provider` interface (`
 - **`ShellProvider` (`shell.py`)**: Generic config-driven provider wrapping `acquire_cmd` / `release_cmd` from `hub.json` (`providers.<name>`, `booking`, or `virtual_slots`) with per-`quota_group` locking so concurrent acquisitions cannot race account caps. Suitable for RunPod, Lambda, Slurm partitions, or custom VM scripts.
 - **`ColabProvider` (`colab.py`)**: Encapsulates Colab eligibility checks, FIFO credit-expiry urgency planning, exponential failure backoff, Drive input manifests, and script/bundle preparation.
 
-## 5. Modular Node Agent (`x_sched/agent_src/` -> `x_sched/kernel/agent.py`)
+## 5. The Agent (`x_sched/agent_src/`)
 
-Remote compute nodes execute a single standalone Python file (`x_sched/kernel/agent.py`) fetched from the Hub over HTTP (`/v1/agent`), requiring no remote repository checkout or third-party packages.
+Nodes need neither the repository nor any package. They get one file, `x_sched/kernel/agent.py`, which uses only the standard library. It is built from these files:
 
-Its source are six files under `x_sched/agent_src/`:
-
-| Module | Responsibility |
+| File | What it does |
 |---|---|
-| `_header.py` | Constants, HMAC `sign()` / `sign_reply()`, HTTP `Client` that rejects unsigned replies, file/tree SHA-256 helpers, process-group utilities |
-| `telemetry.py` | `nvidia-smi` / `statusfile` GPU telemetry, exact PID attribution, `/proc` PSS/CPU/load sampling, effective available RAM |
-| `protect.py` | `memory_protect()` (sacrifices CPU jobs before GPU jobs), multi-mount disk floors, shared-FS NAS I/O stall probes, D-state zombie scan with `protected_processes`, WSL2 `bwrap` netns guard |
-| `code_sync.py` | Code tarball and Git mirror + diff checkout, atomic unpacking, SHA-256 verification |
-| `runner.py` | Process-group launch, multi-GPU env injection (`CUDA_VISIBLE_DEVICES`, `XP_GPUS`, `MASTER_ADDR`/`MASTER_PORT`), BLAS/OpenMP thread caps, `TF32` setup, 30 s/120 s receipts |
-| `core.py` | Main long-poll loop, command handling (`run`, `kill`, `drain`), SHA-verified rolling `os.execv` self-update |
+| `core.py` | The main loop: asks the Hub for work, starts what it says, reports back, and replaces itself when the Hub has another version |
+| `hub_client.py` | Signed requests to the Hub. Replies without the signature of the cluster are refused |
+| `code_sync.py` | Brings the code of a job to its directory, without touching files that x-sched did not write |
+| `job_env.py` | The Python, the environment variables, the CPU cores and the GPU memory that a job gets |
+| `runner.py` | Starts jobs in process groups of their own and the workers of arrays, and cleans up after them |
+| `failures.py` | Why a job failed: out of GPU memory, a missing module or file, or the last line of its log |
+| `gpus.py` | What `nvidia-smi` says, which of it belongs to jobs, and what is left to offer |
+| `telemetry.py` | Samples of memory, CPU, GPU and progress, and what a job has used in the end |
+| `processes.py` | Reads `/proc`: which process belongs to which job |
+| `protect.py` | When to start no more jobs, and which job to stop before the node runs out of memory (CPU jobs first) |
+| `storage.py` | Measures shared storage, and pauses the node while it is very slow |
+| `stale_processes.py` | Finds old processes that hang in the kernel or still compute after their session has ended |
+| `capabilities.py` | What a job can ask for with `# requires_cap=`, such as a sandbox |
+| `files.py` | JSON files, fingerprints and links |
 
-Run `python3 scripts/build_agent.py` to regenerate `x_sched/kernel/agent.py` deterministically, or `python3 scripts/build_agent.py --check` in CI to verify parity.
+`python3 scripts/build_agent.py` builds the file, and with `--check`, as in CI, it tells whether it is up to date. All parts end up in one namespace, so a name can only be defined once, and imports have no `as`. The script says so if that is not the case.
 
 ## 6. Policy Profiles and Pluggable Gates (`x_sched/gates/`)
 
