@@ -11,9 +11,11 @@ import json
 import os
 import select
 import shutil
+import signal
 import subprocess
 import tempfile
 import time
+from contextlib import suppress
 from pathlib import Path
 
 NAMES = ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser")
@@ -54,7 +56,7 @@ class Chrome:
         self.answers, answers = os.pipe()
         self.commands = open(mine, "wb")
         self.process = subprocess.Popen(["bash", "-c", f'exec "$0" "$@" 3<&{commands} 4>&{answers}', path, *flags], pass_fds=(commands, answers),
-                                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
         os.close(commands)
         os.close(answers)
         try:
@@ -75,11 +77,11 @@ class Chrome:
 
     def close(self):
         self.process.terminate()
-        try:
+        with suppress(subprocess.TimeoutExpired):
             self.process.wait(5)
-        except subprocess.TimeoutExpired:
-            self.process.kill()
-            self.process.wait()
+        with suppress(ProcessLookupError, PermissionError):          # a helper that it has just started may not notice that it is gone
+            os.killpg(self.process.pid, signal.SIGKILL)
+        self.process.wait()
         self.commands.close()
         os.close(self.answers)
         shutil.rmtree(self.folder, ignore_errors=True)
