@@ -10,6 +10,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import hmac
+import itertools
 import json
 import os
 import re
@@ -3215,15 +3216,14 @@ class ProtectMixin:
                 return f'disk_err:the limit for {path} is not a number: {least!r}'
             if free < least:
                 return f'disk_low:{path} has {free:.1f} GiB free, and {least:g} GiB have to stay free'
-        if self.cfg.get('mem_min_avail_gb') and (getattr(self, 'memrow', None) or {}).get('avail_gib', 1e9) < self.cfg['mem_min_avail_gb']:
-            return 'mem_low'
-        if self.cfg.get('hot_c') and self.gs:
-            if max(v['temp'] for v in self.gs.values()) >= self.cfg['hot_c']:
-                return 'hot'
-        ih = getattr(self, 'io_health', None) or {}
-        if ih.get('paused'):
-            meta_s = f", meta={ih['meta_ms']}ms" if ih.get('meta_ms') is not None else ''
-            return f"IO_DEGRADED:nas_io_stall({ih.get('mb_s')} MB/s{meta_s} @{ih.get('path') or 'nas'})"
+        free, least = (self.memrow or {}).get('avail_gib', 1e9), self.cfg.get('mem_min_avail_gb') or 0
+        if free < least:
+            return f'mem_low:{free:.1f} GiB of memory are free, and {least:g} GiB have to stay free'
+        if self.cfg.get('hot_c') and self.gs and (hottest := max(v['temp'] for v in self.gs.values())) >= self.cfg['hot_c']:
+            return f"hot:a GPU has {hottest:g} °C, and the limit is {self.cfg['hot_c']:g} °C"
+        storage = self.io_health or {}
+        if storage.get('paused'):
+            return f"slow_storage:{storage['path']} is on shared storage that is too slow at the moment ({storage['err'] or 'it was until now'})"
         return ''
 
     def paused(self):
@@ -3952,298 +3952,182 @@ class StaleProcessMixin:
 NET_FS_TYPES = frozenset({'nfs', 'nfs4', 'lustre', 'gpfs', 'ceph', 'beegfs', 'glusterfs', 'panfs', 'wekafs', 'cifs', 'smb3'})
 
 
-def detect_net_fs_paths(candidates, mounts_path='/proc/mounts', dedup_mount=False):
-    """Return directories residing on network/shared filesystems (NFS/Lustre/GPFS/Ceph, etc.); real mounts override autofs."""
-    by_mp = {}
-    try:
-        with open(mounts_path, encoding='utf-8', errors='replace') as fh:
-            for line in fh:
-                parts = line.split()
-                if len(parts) >= 3:
-                    mp = parts[1].replace('\\040', ' ').rstrip('/') or '/'
-                    fstype = parts[2].lower()
-                    if fstype == 'autofs' and mp in by_mp:
-                        continue
-                    by_mp[mp] = fstype
-    except OSError:
-        return []
-    if not by_mp:
-        return []
-    mounts = sorted(((0 if mp == '/' else len(mp), mp, ft) for mp, ft in by_mp.items()), key=lambda x: -x[0])
-    out, seen_mp = [], set()
-    for p in candidates:
-        if not p:
-            continue
-        rp = os.path.realpath(os.path.expanduser(str(p)))
-        for _, mp, fstype in mounts:
-            if mp == '/' or rp == mp or rp.startswith(mp + '/'):
-                if fstype in NET_FS_TYPES and rp not in out and (not dedup_mount or mp not in seen_mp):
-                    out.append(rp)
-                    seen_mp.add(mp)
-                break
-    return out
+def network_paths(paths, mounts='/proc/mounts'):
+    """Those of `paths` that are on network storage, one for each mount."""
+    types = {}              # {mount point: file system}
+    for line in _read_proc(mounts).splitlines():
+        where, kind = ([*line.split(), '', '', ''])[1:3]
+        where = where.replace('\\040', ' ').rstrip('/') or '/'
+        if kind and (kind != 'autofs' or where not in types):           # autofs is listed again next to what it has mounted
+            types[where] = kind
+    found = {}
+    for path in (os.path.realpath(os.path.expanduser(str(path))) for path in paths if path):
+        mount = max((where for where in types if where in ('/', path) or path.startswith(where + '/')), key=len, default=None)
+        if types.get(mount) in NET_FS_TYPES:
+            found.setdefault(mount, path)
+    return list(found.values())
 
 
-def measure_dir_read_mb_s(directory, host='node', probe_bytes=4 * 1024 * 1024):
-    """Measure sequential read throughput (MB/s) bypassing page cache (posix_fadvise DONTNEED), default 4 MB, to detect stalled NAS mounts."""
-    d = os.path.expanduser(str(directory))
-    if not os.path.isdir(d):
-        raise FileNotFoundError(f'probe dir missing: {d}')
-    safe_h = re.sub(r'[^A-Za-z0-9_.-]+', '_', str(host or 'node'))
-    probe_path = os.path.join(d, f'.xk_io_probe.{safe_h}.bin')
-    target = max(1024 * 1024, int(probe_bytes))
-    read_target = probe_path
+def _is_missing(path):
+    """Whether there is nothing at this path. Storage that is broken says something else, such as `Stale file handle`."""
     try:
-        need_write = (not os.path.isfile(probe_path)) or os.path.getsize(probe_path) < target
-        if need_write:
-            tmp = f'{probe_path}.tmp.{os.getpid()}'
-            chunk = b'XKIO' * 262144
-            rem = target
-            with open(tmp, 'wb') as f:
-                while rem > 0:
-                    n = min(rem, len(chunk))
-                    f.write(chunk[:n])
-                    rem -= n
-                f.flush()
-                os.fsync(f.fileno())
-            os.replace(tmp, probe_path)
+        os.stat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return True
     except OSError:
-        read_target = ''
-        try:
-            for e in os.scandir(d):
-                if e.is_file(follow_symlinks=True):
-                    st = e.stat()
-                    if st.st_size >= 1024 * 1024:
-                        read_target = e.path
-                        target = min(target, st.st_size)
-                        break
-        except OSError:
-            pass
-        if not read_target:
+        pass
+    return False
+
+
+def _uncache(fd):
+    """Let the next read of this file ask the storage, and not the memory of this node."""
+    try:
+        os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+    except (AttributeError, OSError):       # a Mac cannot do that
+        pass
+
+
+def _probe_file(folder, kind, host):
+    return os.path.join(folder, f'.xk_io_{kind}.' + re.sub(r'[^A-Za-z0-9_.-]+', '_', host))
+
+
+def read_mb_s(folder, host, size):
+    """How fast this node reads `size` bytes from a directory. It keeps a file there for this, or takes another one if it may not write."""
+    path = _probe_file(folder, 'probe', host) + '.bin'
+    try:
+        if not os.path.isfile(path) or os.path.getsize(path) < size:
+            new = f'{path}.tmp.{os.getpid()}'
+            with open(new, 'wb') as file:
+                file.write((b'XKIO' * (size // 4 + 1))[:size])
+                file.flush()
+                os.fsync(file.fileno())
+            os.replace(new, path)
+    except OSError:
+        path = next((entry.path for entry in os.scandir(folder) if entry.is_file() and entry.stat().st_size >= 2**20), None)
+        if path is None:
             raise
-    fd = os.open(read_target, os.O_RDONLY)
+    fd = os.open(path, os.O_RDONLY)
     try:
-        if hasattr(os, 'posix_fadvise') and hasattr(os, 'POSIX_FADV_DONTNEED'):
-            try:
-                os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
-            except OSError:
-                pass
-        t0 = time.monotonic()
-        total = 0
-        while total < target:
-            buf = os.read(fd, min(1024 * 1024, target - total))
-            if not buf:
-                break
-            total += len(buf)
-        dt = max(time.monotonic() - t0, 1e-4)
-        if hasattr(os, 'posix_fadvise') and hasattr(os, 'POSIX_FADV_DONTNEED'):
-            try:
-                os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
-            except OSError:
-                pass
+        _uncache(fd)
+        begin, done = time.monotonic(), 0
+        while done < size and (block := os.read(fd, min(2**20, size - done))):
+            done += len(block)
+        return round(done / 2**20 / max(time.monotonic() - begin, 1e-4), 2)
     finally:
         os.close(fd)
-    return round((total / float(1024 * 1024)) / dt, 2), read_target
 
 
-def measure_dir_meta_ms(directory, host='node', n_files=16):
-    """Measure small-file metadata + cold-read latency (ms) via stat+open+DONTNEED+read(4KB)*n_files to detect degraded shared storage."""
-    d = os.path.expanduser(str(directory))
-    if not os.path.isdir(d):
-        raise FileNotFoundError(f'meta probe dir missing: {d}')
-    cnt = max(4, int(n_files))
-    safe_h = re.sub(r'[^A-Za-z0-9_.-]+', '_', str(host or 'node'))
-    mdir = os.path.join(d, f'.xk_io_meta.{safe_h}')
-    targets = []
+def small_files_ms(folder, host, count):
+    """How long this node takes to find, open and read `count` small files in a directory. Imports and datasets of images do that all the time."""
+    own = _probe_file(folder, 'meta', host)
+    paths = [os.path.join(own, f'f{i:02d}.bin') for i in range(count)]
     try:
-        os.makedirs(mdir, exist_ok=True)
-        payload = b'XKM0' * 1024
-        for i in range(cnt):
-            fp = os.path.join(mdir, f'f{i:02d}.bin')
-            if not os.path.isfile(fp) or os.path.getsize(fp) < 4096:
-                with open(fp, 'wb') as f:
-                    f.write(payload)
-            targets.append(fp)
+        os.makedirs(own, exist_ok=True)
+        for path in paths:
+            if not os.path.isfile(path) or os.path.getsize(path) < 4096:
+                with open(path, 'wb') as file:
+                    file.write(b'XKM0' * 1024)
     except OSError:
-        targets = []
+        paths = list(itertools.islice((entry.path for entry in os.scandir(folder) if entry.is_file()), count))
+    begin = time.monotonic()
+    for path in paths:
+        os.stat(path)
+        fd = os.open(path, os.O_RDONLY)
         try:
-            for e in os.scandir(d):
-                if e.is_file(follow_symlinks=True):
-                    targets.append(e.path)
-                    if len(targets) >= cnt:
-                        break
-        except OSError:
-            pass
-    if not targets:
-        return 0.0
-    t0 = time.monotonic()
-    for fp in targets:
-        os.stat(fp)
-        fd = os.open(fp, os.O_RDONLY)
-        try:
-            if hasattr(os, 'posix_fadvise') and hasattr(os, 'POSIX_FADV_DONTNEED'):
-                try:
-                    os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
-                except OSError:
-                    pass
+            _uncache(fd)
             os.read(fd, 4096)
-            if hasattr(os, 'posix_fadvise') and hasattr(os, 'POSIX_FADV_DONTNEED'):
-                try:
-                    os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
-                except OSError:
-                    pass
         finally:
             os.close(fd)
-    return round((time.monotonic() - t0) * 1000.0, 1)
+    return round((time.monotonic() - begin) * 1000, 1)
+
+
+def storage_limits(cfg):
+    """From which speed on storage is slow (min, max), does hardly work (stall) or is good again (resume), and how many measurements in a row count."""
+    least, most = float(cfg.get('min_mb_s', 12.0)), float(cfg.get('meta_max_ms', 800.0))
+    speeds = dict(min_mb_s=least, stall_mb_s=min(2.0, least), resume_mb_s=max(least * 1.5, 20.0),
+                  meta_max_ms=most, meta_stall_ms=max(2000.0, most * 2), meta_resume_ms=min(400.0, most * 0.6))
+    return {**{key: float(cfg.get(key, value)) for key, value in speeds.items()},
+            **{key: max(1, int(cfg.get(key, 2))) for key in ('pause_rounds', 'resume_rounds')}}
+
+
+def judge_storage(seen, before, limits):
+    """Whether the node should start no more jobs (`paused`), and why. `seen`: the last measurement. `before`: the last judgment.
+    It pauses at once if the storage hardly works, and after `pause_rounds` slow measurements. It goes on after `resume_rounds` good ones in a row."""
+    mb_s, meta_ms = seen['mb_s'], seen['meta_ms'] or 0.0
+    why = [seen['err']] if seen['err'] else []
+    if not why and mb_s < limits['min_mb_s']:
+        why.append(f"read {mb_s} MB/s < {limits['min_mb_s']:g} MB/s")
+    if not seen['err'] and meta_ms > limits['meta_max_ms']:
+        why.append(f"meta {meta_ms} ms > {limits['meta_max_ms']:g} ms")
+    stalled = bool(seen['err']) or mb_s < limits['stall_mb_s'] or meta_ms >= limits['meta_stall_ms']
+    good = not why and meta_ms <= limits['meta_resume_ms']
+    good_streak = before.get('good_streak', 0) + 1 if good else 0
+    bad_streak = before.get('bad_streak', 0)
+    if why:
+        bad_streak += 1
+    elif good and mb_s >= limits['resume_mb_s']:        # a storage that goes up and down does not get here, and is paused in the end
+        bad_streak = 0
+    if stalled or why and bad_streak >= limits['pause_rounds']:
+        paused = True
+    else:
+        paused = bool(before.get('paused')) and good_streak < limits['resume_rounds']
+    return dict(seen, **limits, ok=not why, stalled=stalled, paused=paused, status='IO_DEGRADED' if paused else 'degraded' if why else 'ok',
+                err='; '.join(why)[:160], bad_streak=bad_streak, good_streak=good_streak)
 
 
 class StorageMixin:
-    def io_probe_paths(self):
-        """Shared/network storage paths to probe: use explicit io_probe config if set, else auto-detect network mounts under work/data/XP_DATA."""
-        cfg_io = self.cfg.get('io_probe')
-        if cfg_io is False or (isinstance(cfg_io, dict) and cfg_io.get('enabled') is False):
-            return []
-        paths = []
-        if isinstance(cfg_io, list):
-            paths.extend(str(x) for x in cfg_io if x)
-        elif isinstance(cfg_io, dict):
-            for x in (cfg_io.get('paths') or ()):
-                if x:
-                    paths.append(str(x))
-            if cfg_io.get('path'):
-                paths.append(str(cfg_io['path']))
-        if not paths:
-            xp_data = (self.cfg.get('env') or {}).get('XP_DATA') or ''
-            cands = [getattr(self, 'work', ''), getattr(self, 'data', ''), xp_data]
-            paths = detect_net_fs_paths([c for c in cands if c], dedup_mount=True)
-        out = []
-        for p in paths:
-            ep = os.path.expanduser(str(p))
-            if ep not in out:
-                out.append(ep)
-        return out
+    def _io_probe(self):
+        """`io_probe` of the node: a table of settings, only the directories, or false to measure nothing."""
+        given = self.cfg.get('io_probe')
+        if isinstance(given, dict):
+            return given
+        return dict(enabled=given is not False, paths=given if isinstance(given, list) else [], interval_s=self.cfg.get('io_probe_interval_s', 30))
 
-    def run_io_probe(self, now=None, probe_fn=None, meta_fn=None):
-        """Single-flight background probe for shared-storage read throughput and small-file metadata latency.
-        Marks IO_DEGRADED immediately on timeout, read < stall_mb_s, or metadata >= meta_stall_ms, or after pause_rounds degraded probes;
-        auto-resumes after resume_rounds healthy probes without blocking heartbeats."""
-        paths = self.io_probe_paths()
-        if not paths:
-            return getattr(self, 'io_health', None)
-        tnow = time.time() if now is None else float(now)
-        cfg_io = self.cfg.get('io_probe') if isinstance(self.cfg.get('io_probe'), dict) else {}
-        min_mb_s = float(cfg_io.get('min_mb_s', 12.0))
-        stall_mb_s = float(cfg_io.get('stall_mb_s', min(2.0, min_mb_s)))
-        resume_mb_s = float(cfg_io.get('resume_mb_s', max(min_mb_s * 1.5, 20.0)))
-        pause_rounds = max(1, int(cfg_io.get('pause_rounds', 2)))
-        resume_rounds = max(1, int(cfg_io.get('resume_rounds', 2)))
-        probe_mb = float(cfg_io.get('probe_mb', 4.0))
-        probe_bytes = int(probe_mb * 1024 * 1024)
-        timeout_s = float(cfg_io.get('timeout_s', 6.0))
-        meta_files = int(cfg_io.get('meta_files', 16))
-        meta_max_ms = float(cfg_io.get('meta_max_ms', 800.0))
-        meta_stall_ms = float(cfg_io.get('meta_stall_ms', max(2000.0, meta_max_ms * 2.0)))
-        meta_resume_ms = float(cfg_io.get('meta_resume_ms', min(400.0, meta_max_ms * 0.6)))
+    def _storage_paths(self):
+        """The directories to measure: those in `io_probe`, or the workspace and the data directory if they are on network storage."""
+        cfg = self._io_probe()
+        named = [os.path.expanduser(str(path)) for path in (*(cfg.get('paths') or ()), cfg.get('path')) if path]
+        if named:
+            return list(dict.fromkeys(named))
+        own = (os.path.expanduser(os.path.expandvars(str(path))) for path in (self.work, (self.cfg.get('env') or {}).get('XP_DATA')) if path)
+        return network_paths(path for path in own if not _is_missing(path))     # a missing workspace is made again when a job needs it
 
-        prev = dict(getattr(self, 'io_health', None) or {})
-        was_paused = bool(prev.get('paused'))
+    def _measure_storage(self, seen):
+        """Put the slowest answers of all directories into `seen`, and while one of them hangs, its path. Leaves it empty if there are none."""
+        cfg, mb_s, meta_ms, slowest, err = self._io_probe(), None, None, '', ''
+        size, files = max(2**20, int(float(cfg.get('probe_mb', 4.0)) * 2**20)), int(cfg.get('meta_files', 16))
+        for path in self._storage_paths():
+            seen['path'] = path
+            try:
+                speed = read_mb_s(path, self.host, size)
+                ms = small_files_ms(path, self.host, max(4, files)) if files > 0 else None
+            except Exception as exc:  # noqa: BLE001
+                mb_s, slowest, err = 0.0, path, f'{type(exc).__name__}: {exc}'
+                break
+            if mb_s is None or speed < mb_s:
+                mb_s, slowest = speed, path
+            if ms is not None and (meta_ms is None or ms > meta_ms):
+                meta_ms = ms
+                if mb_s >= float(cfg.get('min_mb_s', 12.0)):
+                    slowest = path
+        if slowest:
+            seen.update(mb_s=mb_s, meta_ms=meta_ms, path=slowest, err=err)
+        else:
+            seen.clear()
 
-        def _apply(ok, stalled, worst_mb, worst_path, err, worst_meta=None):
-            meta_healthy = (worst_meta is None) or (worst_meta <= meta_resume_ms)
-            mb_healthy = (worst_mb is None) or (worst_mb >= resume_mb_s)
-            fully_healthy = bool(ok and mb_healthy and meta_healthy)
-            prev_bad = int(prev.get('bad_streak') or 0)
-            if not ok:
-                bad_s = prev_bad + 1
-            elif fully_healthy:
-                bad_s = 0
-            else:
-                # Keep bad_streak in the hysteresis band (min_mb_s <= mb_s < resume_mb_s) so jitter does not bypass pausing.
-                bad_s = prev_bad
-            # Resume once throughput is back >= min_mb_s and metadata <= meta_resume_ms for resume_rounds; bad_streak resets only at >= resume_mb_s.
-            recovered = bool(ok and ((worst_mb is None) or (worst_mb >= min_mb_s)) and meta_healthy)
-            good_s = (int(prev.get('good_streak') or 0) + 1) if recovered else 0
-            if stalled or (not ok and bad_s >= pause_rounds):
-                paused = True
-            elif was_paused:
-                paused = not (good_s >= resume_rounds)
-            else:
-                paused = False
-            read_s = round(probe_mb / worst_mb, 2) if (worst_mb is not None and worst_mb > 0) else None
-            rec = dict(
-                ok=ok, paused=paused, stalled=bool(stalled),
-                status='IO_DEGRADED' if paused else ('degraded' if not ok else 'ok'),
-                mb_s=worst_mb, read_s=read_s, meta_ms=worst_meta, path=worst_path,
-                min_mb_s=min_mb_s, stall_mb_s=stall_mb_s, resume_mb_s=resume_mb_s,
-                meta_max_ms=meta_max_ms, meta_stall_ms=meta_stall_ms, meta_resume_ms=meta_resume_ms,
-                resume_rounds=resume_rounds,
-                err=err[:160] if err else '',
-                bad_streak=bad_s, good_streak=good_s, ts=round(tnow, 1),
-            )
-            self.io_health = rec
-            if paused and not was_paused:
-                print(json.dumps(dict(event='NAS_IO_STALL', host=getattr(self, 'host', ''), **rec)), flush=True)
-            elif not paused and was_paused:
-                print(json.dumps(dict(event='NAS_IO_RECOVERED', host=getattr(self, 'host', ''), **rec)), flush=True)
-            return rec
-
-        prev_th = getattr(self, '_io_probe_thread', None)
-        if prev_th is not None and prev_th.is_alive():
-            return _apply(False, True, 0.0, prev.get('path') or paths[0], f'probe thread still hung (> {timeout_s:g}s)')
-
-        run_default_meta = (probe_fn is None and meta_fn is None and meta_files > 0)
-        fn = probe_fn or (lambda p: measure_dir_read_mb_s(p, host=getattr(self, 'host', 'node'), probe_bytes=probe_bytes))
-        mfn = meta_fn or ((lambda p: measure_dir_meta_ms(p, host=getattr(self, 'host', 'node'), n_files=meta_files)) if run_default_meta else None)
-        res_box = {}
-        done = threading.Event()
-
-        def _worker():
-            worst_mb, worst_meta, worst_path, err = None, None, paths[0], ''
-            for p in paths:
-                try:
-                    raw_r = fn(p)
-                    if isinstance(raw_r, (tuple, list)) and len(raw_r) >= 3:
-                        mb_s, _, m_ms = raw_r[0], raw_r[1], raw_r[2]
-                    else:
-                        mb_s = raw_r[0]
-                        m_ms = mfn(p) if mfn is not None else None
-                    mb_s = round(float(mb_s), 2)
-                    if m_ms is not None:
-                        m_ms = round(float(m_ms), 1)
-                    if worst_mb is None or mb_s < worst_mb:
-                        worst_mb, worst_path = mb_s, p
-                    if m_ms is not None and (worst_meta is None or m_ms > worst_meta):
-                        worst_meta = m_ms
-                        if worst_mb is None or worst_mb >= min_mb_s:
-                            worst_path = p
-                except Exception as exc:  # noqa: BLE001
-                    worst_mb, worst_path, err = 0.0, p, f'{type(exc).__name__}: {exc}'
-                    break
-            res_box['out'] = (worst_mb, worst_meta, worst_path, err)
-            done.set()
-
-        th = threading.Thread(target=_worker, name='xk-io-probe', daemon=True)
-        self._io_probe_thread = th
-        th.start()
-        if not done.wait(max(0.05, timeout_s)):
-            return _apply(False, True, 0.0, paths[0], f'timeout after {timeout_s:g}s')
-        worst_mb, worst_meta, worst_path, err = res_box.get('out') or (0.0, None, paths[0], 'no probe output')
-        if err:
-            return _apply(False, True, 0.0, worst_path, err, worst_meta)
-        if worst_mb is None and worst_meta is None:
-            return _apply(True, False, None, worst_path, '', None)
-        mb_stall = (worst_mb is not None and worst_mb < stall_mb_s)
-        meta_stall = (worst_meta is not None and worst_meta >= meta_stall_ms)
-        stalled = bool(mb_stall or meta_stall)
-        mb_ok = (worst_mb is None or worst_mb >= min_mb_s)
-        meta_ok = (worst_meta is None or worst_meta <= meta_max_ms)
-        ok = bool(mb_ok and meta_ok)
-        why_parts = []
-        if not mb_ok:
-            why_parts.append(f'read {worst_mb} MB/s < {min_mb_s:g} MB/s')
-        if not meta_ok:
-            why_parts.append(f'meta {worst_meta} ms > {meta_max_ms:g} ms')
-        return _apply(ok, stalled, worst_mb, worst_path, '; '.join(why_parts), worst_meta)
+    def probe_storage(self, now):
+        """Measure shared storage, and say in self.io_health whether the node should start no more jobs until it is faster."""
+        cfg, before = self._io_probe(), self.io_health or {}
+        if cfg.get('enabled') is False:
+            return
+        timeout_s = float(cfg.get('timeout_s', 6.0))
+        seen = dict(mb_s=0.0, meta_ms=None, path=before.get('path') or '', err=f'no answer within {timeout_s:g} s')
+        self._probe_thread.run(lambda: self._measure_storage(seen), timeout_s)
+        if not seen:                # there is no shared storage
+            return
+        self.io_health = found = dict(judge_storage(dict(seen), before, storage_limits(cfg)), ts=round(now, 1))
+        if found['paused'] != bool(before.get('paused')):
+            _safe_log(dict(found, event='NAS_IO_STALL' if found['paused'] else 'NAS_IO_RECOVERED', host=self.host))
 
 
 # -------------------- core.py: The x-sched agent: python3 agent.py agent.json
@@ -4290,12 +4174,13 @@ class Agent(RunnerMixin, CodeSyncMixin, JobEnvMixin, JobProcessMixin, JobUsageMi
         self.lock = threading.RLock()
         self.jobs, self.procs, self.waiting, self.stages, self.handled = {}, {}, {}, {}, set()
         self.outbox = _read_json(os.path.join(self.root, 'outbox.json'), []) or []
-        self.acks, self.gs, self.mem, self.caps, self.seq = set(), None, {}, [], 0
+        self.acks, self.gs, self.mem, self.memrow, self.caps, self.seq = set(), None, {}, None, [], 0
         self.connected, self.oom_last = False, 0.0
         # Wake monitor immediately on job events or process exit instead of waiting for the next sample_s tick.
         self.wake = threading.Event()
         self.d_zombies, self._proc_cpu_hist, self._d_state_hist = [], {}, {}      # old processes to report, and what the last look at them has seen
         self._scan_thread, self._scan_hangs = MayHang(), False
+        self.io_health, self._probe_thread = None, MayHang()                      # what the last measurement of shared storage has found
         self.sha = hashlib.sha256(open(os.path.abspath(__file__), 'rb').read()).hexdigest()
         self.adopt()
 
@@ -4377,13 +4262,13 @@ class Agent(RunnerMixin, CodeSyncMixin, JobEnvMixin, JobProcessMixin, JobUsageMi
                     pool=c.get('pool', 'pool:' + self.host), cpu=cpu_c, ram_gib=c.get('ram_gib', 0),
                     paused=self.paused(), caps=hb_caps, cards=cards, running=running, agent_sha=self.sha,
                     acquire_cost=c.get('acquire_cost', 0), boot_s=c.get('boot_s', 0), quota_group=c.get('quota_group', ''),
-                    release_idle_s=c.get('release_idle_s', 600), mem=getattr(self, 'memrow', None), shared_pools=c.get('shared_pools', []),
+                    release_idle_s=c.get('release_idle_s', 600), mem=self.memrow, shared_pools=c.get('shared_pools', []),
                     cpu_phys=(float(c.get('cpu_phys') or cpu_c) if is_remote
                               else (c.get('cpu_phys') or getattr(self, 'cpu_view', (None, None))[1] or os.cpu_count() or 0)),   # cfg override for emulation/containers
                     load1m=(None if is_remote else getattr(self, 'host_load1m', None)),
                     d_zombies=[] if is_remote else self.d_zombies,
                     disk_write_err=getattr(self, '_disk_write_err', None),
-                    io_health=getattr(self, 'io_health', None),
+                    io_health=self.io_health,
                     **({'nvml_mismatch': self.nvml_mismatch} if getattr(self, 'nvml_mismatch', None) else {}),
                     pause_reason=self.pause_reason())
 
@@ -4574,7 +4459,7 @@ class Agent(RunnerMixin, CodeSyncMixin, JobEnvMixin, JobProcessMixin, JobUsageMi
         # Two cadences: immediate wakeups (emit / job exit) do cheap reap + sync(0);
         # every sample_s runs full sampling, memory protection, and SIGKILL escalation.
         last_full, period = 0.0, float(self.cfg.get('sample_s', 5))
-        looked, caps_ts = 0.0, 0.0                      # when it last looked for strays, and asked what the node can do
+        looked, probed, caps_ts = 0.0, 0.0, 0.0         # when it last looked for strays, measured the storage, and asked what the node can do
         while True:
             self.wake.clear()
             now = time.time()
@@ -4605,11 +4490,9 @@ class Agent(RunnerMixin, CodeSyncMixin, JobEnvMixin, JobProcessMixin, JobUsageMi
                         self.stop_strays(float(self.cfg.get('strays_min_age_s', 600)))
                         jobs = {j['pid']: (j.get('name', ''), j.get('line', '')) for j in self.jobs.values() if j.get('pid')}
                     self.update_stale_processes(jobs)
-                if full and now - getattr(self, '_io_probe_ts', 0) > float(
-                    (self.cfg.get('io_probe') or {}).get('interval_s', 30) if isinstance(self.cfg.get('io_probe'), dict) else self.cfg.get('io_probe_interval_s', 30)
-                ):
-                    self._io_probe_ts = now
-                    self.run_io_probe(now)
+                if full and now - probed > float(self._io_probe().get('interval_s', 30)):
+                    probed = now
+                    self.probe_storage(now)
                 if full and now - caps_ts > float(self.cfg.get('caps_interval_s', 600)):
                     caps_ts = now
                     threading.Thread(target=self.detect_capabilities, daemon=True).start()

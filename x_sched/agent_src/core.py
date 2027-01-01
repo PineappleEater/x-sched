@@ -75,12 +75,13 @@ class Agent(RunnerMixin, CodeSyncMixin, JobEnvMixin, JobProcessMixin, JobUsageMi
         self.lock = threading.RLock()
         self.jobs, self.procs, self.waiting, self.stages, self.handled = {}, {}, {}, {}, set()
         self.outbox = _read_json(os.path.join(self.root, 'outbox.json'), []) or []
-        self.acks, self.gs, self.mem, self.caps, self.seq = set(), None, {}, [], 0
+        self.acks, self.gs, self.mem, self.memrow, self.caps, self.seq = set(), None, {}, None, [], 0
         self.connected, self.oom_last = False, 0.0
         # Wake monitor immediately on job events or process exit instead of waiting for the next sample_s tick.
         self.wake = threading.Event()
         self.d_zombies, self._proc_cpu_hist, self._d_state_hist = [], {}, {}      # old processes to report, and what the last look at them has seen
         self._scan_thread, self._scan_hangs = MayHang(), False
+        self.io_health, self._probe_thread = None, MayHang()                      # what the last measurement of shared storage has found
         self.sha = hashlib.sha256(open(os.path.abspath(__file__), 'rb').read()).hexdigest()
         self.adopt()
 
@@ -162,13 +163,13 @@ class Agent(RunnerMixin, CodeSyncMixin, JobEnvMixin, JobProcessMixin, JobUsageMi
                     pool=c.get('pool', 'pool:' + self.host), cpu=cpu_c, ram_gib=c.get('ram_gib', 0),
                     paused=self.paused(), caps=hb_caps, cards=cards, running=running, agent_sha=self.sha,
                     acquire_cost=c.get('acquire_cost', 0), boot_s=c.get('boot_s', 0), quota_group=c.get('quota_group', ''),
-                    release_idle_s=c.get('release_idle_s', 600), mem=getattr(self, 'memrow', None), shared_pools=c.get('shared_pools', []),
+                    release_idle_s=c.get('release_idle_s', 600), mem=self.memrow, shared_pools=c.get('shared_pools', []),
                     cpu_phys=(float(c.get('cpu_phys') or cpu_c) if is_remote
                               else (c.get('cpu_phys') or getattr(self, 'cpu_view', (None, None))[1] or os.cpu_count() or 0)),   # cfg override for emulation/containers
                     load1m=(None if is_remote else getattr(self, 'host_load1m', None)),
                     d_zombies=[] if is_remote else self.d_zombies,
                     disk_write_err=getattr(self, '_disk_write_err', None),
-                    io_health=getattr(self, 'io_health', None),
+                    io_health=self.io_health,
                     **({'nvml_mismatch': self.nvml_mismatch} if getattr(self, 'nvml_mismatch', None) else {}),
                     pause_reason=self.pause_reason())
 
@@ -359,7 +360,7 @@ class Agent(RunnerMixin, CodeSyncMixin, JobEnvMixin, JobProcessMixin, JobUsageMi
         # Two cadences: immediate wakeups (emit / job exit) do cheap reap + sync(0);
         # every sample_s runs full sampling, memory protection, and SIGKILL escalation.
         last_full, period = 0.0, float(self.cfg.get('sample_s', 5))
-        looked, caps_ts = 0.0, 0.0                      # when it last looked for strays, and asked what the node can do
+        looked, probed, caps_ts = 0.0, 0.0, 0.0         # when it last looked for strays, measured the storage, and asked what the node can do
         while True:
             self.wake.clear()
             now = time.time()
@@ -390,11 +391,9 @@ class Agent(RunnerMixin, CodeSyncMixin, JobEnvMixin, JobProcessMixin, JobUsageMi
                         self.stop_strays(float(self.cfg.get('strays_min_age_s', 600)))
                         jobs = {j['pid']: (j.get('name', ''), j.get('line', '')) for j in self.jobs.values() if j.get('pid')}
                     self.update_stale_processes(jobs)
-                if full and now - getattr(self, '_io_probe_ts', 0) > float(
-                    (self.cfg.get('io_probe') or {}).get('interval_s', 30) if isinstance(self.cfg.get('io_probe'), dict) else self.cfg.get('io_probe_interval_s', 30)
-                ):
-                    self._io_probe_ts = now
-                    self.run_io_probe(now)
+                if full and now - probed > float(self._io_probe().get('interval_s', 30)):
+                    probed = now
+                    self.probe_storage(now)
                 if full and now - caps_ts > float(self.cfg.get('caps_interval_s', 600)):
                     caps_ts = now
                     threading.Thread(target=self.detect_capabilities, daemon=True).start()

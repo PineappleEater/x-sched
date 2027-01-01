@@ -11,7 +11,6 @@ from unittest import mock
 
 from support.agents import bare_agent
 from support.home import new_folder
-from support.hubs import HubCase
 
 from x_sched import cli
 from x_sched.client import user_errors
@@ -22,7 +21,7 @@ from x_sched.kernel.agent import Agent
 
 def make_agent(**cfg) -> Agent:
     a = bare_agent(
-        cfg=dict(slot_mode="shared", **cfg), jobs={}, gs={}, root="/nowhere", nvml_mismatch=None,
+        cfg=dict(slot_mode="shared", **cfg), jobs={}, gs={}, root="/nowhere", nvml_mismatch=None, memrow=None, io_health=None,
         gpus={i: dict(tier="24g", total_gib=24.0, limit_gib=24.0) for i in ("0", "1")},
     )
     return a
@@ -37,6 +36,15 @@ class DiskTests(unittest.TestCase):
             box, gpu01 = (json.loads((state / f"agent-{h}.json").read_text()) for h in ("box", "gpu01"))
         self.assertEqual((box["disk_path"], box["disk_min_gb"], box["extra_disk_floors"]), (f"{td}/work", 7.0, {"/data": 50}))
         self.assertEqual((gpu01["disk_path"], gpu01["disk_min_gb"]), ("~/workspace", 1.0))
+
+    def test_a_node_that_is_hot_or_short_of_memory(self):
+        a = make_agent(hot_c=83, mem_min_avail_gb=8)
+        for gpus, free, expected in (({}, 8.0, ""), ({"0": 60.0, "1": 82.9}, 9.5, ""), ({"0": 60.0, "1": 83.0}, 9.5, "hot:a GPU has 83 \u00b0C, and the limit is 83 \u00b0C"),
+                                     ({"0": 90.0}, 7.94, "mem_low:7.9 GiB of memory are free, and 8 GiB have to stay free")):
+            a.gs, a.memrow = {i: dict(temp=t) for i, t in gpus.items()}, dict(avail_gib=free)
+            self.assertEqual(a.pause_reason(), expected)
+        a.memrow = None
+        self.assertEqual(a.pause_reason()[:4], "hot:", "it has not measured the memory yet")
 
     def test_a_disk_that_is_nearly_full(self):
         free = {os.path.expanduser("~/work"): 9.0, "/data": 60.0}
@@ -64,17 +72,6 @@ class DiskTests(unittest.TestCase):
             self.assertFalse(said(), "the workspace is made again when a job needs it")
             free.clear()
             self.assertEqual(said(), "paused: /data cannot be read: No such file or directory")
-
-
-class SharedDiskTests(HubCase):
-    def test_agent_extra_disk_floors_pause_check(self):
-        ag = bare_agent(root='/tmp/xk_none', gs={}, cfg=dict(disk_path='/data', disk_min_gb=100, extra_disk_floors={'/home': 30}))
-        fake_ok = lambda p: type('U', (), {'free': (500 if p == '/data' else 50) * 2**30})()
-        fake_low_home = lambda p: type('U', (), {'free': (500 if p == '/data' else 20) * 2**30})()
-        with mock.patch('shutil.disk_usage', side_effect=fake_ok):
-            self.assertFalse(ag.paused())
-        with mock.patch('shutil.disk_usage', side_effect=fake_low_home):
-            self.assertTrue(ag.paused())
 
 
 class MistakeTests(unittest.TestCase):

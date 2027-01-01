@@ -80,13 +80,13 @@ def _paused(hub, host, now, stale_s):
     mem, said = (h.get('hb') or {}).get('mem') or {}, str(h.get('pause_reason') or '')
     if now - h['last'] > stale_s:
         return offline_note(hub, host, now)
-    kind, _, disk = said.partition(':')
-    if kind in ('disk_low', 'disk_err'):                 # agents up to 3.4.1 give only the path, or nothing
-        return f"paused: {disk if ' ' in disk else (disk or 'its disk') + (' is nearly full' if kind == 'disk_low' else ' cannot be read')}"
+    kind, _, text = said.partition(':')
+    if kind in ('disk_low', 'disk_err') and ' ' not in text:        # from an agent up to 3.4.1
+        return f"paused: {text or 'its disk'} {'is nearly full' if kind == 'disk_low' else 'cannot be read'}"
     if said == 'pause_file':
         return 'paused by a PAUSE file'
     if said:
-        return f'paused: {said}'
+        return f'paused: {text or said}'
     if h['ram'] > 0 and float(mem.get('avail_gib') or 0) < float(mem.get('floor_gib') or 0):
         return f"has {mem['avail_gib']:g} GiB of free memory. It starts jobs only above {mem['floor_gib']:g} GiB (mem_floor_gib in cluster.json)"
     return 'paused: the storage it shares with another node is too slow at the moment' if h.get('shared_io_pause') else 'paused'

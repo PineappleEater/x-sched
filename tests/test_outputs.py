@@ -4,14 +4,13 @@ import io
 import os
 import shutil
 import subprocess
-import threading
 import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
-from support.agents import bare_agent
+from support.agents import bare_agent, new_agent
 from support.home import new_folder
 from support.hubs import HubCase, submit
 from support.relay import RelayCase, by_date, write
@@ -501,17 +500,7 @@ class GuardTests(PortableCase):
         self.assertEqual(env1['XP_JOB_BASE'], 'rl-eval-s0')
 
     def test_agent_survives_edquot_on_outbox_and_state_writes(self):
-        ag = bare_agent(host='n0', root=self.td, work=self.td)
-        for d in ('running', 'memory'):
-            os.makedirs(os.path.join(self.td, d), exist_ok=True)
-        ag.cfg = dict(pool='pool:n0', cpu=8, ram_gib=32, auto_update=False)
-        ag.lock, ag.wake = threading.RLock(), threading.Event()
-        ag.jobs, ag.waiting, ag.outbox, ag.acks, ag.handled = {}, {}, [], set(), set()
-        ag.caps, ag.gpus, ag.seq, ag.sha, ag._seen = [], {}, 0, 'abc123', {}
-        ag.connected = True
-        ag.paused = lambda: False
-        ag.cards = lambda: []
-        ag.cpu_cap = lambda cards=None: 8.0
+        ag = new_agent(self.td)
         ag.client = mock.Mock()
         ag.client.call.return_value = dict(cmds=[])
 

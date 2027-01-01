@@ -1,6 +1,7 @@
 """Jobs that can run on any node, because x-sched brings their inputs."""
 import os
 import unittest
+from pathlib import Path
 
 from support.agents import bare_agent
 from support.home import new_folder
@@ -114,6 +115,19 @@ class EnvironmentTests(PortableCase):
         os.chmod(os.path.join(data, 'e1', 'bin', 'python'), 0o755)
         self.assertEqual(ag.env_python(dict(env='e1')), os.path.join(data, 'e1', 'bin', 'python'))
         self.assertEqual(ag.env_python(dict(env='zz', env_path='$XP_DATA/e1')), os.path.join(data, 'e1', 'bin', 'python'))
+
+    def test_a_copy_of_an_environment_on_a_disk_of_the_node(self):
+        """It is faster than the one on shared storage, and taken if it is complete and built from the same lock file."""
+        ag, folder = bare_agent(cfg={}, root=self.td), Path(self.td)
+        shared, local = folder / 'nas/e1', folder / 'local_envs/e1'
+        for env in (shared, local):
+            write(str(env / 'bin/python'), '#!/bin/sh\n')
+            (env / 'bin/python').chmod(0o755)
+        for mark, sha, expected in ((None, '', shared), ('tag=e1\n', '', shared), ('lock_sha256=abc123\ntag=e1\n', '', local), (None, 'abc123', local), (None, 'zzz999', shared)):
+            if mark:
+                (local / '.env_ok').write_text(mark)
+            with self.subTest(mark=mark, sha=sha):
+                self.assertEqual(ag.env_python(dict(env='e1', env_path=str(shared), env_sha=sha)), str(expected / 'bin/python'))
 
 
 class BackfillTests(PortableCase):

@@ -189,8 +189,8 @@ class GpuReportTests(unittest.TestCase):
         self.assertIn("for 5 min", why(age=300))
         self.assertIn("for 3 h", why(age=10800))
         self.assertEqual(why(hb=dict(mem=dict(avail_gib=1.2, floor_gib=2.4))), "has 1.2 GiB of free memory. It starts jobs only above 2.4 GiB (mem_floor_gib in cluster.json)")
-        self.assertEqual([why(pause_reason=r) for r in ("disk_low", "disk_low:/data", "pause_file", "hot")],
-                         ["paused: its disk is nearly full", "paused: /data is nearly full", "paused by a PAUSE file", "paused: hot"])
+        self.assertEqual([why(pause_reason=r) for r in ("disk_low", "disk_low:/data", "pause_file", "hot", "slow_storage:/nas is too slow")],
+                         ["paused: its disk is nearly full", "paused: /data is nearly full", "paused by a PAUSE file", "paused: hot", "paused: /nas is too slow"])
         self.assertIn("storage", why(shared_io_pause=dict(path="/nas")))
 
 
