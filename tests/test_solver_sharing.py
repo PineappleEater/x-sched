@@ -474,8 +474,8 @@ class LargeGpuTests(unittest.TestCase):
 class BaselineTests(HubCase):
     def test_heavy_prefers_empty_card_over_stacking_past_baseline(self):
         hs = {
-            'gpu-node-a': HostV('gpu-node-a', 'pool:vol', 218.0, 1880.0, cpu_phys=128.0),
-            'gpu-node-b': HostV('gpu-node-b', 'pool:qian', 64.0, 500.0, cpu_phys=64.0),
+            'gpu-node-a': HostV('gpu-node-a', 'pool:a800', 218.0, 1880.0, cpu_phys=128.0),
+            'gpu-node-b': HostV('gpu-node-b', 'pool:rtx', 64.0, 500.0, cpu_phys=64.0),
         }
         sl = tuple(
             [SlotV(f'gpu-node-a/{i}', 'gpu-node-a', str(i), '80g', 78.0) for i in range(4)]
@@ -494,10 +494,10 @@ class BaselineTests(HubCase):
         d1 = H.solver.solve(Snapshot(sl, hs, (t_any,), runs, tier_speed=ts, slot_util=sutil, params={'host_baseline': {'gpu-node-a': 2, 'gpu-node-b': 3}}), self.now)
         self.assertEqual(d1[0].slot, 'gpu-node-b/0')
         # 2. Heavy training restricted to gpu-node-a: opens idle card gpu-node-a/2 instead of stacking onto busy gpu-node-a/0
-        t_vol = TaskV('t-vol', 'sm', 5, Req(12.0, 0.0, 4.0, 8.0), self.now, pools=frozenset({'pool:vol'}), family='tr', kind='train-small')
+        t_vol = TaskV('t-vol', 'sm', 5, Req(12.0, 0.0, 4.0, 8.0), self.now, pools=frozenset({'pool:a800'}), family='tr', kind='train-small')
         d2 = H.solver.solve(Snapshot(sl, hs, (t_vol,), runs, tier_speed=ts, slot_util=sutil, params={'host_baseline': {'gpu-node-a': 2, 'gpu-node-b': 3}}), self.now)
         self.assertEqual(d2[0].slot, 'gpu-node-a/2')
         # 3. Light eval on gpu-node-a still packs into free VRAM on an active card
-        t_ev = TaskV('t-ev', 'sm', 5, Req(8.0, 0.0, 4.0, 4.0), self.now, pools=frozenset({'pool:vol'}), family='ev', kind='eval')
+        t_ev = TaskV('t-ev', 'sm', 5, Req(8.0, 0.0, 4.0, 4.0), self.now, pools=frozenset({'pool:a800'}), family='ev', kind='eval')
         d3 = H.solver.solve(Snapshot(sl, hs, (t_ev,), runs, tier_speed=ts, slot_util=sutil, fam_sm={'ev': 0.1}, params={'host_baseline': {'gpu-node-a': 2, 'gpu-node-b': 3}}), self.now)
         self.assertIn(d3[0].slot, ('gpu-node-a/0', 'gpu-node-a/1'))

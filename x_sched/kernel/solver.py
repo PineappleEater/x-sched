@@ -57,7 +57,7 @@ DEFAULTS = dict(
     gpu_ram_reserve=12.0,          # Host RAM (GiB) reserved per online GPU
     sm_unknown=0.5,                # Assumed SM load for co-located light jobs without declared/measured SM
     default_compute_sm=0.75,       # Default effective SM load for unmeasured sm=0 GPU compute jobs (train-*/eval)
-    # Colab overflow criteria (overridable via compute_policy.json colab.*): require >= min_gain_s earlier ETA than local
+    # Colab overflow criteria (overridable in the section colab of policy.json): require >= min_gain_s earlier ETA than local
     colab_min_gain_s=600.0,
     colab_upload_s=60.0,
     colab_speed={'l4': 0.5, 'a100': 1.0},

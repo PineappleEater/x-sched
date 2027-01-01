@@ -101,10 +101,10 @@ class BuildTests(unittest.TestCase):
         self.assertEqual(f["examples"][0]["task"], "vision-a-s2")     # Most recently finished first
 
     def test_links_and_nodes(self):
-        ev = [dict(ev="relay_done", ts=NOW - DAY, src="pool:node-a", dst="pool:vol", secs=20, bytes=20e6, route="drive"),
-              dict(ev="relay_done", ts=NOW - DAY, src="pool:node-a", dst="pool:vol", secs=40, route="drive"),
-              dict(ev="relay_failed", ts=NOW - 2 * DAY, src="pool:node-a", dst="pool:vol", err="Broken pipe"),
-              dict(ev="relay_failed", ts=NOW - 60 * DAY, src="pool:node-a", dst="pool:vol", err="old")]
+        ev = [dict(ev="relay_done", ts=NOW - DAY, src="pool:node-a", dst="pool:a800", secs=20, bytes=20e6, route="drive"),
+              dict(ev="relay_done", ts=NOW - DAY, src="pool:node-a", dst="pool:a800", secs=40, route="drive"),
+              dict(ev="relay_failed", ts=NOW - 2 * DAY, src="pool:node-a", dst="pool:a800", err="Broken pipe"),
+              dict(ev="relay_failed", ts=NOW - 60 * DAY, src="pool:node-a", dst="pool:a800", err="old")]
         tr = [dict(ts=NOW - 100, tool="git_sync:full", src="hub-host", dst="node-a", ok=False, bytes=38e6, secs=71, err="Broken pipe"),
               dict(ts=NOW - 50, tool="git_sync:incremental", src="mac", dst="node-a", ok=True, bytes=5300, secs=1.7),
               dict(ts=NOW - 90, tool="git_sync:incremental", src="hub-host", dst="node-b", ok=False, bytes=111226572,
@@ -112,8 +112,8 @@ class BuildTests(unittest.TestCase):
               dict(ts=NOW - 80, tool="git_sync:incremental", src="hub-host", dst="node-c", ok=False, bytes=5300,
                    secs=300, err="timeout after 300s")]
         samples = [dict(ts=NOW - 3600, hosts={"node-a": {"stale": False}}), dict(ts=NOW - 1800, hosts={"node-a": {"stale": True}})]
-        st = runstats.build_stats(self.tasks, self.atts, ev, self.tiers, {"pool:node-a->pool:vol": 307632.8, "pool:a->pool:b": 1e6}, tr, samples, NOW)
-        L = st["links"]["pool:node-a->pool:vol"]
+        st = runstats.build_stats(self.tasks, self.atts, ev, self.tiers, {"pool:node-a->pool:a800": 307632.8, "pool:a->pool:b": 1e6}, tr, samples, NOW)
+        L = st["links"]["pool:node-a->pool:a800"]
         self.assertEqual((L["n_done"], L["n_failed"]), (2, 1))
         self.assertEqual(L["secs_p50"], 40)
         self.assertEqual(L["mb_per_s_p50"], 1.0)
@@ -137,14 +137,14 @@ class BuildTests(unittest.TestCase):
         atts = [runstats.compact_attempt(dict(id=f"x~{i}", task="vision-a-s1", host="node-a", slot="node-a/0", state="lost", started_ts=NOW - 100,
                                         finished_ts=NOW, reason=r))
                 for i, r in enumerate(["lost: needs_files missing on host", "lost: code snapshot unsafe path", "lost", "lost: needs_files x"])]
-        ev = [dict(ev="relay_failed", ts=NOW - 10, src="pool:node-a", dst="pool:vol", artifact="work:a",
+        ev = [dict(ev="relay_failed", ts=NOW - 10, src="pool:node-a", dst="pool:a800", artifact="work:a",
                    err="sha 1855 != 4d30 (add-only: existing differing files on destination were preserved)") for _ in range(5)]
-        ev.append(dict(ev="relay_failed", ts=NOW - 5, src="pool:node-a", dst="pool:vol", artifact="work:b", err="OSError(7, 'Argument list too long')"))
+        ev.append(dict(ev="relay_failed", ts=NOW - 5, src="pool:node-a", dst="pool:a800", artifact="work:b", err="OSError(7, 'Argument list too long')"))
         st = runstats.build_stats(self.tasks, atts, ev, {}, {}, [], [], NOW)
         n = st["nodes"]["node-a"]
         self.assertEqual(n["lost_by"], {"needs_files": 2, "code_snapshot": 1, "disconnect": 1})
         self.assertEqual((n["disconnect_rate"], n["not_ready_rate"]), (0.25, 0.75))
-        L = st["links"]["pool:node-a->pool:vol"]
+        L = st["links"]["pool:node-a->pool:a800"]
         self.assertEqual((L["fail_artifacts"], L["max_retries_one_artifact"], L["deterministic_fails"]), (2, 5, 6))
 
     def test_match_family_by_task_name(self):

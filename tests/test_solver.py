@@ -113,7 +113,7 @@ class SolverTests(unittest.TestCase):
 
     def test_host_priority_and_baseline(self):
         """Host priority: dedicated hosts first; shared host baseline next; overflow cards only when elsewhere is full."""
-        hs = [host('cloud-4gpu', 'pool:4v'), host('gpu-node-b', 'pool:qian')]
+        hs = [host('cloud-4gpu', 'pool:cloud'), host('gpu-node-b', 'pool:rtx')]
         sl = [gpu('cloud-4gpu', 0), gpu('gpu-node-b', 0), gpu('gpu-node-b', 1), gpu('gpu-node-b', 2), gpu('gpu-node-b', 3)]
         self.assertEqual(solver.solve(snap(sl, hs, [task('t', vram=8)]), NOW)[0].slot, 'cloud-4gpu/0', 'dedicated host preferred')
         busy4v = [run('r4', 'x4', 'cloud-4gpu/0', vram=19)]
@@ -183,13 +183,13 @@ class SolverTests(unittest.TestCase):
 
     def test_prefers_empty_slower_card_over_crowded_fast_card(self):
         """Prefer an idle slower card over a heavily stacked fast card; when both are idle, pick the faster card."""
-        hs = [host('vol', 'pool:a', cpu=200), host('4v', 'pool:a', cpu=64)]
-        sl = [gpu('vol', 0, 80, '80g'), gpu('4v', 0, 24, '24g')]
-        busy = [run(f'r{i}', f'x{i}', 'vol/0', vram=12) for i in range(4)]
+        hs = [host('a800-node', 'pool:a', cpu=200), host('rtx-node', 'pool:a', cpu=64)]
+        sl = [gpu('a800-node', 0, 80, '80g'), gpu('rtx-node', 0, 24, '24g')]
+        busy = [run(f'r{i}', f'x{i}', 'a800-node/0', vram=12) for i in range(4)]
         s = snap(sl, hs, [task('new', vram=12, est_s=3600)], busy, tier_speed={'80g': 0.7, '24g': 1.0})
-        self.assertEqual(kinds(solver.solve(s, NOW)), [('run', 'new', '4v/0')])
+        self.assertEqual(kinds(solver.solve(s, NOW)), [('run', 'new', 'rtx-node/0')])
         s = snap(sl, hs, [task('new', vram=12, est_s=3600)], [], tier_speed={'80g': 0.7, '24g': 1.0})
-        self.assertEqual(kinds(solver.solve(s, NOW)), [('run', 'new', 'vol/0')], 'pick faster card when both idle')
+        self.assertEqual(kinds(solver.solve(s, NOW)), [('run', 'new', 'a800-node/0')], 'pick faster card when both idle')
 
     def test_pair_slowdown_changes_finish_estimate_with_single_matching_peer(self):
         hs = [host('a', 'pool:a', cpu=64)]
@@ -224,18 +224,18 @@ class SolverTests(unittest.TestCase):
     # ---------------------------------------------------------------- Heavy training stack gate + critical path
     def test_stackgate_a800_no_baseline_one_per_round_then_wait_10min(self):
         """Without throughput samples: add at most 1 heavy job per round; wait 10m before probing +1."""
-        hs = [host('vol', 'pool:vol', cpu=96)]
-        sl = [gpu('vol', 0, 79.5, '80g')]
+        hs = [host('a800-node', 'pool:a800', cpu=96)]
+        sl = [gpu('a800-node', 0, 79.5, '80g')]
         jobs = [task(f'ng-f{i}', vram=8, family='ng', submit=i) for i in range(4)]
         d = solver.solve(snap(sl, hs, jobs), NOW)
-        self.assertEqual(kinds(d), [('run', 'ng-f0', 'vol/0')], 'empty card takes at most 1 heavy job per round')
-        one = [run('r0', 'ng-f0', 'vol/0', vram=8, family='ng', started=NOW - 300)]
+        self.assertEqual(kinds(d), [('run', 'ng-f0', 'a800-node/0')], 'empty card takes at most 1 heavy job per round')
+        one = [run('r0', 'ng-f0', 'a800-node/0', vram=8, family='ng', started=NOW - 300)]
         s = snap(sl, hs, jobs[1:], one)
         self.assertEqual(solver.solve(s, NOW), [], 'latest ran only 5 min: do not stack')
         why = solver.explain(s, 'ng-f1', NOW)['hosts'][0]['slots'][0]
         self.assertIn('waiting 10m to measure throughput', why)
-        one = [run('r0', 'ng-f0', 'vol/0', vram=8, family='ng', started=NOW - 601)]
-        self.assertEqual(kinds(solver.solve(snap(sl, hs, jobs[1:], one), NOW)), [('run', 'ng-f1', 'vol/0')], 'after 10 min: probe +1')
+        one = [run('r0', 'ng-f0', 'a800-node/0', vram=8, family='ng', started=NOW - 601)]
+        self.assertEqual(kinds(solver.solve(snap(sl, hs, jobs[1:], one), NOW)), [('run', 'ng-f1', 'a800-node/0')], 'after 10 min: probe +1')
         # Measured: 1->2 total throughput 2.49->2.46 (-1%), stop at 1
         thru = {('ng', '80g'): {1: 2.49, 2: 1.23}}
         s = snap(sl, hs, jobs[1:], one, thru=thru)
@@ -452,14 +452,14 @@ class SolverTests(unittest.TestCase):
         self.assertEqual(kinds(solver.solve(snap([gpu('a', 0), cl_up], hs, [u], [], params={'colab_burn': True}), NOW))[0][0], 'run')
 
     def test_reclaim_and_paused_host(self):
-        hs = [host('q', 'pool:qian')]
+        hs = [host('q', 'pool:rtx')]
         s = snap([gpu('q', 0, state='reclaim')], hs, [task('t')], [run('r', 'x', 'q/0'), run('w', 'arr', 'q/0', array=True)])
         self.assertEqual(sorted(kinds(solver.solve(s, NOW))), [('drain', 'w', 'q/0'), ('kill', 'r', 'q/0')])
-        s = snap([gpu('q', 0)], [host('q', 'pool:qian', paused=True)], [task('t')])
+        s = snap([gpu('q', 0)], [host('q', 'pool:rtx', paused=True)], [task('t')])
         self.assertEqual(solver.solve(s, NOW), [])
 
     def test_fairness_group_same_tier_and_line_share(self):
-        hs = [host('a', 'pool:a'), host('v', 'pool:vol')]
+        hs = [host('a', 'pool:a'), host('v', 'pool:a800')]
         sl = [gpu('a', 0), gpu('v', 0, 79.5, '80g'), gpu('v', 1, 79.5, '80g')]
         s = snap(sl, hs, [task('g2', fairness_group='cmp')], [run('g1', 'g1t', 'v/0', fairness_group='cmp')])
         self.assertIn(solver.solve(s, NOW)[0].slot, ('v/0', 'v/1'), 'group stays on 80g tier (packing onto active v/0 is valid)')
@@ -504,7 +504,7 @@ class SolverTests(unittest.TestCase):
         self.assertIn('empty', solver.admit(Task('t', script='  \n'), known_tasks={})[0])
         self.assertIn('UTF-8', solver.admit(Task('t', script='x'), known_tasks={}, script_bytes=b'\xff\xfe')[0])
         big = Task('t', script='x', req=Req(90, 0, 1, 0), pools=['pool:a'])
-        self.assertIn('gpu_gib=90', solver.admit(big, known_tasks={}, slot_caps={'pool:a': 22, 'pool:vol': 79.5})[0])
+        self.assertIn('gpu_gib=90', solver.admit(big, known_tasks={}, slot_caps={'pool:a': 22, 'pool:a800': 79.5})[0])
         self.assertIn('does not exist', solver.admit(Task('t', script='x', after=['nope']), known_tasks={})[0])
         a, b = Task('a', script='x', after=['b']), Task('b', script='x', after=['a'])
         self.assertTrue(any('cycle' in w for w in solver.admit(a, known_tasks={}, batch=[a, b])))
@@ -540,7 +540,7 @@ class SolverTests(unittest.TestCase):
     def test_card_cpu_stack_cap_spreads_heavy_cpu_jobs_and_allows_light(self):
         """8-GPU host (128 phys cores -> 24-core per-card stack cap) spreads 16-core jobs across idle cards;
         light jobs (D.cpu=2 after cpu_lend) still stack normally."""
-        hs = [HostV('gpu-node-a', 'pool:vol', 218.0, 1880.0, False, frozenset(), frozenset({'pool:vol'}), 128.0)]
+        hs = [HostV('gpu-node-a', 'pool:a800', 218.0, 1880.0, False, frozenset(), frozenset({'pool:a800'}), 128.0)]
         sl = [gpu('gpu-node-a', i, vram=79.5, tier='80g') for i in range(8)]
         # Card 0 runs a 16-core eval; second 16-core eval (16+16=32 > 24) must spread to an idle card
         r0 = run('r0', 'rawpng-f0', 'gpu-node-a/0', vram=17, cpu=16, kind='eval')
@@ -550,7 +550,7 @@ class SolverTests(unittest.TestCase):
         self.assertNotEqual(d1[0].slot, 'gpu-node-a/0', 'high-CPU job must not exceed per-card CPU stack cap')
         # With only card 0 available: 16+16 blocked and explain reports per-card CPU cap; 2-core lent job allows stacking
         sl1 = [gpu('gpu-node-a', 0, vram=79.5, tier='80g')]
-        hs1 = [HostV('gpu-node-a', 'pool:vol', 218.0, 1880.0, False, frozenset(), frozenset({'pool:vol'}), 16.0)]
+        hs1 = [HostV('gpu-node-a', 'pool:a800', 218.0, 1880.0, False, frozenset(), frozenset({'pool:a800'}), 16.0)]
         d_blk = solver.solve(snap(sl1, hs1, [t1], [r0], fam_sm={'rawpng-f0': 0.1, 'rawpng-f1': 0.1}), NOW)
         self.assertEqual(d_blk, [])
         ex = solver.explain(snap(sl1, hs1, [t1], [r0], fam_sm={'rawpng-f0': 0.1, 'rawpng-f1': 0.1}), 'rawpng-f1', NOW)

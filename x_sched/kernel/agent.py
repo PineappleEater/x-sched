@@ -3800,7 +3800,7 @@ class _OwnProcesses:
 
 
 # Parts of the command lines of Python programs that are meant to run on without a session.
-_DAEMONS = ('agent.py', 'mem_guard.py', 'gpu_idle_guard.py', 'hub.py', 'colab.py', '-m x_sched', 'bin/x-sched', 'jupyter', 'ipykernel', 'vscode', 'tensorboard')
+_DAEMONS = ('agent.py', 'gpu_idle_guard.py', 'hub.py', 'colab.py', '-m x_sched', 'bin/x-sched', 'jupyter', 'ipykernel', 'vscode', 'tensorboard')
 
 
 class _StaleScan:

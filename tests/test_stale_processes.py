@@ -54,7 +54,7 @@ class OrphanTests(MachineCase):
         on(600, comm='sshd', state='S', user=ROOT)
         on(601, comm='bash', state='S', ppid=600)
         on(1101, 'python3 analysis.py', ppid=601, cores=0.8)
-        on(1102, 'python3 /opt/xsched/mem_guard.py', state='S', cores=0.45)
+        on(1102, 'python3 /opt/xsched/gpu_idle_guard.py', state='S', cores=0.45)
         on(1103, 'python3 train.py', pgrp=700, cores=0.9)
         on(1104, 'python3 vllm_worker.py', cores=0.9, environ=b'PATH=/usr/bin\0XK_ATTEMPT=serve~1\0')
         on(1105, 'python3 vllm_worker.py', cores=0.9, environ=b'XK_ATTEMPT=soon~1\0')
