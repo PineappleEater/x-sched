@@ -16,6 +16,11 @@ from ..perf_kit import pagecache_warm
 from . import hub_api
 
 
+def pools_of_nodes(snapshot):
+    """{node: its pool}"""
+    return {host: row['pool'] for host, row in ((snapshot or {}).get('hosts') or {}).items() if row.get('pool')}
+
+
 def resolve_pool(a, snap_fn=None):
     raw = (getattr(a, 'pool', None) or '').strip()
     if raw in ('', 'auto'):
@@ -36,11 +41,8 @@ def resolve_pool(a, snap_fn=None):
         snap = (snap_fn or hub_api.get)('/v1/snapshot')
     except Exception:  # noqa: BLE001
         snap = None
-    slots = (snap or {}).get('slots') or {}
-    host_pool = {str(h): str(v.get('pool')) for h, v in ((snap or {}).get('hosts') or {}).items() if v.get('pool')}
-    host_pool.update({str(s.get('host')): str(s.get('pool')) for s in slots.values()
-                      if s.get('host') and s.get('pool') and str(s.get('host')) not in host_pool})
-    known = {p for p in host_pool.values() if p} | {'pool:drive'}
+    host_pool = pools_of_nodes(snap)
+    known = {*host_pool.values(), 'pool:drive'}
     for art in ((snap or {}).get('artifacts') or {}).values():
         known.update((art.get('replicas') or {}).keys())
     if raw in ('', 'auto'):
@@ -116,20 +118,18 @@ def unregister(a):
 
 
 def copy(a):
-    raw_targets = [x.strip() for x in a.to.split(',') if x.strip()]
+    """`a.to` has pools, nodes, or the word `all`: wherever a node is online and the data is not there yet."""
+    targets = [x.strip() for x in a.to.split(',') if x.strip()]
     dst_base = '/dev/shm' if a.to_shm else a.dst_base
-    if raw_targets == ['all'] or any(not x.startswith('pool:') for x in raw_targets):
+    if any(not x.startswith('pool:') for x in targets):
         snap = hub_api.get('/v1/snapshot')
-        host_pool = {s.get('host'): s.get('pool') for s in (snap.get('slots') or {}).values() if s.get('host') and s.get('pool')}
-        all_pools = sorted({s.get('pool') for s in (snap.get('slots') or {}).values()
-                            if s.get('pool') and s.get('pool') != 'pool:colab' and s.get('state') != 'off'})
-        have = set(((snap.get('artifacts') or {}).get(a.id) or {}).get('replicas') or ())
-        if raw_targets == ['all']:
-            targets = [p for p in all_pools if p not in have and p != a.from_pool]
+        pool_of = pools_of_nodes(snap)
+        if targets == ['all']:
+            have = ((snap.get('artifacts') or {}).get(a.id) or {}).get('replicas') or ()
+            online = {pool for node, pool in pool_of.items() if not snap['hosts'][node].get('stale')}
+            targets = sorted(online - {*have, a.from_pool, 'pool:drive', cluster_json.colab_relay_pool()})
         else:
-            targets = [x if x.startswith('pool:') else host_pool.get(x, 'pool:' + x) for x in raw_targets]
-    else:
-        targets = raw_targets
+            targets = [x if x.startswith('pool:') else pool_of.get(x, 'pool:' + x) for x in targets]
     out = []
     for t_pool in targets:
         req = dict(artifact=a.id, to_pool=t_pool, from_pool=a.from_pool)
