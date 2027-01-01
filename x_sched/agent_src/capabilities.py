@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import urllib.request
 
+from .files import _read_text
 from .processes import _read_proc
 
 
@@ -177,7 +178,7 @@ class CapabilityMixin:
             'exec "$REAL_BWRAP" "$@"\n'
         )
         try:
-            cur = open(wp, encoding='utf-8').read() if os.path.exists(wp) else None
+            cur = _read_text(wp) if os.path.exists(wp) else None
         except OSError:
             cur = None
         if cur != script:

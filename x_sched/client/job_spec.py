@@ -4,11 +4,12 @@ import json
 import os
 import re
 import sys
+from pathlib import Path
 
 from ..gates import halving
 from ..gates.directives import GATE_KEYS
 from ..kernel import provenance
-from ..kernel.schema import PACKED, header, header_names, header_value, meant, norm_pools
+from ..kernel.schema import LISTS, PACKED, header, header_names, header_value, meant, norm_pools
 
 
 class Several(argparse.Action):
@@ -67,7 +68,7 @@ def spec_from_args(a, filler=False):
     if bool(a.script) == bool(a.cmd):
         raise SystemExit('submit: give exactly one of --script / --cmd')
     try:
-        script = open(a.script).read() if a.script else f'#!/usr/bin/env bash\nset -e\ncd "$XP_WORK"\n{a.cmd}\n'
+        script = Path(a.script).read_text(encoding='utf-8') if a.script else f'#!/usr/bin/env bash\nset -e\ncd "$XP_WORK"\n{a.cmd}\n'
         header(script)
     except (OSError, ValueError) as e:
         raise SystemExit(f'submit: {e}' if isinstance(e, OSError) else f'submit: {a.script or "--cmd"}: {e}') from None
@@ -150,7 +151,21 @@ def plan_halving(raw):
     return out
 
 
-HEADERS = header_names() - set(PACKED)              # what somebody can say about a job in a plan: all that a script can
+HEADERS = header_names() - set(PACKED)              # what somebody can say about a job in a plan or with `--header`: all that a script can
+
+
+def headers_by_name(said):
+    """The header fields for {name: value} or ['name=value', ...], the lines `# name=value` of a job without a script. Raises ValueError."""
+    if not isinstance(said, dict):
+        pairs, said = [item.lstrip('# ').partition('=') for item in said], {}
+        for name, eq, value in ((name.strip(), eq, value) for name, eq, value in pairs):
+            if not eq:
+                raise ValueError(f'a header looks like name=value, not {name}')
+            said[name] = f'{said[name]},{value}' if name in said and name in LISTS else value
+    for name in said:
+        if name not in HEADERS:
+            raise ValueError(f'there is no header `# {name}=`.' + (f' Did you mean `# {like}=`?' if (like := meant(name)) else ''))
+    return {name: header_value(name, value) for name, value in said.items() if value is not None}
 
 
 def _plan_header(job):
@@ -220,7 +235,7 @@ def plan_specs(path):
             raise SystemExit(f"plan: job {j['name']} uses a metric gate, which is not supported; split it into a separate CPU job")
         if j.get('script'):
             sp = j['script'] if os.path.isabs(j['script']) else os.path.join(base, j['script'])
-            script = open(sp).read()
+            script = Path(sp).read_text(encoding='utf-8')
         elif j.get('cmd'):
             script = f'#!/usr/bin/env bash\nset -e\ncd "$XP_WORK"\n{j["cmd"]}\n'
         else:

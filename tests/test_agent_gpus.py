@@ -11,6 +11,7 @@ from unittest.mock import patch
 from support.agents import bare_agent
 from support.home import new_folder
 from support.hubs import HubCase, new_hub
+from support.proc import Machine
 
 from x_sched.client import job_report
 from x_sched.cluster import hardware
@@ -58,6 +59,22 @@ class GpuTests(unittest.TestCase):
         cards = self.sample(gpus, "GPU-a, 7, [N/A]\nGPU-a, 9, 100\n", {"t~1": job})
         self.assertEqual((cards["0"][0], cards["0"][2]), ("up", 0.5))
         self.assertEqual((self.state["0"]["own_procs"], "own" in self.state["0"], self.state["1"]["own"]), ({7: 1}, False, {}))
+
+
+    def test_who_uses_a_gpu(self):
+        """This user, a job, somebody else, and a process that has ended. Linux cuts a long name, also in the middle of a letter."""
+        machine, me = Machine(new_folder(self)), os.getuid()
+        for pid in (10, 11, 12):
+            machine.process(pid)
+        Path(machine.proc, "12", "comm").write_bytes("x\u8bad\u7ec3\u8bad\u7ec3\u8bad".encode()[:15] + b"\n")
+        a = bare_agent(cfg=dict(gpu_source="nvidia-smi:/opt/smi"), proc=machine.proc, root="/nowhere", jobs={"t~1": dict(pid=11, name="t~1")})
+        apps = "GPU-a, 10, 100\nGPU-a, 11, 200\nGPU-a, 12, 300\nGPU-a, 13, 400\nGPU-b, 10, [N/A]\nGPU-c, 10, 5\n"
+        with mock.patch.object(A.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, apps)), \
+                mock.patch.object(A, "_proc_uid", lambda pid, proc: {10: me, 11: me, 12: 0}.get(pid)):
+            found = a._gproc({"GPU-a": "0", "GPU-b": "1"})
+        others = [dict(user="root", pid=12, mib=300.0, comm="x\u8bad\u7ec3\u8bad\u7ec3\ufffd"), dict(user="?", pid=13, mib=400.0, comm="?")]
+        self.assertEqual(found, {"0": dict(own_mib=300.0, other_mib=700.0, own_n=2, other_n=2, exact=True, other_procs=others, jobs_mib={"t~1": 200.0}),
+                                 "1": dict(own_mib=0.0, other_mib=0.0, own_n=0, other_n=0, exact=True, other_procs=[], jobs_mib={})})
 
 
 class StatusFileTests(unittest.TestCase):

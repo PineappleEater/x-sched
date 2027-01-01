@@ -134,7 +134,7 @@ Request body:
 Response: `{"accepted": ["train-vit-s0"], "rejected": {}, "warnings": {}}`.
 
 - Task names must match `[\w.@+-]{1,160}`.
-- The Hub checks the reasons of pins, as the active `policy_profile` says. The performance gate and gates of your own run in `xctl submit` and `xctl plan`, before they send the jobs.
+- The Hub checks the reasons of pins, as the active `policy_profile` says. The performance gate and gates of your own are asked by the commands and the MCP server before they send a job. A program that posts here itself has to ask them itself.
 
 ### `POST /v1/cancel`
 

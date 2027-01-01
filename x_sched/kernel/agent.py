@@ -50,6 +50,140 @@ class MayHang:
         return not self.thread.is_alive()
 
 
+# -------------------- files.py: Small JSON files, fingerprints of files and directories, and links between directories.
+
+def fsha(path: str) -> str:
+    """Return hex SHA-256 digest of a single file."""
+    h = hashlib.sha256()
+    with open(path, 'rb') as f:
+        for b in iter(lambda: f.read(1 << 20), b''):
+            h.update(b)
+    return h.hexdigest()
+
+
+def _read_text(path) -> str:
+    with open(path, encoding='utf-8') as f:
+        return f.read()
+
+
+def dir_id(path: str) -> str:
+    """Identify a directory, so that the same path on another machine is not taken for it."""
+    st, machine = os.stat(path), ''
+    try:
+        with open('/etc/machine-id', encoding='ascii') as f:
+            machine = f.read().strip()               # cloned machines and containers may share it
+    except (OSError, ValueError):
+        pass
+    born = getattr(st, 'st_birthtime', '')           # macOS: the hostname there can change with the network
+    return hashlib.sha256(f"{machine}:{born or socket.gethostname()}:{st.st_ino}".encode()).hexdigest()[:24]
+
+
+def same_dir(a: str, b: str) -> bool:
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return False
+
+
+def link_dir(src: str, dst: str) -> bool:
+    """Make `dst` a link to the directory `src`, unless something is there already. Return whether both are the same directory.
+
+    The link ends in `/.`, which tells it from links that a user made (see `own_link`). It takes the place of earlier links that lead
+    nowhere or to directories below `src`, because it leads there as well. Nothing else is removed, not even an empty directory."""
+    if same_dir(src, dst):
+        return True
+    above = [os.path.dirname(dst)]
+    while (up := os.path.dirname(above[-1])) != above[-1]:
+        above.append(up)
+    if os.path.join(os.path.realpath(dst), '').startswith(os.path.join(os.path.realpath(src), '')) or any(map(own_link, above)):
+        return False                                     # a link there would lead in circles, or get into another project
+    for pause in (0, 0.05):                              # once more, in case another process was doing the same
+        time.sleep(pause)
+        with contextlib.suppress(OSError):
+            if own_link(dst) and not os.path.exists(dst):
+                os.unlink(dst)
+        with contextlib.suppress(OSError):
+            if (links := links_in(dst)) and all(not os.path.exists(p) or same_dir(p, os.path.join(src, os.path.relpath(p, dst))) for p in links):
+                for _, dirs, files, here in os.fwalk(dst, topdown=False):    # does not follow a link that another process puts there now
+                    for name in dirs + files:
+                        if name == '.DS_Store' or own_link(name, here):
+                            os.unlink(name, dir_fd=here)
+                        elif name in dirs:
+                            os.rmdir(name, dir_fd=here)
+                os.rmdir(dst)
+        with contextlib.suppress(OSError):
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            os.symlink(os.path.join(src, '.'), dst)      # fails if anything is there
+        if same_dir(src, dst):
+            return True
+    return False
+
+
+def own_link(path: str, dir_fd: int | None = None) -> str:
+    """The directory that `path` leads to if `link_dir` made it, or ''."""
+    try:
+        target = os.readlink(path, dir_fd=dir_fd)
+    except OSError:                                      # not a link
+        return ''
+    return target[:-2] if target.endswith('/.') else ''
+
+
+def links_in(top: str) -> list[str]:
+    """The links that `link_dir` made below the directory `top`, or [] if it holds anything else, apart from what the Finder leaves."""
+    out: list[str] = []
+    if os.path.islink(top) or not os.path.isdir(top) or not os.access(top, os.R_OK | os.X_OK):
+        return out
+    for p in (os.path.join(top, name) for name in os.listdir(top) if name != '.DS_Store'):
+        if not (below := [p] if own_link(p) else links_in(p)):
+            return []
+        out += below
+    return out
+
+
+def tree_sha256(path: str) -> str:
+    """File: content sha256; directory: sha256 of sorted (relpath, file sha256) manifest."""
+    if os.path.isfile(path):
+        return fsha(path)
+    h = hashlib.sha256()
+    for d, dirs, files in sorted(os.walk(path)):
+        dirs.sort()
+        for n in sorted(files):
+            p = os.path.join(d, n)
+            h.update(f'{os.path.relpath(p, path)}\0{fsha(p)}\n'.encode())
+    return h.hexdigest()
+
+
+def _read_json(path, default=None):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+def _safe_log(obj):
+    """Best-effort JSON stdout log; never crash the agent if agent.out hits EDQUOT/ENOSPC."""
+    try:
+        print(json.dumps(obj, ensure_ascii=False), flush=True)
+    except OSError:
+        pass
+
+
+def _write_json(path, obj):
+    tmp = path + '.tmp'
+    try:
+        with open(tmp, 'w') as f:
+            json.dump(obj, f)
+        os.replace(tmp, path)
+    except OSError:
+        try:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
 # -------------------- processes.py: What /proc says about processes: which job they belong to, how much memory and CPU they use, and how to stop them.
 
 MEM_FILE_FRAC = float(os.environ.get('XK_MEM_FILE_FRAC', '0.3'))
@@ -453,7 +587,7 @@ class CapabilityMixin:
             'exec "$REAL_BWRAP" "$@"\n'
         )
         try:
-            cur = open(wp, encoding='utf-8').read() if os.path.exists(wp) else None
+            cur = _read_text(wp) if os.path.exists(wp) else None
         except OSError:
             cur = None
         if cur != script:
@@ -462,135 +596,6 @@ class CapabilityMixin:
             os.chmod(wp + '.tmp', 0o755)
             os.replace(wp + '.tmp', wp)
         return bdir
-
-
-# -------------------- files.py: Small JSON files, fingerprints of files and directories, and links between directories.
-
-def fsha(path: str) -> str:
-    """Return hex SHA-256 digest of a single file."""
-    h = hashlib.sha256()
-    with open(path, 'rb') as f:
-        for b in iter(lambda: f.read(1 << 20), b''):
-            h.update(b)
-    return h.hexdigest()
-
-
-def dir_id(path: str) -> str:
-    """Identify a directory, so that the same path on another machine is not taken for it."""
-    st, machine = os.stat(path), ''
-    try:
-        with open('/etc/machine-id', encoding='ascii') as f:
-            machine = f.read().strip()               # cloned machines and containers may share it
-    except (OSError, ValueError):
-        pass
-    born = getattr(st, 'st_birthtime', '')           # macOS: the hostname there can change with the network
-    return hashlib.sha256(f"{machine}:{born or socket.gethostname()}:{st.st_ino}".encode()).hexdigest()[:24]
-
-
-def same_dir(a: str, b: str) -> bool:
-    try:
-        return os.path.samefile(a, b)
-    except OSError:
-        return False
-
-
-def link_dir(src: str, dst: str) -> bool:
-    """Make `dst` a link to the directory `src`, unless something is there already. Return whether both are the same directory.
-
-    The link ends in `/.`, which tells it from links that a user made (see `own_link`). It takes the place of earlier links that lead
-    nowhere or to directories below `src`, because it leads there as well. Nothing else is removed, not even an empty directory."""
-    if same_dir(src, dst):
-        return True
-    above = [os.path.dirname(dst)]
-    while (up := os.path.dirname(above[-1])) != above[-1]:
-        above.append(up)
-    if os.path.join(os.path.realpath(dst), '').startswith(os.path.join(os.path.realpath(src), '')) or any(map(own_link, above)):
-        return False                                     # a link there would lead in circles, or get into another project
-    for pause in (0, 0.05):                              # once more, in case another process was doing the same
-        time.sleep(pause)
-        with contextlib.suppress(OSError):
-            if own_link(dst) and not os.path.exists(dst):
-                os.unlink(dst)
-        with contextlib.suppress(OSError):
-            if (links := links_in(dst)) and all(not os.path.exists(p) or same_dir(p, os.path.join(src, os.path.relpath(p, dst))) for p in links):
-                for _, dirs, files, here in os.fwalk(dst, topdown=False):    # does not follow a link that another process puts there now
-                    for name in dirs + files:
-                        if name == '.DS_Store' or own_link(name, here):
-                            os.unlink(name, dir_fd=here)
-                        elif name in dirs:
-                            os.rmdir(name, dir_fd=here)
-                os.rmdir(dst)
-        with contextlib.suppress(OSError):
-            os.makedirs(os.path.dirname(dst), exist_ok=True)
-            os.symlink(os.path.join(src, '.'), dst)      # fails if anything is there
-        if same_dir(src, dst):
-            return True
-    return False
-
-
-def own_link(path: str, dir_fd: int | None = None) -> str:
-    """The directory that `path` leads to if `link_dir` made it, or ''."""
-    try:
-        target = os.readlink(path, dir_fd=dir_fd)
-    except OSError:                                      # not a link
-        return ''
-    return target[:-2] if target.endswith('/.') else ''
-
-
-def links_in(top: str) -> list[str]:
-    """The links that `link_dir` made below the directory `top`, or [] if it holds anything else, apart from what the Finder leaves."""
-    out: list[str] = []
-    if os.path.islink(top) or not os.path.isdir(top) or not os.access(top, os.R_OK | os.X_OK):
-        return out
-    for p in (os.path.join(top, name) for name in os.listdir(top) if name != '.DS_Store'):
-        if not (below := [p] if own_link(p) else links_in(p)):
-            return []
-        out += below
-    return out
-
-
-def tree_sha256(path: str) -> str:
-    """File: content sha256; directory: sha256 of sorted (relpath, file sha256) manifest."""
-    if os.path.isfile(path):
-        return fsha(path)
-    h = hashlib.sha256()
-    for d, dirs, files in sorted(os.walk(path)):
-        dirs.sort()
-        for n in sorted(files):
-            p = os.path.join(d, n)
-            h.update(f'{os.path.relpath(p, path)}\0{fsha(p)}\n'.encode())
-    return h.hexdigest()
-
-
-def _read_json(path, default=None):
-    try:
-        with open(path) as f:
-            return json.load(f)
-    except (OSError, ValueError):
-        return default
-
-
-def _safe_log(obj):
-    """Best-effort JSON stdout log; never crash the agent if agent.out hits EDQUOT/ENOSPC."""
-    try:
-        print(json.dumps(obj, ensure_ascii=False), flush=True)
-    except OSError:
-        pass
-
-
-def _write_json(path, obj):
-    tmp = path + '.tmp'
-    try:
-        with open(tmp, 'w') as f:
-            json.dump(obj, f)
-        os.replace(tmp, path)
-    except OSError:
-        try:
-            if os.path.exists(tmp):
-                os.unlink(tmp)
-        except OSError:
-            pass
-        raise
 
 
 # -------------------- code_sync.py: Bring the code of a job to its directory on this node, without touching files that x-sched did not write.
@@ -1420,7 +1425,7 @@ class GpuMixin:
 
     def _gpus_from_statusfile(self, path):
         """`gpu_state` of a node where another program writes the readings to a file. None if they are old, marked as not ok, or not readings."""
-        st = json.load(open(path))
+        st = json.loads(_read_text(path))
         try:
             if not st.get('ok', True) or time.time() - st.get('ts', 0) > 180:
                 return None
@@ -1712,7 +1717,7 @@ class GpuMixin:
                         for k, v in rows.items() if isinstance(v, dict)], {}
             return [], {}
         if src.startswith('statusfile:'):
-            st = json.load(open(src.split(':', 1)[1]))
+            st = json.loads(_read_text(src.split(':', 1)[1]))
             rows = st.get('gpus') or {next(iter(self.gpus), '0'): st}
             age = time.time() - st.get('ts', 0)
             return [dict(i=str(k), used=float(v['mem_used_mib']), total=float(v.get('mem_total_mib') or self.gpus.get(str(k), {}).get('total_gib', 24) * 1024),
@@ -1762,10 +1767,7 @@ class GpuMixin:
             g = res.get(uuids.get(gu))
             if g is None:
                 continue
-            try:
-                uid = os.stat(f'/proc/{pid}').st_uid
-            except OSError:
-                uid = None
+            uid = _proc_uid(pid, self.proc)
             pg = self._resolve_job_pid(pid, mine_pg)
             if uid == me or pg in mine_pg:
                 g['own_mib'] += mib
@@ -1782,11 +1784,7 @@ class GpuMixin:
                         user = pwd.getpwuid(uid).pw_name if uid is not None else '?'
                     except KeyError:
                         user = f'uid{uid}'
-                    try:
-                        comm = open(f'/proc/{pid}/comm').read().strip()
-                    except OSError:
-                        comm = '?'
-                    g['other_procs'].append(dict(user=user, pid=pid, mib=mib, comm=comm))
+                    g['other_procs'].append(dict(user=user, pid=pid, mib=mib, comm=_read_proc(os.path.join(self.proc, str(pid), 'comm'), '?').strip()))
         return res
 
 
@@ -2210,7 +2208,7 @@ class JobEnvMixin:
         d = self.path('runtime')
         os.makedirs(d, exist_ok=True)
         p = os.path.join(d, 'sitecustomize.py')
-        if not os.path.exists(p) or open(p).read() != TORCH_STARTUP:
+        if not os.path.exists(p) or _read_text(p) != TORCH_STARTUP:
             with open(p + '.tmp', 'w') as f:
                 f.write(TORCH_STARTUP)
             os.replace(p + '.tmp', p)
@@ -2920,13 +2918,13 @@ class JobUsageMixin:
 def effective_available_gib():
     """Return (available, total) GiB: min of MemAvailable and cgroup headroom (limit - (current - inactive_file)); uses vm_stat on macOS."""
     if os.path.exists('/proc/meminfo'):
-        mi = {l.split(':')[0]: int(l.split()[1]) for l in open('/proc/meminfo')}
+        mi = {l.split(':')[0]: int(l.split()[1]) for l in _read_text('/proc/meminfo').splitlines()}
         avail, total = mi.get('MemAvailable', 0) * 1024, mi.get('MemTotal', 0) * 1024
         try:
-            mx = open('/sys/fs/cgroup/memory.max').read().strip()
+            mx = _read_text('/sys/fs/cgroup/memory.max').strip()
             if mx.isdigit():
-                cur = int(open('/sys/fs/cgroup/memory.current').read().strip() or 0)
-                inactive = next((int(l.split()[1]) for l in open('/sys/fs/cgroup/memory.stat') if l.startswith('inactive_file ')), 0)
+                cur = int(_read_text('/sys/fs/cgroup/memory.current').strip() or 0)
+                inactive = next((int(l.split()[1]) for l in _read_text('/sys/fs/cgroup/memory.stat').splitlines() if l.startswith('inactive_file ')), 0)
                 avail, total = min(avail, max(0, int(mx) - (cur - inactive))), min(total, int(mx))
         except (OSError, ValueError):
             pass
@@ -3067,16 +3065,16 @@ class TelemetryMixin:
         """Return (busy_s, total_s, cores); uses cgroup CPU quota when configured."""
         quota = None
         try:
-            q, per = open('/sys/fs/cgroup/cpu.max').read().split()[:2]
+            q, per = _read_text('/sys/fs/cgroup/cpu.max').split()[:2]
             quota = None if q == 'max' else int(q) / int(per)
         except (OSError, ValueError):
             pass
         if quota:
-            us = next(int(l.split()[1]) for l in open('/sys/fs/cgroup/cpu.stat') if l.startswith('usage_usec'))
+            us = next(int(l.split()[1]) for l in _read_text('/sys/fs/cgroup/cpu.stat').splitlines() if l.startswith('usage_usec'))
             return us / 1e6, time.time() * quota, quota
         if not os.path.exists('/proc/stat'):      # macOS: no /proc; report 0 busy time rather than failing telemetry
             return 0.0, time.time() * (os.cpu_count() or 1), float(os.cpu_count() or 1)
-        v = list(map(int, open('/proc/stat').readline().split()[1:]))
+        v = list(map(int, _read_text('/proc/stat').split('\n', 1)[0].split()[1:]))
         hz = os.sysconf('SC_CLK_TCK')
         return (sum(v) - v[3] - v[4]) / hz, sum(v) / hz, float(os.cpu_count() or 1)
 
@@ -3693,7 +3691,7 @@ class RunnerMixin:
             if (j.get('term_at') or 'yield_before' in j) and group_alive(j['pid']):
                 continue                 # wrapper exited while child processes in the group are still shutting down
             try:
-                rc = int(open(j['rcf']).read().strip())
+                rc = int(_read_text(j['rcf']).strip())
             except (OSError, ValueError):
                 rc = -signal.SIGKILL if j.get('kill_at') else -1
             self.finish(j, rc)
@@ -4149,7 +4147,7 @@ class Agent(RunnerMixin, CodeSyncMixin, JobEnvMixin, JobProcessMixin, JobUsageMi
 
     def __init__(self, cfg_path: str):
         self.cfg_path = os.path.abspath(cfg_path)
-        cfg = self.cfg = json.load(open(cfg_path))
+        cfg = self.cfg = json.loads(_read_text(cfg_path))
         self.host, self.root, self.work = cfg['host'], _settle_root(cfg['root']), os.path.normpath(os.path.expanduser(cfg['work']))
         # Append configured extra_path entries to PATH so non-login shells find user-installed tools (e.g., ~/.local/bin/bwrap).
         for d in cfg.get('extra_path') or []:
@@ -4181,7 +4179,7 @@ class Agent(RunnerMixin, CodeSyncMixin, JobEnvMixin, JobProcessMixin, JobUsageMi
         self.d_zombies, self._proc_cpu_hist, self._d_state_hist = [], {}, {}      # old processes to report, and what the last look at them has seen
         self._scan_thread, self._scan_hangs = MayHang(), False
         self.io_health, self._probe_thread = None, MayHang()                      # what the last measurement of shared storage has found
-        self.sha = hashlib.sha256(open(os.path.abspath(__file__), 'rb').read()).hexdigest()
+        self.sha = fsha(os.path.abspath(__file__))
         self.adopt()
 
     # ------------------------------------------------------------ State persistence

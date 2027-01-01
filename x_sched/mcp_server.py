@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import Any, BinaryIO, NamedTuple
 
 from . import __version__
-from .client import hub_api, job_command, job_report, send_code, user_errors
+from .client import checks, hub_api, job_command, job_report, job_spec, send_code, user_errors
 from .cluster.nodes import add_node
 from .kernel import job_env, provenance as prov_mod, schema as schema_mod, workdir as workdir_mod
 
@@ -69,6 +69,12 @@ TOOLS: list[dict[str, Any]] = [
                     "description": "Environment variables for the job: NAME=VALUE, or only NAME for the value that this session has, which keeps a secret out of "
                                    "the conversation. Of the others, the job gets only the active virtual or conda environment.",
                 },
+                "headers": {
+                    "type": "object",
+                    "additionalProperties": {"type": ["string", "number", "boolean"]},
+                    "description": "What a script says in lines `# name=value`, for what has no argument here, such as {\"kind\": \"eval\", \"est_h\": 2, "
+                                   "\"outputs\": \"results/run1\"}. docs/job-headers.md lists them. Clusters with a strict policy reject jobs without some of them, and say which.",
+                },
                 "name": {"type": "string", "description": "Optional job name (auto-generated if omitted)."},
                 "gpu_gib": {"type": "number", "description": "VRAM per GPU in GiB (0 for CPU-only; default 4.0 for GPU jobs)."},
                 "gpus": {"type": "integer", "description": "Number of GPUs on a single host for gang scheduling (default 1)."},
@@ -83,8 +89,8 @@ TOOLS: list[dict[str, Any]] = [
                     "description": "Optional list of parent job names that must finish first.",
                 },
                 "retries": {"type": "integer", "description": "If the job fails, run it again from the start, up to so many times (default 0: a job runs once)."},
-                "line": {"type": "string", "description": "Project line / fair-share group (default 'default')."},
-                "priority": {"type": "integer", "description": "Priority (lower runs first; default 5)."},
+                "line": {"type": "string", "description": "Project line / fair-share group (default: what `# line=` in the script says, or 'default')."},
+                "priority": {"type": "integer", "description": "Priority (lower runs first; default: what `# priority=` in the script says, or 5)."},
                 "exclusive": {"type": "boolean", "description": "Request exclusive whole-GPU access."},
                 "agent": {"type": "string", "description": "Submitting coding agent name (e.g. antigravity, codex, claude-code, opencode, cursor)."},
                 "session_id": {"type": "string", "description": "Submitting conversation/session ID (shown on dashboard hover)."},
@@ -276,12 +282,13 @@ class _Script(NamedTuple):
     command: str            # what it runs: `cmd`, or the path of the script
     path: str               # the shell script whose headers count, or ''
     text: str
-    header: dict            # what the headers in `text` say
+    by_name: dict           # the header fields in `headers`
+    header: dict            # these, and what the headers in `text` say
 
 
 def _read_script(args: dict[str, Any]) -> _Script:
     """Check `cmd` and `script_path` and read what they name. Raises ValueError."""
-    cmd = str(args.get("cmd") or "").strip()
+    cmd, by_name = str(args.get("cmd") or "").strip(), job_spec.headers_by_name(args.get("headers") or {})
     script_path = str(args.get("script_path") or "").strip()
     if bool(cmd) == bool(script_path):
         raise ValueError("Provide exactly one of `cmd` or `script_path`.")
@@ -295,7 +302,7 @@ def _read_script(args: dict[str, Any]) -> _Script:
         if p.suffix == ".py":
             raise ValueError(f"script_path takes a shell script. For {p.name}, pass cmd, such as: python {script_path}")
         text = p.read_text(encoding="utf-8")
-        return _Script([str(p)], str(p), str(p), text, schema_mod.header(text))
+        return _Script([str(p)], str(p), str(p), text, by_name, {**schema_mod.header(text), **by_name})
 
     try:
         tokens = shlex.split(cmd)
@@ -307,15 +314,16 @@ def _read_script(args: dict[str, Any]) -> _Script:
         header = schema_mod.header(text)
     except ValueError as exc:
         raise ValueError(f"{called}: {exc}" if called else str(exc)) from None
-    return _Script(tokens, cmd, called, text, header)
+    return _Script(tokens, cmd, called, text, by_name, {**header, **by_name})
 
 
 def _job_header(args: dict[str, Any], script: _Script) -> tuple[dict[str, Any], int]:
     """The header fields that the arguments ask for, and the number of GPUs."""
     return job_command.job_header(
         script.text,
-        line=str(args.get("line") or "default"),
-        priority=int(args.get("priority") if args.get("priority") is not None else 5),
+        script.by_name,
+        line=str(args["line"]) if args.get("line") else None,
+        priority=int(args["priority"]) if args.get("priority") is not None else None,
         cpu_only=bool(args.get("cpu_only")),
         gpu_gib=args.get("gpu_gib"),
         gpus=args.get("gpus"),
@@ -371,6 +379,11 @@ def _tool_run_job(args: dict[str, Any]) -> dict[str, Any]:
     warnings = job_command.header_warnings(script.path) + job_command.unread_headers([script.command], wanted or project)
     env_dir = workdir_mod.absolute(wanted or str(script.header.get("workdir") or "") or project)
     warnings += job_command.env_warnings(script.text, env_dir, passed, location.get("dir_files"), {**script.header, **header})
+    try:
+        checks.ask_gates([task], root=env_dir, actor=actor, say=warnings.append)
+    except checks.Rejected as refused:
+        return {"ok": False, "name": job_name, "rejected": refused.reasons, "hint": "What is missing goes into `headers`, or into the script as a line `# name=value`.",
+                **({"warnings": warnings} if warnings else {})}
     if not location.get("workdir"):
         send_code.ship_code([task], wanted or project, say=warnings.append)
     res = cli.call("POST", "/v1/submit", {"tasks": [task], "actor": actor})
@@ -559,6 +572,10 @@ def _arguments(tool: str, args: dict[str, Any]) -> dict[str, Any]:
                 value = [value]
             if not isinstance(value, list) or not all(isinstance(x, (str, int, float)) for x in value):
                 raise ValueError(f"{name} takes a list of strings" + (', such as ["LR=0.1", "WANDB_API_KEY"]' if name == "env" else ""))
+        elif want == "object":
+            value = [value] if isinstance(value, str) else value
+            if not isinstance(value, dict) and not (isinstance(value, list) and all(isinstance(x, str) for x in value)):
+                raise ValueError(f'{name} takes an object, such as {{"kind": "eval", "est_h": 2}}')
         elif want == "boolean" and not isinstance(value, bool):
             if str(value).lower() not in ("true", "false", "1", "0"):
                 raise ValueError(f"{name} takes true or false, not {json.dumps(value, ensure_ascii=False)}")

@@ -31,7 +31,7 @@ class ArgumentTests(unittest.TestCase):
             res = call(tool, **{name: 1})
             self.assertEqual((res["ok"], res["isError"]), (False, True))
             self.assertIn(said, res["error"])
-        like = dict(string="x", array=["x", 1], boolean=False, integer=1, number="12G")
+        like = dict(string="x", array=["x", 1], object={"x": 1}, boolean=False, integer=1, number="12G")
         for tool in mcp_server.TOOLS:
             args = {name: like[about["type"]] for name, about in tool["inputSchema"]["properties"].items()}
             self.assertEqual(mcp_server._arguments(tool["name"], args), args)

@@ -343,7 +343,8 @@ def header_names() -> set[str]:
 
 def header_lines(text: str) -> list[str]:
     """The lines of a script that set a header."""
-    return [line for line in text.splitlines() if (m := re.match(r'\s*#+\s*(\w+)\s*=', line)) and m[1] in HEADER_DEFAULTS]
+    known = header_names()
+    return [line for line in text.splitlines() if (m := re.match(r'\s*#+\s*(\w+)\s*=', line)) and m[1] in known]
 
 
 _OFTEN_MEANT = {**dict.fromkeys(('gpu', 'gpu_mem', 'gpu_memory', 'vram'), 'gpu_gib'), **dict.fromkeys(('mem', 'memory', 'ram', 'host_mem'), 'host_mem_gib'),

@@ -11,8 +11,7 @@ implement the same :class:`Gate` protocol::
 
 Custom gates can be registered:
   1. Programmatically via ``registry.register(MyGate())``
-  2. Via ``cluster.json`` / ``hub.json`` config: ``"gates": ["my_pkg.gates:MyGate"]``
-     (or ``defaults.gates``)
+  2. Via ``cluster.json``: ``"gates": ["my_pkg.gates:MyGate"]`` (or ``defaults.gates``)
   3. Via environment variable: ``XK_GATES="my_pkg.gates:MyGate,other:check_fn"``
   4. Via Python package entry points under group ``x_sched.gates``
 """
@@ -380,20 +379,14 @@ def reset() -> None:
 
 def load_configured_gates(
     profile: Mapping[str, object] | None = None,
-    hub_cfg: Mapping[str, object] | None = None,
     env: Mapping[str, str] | None = None,
     *,
     include_entry_points: bool = True,
     registry: GateRegistry | None = None,
 ) -> GateRegistry:
-    """Populate ``registry`` (default: global registry) with any config/env/entry-point gates."""
+    """Populate ``registry`` (default: global registry) with the gates of cluster.json (``profile``), XK_GATES and the entry points."""
     reg = _DEFAULT_REGISTRY if registry is None else registry
     if include_entry_points:
         reg.load_entry_points()
-    if isinstance(profile, Mapping):
-        reg.load_from_config(profile, env=env)
-    if isinstance(hub_cfg, Mapping):
-        reg.load_from_config(hub_cfg, env=env)
-    if profile is None and hub_cfg is None:
-        reg.load_from_config(None, env=env)
+    reg.load_from_config(profile, env=env)
     return reg

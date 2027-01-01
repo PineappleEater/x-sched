@@ -19,7 +19,7 @@ from .background import MayHang
 from .capabilities import CapabilityMixin
 from .code_sync import CodeSyncMixin
 from .failures import FailureMixin
-from .files import _read_json, _safe_log, _write_json
+from .files import _read_json, _read_text, _safe_log, _write_json, fsha
 from .gpus import GpuMixin, _job_gpu_list
 from .hub_client import Client, UnverifiedHub
 from .job_env import JobEnvMixin
@@ -50,7 +50,7 @@ class Agent(RunnerMixin, CodeSyncMixin, JobEnvMixin, JobProcessMixin, JobUsageMi
 
     def __init__(self, cfg_path: str):
         self.cfg_path = os.path.abspath(cfg_path)
-        cfg = self.cfg = json.load(open(cfg_path))
+        cfg = self.cfg = json.loads(_read_text(cfg_path))
         self.host, self.root, self.work = cfg['host'], _settle_root(cfg['root']), os.path.normpath(os.path.expanduser(cfg['work']))
         # Append configured extra_path entries to PATH so non-login shells find user-installed tools (e.g., ~/.local/bin/bwrap).
         for d in cfg.get('extra_path') or []:
@@ -82,7 +82,7 @@ class Agent(RunnerMixin, CodeSyncMixin, JobEnvMixin, JobProcessMixin, JobUsageMi
         self.d_zombies, self._proc_cpu_hist, self._d_state_hist = [], {}, {}      # old processes to report, and what the last look at them has seen
         self._scan_thread, self._scan_hangs = MayHang(), False
         self.io_health, self._probe_thread = None, MayHang()                      # what the last measurement of shared storage has found
-        self.sha = hashlib.sha256(open(os.path.abspath(__file__), 'rb').read()).hexdigest()
+        self.sha = fsha(os.path.abspath(__file__))
         self.adopt()
 
     # ------------------------------------------------------------ State persistence

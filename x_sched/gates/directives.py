@@ -93,11 +93,11 @@ def positive(v):
 
 
 def job_gpu_h(h):
-    """The GPU hours that a job expects to need, with all items of an array: 1 per item if it does not say, 0 without a GPU."""
+    """The GPU hours that a job expects to need, with all of its GPUs and all items of an array: 1 for each if it does not say, 0 without a GPU."""
     if float(h.get('gpu_gib') or 0) <= 0:
         return 0.0
     est = float(h.get('est_s') or 0) or float(h.get('est_h') or 0) * 3600 or 3600.0
-    return est * max(1, int(h.get('items') or 0)) / 3600
+    return est * max(1, int(h.get('items') or 0)) * max(1, int(h.get('gpus') or 0)) / 3600
 
 
 def is_probe(name, d):

@@ -26,6 +26,7 @@ import sqlite3
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 from ..cluster import cluster_json
 from .schema import calib_key, family as task_family
@@ -614,7 +615,7 @@ def main(argv=None) -> int:
         relay_bw = {}
         if os.path.isfile(a.relay_bw):
             try:
-                relay_bw = json.load(open(a.relay_bw))
+                relay_bw = json.loads(Path(a.relay_bw).read_text(encoding='utf-8'))
             except ValueError:
                 relay_bw = {}
         st = build_stats(tasks, arc["attempts"] + hot["attempts"], arc["events"], hot["tiers"], relay_bw,

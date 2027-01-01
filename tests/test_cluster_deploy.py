@@ -124,13 +124,12 @@ class ClusterConfigAndDeployTests(unittest.TestCase):
         os.environ["XK_PERF_GATE_MODE"] = "warn"
         err_buf = io.StringIO()
         with redirect_stderr(err_buf):
-            verdict = checks.perf_check(specs)
-        self.assertEqual(verdict, "warn")
-        self.assertIn("[perf_gate warn]", err_buf.getvalue())
+            self.assertEqual(checks.ask_gates(specs)["perf_gate"].verdict, "warn")
+        self.assertIn("Warning: perf_gate: ", err_buf.getvalue())
 
         os.environ["XK_PERF_GATE_MODE"] = "enforce"
         with self.assertRaises(SystemExit):
-            checks.perf_check([{
+            checks.ask_gates([{
                 "name": "untagged-gpu-job-2",
                 "script": "#!/usr/bin/env bash\npython3 -c 'print(1)'\n",
                 "header": {"gpu_gib": 8.0, "cpu": 4, "est_h": 0.5},
