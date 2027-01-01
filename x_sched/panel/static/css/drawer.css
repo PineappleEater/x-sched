@@ -1,0 +1,339 @@
+/* The panels that slide in from the right (drawer.js): the alerts and a machine. */
+
+.scrim {
+  position: fixed;
+  inset: 0;
+  z-index: 70;
+  background: rgba(8, 9, 12, 0.5);
+  backdrop-filter: blur(2px);
+}
+.drawer {
+  position: fixed;
+  inset: 0 0 0 auto;
+  z-index: 71;
+  display: flex;
+  flex-direction: column;
+  width: min(420px, 100vw);
+  border-left: 1px solid var(--border-strong);
+  background: var(--surface);
+  box-shadow: var(--shadow);
+  animation: slide-in 0.3s;
+}
+@keyframes slide-in {
+  from {
+    transform: translateX(40px);
+    opacity: 0;
+  }
+}
+.drawer > header {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--border);
+}
+.drawer h2 {
+  font-size: 18px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+.drawer .close {
+  flex: none;
+  width: 32px;
+  height: 32px;
+  margin-left: auto;
+  padding: 0;
+  font-size: 18px;
+}
+.drawer-body {
+  flex: 1;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+/* ---------- alerts ---------- */
+
+.alert-tools {
+  display: flex;
+  gap: 8px;
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--border);
+}
+#alerts {
+  padding: 0;
+  list-style: none;
+}
+#alerts > li:not(.empty) {
+  display: flex;
+  gap: 8px;
+  padding: 8px 16px;
+  border-bottom: 1px solid var(--border);
+}
+#alerts > li:hover {
+  background: var(--raised);
+}
+#alerts > li.read {
+  opacity: 0.55;
+}
+#alerts time {
+  width: 40px;
+  color: var(--text-3);
+  font-size: 12px;
+  line-height: 19px;
+}
+#alerts .dot {
+  width: 7px;
+  height: 7px;
+  margin-top: 6px;
+}
+#alerts .dot.warn {
+  background: var(--amber);
+}
+#alerts .dot.quiet {
+  background: var(--others);
+}
+#alerts p {
+  font-size: 12.5px;
+  line-height: 19px;
+  overflow-wrap: anywhere;
+}
+#alerts small {
+  color: var(--text-3);
+  font-size: 11.5px;
+}
+
+/* ---------- a machine (machine-drawer.js) ---------- */
+
+#machine-drawer {
+  width: min(560px, 100vw);
+}
+#machine-drawer h2::before {
+  content: "";
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  margin-right: 8px;
+  border-radius: 50%;
+  background: var(--c);
+}
+#machine-drawer > header small {
+  color: var(--text-3);
+  font-size: 12px;
+}
+.machine-dots {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 4px;
+  max-width: 45%;
+  margin-left: auto;
+}
+.machine-dots > button {
+  width: 20px;
+  height: 20px;
+  padding: 5px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: radial-gradient(circle closest-side, var(--c) 92%, transparent) content-box;
+}
+.machine-dots > button[aria-pressed="true"] {
+  border-color: var(--c);
+}
+#machine-drawer .close {
+  margin-left: 8px;
+}
+.gpu-tabs {
+  display: flex;
+  gap: 6px;
+  padding: 10px 16px;
+  overflow-x: auto;
+  border-bottom: 1px solid var(--border);
+  scrollbar-width: none;
+}
+.gpu-tabs > button {
+  display: flex;
+  flex: 1 0 52px;
+  flex-direction: column;
+  align-items: center;
+  padding: 4px 6px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  color: var(--text-2);
+  font-size: 12px;
+  line-height: 17px;
+}
+.gpu-tabs > button[aria-pressed="true"] {
+  border-color: var(--accent);
+  color: var(--text);
+}
+.gpu-tabs .num {
+  color: var(--text-3);
+  font-size: 11px;
+}
+#machine-drawer > .drawer-body {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 16px;
+  padding: 16px;
+}
+#machine-drawer .seg {
+  align-self: flex-start;
+}
+#machine-drawer .meters {
+  padding: 0;
+}
+#machine-drawer h3 {
+  margin: 16px 0 4px;
+  color: var(--text-2);
+  font-size: 12px;
+  font-weight: 600;
+}
+#machine-drawer h3:first-child {
+  margin-top: 0;
+}
+.compute > .meter-head {
+  margin-top: 8px;
+}
+.compute-lines {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 14px;
+  margin-top: 6px;
+  color: var(--text-3);
+  font-size: 11.5px;
+}
+
+.drawer-jobs {
+  padding: 0;
+  list-style: none;
+}
+.drawer-jobs > li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 104px 74px 56px;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 0;
+  color: var(--text-2);
+  font-size: 11.5px;
+}
+.drawer-jobs > li + li {
+  border-top: 1px solid var(--border);
+}
+.drawer-jobs .mono {
+  display: block;
+  color: var(--text);
+}
+.drawer-jobs > li > .num {
+  text-align: right;
+  white-space: nowrap;
+}
+
+.hour-legend {
+  display: flex;
+  gap: 16px;
+  margin-bottom: 8px;
+  color: var(--text-3);
+  font-size: 11.5px;
+}
+.hour-legend i {
+  display: inline-block;
+  width: 14px;
+  height: 7px;
+  margin-right: 6px;
+  border-radius: 2px;
+}
+.hour-legend i.util {
+  height: 2px;
+  background: var(--green);
+  vertical-align: middle;
+}
+.hour-legend i.own {
+  background: color-mix(in srgb, var(--accent) 45%, transparent);
+}
+.hour-legend i.other {
+  background: color-mix(in srgb, var(--others) 60%, transparent);
+}
+.hour + .hour {
+  margin-top: 10px;
+}
+.hour-chart {
+  display: block;
+  width: 100%;
+  border-radius: 6px;
+  background: var(--raised);
+}
+.hour-chart .util {
+  fill: none;
+  stroke: var(--green);
+  stroke-width: 1.5;
+}
+.hour-chart .own {
+  fill: color-mix(in srgb, var(--accent) 45%, var(--raised));
+}
+.hour-chart .other {
+  fill: color-mix(in srgb, var(--others) 60%, var(--raised));
+}
+
+.facts {
+  margin: 0 0 12px;
+}
+.facts > div {
+  display: flex;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 6px 0;
+  border-bottom: 1px solid var(--border);
+  color: var(--text-2);
+  font-size: 12px;
+}
+.facts dd {
+  margin: 0;
+  color: var(--text);
+  text-align: right;
+}
+
+.speed {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+.speed .clip {
+  width: 45%;
+  max-width: 0;
+}
+.speed + p {
+  margin-top: 12px;
+  color: var(--text-3);
+  font-size: 12px;
+}
+.speed :is(th, td) {
+  padding: 6px 4px;
+  border-bottom: 1px solid var(--border);
+  text-align: left;
+}
+.speed th {
+  color: var(--text-3);
+  font-weight: 500;
+}
+.stack > span {
+  display: block;
+}
+.stack i {
+  font-style: normal;
+}
+.stack i.more {
+  color: var(--green-text);
+}
+
+@media (max-width: 760px) {
+  .drawer {
+    inset: auto 0 0;
+    width: 100%;
+    height: 86dvh;
+    border-top: 1px solid var(--border-strong);
+    border-left: 0;
+    border-radius: 12px 12px 0 0;
+  }
+}

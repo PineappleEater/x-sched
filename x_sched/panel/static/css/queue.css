@@ -1,0 +1,150 @@
+/* The queue, and the jobs in general (queue.js, issuer.js). */
+
+#section-queue > summary {
+  cursor: pointer;
+  list-style: none;
+}
+#section-queue > summary::-webkit-details-marker {
+  display: none;
+}
+#section-queue > summary::after {
+  content: "▾";
+  color: var(--text-3);
+  font-size: 12px;
+  transition: transform 0.2s;
+}
+#section-queue:not([open]) > summary::after {
+  transform: rotate(-90deg);
+}
+.queue-panel {
+  padding: 16px;
+}
+.queue-tools {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+#queue {
+  overflow-x: auto;
+}
+#queue table {
+  width: 100%;
+  min-width: 880px;
+  border-collapse: collapse;
+  table-layout: fixed;
+  font-size: 12px;
+}
+#queue th {
+  padding: 8px;
+  border-bottom: 1px solid var(--border);
+  text-align: left;
+}
+#queue th button {
+  padding: 0;
+  color: var(--text-3);
+  white-space: nowrap;
+}
+#queue th button:hover {
+  color: var(--text);
+}
+#queue th i {
+  margin-left: 4px;
+  font-size: 10px;
+  font-style: normal;
+  opacity: 0.3;
+}
+#queue th:not([aria-sort="none"]) i {
+  opacity: 1;
+}
+#queue .right {
+  text-align: right;
+}
+#queue td {
+  height: 43px;
+  padding: 8px;
+}
+#queue tr[data-open] {
+  cursor: pointer;
+}
+#queue tr[data-open]:is(:hover, [aria-expanded="true"]),
+.job-more {
+  background: var(--raised);
+}
+#queue td b {
+  font-weight: 600;
+}
+#queue .gib {
+  color: var(--violet-text);
+  font-weight: 400;
+}
+#queue .cpu {
+  color: var(--green-text);
+  font-weight: 400;
+}
+.job-more dl {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+  gap: 6px 22px;
+  margin: 0;
+  padding: 0 8px 8px;
+}
+.job-more dl > div {
+  display: flex;
+  gap: 10px;
+}
+.job-more dt {
+  flex: none;
+  width: 7em;
+  color: var(--text-3);
+}
+.job-more dd {
+  min-width: 0;
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.pager {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 12px;
+  margin-top: 12px;
+  color: var(--text-3);
+  font-size: 12px;
+}
+
+.progress {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.progress > .bar {
+  flex: 1;
+  height: 4px;
+}
+.progress > .num {
+  width: 3.4em;
+  color: var(--text-2);
+  text-align: right;
+}
+
+/* Who submitted a job. */
+.issuer {
+  display: inline-block;
+  height: 16px;
+  margin-left: 5px;
+  padding: 0 5px;
+  border: 1px solid color-mix(in srgb, var(--c) 35%, transparent);
+  border-radius: 3px;
+  background: color-mix(in srgb, var(--c) 11%, transparent);
+  color: color-mix(in srgb, var(--c) 72%, var(--text));
+  font: 500 10px/15px var(--mono);
+  vertical-align: middle;
+}
+
+@media (max-width: 760px) {
+  #queue table {
+    min-width: 1040px;
+  }
+}

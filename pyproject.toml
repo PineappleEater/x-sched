@@ -25,7 +25,7 @@ dependencies = []
 
 [project.optional-dependencies]
 stats = ["numpy>=1.24"]
-dev = ["pytest>=8", "playwright>=1.45", "build>=1"]
+dev = ["pytest>=8", "build>=1"]
 
 [project.scripts]
 x-sched = "x_sched.cli:main"
@@ -38,7 +38,7 @@ version = {attr = "x_sched.__version__"}
 include = ["x_sched*"]
 
 [tool.setuptools.package-data]
-"x_sched.panel" = ["*.json", "static/*", "static/fonts/*"]
+"x_sched.panel" = ["static/*", "static/*/*"]
 "x_sched.agent" = ["*.md", "skills/*/*.md"]
 "x_sched.perf_kit" = ["*.md"]
 

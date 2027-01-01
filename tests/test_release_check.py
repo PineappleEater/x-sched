@@ -62,7 +62,8 @@ class ReleaseCheckTests(unittest.TestCase):
         self.assertIn("does not reference version '3.6.0'", says("3.6.0", "## [3.5.0] - 2027-01-02"))
 
     def test_other_scripts_only_in_translations(self):
-        for name in ("README.zh.md", "x_sched/panel/i18n.json", "x_sched/core.py"):
+        (self.root / "x_sched" / "panel" / "static" / "i18n").mkdir()
+        for name in ("README.zh.md", "x_sched/panel/static/i18n/zh.json", "x_sched/core.py"):
             (self.root / name).write_text("a = 1\n# \u4e2d\u6587\n", encoding="utf-8")
         found = check_release.check_cjk(self.root)
         self.assertEqual([(v["file"], v["sample_lines"]) for v in found["violations"]], [("x_sched/core.py", [2])])

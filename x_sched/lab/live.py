@@ -10,12 +10,11 @@ from __future__ import annotations
 import argparse
 import itertools
 import json
-import math
 import os
 import random
+import shlex
 import shutil
 import signal
-import sqlite3
 import subprocess
 import sys
 import threading
@@ -23,7 +22,7 @@ import time
 from pathlib import Path
 
 from ..cluster import deploy, render
-from ..panel import history
+from ..panel import history, past
 
 
 PKG_ROOT = Path(__file__).resolve().parent.parent.parent
@@ -70,7 +69,8 @@ def build_lab(root: Path, port: int = 18990, panel_port: int = 8799, speed: floa
     if not py.exists():
         py.symlink_to(sys.executable)                       # like an activated conda env: `python` on PATH
     shim = paths["bin"] / "x-sched"                         # CLI on PATH even from a plain checkout (no pip install)
-    shim.write_text(f'#!/bin/sh\nPYTHONPATH="{PKG_ROOT}${{PYTHONPATH:+:$PYTHONPATH}}" exec "{sys.executable}" -m x_sched "$@"\n', encoding="utf-8")
+    start = f"import sys; sys.path.insert(0, {str(PKG_ROOT)!r}); from x_sched.cli import main; sys.exit(main())"          # with PYTHONPATH, `run` would warn about it
+    shim.write_text(f'#!/bin/sh\nexec {shlex.quote(sys.executable)} -c {shlex.quote(start)} "$@"\n', encoding="utf-8")
     shim.chmod(0o755)
     for kind, doc in (("train", "Training entry point"), ("evaluate", "Evaluation entry point"), ("preprocess", "Tokenization / preprocessing")):
         (paths["work"] / f"{kind}.py").write_text(WRAPPER.format(kind=kind, doc=doc), encoding="utf-8")
@@ -233,241 +233,17 @@ def run_args(job: dict, suffix: str = "") -> list[str]:
     return a + ["--", *job["cmd"].split()]
 
 
-# ---------------------------------------------------------------- 24h realistic history seeder
-_HIST_TEMPLATES: dict[str, list[tuple[str, str, float, float, int]]] = {
-    # (job_prefix, line, vram_gib, dur_hours, cpu)
-    "32g": [
-        ("llama3-8b-probe", "nlp", 22.0, 2.2, 6),
-        ("vit-aug-ablation", "vision", 18.0, 2.8, 6),
-        ("whisper-lora-dev", "speech", 14.0, 1.9, 4),
-        ("esm2-fold-debug", "bio", 20.0, 2.5, 6),
-        ("sam2-mask-eval", "vision", 24.0, 2.1, 6),
-        ("qwen2.5-rag-eval", "nlp", 18.0, 1.8, 4),
-    ],
-    "80g": [
-        ("llama3-8b-sft", "nlp", 38.0, 4.2, 8),
-        ("vit-huge-pretrain", "vision", 40.0, 4.6, 8),
-        ("esm2-3b-finetune", "bio", 42.0, 3.8, 8),
-        ("whisper-large-v3", "speech", 32.0, 3.4, 8),
-        ("sdxl-lora-sweep", "vision", 34.0, 3.2, 8),
-        ("mistral-7b-dpo", "nlp", 39.0, 4.0, 8),
-    ],
-    "80g_coloc": [
-        ("mmlu-eval", "nlp", 14.0, 1.8, 4),
-        ("clip-retrieval", "vision", 12.0, 1.6, 4),
-        ("librispeech-eval", "speech", 10.0, 1.5, 4),
-        ("casp15-score", "bio", 14.0, 1.9, 4),
-    ],
-    "141g": [
-        ("qwen2.5-32b-sft", "nlp", 76.0, 5.5, 12),
-        ("llama3-70b-qlora", "nlp", 84.0, 6.2, 12),
-        ("alphafold-msa-ft", "bio", 72.0, 4.8, 12),
-        ("internvl-26b-sft", "vision", 78.0, 5.0, 12),
-    ],
-    "141g_coloc": [
-        ("gsm8k-eval-batch", "nlp", 18.0, 2.2, 4),
-        ("coco-det-eval", "vision", 16.0, 2.0, 4),
-        ("bio-embed-infer", "bio", 16.0, 2.4, 4),
-    ],
-    "24g": [
-        ("yolov8m-coco", "vision", 12.0, 2.4, 6),
-        ("whisper-small-ft", "speech", 11.0, 2.2, 4),
-        ("ecg-transformer", "bio", 14.0, 2.8, 6),
-        ("bert-large-ablation", "nlp", 15.0, 2.5, 6),
-        ("wav2vec2-ctc", "speech", 10.0, 2.1, 4),
-    ],
-    "cpu": [
-        ("tokenize-c4-shard", "nlp", 0.0, 2.2, 12),
-        ("pack-imagenet-wds", "vision", 0.0, 2.6, 16),
-        ("extract-mel-spec", "speech", 0.0, 1.9, 10),
-        ("msa-align-batch", "bio", 0.0, 2.8, 14),
-    ],
-}
-
-
 def seed_history(root: Path, hours: int = 24) -> int:
-    """Pre-fill `panel-history.sqlite` with a dense multi-line, multi-task 24h history so Timeline & Trends look lived-in.
-
-    Creates overlapping co-located GPU runs, CPU preprocessing runs, and consistent per-minute frames/KPIs
-    ending ~2 minutes before `now` so live jobs pick up seamlessly at `Now`. Returns number of seeded jobs.
-    """
+    """Invent the last hours of the lab, so that its charts are not empty. Returns how many jobs it made up."""
     if hours <= 0:
         return 0
-    db_path = lab_paths(root)["state"] / "panel-history.sqlite"
-    db_path.parent.mkdir(parents=True, exist_ok=True)
-    con = sqlite3.connect(str(db_path))
-    con.executescript(history.SCHEMA)
-
+    lab_paths(root)["state"].mkdir(parents=True, exist_ok=True)
     now = time.time()
-    start_ts = now - hours * 3600
-    cutoff_ts = now - 10.0                                     # seamless handoff right into live jobs
-    rng = random.Random(42)
-
-    # 1. Build a dense 24h schedule across every GPU lane (plus second co-located track on big GPUs) and CPU lanes.
-    # Each entry: (host, gpu_or_None, t0, t1, name, line, vram, cpu, util_target)
-    hist_jobs: list[tuple[str, str | None, float, float, str, str, float, int, float]] = []
-    seq = itertools.count(1)
-
-    for h, hw in NODES.items():
-        tier = hw["tier"]
-        primary_tpl = _HIST_TEMPLATES[tier]
-        coloc_tpl = _HIST_TEMPLATES.get(f"{tier}_coloc")
-        for gi in range(hw["n"]):
-            g = str(gi)
-            ext_gib, ext_util, _ = COLLEAGUES.get((h, g), (0.0, 0.0, ""))
-            if ext_gib >= 25.0:
-                # Colleague-occupied shared GPUs: leave mostly external, add 1–2 opportunistic light evals in low-util windows.
-                if gi == 1 and hours >= 8:
-                    for off_h in (hours - 4.0, hours - 14.0):
-                        if off_h > 1.5:
-                            t0 = now - off_h * 3600
-                            t1 = min(cutoff_ts, t0 + 2.2 * 3600)
-                            nm = f"shared-eval-g{gi}-{next(seq):02d}"
-                            hist_jobs.append((h, g, t0, t1, nm, "nlp", 14.0, 4, 34.0))
-                continue
-
-            # Primary track: back-to-back runs spanning the full window with realistic 3–12 min gaps between jobs.
-            cur = start_ts + rng.uniform(0, 600)
-            phase = (gi * 3 + len(h)) % len(primary_tpl)
-            step = 0
-            while cur < cutoff_ts - 900:
-                pref, line, vram, dur_h, cpu = primary_tpl[(phase + step) % len(primary_tpl)]
-                step += 1
-                dur_s = dur_h * 3600 * rng.uniform(0.75, 1.25)
-                t1 = min(cutoff_ts, cur + dur_s)
-                if t1 - cur < 900:
-                    break
-                nm = f"{pref}-r{next(seq):02d}"
-                hist_jobs.append((h, g, cur, t1, nm, line, round(vram * rng.uniform(0.9, 1.08), 1), cpu, rng.uniform(82, 96)))
-                cur = t1 + rng.uniform(180, 660)
-
-            # Secondary co-located track on big GPUs (80G A800 & 141G H200) -> multi-task stacked Gantt bars!
-            if coloc_tpl and (tier == "141g" or gi in (2, 3, 5, 6)):
-                cur = start_ts + rng.uniform(1800, 5400)
-                cstep = gi
-                while cur < cutoff_ts - 1800:
-                    pref, line, vram, dur_h, cpu = coloc_tpl[cstep % len(coloc_tpl)]
-                    cstep += 1
-                    dur_s = dur_h * 3600 * rng.uniform(0.8, 1.2)
-                    t1 = min(cutoff_ts, cur + dur_s)
-                    if t1 - cur >= 1200:
-                        nm = f"{pref}-c{next(seq):02d}"
-                        hist_jobs.append((h, g, cur, t1, nm, line, vram, cpu, rng.uniform(14, 24)))
-                    cur = t1 + rng.uniform(3600, 7200)
-
-        # CPU lane per host: preprocessing / tokenization / alignment bursts across the 24h window.
-        cpu_tpl = _HIST_TEMPLATES["cpu"]
-        cur = start_ts + rng.uniform(600, 3600)
-        cstep = len(h)
-        while cur < cutoff_ts - 1200:
-            pref, line, _v, dur_h, cpu = cpu_tpl[cstep % len(cpu_tpl)]
-            cstep += 1
-            dur_s = dur_h * 3600 * rng.uniform(0.7, 1.25)
-            t1 = min(cutoff_ts, cur + dur_s)
-            if t1 - cur >= 900:
-                nm = f"{pref}-{next(seq):02d}"
-                hist_jobs.append((h, None, cur, t1, nm, line, 0.0, min(cpu, hw["cpu"] // 3), 0.0))
-            cur = t1 + rng.uniform(1200, 3600)
-
-    # 2. Insert job rows into SQLite.
-    for h, g, t0, t1, nm, line, vram, cpu, _u in hist_jobs:
-        doc = {
-            "name": nm, "attempt": f"{nm}~1", "gpu": g, "gib": vram, "gpu_gib": vram, "gpu_gib_declared": vram,
-            "cpu": cpu, "line": line, "card": f"{line}-exp", "t0": t0, "est_h": round((t1 - t0) / 3600, 2),
-            "draining": False, "source": "xcluster", "state": "done",
-        }
-        con.execute("INSERT OR REPLACE INTO job VALUES (?,?,?,?,?,?)", (f"{nm}~1", h, g, t0, t1, json.dumps(doc)))
-
-    # 3. Synthesize consistent 1-minute `frame` and `kpi` rows from the scheduled jobs.
-    by_host_gpu: dict[tuple[str, str | None], list[tuple[float, float, str, float, int, float]]] = {}
-    for h, g, t0, t1, _nm, line, vram, cpu, util_t in hist_jobs:
-        by_host_gpu.setdefault((h, g), []).append((t0, t1, line, vram, cpu, util_t))
-
-    total_cards = sum(hw["n"] for hw in NODES.values())
-    total_gib = sum(hw["n"] * hw["total"] for hw in NODES.values())
-    t_start_m = int(start_ts // 60) * 60
-    t_end_m = int(now // 60) * 60
-    frame_rows, kpi_rows = [], []
-
-    for m_idx, tm in enumerate(range(t_start_m, t_end_m + 60, 60)):
-        pool_own_gib, pool_used_gib, pool_utils = 0.0, 0.0, []
-        pool_running, pool_own_cards, pool_idle_cards = 0, 0, 0
-        wave = math.sin(m_idx / 28.0) * 3.5 + math.cos(m_idx / 75.0) * 2.5
-
-        for h, hw in NODES.items():
-            fg, h_own, h_other, h_used, h_tot, h_utils, h_run, h_idle = [], 0.0, 0.0, 0.0, 0.0, [], 0, 0
-            for gi in range(hw["n"]):
-                g = str(gi)
-                active = [j for j in by_host_gpu.get((h, g), ()) if j[0] <= tm <= j[1]]
-                ext_gib, ext_util, _ = COLLEAGUES.get((h, g), (0.0, 0.0, ""))
-                own_by_line: dict[str, float] = {}
-                own_gib, own_util = 0.0, 0.0
-                for _t0, _t1, line, vram, _cpu, ut in active:
-                    own_gib += vram
-                    own_by_line[line] = round(own_by_line.get(line, 0.0) + vram, 2)
-                    own_util += ut
-                own_gib = min(hw["limit"], own_gib)
-                other_gib = round(ext_gib * (1.0 + 0.03 * math.sin(m_idx / 19.0 + gi)), 2) if ext_gib else 0.0
-                used_gib = min(hw["total"], round(own_gib + other_gib + 0.4, 2))
-                util = min(99.0, max(0.0, round(own_util + ext_util + (wave if (active or ext_util) else 0.0) + rng.uniform(-2.0, 2.0), 1)))
-                if not active and ext_util < 5.0:
-                    util = round(rng.uniform(0.0, 3.0), 1)
-                idle = (not active) and util < 10.0
-                fg.append({
-                    "i": g, "used": used_gib, "total": hw["total"], "own": round(own_gib, 2), "own_by_line": own_by_line,
-                    "other": other_gib, "util": util, "idle": idle, "attribution": "booked",
-                })
-                h_own += own_gib
-                h_other += other_gib
-                h_used += used_gib
-                h_tot += hw["total"]
-                h_utils.append(util)
-                h_run += len(active)
-                h_idle += int(idle)
-                pool_own_cards += int(own_gib > 0.05)
-
-            cpu_active = [j for j in by_host_gpu.get((h, None), ()) if j[0] <= tm <= j[1]]
-            cpu_own = sum(j[4] for j in cpu_active) + h_run * 3.5
-            cpu_pct = min(94.0, round(100.0 * (cpu_own + hw["cpu"] * 0.08) / hw["cpu"] + rng.uniform(-2.5, 2.5), 1))
-            mem_used = min(hw["ram"] * 0.82, round(hw["ram"] * 0.14 + h_run * 14.0 + len(cpu_active) * 18.0, 1))
-            h_run += len(cpu_active)
-            fr = {
-                "ts": tm, "source": "xcluster", "resolution_s": 60, "gpus": fg,
-                "gpu": round(sum(h_utils) / len(h_utils), 2) if h_utils else 0.0,
-                "mem": round(100.0 * h_used / max(1e-9, h_tot), 2),
-                "own": round(h_own, 2), "other": round(h_other, 2),
-                "own_cards": sum(1 for g in fg if g["own"] > 0.05),
-                "cpu": max(4.0, cpu_pct), "memory": round(100.0 * mem_used / hw["ram"], 2),
-                "running": h_run, "idle": h_idle, "n": hw["n"], "gib": round(h_tot, 1),
-                "reasons": {}, "stream_ts": tm, "source_ts": tm, "cores": hw["cpu"],
-                "memory_used_gib": mem_used, "memory_total_gib": hw["ram"], "job_source_known": True,
-                "job_line_reservations": {}, "job_reservations": {}, "cpu_own": round(min(hw["cpu"], cpu_own), 1),
-                "allowed_gpus": [str(i) for i in range(hw["n"])],
-            }
-            frame_rows.append((h, tm, json.dumps(fr, ensure_ascii=False)))
-            pool_own_gib += h_own
-            pool_used_gib += h_used
-            pool_utils.extend(h_utils)
-            pool_running += h_run
-            pool_idle_cards += h_idle
-
-        kpi = {
-            "alerts": 0, "available_cards": total_cards, "available_gib": round(total_gib, 1), "backfill": 0,
-            "colab_total_gib": 0.0, "colab_used_gib": 0.0, "coverage": len(NODES), "idle_cards": pool_idle_cards,
-            "notified": 0, "own_cards": pool_own_cards, "own_gib": round(pool_own_gib, 1),
-            "placeable_gib": round(max(0.0, total_gib - pool_used_gib), 1),
-            "pool_mem_pct": round(100.0 * pool_used_gib / max(1e-9, total_gib), 1),
-            "pool_util": round(sum(pool_utils) / max(1, len(pool_utils)), 1),
-            "queued": 3 + (m_idx % 4), "running": pool_running, "total_cards": total_cards,
-            "waiting_dep": 2 + (m_idx % 2),
-        }
-        kpi_rows.append((tm, json.dumps(kpi)))
-
-    con.executemany("INSERT OR REPLACE INTO frame VALUES (?,?,?)", frame_rows)
-    con.executemany("INSERT OR REPLACE INTO kpi VALUES (?,?)", kpi_rows)
-    con.commit()
-    con.close()
-    return len(hist_jobs)
+    jobs = past.invent_jobs(NODES, COLLEAGUES, now - hours * 3600, lambda machine, gpu: now)
+    hist = history.History(str(lab_paths(root)["state"] / "panel-history.sqlite"))
+    past.write(hist, NODES, COLLEAGUES, jobs, now - hours * 3600, now)
+    hist.db.close()
+    return len(jobs)
 
 
 def cli_env(root: Path) -> dict:

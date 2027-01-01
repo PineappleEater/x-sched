@@ -1,0 +1,277 @@
+/* The cards of the machines on the overview (machines.js). */
+
+#machines {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+}
+#machine-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+}
+
+.machine {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.machine > header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 12px 16px;
+}
+.machine > header > b {
+  font-size: 14px;
+  letter-spacing: -0.01em;
+  white-space: nowrap;
+}
+.machine > header > b::before {
+  content: "";
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  margin-right: 8px;
+  border-radius: 50%;
+  background: var(--machine);
+}
+.machine.silent > header > b::before {
+  background: none;
+  box-shadow: inset 0 0 0 1.75px var(--amber);
+}
+.machine.silent > :is(.gpus, .meters) {
+  opacity: 0.45;
+}
+.machine-hardware {
+  flex: 1;
+  color: var(--text-3);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.chip.offline {
+  border-color: color-mix(in srgb, var(--amber) 50%, var(--border));
+  color: var(--amber-text);
+}
+
+/* ---------- GPUs ---------- */
+
+.gpus {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  padding: 0 16px;
+}
+.gpu {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  padding: 10px 12px;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--raised);
+  text-align: left;
+  transition:
+    border-color 0.15s,
+    background-color 0.15s;
+}
+.gpu:hover {
+  border-color: var(--text-2);
+  background: var(--hover);
+}
+.gpu.idle {
+  box-shadow: inset 2px 0 0 var(--green-text);
+}
+.gpu.lent {
+  border: 1px dashed color-mix(in srgb, var(--amber-text) 55%, var(--border));
+}
+.gpu:is(.off, .stopped) {
+  opacity: 0.55;
+}
+.gpu-head {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  font-size: 12px;
+  line-height: 16px;
+}
+.gpu-head > .num:first-child {
+  color: var(--text-2);
+}
+.gpu-head > b {
+  margin-left: auto;
+  font-weight: 600;
+}
+.gpu-head > b.low {
+  color: var(--amber-text);
+}
+.gpu-head > b.dim {
+  color: var(--text-3);
+}
+.gpu-holder {
+  flex: 1;
+  color: var(--text-3);
+}
+.gpu-below {
+  margin-top: 5px;
+  color: var(--text-3);
+  font-size: 11px;
+  line-height: 15px;
+}
+
+.gpu-chart {
+  width: 100%;
+  height: 22px;
+  margin: 5px 0 9px;
+}
+.gpu-chart .area {
+  fill: var(--machine);
+  opacity: 0.08;
+}
+.gpu-chart .stroke {
+  fill: none;
+  stroke: var(--machine);
+  stroke-width: 1.2;
+  stroke-linejoin: round;
+  vector-effect: non-scaling-stroke;
+}
+
+.gpu-memory {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: 18px;
+  margin-top: 6px;
+  color: var(--text-2);
+  font-size: 11px;
+  white-space: nowrap;
+}
+.gpu-memory > span {
+  min-width: 4ch;
+}
+.gpu-memory small {
+  margin-left: auto;
+  color: var(--text-3);
+}
+/* The squares before the numbers, in the colors of the bar. */
+.gpu-memory i,
+.meter-legend i {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  margin-right: 4px;
+  border-radius: 2px;
+  background: var(--c);
+}
+.gpu-memory i.others {
+  background: var(--others);
+}
+:is(.gpu-memory, .meter-legend) i.free {
+  background: var(--track);
+  box-shadow: inset 0 0 0 1px var(--border-strong);
+}
+
+/* ---------- CPU, memory and disk ---------- */
+
+.meters {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 170px), 1fr));
+  gap: 8px;
+  padding: 14px 16px;
+}
+.meter {
+  min-width: 0;
+}
+.meter-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 4px;
+  color: var(--text-3);
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+.meter-head b {
+  color: var(--text-2);
+  font-family: var(--sans);
+  font-weight: 500;
+}
+.meter-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 5px;
+  margin-top: 4px;
+  color: var(--text-3);
+  font-size: 10px;
+  letter-spacing: -0.02em;
+  white-space: nowrap;
+}
+.meter-legend b {
+  color: var(--text-2);
+  font-weight: 500;
+}
+.meter-legend i.ours {
+  background: var(--accent);
+}
+.meter-legend i.others {
+  background: var(--stripes);
+}
+
+.machine > footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: auto;
+  padding: 8px 16px 12px;
+  color: var(--text-3);
+  font-size: 11.5px;
+}
+.machine > footer > button {
+  padding: 4px 10px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  color: var(--text-2);
+  font-size: 12px;
+  line-height: 18px;
+}
+.machine > footer > button:hover {
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+.machine > footer b {
+  color: var(--text);
+  font-weight: 600;
+}
+.machine > footer > span {
+  margin-left: auto;
+  white-space: nowrap;
+}
+.machine > footer > span b {
+  color: inherit;
+  font-weight: inherit;
+}
+
+@media (min-width: 2000px) {
+  #machines {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+@media (min-width: 2900px) {
+  #machines {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+}
+@media (max-width: 1180px) {
+  #machines {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+@media (max-width: 700px) {
+  .gpus {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}

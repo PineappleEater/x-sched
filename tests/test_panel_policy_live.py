@@ -1,4 +1,4 @@
-"""Live Rules editor contract, using synthetic heartbeats and the real Hub and solver."""
+"""The Rules page against the real Hub and solver, with invented heartbeats."""
 import copy
 import json
 import tempfile
@@ -12,13 +12,12 @@ from x_sched.kernel.hub import Hub
 from x_sched.kernel.schema import Req, RunV, TaskV
 from x_sched.panel.adapter import Adapter
 from x_sched.panel.history import History
-from x_sched.panel.policy_write import Writes
+from x_sched.panel.rules import rules, Writes
 from x_sched.panel.state import State
 
 
 class LivePolicyTests(unittest.TestCase):
     url = "test://hub"
-    endpoint = "/api/policy/apply"
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -30,13 +29,11 @@ class LivePolicyTests(unittest.TestCase):
                            "machines": {"node": {"mode": "balanced", "label": "Lab"}}}
         card = dict(tier="24g", total_gib=24, limit_gib=20, state="up")
         self.hub.op_poll(dict(host="node", hb=dict(cpu=32, cards={"0": card})), time.time())
-        dash = {"order": ["lab"], "machines": {"lab": {"gpu_count": 1}}}
         hist = History(":memory:")
         self.addCleanup(hist.db.close)
-        self.st = State(self, hist, Adapter(dash, {"node": "lab"}), {})
+        self.st = State(self, hist, Adapter({"order": ["lab"], "machines": {"lab": {"subtitle": "One 24 GB GPU"}}}, {"node": "lab"}))
         self.st.set(dict(hosts={"node": {}}, slots={"node/0": dict(host="node", index="0", vram=20, state="up")}))
         self.st.refresh_policy()
-        self.writes = Writes(self.st)
 
     def get(self, path, timeout):
         self.assertEqual(path, "/v1/policy")
@@ -44,35 +41,16 @@ class LivePolicyTests(unittest.TestCase):
 
     def post(self, path, body):
         self.assertEqual(path, "/v1/policy")
-        return 200, self.hub.op_policy(body)
+        try:
+            return 200, self.hub.op_policy(body)
+        except ValueError as error:
+            return 400, {"error": str(error)}
 
-    def draft(self):
-        # Match _normApi and the two async requests sent by the browser.
-        p = json.loads(json.dumps(self.st.policy_payload()["policy"]))
-        labels = dict(gentle="\u6536\u655b", balanced="\u6b63\u5e38", greedy="\u6fc0\u8fdb")
-        row = p["machines"]["lab"]
-        row["mode"] = labels[row["mode"]]
-        for profiles in (row.get("tune", {}), p["mode_parameters"]["lab"]):
-            for key in list(profiles):
-                profiles[labels[key]] = profiles.pop(key)
-        return {"async": True, "combined": True, "rollback": False, "revision": p["revision"], "policy": p,
-                "gpu_access_request": {"changes": [], "max_cards": []}}
-
-    def send(self, body, **options):
-        response = self.writes.handle(self.endpoint, {**body, **options})
-        task = self.writes.tasks[response["task_id"]]
-        self.assertEqual(task["status"], "done", task)
-        return task["result"]
-
-    def apply(self, body):
-        before = copy.deepcopy(self.hub.policy)
-        preview = self.send(body, dry_run=True)
-        self.assertTrue(preview["policy_diff"])
-        self.assertEqual(before, self.hub.policy)
-        result = self.send(body, dry_run=False, preview_id=preview["preview_id"])
-        self.assertEqual(result["policy"], self.st.policy_payload()["policy"])
+    def apply(self, **changes):
+        answer = Writes(self.st).apply(changes)
         self.assertEqual(json.loads(Path(self.hub.policy_path).read_text()), self.hub.policy)
-        return result["policy"]
+        self.assertEqual(answer["revision"], self.st.policy["revision"], "the page shows what is in force")
+        return rules(self.st)
 
     def runs(self, gib, occupied=0):
         now = time.time()
@@ -81,110 +59,68 @@ class LivePolicyTests(unittest.TestCase):
         snap = replace(self.hub.build_snapshot(now), tasks=(task,), running=running)
         return any(d.kind == "run" for d in solver.solve(snap, now))
 
-    def test_localized_modes_change_actual_packing_and_keep_separate_share_settings(self):
-        for label, mode, share, margin, expected in [
-            ("\u6536\u655b", "gentle", 15, 4, (False, False)),
-            ("\u6fc0\u8fdb", "greedy", 80, 1, (True, True)),
-            ("\u6b63\u5e38", "balanced", 55, 2, (True, False)),
-        ]:
-            body = self.draft()
-            body["policy"]["machines"]["lab"]["mode"] = label
-            body["policy"]["mode_parameters"]["lab"][label]["share_util_pct"] = share
-            self.assertEqual(self.apply(body)["machines"]["lab"]["mode"], mode)
+    def test_modes_change_actual_packing_and_keep_separate_share_settings(self):
+        for mode, share, margin, expected in [("gentle", 15, 4, (False, False)), ("greedy", 80, 1, (True, True)), ("balanced", 55, 2, (True, False))]:
+            shown = self.apply(machines={"lab": {"mode": mode}}, mode_parameters={"lab": {mode: {"share_util_pct": share}}})
+            self.assertEqual(shown["machines"]["lab"]["mode"], mode)
+            self.assertEqual(shown["effective"]["lab"][mode], {"gpu_cap_gib": 20, "gpu_margin_gib": margin, "share_util_pct": share})
             ov = self.hub.agent_policy_overrides("node")
             self.assertEqual((ov["share_util_pct"], ov["gpu_margin_gib"]), (share, margin))
             self.assertEqual((self.runs(10, 8), self.runs(11, 8)), expected)
         self.assertEqual(self.hub.policy["mode_parameters"]["node"], {
             m: {"share_util_pct": v} for m, v in [("gentle", 15), ("greedy", 80), ("balanced", 55)]})
 
-    def test_combined_limits_weights_sharing_and_reset(self):
-        body = self.draft()
-        p = body["policy"]
-        self.assertIsNone(p["machines"]["lab"]["yield_mem_frac"])
-        p["machines"]["lab"].update(base_cards=0, yield_mem_frac=0.7,
-                                     tune={"\u6b63\u5e38": {"gpu_cap_gib": 19, "gpu_margin_gib": 6}})
-        p["machine_limits"]["lab"] = {"gpu_gib": 16}
-        p["line_weights"]["b"] = 2.5
-        self.apply(body)
+    def test_limits_weights_sharing_and_reset(self):
+        before = rules(self.st)
+        self.assertEqual(before["machines"]["lab"], {"mode": "balanced", "base_cards": None, "yield_mem_frac": None, "tune": {}, "note": "One 24 GB GPU"})
+        shown = self.apply(machines={"lab": {"base_cards": 0, "yield_mem_frac": 0.7, "tune": {"balanced": {"gpu_cap_gib": 19, "gpu_margin_gib": 6}}}},
+                           machine_limits={"lab": {"gpu_gib": 16}}, lines={"b": {"weight": 2.5}})
         row = self.hub.policy["machines"]["node"]
         self.assertEqual((row["base_cards"], row["yield_mem_frac"], row["label"]), (0, 0.7, "Lab"))
         snap = self.hub.build_snapshot(time.time())
-        self.assertEqual(snap.line_weights["b"], 2.5)
-        self.assertEqual(snap.params["host_baseline"]["node"], 0)
-        self.assertEqual(self.st.policy_payload()["parameters"]["lab"]["gpu_cap_gib"], 16)
-        self.assertTrue(self.runs(16))
-        self.assertFalse(self.runs(17))
-        self.assertFalse(self.runs(8, 8))
-        body = self.draft()
-        body["policy"]["machine_limits"].clear()
-        body["policy"]["machines"]["lab"]["yield_mem_frac"] = None
-        self.apply(body)
-        self.assertTrue(self.runs(18))
-        self.assertFalse(self.runs(19))
-        body = self.draft()
-        del body["policy"]["machines"]["lab"]["tune"]
-        self.apply(body)
+        self.assertEqual((snap.line_weights["b"], snap.params["host_baseline"]["node"]), (2.5, 0))
+        self.assertEqual((shown["effective"]["lab"]["balanced"]["gpu_cap_gib"], shown["effective"]["lab"]["greedy"]["gpu_cap_gib"]), (16, 16))
+        self.assertEqual((shown["defaults"], shown["lines"]["b"], shown["machine_limits"]["lab"]), (before["defaults"], {"weight": 2.5}, {"gpu_gib": 16}))
+        self.assertEqual((self.runs(16), self.runs(17), self.runs(8, 8)), (True, False, False))
+        self.apply(machine_limits={"lab": {"gpu_gib": None}}, machines={"lab": {"yield_mem_frac": None}})
+        self.assertEqual((self.runs(18), self.runs(19)), (True, False))
+        self.apply(machines={"lab": {"tune": {"balanced": {"gpu_cap_gib": None, "gpu_margin_gib": None}}}})
         self.assertTrue(self.runs(20))
         self.assertNotIn("yield_mem_frac", self.hub.policy["machines"]["node"])
 
-    def test_preview_and_hub_both_reject_unsafe_or_unknown_changes(self):
-        for edit in ({"mode": "bad"}, {"base_cards": 2}, {"base_cards": True}, {"yield_mem_frac": -1},
-                     {"yield_mem_frac": 1.01}, {"yield_mem_frac": float("nan")}, {"extra": 1},
-                     {"tune": {"gentle": {"gpu_margin_gib": 65}}}, {"tune": {"gentle": {"pack": 1}}},
-                     {"tune": {"gentle": {"gpu_cap_gib": 0}}}):
-            with self.subTest(edit=edit), self.assertRaises(ValueError):
-                body = self.draft()
-                body["policy"]["machines"]["lab"].update(edit)
-                self.writes.apply(self.endpoint, dict(body, dry_run=True))
-            with self.assertRaises(ValueError):
-                self.hub.op_policy({"patch": {"machines": {"node": edit}}})
-        for patch in ({"lines": {"a": {"weight": 0}}}, {"machine_limits": {"node": {"gpu_gib": 1025}}},
-                      {"mode_parameters": {"node": {"gentle": {"share_util_pct": 101}}}}, {"unknown": {}}):
-            with self.assertRaises(ValueError):
-                self.hub.op_policy({"patch": patch})
+    def test_changes_that_make_no_sense_are_refused(self):
+        for changes in (*({"machines": {"lab": edit}} for edit in (
+                {"mode": "bad"}, {"base_cards": 2}, {"base_cards": True}, {"yield_mem_frac": -1}, {"yield_mem_frac": 1.01}, {"yield_mem_frac": float("nan")}, {"extra": 1},
+                {"tune": {"gentle": {"gpu_margin_gib": 65}}}, {"tune": {"gentle": {"pack": 1}}}, {"tune": {"gentle": {"gpu_cap_gib": 0}}})),
+                {"lines": {"a": {"weight": 0}}}, {"machine_limits": {"lab": {"gpu_gib": 1025}}}, {"mode_parameters": {"lab": {"gentle": {"share_util_pct": 101}}}},
+                {"unknown": {"lab": {}}}, {"cards": {"lab/0": {"state": "gone"}}}, {"cards": {"lab/1": {"state": "off"}}}, {"machines": {"node": {"mode": "greedy"}}}):
+            with self.subTest(changes), self.assertRaises(ValueError):
+                self.apply(**changes)
         self.assertEqual(self.hub.policy["revision"], 3)
 
-    def test_changed_or_stale_preview_cannot_overwrite_another_writer(self):
-        body = self.draft()
-        body["policy"]["line_weights"]["a"] = 2
-        token = self.send(body, dry_run=True)["preview_id"]
-        body.update(preview_id=token, dry_run=False)
-        body["policy"]["line_weights"]["a"] = 3
-        with self.assertRaisesRegex(ValueError, "Preview"):
-            self.writes.apply(self.endpoint, body)
-        body["policy"]["line_weights"]["a"] = 2
+    def test_what_someone_else_changed_meanwhile_stays(self):
         self.hub.op_policy({"line_weights": {"b": 4}})
-        with self.assertRaisesRegex(ValueError, "revision"):
-            self.writes.apply(self.endpoint, body)
-        self.st.refresh_policy()
-        with self.assertRaisesRegex(ValueError, "revision"):
-            self.writes.apply(self.endpoint, body)
-        self.assertEqual(self.hub.policy["line_weights"], {"a": 1, "b": 4})
-
-    def test_force_apply_aligns_stale_revision_for_panel_user_wins(self):
-        body = self.draft()
-        body["policy"]["line_weights"]["a"] = 2
-        body["force"] = True
-        pre = self.send(body, dry_run=True)
-        # Simulate another background writer bumping revision between preview and confirm.
-        self.hub.op_policy({"line_weights": {"b": 4}})
-        self.st.refresh_policy()
-        # Partial patch preserves unrelated concurrent key while overwriting user's edit without 409.
-        body = {"force": True, "revision": 1, "dry_run": False, "policy": {"revision": 1, "line_weights": {"a": 2}}}
-        out = self.writes.apply(self.endpoint, body)
-        self.assertFalse(out["dry_run"])
+        self.hub.op_policy({"patch": {"machines": {"node": {"mode": "greedy"}}}})
+        self.apply(lines={"a": {"weight": 2}}, machines={"lab": {"base_cards": 1}})
         self.assertEqual(self.hub.policy["line_weights"], {"a": 2, "b": 4})
-        self.assertGreater(out["revision"], 4)
-        # Full user draft with force=True also succeeds even when revision/updated drifted.
-        full_body = self.draft()
-        full_body["policy"]["line_weights"]["a"] = 3
-        full_body["force"] = True
-        pre2 = self.send(full_body, dry_run=True)
-        self.hub.op_policy({"line_weights": {"b": 5}})
-        self.st.refresh_policy()
-        full_body.update(preview_id=pre2["preview_id"], dry_run=False, revision=1)
-        full_body["policy"]["revision"] = 1
-        out2 = self.writes.apply(self.endpoint, full_body)
-        self.assertFalse(out2["dry_run"])
-        self.assertEqual(self.hub.policy["line_weights"]["a"], 3)
-        self.assertGreater(out2["revision"], out["revision"])
+        self.assertEqual(self.hub.policy["machines"]["node"], {"mode": "greedy", "label": "Lab", "base_cards": 1})
+
+    def test_a_lent_gpu_gets_no_new_job_until_it_is_taken_back(self):
+        for evict in (None, "now"):
+            self.apply(cards={"lab/0": {"state": "lent", "note": "until 22:00", **({"evict": evict} if evict else {})}})
+            self.assertEqual(self.hub.policy["gpu_access"]["node"]["0"]["note"], "until 22:00")
+            self.assertFalse(self.runs(8))
+            self.apply(cards={"lab/0": {"state": "use"}})
+            self.assertTrue(self.runs(8))
+
+    def test_a_write_token_works_once(self):
+        writes = Writes(self.st)
+        token = writes.mint()
+        writes.check(token)
+        for bad in (token, "", "guess"):
+            with self.assertRaises(PermissionError):
+                writes.check(bad)
+
+
+if __name__ == "__main__":
+    unittest.main()

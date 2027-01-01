@@ -23,9 +23,10 @@ x-sched consists of a Hub, which decides where jobs run, an agent on every node,
   - `connections.py`: SSH, and the tunnels to the Hub. `silent_nodes.py`: why a node is offline. `reconnect.py`: connects it again.
 - `x_sched/panel/`: the dashboard.
   - `server.py` answers the browser with the page in `static/` and with data. `views.py` makes the data for each request, `auth.py` is the sign-in.
-  - `state.py` asks the Hub every few seconds. `adapter.py` turns the answers into the rows of the page, and `history.py` keeps them for the charts.
-  - `policy_write.py` checks what you change on the Rules page and sends it to the Hub.
-  - `line_palette.py`: the colors of project lines. `demo.py` invents a cluster for `x-sched demo`. `personal.py` is an optional page for private numbers and is off by default.
+  - `state.py` asks the Hub every few seconds. `adapter.py` turns the answers into the machines, the queue and the alerts of the page, and `history.py` keeps them for the charts.
+  - `rules.py` has the part of the policy that the Rules page shows, and passes on to the Hub what you change there.
+  - `static/` is the page. `js/main.js` starts it and keeps it up to date. Each part has a module and a style of its own, such as `timeline.js` and `timeline.css`. The code has the English texts, `i18n/` the translations. There is no build step.
+  - `line_palette.py`: the colors of project lines. `demo.py` invents a cluster for `x-sched demo`, and `past.py` what it did before. `personal.py` is off by default. It answers `/api/personal` with private numbers from a file of yours, for a page of your own.
 
 **The Hub, in `x_sched/kernel/`**
 
@@ -51,7 +52,7 @@ x-sched consists of a Hub, which decides where jobs run, an agent on every node,
 - `x_sched/sim/`: the simulator ([guide](simulator.md)).
 - `x_sched/lab/`: `x-sched demo --live`. `live.py` starts a cluster with pretended GPUs on your computer, and `sim_job.py` is the job that runs there.
 - `skills/`: the skills for coding agents, for people who copy them from the repository. `x_sched/agent/skills/` are the same files in the package, and a test keeps both equal.
-- `scripts/`: building the agent, the search for secrets, the recordings in the README, and the checks before a release.
+- `scripts/`: building the agent, the search for secrets, the checks before a release, and the recordings in the README (`record/`). `chrome.py` opens the dashboard in Chrome for the last two and for the tests.
 - `examples/`: a `cluster.json` for several nodes, and a sweep.
 
 ## 1. Pure Solver and Filter/Score Pipeline (`x_sched/kernel/solver.py`, `solver_plugins.py`)
@@ -174,4 +175,4 @@ Nodes need neither the repository nor any package. They get one file, `x_sched/k
 
 - **`x_sched/sim/`**: Deterministic discrete-event simulator (`engine.py`, `trace.py`, `synth.py`, `metrics.py`, `cli.py`) supporting synthetic workloads, recorded traces, single-host multi-GPU runs, pluggable co-location slowdown functions, and `--compare` A/B reports. See [docs/simulator.md](simulator.md).
 - **`x_sched/perf_kit/`**: Reusable GPU/CPU acceleration helpers (`packed_dataset.py`, `cpu_gpu_pipeline.py`, `shared_vllm.py`, `torch_fast.py`, `api_eval_runner.py`, `gpu_handoff.py`, `manifest_verify.py`, `paired_stats.py`, `video_roi.py`), automatically bundled when imported by submitted scripts.
-- **`x_sched/panel/`**: Single-process HTTP + SSE dashboard (`server.py`, default port `8787` for `x-sched demo`/`panel` and `8791` via `x-sched up`), storing a 10 s in-memory ring buffer and 1-minute SQLite history (`:memory:` in demo mode) with bilingual `EN / ZH` UI (`i18n.json`).
+- **`x_sched/panel/`**: The dashboard, a web server in one process (`server.py`, port `8787` for `x-sched demo` and `panel`, `8791` for `x-sched up`). The page asks for the numbers of the machines every second, and the server tells it when there is a new snapshot of the Hub. It keeps a sample every 10 seconds for two hours in memory, and one every minute for 30 days in a SQLite file.

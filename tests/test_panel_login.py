@@ -55,18 +55,17 @@ class SignInTests(PanelLoginTests):
             status, headers, body = self.request(self.port, "GET", path)
             self.assertEqual(status, 401, path)
             self.assertIn('name="token"', body)
-            self.assertNotIn("__DASH_CONFIG", body)
+            self.assertNotIn('id="config"', body)
             self.assertNotIn("Set-Cookie", headers)
-        paths = ("/api/live", "/api/live-gpu", "/api/policy", "/api/snapshot", "/api/config.js", "/api/write-token", "/api/history",
-                 "/api/timeline?range=24h", "/api/dashboard-events", "/api/personal", "/api/core", "/api/trends?asset=trend-chart.js",
-                 "/static/index.html", "/api/write-tasks/x", "/nothing-here")
+        paths = ("/api/live", "/api/snapshot", "/api/policy", "/api/kpi-history", "/api/gpu-history", "/api/trends", "/api/timeline", "/api/write-token",
+                 "/api/events", "/api/personal", "/static/index.html", "/nothing-here")
         for path in paths:
             status, _, body = self.request(self.port, "GET", path)
             self.assertEqual((path, status, list(json.loads(body))), (path, 401, ["error"]))
-        for path in ("/api/policy/apply", "/api/core/mute", "/api/demo/action"):
+        for path in ("/api/policy", "/api/demo"):
             status, _, body = self.request(self.port, "POST", path, "{}", Content_Type="application/json", Origin=f"http://127.0.0.1:{self.port}")
             self.assertEqual((path, status, list(json.loads(body))), (path, 401, ["error"]), "a rejected write must not hand out a write token")
-        for path in ("/static/polish.css", "/favicon.svg"):
+        for path in ("/static/css/base.css", "/static/js/main.js", "/favicon.svg"):
             self.assertEqual(self.request(self.port, "GET", path)[0], 200, path)
 
     def test_the_link_signs_in_and_leaves_the_address_bar(self):
@@ -76,7 +75,7 @@ class SignInTests(PanelLoginTests):
         self.assertRegex(headers["Set-Cookie"], r"^xsched_[0-9a-f]{8}=[0-9a-f]{64}; Path=/; Max-Age=\d+; HttpOnly; SameSite=Lax$")
         cookie = headers["Set-Cookie"].split(";")[0]
         self.assertNotIn(TOKEN, cookie)
-        self.assertIn("__DASH_CONFIG", self.request(self.port, "GET", "/", Cookie=f"other=1; {cookie}")[2])
+        self.assertIn('id="config"', self.request(self.port, "GET", "/", Cookie=f"other=1; {cookie}")[2])
         self.assertEqual(self.request(self.port, "GET", "/api/live", Cookie=cookie)[0], 200)
         self.assertEqual(self.request(self.port, "GET", "/api/live", Cookie=cookie[:-1] + "x")[0], 401)
         self.assertEqual(self.request(self.port, "GET", "/?token=outdated", Cookie=cookie)[0], 303, "already signed in")

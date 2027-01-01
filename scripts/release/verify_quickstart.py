@@ -15,12 +15,42 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+sys.path.append(str(Path(__file__).resolve().parents[1]))
+from chrome import Chrome  # noqa: E402 - scripts/chrome.py
+
 
 def ports():
     with socket.socket() as hub, socket.socket() as panel:
         for sock in (hub, panel):
             sock.bind(("127.0.0.1", 0))
         return str(hub.getsockname()[1]), str(panel.getsockname()[1])
+
+
+def try_page(path, link, url, get):
+    """Change the mode of a machine on the Rules page, and see that the Hub has it. Then leave the dashboard open, as people do for days."""
+    with Chrome(path=path) as page:
+        page.open(link)
+        for mode in ("gentle", "greedy", "balanced"):
+            page.open(url + "/?lang=en#rules")
+            page.click(f'#rules-workstation [data-value="{mode}"]')
+            page.click("#apply")
+            page.until("!document.querySelector('#apply-bar').checkVisibility()")
+            saved = get("/api/policy")
+            assert saved["machines"]["workstation"]["mode"] == mode, saved["revision"]
+
+        page.open(url + "/?lang=en")
+        page.until("document.querySelector('#machines .gpu')")
+        page.call("Performance.enable")
+
+        def script_seconds():
+            return next(m["value"] for m in page.call("Performance.getMetrics")["metrics"] if m["name"] == "ScriptDuration")
+        time.sleep(5)
+        before = script_seconds()
+        time.sleep(5)
+        spent = script_seconds() - before
+        assert spent < 1.5, f"The open dashboard ran scripts for {spent:.1f} of 5 seconds"
+        assert not page.errors, page.errors
+    print("Three mode changes reached the Hub, and an open page is idle", flush=True)
 
 
 def verify(root, cli, browser):
@@ -83,7 +113,7 @@ def verify(root, cli, browser):
             time.sleep(.5)
         else:
             raise RuntimeError("Expected 4 demo agents and 15 emulated GPUs")
-        assert get("/api/timeline?range=24h")
+        assert len(get(f"/api/timeline?begin={time.time() - 86400:.0f}&end={time.time():.0f}")["machines"]) == 4
         print("Four agents, 15 emulated GPUs and timeline passed", flush=True)
         try:
             urllib.request.urlopen(url + "/api/live", timeout=5)
@@ -92,46 +122,7 @@ def verify(root, cli, browser):
             assert error.code == 401, error.code
         print("Dashboard sign-in passed", flush=True)
         if browser:
-            from playwright.sync_api import expect, sync_playwright
-            with sync_playwright() as pw:
-                chrome = pw.chromium.launch(executable_path=browser)
-                try:
-                    page = chrome.new_page(viewport={"width": 1536, "height": 960})
-                    page.goto(link)
-                    for label in ("gentle", "greedy", "balanced"):
-                        page.goto(url + "/?lang=en")
-                        page.locator('[data-v8tab="policy"]').first.click()
-                        button = page.locator('[data-rv-m="workstation"][data-rv-mode]').nth(
-                            ("gentle", "balanced", "greedy").index(label))
-                        previous = get("/api/policy")["policy"]["revision"]
-                        button.click()
-                        # A preview also returns 200. Reloading on its response aborts
-                        # the follow-up write. Wait for the editor to finish the commit
-                        # and check an independent read before testing persistence.
-                        page.locator("#access-apply").click()
-                        page.wait_for_function(
-                            "revision => !gn && POLICY?.policy?.revision > revision",
-                            arg=previous, timeout=15000)
-                        saved = get("/api/policy")["policy"]
-                        assert saved["machines"]["workstation"]["mode"] == label, saved["revision"]
-                        page.reload()
-                        page.locator('[data-v8tab="policy"]').first.click()
-                        expect(button).to_have_attribute("aria-pressed", "true", timeout=8000)
-                    # People leave the dashboard open for days
-                    page.goto(url + "/?lang=en")
-                    metrics = page.context.new_cdp_session(page)
-                    metrics.send("Performance.enable")
-                    def script_seconds():
-                        found = metrics.send("Performance.getMetrics")["metrics"]
-                        return next(m["value"] for m in found if m["name"] == "ScriptDuration")
-                    page.wait_for_timeout(5000)
-                    before = script_seconds()
-                    page.wait_for_timeout(5000)
-                    spent = script_seconds() - before
-                    assert spent < 1.5, f"The open dashboard ran scripts for {spent:.1f} of 5 seconds"
-                finally:
-                    chrome.close()
-            print("Three mode changes persisted through reload, and an open page is idle", flush=True)
+            try_page(browser, link, url, get)
 
         run("install-agent", "--claude", "--codex", "--cursor", "--dry-run")
         assert rpc("cluster_status")["running"]
@@ -139,8 +130,8 @@ def verify(root, cli, browser):
             rpc("set_gpu_access", host="gpu-node-a", gpu_index=7, state=state)
             deadline = time.monotonic() + 15
             while True:
-                access = get("/api/policy")["policy"]["gpu_access"]["gpu-node-a"]["7"]["state"]
-                if access in {"lent": ("lent", "lend"), "off": ("off",), "on": ("on", "use")}[state]:
+                access = get("/api/live")["machines"]["gpu-node-a"]["gpus"][7]["access"]
+                if access == {"on": "use"}.get(state, state):
                     break
                 if time.monotonic() > deadline:
                     raise AssertionError((state, access))
@@ -171,7 +162,7 @@ def verify(root, cli, browser):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cli", default=shutil.which("x-sched"))
-    parser.add_argument("--browser", help="Chrome executable for the click-through acceptance test")
+    parser.add_argument("--browser", help="a Chrome that clicks through the dashboard")
     options = parser.parse_args()
     if not options.cli:
         sys.exit("Install x-sched first")

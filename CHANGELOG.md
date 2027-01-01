@@ -11,10 +11,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Agents, CLI, MCP server and dashboard accept only replies signed by their own Hub.** Requests were already signed, replies were not. On a shared server another account could listen on the Hub's port while the Hub or its SSH tunnel was down and have agents run commands or install code as you. Commands of this version do not work with an older Hub: run `x-sched up` after the upgrade.
 - **The dashboard needs a sign-in link.** `x-sched up` prints it. Before, every account on the machine that runs the Hub could open the dashboard, see job commands and change policy. `hub.panel_login: false` turns this off. `x-sched demo` still opens without it.
+- **What a machine reports is only text in the dashboard.** Before, somebody with the key of an agent could bring a script of their own into the page.
 - The state directory, `~/.xkernel` by default, is readable only by its owner. It holds job commands, logs and the job database. `up` warns when a custom `state_dir` also holds other files and therefore stays open.
 
 ### Added
 
+- The dashboard lists the alerts of the last 24 hours, and `GET /v1/snapshot` has them as `alerts`. They were only written to `notify.jsonl`.
 - `x-sched run -C DIR`, `workdir` in the MCP tool `run_job`, and the headers `# workdir=` and `# venv=` choose where a job runs. The submission shows it as `Runs in:`.
 - `x-sched run --code PATHS`, and `code` in `run_job`, send code with the job, for nodes without a copy of the project: these paths and the files that the command uses. `--code .` sends the whole project except for what Git ignores.
 - `x-sched run --env NAME[=VALUE]`, and `env` in `run_job`, give a job environment variables. Of the others in your shell, it gets only the virtual or conda environment. The submission now names those that your shell has and the scripts of the job read, and says that a `CUDA_VISIBLE_DEVICES` of your shell has no effect.
@@ -39,7 +41,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `x-sched node add` uses `~/workspace` as the workspace. It used the whole home directory if there was no `~/workspace`.
 - `x-sched up` restarts the parts whose version, configuration or key changed: Hub, dashboard, agents and tunnels. Before, a change in `cluster.json` had no effect until `down` and `up`. Running jobs continue. Array items in progress on a restarted agent start again.
 - Local agents run from `~/.xkernel/agent.py`. Self-update no longer rewrites the installed package.
-- The dashboard's Scheduler Core page is hidden unless `core_page` is set in the dashboard config. The endpoints it needs are not part of x-sched.
+- **The dashboard is new.** It opens in the language of your browser.
+  - Timeline: point at a bar to see which job it is, click it to zoom in, and drag to move. Dragging over the ruler, or the wheel with Ctrl, zooms as well. The buttons above show the jobs of one line, and how many GPU hours it had.
+  - Rules: your changes are listed with the old and the new value until you apply them. They stay there if the Hub refuses them, and they no longer undo what somebody else has changed meanwhile. Lending a GPU takes effect at once.
+  - A machine that does not answer stays on the page and says for how long.
+  - *Idle* means the same everywhere: x-sched may use the GPU, nobody does, and at least 8 GiB or half of its memory is free. Averages over all machines count every GPU, GiB and core the same.
+  - The addresses of its parts are `/#timeline` and `/#rules`.
 - **`# outputs=` can name a directory that has files of earlier jobs.** Such a job failed. Now each path needs at least one new file, and `# expect_files=` is the least number of new files. `strict_outputs: true`, the default with `policy_profile: strict-lab`, keeps the old rules.
 - **Words in a path no longer decide what a job may do.** By default, jobs were rejected if their script named a path with `test`, `private` or `keys` in it, such as `data/test`. Outputs with such names stayed on their node and could end as `outputs_missing`. This is now off, except with `policy_profile: strict-lab`. `defaults.script_path_guard: true` turns it on after the next `x-sched up`. It is separate from `no_privacy_rules`.
 - Jobs on Colab get all of their code, and the log names files that are held back because their names look like credentials, such as `hf_tokens` or `passwords.txt`. `tokenizer.json`, `tests/` and paths with `mimic` were left out without a word. To keep your own names off Colab, use `colab.red_patterns` or `privacy_hard_exclude`.
@@ -119,6 +126,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `scripts/deploy_prod.sh`. It started the Hub in a way that `x-sched up` and `down` did not recognize. [Updating x-sched](docs/operations.md#updating-x-sched) says how to do it.
 - `examples/single-machine` and `examples/multi-node-lab`. `x-sched init` writes these files.
 - The sections `ui`, `line_rules` and `line_exact` of `cluster.json` are no longer documented, because they had no effect. `line_prefixes` tells the dashboard under which line it shows a job.
+- From the dashboard: the Scheduler Core page, task cards, the daily digest, the disk tab, muting alerts, and the forms for cloud quotas. They needed services that are not part of x-sched.
+- The option `--policy-template` of `x-sched panel`. The dashboard shows the policy of the Hub.
 - The options `--watch-eta` and `--on-timeout` of `xctl submit` and `xctl plan`. They needed a script that is not part of x-sched, and did nothing without it.
 - Code that nothing used: among others `x_sched.kernel.view`, and functions in `resumable_transfer` and `cluster`.
 

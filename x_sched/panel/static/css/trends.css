@@ -1,0 +1,86 @@
+/* The trends (trends.js). */
+
+#section-trends > .panel {
+  padding: 16px;
+}
+#trend-tools {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+}
+#trend-chart {
+  min-height: 300px; /* it is drawn a little later than the rest */
+  margin: 12px 0;
+  cursor: crosshair;
+  touch-action: pan-y;
+  user-select: none;
+}
+#trend-chart svg {
+  display: block;
+}
+.axis line {
+  stroke: var(--border);
+}
+.axis text {
+  fill: var(--text-3);
+  font: 11px var(--mono);
+}
+.trend-line {
+  fill: none;
+  stroke: var(--c);
+  stroke-width: 1.6;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  transition: opacity 0.15s;
+}
+.trend-line.weak {
+  opacity: 0.2;
+}
+.trend-line.strong {
+  stroke-width: 2.4;
+}
+.trend-name {
+  fill: color-mix(in srgb, var(--c) 80%, var(--text));
+  font-size: 11.5px;
+}
+.trend-cursor {
+  stroke: var(--border-strong);
+}
+.trend-selection {
+  fill: var(--accent);
+  opacity: 0.18;
+}
+
+#trend-table {
+  overflow-x: auto;
+}
+#trend-table table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+#trend-table :is(th, td) {
+  padding: 6px 8px;
+  border-top: 1px solid var(--border);
+  text-align: right;
+  white-space: nowrap;
+}
+#trend-table th {
+  color: var(--text-3);
+  font-weight: 500;
+}
+#trend-table :is(th, td):first-child {
+  text-align: left;
+}
+#trend-table tbody tr {
+  cursor: pointer;
+}
+#trend-table tbody tr:hover {
+  background: var(--raised);
+}
+#trend-table tr.off {
+  opacity: 0.4;
+}
+#trend-table .line {
+  padding: 0;
+}

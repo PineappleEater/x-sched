@@ -51,6 +51,8 @@ Loopback-only (`127.0.0.1` or `::1`), no HMAC headers required. Verifies Hub mai
 
 Returns the latest published Hub view (read-only cache updated after each solver round): hosts, slots, tasks, active attempts, queue explanations, alerts, `fam_eta`, `solve_ms`, `decisions`, and `waste`.
 
+`alerts` has the notifications of the last 24 hours, the newest first and at most 100: `id`, `ts`, `kind`, `level` (`info`, `warn` or `crit`), `msg`, `line` and `host`.
+
 ### `GET /v1/metrics`
 
 Returns runtime scheduler metrics including rolling shadow-solver comparison counters (`x_sched/kernel/hub_metrics.py`):

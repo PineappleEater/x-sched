@@ -1,196 +1,121 @@
 """The answers to the GET requests of the dashboard."""
 import collections
-import copy
 import time
 
-from ..kernel.schema import ALIVE
-from .adapter import r1, SHAPES
+from .adapter import in_order
 
-SPANS = {'30m': 1800, '1h': 3600, '3h': 10800, '6h': 21600, '24h': 86400, '7d': 604800, '30d': 2592000}
-FIELDS = ('gpu', 'mem', 'own', 'cpu', 'running', 'idle', 'memory', 'own_cards', 'other')
-KPI = ('alerts', 'available_cards', 'available_gib', 'backfill', 'colab_total_gib', 'colab_used_gib', 'coverage', 'idle_cards', 'notified',
-       'own_cards', 'own_gib', 'placeable_gib', 'pool_mem_pct', 'pool_util', 'queued', 'running', 'total_cards', 'waiting_dep')
-
-
-def series(pts, step, begin, end):
-    """Bucket `[(ts, v)]` into step averages for trend charts; empty buckets are recorded as gaps."""
-    b = collections.defaultdict(list)
-    for t, v in pts:
-        if v is not None:
-            b[int((t - begin) // step)].append(v)
-    ts, vals, gaps, n = [], [], [], int((end - begin) // step) + 1
-    for k in range(n):
-        if b.get(k):
-            ts.append(round(begin + k * step, 1))
-            vals.append(round(sum(b[k]) / len(b[k]), 3))
-        elif not gaps or gaps[-1][1] < begin + k * step - step / 2:
-            gaps.append([begin + k * step, begin + (k + 1) * step, 'Collection gap'])
-        else:
-            gaps[-1][1] = begin + (k + 1) * step
-    cov = round(100 * len(ts) / max(1, n), 3)
-    return {'ts': ts, 'values': vals, 'gaps': gaps, 'coverage_pct': cov, 'observed_pct': cov, 'short_gap_s': 0, 'source_points': len(pts),
-            'avg10': [None] * len(ts), 'min': [None] * len(ts), 'max': [None] * len(ts), 'envelope_window_s': 10}
+METRICS = ('gpu', 'mem', 'own', 'cpu', 'running', 'idle')
+WEIGHTS = {'gpu': 'n', 'mem': 'gib', 'cpu': 'cores'}         # what the mean over all machines is weighted by. Other numbers add up.
+PAGE = 50
+TIMELINE_STEPS = 1200
 
 
 def live(st):
-    v = st.view()
-    st.register_lines(v['live'], v['queue'])
-    return {'ts': v['now'], 'machines': v['live'], 'mute': st.mute, 'version': v['version'], 'full': True, 'line_palette': st.export_lines()}
+    """`ts` is when the Hub answered last, and `now` what the clock of this machine says."""
+    machines = st.view()['machines']
+    return {'now': time.time(), 'ts': st.last_ok, 'machines': machines, 'lines': st.ad.palette.export_lines()}
 
 
-def live_gpu(st):
-    v = st.view()
-    return {'ts': v['now'], 'machines': v['frames'], 'source': 'xcluster', 'streams': {h: {'source': 'xcluster'} for h in v['frames']}}
+def snapshot(st, category, machine, offset):
+    """The alerts, what was wasted today, and a page of the jobs of one category that run or may run on a machine."""
+    view = st.view()
+    rows = [j for j in view['queue'] if machine in ('all', j.get('machine')) or 'candidates' in j and machine in (j['candidates'] or [machine])]
+    shown = [j for j in rows if j['status'] == category]
+    groups = collections.Counter(f"{j['card'] or j['line']}|{','.join(j['after'])}" for j in shown if category == 'dependency')
+    offset = min(offset, max(0, len(shown) - 1) // PAGE * PAGE)          # the list may have become shorter
+    return {'alerts': view['alerts'], 'waste': st.snap.get('waste'), 'idle_today_h': st.idle_today(), 'throughput': st.snap.get('throughput') or [],
+            'waiting': collections.Counter(j['status'] for j in view['queue'] if j['status'] != 'running'),
+            'queue': {'rows': shown[offset:offset + PAGE], 'offset': offset, 'total': len(shown), 'groups': groups,
+                      'counts': collections.Counter(j['status'] for j in rows)}}
 
 
-def public_snapshot(st, offset, machine, category):
-    v = st.view()
-    q = v['queue']
-    cat = lambda j: 'dependency' if j['status'] == 'waiting_dep' else 'running' if j['status'] == 'running' else 'resource'
-    sel = [j for j in q if (machine == 'all' or machine in (j.get('candidates') or []) or j.get('machine') == machine)
-           and (category == 'all' or cat(j) == category)]
-    counts, mcounts, deps = collections.Counter(j['status'] for j in q), {}, collections.Counter()
-    for j in q:
-        for h in set(j.get('candidates') or [j.get('machine')]) - {None}:
-            mcounts.setdefault(h, collections.Counter())[j['status']] += 1
-    for j in sel:
-        if j['status'] == 'waiting_dep':
-            deps[f"{j.get('card') or j.get('line') or 'other'}|{j.get('after', '')}"] += 1
-    return {'ts': v['now'], 'cards': [], 'alerts': v['alerts'], 'errors': [] if st.ok else [f'Hub unreachable: {st.err}'], 'optimization': [],
-            'daily': dict(SHAPES['daily'], date=time.strftime('%F')),
-            'mac': {}, 'machines': {m: dict(r, gpu_availability=r.get('gpu_availability') or {}) for m, r in v['live'].items()},
-            'queue_v8': sel[offset:offset + 50], 'gpu_access': st.gpu_access(),
-            'queue_page': {'offset': offset, 'limit': 50, 'total': len(sel), 'ungrouped_total': len(sel),
-                           'global_total': sum(j['status'] != 'running' for j in q), 'machine': machine, 'counts': dict(counts),
-                           'machine_counts': {h: dict(c) for h, c in mcounts.items()}, 'category': category, 'dependency_counts': dict(deps)},
-            'xpool': {'runnable_count': counts.get('waiting_resource', 0)}, 'mute': st.mute, 'waste': (st.snap or {}).get('waste'),
-            'line_palette': st.export_lines()}
-
-
-def trends(st, rng, metric, width):
-    now, span = time.time(), SPANS[rng]
-    step = max(10 if span <= 7200 else 60, span // max(100, width))
-    fr = st.hist.frames(span, now)
-    hosts, pool = {}, collections.defaultdict(list)
-    for h, rows in fr.items():
-        pts = [(f['ts'], f.get(metric)) for f in rows]
-        for t, v in pts:
-            if v is not None:
-                pool[int(t // step)].append((t, v))
-        idle_h = sum(f.get('idle') or 0 for f in rows) * (10 if span <= 7200 else 60) / 3600
-        hosts[h] = {'series': {metric: series(pts, step, now - span, now)}, 'coverage_h': r1(len(rows) * (10 if span <= 7200 else 60) / 3600, 2),
-                    'idle_h': r1(idle_h, 2)}
-    agg = 'sum' if metric in ('own', 'running', 'idle', 'own_cards', 'other') else 'mean'
-    pp = [(min(t for t, _ in xs), sum(v for _, v in xs) / (1 if agg == 'sum' else len(xs))) for xs in pool.values()]
-    hosts['pool'] = {'series': {metric: series(sorted(pp), step, now - span, now)}, 'idle_h': None, 'coverage_h': None}
-    cur = {m: {k: f.get(k) for k in FIELDS} for m, f in st.view()['frames'].items()}
-    return {'ts': now, 'begin': now - span, 'end': now, 'range': rng, 'step': step, 'hosts': hosts, 'current': cur,
-            'summary': {'today_idle_h': {h: v['idle_h'] for h, v in hosts.items() if h != 'pool'}, 'completed_1h': {}, 'by_line': {},
-                        'throughput_per_s': {}, 'eta_s': None},
-            'server_ms': 0.0, 'note': 'x-sched panel: local 10s/1m history; unknown intervals left blank.', 'prepared_at': now, 'fields': [metric]}
-
-
-def kpi_history(st, rng):
-    now, span = time.time(), SPANS[rng]
-    rows = st.hist.kpis(span, now) or [(int(now), st.view()['kpi'])]
-    cols = {'ts': [t for t, _ in rows], 'resolution_s': [60] * len(rows)}
-    for k in KPI:
-        cols[k] = [d.get(k) for _, d in rows]
-    ser = {k: series([(t, d.get(k)) for t, d in rows], 60, now - span, now) for k in KPI}
-    return {'format': 'columns-v1', 'range': rng, 'columns': cols, 'series': ser, 'gaps': {k: v['gaps'] for k, v in ser.items()},
-            'note': 'Historical queue, alerts, and access policy left blank when unavailable.'}
-
-
-def history_payload(st, rng):
-    now, span = time.time(), SPANS.get(rng, 1800)
-    out = {}
-    for h, rows in st.hist.frames(span, now).items():
-        out[h] = [[f['ts'], f.get('cpu'), f.get('memory'), [g.get('util') for g in f['gpus']], [g.get('used') for g in f['gpus']],
-                   [g.get('total') for g in f['gpus']]] for f in rows]
-    return {'range': rng, 'fast_s': 10, 'hosts': out}
-
-
-def machine_history(st, host, rng):
-    now, span = time.time(), SPANS.get(rng, 3600)
-    def _fmt(rows):
-        return [{'ts': f['ts'], 'gpu': f.get('gpu'), 'own': f.get('own'), 'other': f.get('other'),
-                 'gib': f.get('gib'), 'gpus': f['gpus'], 'resolution_s': f.get('resolution_s', 10)} for f in rows]
-    if host == 'all':
-        by_host = st.hist.frames(span, now)
-        return {'ts': now, 'host': 'all', 'range': rng, 'hosts': {h: _fmt(rows) for h, rows in by_host.items()}}
-    rows = st.hist.frames(span, now, host).get(host, [])
-    return {'ts': now, 'host': host, 'range': rng, 'rows': _fmt(rows)}
-
-
-def idle_payload(st, rng):
-    now, span = time.time(), SPANS[rng]
-    day0 = time.mktime(time.localtime(now)[:3] + (0, 0, 0, 0, 0, -1))
-    hosts = {}
-    for h, rows in st.hist.frames(span, now).items():
-        dt = 10 if span <= 7200 else 60
-        hosts[h] = {'idle_h': r1(sum(f.get('idle') or 0 for f in rows) * dt / 3600, 2),
-                    'today_idle_h': r1(sum(f.get('idle') or 0 for f in rows if f['ts'] >= day0) * dt / 3600, 2), 'coverage_s': len(rows) * dt}
-    return {'ts': now, 'range': rng, 'begin': now - span, 'hosts': hosts, 'definition': 'x-sched: GPU with no own jobs and utilization <10% counts as idle',
-            'incremental': False}
-
-
-def timeline(st, rng, begin, end, res):
+def kpi_history(st):
+    """What the tiles have shown in the last half hour, minute by minute."""
     now = time.time()
-    end = float(end) if end else now
-    begin = float(begin) if begin else end - SPANS.get(rng, 86400)
-    v, ga, dt = st.view(), st.gpu_access(), 10 if end - begin <= 7200 else 60
-    jobs, frames, lanes = collections.defaultdict(list), st.hist.frames(end - begin, end), []
-    keys = ('name', 'line', 'card', 'gib', 'gpu_gib', 'gpu_gib_declared', 'cpu', 'cpu_measured', 'est_h', 'prog', 'ram_over', 'attempt', 'draining')
-    for h, g, s, e, d in st.hist.jobs(begin, end):
-        jobs[(h, g or 'CPU')].append((s, e, d))
-    for m, f in v['frames'].items():
-        for i in [str(g['i']) for g in f['gpus']] + (['CPU'] if f.get('cores') else []):
-            js = sorted(jobs.get((m, i), []), key=lambda x: x[0])
-            rows = [dict(SHAPES['tl_job'], **{k: d.get(k) for k in keys}, start=s, end=e, t0=s, seen=e, machine=m, gpu=i,
-                         state='running' if now - e < 120 else 'done', resource='cpu' if i == 'CPU' else 'gpu') for s, e, d in js]
-            ends, offs = [], []
-            for s, e, _ in js:                                     # Co-located jobs: place in first non-overlapping track
-                k = next((n for n, x in enumerate(ends) if x <= s), len(ends))
-                ends[k:k + 1] = [e]
-                offs.append(k)
-            bands = {'start': [s for s, _, _ in js], 'end': [e for _, e, _ in js], 'offset': offs, 'job': list(range(len(js)))}
-            samp, known, own_s = {'approximate': [], 'end': [], 'start': [], 'state': []}, 0, 0
-            for fr in frames.get(m, []) if i != 'CPU' else []:     # GPU occupancy state (own/other/idle), merging adjacent identical runs
-                gg = next((x for x in fr['gpus'] if str(x['i']) == i), None)
-                if gg:
-                    stt = 'own' if (gg.get('own') or 0) > 0.05 else 'other' if (gg.get('other') or 0) > 1 else 'idle'
-                    known, own_s = known + dt, own_s + dt * (stt == 'own')
-                    if samp['state'] and samp['state'][-1] == stt and fr['ts'] - samp['end'][-1] <= 2 * dt:
-                        samp['end'][-1] = fr['ts'] + dt
-                    else:
-                        for k, x in (('approximate', False), ('start', fr['ts']), ('end', fr['ts'] + dt), ('state', stt)):
-                            samp[k].append(x)
-            lane = {'machine': m, 'gpu': i, 'idle_h': r1((known - own_s) / 3600, 2), 'own_pct': r1(100 * own_s / known, 1) if known else None,
-                    'known_h': r1(known / 3600, 2), 'bands': bands, 'bands_own': bands, 'jobs': {k: [r[k] for r in rows] for k in (rows[0] if rows else {})}}
-            if i == 'CPU':                                         # CPU lane: core count, idle core-hours, per-point breakdown
-                fs = [x for x in frames.get(m, []) if x.get('cores') and x.get('cpu') is not None]
-                busy = [x['cores'] * x['cpu'] / 100 for x in fs]
-                own = [min(b, x.get('cpu_own') or 0) for b, x in zip(busy, fs)]
-                cp = {'ts': [x['ts'] for x in fs], 'end': [x['ts'] + dt for x in fs], 'own': own, 'other': [b - o for b, o in zip(busy, own)], 'free': [x['cores'] - b for b, x in zip(busy, fs)],
-                      'booked': own, 'total': [x['cores'] for x in fs], 'coverage': [1] * len(fs)}
-                lane.update(resource='cpu', total=f.get('cores'), idle_core_h=r1(sum(cp['free']) * dt / 3600, 2), cpu_points=cp, samples={},
-                            known_h=r1(len(fs) * dt / 3600, 2), own_pct=r1(100 * sum(own) / max(1e-9, sum(busy)), 1) if fs else None, idle_h=0)
-            else:
-                lane.update(total=next((g['total'] for g in f['gpus'] if str(g['i']) == i), None), locked=False, cpu_points={}, samples=samp,
-                            access=(ga.get(m) or {}).get(i, st.ad.access({}, m, i)))
-            lanes.append(lane)
-    summ = {m: {'idle_h': r1(sum(x['idle_h'] or 0 for x in lanes if x['machine'] == m), 2), 'own_h': None, 'lines': {},
-                'known_h': r1(sum(x['known_h'] or 0 for x in lanes if x['machine'] == m), 2)} for m in v['frames']}
-    unsched = [{'name': j['name'], 'reason': j['reason_human'] or 'Waiting for resources', 'line': j.get('line')} for j in v['queue'] if j['status'] != 'running']
-    return dict(SHAPES['timeline'], ts=now, range=rng, begin=begin, end=end, summary=summ, unscheduled=unsched[:800], res=int(res or 60), lanes=lanes, line_palette=st.export_lines())
+    rows = st.hist.kpis(now - 1800) or [(now, st.view()['kpi'])]
+    return {'ts': [t for t, _ in rows], **{k: [kpi.get(k) for _, kpi in rows] for k in st.view()['kpi']}}
 
 
-def core_payload(st):
-    snap, now, v = st.snap or {}, time.time(), copy.deepcopy(SHAPES['core'])
-    v['router_health'].update(ok=st.ok, age_s=r1(now - st.last_ok, 1), source=f'xcluster hub {st.hub.url}', solve_ms=snap.get('solve_ms'),
-                              pending=sum(t.get('state') == 'pending' for t in (snap.get('tasks') or {}).values()),
-                              placed=sum(a.get('state') in ALIVE for a in (snap.get('attempts') or {}).values()), error='' if st.ok else st.err,
-                              hosts_stale=[st.ad.name(h) for h, x in (snap.get('hosts') or {}).items() if x.get('stale') and not x.get('virtual')])
-    v['schedule_plan'].update(ts=snap.get('ts'))
-    v['schedule_plan']['solver']['ts'] = snap.get('ts')
-    return dict(v, ts=now, mute=st.mute)
+def gpu_history(st):
+    """The last hour of each GPU: {machine: [{ts, gpus: [{i, total, own, other, util}]}]}."""
+    now, keys = time.time(), ('i', 'total', 'own', 'other', 'util')
+    return {name: [{'ts': row['ts'], 'gpus': [{k: g.get(k) for k in keys} for g in row['gpus']]} for row in rows]
+            for name, rows in st.hist.frames(now - 3600, now).items()}
+
+
+def means(points, begin, end, step):
+    """The means of [(time, value)] over steps of equal length, or None where nothing is known."""
+    first = int(begin // step)
+    sums = [[0.0, 0] for _ in range(int(end // step) - first + 1)]
+    for t, value in points:
+        if value is not None:
+            sums[int(t // step) - first][0] += value
+            sums[int(t // step) - first][1] += 1
+    return [round(total / n, 3) if n else None for total, n in sums]
+
+
+def trends(st, metric, begin, end, step):
+    """How a number went between two moments, for each machine and for all of them together ('all')."""
+    step, weight = max(step, st.hist.step(begin)), WEIGHTS.get(metric)
+    values, weights = {}, {}
+    for name, rows in st.hist.frames(begin, end).items():
+        values[name] = means([(row['ts'], row.get(metric)) for row in rows], begin, end, step)
+        weights[name] = means([(row['ts'], row.get(weight) or 1) for row in rows], begin, end, step)
+    together = []
+    for k in range(int(end // step) - int(begin // step) + 1):
+        known = [(values[name][k], weights[name][k]) for name in values if values[name][k] is not None]
+        total = sum(v * w for v, w in known) / sum(w for _, w in known) if weight and known else sum(v for v, _ in known)
+        together.append(round(total, 3) if known else None)
+    idle = st.hist.idle_hours(begin, end)
+    return {'begin': begin // step * step, 'step': step, 'values': {'all': together, **values}, 'idle_h': {'all': round(sum(idle.values()), 2), **idle}}
+
+
+def rows_of(jobs):
+    """The jobs by their start. Each gets the first row that is free, so that jobs which ran at the same time are drawn above each other."""
+    ends, out = [], []
+    for job in sorted(jobs, key=lambda j: (j['start'], -j['end'])):
+        row = next((n for n, end in enumerate(ends) if end <= job['start'] + 30), len(ends))
+        ends[row:row + 1] = [job['end']]
+        out.append(dict(job, row=row))
+    return out
+
+
+def timeline(st, begin, end):
+    """What ran on each GPU, and on the CPU, of each machine between two moments. `ours`, `others` and `idle` are shares of the time
+    (of a GPU), `ours` and `others` also those of the cores that were in use, over steps of equal length."""
+    now, machines = time.time(), st.view()['machines']
+    step = max(st.hist.step(begin), (end - begin) // TIMELINE_STEPS)
+    running = {job['attempt'] for row in machines.values() for job in row['jobs']}
+    frames, jobs = st.hist.frames(begin, min(end, now)), collections.defaultdict(list)
+    for name, gpu, start, stop, job in st.hist.jobs(begin, end):
+        kept = {k: job.get(k) for k in ('name', 'attempt', 'card', 'gib', 'cpu', 'prog')}
+        jobs[name, gpu].append(dict(kept, line=st.ad.palette.resolve(job.get('line'), job.get('name')), start=start, end=stop, running=kept['attempt'] in running))
+
+    def lane(name, gpu, total, use):
+        """`use` gives the shares in one sample."""
+        points = [(row['ts'], use(row) or {}) for row in frames.get(name, [])]
+        shares = {k: means([(t, used.get(k)) for t, used in points], begin, min(end, now), step) for k in ('ours', 'others', *(['idle'] if gpu else []))}
+        return {'gpu': gpu, 'total': total, **shares, 'jobs': rows_of(jobs[name, gpu])}
+
+    def gpu_use(i):
+        def use(row):
+            g = next((g for g in row['gpus'] if g['i'] == i), None)
+            ours = g and (g.get('own') or 0) > 0.05
+            return g and {'ours': int(ours), 'others': int(not ours and (g.get('other') or 0) > 1), 'idle': int(bool(g.get('idle')))}
+        return use
+
+    def cpu_use(row):
+        if row.get('cores') and row.get('cpu') is not None:
+            busy = row['cpu'] / 100
+            ours = min(busy, (row.get('cpu_own') or 0) / row['cores'])
+            return {'ours': ours, 'others': busy - ours}
+
+    out = []
+    for name, row in machines.items():
+        totals = {g['i']: g['total'] for g in row['gpus']}
+        gpus = in_order({*totals, *(gpu for machine, gpu in jobs if machine == name and gpu)})
+        lanes = [lane(name, i, totals.get(i), gpu_use(i)) for i in gpus]
+        if row.get('cpu_cores') or jobs.get((name, None)):
+            lanes.append(lane(name, None, row.get('cpu_cores'), cpu_use))
+        out.append({'name': name, 'lanes': lanes})
+    return {'ts': now, 'begin': begin // step * step, 'end': end, 'step': step, 'machines': out}

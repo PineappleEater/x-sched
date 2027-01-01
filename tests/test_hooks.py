@@ -3,6 +3,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 import types
 import unittest
 from unittest import mock
@@ -51,6 +52,47 @@ class DefaultSinkTests(HooksTestCase):
         os.environ['XK_STATE_DIR'] = os.path.join(self.td.name, 'does-not-exist')
         self.assertFalse(hooks.notify('k', 'y'))
         self.assertFalse(os.path.exists(os.path.join(self.td.name, 'does-not-exist')))
+
+
+class RecentAlertsTests(HooksTestCase):
+    def alert(self, at, text, **meta):
+        with mock.patch.object(hooks.time, 'time', return_value=at):
+            hooks.notify('job', text, **meta)
+
+    def test_the_dashboard_gets_the_alerts_of_the_last_day(self):
+        hooks.configure(state_dir=self.td.name)
+        self.assertEqual(hooks.recent_alerts(90700.0), [])                 # no alert yet
+        self.alert(1000.0, 'an old alert', line='line-a')
+        self.alert(90000.0, 'GPU busy 4%', line='line-a', where='gpu-node-a', dedup='gpu-idle:x')
+        self.alert(90600.0, 'GPU busy 7%', line='line-a', where='gpu-node-a', dedup='gpu-idle:x')
+        self.alert(90700.0, 'skipped the gate', digest=True)
+        with open(os.path.join(self.td.name, 'notify.jsonl'), 'a', encoding='utf-8') as fh:
+            fh.write('[1]\n{"time": 1, "message": "from another program"}\n{"ts": "soon", "kind": "job", "text": "x"}\n{"ts": 90800.0, "kind": "job", "te')
+        newest = dict(id='skipped the gate', ts=90700.0, kind='job', msg='skipped the gate', line='', host='', level='info')
+        self.assertEqual(hooks.recent_alerts(90700.0), [newest, dict(id='gpu-idle:x', ts=90600.0, kind='job', msg='GPU busy 7%', line='line-a', host='gpu-node-a', level='warn')])
+        self.assertEqual(hooks.recent_alerts(90700.0, limit=1), [newest])
+        self.assertEqual(hooks.recent_alerts(90650.0 + 86400), [newest], 'the other one is more than a day old')
+
+    def test_an_alert_that_repeats_does_not_push_out_another_one(self):
+        hooks.configure(state_dir=self.td.name)
+        self.alert(1000.0, 'the disk is full', level='crit')
+        for i in range(2000):
+            self.alert(1001.0 + i, 'this GPU is idle: ' + 100 * '.', dedup='idle')
+        self.assertEqual([a['id'] for a in hooks.recent_alerts(3001.0)], ['idle', 'the disk is full'])
+        self.assertEqual(hooks.recent_alerts(3001.0)[1]['level'], 'crit')
+
+    def test_without_a_state_directory_there_are_none(self):
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(self.td.name)
+        with open('notify.jsonl', 'w', encoding='utf-8') as fh:
+            fh.write('{"ts": 1000.0, "kind": "job", "text": "of another program"}\n')
+        self.assertEqual(hooks.recent_alerts(1000.0), [])
+
+    def test_an_own_handler_does_not_hide_alerts_from_the_dashboard(self):
+        hooks.configure(state_dir=self.td.name)
+        hooks.register(notify=mock.Mock(side_effect=RuntimeError('chat endpoint down')))
+        hooks.notify('job', 'gpu idle')
+        self.assertEqual([a['msg'] for a in hooks.recent_alerts(time.time())], ['gpu idle'])
 
 
 class RegisteredHandlerTests(HooksTestCase):

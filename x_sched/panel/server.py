@@ -10,6 +10,7 @@ import ipaddress
 import json
 import mimetypes
 import os
+import re
 import signal
 import socketserver
 import sys
@@ -20,19 +21,19 @@ from urllib.parse import parse_qs, urlencode, urlparse
 
 from .. import __version__
 from . import auth as _auth
-from . import line_palette as _line_palette
 from . import personal as _personal
-from .adapter import Adapter, quota_view, rj, SHAPES
-from .history import History
-from .policy_write import Writes
+from .adapter import Adapter
+from .history import History, KEEP_S
+from .line_palette import LinePaletteRegistry
+from .rules import rules, Writes
 from .state import Hub, State
-from .views import (
-    core_payload, FIELDS, history_payload, idle_payload, kpi_history, live, live_gpu, machine_history, public_snapshot, SPANS, timeline, trends,
-)
+from .views import gpu_history, kpi_history, live, METRICS, snapshot, timeline, trends
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 STATIC = os.path.join(HERE, 'static')
 TYPES = {'.js': 'text/javascript', '.css': 'text/css', '.woff2': 'font/woff2'}
+ASSET = re.compile(r'(?<=")/static/[^"?]+(?=")')
+MAX_POINTS, MAX_BODY = 5000, 32768
 NOT_SIGNED_IN = 'Not signed in. Open the link that `x-sched up` prints.'
 
 
@@ -72,7 +73,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def head(self, code, hdr):
         self.send_response(code)
-        for k, v in hdr.items():
+        for k, v in {**hdr, **({'Connection': 'close'} if self.close_connection else {})}.items():
             self.send_header(k, v)
         self.end_headers()
 
@@ -102,8 +103,7 @@ class Handler(BaseHTTPRequestHandler):
         public = icon or p.startswith('/static/') and not p.endswith('.html')
         if not public and not self.login.allowed(self.headers):
             if page:
-                text = self.login.page(self.dash_cfg.get('i18n') or {}, self.headers.get('Accept-Language') or '', rejected='token' in q)
-                return self.send(401, text, 'text/html; charset=utf-8')
+                return self.send(401, self.login.page(*translation(self.headers.get('Accept-Language') or ''), rejected='token' in q), 'text/html; charset=utf-8')
             return self.js({'error': NOT_SIGNED_IN}, 401)
         if page:
             return self.page()
@@ -116,44 +116,39 @@ class Handler(BaseHTTPRequestHandler):
         self.js({'error': 'Not found'}, 404)
 
     def api(self, p, q):
-        st, rng = self.st, q.get('range', '30m')
-        if p == '/api/personal':
-            return self.personal()
-        if p == '/api/config.js':
-            return self.send(200, f'window.__DASH_CONFIG={self.config()};'.encode(), 'text/javascript; charset=utf-8')
-        if p == '/api/dashboard-events':
-            return self.events()
-        if rng not in SPANS and p != '/api/timeline':
-            return self.js({'error': 'Invalid range'}, 400)
-        if p == '/api/trends' and q.get('asset') in ('trend-chart.js', 'trend-chart.css'):
-            return self.file(q['asset'])
-        if p == '/api/trends' and q.get('metric', 'gpu') not in FIELDS:
-            return self.js({'error': 'Invalid metric'}, 400)
+        st = self.st
         answers = {
             '/api/live': lambda: live(st),
-            '/api/live-gpu': lambda: live_gpu(st),
-            '/api/snapshot': lambda: public_snapshot(st, max(0, int(q.get('offset') or 0)), q.get('machine', 'all'), q.get('category', 'all')),
-            '/api/policy': st.policy_payload,
-            '/api/kpi-history': lambda: kpi_history(st, rng),
-            '/api/trends': lambda: trends(st, rng, q.get('metric', 'gpu'), int(q.get('width') or 1000)),
-            '/api/history': lambda: history_payload(st, rng),
-            '/api/dashboard-idle': lambda: idle_payload(st, rng),
-            '/api/machine-history': lambda: machine_history(st, q.get('host', ''), q.get('range', '1h')),
-            '/api/timeline': lambda: timeline(st, q.get('range', '24h'), q.get('begin'), q.get('end'), q.get('res')),
-            '/api/card': lambda: dict(SHAPES['card'], name=q.get('name', '')),
-            '/api/disk-usage': lambda: {'ts': time.time(), 'hosts': {}},
-            '/api/colab-history': lambda: {'sessions': [], 'total': 0},
-            '/api/colab-quota': lambda: quota_view((st.policy or {}).get('paid', {}).get('balance_cu')),
-            '/api/colab-quota/history': lambda: {'points': []},
+            '/api/snapshot': lambda: snapshot(st, q.get('category', 'resource'), q.get('machine', 'all'), max(0, int(q.get('offset', 0)))),
+            '/api/policy': lambda: rules(st),
+            '/api/kpi-history': lambda: kpi_history(st),
+            '/api/gpu-history': lambda: gpu_history(st),
+            '/api/trends': lambda: self.trends(q),
+            '/api/timeline': lambda: timeline(st, *self.window(q)),
             '/api/write-token': lambda: {'token': self.writes.mint()},
         }
         if p in answers:
             return self.js(answers[p]())
-        if p.startswith('/api/core'):
-            return self.js(core_payload(st))
-        if p.startswith('/api/write-tasks/'):
-            return self.js(self.writes.tasks.get(p.rsplit('/', 1)[1]) or {'status': 'failed', 'error': 'Task not found'})
+        if p == '/api/events':
+            return self.events()
+        if p == '/api/personal':
+            return self.personal()
         self.js({'error': 'Not found'}, 404)
+
+    @staticmethod
+    def window(q):
+        """The two moments that a chart is about. Without them it is the last day."""
+        end = float(q.get('end', time.time()))
+        begin = float(q.get('begin', end - 86400))
+        if not 0 < end - begin <= 2 * KEEP_S:
+            raise ValueError('Invalid time window')
+        return begin, end
+
+    def trends(self, q):
+        metric, (begin, end), step = q.get('metric', 'gpu'), self.window(q), int(q.get('step', 300))
+        if metric not in METRICS or step < 1 or (end - begin) / step > MAX_POINTS:
+            raise ValueError('Invalid metric or step')
+        return trends(self.st, metric, begin, end, step)
 
     def personal(self):
         cfg = self.personal_cfg
@@ -170,21 +165,24 @@ class Handler(BaseHTTPRequestHandler):
     def peer(self):
         return ipaddress.ip_address(self.client_address[0].split('%')[0])
 
-    def config(self):
-        """What the page knows about the cluster from the start, as JSON that may stand in a script."""
-        return json.dumps(dict(self.public_dash, lines=self.st.export_lines()), ensure_ascii=False, separators=(',', ':')).replace('</', '<\\/')
-
     def page(self):
+        """The page with the configuration in it, and with addresses for its files that change with their content."""
+        names = [os.path.relpath(os.path.join(folder, name), STATIC) for folder, _, files in os.walk(os.path.join(STATIC, 'js')) for name in sorted(files)]
+        scripts = {url: self.address(url) for url in (f'/static/{name}' for name in names)}
+        head = (f'<script id="config" type="application/json">{in_script(self.public_dash)}</script>'
+                f'<script type="importmap">{in_script({"imports": scripts})}</script>'
+                + ''.join(f'<link rel="modulepreload" href="{url}">' for url in scripts.values())
+                + (f'<script>{_auth.RELOAD_ON_401_JS}</script>' if self.login.required else ''))
         with open(os.path.join(STATIC, 'index.html'), encoding='utf-8') as f:
-            text = f.read()
-        boot = f'window.__DASH_CONFIG={self.config()};' + (_auth.RELOAD_ON_401_JS if self.login.required else '')
-        text = text.replace('<script src="/api/config.js"></script>', f'<script>{boot}</script>', 1)
-        if 'trend-chart.css' not in text and '</head>' in text:
-            tc_p = os.path.join(STATIC, 'trend-chart.css')
-            tc_v = format(os.stat(tc_p).st_mtime_ns ^ os.stat(tc_p).st_size, 'x')[-10:] if os.path.exists(tc_p) else '1'
-            text = text.replace('</head>', f'<link rel="stylesheet" href="/api/trends?asset=trend-chart.css&v={tc_v}"></head>', 1)
+            text = ASSET.sub(lambda m: self.address(m[0]), f.read()).replace('</head>', head + '</head>', 1)
         data = text.encode('utf-8')
         self.send(200, data, 'text/html; charset=utf-8', 'no-cache', etag='"' + hashlib.sha256(data).hexdigest()[:16] + '"')
+
+    @staticmethod
+    def address(url):
+        """The address of a static file with its version, so that browsers can keep the file for good."""
+        info = os.stat(os.path.join(STATIC, url.removeprefix('/static/')))
+        return f'{url}?v={info.st_mtime_ns ^ info.st_size:x}'
 
     def file(self, rel, ctype=None):
         f = os.path.realpath(os.path.join(STATIC, rel))
@@ -198,52 +196,56 @@ class Handler(BaseHTTPRequestHandler):
         if not ctype.startswith(('font', 'image')):
             ctype += '; charset=utf-8'
         with open(f, 'rb') as fh:
-            self.send(200, fh.read(), ctype, cache, etag='"' + format(info.st_mtime_ns ^ info.st_size, 'x')[-12:] + '"')
+            self.send(200, fh.read(), ctype, cache, etag=f'"{info.st_mtime_ns ^ info.st_size:x}"')
 
     def events(self):
-        """SSE change stream: baselines on current snapshot version, pushes `event: changed` on updates, closes after 60s."""
-        self.head(200, {'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', 'Connection': 'close'})
-        self.close_connection, seen = True, self.st.snap_ver
+        """Tell the page for a minute when there is a new snapshot. Then it asks again."""
+        self.close_connection, seen = True, self.st.version
+        self.head(200, {'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache'})
         try:
             self.wfile.write(b'retry: 1000\n\n')
             self.wfile.flush()
             for _ in range(60):
                 time.sleep(1)
-                if self.st.snap_ver != seen:                 # Notify only on snapshot changes (skip 1s telemetry ticks)
+                if self.st.version != seen:
                     self.wfile.write(b'event: changed\ndata: {}\n\n')
                     self.wfile.flush()
-                    seen = self.st.snap_ver
+                    seen = self.st.version
         except (BrokenPipeError, ConnectionResetError, OSError):
             pass
 
     def do_POST(self):
-        p = urlparse(self.path).path
+        p, text = urlparse(self.path).path, self.body()
         if not self.login.allowed(self.headers):
-            self.close_connection = True             # the body stays unread
             return self.js({'error': NOT_SIGNED_IN}, 401)
-        if p == '/api/demo/action' and self.dash_cfg.get('demo') and hasattr(self.st.hub, 'trigger'):
-            try:
-                n = int(self.headers.get('Content-Length') or 0)
-                body = json.loads(self.rfile.read(n)) if 0 < n < 16384 else {}
-                return self.js(self.st.hub.trigger(str(body.get('action') or 'reset'), self.st))
-            except Exception as e:  # noqa: BLE001
-                return self.js({'error': str(e)}, 400)
         try:
             self.check_origin()
-            n = int(self.headers.get('Content-Length') or 0)
-            if not 0 < n < 32768:
+            if not text:
                 raise ValueError('Invalid request size')
-            body = json.loads(self.rfile.read(n))
+            body = json.loads(text)
             if not isinstance(body, dict):
                 raise ValueError('Request body must be a JSON object')
             self.writes.check(self.headers.get('X-Policy-Token', ''))
-            out = self.writes.handle(p, body)
-            out['token'] = self.writes.mint()
-            self.js(out)
+            if p == '/api/policy':
+                answer = self.writes.apply(body)
+            elif p == '/api/demo' and self.dash_cfg.get('demo'):
+                answer = self.st.hub.play(body['action'])
+                self.st.refresh()
+            else:
+                raise ValueError('Not found')
+            self.js({**answer, 'token': self.writes.mint()})
         except PermissionError as e:
             self.js({'error': str(e), 'token': ''}, 403)
-        except (ValueError, KeyError, TypeError, OSError) as e:
+        except (ValueError, KeyError, TypeError, AttributeError, OSError) as e:
             self.js({'error': str(e), 'token': self.writes.mint()}, 409)
+
+    def body(self):
+        """What was sent. One that is too long stays unread, and the connection is closed so that it is not taken for the next request."""
+        size = self.headers.get('Content-Length') or ''
+        if re.fullmatch('[0-9]{1,5}', size) and int(size) <= MAX_BODY:
+            return self.rfile.read(int(size))
+        self.close_connection = True
+        return b''
 
     def check_origin(self):
         """Only the dashboard itself may write, also through a reverse proxy on this machine whose origin is configured."""
@@ -263,12 +265,19 @@ def make_handler(st, writes, dash_cfg, origins=(), personal_cfg=None, login=None
     return type('PanelHandler', (Handler,), shared)
 
 
-def _default_i18n():
-    return rj(os.path.join(HERE, 'i18n.json'), {'zh': {}, 'en': {}})
+def translation(accepted):
+    """The language that a browser asks for first, and its texts. English needs none."""
+    lang = re.match('[a-z]*', accepted.strip().lower())[0]
+    try:
+        with open(os.path.join(STATIC, 'i18n', f'{lang}.json'), encoding='utf-8') as f:
+            return lang, json.load(f)
+    except OSError:
+        return 'en', {}
 
 
-def _default_dash():
-    return {'version': 2, 'machines': {}, 'order': [], 'roles': {}, 'lines': [], 'i18n': _default_i18n()}
+def in_script(data):
+    """JSON that may stand between the tags of a script."""
+    return json.dumps(data, ensure_ascii=False, separators=(',', ':')).replace('</', '<\\/')
 
 
 def _options(argv):
@@ -284,7 +293,6 @@ def _options(argv):
     ap.add_argument('--db', default=os.path.expanduser('~/.xkernel/panel-history.sqlite'))
     ap.add_argument('--dash-config', default=os.environ.get('CS_DASH_CONFIG', ''),
                     help='Optional JSON defining machine labels, ordering, and line colors')
-    ap.add_argument('--policy-template', default='')
     ap.add_argument('--host-alias', action='append', default=[], metavar='HUB=PANEL')
     ap.add_argument('--snap-every', type=float, default=5.0)
     ap.add_argument('--public-origin', action='append', default=[], help='Allowed reverse-proxy Origin URLs for write POSTs')
@@ -298,22 +306,22 @@ def _options(argv):
 
 def _demo_state():
     from . import demo
-    dash = demo.demo_dash_config(_default_i18n())
-    st = State(demo.DemoHub(), History(':memory:'), Adapter(dash, {}), demo.demo_policy_template(dash))
-    demo.seed_demo_history(st, minutes=360)
-    return st, dash
+    st = State(demo.DemoHub(), History(':memory:'), Adapter(demo.DASHBOARD, {}))
+    demo.seed_history(st)
+    return st
 
 
 def _cluster_state(a, key):
     if a.db != ':memory:':
         os.makedirs(os.path.dirname(os.path.abspath(a.db)), exist_ok=True)
-    own = os.path.expanduser('~/.xkernel/dashboard.config.json')
-    path = a.dash_config or (own if os.path.isfile(own) else '')
-    dash = {**_default_dash(), **(rj(path, {}) if path else {})}
+    path, dash = a.dash_config or os.path.expanduser('~/.xkernel/dashboard.config.json'), {}
+    if a.dash_config or os.path.isfile(path):
+        with open(path, encoding='utf-8') as f:
+            dash = json.load(f)
+    dash = {'machines': {}, 'order': [], 'roles': {}, 'lines': [], **dash}
     colors = None if a.db == ':memory:' else os.path.join(os.path.dirname(os.path.abspath(a.db)), 'line-colors.json')
-    return State(Hub(a.hub, a.id, key), History(a.db), Adapter(dash, dict(x.split('=', 1) for x in a.host_alias if '=' in x)),
-                 rj(a.policy_template, {'policy': {}}) if a.policy_template else {'policy': {}},
-                 palette=_line_palette.LinePaletteRegistry(path=colors, seeds=dash.get('lines'))), dash
+    alias = dict(x.split('=', 1) for x in a.host_alias if '=' in x)
+    return State(Hub(a.hub, a.id, key), History(a.db), Adapter(dash, alias, LinePaletteRegistry(path=colors, seeds=dash['lines'])))
 
 
 def _read_key(path):
@@ -327,9 +335,9 @@ def _read_key(path):
 def make_server(argv=None):
     a = _options(argv)
     key = None if a.demo else _read_key(a.key_file)
-    st, dash = _demo_state() if a.demo else _cluster_state(a, key)
-    threading.Thread(target=st.poll_loop, args=(2.0 if a.demo else a.snap_every,), daemon=True).start()
-    dash.setdefault('app_version', __version__)
+    st = _demo_state() if a.demo else _cluster_state(a, key)
+    threading.Thread(target=st.poll, args=(2.0 if a.demo else a.snap_every,), daemon=True).start()
+    dash = {'app_version': __version__, **st.ad.cfg}
     personal_cfg = _personal.PersonalPanelConfig.from_sources(
         dash,
         cli_enabled=a.enable_personal_panel,

@@ -487,7 +487,8 @@ class SettleDirTests(unittest.TestCase):
         self.assertEqual(self.agent._settle_dir(second), (str(self.work), None))
         self.agent.stages["big"] = "ok"
         for _ in range(300):
-            self.agent.reap()
+            with self.agent.lock:                                         # or it could be looking at a job that is just being started
+                self.agent.reap()
             if (log := Path(self.agent.path("logs", "1.log"))).exists() and log.read_text():
                 break
             time.sleep(0.02)
