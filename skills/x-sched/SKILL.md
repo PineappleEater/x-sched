@@ -38,7 +38,7 @@ When the `x-sched` MCP server is connected (`x-sched install-agent --claude --co
 | Tool | Purpose |
 |---|---|
 | `cluster_status` | Live nodes, GPUs, free/booked VRAM, queue summary |
-| `run_job` | Submit `cmd` or `script_path` with `workdir`, `code`, `gpu_gib`, `gpus`, `cpu_only`, `cpu`, `ram_gib`, `after`, `line`, `agent`, `session_id` |
+| `run_job` | Submit `cmd` or `script_path` with `workdir`, `code`, `gpu_gib`, `gpus`, `cpu_only`, `cpu`, `ram_gib`, `after`, `retries`, `line`, `agent`, `session_id` |
 | `list_jobs` | Running, pending, and recent jobs with receipts + session attribution |
 | `why_job` | Exact filter/blocker reason for pending runs + latest attempt/receipt |
 | `job_logs` | Tail stdout/stderr logs for local or remote SSH jobs |
@@ -78,7 +78,7 @@ Before calling `run_job` or `x-sched run` / `xctl submit`, satisfy all six rules
    - When changing batch size, sequence length, model size, or KV budget, change the job family prefix so old low-VRAM receipts do not shrink the new reservation.
 4. **Declare real DAGs, never fake serial chains**: connect dependent stages (`train -> eval -> merge`) with `--after`; submit independent seeds/folds/shards in parallel (`--sweep` or `xctl submit --array N`).
 5. **Local-loopback & env hygiene**: for local `llm-serve` HTTP servers (e.g. vLLM), bind/connect `${XP_LOCAL_HOST:-127.0.0.1}` (avoids WSL2 mirrored-networking `127.0.0.1` loopback RST); respect `$XP_CPU`, `$XP_GPUS`, and `$XP_WORK`.
-6. **Monitor without busy-polling**: never run shell `sleep` polling loops. Use `--wait` for short smoke checks (`<5 min`), or check `list_jobs` / `why_job` / `job_logs` on wakeup/events. After 2 identical application failures, stop retrying and diagnose the root cause from logs.
+6. **Monitor without busy-polling**: never run shell `sleep` polling loops. Use `--wait` for short smoke checks (`<5 min`), or check `list_jobs` / `why_job` / `job_logs` on wakeup/events. A job runs once: when it fails, read `why_job` and `job_logs`, fix the cause, and submit it again. Pass `--retries N` (`retries` in `run_job`) only if the script continues from its checkpoint or may safely start over.
 
 ---
 

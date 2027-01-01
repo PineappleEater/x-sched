@@ -37,6 +37,7 @@ import subprocess
 import sys
 import time
 import urllib.error
+from collections import Counter
 from pathlib import Path
 
 from . import __version__
@@ -414,6 +415,8 @@ def _run_parser() -> argparse.ArgumentParser:
     ap.add_argument("--node", "--host", dest="node", default="", help="Optional target node name")
     ap.add_argument("--pool", default="", help="Optional target storage/compute pool")
     ap.add_argument("--after", default="", help="Comma-separated job names that must finish first")
+    ap.add_argument("--retries", type=int, default=None, metavar="N",
+                    help="If the job fails, run it again from the start, up to N times (default: 0, or what # max_retries= in the script says)")
     ap.add_argument("--line", default="default", help="Project line / fair-share group (default: default)")
     ap.add_argument("--issuer", default="", help="Explicit submitting agent/session key (e.g. antigravity:<id>, codex:<id>, claude:<id>, opencode:<id>)")
     ap.add_argument("--agent", default="", help="Submitting agent name (e.g. antigravity, codex, claude-code, opencode, cursor)")
@@ -486,6 +489,8 @@ def _cmd_run(argv: list[str]) -> int:
         hdr["exclusive_gpu"] = "1"
     if args.after:
         hdr["after"] = [x.strip() for x in args.after.split(",") if x.strip()]
+    if args.retries is not None:
+        hdr["max_retries"] = max(0, args.retries)
     if args.pool:
         hdr["pools"] = [x.strip() for x in args.pool.split(",") if x.strip()]
     elif args.node:
@@ -602,8 +607,6 @@ def _submit_warnings(res: dict, as_json: bool) -> list[str]:
 
 
 def _sweep_result(configs: dict[str, str], res: dict, args: argparse.Namespace, where: str) -> int:
-    from collections import Counter
-
     accepted = Counter(res.get("accepted") or [])
     rejected = res.get("rejected") or {}
     jobs, rows = [], []
@@ -650,6 +653,11 @@ def _wait_for_jobs(names: list[str], as_json: bool) -> dict:
             st = str((doc.get("task") or {}).get("state") or "unknown")
             attempts = doc.get("attempts") or []
             last = attempts[-1] if attempts else {}
+            runs = [a for a in attempts if a.get("started_ts")]
+            for a in () if as_json else runs[:-1] if st in schema.TERMINAL else runs:
+                if a.get("state") in ("failed", "lost", "preempted") and a["id"] not in told:
+                    told.add(a["id"])
+                    print(f"[{name}] {_ended(a)}. It runs again", file=sys.stderr, flush=True)
             if st != pending[name] and not as_json:
                 slot = last.get("slot")
                 where = f" on {slot}" if slot else ""
@@ -661,6 +669,8 @@ def _wait_for_jobs(names: list[str], as_json: bool) -> dict:
                     print(f"[{name}] {line}", file=sys.stderr, flush=True)
             if st in schema.TERMINAL:
                 results[name] = {"ok": st == "done", "name": name, "state": st, "rc": last.get("rc")}
+                if len(runs) > 1:
+                    results[name]["runs"] = len(runs)
                 if last.get("notes"):
                     results[name]["notes"] = start_notes(last)
                 if st in ("failed", "outputs_missing") and (notes := failure_notes(doc)):
@@ -681,6 +691,16 @@ def _wait_for_jobs(names: list[str], as_json: bool) -> dict:
     return results
 
 
+def latest_attempts(snap: dict) -> dict[str, dict]:
+    """{job: its last attempt}. One of an earlier job with the same name does not count."""
+    tasks, latest = snap.get("tasks") or {}, {}
+    for a in (snap.get("attempts") or {}).values():
+        name = a.get("task")
+        if (a.get("dispatched_ts") or 0) >= ((tasks.get(name) or {}).get("submit_ts") or 0) and (a.get("started_ts") or 0) >= (latest.get(name, {}).get("started_ts") or 0):
+            latest[name] = a
+    return latest
+
+
 def _cmd_ps(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(prog="x-sched ps", description="List running, pending, and recent jobs")
     ap.add_argument("-a", "--all", action="store_true", help="Show all jobs including older finished tasks")
@@ -692,15 +712,7 @@ def _cmd_ps(argv: list[str]) -> int:
     from .kernel import xctl as _xctl
     snap = _xctl.get("/v1/snapshot")
     tasks = snap.get("tasks") or {}
-    atts = snap.get("attempts") or {}
-    latest_att: dict[str, dict] = {}
-    for a in atts.values():
-        tn = a.get("task")
-        if not tn:
-            continue
-        prev = latest_att.get(tn)
-        if prev is None or (a.get("started_ts") or 0) >= (prev.get("started_ts") or 0):
-            latest_att[tn] = a
+    latest_att = latest_attempts(snap)
 
     rows = []
     for name, t in tasks.items():
@@ -797,12 +809,12 @@ def failure_notes(doc: dict) -> list[str]:
     for a in doc.get("attempts") or []:
         if a.get("reason") and a.get("state") in ("lost", "failed"):
             reasons[str(a.get("host") or "?")] = str(a["reason"])
-    lines = [f"{host}: {_humanize_reason(r)}" for host, r in sorted(reasons.items())]
+    lines, retry = [f"{host}: {_humanize_reason(r)}" for host, r in sorted(reasons.items())], f"x-sched ctl retry {(doc.get('task') or {}).get('id') or 'JOB'}"
     if reasons and all("workdir missing on host" in r for r in reasons.values()):
-        lines.append("No node has the project. Copy it to a node, then: x-sched ctl retry JOB. Or send it with the job: "
+        lines.append(f"No node that can run this job has the project. Copy it to one, then: {retry}. Or send it with the job: "
                      "repeat your x-sched run command with --code .")
     if any("code snapshot would replace" in r for r in reasons.values()):
-        lines.append("Somebody put these files there or has edited them since. Move them away, then: x-sched ctl retry JOB. If jobs write them, "
+        lines.append(f"Somebody put these files there or has edited them since. Move them away, then: {retry}. If jobs write them, "
                      "do not send them: add them to .gitignore, or to code_exclude in cluster.json if the command names them. "
                      "If x-sched may overwrite that workspace, set code_sync: true for the node.")
     task = doc.get("task") or {}
@@ -814,6 +826,11 @@ def failure_notes(doc: dict) -> list[str]:
         lines.append(f"It did not start, because {parent} failed or was cancelled. When that is fixed, retry both: "
                      f"x-sched ctl retry {parent} --cascade. If {parent} is done by now: x-sched ctl retry {task.get('id')}")
     return lines
+
+
+def _ended(attempt: dict) -> str:
+    """How a run of a job ended that was not its last one."""
+    return f"{attempt.get('host')}: {_humanize_reason(str(attempt.get('reason') or '')) or 'it was stopped'}"
 
 
 def start_notes(attempt: dict) -> list[str]:
@@ -903,9 +920,36 @@ def _cmd_cancel(argv: list[str]) -> int:
 _NOT_STARTED = ("lost: workdir missing", "lost: code snapshot", "lost: needs_files missing", "lost: env ", "lost: cannot start")
 
 
+def _gpu_oom(r: str) -> str:
+    """Explain the reason of a job that ran out of GPU memory. '' for any other reason."""
+    m = re.search(r"GPU_OOM: (OOM_PHYSICAL|OOM_QUOTA|CO_LOCATION_OOM)?(?:\((?:([\d.]+)G/)?(?:phys=|cap=)?([\d.]+)G[^)]*\))? ?(.*)", r)
+    if not m:
+        return ""
+    kind, used, limit, said = m.groups()
+    if kind == "CO_LOCATION_OOM" or r.startswith("CO_LOCATION_OOM"):
+        why = "other jobs or programs on this GPU used the rest"
+    elif kind == "OOM_QUOTA":
+        why = f"it may use {limit} GiB, which is what it asked for" if limit else "it used all that it asked for"
+    else:
+        why = f"the card has {limit} GiB" if limit else ""
+    most = re.match(r"OOM_EXCEEDS_POOL_MAX \((?:need [\d.]+G > pool max|no GPU has more than) ([\d.]+)G; ", r)
+    return ("out of GPU memory" + (f" after using {float(used):g} GiB" if used and float(used) else "") + (f": {why}" if why else "")
+            + (f", and no GPU offers more than {most[1]} GiB to a job" if most else "")
+            + (f" ({said.removesuffix(')')[:90]})" if said and "out of memory" not in said.lower() else ""))
+
+
 def _humanize_reason(r: str) -> str:
     """Rephrase the most common solver filter messages in plain English (raw text stays available via --json)."""
     r = re.sub(r"^auto-excluded after startup failure \((.*)\); run xctl retry after fixing$", r"\1", r).removeprefix("quick fail ")
+    if oom := _gpu_oom(r):
+        return oom
+    if r.startswith("HOST_OOM"):
+        return "x-sched stopped it, because the machine was almost out of memory"
+    if r == "lost: agent no longer reports it":
+        return "the node does not know this job any more. Maybe it was set up again"
+    if m := re.match(r"rc=-1(?!\d)(?:: (.*)| \[log: .*)?", r):
+        return "it ended without an exit code: the machine was restarted, or something killed all processes of the job" + (f" (last output: {m[1]})" if m[1] else "")
+    r = re.sub(r"^(IMPORT_ERR: |CODE_MISSING_FILE: \S+ \| )", "", r)
     if r.startswith("lost: workdir missing on host: "):
         what = r.removeprefix("lost: workdir missing on host: ")
         return what if re.search(" has no | is only a copy ", what) else f"has no directory {what}"
@@ -987,16 +1031,18 @@ def _cmd_why(argv: list[str]) -> int:
     if doc.get("error"):
         print(no_job(args.name), file=sys.stderr)
         return 1
-    snap = _xctl.get("/v1/snapshot")
-    t = (snap.get("tasks") or {}).get(args.name) or {}
+    full = _xctl.get(f"/v1/task/{args.name}")
+    t = (_xctl.get("/v1/snapshot").get("tasks") or {}).get(args.name) or {}
     st = str(doc.get("state") or t.get("state") or "?")
     need = [f"{float(t['gpu_gib']):g} GiB VRAM" if float(t.get("gpu_gib") or 0) > 0 else "CPU-only", f"{float(t.get('cpu') or 1):g} CPU"]
     if t.get("line"):
         need.append(f"line {t['line']}")
     print(f"{_paint(args.name, 'bold')}  {_paint(st, _STATE_COLOR.get(st, ''), 'bold')}  {_paint(' · '.join(need), 'dim')}")
 
-    atts = [a for a in (snap.get("attempts") or {}).values() if a.get("task") == args.name]
-    atts.sort(key=lambda a: a.get("started_ts") or a.get("dispatched_ts") or 0)
+    atts = full.get("attempts") or []
+    runs = [a for a in atts if a.get("started_ts")]
+    for said, n in Counter(map(_ended, runs if st == "pending" else runs[:-1])).items():
+        print(f"  {_paint('before' + (f', {n} times' if n > 1 else '') + ':', 'dim')} {said}")
     if st in ("running", "starting") and atts:
         a = atts[-1]
         print(f"  {_paint('placed on', 'dim')} {_paint(str(a.get('slot') or a.get('host')), 'cyan', 'bold')}  "
@@ -1024,13 +1070,13 @@ def _cmd_why(argv: list[str]) -> int:
             err = str(a.get("reason") or "").partition("): ")[2].strip()
             print("  checking the files it declares in # outputs=" + (f". The last check failed, the next one starts within 6 minutes: {err}" if err else ""))
         if st in ("failed", "outputs_missing"):
-            full = _xctl.get(f"/v1/task/{args.name}")
             notes = failure_notes(full)
             for line in notes:
                 print(f"  {line}")
             if not lost_parent(full["task"]) and "portable sync" not in "".join(notes):
                 logs = "" if a and _never_ran(a) else f"x-sched logs {args.name}   then   "
-                print(f"  {_paint('next:', 'dim')} {logs}x-sched ctl retry {args.name}")
+                as_sent = (full["task"].get("hdr") or {}).get("code_sha")
+                print(f"  {_paint('next:', 'dim')} {logs}x-sched ctl retry {args.name}" + (", or after a change to the code, submit it again" if as_sent else ""))
         return 0
 
     if doc.get("waiting_for"):
@@ -1064,6 +1110,8 @@ def _cmd_why(argv: list[str]) -> int:
     for k in ("pin_warning", "pin_softened", "auto_unpinned", "vram_adjusted", "reserved_slot"):
         if doc.get(k):
             print(f"  {_paint(k.replace('_', ' ') + ':', 'dim')} {doc[k]}")
+    if doc.get("auto_excluded"):
+        print(f"  {_paint('next:', 'dim')} when you have fixed {' or '.join(sorted(doc['auto_excluded']))}: x-sched ctl retry {args.name}")
     return 0
 
 

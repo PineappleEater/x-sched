@@ -12,6 +12,7 @@ import os
 import socket
 import tempfile
 import threading
+import time
 import unittest
 from contextlib import redirect_stdout
 from http.server import ThreadingHTTPServer
@@ -123,7 +124,7 @@ class CliUxTests(unittest.TestCase):
                     from x_sched.kernel import schema as _schema
                     h.attempts[f"{job_name}~1"] = _schema.Attempt(
                         id=f"{job_name}~1", task=job_name, host="devbox", slot="devbox/0",
-                        state="running", started_ts=1000.0,
+                        state="running", dispatched_ts=time.time(), started_ts=time.time(),
                     )
                     out_logs = io.StringIO()
                     with redirect_stdout(out_logs):

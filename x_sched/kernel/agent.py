@@ -3764,12 +3764,15 @@ class RunnerMixin:
             j['yield_file'] = self.path('running', j['yield_id'] + '.yield')
             env.update(XK_YIELD_FILE=j['yield_file'], XK_RESUME_FROM=path if resume else '')
         self.jobs[aid] = j
-        if c.get('_notes'):
-            try:
-                with open(self.path('logs', c['name'] + '.log'), 'a') as log:
-                    log.writelines(f'[x-sched] {note}\n' for note in c['_notes'])
-            except OSError:
-                pass
+        try:
+            with open(self.path('logs', c['name'] + '.log'), 'a') as log:
+                if not j['array']:
+                    j['log_at'] = log.seek(0, 2)         # what comes before is from earlier runs, or from an earlier job of this name
+                    if j['log_at']:
+                        log.write(f"[x-sched] {c['name']} starts again at {time.strftime('%Y-%m-%d %H:%M:%S')}. The lines above are from an earlier run.\n")
+                log.writelines(f'[x-sched] {note}\n' for note in c.get('_notes') or ())
+        except OSError:
+            pass
         if j['array']:
             j['_drain'] = threading.Event()
             threading.Thread(target=self.worker, args=(j, env), daemon=True).start()
@@ -3907,9 +3910,11 @@ class RunnerMixin:
         return ''
 
     def job_log_tail(self, j, nbytes=65536):
+        """The end of what this run has written to its log."""
         try:
             with open(self.path('logs', j['name'] + '.log'), 'rb') as f:
-                f.seek(0, 2); f.seek(max(0, f.tell() - nbytes))
+                size, begin = f.seek(0, 2), j.get('log_at') or 0
+                f.seek(max(0, size - nbytes, begin if begin <= size else 0))
                 tail = f.read().decode(errors='replace')
         except (OSError, KeyError):
             return ''

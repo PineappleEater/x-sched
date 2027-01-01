@@ -12,7 +12,7 @@ Parsing rules (`x_sched/kernel/schema.py:header()`):
 
 | Directive | Type | Default | Description |
 |---|---|---|---|
-| `# gpu_gib=` | `float` | `0.0` | Per-GPU VRAM request in GiB. `0` means a CPU-only job. |
+| `# gpu_gib=` | `float` | `0.0` | Per-GPU VRAM request in GiB. `0` means a CPU-only job. If a script does not say, `x-sched run` asks for 4 GiB on one GPU. |
 | `# gpus=` | `int` | `1` | Number of GPUs requested on a single host (`N >= 1`). `N > 1` enables atomic single-host gang scheduling and sets `CUDA_VISIBLE_DEVICES`, `XP_GPUS`, `XP_GPU_INDICES`, `MASTER_ADDR`, and `MASTER_PORT`. |
 | `# cpu=` | `int` | `1` | Host CPU cores requested. GPU jobs (`gpu_gib > 0`) are floored at `GPU_CPU_MIN = 4` cores. |
 | `# host_mem_gib=` | `float` | `0.0` | Host RAM request in GiB (`0` defers to family calibration or solver defaults). |
@@ -33,8 +33,8 @@ Parsing rules (`x_sched/kernel/schema.py:header()`):
 | `# kind=` | `str` | `""` | Workload class: `train-small`, `train-large`, `eval`, `llm-serve`, `cpu`, or `api`. Optional under `policy_profile="default"`; required under `strict-lab`. |
 | `# priority=` | `int` | `5` | Integer priority (lower number = higher priority; typical range `0`–`10`). |
 | `# filler=` | `0 \| 1` | `0` | Marks a low-priority backfill job eligible for preemption by non-filler work. |
-| `# resumable=` | `0 \| 1` | `0` | Declares that the script checkpoints and safely resumes after preemption or migration. Required for `resumable_only` slots and `> 6h` Colab jobs. |
-| `# max_retries=` | `int` | `2` | Maximum retry attempts on non-zero exit before entering `failed`. |
+| `# resumable=` | `0 \| 1` | `0` | Declares that the script checkpoints and safely resumes after preemption, migration, or a restart of its node. Required for `resumable_only` slots and `> 6h` Colab jobs. |
+| `# max_retries=` | `int` | `0` | How often to run the job again, from the start, after a failure ([details](concepts.md#when-a-job-runs-again)). For an array, each item. |
 | `# fairness_group=` | `str` | `""` | Locks all tasks in the group to the same GPU hardware tier for fair timing comparisons. |
 | `# halving=` | `str` | `""` | Successive halving specification: `group:metric:min\|max:rungs:keep[:min_members[:timeout_x]]` (see `x_sched/gates/halving.py`). |
 | `# why=` | `text` | `""` | Free-text submission reason recorded in Hub audit logs. |

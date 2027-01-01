@@ -13,7 +13,7 @@ from urllib.parse import urlparse, parse_qs, unquote
 
 from .lifecycle import transition_task
 from .schema import (GPU_CPU_MIN, Req, SlotV, HostV, TaskV, RunV, Snapshot, Task, Attempt, Slot, Artifact, DB, TERMINAL,
-                    header, task_from_header, to_doc)
+                    declares, header, task_from_header, to_doc)
 from . import runstats
 from . import elastic_yield
 from . import solver
@@ -24,6 +24,7 @@ from .hub_array import HubArrayMixin
 from .hub_breaker import FamilyBreaker, _family_hold_submit_warning
 from .hub_drive import DriveLeaseCoordinator
 from .hub_metrics import HubMetricsMixin
+from .hub_rerun import HubRerunMixin, SENT_CODE
 from .hub_http import _ReusableHTTPServer, make_handler, note_silence, offline_now, run_hub_main, show, why
 from ..gates import halving, goodput as GP, pin_policy as PIN, profiles as policy_profiles
 from ..providers import Provider, ProviderRegistry, ColabProvider, ShellProvider, build_shell_providers
@@ -67,10 +68,6 @@ _LOCAL_CRED_SCRIPT_RE = re.compile(
     r'(?:\$HOME|\$\{HOME\}|~|/home/[^/\s]+)/[^\s"\']*(?:\.secrets/|credentials?|\.env\b)'
     r'|(?:^|[\s"\'/=])\.secrets/'
     r'|(?:^|[\s"\'/=])(?:openai|deepseek|deepseek-personal|anthropic|gemini)\.env\b',
-    re.I,
-)
-_CRED_FAIL_RE = re.compile(
-    r'\.secrets|secret|credential|api[_ -]?key|deepseek\.env|openai\.env|missing.*key|no such file.*\.env|key not found',
     re.I,
 )
 
@@ -153,7 +150,7 @@ def sync_gate(parents, now, limit_s=SYNC_WAIT_MAX_S):
     return out
 
 
-class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
+class Hub(PortableHub, HubArrayMixin, HubRerunMixin, HubMetricsMixin):
     def __init__(self, cfg: dict, base: str = '.'):
         self.cfg, self.base = cfg, base
         p = lambda x: os.path.join(base, os.path.expanduser(x))
@@ -442,6 +439,8 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
             raw = sp['script'].encode('utf-8', 'surrogateescape') if isinstance(sp.get('script'), str) else b''
             try:
                 h = header(sp.get('script') or '')
+                if not declares(sp.get('script') or '', 'max_retries'):
+                    h['max_retries'] = self.cfg.get('max_retries', 0)
                 h.update({k: v for k, v in (sp.get('header') or {}).items() if v is not None})
                 for k in ('kind', 'perf_receipt', 'receipt_gpu_busy'):             # Fold top-level spec metadata into task header
                     if sp.get(k) not in (None, '') and not h.get(k):
@@ -937,9 +936,10 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
             raise KeyError(f'no task {name}')
         sync_missing = t.state == 'done' and (t.status.sync or {}).get('state') == 'outputs_missing'
         verify_failed = t.state == 'outputs_missing'
-        if t.state not in ('failed', 'cancelled') and not (verify_failed or sync_missing):
+        waits = t.state == 'pending' and t.status.excluded       # some nodes are ruled out, and the user has fixed one of them
+        if t.state not in ('failed', 'cancelled') and not (verify_failed or sync_missing or waits):
             raise ValueError(f'task {name} is {t.state}; retry requires failed, cancelled or outputs_missing')
-        transition_task(t, 'pending', now=now, reason='retry', retry=True)
+        transition_task(t, 'pending', now=now, reason='retry', retry=True, allow_same=True)
         self.look_for_inputs_again(t)
         if self.breaker.tripped(t.family):
             self.breaker.resume(t.family)
@@ -965,7 +965,7 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
         self.db.put_task(t)
         self.dirty = True
         self.publish(now, 0.0, 0)
-        return dict(task=name, state='pending')
+        return dict(task=name, state='pending', **(dict(note=SENT_CODE) if t.hdr.get('code_sha') else {}))
 
     def op_family(self, family, action, reason=None, kind=None, *, expected=None):
         # The guard reads ownership before writing. Compare again inside the Hub's
@@ -1314,9 +1314,10 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
             if isinstance(meta, dict):
                 row.setdefault('limits_meta', {})['max_cards'] = meta
         policy.pop('max_cards', None)
-        for host, cards in (body.get('gpu_access') or {}).items():
-            for idx, setting in cards.items():
-                policy.setdefault('gpu_access', {}).setdefault(host, {}).setdefault(str(idx), {}).update(setting)
+        gpus = {aliases.get(h, h): {s.index for s in self.slots.values() if s.host == h and s.index is not None} if h in self.hosts else None
+                for h in {**self.pool_of, **self.hosts}}
+        for host, cards in machine_policy.gpu_access_changes(body.get('gpu_access') or {}, aliases, gpus).items():
+            policy.setdefault('gpu_access', {}).setdefault(host, {}).update(cards)
         policy_limits.prepare_limit_updates(self.policy, policy, round(time.time(), 3))
         policy['updated'] = time.strftime('%Y-%m-%d %H:%M:%S%z')
         policy['revision'] = int(policy.get('revision', 0)) + 1
@@ -1871,7 +1872,7 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
         if exceeds:
             want = round(new, 1)
             prev_reason = a.reason or ''
-            a.reason = f'OOM_EXCEEDS_POOL_MAX (need {want:g}G > pool max {biggest:g}G; {prev_reason})'
+            a.reason = f"OOM_EXCEEDS_POOL_MAX ({f'need {want:g}G > pool max' if want > biggest else 'no GPU has more than'} {biggest:g}G; {prev_reason})"
             self.db.put_attempt(a)
             t.hdr['oom_exceeds_pool_max'] = dict(
                 host=a.host, slot=a.slot,
@@ -1883,8 +1884,8 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
                      pools=t.pools, req=old, want=want, biggest=biggest)
             pools_s = ','.join(t.pools) if t.pools else 'all'
             self.alert(
-                f"[{t.line}] {t.id} OOM on {a.slot} ({card:g} GiB): escalated need {want:g} GiB "
-                f"exceeds allowed pool max {biggest:g} GiB (pools={pools_s}); marked failed (OOM_EXCEEDS_POOL_MAX): "
+                f"[{t.line}] {t.id} OOM on {a.slot} ({card:g} GiB), and no GPU has more than {biggest:g} GiB for a job "
+                f"(pools={pools_s}); marked failed (OOM_EXCEEDS_POOL_MAX): "
                 f"{prev_reason[:90]}", self.cfg.get('control_host', 'hub')
             )
             return True
@@ -1927,12 +1928,6 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
         self.alert(f"[{t.line}] {t.id} hit GPU OOM on {a.slot} ({card:g} GiB card); escalated VRAM {old:g}->{new:g} GiB and re-queued{sib_note} "
                    f"({n + 1}/{GPU_OOM_MAX}, free retry): {a.reason[9:90]}", self.cfg.get('control_host', 'hub'))
         return True
-
-    def oom_free(self, a):
-        """Do not consume retries on HOST_OOM protection kills up to 3 times per task (cap avoids infinite loops)."""
-        if 'HOST_OOM' not in (a.reason or ''):
-            return False
-        return sum(1 for x in self.attempts.values() if x.task == a.task and 'HOST_OOM' in (x.reason or '')) <= 3
 
     def end_attempt(self, a, rc, now, reason, *, proof=None):
         if a.state not in ALIVE:
@@ -2009,8 +2004,7 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
         if a.array:
             for i, it in enumerate(self.items.get(t.id, [])):
                 if it['state'] == 'leased' and it['worker'] == a.id:
-                    if not preempted and a.state != 'lost' and not self.oom_free(a):   # First 3 HOST_OOM yields do not consume item retries
-                        it['tries'] += 1
+                    it['tries'] += self.item_used_a_try(t, a)
                     it.update(worker=None, state='failed' if it['tries'] > t.max_retries else 'todo')
                     self.db.put_item(t.id, i, it)
             self.check_array(t, now)
@@ -2019,64 +2013,7 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
         elif a.state == 'failed' and self.breaker.hopeless(t, a):
             self._give_up(t, a.host, now, 'family_hold')
         else:
-            # Billable kind=api tasks count every non-preempted retry against max_retries to prevent runaway API spend.
-            is_api = task_kind(t) == 'api' and not a.array
-            if is_api and not preempted:
-                t.tries += 1
-                if t.tries > t.max_retries:
-                    self.log('API_RETRY_CAP_EXCEEDED', task=t.id, tries=t.tries, max_retries=t.max_retries,
-                             state=a.state, reason=(a.reason or '')[:160])
-                    self._give_up(t, a.host, now, 'api_retry_cap_exceeded')
-                    return
-            # Quick non-zero exit (<120s, excluding HOST_OOM) indicates host/env incompatibility: exclude host and re-queue.
-            quick = a.state == 'failed' and 'HOST_OOM' not in a.reason and a.started_ts and (a.finished_ts or now) - a.started_ts < self.cfg.get('quick_fail_s', 120)
-            if stage_fail and a.state == 'failed':
-                # Transient Colab stage/env errors (rc 76/79): re-queue without consuming retries; family backoff diverts to local hosts.
-                transition_task(t, 'pending', now=now, reason='colab_stage_fail', allow_same=True)
-                self.db.put_task(t)
-                self.dirty = True
-                return
-            if a.state == 'failed' and a.reason.startswith(('GPU_OOM', 'CO_LOCATION_OOM')) and self.gpu_oom_escalate(t, a, now):
-                return
-            # Global hard cap on failed/lost attempts (excludes preemptions; reset by op_retry) to stop infinite retry storms.
-            if a.state in ('failed', 'lost') and not self.oom_free(a):
-                bad_n = int(t.status.bad_attempts or 0) + 1
-                t.status.bad_attempts = bad_n
-                cap = int(self.cfg.get('max_total_attempts', max(12, (t.max_retries + 1) * 4)))
-                if bad_n >= cap:
-                    self.log('ATTEMPT_CAP_EXCEEDED', task=t.id, bad_attempts=bad_n, cap=cap, reason=(a.reason or '')[:160])
-                    self._give_up(t, a.host, now, 'attempt_cap_exceeded')
-                    return
-            ps_info = t.status.pin_softened
-            if (a.state == 'failed' and t.pools is None and isinstance(ps_info, dict)
-                    and ps_info.get('orig') and self.pool_of.get(a.host) not in ps_info['orig']
-                    and (_CRED_FAIL_RE.search(a.reason or '')
-                         or (quick and (is_api or 'sealed_data' in (ps_info.get('tokens') or []))))):
-                orig_pools = list(ps_info['orig'])
-                t.pools = orig_pools
-                t.status.pin_restored = dict(orig=orig_pools, failed_host=a.host,
-                                             reason=(a.reason or '')[:160], ts=round(now))
-                t.status.clear_field('pin_softened')
-                self.log('PIN_SOFTEN_RESTORED', task=t.id, orig=orig_pools,
-                         failed_host=a.host, reason=(a.reason or '')[:160])
-                transition_task(t, 'pending', now=now, reason='pin_soften_restored', allow_same=True)
-                self.db.put_task(t)
-                self.dirty = True
-                return
-            if quick:
-                if self.exclude_host(t, a.host, 'quick fail ' + a.reason, now, fail_if_none=False):
-                    transition_task(t, 'pending', now=now, reason='quick_fail_requeue', allow_same=True)
-                    self.db.put_task(t)
-                    return
-                if a.rc in (126, 127):          # Command not found or not executable: this host will not find it next time either
-                    t.tries = t.max_retries
-            if a.state == 'failed' and not self.oom_free(a) and not is_api:            # First 3 HOST_OOM kills do not consume retries
-                t.tries += 1
-            if t.tries > t.max_retries:
-                self._give_up(t, a.host, now, 'retries_exhausted')
-            else:
-                transition_task(t, 'pending', now=now, reason=f'requeue:{a.state}', allow_same=True)
-                self.db.put_task(t)
+            self.run_again_or_give_up(t, a, now, task_kind(t) == 'api', stage_fail)
         self.dirty = True
 
     def _give_up(self, t, host, now, reason):
@@ -2246,7 +2183,7 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
                 state = 'down'
             pk = (self.cfg.get('host_aliases') or POLICY_HOST).get(s.host, s.host)        # Normalize host alias to canonical policy key
             setting = access.get(pk, {}).get(str(s.index), {}) if s.index is not None else {}
-            if setting.get('state', 'use') != 'use':
+            if machine_policy.gpu_state(setting) != 'use':
                 self.switched_off.add(s.id)
                 state = 'reclaim' if setting.get('evict') == 'now' and setting.get('confirmed') is True else 'down'
             mc = ((active_policy.get('machines') or {}).get(pk) or {}).get('max_cards')
@@ -2323,6 +2260,9 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
             if lost := [p.id for p in parents if p is not None and p.state in ('failed', 'cancelled')]:
                 t.tries = t.max_retries + 1
                 self.finish_task(t, 'failed', now, reason=f'after:{lost[0]}')
+                continue
+            if t.state == 'pending' and t.status.excluded and not self.node_left(t):
+                self.finish_task(t, 'failed', now, reason='no_viable_pool')
                 continue
             output_wait = [p.id for p in parents if p is not None and p.state in ('verifying_outputs', 'outputs_missing')]
             if output_wait and t.hdr.get('sync_wait') != output_wait[:5]:
@@ -3249,7 +3189,7 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
     def host_all_off(self, host):
         """Return True when all GPUs for host are turned off in policy gpu_access (e.g. standby on-demand cloud host)."""
         pk = (self.cfg.get('host_aliases') or POLICY_HOST).get(host, host)
-        return _cluster_mod.gpus_all_off(self.policy, pk)
+        return _cluster_mod.gpus_all_off(self.policy, pk, [s.index for s in self.slots.values() if s.host == host and s.index is not None])
 
     def pool_standby_off(self, pool, now=None):
         """Return True if every host mapped to pool has all GPUs off and no fresh heartbeat (suppresses idle SSH probes)."""

@@ -10,6 +10,7 @@ from __future__ import annotations
 import math
 import re
 
+from .machine_policy import gpu_state
 from .workdir import placed
 
 
@@ -56,7 +57,7 @@ def select(host, hb, machine, access, attempts, tasks):
         return None
     cards, running = hb.get('cards') or {}, hb.get('running') or {}
     # The panel numbers guaranteed cards in GPU order, excluding lent/off cards.
-    usable = sorted((i for i in cards if i.isdigit() and access.get(i, {}).get('state', 'use') == 'use'), key=int)
+    usable = sorted((i for i in cards if i.isdigit() and gpu_state(access.get(i)) == 'use'), key=int)
     hot = {i for i in usable[base:] if pressured(cards[i], frac)}
     if not hot:
         return None

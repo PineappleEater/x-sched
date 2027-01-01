@@ -156,7 +156,7 @@ class Task:
     prefer: list = field(default_factory=list)
     requires_cap: list = field(default_factory=list)
     est_s: float = 3600.0
-    max_retries: int = 2
+    max_retries: int = 0
     max_workers: int = 0
     item_proto: str = 'env'
     state: str = 'pending'       # pending | running | verifying_outputs | outputs_missing | done | failed | cancelled
@@ -287,7 +287,7 @@ HEADER_DEFAULTS = dict(gpu_gib=0.0, gpus=1, cpu=1, after=[], priority=5, line=''
                        needs_files=[], resumable='0', filler=0, est_h=0.0, est_s=0.0, exclusive_gpu='0',
                        host_mem_gib=0.0, checkpoint_files=[], sm=0.0, items=0, item_proto='env',
                        fairness_group='', privacy='normal', pools=[], requires_cap=[], outputs=[],
-                       max_retries=2, max_workers=0, why='', output_key='', pin_reason='', anywhere='', dep_local='',
+                       max_retries=0, max_workers=0, why='', output_key='', pin_reason='', anywhere='', dep_local='',
                        code=[], code_sha='', git_commit='', git_diff_sha='',
                        vram_strict='', ram_strict='', cpu_strict='', packed=0, halving='',
                        kind='', perf_receipt='', pin='', env='', home='', stream_predictions='',

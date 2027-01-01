@@ -36,6 +36,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from ..gates import profiles as policy_profiles
+from .machine_policy import gpu_state
 
 HERE = Path(__file__).resolve().parent
 _CACHE: dict[str, object] = {"key": None, "doc": {}}
@@ -1418,10 +1419,10 @@ def note_offline(state_dir: Path, doc: dict, tried: dict[str, str], denied: dict
     _replace_json(state_dir / "offline.json", known)
 
 
-def gpus_all_off(policy: dict, name: str) -> bool:
-    """Whether the user has switched off or lent all GPUs of a machine."""
+def gpus_all_off(policy: dict, name: str, gpus=()) -> bool:
+    """Whether the user has switched off or lent all GPUs of a machine. It may have more `gpus` than the policy names."""
     cards = (policy.get("gpu_access") or {}).get(name) or {}
-    return bool(cards) and all((v or {}).get("state", "use") != "use" for v in cards.values() if isinstance(v, dict))
+    return bool(cards) and all(gpu_state(cards.get(i)) != "use" for i in {*cards, *map(str, gpus)})
 
 
 def what_next(ssh_host: str, denied: int, watched: bool, off: bool) -> str:
@@ -1688,7 +1689,7 @@ def _deploy(doc: dict, src_path: Path | None, local_only: bool, start_panel: boo
     note_offline(state_dir, doc, {h: offline.get(h, "") for h in remote}, denied)
     hub_cfg, policy = (json.loads(Path(rendered[name]).read_text(encoding="utf-8")) for name in ("hub_json", "policy_json"))
     next_step = lambda h: what_next(ssh[h], denied[h], h in hub_cfg.get("revive", {}),
-                                    gpus_all_off(policy, (hub_cfg.get("host_aliases") or {}).get(h, h)))
+                                    gpus_all_off(policy, (hub_cfg.get("host_aliases") or {}).get(h, h), doc["nodes"][h].get("gpus") or ()))
     if panel_info["status"] in ("started", "restarted"):     # the link has to work when it is printed
         deadline = time.time() + 5.0
         while panel_auth.probe(panel_port, token, login) != "ok" and time.time() < deadline:
