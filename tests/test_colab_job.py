@@ -1,4 +1,5 @@
 """A job on Colab from start to end. A directory stands for the machine, and the programs that go there run on this computer."""
+import io
 import json
 import os
 import signal
@@ -11,6 +12,7 @@ import time
 import unittest
 from pathlib import Path
 
+from support import fake_rclone
 from support.agents import bare_agent
 from support.home import new_folder
 from support.wait import wait_until
@@ -42,6 +44,33 @@ class ColabBackend:
     def execute(self, name, path, timeout):
         text = Path(path).read_text().replace('/content', str(VM / 'content')).replace('time.sleep(10)', 'time.sleep(.1)')
         subprocess.run([sys.executable, '-c', text], check=True, timeout=timeout)
+'''
+
+REQUESTS = '''
+import os, time
+from pathlib import Path
+
+
+class Answer:
+    def __init__(self, path):
+        self.path = path
+
+    def raise_for_status(self):
+        pass
+
+    def iter_content(self, size):
+        yield self.path.read_bytes()
+
+
+def get(url, headers, **how):
+    """A file of $FAKE_DRIVE, with the id that fake_rclone made for it."""
+    assert headers == {'Authorization': 'Bearer OLD'}, headers
+    path, = Path(os.environ['FAKE_DRIVE']).rglob(url.split('/files/id-of-')[1].split('?')[0])
+    with open(os.environ['FAKE_DRIVE'] + '.sent', 'a') as f:
+        f.write(path.name + ' ')
+    while os.path.exists(os.environ['FAKE_DRIVE'] + '.hold'):
+        time.sleep(.05)
+    return Answer(path)
 '''
 
 SAMPLE_VLLM_LOG = """
@@ -111,6 +140,33 @@ class ColabJobTests(unittest.TestCase):
         self.assertEqual(((self.work / 'runs/a/m.csv').read_text(), (self.work / 'notes.txt').read_text()), ('1\n', '2\n'))
         self.assertEqual(json.loads((self.state / 'outputs/job.json').read_text())['outputs'], ['notes.txt', 'runs'])
 
+    def test_data_that_is_on_drive(self):
+        """Each of `# needs=` is a directory with the same name and variable as on other nodes."""
+        drive = self.dir / 'drive'
+        (drive / 'mydata').mkdir(parents=True)
+        for name, mode, files in (('images.tar.gz', 'w:gz', ('images/a.txt', 'images/b/c.txt')), ('masks.tar', 'w', ('d.txt', 'e/f.txt'))):         # with and without a directory of its own
+            with tarfile.open(drive / 'mydata' / name, mode) as packed:
+                for file in files:
+                    row = tarfile.TarInfo(file)
+                    row.size = len(file) + 1
+                    packed.addfile(row, io.BytesIO(f'{file}\n'.encode()))
+        (drive / 'mydata/model.pt').write_text('weights\n')
+        (self.dir / 'bridge/requests.py').write_text(REQUESTS)
+        program, conf = fake_rclone.install(self.dir, 50)
+        env = dict(XK_RCLONE=program, XK_RCLONE_CONF=conf, FAKE_DRIVE=str(drive), XK_STAGE_PATHS=json.dumps({'images-v2': 'data/images', 'masks': 'data/masks', 'model': 'data/model'}),
+                   XK_DRIVE_INPUTS='mydata/images.tar.gz:data/images,mydata/masks.tar:data/masks,mydata/model.pt:data/model')
+        for _ in range(2):
+            rc, out = self.run_job("""\
+                # outputs=seen.txt
+                (cd data; find . -type f | sort) > seen.txt
+                cat "$XK_STAGE_IMAGES_V2/a.txt" "$XK_STAGE_MASKS/e/f.txt" "$XK_STAGE_MODEL/model.pt" >> seen.txt
+                python3 -c 'import json, os; print(*(os.path.relpath(p, os.environ["XP_DATA"]) for p in json.loads(os.environ["XK_STAGE_PATHS"]).values()))' >> seen.txt
+                """, **env)
+            self.assertEqual(rc, 0, out)
+            self.assertEqual((self.work / 'seen.txt').read_text().split(), ['./images/a.txt', './images/b/c.txt', './masks/d.txt', './masks/e/f.txt', './model/model.pt',
+                                                                            'images/a.txt', 'e/f.txt', 'weights', 'images', 'masks', 'model'])
+        self.assertCountEqual(Path(f'{drive}.sent').read_text().split(), ['images.tar.gz', 'masks.tar', 'model.pt'], 'the second job finds them on the machine')
+
     def test_a_failure_keeps_its_exit_code_and_says_why(self):
         rc, out = self.run_job("""\
             echo half > part.txt
@@ -142,6 +198,23 @@ class ColabJobTests(unittest.TestCase):
         rc, out = self.finish(p)
         self.assertEqual(rc, 143, out)
         wait_until((self.dir / 'stopped').exists)
+
+    def test_a_job_that_is_stopped_before_it_begins_does_not_begin(self):
+        drive, hold = self.dir / 'drive', self.dir / 'drive.hold'
+        drive.mkdir()
+        (drive / 'model.pt').write_text('weights')
+        hold.touch()
+        (self.dir / 'bridge/requests.py').write_text(REQUESTS)
+        program, conf = fake_rclone.install(self.dir, 50)
+        p = self.start('touch {}\n'.format(self.dir / 'began'), XK_RCLONE=program, XK_RCLONE_CONF=conf, FAKE_DRIVE=str(drive), XK_DRIVE_INPUTS='model.pt:data/model')
+        wait_until((self.dir / 'drive.sent').exists)
+        p.send_signal(signal.SIGTERM)
+        self.assertEqual(self.finish(p)[0], 143)
+        hold.unlink()
+        there = self.vm / 'content/xk/job~1'
+        wait_until(lambda: json.loads((there / 'status.json').read_text())['state'] == 'done')
+        self.assertEqual(json.loads((there / 'status.json').read_text())['rc'], 143)
+        self.assertEqual([(there / 'drive.token').exists(), (self.dir / 'began').exists()], [False, False])
 
 
 class DownloadTests(unittest.TestCase):

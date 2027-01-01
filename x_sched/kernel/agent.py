@@ -27,8 +27,6 @@ import urllib.request
 import uuid
 from collections import Counter
 from datetime import datetime
-from datetime import timedelta
-from datetime import timezone
 from typing import NamedTuple
 
 
@@ -62,7 +60,7 @@ def fsha(path: str) -> str:
 
 
 def _read_text(path) -> str:
-    with open(path, encoding='utf-8') as f:
+    with open(os.path.expanduser(path), encoding='utf-8') as f:       # the settings of a node name files, too
         return f.read()
 
 
@@ -155,8 +153,7 @@ def tree_sha256(path: str) -> str:
 
 def _read_json(path, default=None):
     try:
-        with open(path) as f:
-            return json.load(f)
+        return json.loads(_read_text(path))
     except (OSError, ValueError):
         return default
 
@@ -1642,7 +1639,8 @@ class GpuMixin:
                 row['acquire_cost'] = g['acquire_cost']
             mine = [j for j in self.jobs.values() if idx in _job_gpu_list(j)]
             s = (gs or {}).get(idx)
-            if gs is None or (gs and s is None):
+            # `telemetry_statusfile` has only the machines that are up. The others can be started when a job needs them
+            if gs is None or (gs and s is None and not (mode == 'reserve' and self.cfg.get('telemetry_statusfile'))):
                 row.update(state='down', why='nvidia-smi does not list this GPU' if gs else 'nvidia-smi does not work there'
                            + (f': {self.nvml_mismatch}. A restart of the machine usually helps' if getattr(self, 'nvml_mismatch', None) else ''))
             eff_ext = 0.0
@@ -3186,10 +3184,8 @@ class ProtectMixin:
                 exp_s = str(tr.get('expires_at') or '')
                 if not exp_s:
                     continue
-                dt = datetime.fromisoformat(exp_s.replace('Z', '+00:00'))
-                if dt.tzinfo is None:
-                    dt = dt.replace(tzinfo=timezone(timedelta(hours=8)))
-                if (dt.timestamp() - lead_days * 86400.0 - now) / 86400.0 <= 14.0:
+                ends = datetime.fromisoformat(exp_s.replace('Z', '+00:00')).timestamp()      # without a zone it is the one of this computer
+                if (ends - lead_days * 86400.0 - now) / 86400.0 <= 14.0:
                     floor = 0.0
                     break
             except (ValueError, TypeError):

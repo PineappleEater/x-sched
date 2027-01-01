@@ -19,9 +19,10 @@ from support.home import (
 from support.wait import wait_until
 
 from x_sched import cli
-from x_sched.client import checks
+from x_sched.client import checks, code_files, hub_api
 from x_sched.cluster import cluster_json, connections, deploy, render
 from x_sched.kernel import xctl
+from x_sched.kernel.relay import Relay
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -258,44 +259,115 @@ class ClusterConfigAndDeployTests(unittest.TestCase):
             txt = md.read_text(encoding="utf-8")
             self.assertTrue(txt.startswith("---\nname: " + sname))
 
-    def test_colab_settings_defaults_and_profile_override(self):
-        td = new_folder(self)
-        home = Path(td)
-        rc_bin = home / ".local" / "bin" / "rclone"
-        rc_bin.parent.mkdir(parents=True)
-        rc_bin.write_text("#!/bin/sh\n", encoding="utf-8")
-        rc_bin.chmod(0o755)
-        rc_conf = home / ".config" / "rclone" / "own-client.conf"
-        rc_conf.parent.mkdir(parents=True)
-        rc_conf.write_text("[gdrive-own]\ntype = drive\n", encoding="utf-8")
+    def test_where_google_drive_is(self):
+        home = Path(new_folder(self))
+        os.environ.update(HOME=str(home), PATH="")
+        for name in ("XDG_CONFIG_HOME", "RCLONE_CONFIG"):
+            os.environ.pop(name, None)
+        usual = dict(remote="gdrive", folder="x-sched", proxy="", rclone="rclone", rclone_conf=f"{home}/.config/rclone/rclone.conf")
+        self.assertEqual(cluster_json.drive_settings({}), usual)
+        program = home / ".local" / "bin" / "rclone"
+        program.parent.mkdir(parents=True)
+        program.touch()
+        self.assertEqual(cluster_json.drive_settings({}), dict(usual, rclone=str(program)))
+        program = home / "bin" / "rclone"
+        program.parent.mkdir()
+        program.touch(0o755)
+        os.environ.update(PATH=str(program.parent))
+        self.assertEqual(cluster_json.drive_settings({})["rclone"], str(program))
+        (home / ".rclone.conf").touch()                        # the places where rclone looks, the last one first
+        self.assertEqual(cluster_json.drive_settings({})["rclone_conf"], f"{home}/.rclone.conf")
+        os.environ.update(XDG_CONFIG_HOME=f"{home}/conf")
+        (home / "conf" / "rclone").mkdir(parents=True)
+        (home / "conf" / "rclone" / "rclone.conf").touch()
+        self.assertEqual(cluster_json.drive_settings({})["rclone_conf"], f"{home}/conf/rclone/rclone.conf")
+        os.environ.update(RCLONE_CONFIG="/srv/rclone.conf")
+        self.assertEqual(cluster_json.drive_settings({})["rclone_conf"], "/srv/rclone.conf")
+        said = dict(remote="cloud", folder="/lab/x-sched/", proxy="http://proxy:8080", rclone="~/rclone", rclone_conf="~/r.conf")
+        want = dict(remote="cloud", folder="lab/x-sched", proxy="http://proxy:8080", rclone=f"{home}/rclone", rclone_conf=f"{home}/r.conf")
+        self.assertEqual(cluster_json.drive_settings(dict(drive=said)), want)
+        os.environ.update(XK_RCLONE="/opt/rclone", XK_RCLONE_CONF="~/other.conf")
+        self.assertEqual(cluster_json.drive_settings(dict(drive=said)), dict(want, rclone="/opt/rclone", rclone_conf=f"{home}/other.conf"))
 
-        os.environ["HOME"] = str(home)
-        os.environ["PATH"] = ""
-        cfg = cluster_json.colab_settings(profile={})
-        self.assertEqual(cfg["rclone"], "~/.local/bin/rclone")
-        self.assertEqual(cfg["rclone_conf"], "~/.config/rclone/own-client.conf")
+    def test_settings_that_had_another_place_up_to_3_4(self):
+        state = Path(new_folder(self)) / "state"
+        os.environ.update(XK_CLUSTER_CONFIG=str(state.parent / "cluster.json"))
+        drive = dict(remote="cloud", rclone="/opt/rclone", rclone_conf="/srv/r.conf")
+        for before in (dict(colab=dict(rclone_remote="cloud", rclone="/opt/rclone", rclone_conf="/srv/r.conf")),
+                       dict(relay=dict(drive_remote="cloud", rclone="/opt/rclone", rclone_conf="/srv/r.conf", drive_proxy="http://proxy:8080", drive_prefix="lab", envs_src="/srv/envs"))):
+            cluster_json.replace_json(state.parent / "cluster.json", dict(before, state_dir=str(state)))
+            render.render_cluster(state.parent / "cluster.json")
+            hub, want = json.loads((state / "hub.json").read_text()), dict(drive, proxy="http://proxy:8080", folder="lab") if "relay" in before else drive
+            self.assertEqual((hub["drive"], hub.get("envs_dir")), (want, "/srv/envs" if "relay" in before else None))
+            said = cluster_json.drive_settings()                    # for the commands and for Colab
+            self.assertEqual({key: said[key] for key in want}, want)
+            relay = Relay(dict(hub, relay=dict(hub["relay"], inline=True)))
+            self.assertEqual([relay.drive[key] for key in ("remote", "rclone", "conf", "proxy")], [said[key] for key in ("remote", "rclone", "rclone_conf", "proxy")])
+        now = dict(before, drive=dict(remote="mine"))
+        self.assertEqual(cluster_json.load_doc_and_source(now)[0]["drive"], dict(want, remote="mine"), "what it says in the new place counts")
+        for odd in (dict(drive=["x"], colab=dict(rclone="/opt/rclone")), dict(relay=3)):
+            self.assertEqual(cluster_json.load_doc_and_source(odd)[0], odd)
 
-        explicit = {
-            "hub": {"work": "/opt/lab-work"},
-            "home_alias": {"pool:shared-nas": "pool:node-a"},
-            "colab": {
-                "rclone": "~/.local/bin/rclone",
-                "rclone_conf": "~/orch/rclone-token.conf",
-            },
-        }
-        cfg2 = cluster_json.colab_settings(profile=explicit)
-        self.assertEqual(cfg2["rclone"], "~/.local/bin/rclone")
-        self.assertEqual(cfg2["rclone_conf"], "~/orch/rclone-token.conf")
-        self.assertEqual(cluster_json.hub_work_default(profile=explicit), "/opt/lab-work")
-        self.assertEqual(cluster_json.home_aliases(profile=explicit), {"pool:shared-nas": "pool:node-a"})
+    def test_settings_for_colab(self):
+        os.environ.update(HOME="/u/me", XK_STATE_DIR="~/state")
+        self.assertEqual(cluster_json.colab_settings({}), dict(
+            deny_inputs=(), extra_red_patterns=(), bridge_module="colab_bridge", helpers=(), balance_file="/u/me/state/colab/balance.json", claims_dir="/u/me/state/colab/claims"))
+        said = dict(deny_inputs=["scores"], bridge_module="my_colab", balance_file="~/units.json", claims_dir="/srv/claims")
+        found = cluster_json.colab_settings(dict(colab=said, colab_deny_inputs=["others"]))
+        self.assertEqual((found["deny_inputs"], found["bridge_module"], found["balance_file"], found["claims_dir"]), (("scores",), "my_colab", "/u/me/units.json", "/srv/claims"))
+        self.assertEqual(cluster_json.colab_settings(dict(colab_deny_inputs=["others"]))["deny_inputs"], ("others",))
+
+    def test_where_cluster_json_is_looked_for(self):
+        home = Path(new_folder(self)).resolve()
+        os.environ.pop("XK_CLUSTER_CONFIG", None)
+        os.environ.update(HOME=str(home), XK_STATE_DIR=str(home / "state"))
+        self.assertIsNone(cluster_json.find_cluster_config())
+        for folder in (".xkernel", "state"):                   # the second one counts more
+            (home / folder).mkdir()
+            (home / folder / "cluster.json").write_text("{}", encoding="utf-8")
+            self.assertEqual(cluster_json.find_cluster_config(), home / folder / "cluster.json")
+        os.environ["XK_CLUSTER_CONFIG"] = "none"
+        self.assertIsNone(cluster_json.find_cluster_config())
+
+    def test_every_shell_finds_the_state_directory(self):
+        """Also one that has not read env.sh, and a cron job."""
+        home = Path(new_folder(self))
+        for name in ("XK_CLUSTER_CONFIG", "XK_STATE_DIR", "XK_HUB", "XK_ID", "XK_KEY_FILE"):
+            os.environ.pop(name, None)
+        os.environ.update(HOME=str(home))
+        mine = home / ".xkernel" / "cluster.json"
+        self.assertEqual((cluster_json.state_dir(), cluster_json.state_dir_of({})), (str(mine.parent), mine.parent.resolve()))
+        self.assertEqual(cluster_json.config_arg(mine), f" --config {mine}", "there is none yet")
+        cluster_json.replace_json(mine, ["not", "settings"])
+        self.assertEqual(hub_api.resolve_client_config(), ("http://127.0.0.1:18800", "admin", f"{mine.parent}/keys/admin.key"))
+        cluster_json.replace_json(mine, dict(state_dir="~/big/xk", hub=dict(host="box", listen="0.0.0.0:9000"), code_exclude=["^data/"]))
+        self.assertEqual(hub_api.resolve_client_config(), ("http://127.0.0.1:9000", "admin", f"{home}/big/xk/keys/admin.key"), "before the first `up`")
+        render.render_cluster(mine)
+        cluster_json.replace_json(mine, dict(json.loads(mine.read_text()), code_exclude=["^data/", "^private/"]))
+        self.assertEqual((cluster_json.state_dir(), cluster_json.find_cluster_config()), (f"{home}/big/xk", mine))
+        self.assertEqual(Path(hub_api.client_file()["state_dir"]), (home / "big/xk").resolve())
+        cluster_json.replace_json(home / "big/xk/xctl.json", dict(hub="http://192.0.2.5:9001", id="me", key_file="~/me.key"))
+        self.assertEqual(hub_api.resolve_client_config(), ("http://192.0.2.5:9001", "me", f"{home}/me.key"), "what `up` has saved")
+        os.environ.update(XK_HUB="http://192.0.2.6:9002", XK_ID="you", XK_KEY_FILE="~/you.key")
+        self.assertEqual(hub_api.resolve_client_config(), ("http://192.0.2.6:9002", "you", f"{home}/you.key"))
+        for file, arg in ((mine, ""), (home / "big/xk/cluster.json", ""), (home / "other/cluster.json", f" --config {home}/other/cluster.json")):
+            self.assertEqual(cluster_json.config_arg(file), arg, "for the commands that `up` suggests")
+        self.assertEqual(code_files.not_code("private/x.py"), "excluded", "and the settings that people edit, not the copy there")
+        os.environ.update(XK_STATE_DIR="~/other")
+        self.assertEqual(cluster_json.state_dir(), f"{home}/other")
+        for where, name in ((cluster_json.code_dir, "code"), (cluster_json.envs_dir, "envs")):
+            self.assertEqual((where({}), where({f"{name}_dir": "~/elsewhere"})), (f"{home}/other/{name}", f"{home}/elsewhere"))
+
+    def test_settings_with_little_to_them(self):
+        self.assertEqual(cluster_json.hub_work_default(profile={"hub": {"work": "/opt/lab-work"}}), "/opt/lab-work")
+        self.assertEqual(cluster_json.home_aliases(profile={"home_alias": {"pool:shared-nas": "pool:node-a"}}), {"pool:shared-nas": "pool:node-a"})
 
     def test_modules_use_generic_defaults_without_cluster_profile(self):
         probe = (
             "import types\n"
             "from x_sched.cluster import cluster_json\n"
             "from x_sched.kernel import colab_drive, hub_outputs, runstats, xctl\n"
-            "assert isinstance(colab_drive.RCLONE, str) and colab_drive.RCLONE\n"
-            "assert isinstance(colab_drive.TOKEN_CONF, str) and colab_drive.TOKEN_CONF\n"
+            "assert colab_drive.REMOTE == 'gdrive:' and colab_drive.CACHE.startswith('x-sched/')\n"
             "assert cluster_json.stats_remote() == ''\n"
             "class DummyHub(hub_outputs.HubOutputsMixin):\n"
             "    def __init__(self):\n"

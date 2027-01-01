@@ -223,34 +223,16 @@ def drive_settings(profile: dict | None = None) -> dict[str, str]:
 
 def colab_settings(profile: dict | None = None) -> dict[str, object]:
     prof = load_cluster_profile() if profile is None else profile
-    c = dict(prof.get("colab") or {})
-    cands = [str(x) for x in (c.get("rclone_conf_candidates") or ())]
-    if c.get("rclone_conf") and str(c["rclone_conf"]) not in cands:
-        cands.insert(0, str(c["rclone_conf"]))
-    for d in ("~/.config/rclone/own-client.conf", "~/.xk-drive-eph/rclone.conf", "~/.config/rclone/rclone.conf"):
-        if d not in cands:
-            cands.append(d)
-    rclone_bin = str(c.get("rclone") or "").strip()
-    if not rclone_bin:
-        local_rc = os.path.expanduser("~/.local/bin/rclone")
-        rclone_bin = shutil.which("rclone") or ("~/.local/bin/rclone" if os.path.isfile(local_rc) else "rclone")
-    rclone_conf = str(c.get("rclone_conf") or "").strip()
-    if not rclone_conf:
-        rclone_conf = next((p for p in cands if os.path.isfile(os.path.expanduser(p))), "~/.config/rclone/rclone.conf")
+    said = prof.get("colab") or {}
+    names = lambda key, more=None: tuple(str(x) for x in said.get(key) or more or ())
+    place = lambda key, name: os.path.expanduser(str(said.get(key) or os.path.join(state_dir(), "colab", name)))
     return {
-        "deny_inputs": tuple(str(x) for x in (c.get("deny_inputs") or prof.get("colab_deny_inputs") or ())),
-        "extra_red_patterns": tuple(str(x) for x in (c.get("extra_red_patterns") or ())),
-        "rclone": rclone_bin,
-        "rclone_conf": rclone_conf,
-        "rclone_conf_candidates": tuple(cands),
-        "rclone_remote": str(c.get("rclone_remote") or "gdrive-own"),
-        "drive_exclude_restricted_lines": frozenset(str(x).lower() for x in (c.get("drive_exclude_restricted_lines") or ())),
-        "drive_sealed_subdir": str(c.get("drive_sealed_subdir") or "sealed/runs"),
-        # Deployment-provided helper modules (importable via PYTHONPATH): Colab CLI bridge and Drive token renewal.
-        "bridge_module": str(c.get("bridge_module") or "colab_bridge"),
-        "token_renew_module": str(c.get("token_renew_module") or "source_drive"),
-        # Workspace-relative helper scripts (e.g. a torch startup hook) bundled with every Colab job.
-        "helpers": tuple(str(x) for x in (c.get("helpers") or ())),
+        "deny_inputs": names("deny_inputs", prof.get("colab_deny_inputs")),
+        "extra_red_patterns": names("extra_red_patterns"),
+        "bridge_module": str(said.get("bridge_module") or "colab_bridge"),       # the connection to Colab, which x-sched does not have
+        "helpers": names("helpers"),                                             # scripts of the workspace that go along with every job
+        "balance_file": place("balance_file", "balance.json"),                   # {"balance_cu": 90.5, "tranches": [{"remaining_cu": 40, "expires_at": "2027-03-01"}]}
+        "claims_dir": place("claims_dir", "claims"),                             # a file for each machine: what it does, for other programs
     }
 
 

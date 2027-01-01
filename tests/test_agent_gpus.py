@@ -21,7 +21,7 @@ from x_sched.kernel.agent import Agent
 
 def make_agent(**cfg) -> Agent:
     a = bare_agent(
-        cfg=dict(slot_mode="shared", **cfg), jobs={}, gs={}, root="/nowhere", nvml_mismatch=None,
+        cfg={"slot_mode": "shared", **cfg}, jobs={}, gs={}, root="/nowhere", nvml_mismatch=None,
         gpus={i: dict(tier="24g", total_gib=24.0, limit_gib=24.0) for i in ("0", "1")},
     )
     return a
@@ -103,6 +103,15 @@ class StatusFileTests(unittest.TestCase):
             with self.subTest(doc):
                 self.assertIsNone(self.read(doc).gs)
                 self.assertEqual(self.read(doc, telemetry_statusfile=str(self.file)).gs, {})
+
+    def test_gpus_that_are_started_for_a_job(self):
+        """On a node in the mode `reserve`, `gpus_file` has those that are up."""
+        (self.file.parent / "up.json").write_text('{"1": 20}')
+        readings = {"ts": time.time(), "gpus": {"1": {"mem_used_mib": 1024, "mem_total_mib": 23040, "util_pct": 7}}}
+        with mock.patch.dict(os.environ, HOME=str(self.file.parent)):
+            a = self.read(readings, slot_mode="reserve", gpu_source="", gpus_file="~/up.json", telemetry_statusfile="~/gpus.json")
+            self.assertEqual({i: (card["state"], card["limit_gib"]) for i, card in a.cards().items()}, {"0": ("acquirable", 24), "1": ("up", 20)})
+            self.assertEqual(a._gpu_basic()[0], [dict(i="1", used=1024, total=23040, util=7, temp=0, name="GPU", stale=False)])
 
 
 class GpuReportTests(unittest.TestCase):

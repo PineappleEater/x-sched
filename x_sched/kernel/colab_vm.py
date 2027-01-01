@@ -21,14 +21,16 @@ subprocess.Popen([sys.executable,str(sup)],cwd=w,stdin=subprocess.DEVNULL,stdout
 print('XK_STARTED')
 '''
 SUP = r'''
-import hashlib,json,os,shutil,signal,subprocess,tarfile,threading,time
+import hashlib,json,os,re,shutil,signal,subprocess,tarfile,threading,time
 from pathlib import Path
 d=Path(__D__);w=d/'work';m=json.loads((d/'manifest.json').read_text())
 rt=d/'rt';rt.mkdir(exist_ok=True)
 if m.get('sitecustomize'):(rt/'sitecustomize.py').write_text(m['sitecustomize'])
 env=dict(os.environ,**m['env'],XP_WORK=str(w),XP_DATA=str(w/'data'),XP_PY='python3',JOB_PROGRESS=str(d/'progress.json'),
  XK_CHECKPOINT_FILE=str(d/'checkpoint.json'),CUDA_VISIBLE_DEVICES='0',PYTHONUNBUFFERED='1',
- PYTHONPATH=str(rt)+':'+str(w/'tools'/'scripts')+(':'+os.environ['PYTHONPATH'] if os.environ.get('PYTHONPATH') else ''))
+ PYTHONPATH=str(rt)+':'+str(w)+(':'+os.environ['PYTHONPATH'] if os.environ.get('PYTHONPATH') else ''))
+where={k:str(w/v) for k,v in m['stage'].items()}      # the data in # needs=, with the same variables as on other nodes
+if where:env.update({'XK_STAGE_'+re.sub('[^A-Za-z0-9]+','_',k).strip('_').upper():v for k,v in where.items()},XK_STAGE_PATHS=json.dumps(where))
 _gpu={};_cp=[0,0]
 def _host():
  a=[int(x) for x in open('/proc/stat').readline().split()[1:]];i,t=a[3]+a[4],sum(a);di,dt=i-_cp[0],t-_cp[1];first=_cp[1]==0;_cp[0],_cp[1]=i,t
@@ -53,12 +55,16 @@ def st(**k):
  q=d/'status.tmp';q.write_text(json.dumps({**_gpu,**(dict(ts=time.time(),**k))}));q.replace(d/'status.json')
 dr=m.get('drive') or []
 tk=d/'drive.token';tok=tk.read_text().strip() if tk.exists() else None
+cancelled=(d/'cancel').exists
+def go_on():                   # KILL may come before there is a job to stop
+ if cancelled():tk.unlink(missing_ok=True);st(state='done',rc=143,t0=time.time(),end=time.time(),result=dict(error='cancelled'));raise SystemExit(1)
 if dr:
  import concurrent.futures as cf,requests
  t1=time.time();done=[0]
  C=Path('/content/xk/_cache');C.mkdir(parents=True,exist_ok=True)
  def get(it):
   # Cache files by sha256 in _cache so stacked jobs on the same VM reuse them without extra disk
+  if cancelled():return
   q=w/it['path'];q.parent.mkdir(parents=True,exist_ok=True);c=C/it['sha256'];err=None
   if not c.exists():
    for k in range(4):
@@ -79,28 +85,25 @@ if dr:
   st(state='staging',files=len(dr),bytes=sum(x['bytes'] for x in dr))
   with cf.ThreadPoolExecutor(8) as ex:list(ex.map(get,dr))
   for it in dr:
+   go_on()
    if not it.get('unpack'):continue
-   q=w/it['path'];dst=q.parent;u=C/'u'/it['sha256'];st(state='unpacking',file=it['path'])
-   (C/'u').mkdir(exist_ok=True);lk=Path(str(u)+'.lock')
-   while not (u/'.xk-done').exists():          # Unpack once per VM: first job acquires the lock dir, others wait
+   q=w/it['path'];u=C/'u'/it['sha256'];st(state='unpacking',file=it['path'])
+   (C/'u').mkdir(exist_ok=True);lk,ok=Path(str(u)+'.lock'),Path(str(u)+'.done')
+   while not ok.exists():          # Unpack once per VM: first job acquires the lock dir, others wait
     try:
      lk.mkdir()
     except FileExistsError:
-     time.sleep(5);continue
+     go_on();time.sleep(5);continue
     try:
-     if not (u/'.xk-done').exists():
+     if not ok.exists():
       u.mkdir(parents=True,exist_ok=True)
-      subprocess.run(['tar']+(['--use-compress-program=zstd'] if str(q).endswith('.zst') else [])+['-xf',str(C/it['sha256']),'-C',str(u)],check=True)
-      ks=[e for e in u.iterdir()]
-      if len(ks)==1 and ks[0].is_dir():
-       for e in list(ks[0].iterdir()):e.rename(u/e.name)
-       ks[0].rmdir()
-      (u/'.xk-done').write_text('ok')
+      subprocess.run(['tar']+(['--use-compress-program=zstd'] if it['unpack']=='zstd' else [])+['-xf',str(C/it['sha256']),'-C',str(u)],check=True)
+      ok.touch()
     finally:
      lk.rmdir()
-   q.unlink()
-   subprocess.run(['cp','-al',str(u)+'/.',str(dst)+'/'],check=True)   # Hardlink the unpacked tree into dst
-   (dst/'.xk-done').unlink(missing_ok=True)
+   top=[u/q.name] if [e.name for e in u.iterdir()]==[q.name] and (u/q.name).is_dir() else [u]     # the archive may have its own directory of that name
+   q.unlink();q.mkdir()
+   subprocess.run(['cp','-al',str(top[0])+'/.',str(q)+'/'],check=True)   # Hardlink the unpacked tree into the workspace
   (d/'staged.json').write_text(json.dumps(dict(files=len(dr),bytes=done[0],seconds=round(time.time()-t1,1))))
  except Exception as e:
   tk.unlink(missing_ok=True);st(state='done',rc=1,t0=time.time(),end=time.time(),result=dict(error='drive staging: '+type(e).__name__+': '+str(e)[:200]));raise SystemExit(1)
@@ -118,12 +121,13 @@ if ev:
    _up=threading.Thread(target=xk_env_upload,args=(ev,tok,d),daemon=True);_up.start()
  except Exception as e:
   tk.unlink(missing_ok=True);st(state='done',rc=79,t0=time.time(),end=time.time(),result=dict(error='env: '+type(e).__name__+': '+str(e)[:400]));raise SystemExit(1)
-tk.unlink(missing_ok=True)
+go_on();tk.unlink(missing_ok=True)
 pre_dirs=xk_dirs(w)
 t0=time.time()
 env['MPLBACKEND']='Agg'   # Override Colab's inline matplotlib backend so headless scripts do not fail on import
 p=subprocess.Popen(['bash','job.sh'],cwd=w,env=env,stdin=subprocess.DEVNULL,stdout=open(d/'job.log','ab'),stderr=subprocess.STDOUT,start_new_session=True)
 (d/'job.pid').write_text(str(p.pid))
+if cancelled():os.killpg(p.pid,signal.SIGTERM)
 while p.poll() is None:
  u=g=tot=None
  try:
@@ -298,7 +302,7 @@ def xk_env_upload(ev,tok,d):
 KILL = r'''
 import os,signal
 from pathlib import Path
-p=Path(__D__)/'job.pid'
+d=Path(__D__);(d/'cancel').touch();p=d/'job.pid'
 if p.exists():
  try:os.killpg(int(p.read_text()),signal.SIGTERM)
  except ProcessLookupError:pass

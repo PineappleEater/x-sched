@@ -95,6 +95,10 @@ class _Node:
         return self.said.get("gpus") or {}
 
     @property
+    def runs_on_colab(self) -> bool:
+        return not self.ssh and "colab" in (self.said.get("capabilities") or ())
+
+    @property
     def baseline_cards(self) -> int:
         n = self.said.get("baseline_cards")
         return int(n) if isinstance(n, int) and n > 0 else 0
@@ -146,6 +150,14 @@ def _read(doc: dict) -> _Cluster:
                     8791 if panel_port is None else int(float(panel_port)), hub_work, nodes)
 
 
+def _colab_agent(cluster: _Cluster) -> dict:
+    """What the agent of a node needs that has its jobs run on machines of Google Colab: how to start, use and stop one, and which are up."""
+    command, records = [sys.executable, "-m", "x_sched.kernel.colab"], cluster.state_dir / "colab"
+    return {"gpu_source": "", "gpus_file": str(records / "up.json"), "telemetry_statusfile": str(records / "gpu-status.json"), "release_idle_s": 600,
+            "acquire_cmd": shlex.join([*command, "acquire"]) + " {index}", "release_cmd": shlex.join([*command, "release"]) + " {index}",
+            "exec_wrapper": [*command, "run"]}
+
+
 def _agent_json(cluster: _Cluster, node: _Node) -> dict:
     """agent-<node>.json: where the agent finds the Hub and its files, and what it may use of the machine."""
     said, defaults = node.said, cluster.doc.get("defaults") or {}
@@ -184,8 +196,9 @@ def _agent_json(cluster: _Cluster, node: _Node) -> dict:
         **{key: said.get(key) for key in ("tier", "gpu_total_gib", "sample_s", "job_machine", "code_sync")},
         "env": {str(k): str(v) for k, v in (said.get("env") or {}).items()},
     }
+    colab = _colab_agent(cluster) if node.runs_on_colab else {}
     # agent_extra: any other setting of the agent, like hub_extra for the Hub
-    return always | {k: v for k, v in if_set.items() if v not in (None, "", [], {})} | (said.get("agent_extra") or {})
+    return always | {k: v for k, v in if_set.items() if v not in (None, "", [], {})} | colab | (said.get("agent_extra") or {})
 
 
 def _read_policy(path: Path) -> dict:

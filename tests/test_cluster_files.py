@@ -1,6 +1,7 @@
 """What the files say that x-sched makes of cluster.json."""
 import json
 import os
+import shlex
 import subprocess
 import sys
 import unittest
@@ -52,6 +53,18 @@ class FileTests(unittest.TestCase):
                          ("http://192.0.2.1:7000", "~/workspace", "owned", 64, 6.4, "pool:far", False))
         self.assertEqual((named["hub"], named["key_file"], named["auto_update"]), ("http://hub:1", "~/.xkernel/keys/named.key", True))
         self.assertEqual(files["xctl"]["hub"], "http://192.0.2.1:7000")
+
+    def test_a_node_for_colab(self):
+        node = dict(ssh="", pool="drive", slot_mode="reserve", cpu=8, ram_gib=50, capabilities=["colab"], gpus={"0": GPU})
+        agent = self.render(hub=dict(host="box"), nodes=dict(box={}, colab=node, mine=dict(node, agent_extra=dict(release_idle_s=60, acquire_cmd="mine {index}")), far=dict(node, ssh="gpu09")))
+        found = {key: agent["agent-colab"][key] for key in ("gpu_source", "gpus_file", "telemetry_statusfile", "release_idle_s", "acquire_cmd", "release_cmd", "exec_wrapper", "slot_mode")}
+        command = [sys.executable, "-m", "x_sched.kernel.colab"]
+        self.assertEqual(found, dict(
+            gpu_source="", gpus_file=f"{self.state}/colab/up.json", telemetry_statusfile=f"{self.state}/colab/gpu-status.json", release_idle_s=600, slot_mode="reserve",
+            acquire_cmd=f"{shlex.join(command)} acquire {{index}}", release_cmd=f"{shlex.join(command)} release {{index}}", exec_wrapper=[*command, "run"]))
+        self.assertEqual([agent["agent-mine"][key] for key in ("release_idle_s", "acquire_cmd", "release_cmd")], [60, "mine {index}", found["release_cmd"]])
+        for other in ("box", "far"):                           # the connection to Colab is on this computer
+            self.assertNotIn("exec_wrapper", agent[f"agent-{other}"])
 
     def test_the_hub(self):
         nodes = dict(box=dict(prime=True, data="/d", baseline_cards=2, shared_pools=["nas"]), gpu01=dict(ssh="me@gpu01", pool="lab", baseline_cards=0), gpu02=dict(ssh="gpu02", pool="lab", work="/other"))

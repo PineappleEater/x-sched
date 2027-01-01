@@ -247,7 +247,7 @@ class Job:
             if sum(x['bytes'] for x in drive) > cap:
                 raise ValueError(f'Drive inputs exceed {cap / 2**30:.0f} GiB limit')
             # sitecustomize: the same limits for GPU memory and threads as on other nodes
-            self.man.update(envspec=self.envspec, drive=drive, sitecustomize=TORCH_STARTUP)
+            self.man.update(envspec=self.envspec, drive=drive, stage=json.loads(os.environ.get('XK_STAGE_PATHS') or '{}'), sitecustomize=TORCH_STARTUP)
         except EnvSpecError as e:
             print(f'[colab] env spec unavailable (rc={RC_ENV}):', e)
             raise Ended(RC_ENV) from e
