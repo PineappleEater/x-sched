@@ -169,6 +169,13 @@ Live mutable policy stored at `hub.json -> policy_path` (edited atomically via `
 
 ---
 
-## 7. `dashboard.json` (Optional Panel Config)
+## 7. `dashboard.config.json` (Dashboard)
 
-Generated as `dashboard.config.json` by `x-sched render` / `x-sched up` (and passed to the panel automatically), or passed via `--dash-config` to `x-sched panel`: defines `order` (machine card order), `machines` (display labels, `subtitle`, `gpu_count`, `cpu_total`, `own_whole`, `retired`, `allowed_gpus`), and `lines` (`id`, `name`, `dark`, `light`, `prefixes`). Bundled `i18n.json` is merged automatically when `i18n` is omitted.
+`x-sched render` and `x-sched up` write this file from `cluster.json` and pass it to the dashboard. `x-sched panel --dash-config FILE` reads another one. Every key is optional.
+
+| Key | Description |
+|---|---|
+| `order` | The machines in the order in which the dashboard shows them. Others that the Hub knows come after them. |
+| `machines` | For each machine: `name` (what the dashboard calls it), `subtitle` (its hardware, for the Rules page) and `own_whole` (`true` if nobody else uses it). |
+| `roles` | `{"local": "workstation"}`: the machine on which the Hub runs. |
+| `lines` | The project lines: `id`, `name`, a color for each theme (`dark`, `light`) and `prefixes`, with which the names of their jobs begin. A line that is not here gets a color of its own. |

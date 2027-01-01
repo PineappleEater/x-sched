@@ -230,9 +230,9 @@ x-sched install-agent --claude --codex --cursor
 <tr>
 <td width="50%" valign="top">
 
-**在线借出 GPU。** 点击共享服务器上的任意一张卡，在 *可用*、*借出*、*停用* 之间切换并点击 *Apply*，立即更新 Hub 策略且不中断正在运行的作业。
+**在线借出 GPU。** 在规则页点一张卡就能借出，并注明借给谁。从这一刻起，你的新作业不会再用这张卡；正在跑的作业会跑完，除非你选择立刻停掉。
 
-<img src="docs/demos/lending.gif" alt="在规则页将共享 A800 的 7 号卡设为借出并实时生效" width="100%"/>
+<img src="docs/demos/lending.gif" alt="在面板的规则页借出共享 A800 服务器的 7 号卡" width="100%"/>
 
 </td>
 <td width="50%" valign="top">
@@ -253,7 +253,7 @@ x-sched install-agent --claude --codex --cursor
   <img alt="x-sched 系统架构：交互入口、单写者 Hub 与纯函数求解器、异构计算节点" src="docs/assets/arch-dark.svg" width="100%">
 </picture>
 
-1. **你或你的编程助手提交作业**：通过命令行、网页面板或 MCP，请求均经 HMAC 签名。
+1. **你或你的编程助手提交作业**：通过命令行或 MCP，请求均经 HMAC 签名。
 2. **Hub 是唯一的写入方**：状态保存在 SQLite（WAL）中，每轮（以及每次提交后立即）运行一次纯函数求解器。
 3. **各节点的 Agent** 长轮询 Hub，在分配给它的资源范围内（`CUDA_VISIBLE_DEVICES`、CPU 与显存预算）启动作业，并上报实测用量，作为下一轮分配的依据。
 

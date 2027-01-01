@@ -231,9 +231,9 @@ Checks GPU activity every minute after startup. Sustained, attributable underuse
 <tr>
 <td width="50%" valign="top">
 
-**Live GPU lending.** Click any GPU on a shared server to switch it between *Usable*, *Lent*, and *Off*, then click *Apply* to update the Hub policy live without interrupting running jobs.
+**Live GPU lending.** Click a GPU on the Rules page and lend it, with a note for whom. From that moment none of your jobs starts there. Those that run may finish, unless you stop them.
 
-<img src="docs/demos/lending.gif" alt="Lending GPU 7 on a shared A800 server from the x-sched Rules page and applying the policy change live" width="100%"/>
+<img src="docs/demos/lending.gif" alt="Lending GPU 7 of a shared A800 server on the Rules page of the dashboard" width="100%"/>
 
 </td>
 <td width="50%" valign="top">
@@ -254,7 +254,7 @@ Checks GPU activity every minute after startup. Sustained, attributable underuse
   <img alt="x-sched architecture: interfaces, single-writer Hub with pure-function solver, and heterogeneous execution fleet" src="docs/assets/arch-dark.svg" width="100%">
 </picture>
 
-1. **You (or your agent) submit** through the CLI, the dashboard, or MCP. Requests are HMAC-signed.
+1. **You (or your agent) submit** with the CLI or through MCP. Requests are HMAC-signed.
 2. **The Hub** is the single writer: it keeps state in SQLite (WAL) and runs the pure-function solver every round, or immediately on submit.
 3. **Agents** on each node long-poll the Hub, launch jobs inside their slice (`CUDA_VISIBLE_DEVICES`, CPU and VRAM budgets), and report measured usage back, which feeds the next placement.
 

@@ -26,12 +26,10 @@ python -m pip install --no-deps -e .
   python -m pip install -e ".[stats]"
   ```
 
-- **`dev` (`pytest`, `playwright`, `build`)** — for pytest runners, headless browser panel
-  checks, and local distribution builds:
+- **`dev` (`pytest`, `build`)** — for pytest runners and local distribution builds:
 
   ```bash
   python -m pip install -e ".[dev]"
-  playwright install chromium
   ```
 
 ## Running Tests & Checks
@@ -43,7 +41,9 @@ python -W ignore::ResourceWarning -m unittest discover -s tests -p "test_*.py"
 ```
 
 When `numpy` is installed via `.[stats]`, the same command automatically exercises the
-NumPy-only test cases as well.
+NumPy-only test cases as well. With Chrome or Chromium on your computer it also opens the
+dashboard and clicks through it, headless and with a profile of its own (`tests/test_page.py`).
+`CHROME=/path/to/chrome` names another one, and `CHROME=` leaves these tests out.
 
 Before opening a pull request, run the full local validation checklist:
 
@@ -67,8 +67,9 @@ python scripts/release/check_release.py
 If you maintain a local deployment denylist (never committed to Git), pass it to the
 hygiene and release checks via `--denylist /path/to/denylist.json`.
 
-If you edit files under `x_sched/panel/`, also verify desktop/mobile layouts, light/dark
-themes, and English/Chinese toggling in the live demo (`x-sched demo`).
+If you edit files under `x_sched/panel/`, also look at the page yourself with `x-sched demo`:
+in a wide and a narrow window, light and dark, in English and in Chinese. A new text needs a
+translation in `x_sched/panel/static/i18n/`, which `tests/test_panel_texts.py` checks.
 
 ## Coding Rules
 
@@ -85,7 +86,7 @@ themes, and English/Chinese toggling in the live demo (`x-sched demo`).
 4. **English codebase and neutral fixtures**: Write source code, comments, logs, error
    messages, and tests in English. Use neutral placeholder identifiers (`gpu-node-a`,
    `line-a`, RFC 5737 test IPs such as `198.51.100.x`). Localized user-facing strings belong
-   only in dedicated i18n assets (`x_sched/panel/i18n.json`, `README.zh.md`).
+   only in the translations (`x_sched/panel/static/i18n/*.json`, `README.zh.md`).
 5. **Add behavior tests**: Every change to scheduling, admission, gates, artifact staging,
    transfers, or fault recovery should include focused unit tests named after the behavior
    being verified (not internal ticket or issue IDs). Preserve schema compatibility, keep
