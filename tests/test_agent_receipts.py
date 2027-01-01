@@ -6,7 +6,7 @@ from unittest import mock
 from support.agents import bare_agent
 from support.home import new_folder
 
-from x_sched.gates import gpu_idle_guard
+from x_sched.gates.waste_rules import Usage
 from x_sched.kernel import agent as A
 
 
@@ -50,7 +50,21 @@ class ReceiptTests(unittest.TestCase):
         self.assertEqual(rcpt['gpu_busy_status'], 'unknown_foreign_pid')
         a = {'state': 'running', 'task': 'train-s3-f0', 'started_ts': 1000.0, 'receipt': rcpt}
         t = {'id': 'train-s3-f0', 'gpu_gib': 16.0, 'line': 'line-a'}
-        self.assertIsNone(gpu_idle_guard.classify(a, t, 25026.0))
+        self.assertIsNone(Usage(a, t, 25026.0).verdict())
+
+    def test_how_busy_the_gpu_was_since_the_job_has_used_it_and_lately(self):
+        rcpt = bare_agent().receipt({
+            'cpu_granted': 8.0,
+            'rcpt': {
+                'n': 10, 'busy_sum': 1.2, 'first': 100.0, 'last': 400.0, 'min': (3, 120),
+                'cuda_active_ts': 250.0, 'ss_n': 5, 'ss_busy_sum': 3.0, 'ss_first': 250.0, 'ss_last': 400.0,
+                'busy_tail': [0.0, 0.0, 0.0, 0.0, 0.58, 0.60, 0.61, 0.62],
+                'card_tail': [0.0, 0.0, 0.0, 0.0, 0.59, 0.61, 0.62, 0.63],
+                'vram_peak': 12.0,
+            },
+        })
+        expected = dict(cuda_active_ts=250.0, steady_gpu_busy_ratio=0.6, steady_window_s=150, recent_gpu_busy_p50=0.61, recent_card_util_p50=0.62)
+        self.assertEqual({key: rcpt[key] for key in expected}, expected)
 
     def test_shared_container_ext_known_and_torch_mem_attribution(self):
         td = new_folder(self)

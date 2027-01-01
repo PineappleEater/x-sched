@@ -177,6 +177,7 @@ Nodes need neither the repository nor any package. They get one file, `x_sched/k
 | `signed_receipts.py`, `probe_receipt_gate.py` | Receipts that `perf_kit/train_runner.py` has measured and signed |
 | `lint.py`, `training_step.py` | Mistakes in the code of a job that leave the GPU waiting |
 | `gpu_idle_guard.py` | Finds jobs that hold a GPU and do not use it. It reports them and puts the waiting jobs of the same family on hold, until one has shown that the problem is gone. Running jobs go on |
+| `waste_rules.py` | What counts as a waste: an idle GPU, one that waits for the CPU, too many cores or processes, short jobs that hardly use the GPU. Jobs that wait for storage or load a model are left alone |
 | `auto_guard.py` | Runs it once a minute in a cluster that `x-sched up` has started |
 | `halving.py` | Ends the weaker jobs of a sweep early |
 | `goodput.py` | How well the GPUs were used, in numbers for the dashboard |
