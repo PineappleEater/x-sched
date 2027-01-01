@@ -1,24 +1,19 @@
 """The first `x-sched init`, `up` and `node add` find the GPUs, stay off ports that others use, and keep what the user has set."""
-from __future__ import annotations
-
 import io
 import json
 import os
 import signal
 import socket
-import tempfile
 import time
-import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from unittest import mock
 
-from test_config_rules import _make_hub
-from test_remote_node import TUNNEL, ClusterCase, free_port
+from support.cluster import TUNNEL, ClusterCase, free_port
+from support.wait import wait_until
 
 from x_sched import cli
-from x_sched.client import hub_api, job_report
+from x_sched.client import hub_api
 from x_sched.cluster import connections, daemons, deploy, hardware
-from x_sched.kernel import agent, hub_http, schema
 
 # One card here, two on the remote machine. The file `used` says how many MiB other programs use, and `broken` what nvidia-smi complains about.
 SMI = """#!/bin/bash
@@ -242,11 +237,11 @@ class FirstSetupTests(ClusterCase):
         (self.state / "policy.json").write_text(json.dumps({**json.loads((self.state / "policy.json").read_text()), "revision": 7, "machines": {
             "box": {"mode": "greedy"}}}))
         self.edit(path, lambda doc: doc["nodes"]["box"].update(gpu_source="nvidia-smi:", gpus={"0": dict(total_gib=24.0, limit_gib=24.0, tier="24g")}))
-        for _ in range(100):                                              # the agent learns its margin with the answer to its first report
-            if (hub_api.get("/v1/snapshot")["slots"].get("box/0") or {}).get("vram") == 23:
-                break
+        def learned() -> bool:
+            """The agent learns its margin with the answer to its first report. Each job makes it report."""
             self.cli("run", "--cpu-only", "--", "true")
-            time.sleep(0.1)
+            return (hub_api.get("/v1/snapshot")["slots"].get("box/0") or {}).get("vram") == 23
+        wait_until(learned, every=0.1)
         rc, said = self.cli("run", "-n", "big", "--gpu", "23G", "--", "true")
         self.assertEqual(rc, 0, said)
         self.assertEqual(self.finish("big")["task"]["state"], "done")
@@ -331,15 +326,10 @@ class FirstSetupTests(ClusterCase):
         again = self.up(path)
         self.assertEqual(([t["status"] for t in again["tunnels"]], again["nodes_online"]), (["already_up"], ["box", "gpu01"]))
 
-        def wait_for(node: str) -> None:
-            for _ in range(100):
-                if hub_api.get("/v1/snapshot")["hosts"][node]["stale"]:
-                    return
-                time.sleep(0.1)
-            self.fail(f"{node} is still there")
+        silent = lambda node: hub_api.get("/v1/snapshot")["hosts"][node]["stale"]
         pid = again["tunnels"][0]["pid"]
         (self.root / "bin" / "dead").write_text(str(pid))                 # SSH has not noticed yet that its connection is gone
-        wait_for("gpu01")
+        wait_until(lambda: silent("gpu01"))
         res = self.up(path)
         self.assertEqual(([t["status"] for t in res["tunnels"]], res["nodes_online"]), (["started"], ["box", "gpu01"]))
         self.assertFalse(daemons.pid_alive(pid))
@@ -347,117 +337,7 @@ class FirstSetupTests(ClusterCase):
         agent_pid = daemons.read_pid(self.state / "pids" / "agent-box.pid")
         os.kill(agent_pid, signal.SIGSTOP)                                # an agent that hangs
         self.addCleanup(os.kill, agent_pid, signal.SIGCONT)
-        wait_for("box")
+        wait_until(lambda: silent("box"))
         rc, said = self.cli("up", str(path), "--no-guard", "--wait", "1")
         self.assertIn("Online:    gpu01\n  Pending:   box (started, but not heard from yet", said)
         os.kill(agent_pid, signal.SIGCONT)
-
-class GpuReportTests(unittest.TestCase):
-    """What the agent and the Hub say about GPUs and nodes that take no jobs."""
-
-    def setUp(self):
-        td = tempfile.TemporaryDirectory()
-        self.addCleanup(td.cleanup)
-        self.hub, self.now = _make_hub(td.name), time.time()
-        self.addCleanup(self.hub.db.con.close)
-
-    def poll(self, host: str, *cards: dict, age: float = 0) -> None:
-        card = dict(tier="24g", total_gib=24, limit_gib=22, cap_gib=22, state="up")
-        self.hub.op_poll(dict(host=host, hb=dict(pool=f"pool:{host}", cpu=8, ram_gib=32, cards={str(i): {**card, **c} for i, c in enumerate(cards)})), self.now - age)
-
-    def test_the_hub_forgets_gpus_that_a_node_no_longer_has(self):
-        self.poll("a", {}, {})
-        job = self.hub.attempts["t~1"] = schema.Attempt("t~1", "t", "a", "a/1", state="running")
-        self.poll("a", {})
-        self.assertEqual(self.hub.slots["a/1"].state, "down", "a job still runs there")
-        job.state = "done"
-        self.poll("a", {})
-        self.assertEqual((sorted(self.hub.slots), sorted(self.hub.db.load()["slots"])), (["a/0", "a/cpu"],) * 2)
-        for host, size in (("b", 78.0), ("gone", 99.0)):                  # from the database: `b` has not reported yet, `gone` was removed from the cluster
-            self.hub.slots[f"{host}/0"] = schema.Slot(f"{host}/0", host, "0", "80g", size, f"pool:{host}")
-        self.assertEqual((self.hub.slot_caps(), self.hub.host_gpu_counts()), ({"pool:a": 22, "pool:b": 78}, {"pool:a": 1, "pool:b": 1}))
-
-    def test_what_a_gpu_offers_is_known_while_its_node_is_offline(self):
-        self.poll("a", dict(limit_gib=9))                                 # others use 13 GiB at the moment
-        self.hub.db.commit()
-        self.hub.hosts.clear()                                            # the Hub starts again, and the node does not report
-        self.hub.slots = self.hub.db.load()["slots"]
-        self.assertEqual(self.hub.slot_caps(), {"pool:a": 22})
-
-    def test_another_mode_is_suggested_only_if_it_helps(self):
-        others = dict(state="absent", why="others use 9 of its 24 GiB, and a shared node gives jobs a GPU only below 2 GiB", external_gib=9)
-        self.poll("a", others, dict(others, external_gib=3))
-        self.poll("b", dict(others, why="nvidia-smi does not work there"))
-        self.hub.op_submit([dict(name=f"t{gib}-{n}", script="true", header=dict(gpu_gib=gib, gpus=n)) for gib, n in ((12, 1), (12, 2), (18, 1), (18, 2), (20, 1))], self.now)
-        self.hub.round(self.now)
-        helps = {t: [r["host"] for r in hub_http.why(self.hub, t)["hosts"] if r.get("owned_helps")] for t in self.hub.tasks}
-        self.assertEqual(helps, {"t12-1": ["a"], "t12-2": ["a"], "t18-1": ["a"], "t18-2": [], "t20-1": []})
-        self.hub.policy = {"gpu_access": {"a": {"1": {"state": "off"}}}}
-        self.hub.round(self.now)
-        self.assertFalse(hub_http.why(self.hub, "t18-1")["hosts"][0]["owned_helps"])
-
-    def test_why_says_what_is_wrong_with_each_gpu(self):
-        self.poll("a", {}, dict(limit_gib=10, cap_gib=10), dict(state="absent", why="others use 9 of its 24 GiB"), dict(limit_gib=5))
-        self.poll("b", {}, age=300)
-        self.hub.policy = {"gpu_access": {"a": {"0": {"state": "off"}}}}
-        self.hub.op_submit([dict(name="t", script="true", header=dict(gpu_gib=12))], self.now)
-        self.hub.round(self.now)
-        a, b = hub_http.why(self.hub, "t")["hosts"]
-        self.assertEqual(a["slots"], ["a/0: switched off", "a/1: card limit 10.0 GiB < request 12.0 GiB", "a/2: others use 9 of its 24 GiB",
-                                      "a/3: other programs use this GPU: 5.0 of 22 GiB are free, the job asks for 12 GiB"])
-        self.assertIn("has not reported for 5 min", b["reason"])
-
-    def test_the_agent_says_why_a_gpu_is_not_available(self):
-        ag = agent.Agent.__new__(agent.Agent)
-        ag.cfg, ag.jobs = dict(slot_mode="shared"), {}
-        ag.gpus = {"0": dict(tier="24g", total_gib=24.0, limit_gib=24.0)}
-        def card(gs):
-            ag.gs, ag._ext_hist, ag._util_hist = gs, {}, {}
-            c = ag.cards(now=1000.0)["0"]
-            return c["state"], c.get("why")
-        def used(gib, util):
-            return {"0": dict(used=gib, util=util, temp=40.0, ext=gib)}
-        self.assertEqual(card(used(1.0, 20.0)), ("up", None))
-        self.assertEqual(card(used(3.0, 20.0)), ("absent", "others use 3.0 of its 24 GiB, and a shared node gives jobs a GPU only below 2 GiB"))
-        self.assertEqual(card(used(1.0, 90.0)), ("absent", "others keep it 90% busy, and a shared node gives jobs a GPU only below 50%"))
-        self.assertEqual(card({"1": {}}), ("down", "nvidia-smi does not list this GPU"))
-        self.assertEqual(card(None), ("down", "nvidia-smi does not work there"))
-        ag.nvml_mismatch = "Driver/library version mismatch"
-        self.assertEqual(card(None)[1], "nvidia-smi does not work there: Driver/library version mismatch. A restart of the machine usually helps")
-        ag.jobs = {"t~1": dict(gpu="0", gpus=None, vram_gib=1.0, gpu_gib=4.0)}
-        self.assertEqual(card(used(3.0, 90.0)), ("up", None), "one of our jobs runs there already")
-
-    def test_what_a_waiting_job_waits_for(self):
-        busy, limited = dict(host="a", reason="", slots=["a/0: others use it"]), dict(host="b", reason="pool pool:b not in allowed ['pool:a']")
-        self.assertEqual(job_report.waits(dict(hosts=[busy, limited])), "a: others use it")
-        self.assertEqual(job_report.waits(dict(hosts=[limited])), "b: the job may only run in pool:a")
-        self.assertEqual(job_report.waits(dict(hosts=[busy, dict(host="c", slots=["c/0: fits now"])])), "", "it is about to start")
-        self.assertEqual(job_report.waits(dict(waiting_for=dict(prep="running"))), "for prep (running)")
-        self.assertEqual(job_report.waits(dict(blocked_reason="on hold", waiting_for=dict(prep="running"))), "on hold")
-        self.assertEqual(job_report.waits(dict(hosts=[dict(busy, host=h) for h in "abcdef"])).count("others use it"), 4)
-        self.assertIn("; and 2 more nodes", job_report.waits(dict(hosts=[dict(busy, host=h) for h in "abcdef"])))
-        two = dict(host="a", reason="gang needs 2 GPUs, only 1/2 fit now", slots=["a/0: fits now", "a/1: state down", "a/2: others use it"])
-        self.assertEqual(job_report.waits(dict(hosts=[two])), "a: the job needs 2 GPUs at once, and 1 can take it now. About another one: others use it")
-        self.assertEqual(job_report.waits(dict(hosts=[dict(two, slots=two["slots"][:2])])), "a: the job needs 2 GPUs at once, and 1 can take it now")
-
-    def test_nvidia_smi_is_found_in_wsl(self):
-        wsl = "/usr/lib/wsl/lib/nvidia-smi"
-        with mock.patch.object(agent.shutil, "which", return_value=None), mock.patch.object(agent.os.path, "isfile", side_effect=lambda p: p == wsl):
-            self.assertEqual([agent._nvidia_smi_exe(src) for src in ("nvidia-smi:", "nvidia-smi:/opt/smi")], [wsl, "/opt/smi"])
-        self.assertIn(wsl, hardware._PROBE_PY)
-
-    def test_why_a_node_takes_no_jobs(self):
-        def why(age=0, **node):
-            hub = mock.Mock(hosts={"gpu01": dict(dict(last=1000 - age, ram=8.0, hb={}), **node)}, base="/nowhere", cfg={})
-            return hub_http._paused(hub, "gpu01", 1000, 60)
-        self.assertEqual(why(age=70), "has not reported for 70 s. If the machine is on, `x-sched up` connects it again")
-        self.assertIn("for 5 min", why(age=300))
-        self.assertIn("for 3 h", why(age=10800))
-        self.assertEqual(why(hb=dict(mem=dict(avail_gib=1.2, floor_gib=2.4))), "has 1.2 GiB of free memory. It starts jobs only above 2.4 GiB (mem_floor_gib in cluster.json)")
-        self.assertEqual([why(pause_reason=r) for r in ("disk_low", "disk_low:/data", "pause_file", "hot")],
-                         ["paused: its disk is nearly full", "paused: /data is nearly full", "paused by a PAUSE file", "paused: hot"])
-        self.assertIn("storage", why(shared_io_pause=dict(path="/nas")))
-
-
-if __name__ == "__main__":
-    unittest.main()

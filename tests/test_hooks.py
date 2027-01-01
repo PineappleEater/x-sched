@@ -1,12 +1,13 @@
-"""Pluggable notify/audit hooks: default JSONL sinks, registered handlers, XK_HOOKS_MODULE, and gate/hub routing."""
+"""Notices and the audit log: files at first, or functions of the user."""
 import json
 import os
 import sys
-import tempfile
 import time
 import types
 import unittest
 from unittest import mock
+
+from support.home import new_folder
 
 from x_sched.gates import gpu_idle_guard, perf_gate
 from x_sched.kernel import hooks
@@ -21,11 +22,10 @@ class HooksTestCase(unittest.TestCase):
         self.addCleanup(env.stop)
         os.environ.pop('XK_STATE_DIR', None)
         os.environ.pop('XK_HOOKS_MODULE', None)
-        self.td = tempfile.TemporaryDirectory()
-        self.addCleanup(self.td.cleanup)
+        self.td = new_folder(self)
 
     def read(self, name):
-        with open(os.path.join(self.td.name, name), encoding='utf-8') as fh:
+        with open(os.path.join(self.td, name), encoding='utf-8') as fh:
             return [json.loads(x) for x in fh]
 
 
@@ -34,10 +34,10 @@ class DefaultSinkTests(HooksTestCase):
         self.assertIsNone(hooks.state_dir())
         self.assertFalse(hooks.notify('perf_reject', 'rejected 1 job', line='line-a'))
         self.assertFalse(hooks.audit_log('xctl', 'skipped perf gate'))
-        self.assertEqual(os.listdir(self.td.name), [])
+        self.assertEqual(os.listdir(self.td), [])
 
     def test_configured_dir_receives_jsonl_records(self):
-        hooks.configure(state_dir=self.td.name)
+        hooks.configure(state_dir=self.td)
         self.assertTrue(hooks.notify('job', 'gpu idle', line='line-a', dedup='gpu-idle:x'))
         self.assertTrue(hooks.audit_log('hub', 'family hold', where='gpu-node-a'))
         n, = self.read('notify.jsonl')
@@ -46,12 +46,12 @@ class DefaultSinkTests(HooksTestCase):
         self.assertEqual((a['actor'], a['text'], a['where']), ('hub', 'family hold', 'gpu-node-a'))
 
     def test_env_state_dir_and_missing_dir_is_skipped(self):
-        os.environ['XK_STATE_DIR'] = self.td.name
+        os.environ['XK_STATE_DIR'] = self.td
         self.assertTrue(hooks.notify('k', 'x'))
         self.assertEqual(len(self.read('notify.jsonl')), 1)
-        os.environ['XK_STATE_DIR'] = os.path.join(self.td.name, 'does-not-exist')
+        os.environ['XK_STATE_DIR'] = os.path.join(self.td, 'does-not-exist')
         self.assertFalse(hooks.notify('k', 'y'))
-        self.assertFalse(os.path.exists(os.path.join(self.td.name, 'does-not-exist')))
+        self.assertFalse(os.path.exists(os.path.join(self.td, 'does-not-exist')))
 
 
 class RecentAlertsTests(HooksTestCase):
@@ -60,13 +60,13 @@ class RecentAlertsTests(HooksTestCase):
             hooks.notify('job', text, **meta)
 
     def test_the_dashboard_gets_the_alerts_of_the_last_day(self):
-        hooks.configure(state_dir=self.td.name)
+        hooks.configure(state_dir=self.td)
         self.assertEqual(hooks.recent_alerts(90700.0), [])                 # no alert yet
         self.alert(1000.0, 'an old alert', line='line-a')
         self.alert(90000.0, 'GPU busy 4%', line='line-a', where='gpu-node-a', dedup='gpu-idle:x')
         self.alert(90600.0, 'GPU busy 7%', line='line-a', where='gpu-node-a', dedup='gpu-idle:x')
         self.alert(90700.0, 'skipped the gate', digest=True)
-        with open(os.path.join(self.td.name, 'notify.jsonl'), 'a', encoding='utf-8') as fh:
+        with open(os.path.join(self.td, 'notify.jsonl'), 'a', encoding='utf-8') as fh:
             fh.write('[1]\n{"time": 1, "message": "from another program"}\n{"ts": "soon", "kind": "job", "text": "x"}\n{"ts": 90800.0, "kind": "job", "te')
         newest = dict(id='skipped the gate', ts=90700.0, kind='job', msg='skipped the gate', line='', host='', level='info')
         self.assertEqual(hooks.recent_alerts(90700.0), [newest, dict(id='gpu-idle:x', ts=90600.0, kind='job', msg='GPU busy 7%', line='line-a', host='gpu-node-a', level='warn')])
@@ -74,7 +74,7 @@ class RecentAlertsTests(HooksTestCase):
         self.assertEqual(hooks.recent_alerts(90650.0 + 86400), [newest], 'the other one is more than a day old')
 
     def test_an_alert_that_repeats_does_not_push_out_another_one(self):
-        hooks.configure(state_dir=self.td.name)
+        hooks.configure(state_dir=self.td)
         self.alert(1000.0, 'the disk is full', level='crit')
         for i in range(2000):
             self.alert(1001.0 + i, 'this GPU is idle: ' + 100 * '.', dedup='idle')
@@ -83,13 +83,13 @@ class RecentAlertsTests(HooksTestCase):
 
     def test_without_a_state_directory_there_are_none(self):
         self.addCleanup(os.chdir, os.getcwd())
-        os.chdir(self.td.name)
+        os.chdir(self.td)
         with open('notify.jsonl', 'w', encoding='utf-8') as fh:
             fh.write('{"ts": 1000.0, "kind": "job", "text": "of another program"}\n')
         self.assertEqual(hooks.recent_alerts(1000.0), [])
 
     def test_an_own_handler_does_not_hide_alerts_from_the_dashboard(self):
-        hooks.configure(state_dir=self.td.name)
+        hooks.configure(state_dir=self.td)
         hooks.register(notify=mock.Mock(side_effect=RuntimeError('chat endpoint down')))
         hooks.notify('job', 'gpu idle')
         self.assertEqual([a['msg'] for a in hooks.recent_alerts(time.time())], ['gpu idle'])
@@ -127,7 +127,7 @@ class GateRoutingTests(HooksTestCase):
                        audit_log=lambda actor, text, **m: seen.append(('a', actor, m.get('job'))))
         specs = [dict(name='exp-a-f1', script='#!/bin/bash\n')]
         hs = [dict(line='line-a', card='card-1')]
-        perf_gate.record_exempt(specs, hs, 1.0, 'perf_exempt=short smoke run', actor='tester', ws=self.td.name)
+        perf_gate.record_exempt(specs, hs, 1.0, 'perf_exempt=short smoke run', actor='tester', ws=self.td)
         self.assertIn(('a', 'tester', 'exp-a-f1'), seen)
         self.assertIn(('n', 'perf_exempt', 'line-a', True), seen)      # below push thresholds -> digest only
 
@@ -138,7 +138,3 @@ class GateRoutingTests(HooksTestCase):
         gpu_idle_guard._post('line-a', 'idle card', dedup='gpu-idle:x', kind='job')
         gpu_idle_guard._log_op('marked x idle')
         self.assertEqual(seen, [('n', 'job', 'idle card', 'line-a'), ('a', 'gpu_idle_guard', 'marked x idle')])
-
-
-if __name__ == '__main__':
-    unittest.main()

@@ -1,18 +1,19 @@
 """The Rules page against the real Hub and solver, with invented heartbeats."""
 import copy
 import json
-import tempfile
 import time
 import unittest
 from dataclasses import replace
 from pathlib import Path
 
+from support.home import new_folder
+from support.hubs import new_hub
+
 from x_sched.kernel import solver
-from x_sched.kernel.hub import Hub
 from x_sched.kernel.schema import Req, RunV, TaskV
 from x_sched.panel.adapter import Adapter
 from x_sched.panel.history import History
-from x_sched.panel.rules import rules, Writes
+from x_sched.panel.rules import Writes, rules
 from x_sched.panel.state import State
 
 
@@ -20,11 +21,10 @@ class LivePolicyTests(unittest.TestCase):
     url = "test://hub"
 
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        self.hub = Hub({"keys": {}}, tmp.name)
+        tmp = new_folder(self)
+        self.hub = new_hub(tmp, pools_of_host={})
         self.addCleanup(self.hub.db.con.close)
-        self.hub.policy_path = str(Path(tmp.name) / "policy.json")
+        self.hub.policy_path = str(Path(tmp) / "policy.json")
         self.hub.policy = {"revision": 3, "line_weights": {"a": 1, "b": 1},
                            "machines": {"node": {"mode": "balanced", "label": "Lab"}}}
         card = dict(tier="24g", total_gib=24, limit_gib=20, state="up")
@@ -120,7 +120,3 @@ class LivePolicyTests(unittest.TestCase):
         for bad in (token, "", "guess"):
             with self.assertRaises(PermissionError):
                 writes.check(bad)
-
-
-if __name__ == "__main__":
-    unittest.main()

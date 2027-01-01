@@ -1,31 +1,19 @@
-"""Unit and integration tests for the trace-driven offline simulator (`x_sched.sim`)."""
+"""The simulator, which replays a day of a cluster."""
 from __future__ import annotations
 
 import ast
 import contextlib
 import io
 import json
-import sys
-import tempfile
 import time
 import unittest
 from pathlib import Path
 
-from x_sched import cli as root_cli
+from support.home import new_folder
+
+from x_sched import cli
 from x_sched.kernel.schema import Req
-from x_sched.sim import (
-    SimConfig,
-    Trace,
-    TraceAttempt,
-    TraceHost,
-    TraceSlot,
-    TraceTask,
-    generate_synthetic_trace,
-    load_trace,
-    proportional_slowdown,
-    save_trace,
-    simulate,
-)
+from x_sched.sim import SimConfig, Trace, TraceAttempt, TraceHost, TraceSlot, TraceTask, generate_synthetic_trace, load_trace, proportional_slowdown, save_trace, simulate
 
 
 def _strip_wall_timings(d: dict) -> dict:
@@ -71,20 +59,20 @@ class TestSimulator(unittest.TestCase):
     def test_trace_roundtrip_jsonl_and_gz(self):
         """Trace serialization preserves slots, hosts, tasks, and attempts (.jsonl and .jsonl.gz)."""
         orig = generate_synthetic_trace(30, seed=9)
-        with tempfile.TemporaryDirectory() as td:
-            for name in ("sample.jsonl", "sample.jsonl.gz"):
-                p = Path(td) / name
-                save_trace(orig, p)
-                loaded = load_trace(p)
-                self.assertEqual(len(loaded.slots), len(orig.slots))
-                self.assertEqual(len(loaded.tasks), len(orig.tasks))
-                self.assertEqual(len(loaded.attempts), len(orig.attempts))
-                r_orig = simulate(orig)
-                r_load = simulate(loaded)
-                self.assertEqual(
-                    _strip_wall_timings(r_orig.metrics.to_dict()),
-                    _strip_wall_timings(r_load.metrics.to_dict()),
-                )
+        td = new_folder(self)
+        for name in ("sample.jsonl", "sample.jsonl.gz"):
+            p = Path(td) / name
+            save_trace(orig, p)
+            loaded = load_trace(p)
+            self.assertEqual(len(loaded.slots), len(orig.slots))
+            self.assertEqual(len(loaded.tasks), len(orig.tasks))
+            self.assertEqual(len(loaded.attempts), len(orig.attempts))
+            r_orig = simulate(orig)
+            r_load = simulate(loaded)
+            self.assertEqual(
+                _strip_wall_timings(r_orig.metrics.to_dict()),
+                _strip_wall_timings(r_load.metrics.to_dict()),
+            )
 
     def test_dependency_ordering_after(self):
         """Children via `after=` must never start before all parents finish (chain + fan-in)."""
@@ -272,37 +260,33 @@ class TestSimulator(unittest.TestCase):
         self.assertGreater(res.metrics.gpu_busy_hours, 0.0)
         self.assertGreater(res.metrics.solver_rounds, 0)
 
-        with tempfile.TemporaryDirectory() as td:
-            out_json = Path(td) / "report.json"
-            out_md = Path(td) / "report.md"
-            buf = io.StringIO()
-            with contextlib.redirect_stdout(buf):
-                rc = root_cli.main([
-                    "sim",
-                    "--synthetic", "40",
-                    "--seed", "7",
-                    "--params", '{"pack": 0.92}',
-                    "--compare", '{"stack_heavy": false}',
-                    "--until", "2.0",
-                    "--out", str(out_json),
-                    "--md", str(out_md),
-                ])
-            self.assertEqual(rc, 0)
-            stdout = buf.getvalue()
-            self.assertIn("Baseline", stdout)
-            self.assertIn("Compare", stdout)
-            self.assertIn("Delta", stdout)
+        td = new_folder(self)
+        out_json = Path(td) / "report.json"
+        out_md = Path(td) / "report.md"
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = cli.main([
+                "sim",
+                "--synthetic", "40",
+                "--seed", "7",
+                "--params", '{"pack": 0.92}',
+                "--compare", '{"stack_heavy": false}',
+                "--until", "2.0",
+                "--out", str(out_json),
+                "--md", str(out_md),
+            ])
+        self.assertEqual(rc, 0)
+        stdout = buf.getvalue()
+        self.assertIn("Baseline", stdout)
+        self.assertIn("Compare", stdout)
+        self.assertIn("Delta", stdout)
 
-            doc = json.loads(out_json.read_text(encoding="utf-8"))
-            self.assertIn("baseline", doc)
-            self.assertIn("compare", doc)
-            self.assertIn("deltas", doc)
-            self.assertLessEqual(doc["baseline"]["metrics"]["makespan_h"], 2.0 + 1e-6)
+        doc = json.loads(out_json.read_text(encoding="utf-8"))
+        self.assertIn("baseline", doc)
+        self.assertIn("compare", doc)
+        self.assertIn("deltas", doc)
+        self.assertLessEqual(doc["baseline"]["metrics"]["makespan_h"], 2.0 + 1e-6)
 
-            md = out_md.read_text(encoding="utf-8")
-            self.assertIn("# x-sched Simulation Report", md)
-            self.assertIn("| Metric | Baseline | Compare | Delta |", md)
-
-
-if __name__ == "__main__":
-    unittest.main()
+        md = out_md.read_text(encoding="utf-8")
+        self.assertIn("# x-sched Simulation Report", md)
+        self.assertIn("| Metric | Baseline | Compare | Delta |", md)

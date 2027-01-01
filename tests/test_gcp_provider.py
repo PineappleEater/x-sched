@@ -1,4 +1,4 @@
-"""Offline tests for x_sched.providers.gcp (large-VRAM priority, global+regional quota, dry-run, budget caps)."""
+"""Google Cloud: which GPU, in which zone, within which budget. Nothing here talks to Google."""
 from __future__ import annotations
 
 import datetime as dt
@@ -19,7 +19,6 @@ from x_sched.providers import (
     estimate_gcp_all_in_cost,
     select_gcp_candidate,
 )
-
 
 NOW = dt.datetime(2026, 12, 30, 12, 0, tzinfo=dt.timezone(dt.timedelta(hours=-8))).timestamp()
 
@@ -205,7 +204,3 @@ class GcpProviderTest(unittest.TestCase):
         best, _, _ = select_gcp_candidate(task, [a1, a2], _catalog(), quotas, caps, ledger, now=NOW)
         self.assertIsNotNone(best)
         self.assertEqual(best.account.account_id, 'gcp-u2')
-
-
-if __name__ == '__main__':
-    unittest.main()

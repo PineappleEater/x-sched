@@ -1,4 +1,4 @@
-"""Tests for modular x_sched/agent_src and deterministic single-file agent.py bundler."""
+"""x_sched/kernel/agent.py is the parts in x_sched/agent_src in one file, which runs on its own."""
 from __future__ import annotations
 
 import ast
@@ -13,9 +13,14 @@ import tempfile
 import types
 import unittest
 from pathlib import Path
+from unittest import mock
+
+from support.agents import new_agent
+from support.home import new_folder
 
 from x_sched.agent_src.core import Agent as SrcAgent
-from x_sched.kernel import agent as BundledAgentModule
+from x_sched.kernel import agent as A
+from x_sched.kernel.agent import Agent
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 BUILD_SCRIPT = REPO_ROOT / "scripts" / "build_agent.py"
@@ -36,30 +41,30 @@ class AgentBundleTests(unittest.TestCase):
         self.assertIn("up to date", proc.stdout)
 
     def test_build_agent_check_detects_drift(self):
-        with tempfile.TemporaryDirectory(prefix="xsched-agent-drift-") as td:
-            fake_root = Path(td)
-            shutil.copytree(AGENT_SRC_DIR, fake_root / "x_sched" / "agent_src")
-            target = fake_root / "x_sched" / "kernel" / "agent.py"
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(AGENT_BUNDLE, target)
+        td = new_folder(self)
+        fake_root = Path(td)
+        shutil.copytree(AGENT_SRC_DIR, fake_root / "x_sched" / "agent_src")
+        target = fake_root / "x_sched" / "kernel" / "agent.py"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(AGENT_BUNDLE, target)
 
-            ok_proc = subprocess.run(
-                [sys.executable, str(BUILD_SCRIPT), "--check", "--root", str(fake_root)],
-                capture_output=True,
-                text=True,
-                timeout=30,
-            )
-            self.assertEqual(ok_proc.returncode, 0, msg=ok_proc.stdout + ok_proc.stderr)
+        ok_proc = subprocess.run(
+            [sys.executable, str(BUILD_SCRIPT), "--check", "--root", str(fake_root)],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(ok_proc.returncode, 0, msg=ok_proc.stdout + ok_proc.stderr)
 
-            target.write_text(target.read_text(encoding="utf-8") + "\n# manual drift\n", encoding="utf-8")
-            bad_proc = subprocess.run(
-                [sys.executable, str(BUILD_SCRIPT), "--check", "--root", str(fake_root)],
-                capture_output=True,
-                text=True,
-                timeout=30,
-            )
-            self.assertNotEqual(bad_proc.returncode, 0, msg="Expected --check to fail on drifted agent.py")
-            self.assertIn("OUT OF DATE", bad_proc.stdout)
+        target.write_text(target.read_text(encoding="utf-8") + "\n# manual drift\n", encoding="utf-8")
+        bad_proc = subprocess.run(
+            [sys.executable, str(BUILD_SCRIPT), "--check", "--root", str(fake_root)],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertNotEqual(bad_proc.returncode, 0, msg="Expected --check to fail on drifted agent.py")
+        self.assertIn("OUT OF DATE", bad_proc.stdout)
 
     def test_build_refuses_parts_that_do_not_fit_into_one_file(self):
         def build(name, old, new):
@@ -104,24 +109,24 @@ class AgentBundleTests(unittest.TestCase):
                     self.assertIn(top, stdlib, f"agent.py imports non-stdlib module from {mod}")
 
     def test_standalone_execution_and_import_outside_repo(self):
-        with tempfile.TemporaryDirectory(prefix="xsched-standalone-") as td:
-            standalone = Path(td) / "standalone_agent.py"
-            shutil.copy2(AGENT_BUNDLE, standalone)
-            env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+        td = new_folder(self)
+        standalone = Path(td) / "standalone_agent.py"
+        shutil.copy2(AGENT_BUNDLE, standalone)
+        env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
 
-            help_proc = subprocess.run(
-                [sys.executable, "-I", "-S", str(standalone), "--help"],
-                cwd=td,
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=30,
-            )
-            self.assertEqual(help_proc.returncode, 0, msg=help_proc.stdout + help_proc.stderr)
-            self.assertIn("usage:", help_proc.stdout.lower())
+        help_proc = subprocess.run(
+            [sys.executable, "-I", "-S", str(standalone), "--help"],
+            cwd=td,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(help_proc.returncode, 0, msg=help_proc.stdout + help_proc.stderr)
+        self.assertIn("usage:", help_proc.stdout.lower())
 
-            import_code = (
-                "import importlib.util, sys\n"
+        import_code = (
+            "import importlib.util, sys\n"
                 "assert 'x_sched' not in sys.modules\n"
                 "try:\n"
                 "    import x_sched\n"
@@ -135,17 +140,17 @@ class AgentBundleTests(unittest.TestCase):
                 "sig = mod.sign(b'k', 'GET', '/v1/poll', b'', '123')\n"
                 "assert len(sig) == 64\n"
                 "print('STANDALONE_OK')\n"
-            )
-            imp_proc = subprocess.run(
-                [sys.executable, "-I", "-S", "-c", import_code],
-                cwd=td,
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=30,
-            )
-            self.assertEqual(imp_proc.returncode, 0, msg=imp_proc.stdout + imp_proc.stderr)
-            self.assertIn("STANDALONE_OK", imp_proc.stdout)
+        )
+        imp_proc = subprocess.run(
+            [sys.executable, "-I", "-S", "-c", import_code],
+            cwd=td,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(imp_proc.returncode, 0, msg=imp_proc.stdout + imp_proc.stderr)
+        self.assertIn("STANDALONE_OK", imp_proc.stdout)
 
     def test_agent_src_modules_import_every_name_they_use(self):
         def used_globals(code):
@@ -164,38 +169,19 @@ class AgentBundleTests(unittest.TestCase):
 
     def test_bundled_agent_matches_agent_src_surface(self):
         src_attrs = {a for a in dir(SrcAgent) if not a.startswith("__")}
-        bundled_attrs = {a for a in dir(BundledAgentModule.Agent) if not a.startswith("__")}
+        bundled_attrs = {a for a in dir(Agent) if not a.startswith("__")}
         self.assertEqual(src_attrs, bundled_attrs)
-        self.assertTrue(callable(BundledAgentModule.fsha))
-        self.assertTrue(callable(BundledAgentModule._read_proc))
+        self.assertTrue(callable(A.fsha))
+        self.assertTrue(callable(A._read_proc))
         self.assertEqual(
-            BundledAgentModule.sign(b"secret", "POST", "/v1/poll", b"{}", "100"),
-            BundledAgentModule.sign(b"secret", "POST", "/v1/poll", b"{}", "100"),
+            A.sign(b"secret", "POST", "/v1/poll", b"{}", "100"),
+            A.sign(b"secret", "POST", "/v1/poll", b"{}", "100"),
         )
 
     def test_nvidia_smi_empty_exe_fallback_no_permission_error(self):
-        from unittest import mock
-
-        with tempfile.TemporaryDirectory(prefix="xsched-nosmi-") as td:
-            key = Path(td) / "k.key"
-            key.write_text("secret\n", encoding="utf-8")
-            cfg = Path(td) / "agent.json"
-            cfg.write_text(
-                '{"host":"cpu-node","id":"cpu-node","hub":"http://127.0.0.1:1","key_file":"'
-                + str(key)
-                + '","root":"'
-                + td
-                + '","work":"'
-                + td
-                + '","gpu_source":"nvidia-smi:"}',
-                encoding="utf-8",
-            )
-            ag = BundledAgentModule.Agent(str(cfg))
-            with mock.patch.object(BundledAgentModule.shutil, "which", return_value=None):
-                self.assertEqual(ag.gpu_state(), {})
-                self.assertEqual(ag._gpu_basic(), ([], {}))
-                self.assertEqual(ag._gproc({"GPU-0": "0"}), {})
-
-
-if __name__ == "__main__":
-    unittest.main()
+        td = new_folder(self)
+        ag = new_agent(td, gpu_source="nvidia-smi:")
+        with mock.patch.object(A.shutil, "which", return_value=None):
+            self.assertEqual(ag.gpu_state(), {})
+            self.assertEqual(ag._gpu_basic(), ([], {}))
+            self.assertEqual(ag._gproc({"GPU-0": "0"}), {})

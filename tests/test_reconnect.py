@@ -19,7 +19,8 @@ from contextlib import redirect_stderr, redirect_stdout, suppress
 from pathlib import Path
 from unittest import mock
 
-from test_config_rules import _make_hub
+from support.home import new_folder
+from support.hubs import new_hub
 
 from x_sched import cli
 from x_sched.cluster import cluster_json, connections, daemons, deploy, hardware, reconnect, remote_agent, render, silent_nodes
@@ -29,9 +30,8 @@ from x_sched.kernel.schema import Attempt, Req
 
 class TempCase(unittest.TestCase):
     def setUp(self):
-        td = tempfile.TemporaryDirectory()
-        self.addCleanup(td.cleanup)
-        self.state = Path(td.name).resolve() / "state"
+        td = new_folder(self)
+        self.state = Path(td).resolve() / "state"
         for d in ("pids", "logs"):
             (self.state / d).mkdir(parents=True)
 
@@ -173,7 +173,6 @@ esac
         self.assertEqual(run("Permission denied (publickey).", False), (255, "", ["own"]))
         self.assertEqual(run("Permission denied (publickey).", True), (0, "hello", ["own", "check", "shared"]))
         self.assertEqual(run("Permission denied (publickey).", True), (0, "hello", ["shared"]), "not again")
-
 
     def test_a_forwarding_that_the_shared_connection_did_not_accept(self):
         doc = dict(state_dir=str(self.state), hub=dict(listen="127.0.0.1:1"), nodes=dict(a=dict(ssh="me@a")))
@@ -552,7 +551,7 @@ class HubTests(TempCase):
         self.assertEqual(cfg["ssh_of"], dict(a="me@a"))
 
     def hub(self, **cfg):
-        hub = _make_hub(str(self.state), extra_cfg=cfg)
+        hub = new_hub(str(self.state), **cfg)
         self.addCleanup(hub.db.con.close)
         return hub
 
@@ -622,7 +621,3 @@ class HubTests(TempCase):
         hub_http.note_silence(attempts, hub.view["offline"])
         self.assertEqual([len(a["notes"]) for a in attempts], [2, 1, 1])
         self.assertTrue(attempts[0]["notes"][1].startswith("a has not reported since x-sched started. "))
-
-
-if __name__ == "__main__":
-    unittest.main()

@@ -1,4 +1,4 @@
-"""Repository hygiene test: guarantees zero leaked secrets, user home paths, private IPs, or lab-specific names."""
+"""Nothing private gets into the repository."""
 import importlib.util
 import unittest
 from pathlib import Path
@@ -15,7 +15,3 @@ class HygieneTests(unittest.TestCase):
         files, hits = scan_hygiene.scan(ROOT)
         self.assertGreater(files, 15)
         self.assertEqual(hits, [], f"Hygiene violations found: {hits[:10]}")
-
-
-if __name__ == "__main__":
-    unittest.main()

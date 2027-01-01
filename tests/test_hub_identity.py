@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Clients obey only their own Hub, `up`/`down` touch only their own processes, and the state directory is private."""
 from __future__ import annotations
 
@@ -12,12 +11,14 @@ import socketserver
 import stat
 import subprocess
 import sys
-import tempfile
 import threading
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
+
+from support.agents import new_agent
+from support.home import new_folder
 
 from x_sched.cluster import cluster_json, connections, daemons, deploy, render
 from x_sched.kernel import agent as A
@@ -109,12 +110,11 @@ class ReplySignatureTests(unittest.TestCase):
     def test_agent_obeys_no_command_and_installs_no_code_from_an_impostor(self):
         order = json.dumps({"cmds": [{"id": 7, "cmd": "run", "attempt": "a1"}], "agent_sha": "f" * 64,
                             "policy_overrides": {"mem_floor_gib": 0}}).encode()
-        with tempfile.TemporaryDirectory() as td, serve(lambda sig: (200, order, "")) as url:
+        td = new_folder(self)
+        with serve(lambda sig: (200, order, "")) as url:
             root = Path(td)
             (root / "node.key").write_bytes(KEY)
-            cfg = {"host": "gpu01", "root": str(root / "state"), "work": str(root), "hub": url, "key_file": str(root / "node.key")}
-            (root / "agent.json").write_text(json.dumps(cfg))
-            agent = A.Agent(str(root / "agent.json"))
+            agent = new_agent(root, hub=url, key_file=str(root / "node.key"))
             self.assertEqual(mode(root / "state"), 0o700)
             before, out = dict(getattr(agent, "policy_ov", {}) or {}), io.StringIO()
             with mock.patch.object(agent, "handle") as handle, mock.patch.object(agent, "self_update") as update, redirect_stdout(out):
@@ -132,12 +132,11 @@ class ReplySignatureTests(unittest.TestCase):
             ok = agent.client.key == new
             return (200, reply, A.sign_reply(new, sig, 200, reply)) if ok else (401, b'{"error": "authentication failed"}', "")
 
-        with tempfile.TemporaryDirectory() as td, serve(hub) as url:
+        td = new_folder(self)
+        with serve(hub) as url:
             root = Path(td)
             (root / "node.key").write_bytes(KEY)
-            cfg = {"host": "gpu01", "root": str(root / "state"), "work": str(root), "hub": url, "key_file": str(root / "node.key")}
-            (root / "agent.json").write_text(json.dumps(cfg))
-            agent = A.Agent(str(root / "agent.json"))
+            agent = new_agent(root, hub=url, key_file=str(root / "node.key"))
             self.assertFalse(agent.sync(0))
             (root / "node.key").write_bytes(new + b"\n")
             self.assertFalse(agent.sync(0))
@@ -146,27 +145,26 @@ class ReplySignatureTests(unittest.TestCase):
 
 class HubProbeTests(unittest.TestCase):
     def test_probe_tells_down_busy_and_foreign_apart(self):
-        with tempfile.TemporaryDirectory() as td:
-            key = Path(td) / "admin.key"
-            key.write_bytes(KEY)
-            with serve(lambda sig: (200, BODY, A.sign_reply(KEY, sig, 200, BODY))) as url:
-                self.assertEqual(daemons.probe_hub(url, key), ("ok", {"ok": True}))
-            self.assertEqual(daemons.probe_hub(url, key), ("down", None))
-            for status in (200, 401, 404, 500):
-                with self.subTest(status=status), serve(lambda sig, s=status: (s, b"hello", "")) as url:
-                    self.assertEqual(daemons.probe_hub(url, key), ("foreign", None))
-            with socket.create_server(("127.0.0.1", 0)) as silent:             # accepts connections, never answers
-                url = f"http://127.0.0.1:{silent.getsockname()[1]}"
-                self.assertEqual(daemons.probe_hub(url, key, timeout=0.3), ("busy", None))
+        td = new_folder(self)
+        key = Path(td) / "admin.key"
+        key.write_bytes(KEY)
+        with serve(lambda sig: (200, BODY, A.sign_reply(KEY, sig, 200, BODY))) as url:
+            self.assertEqual(daemons.probe_hub(url, key), ("ok", {"ok": True}))
+        self.assertEqual(daemons.probe_hub(url, key), ("down", None))
+        for status in (200, 401, 404, 500):
+            with self.subTest(status=status), serve(lambda sig, s=status: (s, b"hello", "")) as url:
+                self.assertEqual(daemons.probe_hub(url, key), ("foreign", None))
+        with socket.create_server(("127.0.0.1", 0)) as silent:             # accepts connections, never answers
+            url = f"http://127.0.0.1:{silent.getsockname()[1]}"
+            self.assertEqual(daemons.probe_hub(url, key, timeout=0.3), ("busy", None))
 
 
 class ClusterLifecycleTests(unittest.TestCase):
     def setUp(self):
         saved = dict(os.environ)
         self.addCleanup(lambda: (os.environ.clear(), os.environ.update(saved), cluster_json.reset_profile_cache()))
-        td = tempfile.TemporaryDirectory()
-        self.addCleanup(td.cleanup)
-        self.root = Path(td.name).resolve()
+        td = new_folder(self)
+        self.root = Path(td).resolve()
 
     def config(self, state: Path) -> Path:
         with socket.create_server(("127.0.0.1", 0)) as s:
@@ -284,7 +282,3 @@ class ClusterLifecycleTests(unittest.TestCase):
         self.assertTrue(deploy.remove_node_from_cluster("gpu01", config_path=path)["ok"])
         self.assertIsNone(other.poll())
         self.assertFalse((state / "pids" / "hub.pid").exists())
-
-
-if __name__ == "__main__":
-    unittest.main()

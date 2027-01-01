@@ -1,24 +1,26 @@
 """Declared outputs: which files count as the result of a job, where its copy goes, and what the user is told if something is missing."""
-from __future__ import annotations
-
+import errno
 import io
 import os
 import shutil
 import subprocess
-import tempfile
+import threading
 import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
-from test_portable import Base, by_date
+from support.agents import bare_agent
+from support.home import new_folder
+from support.hubs import HubCase, submit
+from support.relay import RelayCase, by_date, write
 
 from x_sched import cli, mcp_server
 from x_sched.client import hub_api, job_report
-from x_sched.kernel import hub_http, relay, relay_commands, relay_runner, workdir
+from x_sched.kernel import agent as A, hub_http, relay as R, relay_commands, relay_runner, script_paths, solver, workdir
 from x_sched.kernel.runstats import err_kind
-
+from x_sched.kernel.schema import Artifact, Attempt, Decision, Req
 
 WRITTEN = relay_commands.WRITTEN
 
@@ -36,9 +38,8 @@ class CheckTests(unittest.TestCase):
     """The script that looks for the files on a node."""
 
     def setUp(self):
-        td = tempfile.TemporaryDirectory()
-        self.addCleanup(td.cleanup)
-        self.work = Path(td.name)
+        td = new_folder(self)
+        self.work = Path(td)
         put(self.work, age=600, old="1")
         put(self.work, new="2")
         for name, age in (("results-2/old.txt", 600), ("results-2b/new.txt", 0), ("only-old/x.txt", 600), ("only-new/x.txt", 0)):
@@ -81,7 +82,7 @@ class CheckTests(unittest.TestCase):
 
 
 @by_date
-class CopyTests(Base):
+class CopyTests(RelayCase):
     def copy(self, **kw) -> dict:
         sha = self.hub.relay.measure("pool:b", [("k", "work", ["results"])])["k"]["sha"]
         return self.hub.relay.do_copy(dict(kind="copy", key=1, aid="r", src="pool:b", dst="pool:a", root="work", rels=["results"], sha=sha, add_only=True, **kw))
@@ -145,7 +146,7 @@ class CopyTests(Base):
 
 
 @by_date
-class JobTests(Base):
+class JobTests(RelayCase):
     """The line `rl` keeps its results in pool:a. The jobs run on b."""
 
     def setUp(self):
@@ -267,10 +268,9 @@ class LoginTests(unittest.TestCase):
     """The Hub logs in to a node to check its results and to copy them."""
 
     def runner(self, refused: str, shared: bool) -> relay_runner.Runner:
-        td = tempfile.TemporaryDirectory()
-        self.addCleanup(td.cleanup)
-        self.calls = Path(td.name) / "calls"
-        ssh = Path(td.name) / "ssh"
+        td = new_folder(self)
+        self.calls = Path(td) / "calls"
+        ssh = Path(td) / "ssh"
         ssh.write_text(f"""#!/bin/sh
 case "$*" in
   -G*) echo "controlpath /tmp/c"; exit 0;;
@@ -282,7 +282,7 @@ for command; do :; done
 exec sh -c "$command"
 """)
         ssh.chmod(0o755)
-        for patch in (mock.patch.dict(os.environ, PATH=f"{td.name}{os.pathsep}{os.environ['PATH']}"), mock.patch.object(relay.time, "sleep"),
+        for patch in (mock.patch.dict(os.environ, PATH=f"{td}{os.pathsep}{os.environ['PATH']}"), mock.patch.object(R.time, "sleep"),
                       mock.patch.object(relay_runner.Runner, "use_shared", set())):
             patch.start()
             self.addCleanup(patch.stop)
@@ -313,7 +313,7 @@ exec sh -c "$command"
             self.assertIn(option, self.calls.read_text().splitlines()[1])
 
 
-class HomeTests(Base):
+class HomeTests(RelayCase):
     def test_a_node_or_a_pool(self):
         self.hub.pool_of["laptop"] = "pool:a"
         self.hub.relay.pools["pool:disk"] = {}                            # shared storage without a workspace
@@ -331,5 +331,353 @@ class HomeTests(Base):
             self.assertEqual(send(home)["accepted"], [f"to-{home}"])
 
 
-if __name__ == "__main__":
-    unittest.main()
+class WhereTests(HubCase):
+    nodes, config = {'a': [24.0], 'b': [80.0]}, dict(line_home={'line-a': 'pool:a'})
+
+    def test_a_job_can_say_that_it_has_no_outputs(self):
+        script = '#!/bin/bash\n# line=line-a\n# gpu_gib=8\n# outputs=none\npython3 run.py --out-dir "$XP_WORK/x"\n'
+        self.assertEqual(self.hub.op_submit([{'name': 'job', 'script': script}], self.now)['accepted'], ['job'])
+        header = self.hub.tasks['job'].hdr
+        self.assertEqual((header['outputs'], header['outputs_none']), ([], True))
+        self.assertEqual(script_paths.outputs_of('python3 run.py --out-dir "$XP_WORK/x"', ['none']), [])
+
+    def test_lines_with_the_same_beginning_share_a_home(self):
+        self.assertEqual(self.hub.line_home('line-a'), 'pool:a')
+        self.hub.cfg['line_home'] = {'proj': 'pool:a'}
+        self.assertEqual(self.hub.line_home('proj-sub'), 'pool:a')
+
+    def test_show_says_where_the_results_are(self):
+        job = submit(self.hub, 'd1', self.now, outputs=['runs/d1/m.json'])
+        job.hdr['sync'] = dict(state='synced', pool='pool:a', work_dir='/work/a', paths=['/work/a/runs/d1/m.json'])
+        self.assertEqual(hub_http.show(self.hub, 'd1')['output_locations']['paths'], ['/work/a/runs/d1/m.json'])
+
+
+class PortableCase(RelayCase):
+    config = dict(portable_legacy_env=[['rl-eval-', 'env-x']])
+    relay = dict(env_auto_build=True, link_bps={'pool:a': 400000}, link_max={'pool:a': 1})
+
+    def setUp(self):
+        envs = new_folder(self)
+        write(os.path.join(envs, 'build_env.sh'), '#!/bin/bash\nset -e\nmkdir -p "$2/$1/bin"\nprintf "#!/bin/sh\\n" > "$2/$1/bin/python"\n'
+                                                       'chmod +x "$2/$1/bin/python"\necho "ENV_OK $1 0123456789abcdef"\n')
+        write(os.path.join(envs, 'env-x', 'lock.txt'), 'torch==2.8\n')
+        self.relay = dict(self.relay, envs_src=envs)
+        super().setUp()
+
+    TRAIN = '#!/bin/bash\n# line=rl\n# outputs=ng/ck/m3-f0/train-v1/last_model.pth,ng/ck/m3-f0/train-v1/complete.json\ntrue\n'
+    EVAL = ('#!/bin/bash\n# line=rl\n# code=ng\ncd "$XP_WORK"\nexec "$XP_PY" ng/export.py --output-dir "$XP_WORK/ng/exports/m3/mcd/f0" '
+            '--checkpoint "$XP_WORK/ng/ck/m3-f0/train-v1/last_model.pth" --refs "$XP_WORK/frozen/score"\n')
+
+
+@by_date
+class GuardTests(PortableCase):
+    def test_stale_leftovers_rejected_alerted_and_retryable(self):
+        script = '#!/bin/bash\n# line=rl\n# outputs=ng/runs/rl-eval-s0\necho "$XP_JOB"\n'
+        t = self.submit('rl-eval-s0-r1', script)
+        Bw = self.dirs['pool:b']['work']
+        stale_file = os.path.join(Bw, 'ng/runs/rl-eval-s0/engine.json')
+        write(stale_file, '{"old":true}')
+        old_ts = self.now - 600
+        os.utime(stale_file, (old_ts, old_ts))
+
+        alerts = []
+        self.hub.alert_line = lambda line, msg, where='', dedup='': alerts.append((line, msg, where, dedup))
+        self.finish_on(t, 'b')
+
+        self.assertEqual(t.hdr['sync']['state'], 'outputs_missing', t.hdr['sync'])
+        self.assertEqual(t.hdr['sync']['reason'], 'outputs_stale_only', t.hdr['sync'])
+        self.assertEqual(t.hdr['sync']['stale'], ['ng/runs/rl-eval-s0'])
+        self.assertNotIn('work:rl-eval-s0-r1', self.hub.artifacts)
+        self.assertEqual(len(alerts), 1)
+        self.assertEqual(alerts[0][0], 'rl')
+        self.assertIn('rl-eval-s0-r1', alerts[0][1])
+
+        res = self.hub.op_retry('rl-eval-s0-r1', self.now + 10)
+        self.assertEqual(res['state'], 'pending')
+        self.assertNotIn('sync', t.hdr)
+
+    def test_resumed_attempt_outputs_from_earlier_attempt_not_stale(self):
+        script = '#!/bin/bash\n# line=rl\n# outputs=ng/runs/rl-long-s0/part1.jsonl\ntrue\n'
+        t = self.submit('rl-long-s0', script)
+        Bw = self.dirs['pool:b']['work']
+        f = os.path.join(Bw, 'ng/runs/rl-long-s0/part1.jsonl')
+        write(f, '{"i":1}\n')
+        t1 = self.now - 3600
+        os.utime(f, (t1 + 60, t1 + 60))
+        a1 = Attempt('rl-long-s0~0', t.id, 'b', 'b/0', '0', t.req, 'lost', t1, t1)
+        self.hub.attempts[a1.id] = a1
+        self.finish_on(t, 'b')
+        self.assertEqual(t.hdr['sync']['state'], 'synced', t.hdr['sync'])
+
+    def test_explicit_exemption_preserves_legacy_mixed_directory(self):
+        script = '#!/bin/bash\n# line=rl\n# outputs=ng/runs/rl-resume-s0\ntrue\n'
+        t = self.submit('rl-resume-s0', script, outputs_verify_exempt='third-party fixed checkpoint')
+        Bw = self.dirs['pool:b']['work']
+        old_ckpt = os.path.join(Bw, 'ng/runs/rl-resume-s0/ckpt.pt')
+        fresh_pred = os.path.join(Bw, 'ng/runs/rl-resume-s0/predictions.jsonl')
+        write(old_ckpt, 'old-ckpt')
+        old_ts = self.now - 600
+        os.utime(old_ckpt, (old_ts, old_ts))
+        write(fresh_pred, '{"ok":1}\n')
+        self.finish_on(t, 'b')
+        self.assertEqual(t.hdr['sync']['state'], 'synced', t.hdr['sync'])
+        self.assertIn('work:rl-resume-s0', self.hub.artifacts)
+        # Normal done+synced task remains non-retryable
+        with self.assertRaises(ValueError):
+            self.hub.op_retry('rl-resume-s0', self.now + 10)
+
+    def test_array_verifies_outputs_from_workers_with_successful_items(self):
+        parent = self.submit('array-parent', '# line=rl\n# outputs=results\n# expect_files=2\ntrue', items=2)
+        child = self.submit('array-child', '# line=rl\n# after=array-parent\ntrue')
+        # The worker on b successfully reported both items before losing its terminal heartbeat.
+        for host, state in (('a', 'done'), ('b', 'lost')):
+            a = Attempt(f'array-parent-{host}', parent.id, host, f'{host}/cpu', None,
+                        parent.req, state, self.now, self.now)
+            self.hub.attempts[a.id] = a
+        for row in self.hub.items[parent.id]:
+            row.update(state='done', worker='array-parent-b', rc=0)
+        b_work = self.dirs['pool:b']['work']
+        write(os.path.join(b_work, 'results/one'), '1')
+        self.hub.check_array(parent, self.now + 1)
+        self.hub.relay.pump()
+        self.assertEqual(parent.state, 'outputs_missing')
+        self.assertEqual(parent.hdr['sync']['pool'], 'pool:b')
+        self.assertNotIn(child.id, {t.id for t in self.hub.build_snapshot(self.now + 2).tasks})
+
+        write(os.path.join(b_work, 'results/two'), '2')
+        self.hub.op_portable({'sync': parent.id}, self.now + 2)
+        for _ in range(3):
+            self.hub.relay.pump()
+        self.assertEqual(parent.state, 'done')
+        self.assertEqual(parent.hdr['sync']['pool'], 'pool:a')
+        self.assertTrue(os.path.exists(os.path.join(self.dirs['pool:a']['work'], 'results/two')))
+        self.assertIn(child.id, {t.id for t in self.hub.build_snapshot(self.now + 3).tasks})
+
+    def test_gate_checks_count_and_keeps_child_held_after_archival(self):
+        parent = self.submit('count-parent', '# line=rl\n# outputs=results\n# expect_files=2\ntrue')
+        child = self.submit('count-child', '# line=rl\n# after=count-parent\ntrue')
+        write(os.path.join(self.dirs['pool:a']['work'], 'results/one'), '1')
+        self.finish_on(parent, 'a')
+        self.assertEqual(parent.state, 'outputs_missing')
+        self.assertIn('there should be at least 2', parent.hdr['sync']['detail'])
+        self.assertNotIn(parent.id, self.hub.db.archive(self.now + 100000))
+        self.assertNotIn(child.id, {t.id for t in self.hub.build_snapshot(self.now + 3).tasks})
+        self.assertEqual(child.hdr.get('sync_wait'), [parent.id])
+        write(os.path.join(self.dirs['pool:a']['work'], 'results/two'), '2')
+        self.hub.op_portable({'sync': parent.id}, self.now + 4)
+        self.hub.relay.pump()
+        self.assertEqual(parent.state, 'done')
+        self.assertIn(child.id, {t.id for t in self.hub.build_snapshot(self.now + 5).tasks})
+
+    def test_cross_pool_unchanged_content_with_stale_home_mtime_is_held(self):
+        self.hub.cfg['strict_outputs'] = True
+        parent = self.submit('stale-home', '# line=rl\n# outputs=results/one\n# expect_files=1\ntrue')
+        child = self.submit('stale-child', '# line=rl\n# after=stale-home\ntrue')
+        for pool in ('pool:a', 'pool:b'):
+            write(os.path.join(self.dirs[pool]['work'], 'results/one'), 'identical')
+        old = self.now - 600
+        home_file = os.path.join(self.dirs['pool:a']['work'], 'results/one')
+        os.utime(home_file, (old, old))
+        self.finish_on(parent, 'b')
+        self.assertEqual(parent.hdr['sync']['pool'], 'pool:a')
+        self.assertEqual(parent.state, 'outputs_missing')
+        self.assertNotIn(child.id, {t.id for t in self.hub.build_snapshot(self.now + 3).tasks})
+
+    def test_submit_lint_and_xp_job_base(self):
+        s_bad = '#!/bin/bash\n# line=rl\n# outputs=ng/runs/rl-eval-s0\nmkdir -p "$XP_WORK/ng/runs/$XP_JOB"\n'
+        r1 = self.hub.op_submit([dict(name='rl-eval-s0-r1', script=s_bad, header={})], self.now)
+        self.assertIn('LINT_OUTPUTS_JOB_MISMATCH', (r1.get('warnings') or {}).get('rl-eval-s0-r1', ''))
+
+        s_ok = '#!/bin/bash\n# line=rl\n# outputs=ng/runs/rl-eval-s0\nmkdir -p "$XP_WORK/ng/runs/$XP_JOB_BASE"\n'
+        r2 = self.hub.op_submit([dict(name='rl-eval-s0-r2', script=s_ok, header={})], self.now)
+        self.assertNotIn('LINT_OUTPUTS_JOB_MISMATCH', (r2.get('warnings') or {}).get('rl-eval-s0-r2', ''))
+
+        ag = bare_agent(
+            host='b', work=self.dirs['pool:b']['work'], gpus={'0': {'total_gib': 24.0, 'tier': '24g'}},
+            cfg=dict(job_machine='b', gpu_total_gib=24.0, exec_wrapper='echo'), cpu_grant=lambda c: 2, vram_grant=lambda c: 4.0,
+            path=lambda *p: os.path.join(self.td, *p),
+        )
+        env1 = ag.job_environment(dict(name='rl-eval-s0-r1', task='rl-eval-s0-r1', gpu='0', gpu_gib=4.0, cpu=2, line='rl'))
+        self.assertEqual(env1['XP_JOB_BASE'], 'rl-eval-s0')
+
+    def test_agent_survives_edquot_on_outbox_and_state_writes(self):
+        ag = bare_agent(host='n0', root=self.td, work=self.td)
+        for d in ('running', 'memory'):
+            os.makedirs(os.path.join(self.td, d), exist_ok=True)
+        ag.cfg = dict(pool='pool:n0', cpu=8, ram_gib=32, auto_update=False)
+        ag.lock, ag.wake = threading.RLock(), threading.Event()
+        ag.jobs, ag.waiting, ag.outbox, ag.acks, ag.handled = {}, {}, [], set(), set()
+        ag.caps, ag.gpus, ag.seq, ag.sha, ag._seen = [], {}, 0, 'abc123', {}
+        ag.connected = True
+        ag.paused = lambda: False
+        ag.cards = lambda: []
+        ag.cpu_cap = lambda cards=None: 8.0
+        ag.client = mock.Mock()
+        ag.client.call.return_value = dict(cmds=[])
+
+        with mock.patch.object(A, '_write_json', side_effect=OSError(errno.EDQUOT, 'Disk quota exceeded')):
+            ag.emit('exit', attempt='j~1', rc=0, reason='')
+            ag.save_job(dict(attempt='j~1', name='j'))
+            hb = ag.heartbeat()
+            self.assertEqual((hb.get('disk_write_err') or {}).get('errno'), errno.EDQUOT)
+            self.assertIn('since', hb.get('disk_write_err') or {})
+            self.assertTrue(ag.sync(0))
+            self.assertEqual(ag.outbox, [])
+        self.assertTrue(ag.sync(0))
+        self.assertIsNone(ag.heartbeat().get('disk_write_err'))
+
+        # hub 5-min sustained disk_write_err alert
+        alerts = []
+        self.hub.alert_line = lambda line, msg, where='', dedup='': alerts.append((line, msg, where, dedup))
+        self.hub.op_poll(dict(host='a', hb=dict(pool='pool:a', cpu=8, ram_gib=32,
+                                                disk_write_err=dict(since=self.now - 100, ts=self.now, label='outbox', errno=122, err='EDQUOT'))), self.now)
+        self.assertEqual(alerts, [])
+        self.hub.op_poll(dict(host='a', hb=dict(pool='pool:a', cpu=8, ram_gib=32,
+                                                disk_write_err=dict(since=self.now - 100, ts=self.now + 240, label='outbox', errno=122, err='EDQUOT'))), self.now + 240)
+        self.assertEqual(len(alerts), 1)
+        self.assertEqual(alerts[0][0], 'scheduler')
+
+
+class ConflictTests(RelayCase):
+    gib, relay = 48.0, dict(verify_timeout_s=60.0)
+
+    def test_verifying_outputs_dst_conflict_and_timeout(self):
+        alerts = []
+        self.hub.alert_line = lambda line, msg, **kw: alerts.append((line, msg))
+        rel = 'runs/ml-bench-phi4-r3/results.json'
+        write(os.path.join(self.dirs['pool:a']['work'], rel), '{"old": 1}\n')
+        write(os.path.join(self.dirs['pool:b']['work'], rel), '{"new": 2}\n')
+
+        t = self.submit('ml-bench-phi4-r3', line='rl', gpu_gib=4.0, home='a', outputs=[rel])
+        a = Attempt('ml-bench-phi4-r3~1', t.id, 'b', 'b/0', '0', Req(4, 0, 1, 0), 'done', self.now - 30, self.now - 2)
+        self.hub.attempts[a.id] = a
+        t.state = 'verifying_outputs'
+        self.hub.on_task_done(t, 'b', self.now, started_ts=self.now - 30)
+        self.hub.relay.pump()
+        self.hub.relay.pump()
+        self.hub.relay.pump()
+
+        self.assertEqual(t.state, 'outputs_missing')
+        self.assertIn(f'pool:a already has another version of {rel}. x-sched does not replace results.', t.hdr['sync']['detail'])
+        self.assertNotIn('check base task id', alerts[-1][1])
+
+        t_tmo = self.submit('ml-tmo-check', line='rl', gpu_gib=4.0, home='a', outputs=['runs/ml-tmo-check/out.json'])
+        t_tmo.state = 'verifying_outputs'
+        t_tmo.hdr['sync'] = dict(state='sync_failed', pool='pool:a', err='transient ssh drop', ts=round(self.now - 10), verify_since=round(self.now - 120))
+        a_tmo = Attempt('ml-tmo-check~1', t_tmo.id, 'b', 'b/0', '0', Req(4, 0, 1, 0), 'done', self.now - 200, self.now - 120)
+        self.hub.attempts[a_tmo.id] = a_tmo
+        self.hub.sync_tick(self.now)
+        self.assertEqual(t_tmo.state, 'outputs_missing')
+        self.assertIn('timed out', t_tmo.hdr['sync']['detail'])
+
+
+class ArtifactTests(PortableCase):
+    def test_done_registers_and_syncs_home(self):
+        t = self.submit('rl-train-m3-f0', self.TRAIN)
+        Bw = self.dirs['pool:b']['work']
+        write(os.path.join(Bw, 'ng/ck/m3-f0/train-v1/last_model.pth'), 'weights')
+        write(os.path.join(Bw, 'ng/ck/m3-f0/train-v1/complete.json'), '{}')
+        self.finish_on(t, 'b')
+        art = self.hub.artifacts['work:rl-train-m3-f0']
+        self.assertEqual(sorted(self.hub.replicas['work:rl-train-m3-f0']), ['pool:a', 'pool:b'])
+        self.assertEqual(art.bytes, 9)
+        self.assertEqual(t.hdr['sync']['state'], 'synced')
+        self.assertEqual(t.hdr['sync']['sha'], art.sha256)
+        self.assertEqual(open(os.path.join(self.dirs['pool:a']['work'], 'ng/ck/m3-f0/train-v1/last_model.pth')).read(), 'weights')
+        self.assertEqual(art.rep_sha, {'pool:b': art.sha256, 'pool:a': art.sha256})
+
+    def test_names_of_outputs_keep_them_on_their_node_only_with_script_path_guard(self):
+        for i, (guard, out) in enumerate(((False, 'results/test_acc.json'), (False, 'private/keys/map.json'), (False, 'holdout/a.json'), (True, 'holdout/b.json'))):
+            self.hub.cfg['script_path_guard'] = guard
+            t = self.submit(f'rl-{i}', f'#!/bin/bash\n# line=rl\n# outputs={out}\ntrue\n')
+            write(os.path.join(self.dirs['pool:b']['work'], out), '{}')
+            self.finish_on(t, 'b')
+            self.assertEqual((t.state, self.hub.artifacts['work:' + t.id].privacy_tier), ('outputs_missing', 'restricted') if guard else ('done', 'normal'), out)
+            self.assertEqual(os.path.exists(os.path.join(self.dirs['pool:a']['work'], out)), not guard, out)
+
+    def test_home_run_no_sync_and_missing_outputs_flagged(self):
+        t = self.submit('rl-train-home', self.TRAIN.replace('m3-f0', 'h'))
+        write(os.path.join(self.dirs['pool:a']['work'], 'ng/ck/h/train-v1/last_model.pth'), 'w')
+        write(os.path.join(self.dirs['pool:a']['work'], 'ng/ck/h/train-v1/complete.json'), '{}')
+        self.finish_on(t, 'a')
+        self.assertEqual(t.hdr['sync']['state'], 'home')
+        t2 = self.submit('rl-train-miss', self.TRAIN.replace('m3-f0', 'miss'))
+        self.finish_on(t2, 'b')
+        self.assertEqual(t2.hdr['sync']['state'], 'outputs_missing')
+        self.assertNotIn('work:rl-train-miss', self.hub.artifacts)
+
+    def test_child_inputs_resolved_and_static_registered_lazily(self):
+        p = self.submit('rl-train-m3-f0', self.TRAIN)
+        Bw, Aw = self.dirs['pool:b']['work'], self.dirs['pool:a']['work']
+        write(os.path.join(Bw, 'ng/ck/m3-f0/train-v1/last_model.pth'), 'weights')
+        write(os.path.join(Bw, 'ng/ck/m3-f0/train-v1/complete.json'), '{}')
+        write(os.path.join(Aw, 'frozen/score/ref.npy'), 'ref')
+        self.finish_on(p, 'b')
+        c = self.submit('rl-eval-m3-f0-mcd', self.EVAL, after=['rl-train-m3-f0'], env='env-x')
+        self.hub.op_portable(dict(env_register=dict(tag='env-x', pool='pool:a', path='/opt/env-x')), self.now)
+        ids = [x[0] for x in self.hub.work_inputs(c)]
+        self.assertEqual(ids, ['work:rl-train-m3-f0', 'work-static:rl:frozen/score'])
+        snap = self.hub.build_snapshot(self.now)                # Round 1: static input unregistered -> restricted to home
+        tv = next(x for x in snap.tasks if x.id == c.id)
+        self.assertEqual(tv.pools, frozenset({'pool:a'}))
+        self.hub.relay.pump()
+        self.assertIn('work-static:rl:frozen/score', self.hub.artifacts)
+        snap = self.hub.build_snapshot(self.now)
+        tv = next(x for x in snap.tasks if x.id == c.id)
+        self.assertEqual(tv.pools, frozenset({'pool:a', 'pool:b'}), 'after registration: all relay-reachable pools eligible')
+        self.assertEqual(set(tv.artifacts_in), {'env:env-x', 'work:rl-train-m3-f0', 'work-static:rl:frozen/score'})
+        self.assertTrue(snap.artifacts['work-static:rl:frozen/score'][3], 'stageable')
+        self.assertTrue(snap.artifacts['env:env-x'][3], 'env spec present: auto-buildable')
+
+    def test_run_withheld_until_staged(self):
+        p = self.submit('rl-train-m3-f0', self.TRAIN)
+        write(os.path.join(self.dirs['pool:a']['work'], 'ng/ck/m3-f0/train-v1/last_model.pth'), 'w')
+        write(os.path.join(self.dirs['pool:a']['work'], 'ng/ck/m3-f0/train-v1/complete.json'), '{}')
+        self.finish_on(p, 'a')
+        c = self.submit('rl-child', '#!/bin/bash\n# line=rl\ncat "$XP_WORK/ng/ck/m3-f0/train-v1/last_model.pth"\n', after=[p.id], env='')
+        c.hdr['portable'] = '1'
+        self.hub.relay.inline = False                         # Hold staging job in queue
+        self.hub.relay._exec = lambda job: None
+        self.hub.apply(Decision('stage', task=c.id, slot='b/0', artifact='work:' + p.id, src='pool:a', dst='pool:b'), self.now)
+        self.hub.apply(Decision('run', c.id, 'b/0', deps=('work:' + p.id,)), self.now)
+        self.assertFalse(any(a.task == c.id for a in self.hub.attempts.values()), 'do not dispatch before replica arrives')
+        self.assertIn(('work:' + p.id, 'pool:b'), self.hub.staging)
+        self.hub.replicas['work:' + p.id]['pool:b'] = '$XP_WORK'
+        self.hub.apply(Decision('run', c.id, 'b/0', deps=('work:' + p.id,)), self.now)
+        self.assertTrue(any(a.task == c.id for a in self.hub.attempts.values()))
+        cmd = [x for x in self.hub.cmds['b'] if x['cmd'] == 'run'][-1]
+        self.assertEqual(cmd['wait_stage'], [], 'relay mode does not make target host wait_stage')
+
+    def test_solver_plans_stage_for_portable_child(self):
+        p = self.submit('rl-train-m3-f0', self.TRAIN)
+        for k in ('last_model.pth', 'complete.json'):
+            write(os.path.join(self.dirs['pool:a']['work'], 'ng/ck/m3-f0/train-v1', k), 'w')
+        self.finish_on(p, 'a')
+        c = self.submit('rl-child', '#!/bin/bash\n# line=rl\n# gpu_gib=4\ncat "$XP_WORK/ng/ck/m3-f0/train-v1/last_model.pth"\n', after=[p.id])
+        c.hdr['portable'] = '1'
+        self.hub.slots['a/0'].state = 'down'                  # No GPU on home pool
+        snap = self.hub.build_snapshot(self.now)
+        ds = solver.solve(snap, self.now)
+        kinds = [(d.kind, d.slot, d.artifact) for d in ds if d.task == c.id]
+        self.assertEqual(kinds, [('stage', 'b/0', 'work:' + p.id), ('run', 'b/0', '')])
+
+
+class NextJobTests(RelayCase):
+    def test_after_child_inherits_declared_parent_outputs(self):
+        parent = self.submit("parent-train", "#!/bin/bash\n# line=rl\n# outputs=ng/ck/m1/best.pt\ntrue\n")
+        parent.state = "done"
+        self.hub.done_host[parent.id] = "b"
+        art = Artifact("work:" + parent.id, "deadbeef", 1024, "normal", "work", None, rels=["ng/ck/m1/best.pt"], root="work", ts=self.now)
+        self.hub.artifacts[art.id] = art
+        self.hub.replicas[art.id] = {"pool:b": "$XP_WORK"}
+
+        child = self.submit("child-eval", "#!/bin/bash\n# line=rl\n# after=parent-train\necho eval\n")
+        snap = self.hub.build_snapshot(self.now + 5)
+        tv = next(x for x in snap.tasks if x.id == child.id)
+        self.assertIn("work:parent-train", tv.artifacts_in)
+        self.assertIn("pool:b", tv.prefer)
+
+        exempt = self.submit("child-exempt", "#!/bin/bash\n# line=rl\n# after=parent-train\n# inherit_after_outputs=0\necho notify\n")
+        snap2 = self.hub.build_snapshot(self.now + 6)
+        tv2 = next(x for x in snap2.tasks if x.id == exempt.id)
+        self.assertNotIn("work:parent-train", tv2.artifacts_in)

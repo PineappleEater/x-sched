@@ -1,5 +1,4 @@
-#!/usr/bin/env python3
-"""Unit tests for x_sched.perf_kit.train_runner (CPU-only, stdlib unittest)."""
+"""perf_kit.train_runner: a training loop that keeps the GPU busy."""
 from __future__ import annotations
 
 import copy
@@ -11,16 +10,10 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-_THIS = Path(__file__).resolve()
-try:
-    from x_sched.perf_kit import train_runner as tr
-except ImportError:
-    if (_THIS.parents[1] / "x_sched").is_dir():
-        sys.path.insert(0, str(_THIS.parents[1]))
-        from x_sched.perf_kit import train_runner as tr
-    else:
-        sys.path.insert(0, str(_THIS.parents[2] / "perf_kit"))
-        import train_runner as tr  # type: ignore
+from support.home import new_folder
+
+from x_sched.gates import probe_receipt_gate
+from x_sched.perf_kit import train_runner
 
 
 def _make_fake_torch():
@@ -103,7 +96,7 @@ class TestPinBumpArena(unittest.TestCase):
         t_a = fake.make(bytes(range(128)) * 4, dtype=fake.float32, shape=(8, 16))
         t_b = fake.make(bytes(range(256)), dtype=fake.int64, shape=(32,))
         with mock.patch.dict(sys.modules, {"torch": fake}):
-            arena = tr.PinBumpArena(slots=2)
+            arena = train_runner.PinBumpArena(slots=2)
             out_a = arena.h2d(t_a, "cpu")
             out_b = arena.h2d(t_b, "cpu")
             self.assertEqual(bytes(out_a.buf), bytes(t_a.buf))
@@ -135,7 +128,7 @@ class TestPinBumpArena(unittest.TestCase):
         small = fake.make(b"\x01" * 64, dtype=fake.float32, shape=(16,))
         big = fake.make(b"\x02" * 16384, dtype=fake.float32, shape=(4096,))
         with mock.patch.dict(sys.modules, {"torch": fake}):
-            arena = tr.PinBumpArena(slots=2)
+            arena = train_runner.PinBumpArena(slots=2)
             arena.h2d(small, "cpu")
             arena.reset_step()
             arena.begin_profile()
@@ -150,7 +143,7 @@ class TestPinBumpArena(unittest.TestCase):
         fake = _make_fake_torch()
         orig = fake.Tensor.pin_memory
         with mock.patch.dict(sys.modules, {"torch": fake}):
-            with tr.count_pin_memory_calls() as stats:
+            with train_runner.count_pin_memory_calls() as stats:
                 t = fake.empty(8)
                 t.pin_memory()
                 t.pin_memory()
@@ -163,7 +156,7 @@ class TestPinBumpArena(unittest.TestCase):
         big = fake.make(b"\x02" * 4096, dtype=fake.float32, shape=(1024,))
         calls = {"n": 0}
         with mock.patch.dict(sys.modules, {"torch": fake}):
-            arena = tr.PinBumpArena(slots=2)
+            arena = train_runner.PinBumpArena(slots=2)
 
             def _step() -> None:
                 calls["n"] += 1
@@ -177,7 +170,7 @@ class TestPinBumpArena(unittest.TestCase):
             with tempfile.TemporaryDirectory() as td:
                 sp = Path(td) / "train.py"
                 sp.write_text("pass\n", encoding="utf-8")
-                rec = tr.run_perf_probe(_step, script_path=sp, target_slot_gib=80.0, warmup_steps=2, profile_steps=2, arena=arena, profiler_fn=_prof)
+                rec = train_runner.run_perf_probe(_step, script_path=sp, target_slot_gib=80.0, warmup_steps=2, profile_steps=2, arena=arena, profiler_fn=_prof)
                 self.assertEqual(rec["verdict"], "FAIL")
                 self.assertIn("DYNAMIC_PIN_ALLOC", {d["code"] for d in rec["diagnostics"]})
                 self.assertGreaterEqual(rec["h2d_pin_alloc_count"], 1)
@@ -186,7 +179,7 @@ class TestPinBumpArena(unittest.TestCase):
         fake = _make_fake_torch()
         t = fake.make(b"\x03" * 128, dtype=fake.float32, shape=(32,))
         with mock.patch.dict(sys.modules, {"torch": fake}):
-            arena = tr.PinBumpArena(slots=2)
+            arena = train_runner.PinBumpArena(slots=2)
             arena.h2d(t, "cpu")
             # Intentionally omit reset_step() after warmup.
             arena.begin_profile()
@@ -208,7 +201,7 @@ class TestPinBumpArena(unittest.TestCase):
         t = fake.make(b"\x04" * 512, dtype=fake.float32, shape=(128,))
         huge = fake.make(b"\x05" * 3072, dtype=fake.float32, shape=(768,))
         with mock.patch.dict(sys.modules, {"torch": fake}):
-            arena = tr.PinBumpArena(slots=2, initial_bytes=1024, max_bytes=2048)
+            arena = train_runner.PinBumpArena(slots=2, initial_bytes=1024, max_bytes=2048)
             arena.h2d(t, "cpu")
             arena.reset_step()
             arena.begin_profile()
@@ -232,7 +225,7 @@ class TestPinBumpArena(unittest.TestCase):
         cuda_on = {"v": False}
         fake.cuda = types.SimpleNamespace(is_available=lambda: cuda_on["v"])
         with mock.patch.dict(sys.modules, {"torch": fake}):
-            arena = tr.PinBumpArena(slots=2)
+            arena = train_runner.PinBumpArena(slots=2)
             arena.h2d(t, "cpu")
             self.assertFalse(arena._buffers[0].is_pinned())
             cuda_on["v"] = True
@@ -259,7 +252,7 @@ class TestPinBumpArena(unittest.TestCase):
         cpu_t = fake.make(b"\x05" * 64, dtype=fake.float32, shape=(16,), dev="cpu")
         gpu0_t = fake.make(b"\x06" * 64, dtype=fake.float32, shape=(16,), dev="cuda:0")
         with mock.patch.dict(sys.modules, {"torch": fake}):
-            arena = tr.PinBumpArena(slots=2)
+            arena = train_runner.PinBumpArena(slots=2)
             # Direct cross-GPU move must not allocate or touch CPU staging buffers.
             moved = arena.h2d(gpu0_t, "cuda:1")
             self.assertEqual(moved.device._s, "cuda:1")
@@ -289,7 +282,7 @@ class TestPinBumpArena(unittest.TestCase):
 
         fake.cuda = types.SimpleNamespace(is_available=lambda: True, Event=_FakeEvent)
         with mock.patch.dict(sys.modules, {"torch": fake}):
-            arena = tr.PinBumpArena(slots=2)
+            arena = train_runner.PinBumpArena(slots=2)
             arena.h2d(fake.make(b"\x01" * 64, dtype=fake.float32, shape=(16,)), "cuda:0")
             arena.begin_profile()
             for sz in (128, 512, 2048, 8192, 32768):
@@ -300,9 +293,9 @@ class TestPinBumpArena(unittest.TestCase):
 
 class TestZeroSyncGuard(unittest.TestCase):
     def test_cpu_or_disabled_noop(self):
-        with tr.ZeroSyncGuard(mode=0) as g0:
+        with train_runner.ZeroSyncGuard(mode=0) as g0:
             self.assertFalse(g0.active)
-        with tr.ZeroSyncGuard(mode=2):
+        with train_runner.ZeroSyncGuard(mode=2):
             pass
 
     def test_mock_cuda_restores_mode_on_exception(self):
@@ -314,7 +307,7 @@ class TestZeroSyncGuard(unittest.TestCase):
         )
         with mock.patch.dict(sys.modules, {"torch": types.SimpleNamespace(cuda=fake_cuda)}):
             with self.assertRaises(RuntimeError):
-                with tr.ZeroSyncGuard(mode=2) as g:
+                with train_runner.ZeroSyncGuard(mode=2) as g:
                     self.assertTrue(g.active)
                     self.assertEqual(state["mode"], 2)
                     raise RuntimeError("boom")
@@ -324,7 +317,7 @@ class TestZeroSyncGuard(unittest.TestCase):
 
 class TestVramConfigAndEvidence(unittest.TestCase):
     def test_saturate_single_when_batch_reaches_above_dead_zone(self):
-        plan = tr.choose_vram_config(80.0, 10.0, 12.0, max_batch=16, usable_frac=0.92)
+        plan = train_runner.choose_vram_config(80.0, 10.0, 12.0, max_batch=16, usable_frac=0.92)
         self.assertEqual(plan.strategy, "saturate_single")
         self.assertFalse(plan.in_dead_zone)
         self.assertEqual(plan.micro_batch, 5)
@@ -333,7 +326,7 @@ class TestVramConfigAndEvidence(unittest.TestCase):
         self.assertGreater(plan.utilization, 0.70)
 
     def test_colocate_two_slot_when_staying_below_dead_zone(self):
-        plan = tr.choose_vram_config(80.0, 12.0, 10.0, max_batch=2, usable_frac=0.92)
+        plan = train_runner.choose_vram_config(80.0, 12.0, 10.0, max_batch=2, usable_frac=0.92)
         self.assertEqual(plan.strategy, "colocate_two_slot")
         self.assertFalse(plan.in_dead_zone)
         self.assertEqual(plan.slots_per_gpu, 2)
@@ -342,13 +335,13 @@ class TestVramConfigAndEvidence(unittest.TestCase):
         self.assertLess(plan.utilization, 0.45)
 
     def test_forced_dead_zone_and_grad_ckpt_escape(self):
-        plan = tr.choose_vram_config(80.0, 20.0, 28.0, max_batch=16, usable_frac=0.92)
+        plan = train_runner.choose_vram_config(80.0, 20.0, 28.0, max_batch=16, usable_frac=0.92)
         self.assertEqual(plan.strategy, "dead_zone_needs_evidence")
         self.assertTrue(plan.in_dead_zone)
         self.assertEqual(plan.micro_batch, 1)
         self.assertTrue(plan.grad_ckpt)
 
-        escaped = tr.choose_vram_config(80.0, 20.0, 28.0, max_batch=16, usable_frac=0.92, gckpt_base_gib=18.0, gckpt_per_sample_gib=12.0)
+        escaped = train_runner.choose_vram_config(80.0, 20.0, 28.0, max_batch=16, usable_frac=0.92, gckpt_base_gib=18.0, gckpt_per_sample_gib=12.0)
         self.assertEqual(escaped.strategy, "saturate_single")
         self.assertFalse(escaped.in_dead_zone)
         self.assertTrue(escaped.grad_ckpt)
@@ -356,23 +349,23 @@ class TestVramConfigAndEvidence(unittest.TestCase):
 
     def test_oom_raises_when_mbs1_exceeds_usable(self):
         with self.assertRaises(ValueError):
-            tr.choose_vram_config(40.0, 30.0, 10.0, usable_frac=0.92)
+            train_runner.choose_vram_config(40.0, 30.0, 10.0, usable_frac=0.92)
 
     def test_build_two_slot_evidence(self):
-        oom = tr.build_two_slot_evidence("oom", note="slot 2 OOM at 74 GiB")
+        oom = train_runner.build_two_slot_evidence("oom", note="slot 2 OOM at 74 GiB")
         self.assertEqual(oom["outcome"], "oom")
         self.assertIsNone(oom["throughput_ratio"])
 
-        deg = tr.build_two_slot_evidence("throughput_degraded", single_step_ms=100.0, dual_step_ms=210.0, note="SM bound")
+        deg = train_runner.build_two_slot_evidence("throughput_degraded", single_step_ms=100.0, dual_step_ms=210.0, note="SM bound")
         self.assertEqual(deg["outcome"], "throughput_degraded")
         self.assertAlmostEqual(deg["throughput_ratio"], round(200.0 / 210.0, 4), places=4)
 
         with self.assertRaises(ValueError):
-            tr.build_two_slot_evidence("throughput_degraded", single_step_ms=100.0, dual_step_ms=170.0)
+            train_runner.build_two_slot_evidence("throughput_degraded", single_step_ms=100.0, dual_step_ms=170.0)
         with self.assertRaises(ValueError):
-            tr.build_two_slot_evidence("throughput_degraded", single_step_ms=100.0, dual_step_ms=0.0)
+            train_runner.build_two_slot_evidence("throughput_degraded", single_step_ms=100.0, dual_step_ms=0.0)
         with self.assertRaises(ValueError):
-            tr.build_two_slot_evidence("guess")
+            train_runner.build_two_slot_evidence("guess")
 
 
 class TestSigningAndProbe(unittest.TestCase):
@@ -382,71 +375,71 @@ class TestSigningAndProbe(unittest.TestCase):
         return p
 
     def test_sign_and_verify_tamper_detection(self):
-        with tempfile.TemporaryDirectory() as td:
-            sp = self._write_dummy_script(td)
-            base = {
-                "verdict": "PASS", "step_wall_ms": 100.0, "cuda_kernel_ms": 85.0, "cuda_over_wall": 0.85,
-                "cpu_dispatch_gap": 0.15, "vram_peak_gib": 60.0, "slot_usable_gib": 73.6,
-                "vram_frac": round(60.0 / 73.6, 4), "in_pack_dead_zone": False, "h2d_pin_alloc_count": 0,
-                "zero_sync_mode": 2, "diagnostics": [],
-            }
-            signed = tr.sign_probe_receipt(base, script_path=sp)
-            ok, errs = tr.verify_probe_receipt(signed, script_path=sp)
-            self.assertTrue(ok, errs)
-            self.assertEqual(len(signed["script_sha256"]), 64)
+        td = new_folder(self)
+        sp = self._write_dummy_script(td)
+        base = {
+            "verdict": "PASS", "step_wall_ms": 100.0, "cuda_kernel_ms": 85.0, "cuda_over_wall": 0.85,
+            "cpu_dispatch_gap": 0.15, "vram_peak_gib": 60.0, "slot_usable_gib": 73.6,
+            "vram_frac": round(60.0 / 73.6, 4), "in_pack_dead_zone": False, "h2d_pin_alloc_count": 0,
+            "zero_sync_mode": 2, "diagnostics": [],
+        }
+        signed = train_runner.sign_probe_receipt(base, script_path=sp)
+        ok, errs = train_runner.verify_probe_receipt(signed, script_path=sp)
+        self.assertTrue(ok, errs)
+        self.assertEqual(len(signed["script_sha256"]), 64)
 
-            tampered_metric = copy.deepcopy(signed)
-            tampered_metric["cuda_over_wall"] = 0.99
-            ok, errs = tr.verify_probe_receipt(tampered_metric, script_path=sp)
-            self.assertFalse(ok)
-            self.assertIn("receipt_sig mismatch", errs)
+        tampered_metric = copy.deepcopy(signed)
+        tampered_metric["cuda_over_wall"] = 0.99
+        ok, errs = train_runner.verify_probe_receipt(tampered_metric, script_path=sp)
+        self.assertFalse(ok)
+        self.assertIn("receipt_sig mismatch", errs)
 
-            tampered_sha = copy.deepcopy(signed)
-            tampered_sha["script_sha256"] = "0" * 64
-            tampered_sha = tr.sign_probe_receipt(tampered_sha)
-            ok, errs = tr.verify_probe_receipt(tampered_sha, script_path=sp)
-            self.assertFalse(ok)
-            self.assertIn("script_sha256 mismatch", errs)
+        tampered_sha = copy.deepcopy(signed)
+        tampered_sha["script_sha256"] = "0" * 64
+        tampered_sha = train_runner.sign_probe_receipt(tampered_sha)
+        ok, errs = train_runner.verify_probe_receipt(tampered_sha, script_path=sp)
+        self.assertFalse(ok)
+        self.assertIn("script_sha256 mismatch", errs)
 
-            missing_sig = dict(signed)
-            del missing_sig["receipt_sig"]
-            ok, errs = tr.verify_probe_receipt(missing_sig, script_path=sp)
-            self.assertFalse(ok)
-            self.assertTrue(any("receipt_sig" in e for e in errs))
+        missing_sig = dict(signed)
+        del missing_sig["receipt_sig"]
+        ok, errs = train_runner.verify_probe_receipt(missing_sig, script_path=sp)
+        self.assertFalse(ok)
+        self.assertTrue(any("receipt_sig" in e for e in errs))
 
     def test_run_perf_probe_pass_and_atomic_roundtrip(self):
-        with tempfile.TemporaryDirectory() as td:
-            sp = self._write_dummy_script(td)
-            out_path = Path(td) / "sub" / "receipt.json"
-            steps = {"n": 0}
+        td = new_folder(self)
+        sp = self._write_dummy_script(td)
+        out_path = Path(td) / "sub" / "receipt.json"
+        steps = {"n": 0}
 
-            def _prof(run_fn):
-                run_fn()
-                return {"step_wall_ms": 100.0, "cuda_kernel_ms": 84.0, "vram_peak_gib": 60.0, "top_cuda_ops": [{"op": "gemm", "ms": 70.0}], "top_cpu_ops": [{"op": "launch", "ms": 5.0}], "h2d_pin_alloc_count": 0}
+        def _prof(run_fn):
+            run_fn()
+            return {"step_wall_ms": 100.0, "cuda_kernel_ms": 84.0, "vram_peak_gib": 60.0, "top_cuda_ops": [{"op": "gemm", "ms": 70.0}], "top_cpu_ops": [{"op": "launch", "ms": 5.0}], "h2d_pin_alloc_count": 0}
 
-            rec = tr.run_perf_probe(lambda: steps.__setitem__("n", steps["n"] + 1), script_path=sp, target_slot_gib=80.0, out_path=out_path, warmup_steps=2, profile_steps=5, profiler_fn=_prof)
-            self.assertEqual(steps["n"], 7)
-            self.assertEqual(rec["verdict"], "PASS")
-            self.assertEqual(rec["diagnostics"], [])
-            self.assertEqual(rec["sync_guard"], "ZERO_SYNC_GUARD_OK")
-            self.assertGreater(rec["vram_frac"], 0.70)
-            self.assertNotIn("metrics", rec)
+        rec = train_runner.run_perf_probe(lambda: steps.__setitem__("n", steps["n"] + 1), script_path=sp, target_slot_gib=80.0, out_path=out_path, warmup_steps=2, profile_steps=5, profiler_fn=_prof)
+        self.assertEqual(steps["n"], 7)
+        self.assertEqual(rec["verdict"], "PASS")
+        self.assertEqual(rec["diagnostics"], [])
+        self.assertEqual(rec["sync_guard"], "ZERO_SYNC_GUARD_OK")
+        self.assertGreater(rec["vram_frac"], 0.70)
+        self.assertNotIn("metrics", rec)
 
-            ok, errs = tr.verify_probe_receipt(json.loads(out_path.read_text(encoding="utf-8")), script_path=sp)
-            self.assertTrue(ok, errs)
+        ok, errs = train_runner.verify_probe_receipt(json.loads(out_path.read_text(encoding="utf-8")), script_path=sp)
+        self.assertTrue(ok, errs)
 
     def test_run_perf_probe_fail_low_cuda_util_and_pin_alloc(self):
-        with tempfile.TemporaryDirectory() as td:
-            sp = self._write_dummy_script(td)
+        td = new_folder(self)
+        sp = self._write_dummy_script(td)
 
-            def _prof(run_fn):
-                run_fn()
-                return {"step_wall_ms": 100.0, "cuda_kernel_ms": 38.7, "vram_peak_gib": 62.0, "top_cuda_ops": [], "top_cpu_ops": [{"op": "pin_memory", "ms": 40.0}], "h2d_pin_alloc_count": 3}
+        def _prof(run_fn):
+            run_fn()
+            return {"step_wall_ms": 100.0, "cuda_kernel_ms": 38.7, "vram_peak_gib": 62.0, "top_cuda_ops": [], "top_cpu_ops": [{"op": "pin_memory", "ms": 40.0}], "h2d_pin_alloc_count": 3}
 
-            rec = tr.run_perf_probe(lambda: None, script_path=sp, target_slot_gib=80.0, profiler_fn=_prof)
-            self.assertEqual(rec["verdict"], "FAIL")
-            self.assertEqual({d["code"] for d in rec["diagnostics"]}, {"CUDA_UTIL_LOW", "CPU_DISPATCH_GAP", "DYNAMIC_PIN_ALLOC"})
-            self.assertAlmostEqual(rec["cuda_over_wall"], 0.387, places=3)
+        rec = train_runner.run_perf_probe(lambda: None, script_path=sp, target_slot_gib=80.0, profiler_fn=_prof)
+        self.assertEqual(rec["verdict"], "FAIL")
+        self.assertEqual({d["code"] for d in rec["diagnostics"]}, {"CUDA_UTIL_LOW", "CPU_DISPATCH_GAP", "DYNAMIC_PIN_ALLOC"})
+        self.assertAlmostEqual(rec["cuda_over_wall"], 0.387, places=3)
 
     def test_profile_with_torch_multistream_union_and_none_guard(self):
         class _Ev:
@@ -498,9 +491,10 @@ class TestSigningAndProbe(unittest.TestCase):
             cuda=fake_cuda,
             profiler=types.SimpleNamespace(ProfilerActivity=types.SimpleNamespace(CPU="CPU", CUDA="CUDA"), profile=_Prof),
         )
-        with tempfile.TemporaryDirectory() as td, mock.patch.dict(sys.modules, {"torch": fake_torch}):
+        td = new_folder(self)
+        with mock.patch.dict(sys.modules, {"torch": fake_torch}):
             sp = self._write_dummy_script(td)
-            rec = tr.run_perf_probe(lambda: None, script_path=sp, target_slot_gib=80.0, warmup_steps=1, profile_steps=2)
+            rec = train_runner.run_perf_probe(lambda: None, script_path=sp, target_slot_gib=80.0, warmup_steps=1, profile_steps=2)
             self.assertAlmostEqual(rec["step_wall_ms"], 100.0, places=3)
             self.assertAlmostEqual(rec["cuda_kernel_ms"], 50.0, places=3)
             self.assertAlmostEqual(rec["cuda_over_wall"], 0.50, places=3)
@@ -508,71 +502,63 @@ class TestSigningAndProbe(unittest.TestCase):
             self.assertIn("CUDA_UTIL_LOW", {d["code"] for d in rec["diagnostics"]})
 
     def test_end_to_end_run_perf_probe_to_probe_receipt_gate(self):
-        try:
-            from x_sched.gates import probe_receipt_gate as prg
-        except ImportError:
-            scripts_dir = _THIS.parents[2] / "scripts"
-            if str(scripts_dir) not in sys.path:
-                sys.path.insert(0, str(scripts_dir))
-            import probe_receipt_gate as prg  # type: ignore
+        td = new_folder(self)
+        sp = self._write_dummy_script(td)
 
-        with tempfile.TemporaryDirectory() as td:
-            sp = self._write_dummy_script(td)
+        def _mk(name, cow_ms, vram_gib, pin=0, ev=None):
+            out = Path(td) / f"{name}.json"
+            train_runner.run_perf_probe(
+                lambda: None, script_path=sp, target_slot_gib=80.0, out_path=out,
+                profiler_fn=lambda fn: (fn() or {"step_wall_ms": 100.0, "cuda_kernel_ms": cow_ms, "vram_peak_gib": vram_gib, "top_cuda_ops": [], "top_cpu_ops": [], "h2d_pin_alloc_count": pin}),
+                two_slot_evidence=ev,
+            )
+            return probe_receipt_gate.check_probe_receipt(str(out), script_path=str(sp), est_h=1.0, batch_count=4)
 
-            def _mk(name, cow_ms, vram_gib, pin=0, ev=None):
-                out = Path(td) / f"{name}.json"
-                tr.run_perf_probe(
-                    lambda: None, script_path=sp, target_slot_gib=80.0, out_path=out,
-                    profiler_fn=lambda fn: (fn() or {"step_wall_ms": 100.0, "cuda_kernel_ms": cow_ms, "vram_peak_gib": vram_gib, "top_cuda_ops": [], "top_cpu_ops": [], "h2d_pin_alloc_count": pin}),
-                    two_slot_evidence=ev,
-                )
-                return prg.check_probe_receipt(str(out), script_path=str(sp), est_h=1.0, batch_count=4)
+        ok_res = _mk("pass", 84.0, 60.0)
+        self.assertTrue(ok_res["ok"], ok_res)
+        self.assertEqual(ok_res["verdict"], "PASS")
 
-            ok_res = _mk("pass", 84.0, 60.0)
-            self.assertTrue(ok_res["ok"], ok_res)
-            self.assertEqual(ok_res["verdict"], "PASS")
+        low_res = _mk("low", 38.7, 60.0)
+        self.assertFalse(low_res["ok"])
+        self.assertIn("CUDA_UTIL_LOW", low_res["codes"])
 
-            low_res = _mk("low", 38.7, 60.0)
-            self.assertFalse(low_res["ok"])
-            self.assertIn("CUDA_UTIL_LOW", low_res["codes"])
+        pin_res = _mk("pin", 84.0, 60.0, pin=2)
+        self.assertFalse(pin_res["ok"])
+        self.assertIn("DYNAMIC_PIN_ALLOC", pin_res["codes"])
 
-            pin_res = _mk("pin", 84.0, 60.0, pin=2)
-            self.assertFalse(pin_res["ok"])
-            self.assertIn("DYNAMIC_PIN_ALLOC", pin_res["codes"])
+        dz_fail = _mk("dz_fail", 84.0, 42.0)
+        self.assertFalse(dz_fail["ok"])
+        self.assertIn("PACK_DEAD_ZONE_UNPROVEN", dz_fail["codes"])
 
-            dz_fail = _mk("dz_fail", 84.0, 42.0)
-            self.assertFalse(dz_fail["ok"])
-            self.assertIn("PACK_DEAD_ZONE_UNPROVEN", dz_fail["codes"])
+        dz_oom = _mk("dz_oom", 84.0, 42.0, ev=train_runner.build_two_slot_evidence("oom", oom_gib=22.4))
+        self.assertTrue(dz_oom["ok"], dz_oom)
 
-            dz_oom = _mk("dz_oom", 84.0, 42.0, ev=tr.build_two_slot_evidence("oom", oom_gib=22.4))
-            self.assertTrue(dz_oom["ok"], dz_oom)
-
-            dz_deg = _mk("dz_deg", 84.0, 42.0, ev=tr.build_two_slot_evidence("throughput_degraded", single_step_ms=100.0, dual_step_ms=190.0))
-            self.assertTrue(dz_deg["ok"], dz_deg)
+        dz_deg = _mk("dz_deg", 84.0, 42.0, ev=train_runner.build_two_slot_evidence("throughput_degraded", single_step_ms=100.0, dual_step_ms=190.0))
+        self.assertTrue(dz_deg["ok"], dz_deg)
 
     def test_run_perf_probe_dead_zone_requires_valid_evidence(self):
-        with tempfile.TemporaryDirectory() as td:
-            sp = self._write_dummy_script(td)
+        td = new_folder(self)
+        sp = self._write_dummy_script(td)
 
-            def _prof(run_fn):
-                run_fn()
-                return {"step_wall_ms": 100.0, "cuda_kernel_ms": 82.0, "vram_peak_gib": 42.0, "top_cuda_ops": [], "top_cpu_ops": [], "h2d_pin_alloc_count": 0}
+        def _prof(run_fn):
+            run_fn()
+            return {"step_wall_ms": 100.0, "cuda_kernel_ms": 82.0, "vram_peak_gib": 42.0, "top_cuda_ops": [], "top_cpu_ops": [], "h2d_pin_alloc_count": 0}
 
-            fail_rec = tr.run_perf_probe(lambda: None, script_path=sp, target_slot_gib=80.0, profiler_fn=_prof)
-            self.assertEqual(fail_rec["verdict"], "FAIL")
-            self.assertEqual([d["code"] for d in fail_rec["diagnostics"]], ["PACK_DEAD_ZONE_UNPROVEN"])
+        fail_rec = train_runner.run_perf_probe(lambda: None, script_path=sp, target_slot_gib=80.0, profiler_fn=_prof)
+        self.assertEqual(fail_rec["verdict"], "FAIL")
+        self.assertEqual([d["code"] for d in fail_rec["diagnostics"]], ["PACK_DEAD_ZONE_UNPROVEN"])
 
-            pass_oom = tr.run_perf_probe(lambda: None, script_path=sp, target_slot_gib=80.0, profiler_fn=_prof, two_slot_evidence=tr.build_two_slot_evidence("oom", note="OOM on 2-slot"))
-            self.assertEqual(pass_oom["verdict"], "PASS")
+        pass_oom = train_runner.run_perf_probe(lambda: None, script_path=sp, target_slot_gib=80.0, profiler_fn=_prof, two_slot_evidence=train_runner.build_two_slot_evidence("oom", note="OOM on 2-slot"))
+        self.assertEqual(pass_oom["verdict"], "PASS")
 
-            pass_deg = tr.run_perf_probe(lambda: None, script_path=sp, target_slot_gib=80.0, profiler_fn=_prof, two_slot_evidence=tr.build_two_slot_evidence("throughput_degraded", single_step_ms=50.0, dual_step_ms=98.0))
-            self.assertEqual(pass_deg["verdict"], "PASS")
-            self.assertAlmostEqual(pass_deg["two_slot_evidence"]["throughput_ratio"], round(100.0 / 98.0, 4), places=4)
+        pass_deg = train_runner.run_perf_probe(lambda: None, script_path=sp, target_slot_gib=80.0, profiler_fn=_prof, two_slot_evidence=train_runner.build_two_slot_evidence("throughput_degraded", single_step_ms=50.0, dual_step_ms=98.0))
+        self.assertEqual(pass_deg["verdict"], "PASS")
+        self.assertAlmostEqual(pass_deg["two_slot_evidence"]["throughput_ratio"], round(100.0 / 98.0, 4), places=4)
 
     def test_alloc_cpu_zero_copy_and_record_event(self):
         fake = _make_fake_torch()
         with mock.patch.dict(sys.modules, {"torch": fake}):
-            arena = tr.PinBumpArena(slots=2, initial_bytes=256)
+            arena = train_runner.PinBumpArena(slots=2, initial_bytes=256)
             v1 = arena.alloc_cpu((2, 4), fake.float32, use_pin=True)
             self.assertEqual(v1.shape, (2, 4))
             arena.record_slot_event()
@@ -584,7 +570,3 @@ class TestSigningAndProbe(unittest.TestCase):
             self.assertGreaterEqual(arena.stats()["reuses"], 1)
             self.assertEqual(arena.stats()["total_bytes"], 64)
             arena.reset_step()
-
-
-if __name__ == "__main__":
-    unittest.main()

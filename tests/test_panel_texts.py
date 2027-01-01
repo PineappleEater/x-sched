@@ -44,7 +44,3 @@ class TextTests(unittest.TestCase):
             self.assertEqual(sorted(texts.keys() - wanted), [], f"{file.name} has these, which the page does not show")
             for english, other in texts.items():
                 self.assertEqual(set(re.findall(r"\{\d\}", other)) - set(re.findall(r"\{\d\}", english)), set(), english)
-
-
-if __name__ == "__main__":
-    unittest.main()

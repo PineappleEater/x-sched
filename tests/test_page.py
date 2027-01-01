@@ -475,7 +475,3 @@ class HostilePageTests(PageCase):
         self.page.write('[data-path*="lines"]', "2")
         self.look("the edits")
         self.assertIn(BAD, self.text("#edits"))
-
-
-if __name__ == "__main__":
-    unittest.main()

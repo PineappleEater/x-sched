@@ -55,13 +55,6 @@ from .solver_plugins import task_kind
 QUOTA_COOLDOWN_S = 180.0  # Group-wide cooldown when an acquirable quota_group hits its account cap (rc=2)
 
 
-def _effective_push_vram(declared_vram, calib_vram, slot_headroom_gib, safety_margin_gib=1.0):
-    """Compute agent dispatch gpu_gib without exceeding the target slot's schedulable headroom."""
-    return vram_truth.effective_vram_gib(
-        declared_vram, calib_vram, slot_headroom_gib, safety_margin_gib=safety_margin_gib,
-    )
-
-
 class Hub(HubUplinkMixin, HubSubmitMixin, HubOpsMixin, HubAttemptsMixin, HubArrayMixin,
           HubCodeMixin, HubInputsMixin, HubOutputsMixin, HubRelayMixin, HubPortableMixin,
           HubPrivacyMixin, HubPolicyMixin, HubSnapshotMixin, HubCalibrationMixin, HubMetricsMixin):
@@ -531,7 +524,7 @@ class Hub(HubUplinkMixin, HubSubmitMixin, HubOpsMixin, HubAttemptsMixin, HubArra
             )
         else:
             slot_headroom = None
-        push_vram = _effective_push_vram(t.req.vram, rq.vram, slot_headroom)
+        push_vram = vram_truth.effective_vram_gib(t.req.vram, rq.vram, slot_headroom)
         a = Attempt(f'{t.id}~{n}', t.id, s.host, sids[0], s.index, rq, 'starting', now, array=bool(t.items), slots=sids)
         while a.id in self.attempts:
             n += 1

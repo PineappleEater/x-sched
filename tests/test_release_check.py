@@ -2,10 +2,11 @@
 import importlib.util
 import io
 import tarfile
-import tempfile
 import unittest
 import zipfile
 from pathlib import Path
+
+from support.home import new_folder
 
 spec = importlib.util.spec_from_file_location("check_release", Path(__file__).resolve().parents[1] / "scripts" / "release" / "check_release.py")
 check_release = importlib.util.module_from_spec(spec)
@@ -14,10 +15,9 @@ spec.loader.exec_module(check_release)
 
 class ReleaseCheckTests(unittest.TestCase):
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        self.root = Path(tmp.name) / "repo"
-        self.dist = Path(tmp.name) / "dist"
+        tmp = new_folder(self)
+        self.root = Path(tmp) / "repo"
+        self.dist = Path(tmp) / "dist"
         self.dist.mkdir()
         for name, text in {"x_sched/__init__.py": '__version__ = "3.5.0"\n', "x_sched/panel/static/page.js": "1;\n", "CHANGELOG.md": "# Changelog\n\n## [3.5.0] - 2027-01-02\n"}.items():
             (self.root / name).parent.mkdir(parents=True, exist_ok=True)
@@ -67,7 +67,3 @@ class ReleaseCheckTests(unittest.TestCase):
             (self.root / name).write_text("a = 1\n# \u4e2d\u6587\n", encoding="utf-8")
         found = check_release.check_cjk(self.root)
         self.assertEqual([(v["file"], v["sample_lines"]) for v in found["violations"]], [("x_sched/core.py", [2])])
-
-
-if __name__ == "__main__":
-    unittest.main()

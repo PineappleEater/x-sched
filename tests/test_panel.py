@@ -215,7 +215,3 @@ class SceneTests(unittest.TestCase):
         self.assertGreater(later["prog"]["pct"], first["prog"]["pct"] + 30)
         self.play("fast")
         self.assertGreater(progress()["t0"], later["t0"])
-
-
-if __name__ == "__main__":
-    unittest.main()
