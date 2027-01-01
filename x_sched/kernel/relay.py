@@ -22,7 +22,7 @@ This module does not mutate hub state directly: `Relay.submit(job)` enqueues wor
 to `deliver(job)`. Pure stdlib; `runner` is injectable for tests.
 """
 from __future__ import annotations
-import glob, hashlib, json, math, os, re, shlex, signal, socket, subprocess, threading, time, unicodedata
+import hashlib, json, math, os, re, shlex, signal, socket, subprocess, threading, time, unicodedata
 
 from . import resumable_transfer as _transfer
 from .cluster import _DENIED, _OWN, _shared
@@ -1481,19 +1481,6 @@ class Relay:
         return rc, n, time.monotonic() - start, err
 
     # -------------------------------------------------------------- Drive relay helpers
-    @staticmethod
-    def _proxy_alive(url):
-        if not url:
-            return False
-        m = re.match(r'^https?://([^:/]+):(\d+)', str(url))
-        if not m:
-            return True
-        try:
-            with socket.create_connection((m.group(1), int(m.group(2))), timeout=1.0):
-                return True
-        except OSError:
-            return False
-
     @staticmethod
     def _proxy_can_connect(proxy_url, host='www.googleapis.com', port=443, timeout=3.0):
         from urllib.parse import urlparse

@@ -22,6 +22,7 @@ from unittest import mock
 from x_sched import cli as xcli
 from x_sched.kernel import cluster as cluster_mod
 from x_sched.kernel import hub as hub_mod
+from x_sched.kernel import hub_http
 from x_sched.kernel import xctl
 
 
@@ -89,7 +90,7 @@ class CliUxTests(unittest.TestCase):
             h = hub_mod.Hub(json.loads((sdir / "hub.json").read_text(encoding="utf-8")))
             loop_th = threading.Thread(target=h.loop, daemon=True)
             loop_th.start()
-            srv = ThreadingHTTPServer(("127.0.0.1", port), hub_mod.make_handler(h))
+            srv = ThreadingHTTPServer(("127.0.0.1", port), hub_http.make_handler(h))
             th = threading.Thread(target=srv.serve_forever, daemon=True)
             th.start()
             try:

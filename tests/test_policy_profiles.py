@@ -93,7 +93,7 @@ class PolicyProfileResolutionTests(unittest.TestCase):
         self.assertFalse(rendered({"policy_profile": "strict-lab"}, **{key: False}))
 
     def test_bare_cluster_defaults_are_permissive_and_consistent(self):
-        self.assertEqual(cluster.policy_profile_name(), "default")
+        self.assertEqual(cluster.policy_settings()["policy_profile"], "default")
         self.assertEqual(cluster.perf_gate_mode(), "off")
         self.assertEqual(cluster.pin_gate_mode(), "off")
 
@@ -125,16 +125,12 @@ class PolicyProfileResolutionTests(unittest.TestCase):
             {"policy_profile": "strict-lab", "perf_gate_mode": "warn", "pin_gate_mode": "enforce"},
         )
 
-    def test_examples_show_default_profile_with_strict_lab_note(self):
+    def test_the_example_shows_the_default_profile_and_mentions_strict_lab(self):
         cex = json.loads((ROOT / "examples" / "cluster.example.json").read_text(encoding="utf-8"))
         self.assertEqual(cex["defaults"]["policy_profile"], "default")
         self.assertIn("strict-lab", cex["defaults"].get("_policy_profile_note", ""))
         self.assertEqual(cluster.perf_gate_mode(profile=cex), "off")
         self.assertEqual(cluster.pin_gate_mode(profile=cex), "off")
-
-        hex_cfg = json.loads((ROOT / "examples" / "single-machine" / "hub.json").read_text(encoding="utf-8"))
-        self.assertEqual(hex_cfg["policy_profile"], "default")
-        self.assertIn("strict-lab", hex_cfg.get("_policy_profile_note", ""))
 
 
 class OutOfBoxAndProfileSwitchTests(unittest.TestCase):

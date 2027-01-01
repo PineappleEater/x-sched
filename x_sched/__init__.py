@@ -1,4 +1,4 @@
-"""x-sched — Microkernel GPU/CPU scheduler (x-kernel), performance kit, and bilingual live dashboard."""
+"""x-sched: one queue for every GPU your lab can reach. docs/architecture.md says what each module is for."""
 
 __version__ = "3.5.0.dev0"
 __all__ = ["__version__"]

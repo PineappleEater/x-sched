@@ -1021,11 +1021,6 @@ def dir_files(script, root, limit=64):
     return dict(dir_files=out, dir_needs=needs) if out else {}
 
 
-def auto_code(script, root):
-    """Infer code paths via recursive AST analysis when neither # code= nor # needs_files= is declared."""
-    return analyze_code_imports(script, root)['paths']
-
-
 def check_code_imports(specs, root=None):
     """Check job specs for local imports that cannot be found; return structured warnings."""
     from .schema import header
@@ -1380,10 +1375,6 @@ def perf_check(specs, extra=None, dry=False):
     for w in res.warnings:
         print('Warning: ' + w, file=sys.stderr)
     return res.verdict or 'ok'
-
-
-def pin_policy():
-    return _gate_mod('pin_policy')
 
 
 def pin_check(specs):

@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from typing import Callable, Sequence
 
 from ..kernel import solver
-from ..kernel.schema import HostV, Req, RunV, SlotV, Snapshot, TaskV
+from ..kernel.schema import Req, RunV, SlotV, Snapshot, TaskV
 from .metrics import SimMetrics, TaskRecord, compute_metrics
 from .trace import Trace, TraceTask
 

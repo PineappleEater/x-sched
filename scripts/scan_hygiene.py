@@ -41,7 +41,7 @@ def scan(root: Path, denylist: Path | None = None):
             continue
         if not path.is_file() or path.suffix.lower() in SKIP_EXTS:
             continue
-        if path.name == "scan_hygiene.py" or path.name == "scan_release.py":
+        if path.name == "scan_hygiene.py":
             continue
         files += 1
         data = path.read_text(encoding="utf-8", errors="replace")

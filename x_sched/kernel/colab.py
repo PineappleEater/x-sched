@@ -193,12 +193,6 @@ class Backend:
     def execute(self, name, path, timeout=90):
         self.b.execute(name, path, timeout)
 
-    def exec_detached(self, name, path, timeout):
-        env = dict(os.environ, COLAB_CLI_ASSIGN_RETRIES='0', COLAB_CLI_REQUEST_TIMEOUT='90')
-        return subprocess.Popen(self.b.cli_command(['exec', '-s', name, '-f', str(path), '--timeout', str(int(timeout))]),
-                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, env=env)
-
-
 # ------------------------------------------------------------------ CU floor & concurrency gate
 def _download_optional(be, name, remote_path, local_path, *, timeout=None, retries=None, label=''):
     """Best-effort optional download that never aborts a running Colab job on transient timeout."""
@@ -906,18 +900,6 @@ def xk_env_upload(ev,tok,d):
  except Exception as e:
   (d/'env_upload.json').write_text(json.dumps(dict(ok=False,error=type(e).__name__+': '+str(e)[:200],seconds=round(time.time()-t1,1))))
 """
-KEEP = r'''
-import time
-from pathlib import Path
-d=Path(__D__);t0=time.time()
-while time.time()-t0<__T__:
- s=d/'status.json'
- try:
-  import json
-  if json.loads(s.read_text()).get('state')=='done':break
- except Exception:pass
- time.sleep(15)
-'''
 KILL = r'''
 import os,signal
 from pathlib import Path

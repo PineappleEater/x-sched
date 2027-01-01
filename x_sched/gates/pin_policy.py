@@ -36,7 +36,6 @@ EXCLUSIVE_REASONS = frozenset(('vllm_whole_card', 'hw_timing_fairness', 'vram_ph
 MACHINE_REASONS = frozenset(PIN_REASONS)
 CLASS_REASONS = frozenset(('hw_timing_fairness', 'vram_physical_min', 'vllm_whole_card',
                            'debug_single_host'))
-CHECKPOINT_FIELDS = ('resume_from', 'checkpoint_path', 'checkpoint_dir', 'resume_machine')
 _HEAD = re.compile(r'^\s*([a-z_]+(?:\s*[,+]\s*[a-z_]+)*)\s*(?::|$|\s)')
 
 

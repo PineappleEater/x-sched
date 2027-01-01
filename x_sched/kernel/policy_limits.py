@@ -169,10 +169,3 @@ def line_blocks(row, host, aliases=None):
         yield 'exclude_hosts'
     if row.get('freeze'):
         yield 'freeze'
-
-
-def allows_drain(meta, started, *, fallback=None, grace=0):
-    since = timestamp(meta.get('since')) or timestamp(fallback)
-    started = timestamp(started)
-    return bool(meta.get('drain', True) and since is not None and
-                started is not None and started <= since + grace)

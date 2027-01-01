@@ -111,6 +111,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `x-sched up`, `down` and `node rm` recognize their processes by command line. After a reboot they could take another process with the same PID for an agent, or stop it.
 - The dashboard counted nodes without a GPU as offline.
 
+### Removed
+
+- `scripts/deploy_prod.sh`. It started the Hub in a way that `x-sched up` and `down` did not recognize. [Updating x-sched](docs/operations.md#updating-x-sched) says how to do it.
+- `examples/single-machine` and `examples/multi-node-lab`. `x-sched init` writes these files.
+- The sections `ui`, `line_rules` and `line_exact` of `cluster.json` are no longer documented, because they had no effect. `line_prefixes` tells the dashboard under which line it shows a job.
+- Code that nothing used: among others `x_sched.kernel.view`, and functions in `resumable_transfer` and `cluster`.
+
 ## [3.4.1] - 2026-12-26
 
 - Wait for a committed policy revision before reloading the browser in release verification. A preview alone cannot satisfy the check.

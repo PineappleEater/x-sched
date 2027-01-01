@@ -18,7 +18,7 @@ from x_sched.kernel import agent as A
 from x_sched.kernel import colab
 from x_sched.kernel import hub as H
 from x_sched.kernel import schema as S
-from x_sched.providers.colab import colab_static_block
+from x_sched.providers.colab import colab_denied, colab_static_block
 
 
 def _make_hub(td, extra_cfg=None):
@@ -174,8 +174,8 @@ class HubPrivacyConfigTests(unittest.TestCase):
                            req=S.Req(8, 0, 2, 0), hdr={'code_sha': 'abc123def456', 'code': ['src']})
             why = hub.colab_auto_check(t_hit, None, t_hit.req, {}, 40.0, now=self.now)
             self.assertIn('red_patterns', why)
-            self.assertTrue(H.colab_denied('data/secret-cohort/train.csv', red_patterns=hub.colab_red_patterns()))
-            self.assertFalse(H.colab_denied('data/public/train.csv', red_patterns=hub.colab_red_patterns()))
+            self.assertTrue(colab_denied('data/secret-cohort/train.csv', red_patterns=hub.colab_red_patterns()))
+            self.assertFalse(colab_denied('data/public/train.csv', red_patterns=hub.colab_red_patterns()))
 
             # Under no_privacy_rules, soft red_patterns are bypassed (unlike privacy_hard_exclude).
             hub.cfg['no_privacy_rules'] = True

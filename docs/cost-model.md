@@ -62,16 +62,7 @@ total_s = finish_time_s + opportunity_cost_s + policy_cost_s
 
 ## 3. Safe Rollout via Hub Shadow Mode
 
-Before switching live clusters from `'legacy'` to `'cost'`, enable shadow mode in `hub.json`:
-
-```json
-{
-  "solver": { "scoring": "legacy" },
-  "solver_shadow": "cost"
-}
-```
-
-On every `Hub.round(now)`:
+Before you switch a live cluster from `'legacy'` to `'cost'`, let the Hub compare both for a while ([step by step](operations.md#shadow-mode-rollout-guide-switching-legacy---cost)). With `"solver_shadow": "cost"`, on every `Hub.round(now)`:
 - The active scorer produces live decisions as usual.
 - When `solver_shadow` is non-empty and differs from the active `scoring` mode, the Hub evaluates `solver.solve(shadow_snap, now)` inside an isolated `try/except` block (saving and restoring `solver.LAST_STARVE` so zero live state is mutated).
 - Dispatched `(task, slot, slots)` sets are compared; any difference emits a `SOLVER_SHADOW_DIFF` event and records a compact diff entry (capped at the 50 most recent diffs).

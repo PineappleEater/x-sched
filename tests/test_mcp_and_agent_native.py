@@ -23,6 +23,7 @@ from x_sched import cli as xcli
 from x_sched import mcp_server as mcp
 from x_sched.kernel import cluster as cluster_mod
 from x_sched.kernel import hub as hub_mod
+from x_sched.kernel import hub_http
 from x_sched.kernel import schema as schema_mod
 
 
@@ -78,7 +79,7 @@ class McpAndAgentNativeTests(unittest.TestCase):
             h = hub_mod.Hub(hcfg)
             loop_th = threading.Thread(target=h.loop, daemon=True)
             loop_th.start()
-            srv = ThreadingHTTPServer(("127.0.0.1", port), hub_mod.make_handler(h))
+            srv = ThreadingHTTPServer(("127.0.0.1", port), hub_http.make_handler(h))
             threading.Thread(target=srv.serve_forever, daemon=True).start()
             try:
                 clean_env = {k: v for k, v in os.environ.items() if k not in ("XK_HUB", "XK_KEY_FILE", "XK_ID", "XK_CLUSTER_CONFIG")}

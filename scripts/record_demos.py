@@ -644,9 +644,6 @@ def record_agent(cdp: CDP, L: Lab):
     save_gif(scr.frames, DEMOS_DIR / "agent.gif")
 
 
-# ---------------------------------------------------------------- panel recordings (real web dashboard)
-TL_3H_JS = "[...document.querySelectorAll('button')].find(b => b.textContent.trim() === '3 h' && b.offsetParent)"
-
 CURSOR_JS = r"""
 (() => {
   if (window.__cur) return;

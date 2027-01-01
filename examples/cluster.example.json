@@ -59,9 +59,5 @@
   "line_home": {
     "vision": "pool:a800",
     "llm": "pool:h200"
-  },
-  "ui": {
-    "panel_to_xk": {},
-    "skip_hosts": ["colab"]
   }
 }

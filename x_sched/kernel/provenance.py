@@ -13,14 +13,11 @@ Provenance fields:
 """
 from __future__ import annotations
 
-import argparse
-import datetime as dt
 import getpass
 import json
 import os
 import re
 import socket
-import sys
 
 SESSION_KEY_RE = re.compile(
     r'\b((?:claude(?:-?code)?|antigravity|agy|codex|opencode|open-code|cursor|gemini(?:-?cli)?|windsurf|kimi|aider|cline|agent):[0-9a-zA-Z_][0-9a-zA-Z_.-]{5,})\b',
@@ -256,75 +253,6 @@ def parse_card_issuer_file(card_path: str, ws: str | None = None) -> dict[str, s
     return parse_card_issuer(head, ws=ws)
 
 
-def validate_card_issuer(lines) -> str | None:
-    """Validate the '- issuer:' header line; return None if valid, else an error message."""
-    info = parse_card_issuer(lines)
-    if not info['raw']:
-        return ("missing header line '- issuer:' (specify issuer and session key, e.g. "
-                "'- issuer: line-a·exec-Claude (claude:<uuid>), YYYY-MM-DD HH:MM UTC'; "
-                "remote dispatch auto-fills this from MIRASIM_SESSION_KEY)")
-    if PLACEHOLDER_RE.search(info['raw']):
-        return "'- issuer:' still contains a <session> placeholder; fill in a real session key"
-    if not info['issuer_session'] and not MANUAL_MARKER_RE.search(info['raw']):
-        return ("'- issuer:' is missing a valid session key (expected claude:<uuid> / antigravity:<uuid> / "
-                "codex:<uuid> / kimi:<uuid>, or explicit manual / user@<host>)")
-    return None
-
-
-def _now_hkt_str() -> str:
-    try:
-        from zoneinfo import ZoneInfo
-        now = dt.datetime.now(ZoneInfo(os.environ.get('CARD_TZ', 'UTC')))
-    except Exception:
-        now = dt.datetime.now()
-    return now.strftime('%Y-%m-%d %H:%M %Z').strip()
-
-
-def stamp_card_file(card_path: str, env: dict[str, str] | None = None, ws: str | None = None) -> dict[str, str]:
-    """Backfill or replace a placeholder '- issuer:' header line from MIRASIM_SESSION_KEY before dispatch.
-    Never silently overwrites a different existing session key; returns status='mismatch' instead."""
-    e = os.environ if env is None else env
-    sk = str(e.get('MIRASIM_SESSION_KEY') or '').strip()
-    if not sk:
-        return dict(status='no_env', session='', label='')
-    root = ws or find_workspace(os.path.dirname(os.path.abspath(card_path)))
-    label = resolve_roster_label(sk, ws=root)
-    with open(card_path, encoding='utf-8') as fh:
-        lines = fh.read().splitlines()
-    info = parse_card_issuer(lines, ws=root)
-    stamp = f'{label} ({sk})'
-    if info['issuer_session'] and not PLACEHOLDER_RE.search(info['raw']):
-        if info['issuer_session'] == sk or sk.startswith(info['issuer_session']) or info['issuer_session'].startswith(sk):
-            return dict(status='ok', session=sk, label=label)
-        return dict(status='mismatch', session=sk, card_session=info['issuer_session'], label=label)
-
-    updated = False
-    new_lines = list(lines)
-    for i, ln in enumerate(new_lines[:35]):
-        m = CARD_ISSUER_LINE_RE.match(ln.strip())
-        if m:
-            body = m.group(1)
-            if PLACEHOLDER_RE.search(body):
-                new_lines[i] = f'- issuer: {PLACEHOLDER_RE.sub(stamp, body, count=1)}'
-            elif not SESSION_KEY_RE.search(body):
-                new_lines[i] = f'- issuer: {stamp}, {body}'
-            updated = True
-            break
-    if not updated:
-        insert_at = 1
-        for i, ln in enumerate(new_lines[:12]):
-            if ln.startswith('- '):
-                insert_at = i + 1
-            elif i > 0 and ln.strip() == '' and insert_at > 1:
-                break
-        new_lines.insert(insert_at, f'- issuer: {stamp}, {_now_hkt_str()}')
-    tmp = card_path + '.stamp.tmp'
-    with open(tmp, 'w', encoding='utf-8') as fh:
-        fh.write('\n'.join(new_lines) + '\n')
-    os.replace(tmp, card_path)
-    return dict(status='stamped', session=sk, label=label)
-
-
 def _manual_label(env=None) -> str:
     e = os.environ if env is None else env
     try:
@@ -431,28 +359,3 @@ def detect_provenance(
                 )
 
     return dict(issuer_session='', issuer_label=_manual_label(e), submitted_via='manual')
-
-
-def main(argv=None):
-    ap = argparse.ArgumentParser(description='x-sched task/card provenance helper')
-    sub = ap.add_subparsers(dest='cmd', required=True)
-    p1 = sub.add_parser('stamp-card')
-    p1.add_argument('card_path')
-    p2 = sub.add_parser('card-env')
-    p2.add_argument('card_path')
-    p3 = sub.add_parser('detect')
-    p3.add_argument('--issuer', default='')
-    p3.add_argument('--card', default='')
-    p3.add_argument('--line', default='')
-    a = ap.parse_args(argv)
-    if a.cmd == 'stamp-card':
-        print(json.dumps(stamp_card_file(a.card_path), ensure_ascii=False))
-    elif a.cmd == 'card-env':
-        ci = parse_card_issuer_file(a.card_path)
-        print(json.dumps(ci, ensure_ascii=False))
-    elif a.cmd == 'detect':
-        print(json.dumps(detect_provenance(explicit_issuer=a.issuer or None, card=a.card or None, line=a.line or None), ensure_ascii=False))
-
-
-if __name__ == '__main__':
-    main()

@@ -209,32 +209,6 @@ def task_reason(t):
     return ('halving ' + str(el.get('reason', '') if isinstance(el, dict) else el)) if el else h.get('cancel_reason', '')
 
 
-def annotate(view, attempts, tasks, now, st):
-    """Attach attempts[*].goodput, view['waste'], and view['n1_ref'] in-place (recomputed every 60s via `st` cache)."""
-    try:
-        slots = view.get('slots') or {}
-        if now - st.get('ts', 0) > 60:
-            rows = []
-            for a in attempts:
-                sl, t = slots.get(a.slot) or {}, tasks.get(a.task)
-                if sl.get('index') is None or not a.started_ts:
-                    continue
-                rows.append(dict(id=a.id, slot=a.slot, start=a.started_ts, end=None if a.state in ('starting', 'running') else a.finished_ts,
-                                 state=a.state, reason=a.reason, task_reason=task_reason(t),
-                                 family=getattr(t, 'family', '') or a.task, line=getattr(t, 'line', ''), tier=sl.get('tier'),
-                                 rate=(a.receipt or {}).get('rate_per_s'), gpu_name=sl.get('name'), total_gib=sl.get('vram'),
-                                 flops=flops_per_step(getattr(t, 'script', ''), a.receipt)))
-            share(rows, midnight(now), now)
-            ref = refs(rows, st.get('extra'))
-            st.update(ts=now, ref=ref, best=best(ref), rows={r['id']: r for r in rows}, waste=waste(rows, ref, midnight(now), now))
-        live_metrics(view.get('attempts') or {}, st['rows'], st['ref'], st['best'])
-        view['waste'] = st['waste']
-        view['n1_ref'] = [dict(family=f, tier=tr, rate=round(r, 6)) for (f, tr), r in sorted(st['ref'].items())]
-    except Exception:  # noqa: BLE001
-        pass
-    return view
-
-
 def live_metrics(atts, rows, ref, bst):
     """Attach live goodput dict (eff, ref, ref_tier, stack_eff, mfu, n, card_eff) to active attempts."""
     live, card, cnt = {}, {}, {}

@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "x-sched"
 dynamic = ["version"]
-description = "Microkernel GPU/CPU compute scheduler (x-kernel), performance kit, and bilingual real-time dashboard for research labs"
+description = "One queue for every GPU your lab can reach, over SSH and without root: scheduler, dashboard and tools for coding agents"
 readme = "README.md"
 requires-python = ">=3.10"
 license = {text = "MIT"}

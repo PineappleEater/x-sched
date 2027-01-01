@@ -67,7 +67,7 @@ class _Cluster(unittest.TestCase):
         hub = hub_mod.Hub(json.loads((self.state / "hub.json").read_text(encoding="utf-8")))
         loop = threading.Thread(target=hub.loop, daemon=True)
         loop.start()
-        srv = ThreadingHTTPServer(("127.0.0.1", self.port), hub_mod.make_handler(hub))
+        srv = ThreadingHTTPServer(("127.0.0.1", self.port), hub_http.make_handler(hub))
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         self.addCleanup(loop.join, 2.0)
         self.addCleanup(hub.stop)

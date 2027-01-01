@@ -14,7 +14,7 @@ import time
 import threading
 
 from x_sched.kernel import machine_policy, solver
-from x_sched.kernel.schema import HostV, Req, RunV, SlotV, Snapshot, TaskV
+from x_sched.kernel.schema import HostV, Req, SlotV, Snapshot, TaskV
 
 
 def demo_dash_config(i18n):
