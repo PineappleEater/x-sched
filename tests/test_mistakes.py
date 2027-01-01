@@ -14,7 +14,7 @@ from support.hubs import HubCase, round_
 from x_sched import cli, mcp_server
 from x_sched.client import hub_api, job_command, job_report, job_spec
 from x_sched.cluster import cluster_json, deploy
-from x_sched.gates import audit, perf_gate
+from x_sched.gates import audit
 from x_sched.kernel import agent as A, hub_http, schema, xctl
 
 
@@ -252,10 +252,6 @@ class FilesOfTheUserTests(unittest.TestCase):
                 os.environ.pop("XK_STATE_DIR", None) if not env else None
                 self.assertEqual(audit.main([]), 0)
                 self.assertEqual(write.call_args[0][1], str(where / "efficiency"))
-                with mock.patch.object(perf_gate.hooks, "audit_log"), mock.patch.object(perf_gate.hooks, "notify"):
-                    perf_gate.record_exempt([{"name": "j"}], [{"line": "l", "card": "c"}], 1.0, "perf_exempt=short run", "me")
-                self.assertTrue((where / "_alerts" / "perf_exempt_day.json").is_file())
-                self.assertEqual(perf_gate.flush_exempt_agg(), [])
 
     def test_removing_a_node_says_what_stays(self):
         said = dict(ok=True, removed="gpu01", hosts=["box"], warnings=[], kept_there=["~/.xkernel", "~/work"])

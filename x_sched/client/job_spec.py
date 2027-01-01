@@ -6,7 +6,7 @@ import re
 import sys
 
 from ..gates import halving
-from ..gates.perf_gate import GATE_KEYS
+from ..gates.directives import GATE_KEYS
 from ..kernel import provenance
 from ..kernel.schema import header, norm_pools
 

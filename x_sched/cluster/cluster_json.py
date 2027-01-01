@@ -45,6 +45,11 @@ def _candidate_paths(explicit: str | os.PathLike[str] | None = None) -> list[Pat
     return cands
 
 
+def state_dir() -> str:
+    """Where x-sched keeps what belongs to this cluster."""
+    return os.path.expanduser(os.environ.get("XK_STATE_DIR") or "~/.xkernel")
+
+
 def find_cluster_config(explicit: str | os.PathLike[str] | None = None) -> Path | None:
     for p in _candidate_paths(explicit):
         try:

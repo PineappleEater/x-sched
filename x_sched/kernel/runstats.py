@@ -560,6 +560,19 @@ def family_entry(stats: dict, level: str, key: str) -> dict:
     return (stats.get("families") if level == "exact" else stats.get("coarse") or {})[key]
 
 
+def measured_before(name: str, exact: bool = False) -> dict:
+    """What earlier jobs of this family have used, as far as this machine knows, else {}. Without `exact`, a similar family will do."""
+    try:
+        stats = load_stats(remote="none")
+        if exact:
+            families = stats.get("families") or {}
+            return families.get(name) or families.get(task_family(name)) or {}
+        level, key = match_family(stats, name)[0]
+        return family_entry(stats, level, key)
+    except Exception:  # noqa: BLE001  It is only good for hints: a job can be submitted without it
+        return {}
+
+
 def fmt_family(name: str, d: dict, level: str = "exact") -> str:
     rec = d.get("recommend") or {}
     ex = "; ".join(f"{e['task']}@{e['host']} {e['dur_h']} h" for e in d.get("examples") or [])

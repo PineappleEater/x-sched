@@ -51,6 +51,8 @@ Submission governance is controlled by `policy_profile` (`x_sched/gates/profiles
 
 `strict_outputs` checks `# outputs=` more strictly. All files there have to be written by the job, so each job needs a directory of its own, and `# expect_files=` is the exact number of files.
 
+`perf_gate` also looks for `cp -a` or `cp -r` from shared storage: `/storage/`, `/mnt/nas/`, and the directories in `extra_abs_roots`, a list in `cluster.json`.
+
 `script_path_guard` and `strict_outputs` in `cluster.json -> defaults` override the profile. Run `x-sched up` after changing them. The environment variables below do not affect them.
 
 Resolution precedence (highest to lowest):

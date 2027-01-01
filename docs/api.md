@@ -132,7 +132,7 @@ Request body:
 Response: `{"accepted": ["train-vit-s0"], "rejected": {}, "warnings": {}}`.
 
 - Task names must match `[\w.@+-]{1,160}`.
-- Submission gates (`pin_policy`, `perf_gate`, plus any registered custom gates) run according to the active `policy_profile`.
+- The Hub checks the reasons of pins, as the active `policy_profile` says. The performance gate and gates of your own run in `xctl submit` and `xctl plan`, before they send the jobs.
 
 ### `POST /v1/cancel`
 

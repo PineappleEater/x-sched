@@ -27,7 +27,6 @@ from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Protocol, runtime_checkable
 
-from ..kernel import hooks
 from . import perf_gate as _perf_gate, pin_policy as _pin_policy, profiles as _profiles
 
 log = logging.getLogger("x_sched.gates.registry")
@@ -129,7 +128,7 @@ class PinPolicyGate:
 
 
 class PerfGate:
-    """Built-in gate validating ``# kind=``, packing/checkpoint rules, and ``# perf_receipt=``."""
+    """Built-in gate: what a job says about its work, its performance receipt, and mistakes in its code. See perf_gate.py."""
 
     name: str = "perf_gate"
 
@@ -138,68 +137,20 @@ class PerfGate:
         header_fn = ctx.get("header_fn") or _default_header_fn()
         root = str(ctx.get("root") or os.environ.get("XK_CODE_ROOT") or os.getcwd())
         extra = ctx.get("extra")
-        dry = bool(ctx.get("dry", False))
-        prior_gpu_h = float(ctx.get("prior_gpu_h") or 0.0)
-        tasks = ctx.get("tasks")
-        free_cards = ctx.get("free_cards")
-        actor = ctx.get("actor")
-
         if mode == "off":
             # Optional # kind= and # perf_receipt= are still stamped and honored for scheduling.
-            _perf_gate.stamp_spec_metadata(specs, {}, root, extra)
-            return GateResult(ok=True, warnings=[], errors=[], gate=self.name, verdict="off")
+            _perf_gate.stamp_spec_metadata(specs, root, extra)
+            return GateResult(gate=self.name, verdict="off")
 
-        r = _perf_gate.check(specs, header_fn, root, extra, prior_gpu_h, tasks, free_cards=free_cards)
-        advisory = list(r["warnings"]) + list(r["grace"])
-
-        if mode == "warn":
-            _perf_gate.stamp_spec_metadata(specs, r["kinds"], root, extra)
-            if r["problems"]:
-                warns = list(r["problems"]) + advisory
-                return GateResult(ok=True, warnings=warns, errors=[], gate=self.name, verdict="warn")
-            verdict = "exempt" if r["exempts"] else "ok"
-            return GateResult(ok=True, warnings=advisory, errors=[], gate=self.name, verdict=verdict)
-
-        # mode == "enforce"
-        if r["problems"]:
-            if not dry and _perf_gate.GRACE_DIGEST:
-                try:
-                    hs0 = _perf_gate.merged_headers(specs, header_fn)
-                    names = [sp.get("name", "?") for sp in specs]
-                    hooks.notify(
-                        "perf_reject",
-                        f"Performance gate rejected {len(names)} job(s): " + "; ".join(r["problems"])[:1500],
-                        line=(hs0[0].get("line") if hs0 else "") or "",
-                        digest=True,
-                        extra=dict(tasks=names[:50], card=(hs0[0].get("card") if hs0 else "") or ""),
-                    )
-                except Exception as e:  # noqa: BLE001
-                    log.warning("perf_gate: failed to record rejection digest: %r", e)
-            return GateResult(ok=False, warnings=advisory, errors=list(r["problems"]), gate=self.name, verdict="reject")
-
-        if r["grace"] and not dry and _perf_gate.GRACE_DIGEST:
-            try:
-                hs0 = _perf_gate.merged_headers(specs, header_fn)
-                hooks.notify(
-                    "perf_receipt_grace",
-                    "Performance receipt warnings: " + "; ".join(r["grace"])[:1500],
-                    line=(hs0[0].get("line") if hs0 else "") or "",
-                    digest=True,
-                )
-            except Exception as e:  # noqa: BLE001
-                log.warning("perf_gate: failed to record receipt digest: %r", e)
-
-        _perf_gate.stamp_spec_metadata(specs, r["kinds"], root, extra)
-        if r["exempts"] and not dry:
-            _perf_gate.record_exempt(
-                specs,
-                _perf_gate.merged_headers(specs, header_fn),
-                r["gpu_h"],
-                "; ".join(f"{k}={v}" for k, v in r["exempts"]),
-                actor,
-            )
-        verdict = "exempt" if r["exempts"] else "ok"
-        return GateResult(ok=True, warnings=advisory, errors=[], gate=self.name, verdict=verdict)
+        r = _perf_gate.check(specs, header_fn, root, extra, float(ctx.get("prior_gpu_h") or 0.0), ctx.get("tasks"), free_cards=ctx.get("free_cards"))
+        if mode == "enforce" and not ctx.get("dry"):
+            _perf_gate.record(specs, header_fn, r, ctx.get("actor"))
+        advisory = r["warnings"] + r["receipt_warnings"]
+        if mode == "enforce" and r["problems"]:
+            return GateResult(ok=False, warnings=advisory, errors=r["problems"], gate=self.name, verdict="reject")
+        _perf_gate.stamp_spec_metadata(specs, root, extra)
+        verdict = "warn" if r["problems"] else "exempt" if r["exempts"] else "ok"
+        return GateResult(warnings=r["problems"] + advisory, gate=self.name, verdict=verdict)
 
 
 def _coerce_gate(obj: object, *, fallback_name: str = "") -> Gate:
@@ -446,16 +397,3 @@ def load_configured_gates(
     if profile is None and hub_cfg is None:
         reg.load_from_config(None, env=env)
     return reg
-
-
-def run_gates(
-    specs: list[dict],
-    ctx: dict | None = None,
-    *,
-    registry: GateRegistry | None = None,
-    only: Iterable[str] | None = None,
-    skip: Iterable[str] | None = None,
-) -> list[GateResult]:
-    """Run gates from ``registry`` (default: global registry)."""
-    reg = _DEFAULT_REGISTRY if registry is None else registry
-    return reg.run(specs, ctx, only=only, skip=skip)

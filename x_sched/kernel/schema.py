@@ -344,7 +344,7 @@ def misspelled(text: str) -> dict[str, str]:
     """{name: the header that it is probably meant to be} of the `# name=value` lines that come before the first command of a script."""
     import difflib
 
-    from ..gates.perf_gate import GATE_KEYS
+    from ..gates.directives import GATE_KEYS
     known, out = {*HEADER_DEFAULTS, *GATE_KEYS}, {}
     for line in text.splitlines():
         if line.strip() and not line.lstrip().startswith('#'):

@@ -163,11 +163,22 @@ Nodes need neither the repository nor any package. They get one file, `x_sched/k
 
 ## 6. Policy Profiles and Pluggable Gates (`x_sched/gates/`)
 
-- **`profiles.py`**: Named submission presets — `default` (alias `open`, permissive `off`/`off`), `warn` (`warn`/`warn`), and `strict-lab` (`enforce`/`enforce`).
-- **`registry.py`**: `Gate` protocol (`name`, `check(specs, ctx) -> GateResult`) and `GateRegistry`. Built-in gates are `PinPolicyGate` (`pin_policy.py`) and `PerfGate` (`perf_gate.py`). Custom gates load via `registry.register()`, `cluster.json -> gates`, `XK_GATES`, or Python entry points (`x_sched.gates`).
-- **`gpu_idle_guard.py`**: 4-minute GPU waste detector and 1-hour short-batch detector that holds queued siblings (`kind=perf`) without killing active runs, then auto-resumes after verified recovery. **`auto_guard.py`** runs it once a minute for a cluster that `x-sched up` started.
-- **`probe_receipt_gate.py`**: Checks the signature and the numbers of a performance receipt that `perf_kit/train_runner.py` wrote.
-- **`halving.py`**, **`goodput.py`**, **`audit.py`**: Successive halving for sweeps, BF16 MFU / goodput accounting, and weekly cluster efficiency auditing.
+| File | What it does |
+|---|---|
+| `profiles.py` | What the profiles `default`, `warn` and `strict-lab` turn on |
+| `registry.py` | What a gate is: `check(specs, ctx) -> GateResult`. Two are built in, `pin_policy` and `perf_gate`. Others come from `gates` in `cluster.json`, `XK_GATES`, entry points (`x_sched.gates`) or `registry.register()` |
+| `pin_policy.py` | The reasons for which a job may insist on certain nodes |
+| `perf_gate.py` | The performance gate. It asks the files below, and keeps a record of the rules that were skipped |
+| `directives.py` | What a job says in its `# key=value` lines |
+| `kinds.py` | Rules for each `# kind=`, for example several checkpoints in one evaluation |
+| `receipt_rules.py` | Which jobs need a performance receipt, and what it has to show |
+| `receipts.py`, `receipt_eta.py`, `vram_plan.py` | What is in a receipt, and how much time and GPU memory a job needs according to it |
+| `signed_receipts.py`, `probe_receipt_gate.py` | Receipts that `perf_kit/train_runner.py` has measured and signed |
+| `lint.py`, `training_step.py` | Mistakes in the code of a job that leave the GPU waiting |
+| `gpu_idle_guard.py` | Finds jobs that hold a GPU and do not use it. It reports them and puts the waiting jobs of the same family on hold, until one has shown that the problem is gone. Running jobs go on |
+| `auto_guard.py` | Runs it once a minute in a cluster that `x-sched up` has started |
+| `halving.py` | Ends the weaker jobs of a sweep early |
+| `goodput.py`, `audit.py` | How well the GPUs were used: in numbers for the dashboard, and in the weekly report `x-sched audit` |
 
 ## 7. Offline Simulator (`x_sched/sim/`), `perf_kit`, and Panel (`x_sched/panel/`)
 

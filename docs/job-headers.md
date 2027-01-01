@@ -97,7 +97,7 @@ In Python, answer with `os.write(int(os.environ["XK_ACK_FD"]), f"{item} 0\n".enc
 
 ## 6. Performance Gate Directives (`strict-lab` / `warn`)
 
-These headers are parsed by `x_sched/gates/perf_gate.py` (and honored by the solver when present even under `policy_profile="default"`):
+The [performance gate](architecture.md#6-policy-profiles-and-pluggable-gates-x_schedgates) reads these headers. Even if it is off, as with `policy_profile="default"`, the solver goes by `# kind=`, `# packed=` and the `gpu_busy` of the receipt:
 
 | Directive | Description |
 |---|---|

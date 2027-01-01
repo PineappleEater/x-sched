@@ -23,7 +23,8 @@ import sys
 import time
 from typing import Any
 
-from .perf_gate import fam_root, state_dir
+from ..cluster import cluster_json
+from .directives import fam_root
 
 
 def _med(xs: list[float]) -> float | None:
@@ -547,7 +548,7 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="x-sched audit", description="Cluster compute efficiency and hotspot audit tool")
     ap.add_argument("--db", default="~/.xkernel/hub.db")
     ap.add_argument("--days", type=float, default=7.0)
-    ap.add_argument("--out-dir", default=os.path.join(state_dir(), "efficiency"))
+    ap.add_argument("--out-dir", default=os.path.join(cluster_json.state_dir(), "efficiency"))
     ap.add_argument("--stdout", action="store_true")
     args = ap.parse_args(argv)
     rep = audit_db(args.db, days=args.days)

@@ -5,10 +5,10 @@ import collections
 import dataclasses
 import math
 import os
-import re
 import statistics
 import time
 
+from ..gates.receipts import Receipt
 from . import runstats, solver
 from .schema import ALIVE, GPU_CPU_MIN, TERMINAL, Req, calib_key, fam_key
 
@@ -164,37 +164,16 @@ class HubCalibrationMixin:
                              hint='verify workload vs family history; set # measured_estimates_exempt=<reason> to keep declared values')
         return est_s, rq
 
-    def _receipt_gpu_busy(self, rec_path):
-        """Read measured gpu_busy (0..1) from a local perf_receipt file with in-memory TTL caching."""
-        rp = str(rec_path or '').strip()
-        if not rp:
+    def _receipt_gpu_busy(self, name):
+        """What a performance receipt that the Hub itself can read says about the GPU, or None. It looks again after five minutes."""
+        words, now = str(name or '').split(), time.time()
+        if not words:
             return None
-        cache = self._rec_busy_cache
-        now = time.time()
-        root = str(self.cfg.get('workspace') or os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
-        full = rp if os.path.isabs(rp) else os.path.join(root, rp)
-        hit = cache.get(full)
-        if hit is not None and (now - hit[0]) < 300.0:
-            return hit[1]
-        val = None
-        try:
-            with open(full, encoding='utf-8', errors='replace') as f:
-                for line in f:
-                    s = line.strip()
-                    if s.startswith('#') or (':' not in s and '\uff1a' not in s):
-                        continue
-                    k, _, v = s.replace('\uff1a', ':', 1).partition(':')
-                    if k.strip().lower().replace('/', '_') == 'gpu_busy':
-                        m = re.search(r'(\d+(?:\.\d+)?)\s*(%)?', v or '')
-                        if m:
-                            x = float(m.group(1)) / (100.0 if m.group(2) or float(m.group(1)) > 1 else 1.0)
-                            if 0.0 < x <= 1.0:
-                                val = round(x, 3)
-                        break
-        except OSError:
-            val = None
-        cache[full] = (now, val)
-        return val
+        read, busy = self._rec_busy_cache.get(words[0], (0.0, None))
+        if now - read >= 300:
+            busy = Receipt(words[0], str(self.cfg.get('workspace') or self.base)).busy
+            self._rec_busy_cache[words[0]] = now, busy
+        return busy
 
     def family_sm(self, running):
         """Estimate family average GPU busy ratio for stacking decisions.

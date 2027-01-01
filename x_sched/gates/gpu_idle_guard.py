@@ -28,7 +28,7 @@ from contextlib import contextmanager, nullcontext
 from ..client import hub_api
 from ..cluster import cluster_json
 from ..kernel import hooks, remote_exec, runstats
-from .perf_gate import fam_root
+from .directives import fam_root
 
 WS = os.path.expanduser(os.environ.get('XK_STATE_DIR') or os.environ.get('PHD_WS') or '~/.xkernel')
 IDLE_BUSY, IDLE_CORES, IDLE_GRANTED = 0.15, 2.0, 8.0
