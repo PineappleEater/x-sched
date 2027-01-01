@@ -257,8 +257,7 @@ class OutOfBoxAndProfileSwitchTests(unittest.TestCase):
                 ),
                 "header": {},
             }]
-            verdict = checks.perf_check(specs)
-            self.assertEqual(verdict, "off")
+            self.assertEqual(checks.ask_gates(specs)["perf_gate"].verdict, "off")
             self.assertEqual(specs[0]["kind"], "eval")
             self.assertAlmostEqual(specs[0]["header"]["receipt_gpu_busy"], 0.88, places=3)
         finally:
@@ -279,7 +278,7 @@ class OutOfBoxAndProfileSwitchTests(unittest.TestCase):
 
         # Missing # kind= rejected
         with self.assertRaises(SystemExit) as cm_kind:
-            checks.perf_check([{
+            checks.ask_gates([{
                 "name": "no-kind-job",
                 "script": "#!/usr/bin/env bash\npython3 -c 'print(1)'\n",
                 "header": {"gpu_gib": 4.0, "cpu": 2, "est_h": 0.5},
@@ -288,7 +287,7 @@ class OutOfBoxAndProfileSwitchTests(unittest.TestCase):
 
         # Large batch (>=15 GPU-h) missing # perf_receipt= rejected
         with self.assertRaises(SystemExit) as cm_rec:
-            checks.perf_check([{
+            checks.ask_gates([{
                 "name": "big-no-receipt",
                 "script": "#!/usr/bin/env bash\n# kind=train-large\npython3 -c 'print(1)'\n",
                 "header": {"gpu_gib": 24.0, "cpu": 4, "est_h": 20.0},
@@ -297,7 +296,7 @@ class OutOfBoxAndProfileSwitchTests(unittest.TestCase):
 
         # Hard pin missing pin_reason rejected on CLI
         with self.assertRaises(SystemExit) as cm_pin:
-            checks.pin_check([{
+            checks.ask_gates([{
                 "name": "hard-pin-no-reason",
                 "script": "#!/usr/bin/env bash\n# pools=pool:local\necho hi\n",
                 "header": {},
@@ -327,29 +326,28 @@ class OutOfBoxAndProfileSwitchTests(unittest.TestCase):
         # perf_gate warns without rejecting
         err_perf = io.StringIO()
         with redirect_stderr(err_perf):
-            v = checks.perf_check([{
+            asked = checks.ask_gates([{
                 "name": "warn-job",
                 "script": "#!/usr/bin/env bash\npython3 -c 'print(1)'\n",
                 "header": {"gpu_gib": 4.0, "cpu": 2, "est_h": 0.5},
             }])
-        self.assertEqual(v, "warn")
-        self.assertIn("[perf_gate warn]", err_perf.getvalue())
+        self.assertEqual(asked["perf_gate"].verdict, "warn")
+        self.assertIn("Warning: perf_gate: ", err_perf.getvalue())
 
         # pin_policy warns on missing pin_reason without rejecting
         err_pin = io.StringIO()
         with redirect_stderr(err_pin):
-            vp = checks.pin_check([{
+            asked = checks.ask_gates([{
                 "name": "warn-pin",
                 "script": "#!/usr/bin/env bash\n# pools=pool:local\necho hi\n",
                 "header": {},
             }])
-        self.assertEqual(vp, "warn")
-        self.assertIn("[pin_policy warn]", err_pin.getvalue())
-        self.assertIn("PIN_REASON_REQUIRED", err_pin.getvalue())
+        self.assertEqual(asked["pin_policy"].verdict, "warn")
+        self.assertRegex(err_pin.getvalue(), "Warning: pin_policy: .*PIN_REASON_REQUIRED")
 
         # Retired tokens remain rejected when pin_gate_mode != 'off'
         with self.assertRaises(SystemExit) as cm_ret:
-            checks.pin_check([{
+            checks.ask_gates([{
                 "name": "warn-retired",
                 "script": "#!/usr/bin/env bash\n# pin_reason=data_local_only\necho hi\n",
                 "header": {},
@@ -431,17 +429,17 @@ class CustomGatePluginRegistryTests(unittest.TestCase):
 
         err_buf = io.StringIO()
         with redirect_stderr(err_buf):
-            checks.custom_gates_check(warn_specs)
-        self.assertIn("[gate:budget_and_tag warn]", err_buf.getvalue())
+            checks.ask_gates(warn_specs)
+        self.assertIn("Warning: budget_and_tag: exp-smoke: experimental prefix", err_buf.getvalue())
 
-        # Blocking spec is rejected by both registry and xctl.custom_gates_check
+        # Blocking spec is rejected by both the registry and the commands
         bad_specs = [{"name": "huge-job", "script": "#!/bin/bash\necho ok\n", "header": {"gpu_gib": 96.0}}]
         agg_bad = registry.default_registry().check_all(bad_specs, {"policy_profile": "default"})
         self.assertFalse(agg_bad.ok)
         self.assertTrue(any("exceeds custom cap" in e for e in agg_bad.errors))
 
         with self.assertRaises(SystemExit) as cm:
-            checks.custom_gates_check(bad_specs)
+            checks.ask_gates(bad_specs)
         self.assertIn("budget_and_tag", str(cm.exception.code))
         self.assertIn("exceeds custom cap", str(cm.exception.code))
 

@@ -64,9 +64,8 @@ Resolution precedence (highest to lowest):
 
 ### Registering Custom Submission Gates
 
-Custom gates implement `name: str` and `check(specs: list[dict], ctx: dict) -> GateResult` (`x_sched/gates/registry.py`) and can be loaded via any of:
+All ways to send a job ask the gates first: `x-sched run`, the MCP tool `run_job`, `xctl submit` and `xctl plan`. Custom gates implement `name: str` and `check(specs: list[dict], ctx: dict) -> GateResult` (`x_sched/gates/registry.py`) and can be loaded via any of:
 - `cluster.json` (`defaults.gates` or top-level `gates`): `["my_pkg.gates:BudgetGate"]`
-- `hub.json`: `"gates": ["my_pkg.gates:BudgetGate"]`
 - Environment variable: `XK_GATES="my_pkg.gates:BudgetGate,other_mod:check_fn"`
 - Python package entry points under group `x_sched.gates`
 - Programmatic call: `x_sched.gates.registry.register(MyGate())`
@@ -88,7 +87,6 @@ Custom gates implement `name: str` and `check(specs: list[dict], ctx: dict) -> G
 | `max_retries` | `int` | `0` | How often a job that does not say so itself is run again after a failure ([details](concepts.md#when-a-job-runs-again)). Set it in `hub_extra`. |
 | `script_path_guard` | `bool` | `false` | Treat test, private and key paths as off limits (see Section 2). A missing key means off. |
 | `strict_outputs` | `bool` | `false` | All files in `# outputs=` have to be written by the job (see Section 2). |
-| `gates` | `list[str]` | `[]` | Custom submission gate module specs. |
 | `pools_of_host`, `pools` | `dict` | `{}` | Host -> primary pool mapping and pool definitions (`ssh`, `work`, `data`). |
 | `line_home`, `host_aliases`, `policy_twins` | `dict` | `{}` | Home storage pools, display/policy hostname aliases, and twin-host policy maps. |
 | `control_host`, `colab_relay_pool` | `str` | `"hub"`, `"pool:hub"` | Control-plane host name and staging pool for cloud runs. |

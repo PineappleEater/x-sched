@@ -55,18 +55,21 @@ def gpu_request(cpu_only: bool, size, count, script: dict) -> tuple[float, int]:
     return gib, gpus
 
 
-def job_header(script: str, *, line: str, priority: int, cpu_only: bool, gpu_gib, gpus, cpu, ram_gib: float | None, exclusive: bool,
+def job_header(script: str, by_name: dict, *, line: str | None, priority: int | None, cpu_only: bool, gpu_gib, gpus, cpu, ram_gib: float | None, exclusive: bool,
                after: list[str] | None, retries: int | None, pools: list[str] | None, machines: list[str] | None, code: list[str] | None) -> tuple[dict, int]:
-    """The header fields for what the user asks of a job with this script, and how many GPUs it gets. None: the user did not say."""
+    """The header fields for what the user asks of a job with this script, and how many GPUs it gets. None: the user did not say.
+
+    `by_name`: the fields that the user gave with `--header`. The other options count more, and the script counts less."""
     if pools is not None and machines is not None:
         raise ValueError("node and pool both say where the job runs. Give one of them")
-    says = schema.header(script)
-    in_script = {key: says[key] for key in ("gpu_gib", "gpus") if schema.declares(script, key)}
-    gpu_gib, gpus = gpu_request(cpu_only, gpu_gib, gpus, in_script)
-    header = {"line": line, "priority": priority, "gpu_gib": gpu_gib, "cpu": schema.submission_cpu(cpu, gpu_gib, says)}
-    optional = {"gpus": max(1, gpus) if gpus > 1 or "gpus" in in_script else None, "host_mem_gib": ram_gib, "exclusive_gpu": "1" if exclusive else None,
+    says = {**schema.header(script), **by_name}
+    said = {key: says[key] for key in ("gpu_gib", "gpus", "line", "priority") if key in by_name or schema.declares(script, key)}
+    gpu_gib, gpus = gpu_request(cpu_only, gpu_gib, gpus, said)
+    header = {"line": line or said.get("line") or "default", "priority": said.get("priority", 5) if priority is None else priority,
+              "gpu_gib": gpu_gib, "cpu": schema.submission_cpu(cpu, gpu_gib, says)}
+    optional = {"gpus": max(1, gpus) if gpus > 1 or "gpus" in said else None, "host_mem_gib": ram_gib, "exclusive_gpu": "1" if exclusive else None,
                 "after": after, "max_retries": None if retries is None else max(0, retries), "pools": pools, "machines": machines, "code": code}
-    return header | {key: value for key, value in optional.items() if value is not None}, gpus
+    return {**by_name, **header, **{key: value for key, value in optional.items() if value is not None}}, gpus
 
 
 def job_stem(tokens: list[str]) -> str:

@@ -8,7 +8,7 @@ import sys
 from ..gates import halving
 from ..gates.directives import GATE_KEYS
 from ..kernel import provenance
-from ..kernel.schema import PACKED, header, header_names, header_value, meant, norm_pools
+from ..kernel.schema import LISTS, PACKED, header, header_names, header_value, meant, norm_pools
 
 
 class Several(argparse.Action):
@@ -150,7 +150,21 @@ def plan_halving(raw):
     return out
 
 
-HEADERS = header_names() - set(PACKED)              # what somebody can say about a job in a plan: all that a script can
+HEADERS = header_names() - set(PACKED)              # what somebody can say about a job in a plan or with `--header`: all that a script can
+
+
+def headers_by_name(said):
+    """The header fields for {name: value} or ['name=value', ...], the lines `# name=value` of a job without a script. Raises ValueError."""
+    if not isinstance(said, dict):
+        pairs, said = [item.lstrip('# ').partition('=') for item in said], {}
+        for name, eq, value in ((name.strip(), eq, value) for name, eq, value in pairs):
+            if not eq:
+                raise ValueError(f'a header looks like name=value, not {name}')
+            said[name] = f'{said[name]},{value}' if name in said and name in LISTS else value
+    for name in said:
+        if name not in HEADERS:
+            raise ValueError(f'there is no header `# {name}=`.' + (f' Did you mean `# {like}=`?' if (like := meant(name)) else ''))
+    return {name: header_value(name, value) for name, value in said.items() if value is not None}
 
 
 def _plan_header(job):

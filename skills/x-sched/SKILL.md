@@ -38,7 +38,7 @@ When the `x-sched` MCP server is connected (`x-sched install-agent --claude --co
 | Tool | Purpose |
 |---|---|
 | `cluster_status` | Live nodes, GPUs, free/booked VRAM, queue summary |
-| `run_job` | Submit `cmd` or `script_path` with `workdir`, `code`, `env`, `gpu_gib`, `gpus`, `cpu_only`, `cpu`, `ram_gib`, `after`, `retries`, `line`, `agent`, `session_id` |
+| `run_job` | Submit `cmd` or `script_path` with `workdir`, `code`, `env`, `gpu_gib`, `gpus`, `cpu_only`, `cpu`, `ram_gib`, `after`, `retries`, `line`, `headers`, `agent`, `session_id` |
 | `list_jobs` | Running, pending, and recent jobs with receipts + session attribution |
 | `why_job` | Exact filter/blocker reason for pending runs + latest attempt/receipt |
 | `job_logs` | Tail stdout/stderr logs for local or remote SSH jobs |
@@ -63,6 +63,8 @@ x-sched cancel <job-name>
 ```
 
 **Environment variables**: a job gets none of your shell, except for the active virtual or conda environment, and on the machine of the Hub old values from the time of `x-sched up`. Pass what it needs with `--env NAME` or `--env NAME=VALUE` (`env: ["NAME"]` in `run_job`). Give only the name of a secret such as `WANDB_API_KEY`, so that its value stays out of the command and the conversation.
+
+**Headers**: what a script says in lines `# name=value` can also be said with `--header name=value` (`headers: {"name": "value"}` in `run_job`), such as `kind=eval` or `est_h=2`. Some clusters reject jobs without certain headers. The answer then names all that is missing. Give true values, and ask the user if you do not know them.
 
 **Where a job runs**: in the current directory and environment (`-C DIR`, or `workdir` in `run_job`, names another directory), on a node that has the directory. Files are not copied. Check the `Runs in:` line or the `runs_in` field of the result. If a job fails with `has no directory`, copy the project to a node, or repeat the command with `--code .` (`code: ["."]` in `run_job`) to send the project with the job. On other nodes it then runs in its own directory of the workspace (`~/workspace/...`), and what it writes stays there: `why_job` shows the directory as `latest_attempt.directory`. For a copy on another machine, submit a `.sh` script with `# outputs=DIRECTORY` and `# home=NODE` (headers in a Python script have no effect), and give each job a directory of its own. If the job's `notes` (in `why_job` and `job_logs`) say that files on the node differ from your copy, the job is running another version of the code: tell the user.
 

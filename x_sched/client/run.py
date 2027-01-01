@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from ..kernel import job_env, provenance, schema, workdir
-from . import hub_api, job_command, job_report, job_spec, send_code, sweep
+from . import checks, hub_api, job_command, job_report, job_spec, send_code, sweep
 
 
 def parser() -> argparse.ArgumentParser:
@@ -34,20 +34,22 @@ def parser() -> argparse.ArgumentParser:
     ap.add_argument("-e", "--env", action="append", default=[], metavar="NAME[=VALUE]",
                     help="Give the job this variable of your shell, or one with this value. Repeat it for more. Of the others "
                          "here, it gets only the active virtual or conda environment")
+    ap.add_argument("--header", dest="headers", action="append", default=[], metavar="NAME=VALUE",
+                    help="What a line `# NAME=VALUE` in a .sh script says, for example kind=eval. Repeat it for more. docs/job-headers.md lists them")
     ap.add_argument("-g", "--gpu", "--gpu-gib", dest="gpu", default=None,
                     help="VRAM per GPU, e.g. 12G, 24, 0 for CPU-only (default: 4G for GPU jobs)")
     ap.add_argument("--gpus", type=int, default=None, help="Number of GPUs on a single host (gang scheduling)")
     ap.add_argument("--cpu-only", action="store_true", help="Run as a pure CPU job (gpu_gib=0)")
     ap.add_argument("-c", "--cpu", type=int, default=None, help="CPU cores (default: 4 for GPU, 1 for CPU-only)")
     ap.add_argument("-m", "--ram", "--mem", dest="ram", default=None, help="Host RAM request, e.g. 16G")
-    ap.add_argument("-p", "--priority", type=int, default=5, help="Job priority (lower runs first; default: 5)")
+    ap.add_argument("-p", "--priority", type=int, default=None, help="Job priority (lower runs first; default: 5, or what # priority= in the script says)")
     where = ap.add_mutually_exclusive_group()
     where.add_argument("--node", "--host", dest="node", action=job_spec.Several, default="", help="Run only on this node, or on one of a,b")
     where.add_argument("--pool", action=job_spec.Several, default="", help="Run only in this storage/compute pool, or in one of a,b")
     ap.add_argument("--after", action=job_spec.Several, default="", help="Comma-separated job names that must finish first")
     ap.add_argument("--retries", type=int, default=None, metavar="N",
                     help="If the job fails, run it again from the start, up to N times (default: 0, or what # max_retries= in the script says)")
-    ap.add_argument("--line", default="default", help="Project line / fair-share group (default: default)")
+    ap.add_argument("--line", default="", help="Project line / fair-share group (default: default, or what # line= in the script says)")
     ap.add_argument("--issuer", default="", help="Explicit submitting agent/session key (e.g. antigravity:<id>, codex:<id>, claude:<id>, opencode:<id>)")
     ap.add_argument("--agent", default="", help="Submitting agent name (e.g. antigravity, codex, claude-code, opencode, cursor)")
     ap.add_argument("--session", default="", help="Submitting session/conversation ID (paired with --agent or full <agent>:<id>)")
@@ -67,7 +69,8 @@ class _Command:
     is_script: bool             # the command is that script
     preamble: str               # what stands before the command in `text`, '' if the command is a script
     text: str
-    header: dict                # what the headers in `text` say
+    by_name: dict               # the header fields that --header gives
+    header: dict                # these, and what the headers in `text` say
 
 
 def _read_command(ap: argparse.ArgumentParser, args: argparse.Namespace) -> _Command:
@@ -96,13 +99,17 @@ def _read_command(ap: argparse.ArgumentParser, args: argparse.Namespace) -> _Com
         header = schema.header(text)
     except ValueError as exc:
         ap.error(f"{path}: {exc}" if path else str(exc))
-    return _Command(tokens, path, is_script, preamble, text, header)
+    try:
+        by_name = job_spec.headers_by_name(args.headers)
+    except ValueError as exc:
+        ap.error(f"--header: {exc}")
+    return _Command(tokens, path, is_script, preamble, text, by_name, {**header, **by_name})
 
 
 def _make_header(args: argparse.Namespace, command: _Command) -> tuple[dict, int]:
     """The header fields that the options ask for, and the number of GPUs."""
     return job_command.job_header(
-        command.text, line=args.line, priority=args.priority, cpu_only=args.cpu_only, gpu_gib=args.gpu, gpus=args.gpus, cpu=args.cpu,
+        command.text, command.by_name, line=args.line, priority=args.priority, cpu_only=args.cpu_only, gpu_gib=args.gpu, gpus=args.gpus, cpu=args.cpu,
         ram_gib=None if args.ram is None else job_command.parse_gib(args.ram), exclusive=args.exclusive,
         after=job_command.comma_list(args.after), retries=args.retries, pools=job_command.comma_list(args.pool),
         machines=job_command.comma_list(args.node), code=job_command.comma_list(args.code))
@@ -143,7 +150,22 @@ def _print_dry_run(args: argparse.Namespace, tasks: list[dict], configs: dict[st
     return 0
 
 
-def _job_result(args: argparse.Namespace, task: dict, gpus: int, res: dict, where: str) -> int:
+def _refused(args: argparse.Namespace, tasks: list[dict], configs: dict[str, str], refused: checks.Rejected, notes: list[str]) -> int:
+    """Say why no job was sent. Return the exit code."""
+    if args.json:
+        rows = [{"name": task["name"], **({"config": configs[task["name"]]} if args.sweep else {}), "ok": False} for task in tasks]
+        print(json.dumps({"ok": False, **({"count": len(rows), "tasks": rows} if args.sweep else {"name": rows[0]["name"]}), "rejected": refused.reasons,
+                          **({"warnings": notes} if notes else {})}, ensure_ascii=False, indent=2))
+        return 1
+    for note in notes:
+        print(f"Warning: {note}", file=sys.stderr)
+    print(refused, file=sys.stderr)
+    if any("`# " in reason for reason in refused.reasons):
+        print("A line `# name=value` goes into the .sh script of the job. Without a script, use --header name=value.", file=sys.stderr)
+    return 1
+
+
+def _job_result(args: argparse.Namespace, task: dict, gpus: int, res: dict, where: str, notes: list[str]) -> int:
     """Say what became of the one job that was sent, and with --wait follow it to its end. Return the exit code."""
     job_name = task["name"]
     rejected = res.get("rejected") or {}
@@ -155,7 +177,7 @@ def _job_result(args: argparse.Namespace, task: dict, gpus: int, res: dict, wher
             print(f"Rejected {job_name}: {'; '.join(why) if isinstance(why, list) else why}", file=sys.stderr)
         return 1
 
-    warnings = _submit_warnings(res, args.json)
+    warnings = _submit_warnings(notes, res, args.json)
     if args.wait:
         result = wait_for_jobs([job_name], args.json)[job_name]
         if warnings:
@@ -203,28 +225,30 @@ def cmd_run(argv: list[str]) -> int:
 
     tasks, configs = _make_tasks(ap, args, command, header, location)
     actor = job_spec.stamp_provenance(tasks, explicit_issuer=explicit_issuer or None)
+    try:
+        checks.ask_gates(tasks, root=env_dir, actor=actor, dry=args.dry_run, say=notes.append)
+    except checks.Rejected as refused:
+        return _refused(args, tasks, configs, refused, notes)
     if args.dry_run:
         return _print_dry_run(args, tasks, configs, command.preamble, where, notes)
     if not location.get("workdir"):
         send_code.ship_code(tasks, args.workdir or None)
     res = hub_api.post("/v1/submit", {"tasks": tasks}, actor=actor)
-    if notes and res.get("accepted"):
-        res["warnings"] = {"": " | ".join(notes), **(res.get("warnings") or {})}
     if args.sweep:
-        return _sweep_result(configs, res, args, where)
-    return _job_result(args, tasks[0], gpus, res, where)
+        return _sweep_result(configs, res, args, where, notes)
+    return _job_result(args, tasks[0], gpus, res, where, notes)
 
 
-def _submit_warnings(res: dict, as_json: bool) -> list[str]:
-    """Distinct Hub warnings for this submission, printed to stderr unless they go into the JSON output."""
-    found = list(dict.fromkeys(w for text in (res.get("warnings") or {}).values() for w in str(text).split(" | ")))
+def _submit_warnings(notes: list[str], res: dict, as_json: bool) -> list[str]:
+    """Distinct warnings for this submission, ours and those of the Hub, printed to stderr unless they go into the JSON output."""
+    found = list(dict.fromkeys([*notes, *(w for text in (res.get("warnings") or {}).values() for w in str(text).split(" | "))]))
     if not as_json:
         for w in found:
             print(f"Warning: {w}", file=sys.stderr)
     return found
 
 
-def _sweep_result(configs: dict[str, str], res: dict, args: argparse.Namespace, where: str) -> int:
+def _sweep_result(configs: dict[str, str], res: dict, args: argparse.Namespace, where: str, notes: list[str]) -> int:
     accepted = Counter(res.get("accepted") or [])
     rejected = res.get("rejected") or {}
     jobs, rows = [], []
@@ -242,7 +266,7 @@ def _sweep_result(configs: dict[str, str], res: dict, args: argparse.Namespace, 
             if not args.json:
                 print(f"Submitted {name} ({path})")
         rows.append(row)
-    warnings = _submit_warnings(res, args.json)
+    warnings = _submit_warnings(notes if jobs else [], res, args.json)
     if args.wait:
         results = wait_for_jobs(jobs, args.json)
         for row in rows:

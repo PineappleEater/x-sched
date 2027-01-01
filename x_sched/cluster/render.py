@@ -308,8 +308,6 @@ def _hub_json(cluster: _Cluster, modes: dict[str, str], reconnect: str) -> dict:
         hub["booking_quota_group"] = str(doc["booking_quota_group"])
     if doc.get("colab_deny_inputs"):
         hub["colab_deny_inputs"] = list(doc["colab_deny_inputs"])
-    if gates := doc.get("gates") or (doc.get("defaults") or {}).get("gates"):
-        hub["gates"] = [gate.strip() for gate in gates.split(",")] if isinstance(gates, str) else list(gates)
     return hub | section("hub_extra")
 
 

@@ -1,4 +1,5 @@
-"""Checks before jobs are sent: performance receipts, the reasons of pins, time estimates, and the gates of a deployment."""
+"""Checks before jobs are sent: the gates that may refuse them, and hints about their estimates of time."""
+import contextlib
 import os
 import re
 import sys
@@ -13,6 +14,19 @@ from ..kernel.schema import header
 from . import hub_api
 
 _CLIPS = re.compile(r'(?:clips|n_clips|samples|n_samples)\s*[:=]\s*(\d+)', re.I)
+_SHOWN = 20             # of the texts of one gate. A large plan makes the same mistake in each job
+
+
+class Rejected(SystemExit):
+    """Gates refuse the jobs. `reasons` are their texts. A command that does not catch this prints them and ends with status 1."""
+
+    def __init__(self, refused):
+        self.reasons = [reason for result in refused for reason in result.errors or ['rejected']]
+        super().__init__('\n'.join('\n  '.join([f'Rejected by {result.gate}:', *_shown(result.errors or ['rejected'])]) for result in refused))
+
+
+def _shown(texts):
+    return [*texts[:_SHOWN], *([f'... and {len(texts) - _SHOWN} more'] if len(texts) > _SHOWN else [])]
 
 
 def code_root():
@@ -20,66 +34,48 @@ def code_root():
     return os.environ.get('XK_CODE_ROOT') or os.getcwd()
 
 
-def perf_check(specs, extra=None, dry=False):
-    """Ask the performance gate (gates/perf_gate.py), and end the command if it rejects the jobs. Returns what it says: off, ok, exempt or warn.
+def ask_gates(specs, flags=None, root=None, actor=None, dry=False, say=lambda text: print('Warning: ' + text, file=sys.stderr)):
+    """Ask the gates about jobs before they are sent: for the reasons of pins, about performance, and then those that the deployment adds.
 
-    Even if it is off, it puts the kind of each job and the gpu_busy of its receipt into the header, because the Hub plans with them."""
-    mode, tasks, free_cards, prior = cluster_json.perf_gate_mode(), None, None, 0.0
-    hs = merged_headers(specs, header)
-    gpu_h = sum(job_gpu_h(h) for h in hs)
-    if mode != 'off' and gpu_h > 0:
+    Returns {name of the gate: its result}, or raises Rejected. Without a rule to check, too, the headers of the jobs get what the Hub wants to know
+    for its plan, such as the kind of a job. `flags` are directives for all of the jobs, `root` is the directory to which their paths belong (by default
+    XK_CODE_ROOT or the current one), `actor` is who sends them, and `dry` says that they are not going to be sent. `say` gets each warning."""
+    profile = cluster_json.load_cluster_profile()
+    policy = cluster_json.policy_settings(profile=profile)
+    ctx = dict(header_fn=header, root=root or code_root(), extra=flags, actor=actor, dry=dry, policy=policy, cluster_profile=profile, **policy)
+    if policy['perf_gate_mode'] != 'off':
+        ctx.update(_other_jobs(specs))
+    results, refused = {}, []
+    with contextlib.redirect_stdout(sys.stderr):         # A gate that prints must not spoil `--json` or the answers of the MCP server
         try:
-            snap = hub_api.get('/v1/snapshot')
-            tasks = snap.get('tasks')
-            busy_slots = {a.get('slot') for a in (snap.get('attempts') or {}).values() if a.get('state') in ('starting', 'running')}
-            free_cards = sum(1 for sid, s in (snap.get('slots') or {}).items()
-                             if s.get('state') == 'up' and sid not in busy_slots and float(s.get('vram') or 0) >= 8.0)
-        except (Exception, SystemExit):          # noqa: BLE001  If nobody reaches the Hub, sending the jobs is going to fail and to say why
-            tasks, free_cards = None, None
-        if gpu_h < GATE_GPU_H:
-            prior = prior_card_gpu_h(tasks, {h.get('card') for h in hs} - {'', None})
-    gate = registry.default_registry().get('perf_gate') or registry.PerfGate()
-    res = gate.check(specs, dict(header_fn=header, root=code_root(), extra=extra, dry=dry, perf_gate_mode=mode,
-                                 prior_gpu_h=prior, tasks=tasks, free_cards=free_cards))
-    if not res.ok:
-        raise SystemExit('Performance gate rejected submission:\n  ' + '\n  '.join(res.errors))
-    if res.verdict == 'warn':
-        sys.stderr.write('[perf_gate warn] Performance gate rejected submission:\n  ' + '\n  '.join(res.warnings) + '\n')
-    else:
-        for w in res.warnings:
-            print('Warning: ' + w, file=sys.stderr)
-    return res.verdict or 'ok'
-
-
-def pin_check(specs):
-    """Validate placement pin policies via x_sched/gates/pin_policy.py according to pin_gate_mode/policy_profile."""
-    gate = registry.default_registry().get('pin_policy') or registry.PinPolicyGate()
-    res = gate.check(specs, dict(header_fn=header, pin_gate_mode=cluster_json.pin_gate_mode()))
-    if res.warnings:
-        sys.stderr.write(
-            '[pin_policy warn] ' + '; '.join(res.warnings[:20])
-            + (f' ... and {len(res.warnings) - 20} more' if len(res.warnings) > 20 else '') + '\n'
-        )
-    if not res.ok or res.errors:
-        bad = res.errors or ['rejected']
-        raise SystemExit('pin policy rejected (x_sched/gates/pin_policy.py):\n' + '\n'.join(bad[:20]) +
-                         (f'\n... and {len(bad) - 20} more' if len(bad) > 20 else ''))
-    return res.verdict or 'ok'
-
-
-def custom_gates_check(specs, extra=None, dry=False):
-    """Run any custom submission gates registered programmatically, via cluster.json/XK_GATES, or entry points."""
-    prof = cluster_json.load_cluster_profile()
-    pol = cluster_json.policy_settings(profile=prof)
-    ctx = dict(header_fn=header, root=code_root(), extra=extra, dry=dry, policy=pol, cluster_profile=prof, **pol)
-    results = registry.load_configured_gates(profile=prof).run(specs, ctx, skip=('pin_policy', 'perf_gate'))
-    for res in results:
-        for w in res.warnings:
-            sys.stderr.write(f'[gate:{res.gate} warn] {w}\n')
-        if not res.ok or res.errors:
-            errs = res.errors or ['rejected']
-            raise SystemExit(f'gate {res.gate} rejected submission:\n  ' + '\n  '.join(errs))
+            gates = registry.load_configured_gates(profile=profile)
+        except Exception as e:  # noqa: BLE001
+            raise SystemExit(f'A gate cannot be loaded ({type(e).__name__}: {e}). Look at `gates` in cluster.json and at XK_GATES.') from None
+        for name in gates.names():
+            result, = gates.run(specs, {**ctx, 'dry': dry or bool(refused)}, only=[name])
+            results[name] = result
+            if result.errors or not result.ok:
+                refused.append(result)
+    for name, result in results.items():
+        for text in _shown(result.warnings):
+            say(f'{name}: {text}')
+    if refused:
+        raise Rejected(refused)
     return results
+
+
+def _other_jobs(specs):
+    """What the performance gate wants to know about the queue, as far as the Hub answers. If it does not, sending the jobs is going to say why."""
+    hs = merged_headers(specs, header)
+    if (gpu_h := sum(job_gpu_h(h) for h in hs)) <= 0:
+        return {}
+    try:
+        snap = hub_api.get('/v1/snapshot')
+    except (Exception, SystemExit):          # noqa: BLE001
+        return {}
+    tasks, used = snap.get('tasks'), {a.get('slot') for a in (snap.get('attempts') or {}).values() if a.get('state') in ('starting', 'running')}
+    free = sum(1 for slot, s in (snap.get('slots') or {}).items() if s.get('state') == 'up' and slot not in used and float(s.get('vram') or 0) >= 8.0)
+    return dict(tasks=tasks, free_cards=free, prior_gpu_h=prior_card_gpu_h(tasks, {h.get('card') for h in hs} - {'', None}) if gpu_h < GATE_GPU_H else 0.0)
 
 
 def check_perf_exempt_eval_hints(specs, raw=None):

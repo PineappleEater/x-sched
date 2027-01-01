@@ -191,14 +191,13 @@ def _say(what, hints):
 
 def cmd_submit(a):
     specs = [job_spec.spec_from_args(a, filler=a.op == 'backlog')]
-    actor = job_spec.stamp_provenance(specs, explicit_issuer=a.issuer)
+    sender = job_spec.stamp_provenance(specs, explicit_issuer=a.issuer)
+    actor = a.why or sender
     flags = {g: getattr(a, g) for g in GATE_KEYS}
-    checks.pin_check(specs)
-    checks.perf_check(specs, flags)
-    checks.custom_gates_check(specs, flags)
+    checks.ask_gates(specs, flags, actor=actor)
     _say('perf-hint', checks.check_perf_exempt_eval_hints(specs, flags))
     _say('code-lint', code_trace.check_code_imports(specs)[:8])
-    return show_submit(hub_api.post('/v1/submit', dict(tasks=send_code.ship_code(specs)), a.why or actor), a.json)
+    return show_submit(hub_api.post('/v1/submit', dict(tasks=send_code.ship_code(specs)), actor), a.json)
 
 
 def cmd_plan(a):
@@ -219,10 +218,8 @@ def cmd_plan(a):
     with open(files[0], encoding='utf-8') as fh:
         raw = json.load(fh)
     actor = job_spec.stamp_provenance(specs, explicit_issuer=raw.get('issuer'))
-    flags = {k: raw.get(k) for k in GATE_KEYS}
-    checks.pin_check(specs)
-    gate = checks.perf_check(specs, flags, dry=validate)
-    custom = checks.custom_gates_check(specs, flags, dry=validate)
+    results = checks.ask_gates(specs, {k: raw.get(k) for k in GATE_KEYS}, actor=actor, dry=validate)
+    gate = results['perf_gate'].verdict
     scale = checks.check_plan_eta_scale(specs, raw)
     lint = code_trace.check_code_imports(specs)
     hints = checks.check_perf_exempt_eval_hints(specs, raw)
@@ -230,10 +227,10 @@ def cmd_plan(a):
     if validate:
         _say('code-lint', lint[:8])
         out = dict(ok=True, action='validate', jobs=[sp['name'] for sp in specs], perf_gate=gate)
-        found = dict(custom_gate_warnings=[f'{r.gate}: {w}' for r in custom for w in r.warnings], perf_exempt_hints=hints,
-                     eta_scale_warnings=scale, code_import_warnings=lint)
+        custom = [f'{name}: {w}' for name, r in results.items() if name not in ('pin_policy', 'perf_gate') for w in r.warnings]
+        found = dict(custom_gate_warnings=custom, perf_exempt_hints=hints, eta_scale_warnings=scale, code_import_warnings=lint)
         return print(json.dumps(out | {k: v for k, v in found.items() if v}, ensure_ascii=False))
-    # perf_check has already told about receipts that do not match, unless it is off
+    # the performance gate has already told about receipts that do not match, unless it is off
     _say('plan eta-scale', [w for w in scale if gate == 'off' or w.get('kind') != 'receipt_eta_mismatch'][:5])
     _say('code-lint', lint[:8])
     return show_submit(hub_api.post('/v1/submit', dict(tasks=send_code.ship_code(specs)), actor), as_json)

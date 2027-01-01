@@ -1,6 +1,6 @@
 # Job Script Header Reference
 
-Job scripts submitted via `xctl submit --script <file>` (or generated from `--cmd` / `xctl plan`) declare scheduling requirements using `# key=value` comments.
+A job says what it needs in lines `# key=value` of its `.sh` script. Without a script, `x-sched run --header key=value`, `headers` in the MCP tool `run_job` and the fields of a [plan](operations.md#plans) say the same.
 
 Parsing rules (`x_sched/kernel/schema.py:header()`):
 - Leading `#` characters and surrounding whitespace are stripped.
@@ -8,7 +8,7 @@ Parsing rules (`x_sched/kernel/schema.py:header()`):
 - Text fields preserve spaces to end of line; scalar numeric/token fields take the first whitespace-delimited token.
 - In `# resumable=`, `# exclusive_gpu=`, `# anywhere=` and `# dep_local=`, `yes`, `true` and `on` mean `1`, and `no`, `false` and `off` mean `0`.
 - A job with a value that makes no sense, such as `# cpu=many`, is rejected.
-- CLI flags passed to `xctl submit` and the fields of a [plan](operations.md#plans) override script header comments when both are present. Of the directives in section 6, the flags are only for scripts that do not have them.
+- All of these count more than the script, and so do the options of `x-sched run` and `xctl submit`. Only the options of `xctl submit` for the directives in section 6 are for scripts that do not have them.
 
 ## 1. Resource Directives
 
