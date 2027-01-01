@@ -15,8 +15,9 @@ from test_calib_pin import Base
 from test_remote_node import ClusterCase
 
 from x_sched import cli, mcp_server
+from x_sched.client import hub_api, job_spec, send_code
 from x_sched.kernel import agent as A
-from x_sched.kernel import cluster, colab, hub_http, job_env, schema, xctl
+from x_sched.kernel import cluster, colab, hub_http, job_env, schema
 
 
 class VariablesTests(unittest.TestCase):
@@ -127,7 +128,7 @@ class SubmitTests(unittest.TestCase):
         self.addCleanup(os.chdir, os.getcwd())
         os.chdir(self.here)
         for patch in (mock.patch.dict(os.environ, {"DATA_DIR": "/d", "API_TOKEN": "s3cret", "HOME": str(self.here / "home"), "PWD": str(self.here)}),
-                      mock.patch.object(xctl, "post", side_effect=self.post), mock.patch.object(xctl, "stamp_provenance", return_value="me")):
+                      mock.patch.object(hub_api, "post", side_effect=self.post), mock.patch.object(job_spec, "stamp_provenance", return_value="me")):
             patch.start()
             self.addCleanup(patch.stop)
         os.environ.pop("XK_STATE_DIR", None)
@@ -144,7 +145,7 @@ class SubmitTests(unittest.TestCase):
         out, err = io.StringIO(), io.StringIO()
         with redirect_stdout(out), redirect_stderr(err):
             try:
-                rc = cli._cmd_run(list(args))
+                rc = cli.cmd_run(list(args))
             except SystemExit as exc:
                 rc = exc.code
         return rc, out.getvalue(), err.getvalue()
@@ -167,7 +168,7 @@ class SubmitTests(unittest.TestCase):
         self.assertNotIn("env_vars", self.sent[0]["header"])
         (self.here / "job.sh").write_text("python train.py --token $API_TOKEN\n")
         for args in (("./job.sh",), ("--code", ".", "--", "bash", "job.sh")):
-            with mock.patch.object(xctl, "ship_code"):
+            with mock.patch.object(send_code, "ship_code"):
                 rc, out, _ = self.run_cli("--cpu-only", "--json", *args)
             self.assertEqual((rc, json.loads(out)["warnings"][0].split(". ")[0]), (0, "This shell has variables that the job does not get: API_TOKEN, DATA_DIR"), args)
 
@@ -222,20 +223,20 @@ class LiveTests(ClusterCase):
         (proj / "t.py").write_text('import os\nopen("said", "w").write(f"{os.environ[\'LR\']} {os.environ[\'MY_TOKEN\']}")\n')
         os.environ.update(MY_TOKEN="s3cret")
         odd = ["caf\udce9.py"]                                            # the name of a file that is not UTF-8
-        xctl.post("/v1/submit", {"tasks": [dict(name="odd", script='echo "$PYTHONPATH"\n', header=dict(gpu_gib=0, machines=["box"], code=odd))]})
+        hub_api.post("/v1/submit", {"tasks": [dict(name="odd", script='echo "$PYTHONPATH"\n', header=dict(gpu_gib=0, machines=["box"], code=odd))]})
         self.assertEqual(self.finish("odd")["task"]["hdr"]["code"], odd, "it does not keep the node from getting commands")
         modules = (self.state / "agent-box" / "logs" / "odd.log").read_text().splitlines()[-1].split(os.pathsep)
         self.assertEqual(modules[1:], ["/my/modules", str(self.root / "work")], "not the packages that are installed next to x-sched")
         for node in ("box", "gpu01"):
             name, out, err = f"on-{node}", io.StringIO(), io.StringIO()
             with redirect_stdout(out), redirect_stderr(err):
-                rc = cli._cmd_run(["-n", name, "-C", str(proj), "--node", node, "--code", ".", "--cpu-only", "--wait", "-e", "LR=0.5", "-e", "MY_TOKEN", "--", "python3", "t.py"])
-                cli._cmd_why([name])
+                rc = cli.cmd_run(["-n", name, "-C", str(proj), "--node", node, "--code", ".", "--cpu-only", "--wait", "-e", "LR=0.5", "-e", "MY_TOKEN", "--", "python3", "t.py"])
+                cli.cmd_why([name])
             self.assertEqual((rc, (proj / "said").read_text()), (0, "0.5 s3cret"), err.getvalue())
             (proj / "said").unlink()                                      # the "server" has the same files at the same path
             self.assertIn("env: LR=0.5 MY_TOKEN=(hidden)", out.getvalue())
             self.assertIn(f"[{name}] done on {node}/cpu", out.getvalue())
-            self.assertNotIn("s3cret", out.getvalue() + err.getvalue() + json.dumps(xctl.get("/v1/snapshot")))
+            self.assertNotIn("s3cret", out.getvalue() + err.getvalue() + json.dumps(hub_api.get("/v1/snapshot")))
         kept = {f.name for top in (self.state, self.remote / ".xkernel") for f in top.rglob("*") if f.is_file() and b"s3cret" in f.read_bytes()}
         self.assertEqual({n for n in kept if not n.startswith("hub.db")}, set(), "neither events nor logs")
         self.assertIn("PATH", json.loads((self.state / "agent-env.json").read_text()))

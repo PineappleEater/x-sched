@@ -18,6 +18,7 @@ XK_DIR = os.path.dirname(TESTS_DIR)
 if not os.path.isfile(os.path.join(XK_DIR, "hub.py")):
     XK_DIR = os.path.join(XK_DIR, "x_sched", "kernel")
 
+from x_sched.client import job_spec
 from x_sched.kernel import hub as H  # noqa: E402
 from x_sched.kernel import schema as SC  # noqa: E402
 from x_sched.kernel import xctl  # noqa: E402
@@ -51,10 +52,10 @@ class PoolNormalizationTests(unittest.TestCase):
             with open(sp, "w", encoding="utf-8") as fh:
                 fh.write("#!/usr/bin/env bash\n# pools=pool:alpha,pool:beta\n# pin_reason=debug_single_host: smoke\necho ok\n")
             p = argparse.ArgumentParser()
-            xctl.submit_args(p)
+            job_spec.submit_args(p)
             # Passing bare --pools alpha,beta must normalize to ['pool:alpha', 'pool:beta'], not overwrite with ['alpha', 'beta']
             args = p.parse_args(["--name", "smoke-1", "--script", sp, "--pools", "alpha, beta", "--gpu-gib", "8", "--est-h", "0.2"])
-            spec = xctl.spec_from_args(args)
+            spec = job_spec.spec_from_args(args)
             self.assertEqual(spec["header"]["pools"], ["pool:alpha", "pool:beta"])
 
             # Script header with bare # pools=alpha,beta also normalizes
@@ -127,7 +128,7 @@ class PoolNormalizationTests(unittest.TestCase):
                     },
                     fh,
                 )
-            specs = xctl.plan_specs(plan_p)
+            specs = job_spec.plan_specs(plan_p)
             self.assertEqual(specs[0]["header"]["pools"], ["pool:alpha", "pool:beta"])
 
 

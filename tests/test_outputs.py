@@ -15,7 +15,8 @@ from unittest import mock
 from test_portable import Base, by_date
 
 from x_sched import cli, mcp_server
-from x_sched.kernel import hub_http, relay, workdir, xctl
+from x_sched.client import hub_api, job_report
+from x_sched.kernel import hub_http, relay, workdir
 from x_sched.kernel.runstats import err_kind
 
 
@@ -158,7 +159,7 @@ class JobTests(Base):
         return task
 
     def said(self, task) -> str:
-        notes = cli.failure_notes(hub_http.show(self.hub, task.id))
+        notes = job_report.failure_notes(hub_http.show(self.hub, task.id))
         self.assertEqual(len(notes), 1, notes)
         return notes[0]
 
@@ -197,22 +198,22 @@ class JobTests(Base):
         self.finish_on(task, "b")
         doc = hub_http.show(self.hub, "one")
         self.assertEqual((task.state, (project / "results" / "one.txt").read_text()), ("done", "1"))
-        self.assertEqual(cli.copied_to(doc), f"copied to {workdir.tilde(str(project / 'results'))} on pool:a")
+        self.assertEqual(job_report.copied_to(doc), f"copied to {workdir.tilde(str(project / 'results'))} on pool:a")
         self.assertEqual(doc["output_locations"]["paths"], [str(project / "results")])
         self.assertEqual(self.hub.output_paths_on("pool:a", ["a.txt"])[1], [f"{self.a}/a.txt"], "nothing leads out of the workspace")
         self.assertEqual(self.hub.output_paths_on("pool:b", ["a.txt"])[1], [f"{self.b}/a.txt"])
         doc["task"]["status"]["sync"]["paths"] *= 5
-        self.assertIn(" and 2 more on pool:a", cli.copied_to(doc))
+        self.assertIn(" and 2 more on pool:a", job_report.copied_to(doc))
         for state in ("home", "syncing"):
             doc["task"]["status"]["sync"]["state"] = state
-            self.assertEqual(cli.copied_to(doc), "")
+            self.assertEqual(job_report.copied_to(doc), "")
         out = io.StringIO()
-        with mock.patch.object(xctl, "get", side_effect=lambda path: self.hub.view if path == "/v1/snapshot" else (hub_http.show if "/task/" in path else hub_http.why)(self.hub, "one")):
+        with mock.patch.object(hub_api, "get", side_effect=lambda path: self.hub.view if path == "/v1/snapshot" else (hub_http.show if "/task/" in path else hub_http.why)(self.hub, "one")):
             self.hub.publish(time.time(), 0.0, 0)
             with redirect_stdout(out):
                 self.assertEqual(cli.main(["why", "one"]), 0)
             self.assertIn("results: copied to ", out.getvalue())
-            with mock.patch.object(mcp_server, "_hub_client_or_hint", return_value=(mock.Mock(call=lambda _m, path: xctl.get(path)), "")):
+            with mock.patch.object(mcp_server, "_hub_client_or_hint", return_value=(mock.Mock(call=lambda _m, path: hub_api.get(path)), "")):
                 self.assertIn("copied to ", mcp_server._tool_why_job({"name": "one"})["results"])
 
     def test_a_copy_that_somebody_changes_at_once(self):
@@ -249,7 +250,7 @@ class JobTests(Base):
         self.hub.publish(time.time(), 0.0, 0)
         ask = lambda path: self.hub.view if path == "/v1/snapshot" else (hub_http.show if "/task/" in path else hub_http.why)(self.hub, "one")
         out = io.StringIO()
-        with mock.patch.object(xctl, "get", side_effect=ask), redirect_stdout(out), redirect_stderr(out):
+        with mock.patch.object(hub_api, "get", side_effect=ask), redirect_stdout(out), redirect_stderr(out):
             self.assertEqual(cli._wait_for_jobs(["one"], False)["one"]["why"], [self.said(task)])
             self.assertEqual(out.getvalue().count(self.said(task)), 1)
             self.assertEqual(cli.main(["why", "one"]), 0)

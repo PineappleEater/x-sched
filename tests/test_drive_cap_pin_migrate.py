@@ -18,6 +18,7 @@ import unittest
 from unittest import mock
 
 
+from x_sched.client import hub_api
 from x_sched.kernel import agent as A  # noqa: E402
 from x_sched.kernel import hub as H  # noqa: E402
 from x_sched.kernel import solver  # noqa: E402
@@ -317,13 +318,13 @@ class DriveCapPinMigrateTests(unittest.TestCase):
     def test_xctl_migrate_output_includes_hosts_when_pinned(self):
         fake_host_resp = {'pools': ['pool:shared'], 'hdr': {'target_hosts': ['node-1']}}
         fake_pool_resp = {'pools': ['pool:shared'], 'hdr': {}}
-        with mock.patch.object(xctl, 'post', return_value=fake_host_resp), \
+        with mock.patch.object(hub_api, 'post', return_value=fake_host_resp), \
              mock.patch('builtins.print') as mprint:
             xctl.main(['migrate', 'job-a', '--to', 'node-1', '--replace'])
             out = json.loads(mprint.call_args[0][0])
             self.assertEqual(out['job-a'], {'pools': ['pool:shared'], 'hosts': ['node-1']})
 
-        with mock.patch.object(xctl, 'post', return_value=fake_pool_resp), \
+        with mock.patch.object(hub_api, 'post', return_value=fake_pool_resp), \
              mock.patch('builtins.print') as mprint:
             xctl.main(['migrate', 'job-a', '--to', 'pool:shared', '--replace'])
             out = json.loads(mprint.call_args[0][0])

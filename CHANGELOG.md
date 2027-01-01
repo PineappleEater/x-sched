@@ -43,6 +43,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`# outputs=` can name a directory that has files of earlier jobs.** Such a job failed. Now each path needs at least one new file, and `# expect_files=` is the least number of new files. `strict_outputs: true`, the default with `policy_profile: strict-lab`, keeps the old rules.
 - **Words in a path no longer decide what a job may do.** By default, jobs were rejected if their script named a path with `test`, `private` or `keys` in it, such as `data/test`. Outputs with such names stayed on their node and could end as `outputs_missing`. This is now off, except with `policy_profile: strict-lab`. `defaults.script_path_guard: true` turns it on after the next `x-sched up`. It is separate from `no_privacy_rules`.
 - Jobs on Colab get all of their code, and the log names files that are held back because their names look like credentials, such as `hf_tokens` or `passwords.txt`. `tokenizer.json`, `tests/` and paths with `mimic` were left out without a word. To keep your own names off Colab, use `colab.red_patterns` or `privacy_hard_exclude`.
+- For those who import x-sched: what `x-sched`, `xctl` and the MCP server share is now in `x_sched.client`, also the former `x_sched.sweep` and `x_sched.user_errors`. `from x_sched.kernel.xctl import get, post` still works.
 
 ### Fixed
 
@@ -116,6 +117,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `scripts/deploy_prod.sh`. It started the Hub in a way that `x-sched up` and `down` did not recognize. [Updating x-sched](docs/operations.md#updating-x-sched) says how to do it.
 - `examples/single-machine` and `examples/multi-node-lab`. `x-sched init` writes these files.
 - The sections `ui`, `line_rules` and `line_exact` of `cluster.json` are no longer documented, because they had no effect. `line_prefixes` tells the dashboard under which line it shows a job.
+- The options `--watch-eta` and `--on-timeout` of `xctl submit` and `xctl plan`. They needed a script that is not part of x-sched, and did nothing without it.
 - Code that nothing used: among others `x_sched.kernel.view`, and functions in `resumable_transfer` and `cluster`.
 
 ## [3.4.1] - 2026-12-26

@@ -1,4 +1,5 @@
 """The guides name what exists: their links work, and the map of the code base has every module."""
+import importlib
 import re
 import unittest
 from pathlib import Path
@@ -41,6 +42,16 @@ class GuideTests(unittest.TestCase):
                     if anchor and there.suffix == ".md":
                         self.assertIn(anchor, anchors(there), "no such heading")
         self.assertGreater(seen, 100)
+
+    def test_python_in_the_guides_imports_what_exists(self):
+        found = {("x_sched.kernel.xctl", "get"), ("x_sched.kernel.xctl", "post")}                      # in the guides up to 3.4.1
+        for page in GUIDES:
+            for module, names in re.findall(r"\bfrom (x_sched[\w.]*) import ([\w, ]+)", page.read_text(encoding="utf-8")):
+                found.update((module, name.split(" as ")[0].strip()) for name in names.split(","))
+        for module, name in sorted(found):
+            with self.subTest(module=module, name=name):
+                self.assertTrue(hasattr(importlib.import_module(module), name) or importlib.import_module(f"{module}.{name}"))
+        self.assertGreater(len(found), 10)
 
     def test_the_map_of_the_code_base_has_every_module(self):
         code_map, kit = ((ROOT / f).read_text(encoding="utf-8") for f in ("docs/architecture.md", "x_sched/perf_kit/README.md"))

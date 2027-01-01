@@ -8,7 +8,7 @@ import re
 import shlex
 from pathlib import Path
 
-from .kernel.workdir import absolute
+from ..kernel.workdir import absolute
 
 
 def _configs(patterns: list[str], workdir: str = "") -> list[str]:

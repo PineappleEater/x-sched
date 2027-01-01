@@ -86,11 +86,6 @@ class Guard(unittest.TestCase):
         self.assertEqual(self.posts, [])
         self.assertFalse(os.path.exists(g.state_path(self.ws)))
 
-    def test_fam_root_matches_perf_gate(self):
-        from x_sched.gates import perf_gate
-        for n in ('vision-stdoff-ret-physformer-f1-mcd-0-400-v14', 'exp-rsa-local-c24-rp-q314b-s0-n10-c4-v4', 'a-b-r2'):
-            self.assertEqual(g.fam_root(n), perf_gate.fam_root(n))
-
 
 class OverCores(Guard):
     """Avg CPU > 1.2x granted and >= 2 cores over -> alert line once per 60 min; covers GPU and CPU jobs; does not mark family."""

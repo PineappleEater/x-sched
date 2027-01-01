@@ -5,7 +5,8 @@ import unittest
 from unittest.mock import Mock, patch
 
 from x_sched import cli, mcp_server
-from x_sched.kernel import agent, schema, xctl
+from x_sched.client import hub_api
+from x_sched.kernel import agent, schema
 
 
 class FirstJob(unittest.TestCase):
@@ -20,7 +21,7 @@ class FirstJob(unittest.TestCase):
             (["--cpu-only", "--cpu", "3"], {"cpu_only": True, "cpu": 3}, 3),
             ([], {}, 4),
         ]:
-            with self.subTest(args=args), patch.object(xctl, "post", return_value={}) as post:
+            with self.subTest(args=args), patch.object(hub_api, "post", return_value={}) as post:
                 with contextlib.redirect_stdout(io.StringIO()):
                     self.assertEqual(cli.main(["run", *args, "--", "echo", "ok"]), 0)
                 self.assertEqual(post.call_args.args[1]["tasks"][0]["header"]["cpu"], expected)

@@ -14,8 +14,9 @@ from own_home import setUpModule  # noqa: F401
 from test_calib_pin import Base, round_
 
 from x_sched import cli, mcp_server
+from x_sched.client import hub_api, job_command, job_report, job_spec
 from x_sched.gates import audit, perf_gate
-from x_sched.kernel import cluster, hub_http, schema, xctl
+from x_sched.kernel import agent, cluster, hub_http, schema, xctl
 
 
 def call(tool: str, **args) -> dict:
@@ -58,7 +59,7 @@ class ArgumentTests(unittest.TestCase):
             mcp_server.serve_stdio(io.BytesIO((ask(1, "tools/call", name="why_job", arguments={"name": "a\udcff"}) + "\n" + ask(2, "ping") + "\n").encode()), out)
         first, second = map(json.loads, out.getvalue().splitlines())
         self.assertEqual((json.loads(first["result"]["content"][0]["text"]), second["id"]), (json.loads(said), 2), "the next question is answered as well")
-        client = xctl.Client("http://hub.example", "me", b"k")
+        client = agent.Client("http://hub.example", "me", b"k")
         with mock.patch.object(client.opener, "open", side_effect=OSError("no such job")) as asked, self.assertRaisesRegex(OSError, "no such job"):
             client.call("GET", "/v1/why/a\udcff\u00e9")
         self.assertEqual(asked.call_args[0][0].full_url, "http://hub.example/v1/why/a%FF%C3%A9")
@@ -69,7 +70,7 @@ class ArgumentTests(unittest.TestCase):
             res = call("cancel_job", names=["runs", "over"])
         self.assertEqual(([r["name"] for r in res["cancelled"]], [r["name"] for r in res["had_already_ended"]], res["ok"]), (["runs"], ["over"], True))
         out = io.StringIO()
-        with mock.patch.object(xctl, "post", side_effect=lambda _p, body: dict(task=body["task"], state=state[body["task"]])), redirect_stdout(out):
+        with mock.patch.object(hub_api, "post", side_effect=lambda _p, body: dict(task=body["task"], state=state[body["task"]])), redirect_stdout(out):
             self.assertEqual(cli.main(["cancel", "runs", "over", "--json"]), 0)
         doc = json.loads(out.getvalue())
         self.assertEqual(([r["name"] for r in doc["cancelled"]], [r["name"] for r in doc["had_already_ended"]]), (["runs"], ["over"]))
@@ -90,12 +91,12 @@ class HeaderTests(unittest.TestCase):
             sent = []
             post = lambda _p, body, actor=None: sent.extend(body["tasks"]) or dict(accepted=[t["name"] for t in body["tasks"]], rejected={})
             client = mock.Mock(call=lambda _m, path, body: post(path, body))
-            with mock.patch.object(xctl, "post", side_effect=post), mock.patch.object(xctl, "stamp_provenance", return_value="me"), \
+            with mock.patch.object(hub_api, "post", side_effect=post), mock.patch.object(job_spec, "stamp_provenance", return_value="me"), \
                     mock.patch.object(mcp_server, "_hub_client_or_hint", return_value=(client, "")):
                 for args in (["./job.sh"], ["--", "bash", "job.sh", "3"]):
                     err = io.StringIO()
                     with redirect_stdout(io.StringIO()), redirect_stderr(err):
-                        self.assertEqual(cli._cmd_run(["-C", str(here), *args]), 0)
+                        self.assertEqual(cli.cmd_run(["-C", str(here), *args]), 0)
                     self.assertIn("Warning: `# output=` in job.sh is not a header of x-sched, so it has no effect. Did you mean `# outputs=`?", err.getvalue())
                 for args in ({"script_path": "job.sh"}, {"cmd": "bash job.sh 3"}):
                     res = mcp_server._tool_run_job({**args, "workdir": str(here)})
@@ -122,24 +123,24 @@ class HeaderTests(unittest.TestCase):
             for cmd in (["./train.py"], ["python", "-u", "train.py", "--data", "other.py"], ["python train.py | tee log.txt"], ["torchrun", "--nproc_per_node=2", "train.py"], ["python3 train.py>log"],
                         ["A=1 B=2 python train.py;echo"], ["python3.11", str(here / "train.py")], ["cp other.py x.py && uv run train.py"], ['$PYTHON "train.py"'], ["taskset -c 0 python train.py"],
                         ["pipenv", "run", "python", "train.py"], ["(python train.py)"], ["set -e\npython train.py"]):
-                self.assertEqual(cli.unread_headers(cmd, td), said, cmd)
+                self.assertEqual(job_command.unread_headers(cmd, td), said, cmd)
             for cmd in ("cd sub && python deep.py", "cd sub\npython deep.py"):
-                self.assertEqual(cli.unread_headers([cmd], td), ["x-sched reads headers only from .sh scripts, so `# gpu_gib=3` in deep.py has no effect. Write it into a .sh script that runs deep.py, and submit that"])
+                self.assertEqual(job_command.unread_headers([cmd], td), ["x-sched reads headers only from .sh scripts, so `# gpu_gib=3` in deep.py has no effect. Write it into a .sh script that runs deep.py, and submit that"])
             (here / "my run.py").write_text("# gpu_gib=3\n")
-            self.assertIn("in my run.py has", cli.unread_headers(["python", "my run.py"], td)[0])
+            self.assertIn("in my run.py has", job_command.unread_headers(["python", "my run.py"], td)[0])
             for cmd in (["python", "other.py"], ["python", "-m", "train"], ["python", "none.py"], ["bash", "job.sh"], ["true"], ["echo 'open"], ["cp", "train.py", "x.py"], ["A=1 cat train.py | wc -l"], ["git", "add", "train.py"]):
-                self.assertEqual(cli.unread_headers(cmd, td), [], cmd)
+                self.assertEqual(job_command.unread_headers(cmd, td), [], cmd)
             for cmd in (["bash", "job.sh", "3"], ["bash job.sh 3 | tee log.txt"], ["./job.sh 3"]):
-                path, lines = cli.called_script(cmd, td)
+                path, lines = job_command.called_script(cmd, td)
                 self.assertEqual((os.path.realpath(path), lines), (str(here / "job.sh"), ["# gpu_gib=6"]), cmd)
-            self.assertEqual(cli.called_script(["echo 'bash job.sh"], td), ("", []))
+            self.assertEqual(job_command.called_script(["echo 'bash job.sh"], td), ("", []))
             err, sent = io.StringIO(), []
             post = lambda _p, body, actor=None: sent.extend(body["tasks"]) or dict(accepted=[t["name"] for t in body["tasks"]], rejected={})
-            with mock.patch.object(xctl, "post", side_effect=post), mock.patch.object(xctl, "stamp_provenance", return_value="me"), redirect_stdout(io.StringIO()), redirect_stderr(err), \
+            with mock.patch.object(hub_api, "post", side_effect=post), mock.patch.object(job_spec, "stamp_provenance", return_value="me"), redirect_stdout(io.StringIO()), redirect_stderr(err), \
                     mock.patch.object(mcp_server, "_hub_client_or_hint", return_value=(mock.Mock(call=lambda _m, path, body: post(path, body)), "")):
-                self.assertEqual(cli._cmd_run(["-C", td, "--", "bash job.sh 3 | cat"]), 0)
+                self.assertEqual(cli.cmd_run(["-C", td, "--", "bash job.sh 3 | cat"]), 0)
                 self.assertEqual(sent[-1]["header"]["gpu_gib"], 6.0)
-                self.assertEqual(cli._cmd_run(["-C", td, "--", "python", "train.py"]), 0)
+                self.assertEqual(cli.cmd_run(["-C", td, "--", "python", "train.py"]), 0)
                 self.assertIn(said[0], mcp_server._tool_run_job({"cmd": "cd . && python train.py", "workdir": td})["warnings"])
             self.assertIn(f"Warning: {said[0]}\n", err.getvalue())
 
@@ -152,8 +153,8 @@ class ArrayTests(unittest.TestCase):
                            ([row("failed", 1), row("failed", 137), row("failed", 1), row("failed"), row("failed", -1), row("cancelled")],
                             "0 of 6 items done; 1 cancelled; items 0, 2 failed with exit code 1; item 1 failed with exit code 137; items 3, 4 failed because its worker stopped"),
                            ([row("failed", 1)] * 12, "0 of 12 items done; items 0, 1, 2, 3, 4, 5, 6, 7, 8, 9 and 2 more failed with exit code 1")):
-            self.assertEqual(cli.item_progress(dict(items=rows)), said)
-        self.assertEqual(cli.item_progress({"items": None}), "")
+            self.assertEqual(job_report.item_progress(dict(items=rows)), said)
+        self.assertEqual(job_report.item_progress({"items": None}), "")
 
     def test_why(self):
         worker = lambda host, state, reason="": dict(id=host, host=host, slot=f"{host}/cpu", state=state, reason=reason, started_ts=1.0, rc=0 if state == "done" else 1)
@@ -165,7 +166,7 @@ class ArrayTests(unittest.TestCase):
                  ["1 of 2 items done; item 1 failed with exit code 3", "x-sched ctl retry j for the failed items"], ["before", "stopped", "items: 1"])):
             answers = {"/v1/why/j": dict(state=state), "/v1/task/j": dict(task=dict(id="j", state=state, hdr={}), items=items, attempts=attempts), "/v1/snapshot": {}, "/v1/telemetry": {}}
             out = io.StringIO()
-            with mock.patch.object(xctl, "get", side_effect=answers.get), redirect_stdout(out):
+            with mock.patch.object(hub_api, "get", side_effect=answers.get), redirect_stdout(out):
                 self.assertEqual(cli.main(["why", "j"]), 0)
             for text in shown:
                 self.assertIn(text, out.getvalue())
@@ -174,7 +175,7 @@ class ArrayTests(unittest.TestCase):
             client = mock.Mock(call=lambda _method, path: answers[path])
             with mock.patch.object(mcp_server, "_hub_client_or_hint", return_value=(client, "")):
                 found = mcp_server._tool_why_job({"name": "j"})
-            self.assertEqual((found["items"], [p for p in found["problems"] if "items" in p]), (said := cli.item_progress(dict(items=items)), [said] if state == "failed" else []))
+            self.assertEqual((found["items"], [p for p in found["problems"] if "items" in p]), (said := job_report.item_progress(dict(items=items)), [said] if state == "failed" else []))
 
 
 class HubAnswerTests(Base):
@@ -201,7 +202,7 @@ class HubAnswerTests(Base):
         self.assertNotIn("access", self.hub.view["slots"]["a/cpu"])
         out = io.StringIO()
         with mock.patch.object(mcp_server, "_hub_client_or_hint", return_value=(mock.Mock(call=lambda *_: self.hub.view), "")), redirect_stdout(out), \
-                mock.patch.object(xctl, "get", side_effect=lambda _p: self.hub.view):
+                mock.patch.object(hub_api, "get", side_effect=lambda _p: self.hub.view):
             slots = {s["slot"]: s for n in call("cluster_status")["nodes"].values() for s in n["slots"]}
             self.assertEqual(xctl.main(["status"]) or 0, 0)
         self.assertEqual((slots["a/0"]["access"], slots["a/0"]["note"]), ("lent", "deadline"))
@@ -212,7 +213,7 @@ class HubAnswerTests(Base):
         doc = dict(state="pending", hosts=[dict(host="a", reason="gang needs 2 GPUs, only 1/2 fit now", slots=["a/0: fits now", "a/1: lent to others (deadline)"])])
         answers = {"/v1/why/j": doc, "/v1/task/j": dict(task={}, attempts=[]), "/v1/snapshot": {}}
         out = io.StringIO()
-        with mock.patch.object(xctl, "get", side_effect=answers.get), redirect_stdout(out):
+        with mock.patch.object(hub_api, "get", side_effect=answers.get), redirect_stdout(out):
             self.assertEqual(cli.main(["why", "j"]), 0)
         self.assertIn("the job needs 2 GPUs at once, and 1 can take it now. About another one: lent to others (deadline)", out.getvalue())
 
@@ -267,7 +268,7 @@ class FilesOfTheUserTests(unittest.TestCase):
         self.assertIn("x-sched deletes none there. ~/.xkernel has logs and code, ~/work the projects and their results", sys.stdout.getvalue())
 
     def test_why_without_the_pin_as_json(self):
-        with mock.patch.object(xctl, "get", side_effect=lambda path: {"asked": path}):
+        with mock.patch.object(hub_api, "get", side_effect=lambda path: {"asked": path}):
             self.assertEqual(cli.main(["why", "j", "--unpin", "--json"]), 0)
         import sys
         self.assertEqual(json.loads(sys.stdout.getvalue()), {"asked": "/v1/why/j?unpin=1"})

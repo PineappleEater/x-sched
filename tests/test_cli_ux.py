@@ -20,10 +20,10 @@ from pathlib import Path
 from unittest import mock
 
 from x_sched import cli as xcli
+from x_sched.client import hub_api, job_command
 from x_sched.kernel import cluster as cluster_mod
 from x_sched.kernel import hub as hub_mod
 from x_sched.kernel import hub_http
-from x_sched.kernel import xctl
 
 
 def _free_port() -> int:
@@ -45,13 +45,13 @@ class CliUxTests(unittest.TestCase):
             self.assertIn(cmd, txt)
 
     def test_parse_gib_and_auto_job_name(self):
-        self.assertAlmostEqual(xcli._parse_gib("12G"), 12.0)
-        self.assertAlmostEqual(xcli._parse_gib("16GiB"), 16.0)
-        self.assertAlmostEqual(xcli._parse_gib("4096M"), 4.0)
-        self.assertAlmostEqual(xcli._parse_gib("0"), 0.0)
-        name = xcli._auto_job_name(["python3", "train_resnet.py", "--lr", "1e-3"])
+        self.assertAlmostEqual(job_command.parse_gib("12G"), 12.0)
+        self.assertAlmostEqual(job_command.parse_gib("16GiB"), 16.0)
+        self.assertAlmostEqual(job_command.parse_gib("4096M"), 4.0)
+        self.assertAlmostEqual(job_command.parse_gib("0"), 0.0)
+        name = job_command.auto_job_name(["python3", "train_resnet.py", "--lr", "1e-3"])
         self.assertTrue(name.startswith("train-resnet-"), name)
-        name2 = xcli._auto_job_name(["torchrun", "--nproc_per_node=2", "finetune.py"])
+        name2 = job_command.auto_job_name(["torchrun", "--nproc_per_node=2", "finetune.py"])
         self.assertTrue(name2.startswith("finetune-"), name2)
 
     def test_client_auto_discovers_xctl_json_without_env_sh(self):
@@ -71,7 +71,7 @@ class CliUxTests(unittest.TestCase):
             clean_env = {k: v for k, v in os.environ.items() if k not in ("XK_HUB", "XK_KEY_FILE", "XK_ID", "XK_CLUSTER_CONFIG")}
             clean_env["XK_STATE_DIR"] = str(sdir)
             with mock.patch.dict(os.environ, clean_env, clear=True):
-                hub_url, who, key_file = xctl.resolve_client_config()
+                hub_url, who, key_file = hub_api.resolve_client_config()
                 self.assertEqual(hub_url, f"http://127.0.0.1:{port}")
                 self.assertEqual(who, "admin")
                 self.assertEqual(Path(key_file).resolve(), (sdir / "keys" / "admin.key").resolve())

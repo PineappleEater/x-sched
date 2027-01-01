@@ -10,6 +10,7 @@ import time
 import unittest
 from unittest import mock
 
+from x_sched.client import checks
 from x_sched.kernel import hub as H  # noqa: E402
 from x_sched.kernel import relay as R  # noqa: E402
 from x_sched.kernel import solver  # noqa: E402
@@ -509,15 +510,14 @@ class Gate(Base):
         self.assertIn('>=300 GB', self.rej('h2', '#!/bin/bash\n# machines=a\n# needs=small\n# pin_reason=huge_data: big\ntrue\n')[0])
 
     def test_xctl_gate(self):
-        from x_sched.kernel import xctl
         old_prof = os.environ.get('XK_POLICY_PROFILE')
         os.environ['XK_POLICY_PROFILE'] = 'strict-lab'
         try:
             with self.assertRaises(SystemExit) as cm:
-                xctl.pin_check([dict(name='x', script='#!/bin/bash\n# machines=gpu-node-a\n# pin_reason=data_local_only: c\ntrue\n', header={})])
+                checks.pin_check([dict(name='x', script='#!/bin/bash\n# machines=gpu-node-a\n# pin_reason=data_local_only: c\ntrue\n', header={})])
             self.assertIn('PIN_REASON_RETIRED', str(cm.exception.code))
-            xctl.pin_check([dict(name='y', script='#!/bin/bash\n# machines=gpu-node-a\n# pin_reason=hw_timing_fairness: t\ntrue\n', header={})])
-            xctl.pin_check([dict(name='z', script='#!/bin/bash\n# env=vol-venv-vision\n# outputs=a\ntrue\n', header={})])
+            checks.pin_check([dict(name='y', script='#!/bin/bash\n# machines=gpu-node-a\n# pin_reason=hw_timing_fairness: t\ntrue\n', header={})])
+            checks.pin_check([dict(name='z', script='#!/bin/bash\n# env=vol-venv-vision\n# outputs=a\ntrue\n', header={})])
         finally:
             if old_prof is None:
                 os.environ.pop('XK_POLICY_PROFILE', None)

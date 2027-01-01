@@ -11,8 +11,9 @@ from pathlib import Path
 from unittest import mock
 
 from x_sched import cli
+from x_sched.client import hub_api
 from x_sched.gates import auto_guard, gpu_idle_guard as guard
-from x_sched.kernel import cluster, xctl
+from x_sched.kernel import cluster
 
 
 class AutoGuardTests(unittest.TestCase):
@@ -106,13 +107,13 @@ class AutoGuardTests(unittest.TestCase):
 
     def test_manual_and_breaker_holds_are_preserved(self):
         for record in ({"reason": "manual"}, {"kind": "import"}, {"kind": "perf", "reason": "operator"}):
-            with mock.patch.object(xctl, "post", return_value={"holds": {"train": record}}) as post:
+            with mock.patch.object(hub_api, "post", return_value={"holds": {"train": record}}) as post:
                 self.assertFalse(guard._hub_family("train", "hold"))
                 self.assertFalse(guard._hub_family("train", "resume"))
                 self.assertEqual([c.args[1]["action"] for c in post.call_args_list], ["list", "list"])
 
     def test_stale_empty_and_cpu_only_snapshots_skip_tick(self):
-        with mock.patch.object(xctl, "client") as client, mock.patch.object(guard, "tick") as tick:
+        with mock.patch.object(hub_api, "client") as client, mock.patch.object(guard, "tick") as tick:
             cpu = {k: dict(t, gpu_gib=0) for k, t in self.tasks.items()}
             client.return_value.call.side_effect = [{}, dict(self.snap, ts=self.now - 600),
                                                     dict(self.snap, tasks=cpu), self.snap]

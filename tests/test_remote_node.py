@@ -25,7 +25,8 @@ from unittest import mock
 from test_config_rules import _make_hub
 
 from x_sched import cli, mcp_server
-from x_sched.kernel import cluster, xctl
+from x_sched.client import hub_api
+from x_sched.kernel import agent, cluster
 
 FAKE_SSH = """#!/bin/bash
 for arg in "$@"; do
@@ -133,7 +134,7 @@ class ClusterCase(unittest.TestCase):
 
     def finish(self, name: str) -> dict:
         for _ in range(300):
-            doc = xctl.get(f"/v1/task/{name}")
+            doc = hub_api.get(f"/v1/task/{name}")
             if doc["task"]["state"] in ("done", "failed"):
                 return doc
             time.sleep(0.1)
@@ -173,7 +174,7 @@ class RemoteNodeTests(ClusterCase):
         doc = self.finish("hello")
         self.assertEqual((doc["task"]["state"], doc["attempts"][-1]["host"]), ("done", "gpu01"), doc["attempts"])
         self.assertFalse((self.remote / "~").exists(), "~ in the state path must be expanded")
-        disks = self.wait(lambda: xctl.get("/v1/telemetry")["hosts"].get("gpu01", {}).get("disks"))
+        disks = self.wait(lambda: hub_api.get("/v1/telemetry")["hosts"].get("gpu01", {}).get("disks"))
         self.assertEqual([d["path"] for d in disks], ["~/workspace"], "the dashboard shows how full it is")
         shown, run = [], subprocess.run
         with mock.patch.object(subprocess, "run", side_effect=lambda cmd: shown.append(run(cmd, capture_output=True, text=True)) or shown[0]):
@@ -192,7 +193,7 @@ class RemoteNodeTests(ClusterCase):
             cli.main(["run", "--cpu-only", "-n", "wait", "--", "sleep", "2"])
             cli.main(["run", "--cpu-only", "--node", "gpu01", "-n", "make", "--after", "wait", "make.sh"])
             cli.main(["run", "--cpu-only", "--node", "gpu01", "-n", "read", "--after", "make", "--", "cat out.txt"])
-        self.wait(lambda: xctl.get("/v1/task/wait")["task"]["state"] in ("running", "done"))
+        self.wait(lambda: hub_api.get("/v1/task/wait")["task"]["state"] in ("running", "done"))
         os.rename(pipe, self.home / "pipe2")                              # both nodes share this disk: hide it from gpu01
         self.assertEqual(self.finish("read")["attempts"][-1]["cwd"], str(self.remote / "workspace" / "pipe"))
         self.assertEqual((self.remote / ".xkernel" / "agent-gpu01" / "logs" / "read.log").read_text().splitlines()[-1], "made")
@@ -209,7 +210,7 @@ class RemoteNodeTests(ClusterCase):
             cli.main(["run", "--cpu-only", "-n", "hold", "--", "sleep", "3"])
             cli.main(["run", "--cpu-only", "-n", "moved", "--after", "hold", "--", sys.executable, "show.py"])
         for _ in range(100):                                              # a directory must not disappear while a job starts there
-            if xctl.get("/v1/task/hold")["task"]["state"] == "running":
+            if hub_api.get("/v1/task/hold")["task"]["state"] == "running":
                 break
             time.sleep(0.1)
         (self.home / "proj").rename(self.home / "elsewhere")              # both nodes share this disk: hide it from gpu01
@@ -238,7 +239,7 @@ class RemoteNodeTests(ClusterCase):
         res = self.up(path)
         self.assertEqual((res["hub"]["status"], res["panel"]["status"]), ("restarted", "restarted"))
         self.assertNotEqual(res["panel"]["url"], again["panel"]["url"])
-        self.assertIn("hosts", xctl.Client(res["hub"]["url"], "panel", (self.state / "keys" / "panel.key").read_bytes().strip()).call("GET", "/v1/snapshot"))
+        self.assertIn("hosts", agent.Client(res["hub"]["url"], "panel", (self.state / "keys" / "panel.key").read_bytes().strip()).call("GET", "/v1/snapshot"))
 
     def test_a_node_that_is_removed(self):
         path = self.start(panel=False)
@@ -250,13 +251,13 @@ class RemoteNodeTests(ClusterCase):
                 cli.main(["run", "--cpu-only", "--node", node, "-n", name, "--", f"until [ -e {self.root}/end ]; do sleep 0.1; done"])
             for name, node in (("stuck", "gpu01"), ("free", "box")):
                 cli.main(["ctl", "submit", "--name", name, "--after", "long", "--machines", node, "--pin-reason", "test", "--gpu-gib", "0", "--cmd", "true"])
-            self.wait(lambda: {xctl.get(f"/v1/task/{name}")["task"]["state"] for name in ("long", "elsewhere")} == {"running"})
+            self.wait(lambda: {hub_api.get(f"/v1/task/{name}")["task"]["state"] for name in ("long", "elsewhere")} == {"running"})
             self.assertEqual(cli.main(["node", "rm", "gpu01"]), 0)
             self.assertEqual(cli.main(["run", "--cpu-only", "--node", "gpu01", "-n", "next", "--", "true"]), 1)
         self.assertIn("Removed node gpu01 (remaining: box)\n  Note:   jobs still run there: long. They go on, but x-sched follows them only if you add the node again\n"
                       "  Note:   jobs that may only run there wait: stuck. Cancel them, or add the node again\n", out.getvalue())
         self.assertIn("Rejected next: UNKNOWN_POOL: no node or pool named gpu01", out.getvalue())
-        self.assertEqual(list(xctl.get("/v1/snapshot")["hosts"]), ["box"])
+        self.assertEqual(list(hub_api.get("/v1/snapshot")["hosts"]), ["box"])
         for _ in range(50):
             if not (cluster._pid_alive(agent) or cluster._pid_alive(tunnel)):
                 break
@@ -273,7 +274,7 @@ class RemoteNodeTests(ClusterCase):
             self.assertEqual(cli.main(["node", "rm", "gpu01", "--no-deploy"]), 0)
         self.assertEqual(list(json.loads(path.read_text())["nodes"]), ["box"])
         self.assertTrue(cluster._pid_alive(int(agent.read_text())))
-        self.assertIn("gpu01", xctl.get("/v1/snapshot")["hosts"], "nobody has told the Hub")
+        self.assertIn("gpu01", hub_api.get("/v1/snapshot")["hosts"], "nobody has told the Hub")
         path.write_text(doc)
         other = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
         self.addCleanup(lambda: (other.kill(), other.wait()))
@@ -329,7 +330,7 @@ class ReconnectTests(ClusterCase):
             return None
 
     def heard_since(self, at: float) -> bool:
-        gpu01 = xctl.get("/v1/snapshot")["hosts"].get("gpu01") or {"last": 0}
+        gpu01 = hub_api.get("/v1/snapshot")["hosts"].get("gpu01") or {"last": 0}
         return gpu01["last"] > at and not gpu01["stale"]
 
     def refuse(self, text: str) -> Path:
@@ -349,7 +350,7 @@ class ReconnectTests(ClusterCase):
         self.wait(lambda: self.heard_since(at))
         self.assertNotEqual(int(agent.read_text()), old_agent)
         self.wait(lambda: self.said().endswith(" gpu01: connected again\n"))
-        self.assertEqual(xctl.get("/v1/snapshot")["offline"], {})
+        self.assertEqual(hub_api.get("/v1/snapshot")["offline"], {})
 
         slept = self.tunnel()                                             # the process is still there, but nothing gets through
         (self.root / "bin" / "dead").write_text(str(slept))
@@ -413,7 +414,7 @@ class ReconnectTests(ClusterCase):
         ssh = self.ssh.read_text()
         with redirect_stdout(io.StringIO()):
             cli.main(["run", "--cpu-only", "--node", "gpu01", "-n", "long", "--", "sleep", "60"])
-        self.wait(lambda: xctl.get("/v1/task/long")["task"]["state"] == "running")
+        self.wait(lambda: hub_api.get("/v1/task/long")["task"]["state"] == "running")
         tries = self.refuse("me@gpu01: Permission denied (publickey).")
         res = cluster.deploy_cluster(path)                                # the tunnel is still there
         self.assertEqual((res["ok"], res["nodes_online"], res["offline"], res["warnings"]),
@@ -438,7 +439,7 @@ class ReconnectTests(ClusterCase):
             cli.main(["run", "--cpu-only", "--node", "gpu01", "-n", "late", "--", "true"])
             self.wait(lambda: cli.main(["why", "late"]) == 0)
             cli.main(["why", "long"])
-        self.assertIn("gpu01 has not reported for", xctl.get("/v1/task/long")["attempts"][0]["notes"][0])
+        self.assertIn("gpu01 has not reported for", hub_api.get("/v1/task/long")["attempts"][0]["notes"][0])
         said = "me@gpu01: Permission denied (publickey). x-sched has stopped trying. When `ssh gpu01` works without a password, run `x-sched up`"
         self.assertEqual(out.getvalue().count(said), 3, out.getvalue())
         self.assertRegex(out.getvalue(), "placed on gpu01/cpu.*\n  note: gpu01 has not reported for [0-9]+ s: me@gpu01: Permission denied")
@@ -447,9 +448,9 @@ class ReconnectTests(ClusterCase):
         self.set_ssh(ssh)
         self.assertEqual(self.up(path)["nodes_online"], ["box", "gpu01"])
         self.assertEqual(self.finish("late")["task"]["state"], "done")
-        long = xctl.get("/v1/task/long")
+        long = hub_api.get("/v1/task/long")
         self.assertEqual((long["task"]["state"], long["attempts"][0]["notes"], len(long["attempts"])), ("running", [], 1))
-        xctl.post("/v1/cancel", {"task": "long"})
+        hub_api.post("/v1/cancel", {"task": "long"})
         self.assertEqual(cluster.offline_nodes(self.state), {})
 
     def test_a_node_that_was_off_when_the_cluster_started(self):

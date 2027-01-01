@@ -25,8 +25,10 @@ from test_providers import _make_hub as make_cloud_hub
 from test_remote_node import ClusterCase
 
 from x_sched import cli, mcp_server
+from x_sched.client import code_files, hub_api, job_command, job_report, job_spec, send_code
 from x_sched.kernel import agent as A
 from x_sched.kernel import hub_http, schema, workdir, xctl
+from x_sched.kernel.secret_names import SOURCE_EXT
 
 SHOW = "import os; print('{}', os.getcwd() == os.environ['XP_WORK'] == os.environ['PWD'], os.environ['XP_WORK'])\n"
 
@@ -105,7 +107,7 @@ class SubmitDirectoryTests(ClusterCase):
         self.assertIn("box: exit code 127: no-such-command: com", self.cli("run", "--cpu-only", "--wait", "-n", "typo", "--", "no-such-command", code=127))
         self.assertEqual(len(self.finish("typo")["attempts"]), 1, "a missing command is not retried on the same node")
         lost, ran = dict(host="a", state="lost", reason="lost: workdir missing on host: /p"), dict(host="b", state="failed", reason="rc=1")
-        self.assertEqual(["--code" in " ".join(cli.failure_notes(dict(attempts=x))) for x in ([lost], [lost, ran])], [True, False])
+        self.assertEqual(["--code" in " ".join(job_report.failure_notes(dict(attempts=x))) for x in ([lost], [lost, ran])], [True, False])
 
     def test_run_sends_the_code_if_asked(self):
         (self.b / "show.py").rename(self.b / "m.py")
@@ -120,7 +122,7 @@ class SubmitDirectoryTests(ClusterCase):
         self.cli(*run[:2], "-n", "copy", "--after", "hold", *run[2:])
         res = mcp_server._tool_run_job({"cmd": "python3 m.py", "code": ["."], "cpu_only": True, "name": "agent", "after": ["hold"], "workdir": str(self.b)})
         self.assertIn("a copy on another node", res["runs_in"])
-        while xctl.get("/v1/task/hold")["task"]["state"] not in ("running", "done"):
+        while hub_api.get("/v1/task/hold")["task"]["state"] not in ("running", "done"):
             time.sleep(0.05)
         self.b.rename(self.home / "moved")
         self.cd(self.home)
@@ -170,7 +172,7 @@ class SubmitDirectoryTests(ClusterCase):
         (self.a / "b" / "show.py").write_text("print('mine')")
         doc = self.finish("tied")
         self.assertEqual(doc["task"]["state"], "failed")
-        self.assertIn(f"box: code snapshot would replace show.py in {self.a / 'b'}, which x-sched did not write", cli.failure_notes(doc))
+        self.assertIn(f"box: code snapshot would replace show.py in {self.a / 'b'}, which x-sched did not write", job_report.failure_notes(doc))
         (self.a / "b" / "show.py").unlink()
         with redirect_stdout(io.StringIO()):
             xctl.main(["retry", "tied"])
@@ -230,7 +232,7 @@ class SettleDirTests(unittest.TestCase):
         for name, text in files.items():
             (pack / name).parent.mkdir(parents=True, exist_ok=True)
             (pack / name).write_text(text)
-        sha, data = xctl.pack_code(list(files), str(pack))
+        sha, data = code_files.pack_code(list(files), str(pack))
         cache = Path(self.agent.path("code", sha + ".tgz"))
         cache.parent.mkdir(exist_ok=True)
         cache.write_bytes(data)
@@ -258,7 +260,7 @@ class SettleDirTests(unittest.TestCase):
         sha = {n: hashlib.sha256(n.encode()).hexdigest()[:16] for n in ("train.py", "model.py", "a.yaml")}
         cmd = dict(workdir=places, dir_id="x", dir_needs=["train.py"], dir_files=sha)
         self.assertEqual(self.agent._settle_dir(cmd), (None, f"workdir missing on host: {self.work} has no train.py"))
-        self.assertEqual(cli._humanize_reason("lost: workdir missing on host: /w has no train.py"), "/w has no train.py")
+        self.assertEqual(job_report._humanize_reason("lost: workdir missing on host: /w has no train.py"), "/w has no train.py")
         for name in sha:
             (self.work / name).write_text("of another project")
         self.assertEqual(self.agent._settle_dir(cmd), (None, f"workdir missing on host: {self.work} has a different train.py, which is an old copy or belongs to another project"))
@@ -296,7 +298,7 @@ class SettleDirTests(unittest.TestCase):
     def test_the_results_of_an_earlier_job_stay(self):
         first = dict(self.snapshot(_place="p", **{"a.py": "1"}), outputs=["results/run1", "models"])
         self.assertEqual(self.agent._settle_dir(first), (str(self.work / "p"), None))
-        code = [f"models/net{ext}" for ext in xctl.SOURCE_EXT if ext not in (".md", ".rst", ".ipynb", ".js", ".ts", ".tsx")]
+        code = [f"models/net{ext}" for ext in SOURCE_EXT if ext not in (".md", ".rst", ".ipynb", ".js", ".ts", ".tsx")]
         for name in ("results/run1/m.json", "results/run2/m.json", *code):
             (self.work / "p" / name).parent.mkdir(parents=True, exist_ok=True)
             (self.work / "p" / name).write_text("written by a job on this node")
@@ -568,7 +570,7 @@ class SettleDirTests(unittest.TestCase):
         # `x-sched run` without --code wants a copy that somebody looks after, not what an earlier job brought.
         cmd = dict(workdir=["/laptop/proj/b", "proj/b"], dir_id="x")
         self.assertEqual(self.agent._settle_dir(cmd), (None, f"workdir missing on host: {home['proj/b']} is only a copy that an earlier job with --code brought"))
-        self.assertEqual(cli._humanize_reason(f"lost: {self.agent._settle_dir(cmd)[1]}"), f"{home['proj/b']} is only a copy that an earlier job with --code brought")
+        self.assertEqual(job_report._humanize_reason(f"lost: {self.agent._settle_dir(cmd)[1]}"), f"{home['proj/b']} is only a copy that an earlier job with --code brought")
 
     def test_the_hub_finds_a_project_that_runs_in_place(self):
         here = dict(self.snapshot(["."], "p/a", train="1"), code_dir=str(self.src), dir_id=A.dir_id(str(self.src)), in_workspace=True)
@@ -929,7 +931,7 @@ class SubmissionTests(unittest.TestCase):
             home.mkdir(parents=True)
             for f in ("in.npy", "train.py", "p.npy"):
                 (home / f).write_text("x")
-            sha, data = xctl.pack_code(["."], str(home))
+            sha, data = code_files.pack_code(["."], str(home))
             hub.put_code(sha, base64.b64encode(data).decode())
             script = "#!/bin/bash\npython3 train.py $XP_WORK/in.npy $XP_WORK/train.py $XP_WORK/gone.npy\n"
             hub.op_submit([dict(name="j", script=script, header=dict(code=["."], code_sha=sha, code_dir="/x", place="p/a", gpu_gib=4))], 1.0)
@@ -1097,20 +1099,20 @@ class SubmissionTests(unittest.TestCase):
 
     def test_scripts_with_workspace_headers_bring_their_code(self):
         for script, sends in (("# outputs=out\n", True), ("# code=a\n", True), ("# outputs=none\n", False)):
-            fields, said = cli.locate(schema.header(script), script, ask_hub=False)
+            fields, said = job_command.locate(schema.header(script), script, ask_hub=False)
             self.assertEqual("workdir" not in fields, sends, said)
-        self.assertNotIn("workdir", cli.locate(schema.header("# code=a\n"), "", "/data/p")[0], "code is sent from there")
+        self.assertNotIn("workdir", job_command.locate(schema.header("# code=a\n"), "", "/data/p")[0], "code is sent from there")
         with self.assertRaisesRegex(ValueError, "outputs"):
-            cli.locate(schema.header("# outputs=out\n"), "", "/data/p")
+            job_command.locate(schema.header("# outputs=out\n"), "", "/data/p")
         with self.assertRaisesRegex(ValueError, "code"):
-            cli.locate(schema.header("# workdir=/data/p\n# code=a\n"), "")
-        self.assertEqual(xctl.run_location(schema.header("# workdir=sub\n# venv=env\n"))["venv"][0], os.path.join(workdir.here(), "sub", "env"))
+            job_command.locate(schema.header("# workdir=/data/p\n# code=a\n"), "")
+        self.assertEqual(send_code.run_location(schema.header("# workdir=sub\n# venv=env\n"))["venv"][0], os.path.join(workdir.here(), "sub", "env"))
 
         posted = []
         specs = [dict(name="moved", script="# workdir=~/p\n"), dict(name="packed", script="# code=README.md\n")]
         root = Path(__file__).resolve().parents[1]
-        with mock.patch.object(xctl, "post", side_effect=lambda path, doc, *a: posted.append(doc)):
-            xctl.ship_code(specs, str(root))
+        with mock.patch.object(hub_api, "post", side_effect=lambda path, doc, *a: posted.append(doc)):
+            send_code.ship_code(specs, str(root))
         self.assertEqual(specs[0]["header"]["workdir"][0], os.path.expanduser("~/p"))
         self.assertNotIn("code_sha", specs[0]["header"])
         self.assertEqual((specs[1]["header"]["code_dir"], specs[1]["header"]["dir_id"]), (str(root), A.dir_id(str(root))))
@@ -1146,9 +1148,9 @@ class RunArgumentTests(unittest.TestCase):
             for argv in ((option, "pool:a, pool:b"), (option, "pool:a", option, "pool:b")):
                 self.assertEqual(self.tasks(*argv, "--", "true")[0]["header"][field], ["pool:a", "pool:b"], argv)
             ap = argparse.ArgumentParser()
-            xctl.submit_args(ap)
+            job_spec.submit_args(ap)
             option = {"--node": "--machines", "--pool": "--pools"}.get(option, option)
-            self.assertEqual(xctl.spec_from_args(ap.parse_args(["--name", "j", "--cmd", "true", option, "pool:a", option, "pool:b"]))["header"][field], ["pool:a", "pool:b"], option)
+            self.assertEqual(job_spec.spec_from_args(ap.parse_args(["--name", "j", "--cmd", "true", option, "pool:a", option, "pool:b"]))["header"][field], ["pool:a", "pool:b"], option)
         for argv in (("--node", "a", "--pool", "b"), ("--pool", "b", "--node", "a")):
             err = io.StringIO()
             with redirect_stderr(err), self.assertRaises(SystemExit):

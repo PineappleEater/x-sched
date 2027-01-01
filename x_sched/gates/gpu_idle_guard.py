@@ -25,6 +25,10 @@ import subprocess
 import sys
 import time
 
+from ..client import hub_api
+from ..kernel import cluster, hooks, remote_exec, runstats
+from .perf_gate import fam_root
+
 WS = os.path.expanduser(os.environ.get('XK_STATE_DIR') or os.environ.get('PHD_WS') or '~/.xkernel')
 IDLE_BUSY, IDLE_CORES, IDLE_GRANTED = 0.15, 2.0, 8.0
 MIN_WINDOW_S, MIN_AGE_S = 180, 240
@@ -60,45 +64,17 @@ IO_STALL_PROGRESS_MIN = float(os.environ.get('XK_IO_STALL_PROGRESS_MIN', '10'))
 IO_STALL_CONSECUTIVE = 2
 
 
-def _xk_mod(mod_name, ws=None):
-    """Lazily import a kernel module (x_sched.kernel.<mod_name>); `ws` is accepted for backward compatibility."""
-    import importlib
-    return importlib.import_module(f'..kernel.{mod_name}', __package__)
-
-
 def _load_ssh_aliases():
     try:
-        return _xk_mod('cluster').ssh_aliases()
-    except Exception:  # noqa: BLE001
-        try:
-            return json.loads(os.environ.get('CS_SSH_ALIASES', '{}'))
-        except ValueError:
-            return {}
+        return cluster.ssh_aliases()
+    except Exception:  # noqa: BLE001  the commands that need cluster.json say what is wrong with it
+        return {}
 
 
 # Map hub slot hostnames to SSH aliases; unmapped hosts fall back to their raw name.
 SSH_ALIAS = _load_ssh_aliases()
 PYSPY_CANDIDATES = ('py-spy', '/root/miniconda3/bin/py-spy', '$HOME/.local/bin/py-spy', '/root/.local/bin/py-spy',
                     '$HOME/miniconda3/bin/py-spy')
-_VER_TAIL = re.compile(r'(?:-(?:v|r|c)\d+[a-z]?)+$')
-
-
-def fam_root(name):
-    """Normalize a task name to its family root (strip version tails, then apply schema family normalization).
-
-    Delegates to `perf_gate.fam_root` so runtime marking and submission gating stay identical.
-    """
-    try:
-        from .perf_gate import fam_root as _pg_fam_root
-        return _pg_fam_root(name)
-    except Exception:                            # noqa: BLE001
-        pass
-    base = _VER_TAIL.sub('', name or '')
-    try:
-        return _xk_mod('schema').family(base)
-    except Exception:                            # noqa: BLE001
-        base = re.sub(r'(?:-(?:f|s|p|v|r|seed|fold|rep)\d+)+$', '', base)
-        return '-'.join('N' if p.isdigit() else p for p in base.split('-'))
 
 
 def state_path(ws=None):
@@ -268,7 +244,7 @@ def _in_gpu_startup(a, now, startup_s):
 
 
 def _startup_window(task, stats):
-    family = (stats.get('families') or {}).get(_xk_mod('runstats').fam_key_of(task)) or {}
+    family = (stats.get('families') or {}).get(runstats.fam_key_of(task)) or {}
     p90 = (family.get('gpu_startup_s') or {}).get('p90')
     return max(MIN_AGE_S, p90) if isinstance(p90, (int, float)) and p90 >= 0 else DEFAULT_GPU_STARTUP_S
 
@@ -399,9 +375,8 @@ def pyspy_dump(slot, attempt_task, timeout=40):
               f'c=$(ps -o pcpu= -p $p 2>/dev/null | tr -d " " | cut -d. -f1); [ -n "$c" ] && [ "$c" -gt "$best" ] && best=$c && P=$p; done; '
               f'[ -z "$P" ] && exit 0; for s in {pys}; do s=$(eval echo $s); x=$(command -v $s 2>/dev/null || ([ -x "$s" ] && echo $s)); '
               f'[ -n "$x" ] && {{ timeout 20 $x dump --pid $P 2>&1 | head -25; exit 0; }}; done')
-    runner = _xk_mod('remote_exec')
     cmd = (['bash', '-c', remote] if alias is None else
-           runner.ssh_argv(alias, remote, max(1, timeout - 8), options=('-n',)))
+           remote_exec.ssh_argv(alias, remote, max(1, timeout - 8), options=('-n',)))
     try:
         out = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout).stdout.strip()
     except Exception:                            # noqa: BLE001
@@ -412,24 +387,18 @@ def pyspy_dump(slot, attempt_task, timeout=40):
 
 def _log_op(text, ws=None):
     """Operations-log entry through the pluggable audit hook (`ws` kept for call-site compatibility)."""
-    _hooks().audit_log('gpu_idle_guard', text)
-
-
-def _hooks():
-    from ..kernel import hooks
-    return hooks
+    hooks.audit_log('gpu_idle_guard', text)
 
 
 def _post(line, text, kind='job', **meta):
     """Per-line alert through the pluggable notify hook (default sink for tick() when no `post` is given)."""
-    return _hooks().notify(kind, text, line=line, **meta)
+    return hooks.notify(kind, text, line=line, **meta)
 
 
 def _hub_family(family, action, reason=None, kind=None):
     """Leave operator and breaker holds alone. None means the guard no longer owns the hold."""
     try:
-        xctl = _xk_mod('xctl')
-        current = xctl.post('/v1/family', {'action': 'list'}, actor='gpu_idle_guard')['holds'].get(family)
+        current = hub_api.post('/v1/family', {'action': 'list'}, actor='gpu_idle_guard')['holds'].get(family)
         if action == 'hold' and current is not None:
             return False
         if action == 'resume' and (not current or current.get('kind') != 'perf'
@@ -440,7 +409,7 @@ def _hub_family(family, action, reason=None, kind=None):
             body['reason'] = reason
         if kind:
             body['kind'] = kind
-        result = xctl.post('/v1/family', body, actor='gpu_idle_guard')
+        result = hub_api.post('/v1/family', body, actor='gpu_idle_guard')
         return bool(result.get('held' if action == 'hold' else 'resumed'))
     except Exception:                            # noqa: BLE001
         return False
@@ -503,13 +472,13 @@ def tick(snap=None, ws=None, now=None, post=None, dump=pyspy_dump, dry=False, ho
 def _tick(out, snap, ws, now, post, dump, dry, hold_fn, startup_stats):
     ws, now = ws or WS, now or time.time()
     if snap is None:
-        snap = _xk_mod('xctl').get('/v1/snapshot')
+        snap = hub_api.get('/v1/snapshot')
     if post is None:
         post = _post
     tasks, atts, hosts = snap.get('tasks') or {}, snap.get('attempts') or {}, snap.get('hosts') or {}
     if startup_stats is None:
         try:
-            startup_stats = _xk_mod('runstats', ws).load_stats(remote='local')
+            startup_stats = runstats.load_stats(remote='local')
         except (ImportError, OSError, ValueError):
             startup_stats = {}
     st = load(ws)

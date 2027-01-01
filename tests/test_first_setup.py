@@ -16,7 +16,8 @@ from test_config_rules import _make_hub
 from test_remote_node import TUNNEL, ClusterCase, free_port
 
 from x_sched import cli
-from x_sched.kernel import agent, cluster, hub_http, schema, xctl
+from x_sched.client import hub_api, job_report
+from x_sched.kernel import agent, cluster, hub_http, schema
 
 # One card here, two on the remote machine. The file `used` says how many MiB other programs use, and `broken` what nvidia-smi complains about.
 SMI = """#!/bin/bash
@@ -241,7 +242,7 @@ class FirstSetupTests(ClusterCase):
             "box": {"mode": "greedy"}}}))
         self.edit(path, lambda doc: doc["nodes"]["box"].update(gpu_source="nvidia-smi:", gpus={"0": dict(total_gib=24.0, limit_gib=24.0, tier="24g")}))
         for _ in range(100):                                              # the agent learns its margin with the answer to its first report
-            if (xctl.get("/v1/snapshot")["slots"].get("box/0") or {}).get("vram") == 23:
+            if (hub_api.get("/v1/snapshot")["slots"].get("box/0") or {}).get("vram") == 23:
                 break
             self.cli("run", "--cpu-only", "--", "true")
             time.sleep(0.1)
@@ -277,7 +278,7 @@ class FirstSetupTests(ClusterCase):
 
         # Without the cards in cluster.json, the Hub forgets them too. Otherwise a job could wait for them.
         self.assertEqual(self.edit(path, lambda doc: doc["nodes"]["gpu01"].pop("gpus"))["nodes_online"], ["box", "gpu01"])
-        self.assertEqual([s for s in xctl.get("/v1/snapshot")["slots"] if s.startswith("gpu01/")], ["gpu01/cpu"])
+        self.assertEqual([s for s in hub_api.get("/v1/snapshot")["slots"] if s.startswith("gpu01/")], ["gpu01/cpu"])
         self.assertIn("No node with a GPU is online", self.cli("run", "--gpu", "4G", "--node", "gpu01", "--", "true")[1])
 
     def test_up_gives_a_tunnel_another_port_or_says_why_it_cannot(self):
@@ -331,7 +332,7 @@ class FirstSetupTests(ClusterCase):
 
         def wait_for(node: str) -> None:
             for _ in range(100):
-                if xctl.get("/v1/snapshot")["hosts"][node]["stale"]:
+                if hub_api.get("/v1/snapshot")["hosts"][node]["stale"]:
                     return
                 time.sleep(0.1)
             self.fail(f"{node} is still there")
@@ -427,16 +428,16 @@ class GpuReportTests(unittest.TestCase):
 
     def test_what_a_waiting_job_waits_for(self):
         busy, limited = dict(host="a", reason="", slots=["a/0: others use it"]), dict(host="b", reason="pool pool:b not in allowed ['pool:a']")
-        self.assertEqual(cli._waits(dict(hosts=[busy, limited])), "a: others use it")
-        self.assertEqual(cli._waits(dict(hosts=[limited])), "b: the job may only run in pool:a")
-        self.assertEqual(cli._waits(dict(hosts=[busy, dict(host="c", slots=["c/0: fits now"])])), "", "it is about to start")
-        self.assertEqual(cli._waits(dict(waiting_for=dict(prep="running"))), "for prep (running)")
-        self.assertEqual(cli._waits(dict(blocked_reason="on hold", waiting_for=dict(prep="running"))), "on hold")
-        self.assertEqual(cli._waits(dict(hosts=[dict(busy, host=h) for h in "abcdef"])).count("others use it"), 4)
-        self.assertIn("; and 2 more nodes", cli._waits(dict(hosts=[dict(busy, host=h) for h in "abcdef"])))
+        self.assertEqual(job_report.waits(dict(hosts=[busy, limited])), "a: others use it")
+        self.assertEqual(job_report.waits(dict(hosts=[limited])), "b: the job may only run in pool:a")
+        self.assertEqual(job_report.waits(dict(hosts=[busy, dict(host="c", slots=["c/0: fits now"])])), "", "it is about to start")
+        self.assertEqual(job_report.waits(dict(waiting_for=dict(prep="running"))), "for prep (running)")
+        self.assertEqual(job_report.waits(dict(blocked_reason="on hold", waiting_for=dict(prep="running"))), "on hold")
+        self.assertEqual(job_report.waits(dict(hosts=[dict(busy, host=h) for h in "abcdef"])).count("others use it"), 4)
+        self.assertIn("; and 2 more nodes", job_report.waits(dict(hosts=[dict(busy, host=h) for h in "abcdef"])))
         two = dict(host="a", reason="gang needs 2 GPUs, only 1/2 fit now", slots=["a/0: fits now", "a/1: state down", "a/2: others use it"])
-        self.assertEqual(cli._waits(dict(hosts=[two])), "a: the job needs 2 GPUs at once, and 1 can take it now. About another one: others use it")
-        self.assertEqual(cli._waits(dict(hosts=[dict(two, slots=two["slots"][:2])])), "a: the job needs 2 GPUs at once, and 1 can take it now")
+        self.assertEqual(job_report.waits(dict(hosts=[two])), "a: the job needs 2 GPUs at once, and 1 can take it now. About another one: others use it")
+        self.assertEqual(job_report.waits(dict(hosts=[dict(two, slots=two["slots"][:2])])), "a: the job needs 2 GPUs at once, and 1 can take it now")
 
     def test_nvidia_smi_is_found_in_wsl(self):
         wsl = "/usr/lib/wsl/lib/nvidia-smi"

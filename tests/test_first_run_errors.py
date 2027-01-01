@@ -20,7 +20,8 @@ from unittest import mock
 from test_nas_io_stall_guard import _make_hub
 from test_remote_node import ClusterCase
 
-from x_sched import cli, mcp_server, user_errors
+from x_sched import cli, mcp_server
+from x_sched.client import hub_api, job_report, send_code, user_errors
 from x_sched.kernel import agent, cluster, hub_http, solver, xctl
 from x_sched.kernel import hub as hub_mod
 from x_sched.kernel.schema import Attempt, Req, Slot, Task
@@ -150,9 +151,9 @@ class StoppedHubTests(_Cluster):
 
     def test_bugs_are_not_swallowed_and_ctrl_c_is_quiet(self):
         for bug in (KeyError("x"), TypeError("x"), FileNotFoundError("x"), urllib.error.URLError("not the Hub")):
-            with mock.patch.object(cli, "_cmd_ps", side_effect=bug), self.assertRaises(type(bug)):
+            with mock.patch.object(cli, "cmd_ps", side_effect=bug), self.assertRaises(type(bug)):
                 _run(["ps"])
-        with mock.patch.object(cli, "_cmd_ps", side_effect=KeyboardInterrupt):
+        with mock.patch.object(cli, "cmd_ps", side_effect=KeyboardInterrupt):
             self.assertEqual(_run(["ps"]), (130, "", ""))
 
     def test_mcp_tool_errors_use_the_same_text(self):
@@ -251,7 +252,7 @@ class LiveHubTests(_Cluster):
         for as_json in (False, True):
             asked, answers = [], iter(["pending"] * 17 + ["done"])
             out, err = io.StringIO(), io.StringIO()
-            with mock.patch.object(xctl, "get", side_effect=get), mock.patch.object(cli.time, "sleep"), redirect_stdout(out), redirect_stderr(err):
+            with mock.patch.object(hub_api, "get", side_effect=get), mock.patch.object(cli.time, "sleep"), redirect_stdout(out), redirect_stderr(err):
                 self.assertTrue(cli._wait_for_jobs(["x"], as_json)["x"]["ok"])
             self.assertEqual((err.getvalue(), len(asked)), ("[x] waits: jobs of the family x are on hold: 5 attempts failed the same way\n", 3))
 
@@ -260,7 +261,7 @@ class LiveHubTests(_Cluster):
         for as_json, said in ((False, ("61 s", "2 min", "2 min: no route")), (True, ())):
             docs = iter([dict(task=dict(state="running" if i < 7 else "done"), attempts=[dict(id="x~1", rc=0, notes=n)]) for i, n in enumerate(notes)])
             out, err = io.StringIO(), io.StringIO()
-            with mock.patch.object(xctl, "get", side_effect=lambda path: next(docs)), mock.patch.object(cli.time, "sleep"), redirect_stdout(out), redirect_stderr(err):
+            with mock.patch.object(hub_api, "get", side_effect=lambda path: next(docs)), mock.patch.object(cli.time, "sleep"), redirect_stdout(out), redirect_stderr(err):
                 self.assertEqual(cli._wait_for_jobs(["x"], as_json)["x"], dict(ok=True, name="x", state="done", rc=0))
             self.assertEqual(err.getvalue(), "".join(f"[x] n1 has not reported for {since}\n" for since in said))
 
@@ -280,7 +281,7 @@ class LiveHubTests(_Cluster):
         hub.attempts["real~1"] = Attempt("real~1", "real", "devbox", "devbox/cpu", None, Req(0, 0, 1, 0), "running", time.time(), time.time())
         log = self.tmp / "real.log"
         log.write_text("hello\n", encoding="utf-8")
-        with mock.patch.object(cli, "job_log", return_value=("", str(log))), mock.patch.object(cli.time, "sleep", side_effect=KeyboardInterrupt):
+        with mock.patch.object(job_report, "job_log", return_value=("", str(log))), mock.patch.object(cli.time, "sleep", side_effect=KeyboardInterrupt):
             self.assertEqual(_run(["logs", "-f", "real"]), (130, "hello\n", ""))
 
     def test_script_path_guard_is_read_from_hub_json(self):
@@ -310,7 +311,7 @@ class LiveHubTests(_Cluster):
         self.assertIn("--cpu-only", json.loads(out)["warnings"][0])
         res = mcp_server._tool_run_job(dict(cmd="true"))
         self.assertIn("--cpu-only", res["warnings"][0])
-        with mock.patch.object(xctl, "ship_code", side_effect=lambda specs, root, say: say("not sent: big.pt")):
+        with mock.patch.object(send_code, "ship_code", side_effect=lambda specs, root, say: say("not sent: big.pt")):
             (self.tmp / "job.sh").write_text("#!/bin/bash\n# code=src\n# gpu_gib=4\ntrue\n", encoding="utf-8")
             res = mcp_server._tool_run_job(dict(script_path=str(self.tmp / "job.sh")))
         self.assertEqual((res["warnings"][0], len(res["warnings"])), ("not sent: big.pt", 2))
@@ -367,9 +368,9 @@ class FailingJobTests(ClusterCase):
         self.assertEqual(hub.tasks["fold-s3"].state, "pending", "another problem: tried again when the hold ends")
         fail("fold-s3", 2)
         self.assertEqual(hub.tasks["fold-s3"].state, "failed")
-        said = "\n".join(cli.failure_notes(hub_http.show(hub, "fold-s3")))
+        said = "\n".join(job_report.failure_notes(hub_http.show(hub, "fold-s3")))
         self.assertIn("It was not tried again, because this and similar jobs kept failing in the same way.", said)
-        self.assertNotIn("not tried again", "\n".join(cli.failure_notes(dict(hub_http.show(hub, "fold-s3"), attempts=[{}] * 3))), "it had all its tries")
+        self.assertNotIn("not tried again", "\n".join(job_report.failure_notes(dict(hub_http.show(hub, "fold-s3"), attempts=[{}] * 3))), "it had all its tries")
         self.assertIn("No module named 'x'", said)
         hub.publish(now, 0.0, 0)
         family = hub.tasks["fold-s2"].family
@@ -400,7 +401,7 @@ class ReasonTests(unittest.TestCase):
     def test_exit_codes(self):
         for raw, said in {"rc=1: ValueError: x": "exit code 1: ValueError: x", "rc=1 [log: /s/f/a~1.txt]": "exit code 1, without any output", "rc=127": "exit code 127",
                           "rc=137 (SIGKILL): Killed": "exit code 137 (SIGKILL): Killed", "rc=2: /s/scripts/a~1.sh: line 3: foo: command not found": "exit code 2: foo: command not found"}.items():
-            self.assertEqual(cli._humanize_reason(raw), said)
+            self.assertEqual(job_report._humanize_reason(raw), said)
 
 
 class NoGpuWarningTests(unittest.TestCase):

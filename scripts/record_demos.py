@@ -44,6 +44,7 @@ from PIL import Image, ImageDraw, ImageFilter, ImageFont
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
 
+from x_sched.client import hub_api  # noqa: E402
 from x_sched.lab import live as lab  # noqa: E402
 
 DEMOS_DIR = REPO / "docs" / "demos"
@@ -280,13 +281,12 @@ class Lab:
             return []
 
     def hub_get(self, path: str) -> dict:
-        from x_sched.kernel import xctl
         old = os.environ.get("XK_STATE_DIR")
         os.environ["XK_STATE_DIR"] = str(self.state)
         try:
             for k in ("XK_HUB", "XK_KEY_FILE", "XK_ID", "XK_CLUSTER_CONFIG"):
                 os.environ.pop(k, None)
-            return xctl.get(path)
+            return hub_api.get(path)
         finally:
             if old is None:
                 os.environ.pop("XK_STATE_DIR", None)

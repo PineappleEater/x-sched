@@ -6,10 +6,16 @@ x-sched consists of a Hub, which decides where jobs run, an agent on every node,
 
 **What you use**
 
-- `x_sched/cli.py`: the `x-sched` command.
-- `x_sched/kernel/xctl.py`: the `xctl` command (`x-sched ctl`) with all low-level operations. It also finds and sends the code of a job.
-- `x_sched/mcp_server.py`: the tools for coding agents (`x-sched mcp`). `x_sched/agent/` has the texts that `x-sched install-agent` installs for them.
-- `x_sched/sweep.py` and `x_sched/user_errors.py`: one job per settings file, and error messages that say what to do.
+- `x_sched/cli.py`: the `x-sched` command. `cli_cluster.py` has the commands that set up, start and stop a cluster, and `agent_setup.py` has `x-sched install-agent`, which installs the texts in `x_sched/agent/` for coding agents.
+- `x_sched/kernel/xctl.py`: the `xctl` command (`x-sched ctl`) with all low-level operations.
+- `x_sched/mcp_server.py`: the tools for coding agents (`x-sched mcp`).
+- `x_sched/client/`: what these three share. It runs on your computer.
+  - `hub_api.py`: where the Hub is, and requests to it.
+  - `job_command.py` and `job_spec.py`: from a command, from options or from a plan file to a job. `sweep.py`: one job per settings file.
+  - `code_files.py`, `code_trace.py` and `send_code.py`: which files are the code of a project, which of them a command uses, and how they get to the Hub.
+  - `checks.py`: the checks before a job is sent.
+  - `staging.py`: registers and copies data (`xctl stage`), and fetches results from the archive.
+  - `job_report.py` and `user_errors.py`: why a job waits or failed, and error messages that say what to do.
 - `x_sched/panel/`: the dashboard. `server.py` answers the browser, `static/` is the page, `auth.py` the sign-in, `line_palette.py` the colors of project lines. `demo.py` invents a cluster for `x-sched demo`. `personal.py` is an optional page for private numbers and is off by default.
 
 **The Hub, in `x_sched/kernel/`**

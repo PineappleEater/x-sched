@@ -4,6 +4,7 @@ import os
 import tempfile
 import unittest
 
+from x_sched.client import job_spec
 from x_sched.kernel import xctl
 
 
@@ -29,7 +30,7 @@ class PlanSpecsTests(unittest.TestCase):
                 {'name': 'prep', 'cmd': 'python prep.py', 'gpu_gib': 0, 'cpu': 4, 'resumable': True},
             ],
         })
-        specs = xctl.plan_specs(p)
+        specs = job_spec.plan_specs(p)
         self.assertEqual([s['name'] for s in specs], ['exp-f0', 'exp-f1', 'exp-f2', 'prep'])
         h0 = specs[0]['header']
         self.assertEqual((h0['line'], h0['card'], h0['gpu_gib'], h0['cpu'], h0['max_retries']), ('line-a', 'card-7', 8, 2, 2))
@@ -47,7 +48,7 @@ class PlanSpecsTests(unittest.TestCase):
             'jobs': [{'name_tpl': 'hp-c{fold}', 'expand_folds': [1, 2], 'cmd': 'true'},
                      {'name': 'summary', 'cmd': 'true', 'halving': False}],
         })
-        specs = xctl.plan_specs(p)
+        specs = job_spec.plan_specs(p)
         self.assertTrue(all(s['header'].get('halving') for s in specs[:2]))
         self.assertNotIn('halving', specs[2]['header'])
 
@@ -56,9 +57,9 @@ class PlanSpecsTests(unittest.TestCase):
                     {'jobs': [{'name_tpl': 'no-fold', 'expand_folds': [0], 'cmd': 'true'}]},
                     {'jobs': [{'name_tpl': 'f{fold}', 'expand_folds': [0, 0], 'cmd': 'true'}]}):
             with self.assertRaises(ValueError):
-                xctl.plan_specs(self.write(bad))
+                job_spec.plan_specs(self.write(bad))
         with self.assertRaises(SystemExit):
-            xctl.plan_specs(self.write({'jobs': [{'name': 'g', 'cmd': 'true', 'gate': {'expr': 'acc > 0.5'}}]}))
+            job_spec.plan_specs(self.write({'jobs': [{'name': 'g', 'cmd': 'true', 'gate': {'expr': 'acc > 0.5'}}]}))
 
 
 class CliSurfaceTests(unittest.TestCase):

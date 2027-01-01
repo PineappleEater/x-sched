@@ -30,12 +30,6 @@ RETIRED = {
 HUGE_DATA_MIN_BYTES = 300 * 10**9  # Minimum registered needs size for huge_data (>=300 GB)
 # Allowed reasons for hard-pinned submissions (explicit pools=, pin=hard, or hard machines=).
 HARD_PIN_REASONS = frozenset(k for k in PIN_REASONS if k not in RETIRED)
-# Exclusive whole-GPU access only accepts reasons tied to card/hardware requirements, not data locality.
-EXCLUSIVE_REASONS = frozenset(('vllm_whole_card', 'hw_timing_fairness', 'vram_physical_min',
-                               'debug_single_host'))
-MACHINE_REASONS = frozenset(PIN_REASONS)
-CLASS_REASONS = frozenset(('hw_timing_fairness', 'vram_physical_min', 'vllm_whole_card',
-                           'debug_single_host'))
 _HEAD = re.compile(r'^\s*([a-z_]+(?:\s*[,+]\s*[a-z_]+)*)\s*(?::|$|\s)')
 
 
@@ -75,52 +69,6 @@ def admit(pin_reason, *, hard, label_bytes=None):
         why.append(f'PIN_REASON_HUGE_DATA: huge_data requires total registered needs >=300 GB, got {label_bytes / 1e9:.1f} GB; '
                    'smaller datasets are staged automatically—remove the hard pin')
     return why
-
-
-def requirements(*, exclusive, hard_machines, gpu_class):
-    """List (what, allowed-set) pairs that a submission must justify with pin_reason."""
-    needs = []
-    if exclusive:
-        needs.append(('exclusive_gpu=1', EXCLUSIVE_REASONS))
-    if hard_machines:
-        needs.append(('hard-pinned machines ' + ','.join(sorted(hard_machines)), MACHINE_REASONS))
-    if gpu_class:
-        needs.append(('gpu_class=' + gpu_class, CLASS_REASONS))
-    return needs
-
-
-def check(name, combined, *, exclusive, hard_machines, gpu_class, checkpoint):
-    """Raise StateConflict with an actionable message, or return the enum tokens.
-
-    A checkpoint binding is itself the reason (checkpoint_resume) and is
-    filled in automatically; it is still a hard restriction, never dropped.
-    """
-    tokens = parse(combined.get('pin_reason'))
-    if checkpoint and not tokens:
-        tokens = ('checkpoint_resume',)
-        note = str(combined.get('pin_reason') or '').strip()
-        combined['pin_reason'] = 'checkpoint_resume' + (': ' + note if note else '')
-    missing = []
-    for what, allowed in requirements(exclusive=exclusive, hard_machines=hard_machines, gpu_class=gpu_class):
-        if not set(tokens) & allowed:
-            missing.append((what, allowed))
-    if missing:
-        given = str(combined.get('pin_reason') or '').strip()
-        parts = ['; '.join(what + ' requires pin_reason in {' + _choices(allowed) + '}' for what, allowed in missing)]
-        parts.append('current pin_reason=' + (repr(given[:80]) if given else 'empty'))
-        parts.append('syntax: # pin_reason=<enum>[: note] (plan key: pin_reason; CLI: --pin-reason)')
-        hints = []
-        if any(w.startswith('exclusive_gpu') for w, _ in missing):
-            hints.append('Drop exclusive_gpu if whole-card isolation is unnecessary so the scheduler can co-locate by peak VRAM; '
-                         'vLLM services reserving whole-card gpu_memory_utilization must specify vllm_whole_card')
-        if any(w.startswith('hard-pinned') for w, _ in missing):
-            hints.append('For a soft preference, omit pin=hard and pass machines= only (relaxes after waiting); '
-                         'for data locality, use needs=<tag> so the scheduler places on hosts with that data')
-        if any(w.startswith('gpu_class') for w, _ in missing):
-            hints.append('Drop gpu_class unless a specific GPU model is required; express VRAM needs via gpu_gib/tiers')
-        from .store import StateConflict
-        raise StateConflict('PIN_REASON_REQUIRED: ' + name + ': ' + '. '.join(parts + hints))
-    return tokens
 
 
 def check_specs(specs, header_fn, *, mode='enforce', artifact_bytes=None):

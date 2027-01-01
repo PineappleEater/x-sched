@@ -13,8 +13,8 @@ from pathlib import Path
 from unittest import mock
 
 from x_sched import cli
+from x_sched.client import user_errors
 from x_sched.kernel import agent, cluster, hub_http
-from x_sched.user_errors import run_guarded
 
 
 def make_agent(**cfg) -> agent.Agent:
@@ -74,7 +74,7 @@ class MistakeTests(unittest.TestCase):
         self.path.write_text(text)
         out = io.StringIO()
         with redirect_stdout(out), redirect_stderr(out):
-            code = run_guarded(cli.main, [*(command or ("up", "--dry-run")), str(self.path)], wants_json=lambda argv: False)
+            code = user_errors.run_guarded(cli.main, [*(command or ("up", "--dry-run")), str(self.path)], wants_json=lambda argv: False)
         return out.getvalue().strip() if code else ""
 
     def node(self, **settings) -> str:

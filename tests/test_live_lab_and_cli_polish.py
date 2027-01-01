@@ -13,8 +13,8 @@ from pathlib import Path
 from unittest import mock
 
 from x_sched import cli as xcli
+from x_sched.client import hub_api
 from x_sched.kernel import cluster as cluster_mod
-from x_sched.kernel import xctl
 from x_sched.lab import live, sim_job
 from x_sched.panel import server as panel
 
@@ -229,7 +229,7 @@ class CliHumanOutputTests(unittest.TestCase):
 
     def test_why_pending_explains_each_host_in_plain_text(self):
         buf = io.StringIO()
-        with mock.patch.object(xctl, "get", side_effect=self._get), mock.patch.dict(os.environ, {"NO_COLOR": "1"}), redirect_stdout(buf):
+        with mock.patch.object(hub_api, "get", side_effect=self._get), mock.patch.dict(os.environ, {"NO_COLOR": "1"}), redirect_stdout(buf):
             rc = xcli.main(["why", "big-run"])
         out = buf.getvalue()
         self.assertEqual(rc, 0)
@@ -241,7 +241,7 @@ class CliHumanOutputTests(unittest.TestCase):
 
     def test_why_running_shows_slot_and_progress(self):
         buf = io.StringIO()
-        with mock.patch.object(xctl, "get", side_effect=self._get), mock.patch.dict(os.environ, {"NO_COLOR": "1"}), redirect_stdout(buf):
+        with mock.patch.object(hub_api, "get", side_effect=self._get), mock.patch.dict(os.environ, {"NO_COLOR": "1"}), redirect_stdout(buf):
             xcli.main(["why", "ddp-run"])
         self.assertIn("placed on gpu-node-b/0", buf.getvalue())
         self.assertIn("50%", buf.getvalue())
@@ -249,12 +249,12 @@ class CliHumanOutputTests(unittest.TestCase):
 
     def test_ps_shows_gang_slots_and_colors_only_when_forced(self):
         buf = io.StringIO()
-        with mock.patch.object(xctl, "get", side_effect=self._get), mock.patch.dict(os.environ, {"NO_COLOR": "", "FORCE_COLOR": ""}), redirect_stdout(buf):
+        with mock.patch.object(hub_api, "get", side_effect=self._get), mock.patch.dict(os.environ, {"NO_COLOR": "", "FORCE_COLOR": ""}), redirect_stdout(buf):
             xcli.main(["ps"])
         self.assertIn("gpu-node-b/0,1", buf.getvalue())
         self.assertNotIn("\033[", buf.getvalue())
         buf = io.StringIO()
-        with mock.patch.object(xctl, "get", side_effect=self._get), mock.patch.dict(os.environ, {"NO_COLOR": "", "FORCE_COLOR": "1"}), redirect_stdout(buf):
+        with mock.patch.object(hub_api, "get", side_effect=self._get), mock.patch.dict(os.environ, {"NO_COLOR": "", "FORCE_COLOR": "1"}), redirect_stdout(buf):
             xcli.main(["ps"])
         self.assertIn("\033[32m", buf.getvalue())
 

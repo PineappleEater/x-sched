@@ -17,6 +17,7 @@ from unittest import mock
 from own_home import setUpModule  # noqa: F401
 
 from x_sched import cli as xcli
+from x_sched.client import checks
 from x_sched.gates import perf_gate, profiles, registry
 from x_sched.gates.registry import Gate, GateRegistry, GateResult
 from x_sched.kernel import cluster, hub as hub_mod, xctl
@@ -276,7 +277,7 @@ class OutOfBoxAndProfileSwitchTests(unittest.TestCase):
                     ),
                     "header": {},
                 }]
-                verdict = xctl.perf_check(specs)
+                verdict = checks.perf_check(specs)
                 self.assertEqual(verdict, "off")
                 self.assertEqual(specs[0]["kind"], "eval")
                 self.assertAlmostEqual(specs[0]["header"]["receipt_gpu_busy"], 0.88, places=3)
@@ -298,7 +299,7 @@ class OutOfBoxAndProfileSwitchTests(unittest.TestCase):
 
             # Missing # kind= rejected
             with self.assertRaises(SystemExit) as cm_kind:
-                xctl.perf_check([{
+                checks.perf_check([{
                     "name": "no-kind-job",
                     "script": "#!/usr/bin/env bash\npython3 -c 'print(1)'\n",
                     "header": {"gpu_gib": 4.0, "cpu": 2, "est_h": 0.5},
@@ -307,7 +308,7 @@ class OutOfBoxAndProfileSwitchTests(unittest.TestCase):
 
             # Large batch (>=15 GPU-h) missing # perf_receipt= rejected
             with self.assertRaises(SystemExit) as cm_rec:
-                xctl.perf_check([{
+                checks.perf_check([{
                     "name": "big-no-receipt",
                     "script": "#!/usr/bin/env bash\n# kind=train-large\npython3 -c 'print(1)'\n",
                     "header": {"gpu_gib": 24.0, "cpu": 4, "est_h": 20.0},
@@ -316,7 +317,7 @@ class OutOfBoxAndProfileSwitchTests(unittest.TestCase):
 
             # Hard pin missing pin_reason rejected on CLI
             with self.assertRaises(SystemExit) as cm_pin:
-                xctl.pin_check([{
+                checks.pin_check([{
                     "name": "hard-pin-no-reason",
                     "script": "#!/usr/bin/env bash\n# pools=pool:local\necho hi\n",
                     "header": {},
@@ -346,7 +347,7 @@ class OutOfBoxAndProfileSwitchTests(unittest.TestCase):
             # perf_gate warns without rejecting
             err_perf = io.StringIO()
             with redirect_stderr(err_perf):
-                v = xctl.perf_check([{
+                v = checks.perf_check([{
                     "name": "warn-job",
                     "script": "#!/usr/bin/env bash\npython3 -c 'print(1)'\n",
                     "header": {"gpu_gib": 4.0, "cpu": 2, "est_h": 0.5},
@@ -357,7 +358,7 @@ class OutOfBoxAndProfileSwitchTests(unittest.TestCase):
             # pin_policy warns on missing pin_reason without rejecting
             err_pin = io.StringIO()
             with redirect_stderr(err_pin):
-                vp = xctl.pin_check([{
+                vp = checks.pin_check([{
                     "name": "warn-pin",
                     "script": "#!/usr/bin/env bash\n# pools=pool:local\necho hi\n",
                     "header": {},
@@ -368,7 +369,7 @@ class OutOfBoxAndProfileSwitchTests(unittest.TestCase):
 
             # Retired tokens remain rejected when pin_gate_mode != 'off'
             with self.assertRaises(SystemExit) as cm_ret:
-                xctl.pin_check([{
+                checks.pin_check([{
                     "name": "warn-retired",
                     "script": "#!/usr/bin/env bash\n# pin_reason=data_local_only\necho hi\n",
                     "header": {},
@@ -450,7 +451,7 @@ class CustomGatePluginRegistryTests(unittest.TestCase):
 
         err_buf = io.StringIO()
         with redirect_stderr(err_buf):
-            xctl.custom_gates_check(warn_specs)
+            checks.custom_gates_check(warn_specs)
         self.assertIn("[gate:budget_and_tag warn]", err_buf.getvalue())
 
         # Blocking spec is rejected by both registry and xctl.custom_gates_check
@@ -460,7 +461,7 @@ class CustomGatePluginRegistryTests(unittest.TestCase):
         self.assertTrue(any("exceeds custom cap" in e for e in agg_bad.errors))
 
         with self.assertRaises(SystemExit) as cm:
-            xctl.custom_gates_check(bad_specs)
+            checks.custom_gates_check(bad_specs)
         self.assertIn("budget_and_tag", str(cm.exception.code))
         self.assertIn("exceeds custom cap", str(cm.exception.code))
 

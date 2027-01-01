@@ -592,7 +592,7 @@ def fmt_family(name: str, d: dict, level: str = "exact") -> str:
 
 
 def main(argv=None) -> int:
-    ap = argparse.ArgumentParser(description="Empirical runtime statistics for job families, links, and nodes")
+    ap = argparse.ArgumentParser(prog="x-sched stats", description="Empirical runtime statistics for job families, links, and nodes")
     sp = ap.add_subparsers(dest="op", required=True)
     b = sp.add_parser("build", help="Rebuild runstats.json on the hub host")
     b.add_argument("--db", default=os.path.join(XK, "hub.db"))

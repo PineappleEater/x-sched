@@ -5,7 +5,7 @@ from pathlib import Path
 from unittest import mock
 
 from x_sched import perf_kit
-from x_sched.kernel import xctl
+from x_sched.client import staging
 from x_sched.perf_kit import pagecache_warm as pcw
 
 
@@ -45,7 +45,7 @@ class PagecacheWarmAndIoniceTest(unittest.TestCase):
             self.assertEqual(r2['warmed_bytes'], 0)
 
     def test_stage_register_remote_cmd_uses_ionice(self):
-        cmd = xctl._stage_register_remote_cmd('/data/ds')
+        cmd = staging.checksum_command('/data/ds')
         self.assertIn('ionice -c3', cmd)
         self.assertIn('nice -n 19', cmd)
         with tempfile.TemporaryDirectory() as td:
