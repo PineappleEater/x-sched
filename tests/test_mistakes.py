@@ -15,7 +15,7 @@ from x_sched import cli, mcp_server
 from x_sched.client import hub_api, job_command, job_report, job_spec
 from x_sched.cluster import cluster_json, deploy
 from x_sched.gates import audit
-from x_sched.kernel import agent as A, hub_http, schema, xctl
+from x_sched.kernel import agent as A, hub_why, schema, xctl
 
 
 def call(tool: str, **args) -> dict:
@@ -189,7 +189,7 @@ class HubAnswerTests(HubCase):
         for slot in self.hub.slots.values():
             slot.state = "down"                                           # so that it waits
         round_(self.hub, self.now)
-        rows = {r["host"]: str(r.get("reason")) for r in hub_http.why(self.hub, "j")["hosts"]}
+        rows = {r["host"]: str(r.get("reason")) for r in hub_why.why(self.hub, "j")["hosts"]}
         self.assertIn("which x-sched did not write", rows["a"])
 
     def test_who_has_a_gpu(self):

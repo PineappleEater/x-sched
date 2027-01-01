@@ -99,8 +99,9 @@ The class `Hub` has these parts:
 
 | Module | What it does |
 |---|---|
-| `hub.py` | The main loop and the round: takes the snapshot, asks the solver, carries out its decisions, and publishes the view |
-| `hub_http.py` | The HTTP API with its HMAC-SHA256 signatures, `/v1/health`, `/v1/why` and `/v1/task`, and the lock that lets only one Hub run (`hub.lock`) |
+| `hub.py` | The main loop and the round: takes the snapshot, asks the solver, carries out its decisions, and publishes the view. Takes the lock that lets only one Hub run (`hub.lock`) |
+| `hub_http.py` | The [HTTP API](api.md): checks the signatures and who may ask what |
+| `hub_why.py` | What a job waits for and what speaks against each node (`x-sched why`), and since when a node is silent |
 | `hub_uplink.py` | What the agents send: heartbeats, GPUs, and events of their attempts |
 | `hub_submit.py` | New jobs: what is refused, what gets a warning, and pins that become a mere preference (`pin_policy`) |
 | `hub_ops.py` | Cancel, retry, change, `xctl stage`, and families on hold |

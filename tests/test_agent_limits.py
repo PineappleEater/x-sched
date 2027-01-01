@@ -16,7 +16,7 @@ from support.hubs import HubCase
 from x_sched import cli
 from x_sched.client import user_errors
 from x_sched.cluster import render
-from x_sched.kernel import agent as A, hub_http
+from x_sched.kernel import agent as A, hub_why
 from x_sched.kernel.agent import Agent
 
 
@@ -48,7 +48,7 @@ class DiskTests(unittest.TestCase):
         def said():
             why = a.pause_reason()
             return why and early(why)
-        early = lambda why: hub_http._paused(types.SimpleNamespace(hosts=dict(a=dict(last=1000, hb={}, pause_reason=why))), "a", 1000, 60)
+        early = lambda why: hub_why._paused(types.SimpleNamespace(hosts=dict(a=dict(last=1000, hb={}, pause_reason=why))), "a", 1000, 60)
         self.assertEqual([early(x) for x in ("disk_err", "disk_err:/data", "disk_low:/data")],
                          ["paused: its disk cannot be read", "paused: /data cannot be read", "paused: /data is nearly full"], "agents up to 3.4.1")
         with mock.patch.object(A.shutil, "disk_usage", side_effect=usage), mock.patch.object(A.os.path, "exists", side_effect=free.__contains__):

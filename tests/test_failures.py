@@ -15,7 +15,7 @@ from support.relay import RelayCase, write
 
 from x_sched import cli, mcp_server
 from x_sched.client import hub_api, job_command, job_report
-from x_sched.kernel import hub_attempts, hub_http, schema
+from x_sched.kernel import hub_attempts, hub_why, schema
 from x_sched.kernel.schema import Attempt, Req, Slot
 
 
@@ -138,7 +138,7 @@ class NoNodeLeftTests(HubCase):
         a.state, a.dispatched_ts = "starting", self.now - 5
         self.hub.end_attempt(a, None, self.now, "lost: workdir missing on host: ~/p")
         self.assertEqual(t.state, "failed")
-        self.assertIn("No node that can run this job has the project. Copy it to one, then: x-sched ctl retry j. Or send it", "\n".join(job_report.failure_notes(hub_http.show(self.hub, "j"))))
+        self.assertIn("No node that can run this job has the project. Copy it to one, then: x-sched ctl retry j. Or send it", "\n".join(job_report.failure_notes(hub_why.show(self.hub, "j"))))
 
     def test_a_node_that_has_not_reported_yet_may_be_the_one(self):
         self.hub.pool_of["c"], self.hub.pools_of["c"] = "pool:c", ["pool:c"]
@@ -172,13 +172,13 @@ class SameNameTests(HubCase):
         old = submit(self.hub, "j", self.now - 90)
         self.hub.end_attempt(run_att(self.hub, old, "a/cpu", self.now - 80), 1, self.now - 70, "rc=1: of the old one")
         submit(self.hub, "j", self.now)
-        self.assertEqual(hub_http.show(self.hub, "j")["attempts"], [])
+        self.assertEqual(hub_why.show(self.hub, "j")["attempts"], [])
         self.hub.publish(self.now, 0.0, 0)
         self.assertEqual(job_report.latest_attempts(self.hub.view), {})
         new = Attempt("j~2", "j", "b", "b/cpu", None, Req(), "running", self.now + 1, self.now + 1)
         self.hub.attempts[new.id] = new
         self.hub.publish(self.now + 2, 0.0, 0)
-        self.assertEqual([a["id"] for a in hub_http.show(self.hub, "j")["attempts"]], ["j~2"])
+        self.assertEqual([a["id"] for a in hub_why.show(self.hub, "j")["attempts"]], ["j~2"])
         self.assertEqual(job_report.latest_attempts(self.hub.view)["j"]["host"], "b")
 
 

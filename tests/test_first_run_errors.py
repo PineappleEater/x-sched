@@ -21,7 +21,7 @@ from support.wait import wait_until
 
 from x_sched import cli, mcp_server
 from x_sched.client import hub_api, job_report, send_code, user_errors
-from x_sched.kernel import agent as A, hub_http, solver, xctl
+from x_sched.kernel import agent as A, hub_why, solver, xctl
 from x_sched.kernel.schema import Attempt, Req, Slot, Task
 
 
@@ -313,13 +313,13 @@ class FailingJobTests(ClusterCase):
         self.assertEqual(hub.tasks["fold-s3"].state, "pending", "another problem: tried again when the hold ends")
         fail("fold-s3", 2)
         self.assertEqual(hub.tasks["fold-s3"].state, "failed")
-        said = "\n".join(job_report.failure_notes(hub_http.show(hub, "fold-s3")))
+        said = "\n".join(job_report.failure_notes(hub_why.show(hub, "fold-s3")))
         self.assertIn("It was not tried again, because this and similar jobs kept failing in the same way.", said)
-        self.assertNotIn("not tried again", "\n".join(job_report.failure_notes(dict(hub_http.show(hub, "fold-s3"), attempts=[{}] * 3))), "it had all its tries")
+        self.assertNotIn("not tried again", "\n".join(job_report.failure_notes(dict(hub_why.show(hub, "fold-s3"), attempts=[{}] * 3))), "it had all its tries")
         self.assertIn("No module named 'x'", said)
         hub.publish(now, 0.0, 0)
         family = hub.tasks["fold-s2"].family
-        self.assertIn(f"No module named 'x'. When the cause is fixed, run: x-sched ctl family resume {family}", hub_http.why(hub, "fold-s2")["blocked_reason"])
+        self.assertIn(f"No module named 'x'. When the cause is fixed, run: x-sched ctl family resume {family}", hub_why.why(hub, "fold-s2")["blocked_reason"])
         self.assertIn("FAMILY_HOLD_ACTIVE", submit("fold-s4")["warnings"]["fold-s4"])
         for detail, said in {"rc=1: NameError: x": "exit code 1: NameError: x", "rc=137 (SIGKILL) [log: /s/f/a~1.txt]": "exit code 137 (SIGKILL)"}.items():
             hold = dict(hub.breaker.fam_hold, **{family: dict(hub.breaker.fam_hold[family], detail=detail)})

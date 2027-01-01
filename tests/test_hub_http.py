@@ -3,13 +3,19 @@ import contextlib
 import http.client
 import io
 import json
+import os
 import time
+import unittest
 import urllib.error
 import urllib.parse
+import urllib.request
+from pathlib import Path
+from unittest import mock
 
-from support.home import setUpModule  # noqa: F401
+from support.home import new_folder, setUpModule  # noqa: F401
 from support.hubs import HubCase, run_att, serve, submit
 
+from x_sched.kernel import hub
 from x_sched.kernel.agent import Client
 
 
@@ -81,6 +87,41 @@ class AddressTests(HubCase):
         self.assertEqual(self.refused(self.stranger, "GET", "/v1/snapshot"), (401, "authentication failed"))
         self.assertEqual(self.refused(self.admin, "GET", "/v1/task/unknown"), (404, "no such task: unknown"))
         self.assertEqual(self.refused(self.admin, "GET", "/v1/code/" + "0" * 64), (404, "no such code snapshot"))
-        self.assertEqual(self.refused(self.admin, "GET", "/v1/nothing"), (404, "no such endpoint"))
+        for method, path in (("GET", "/v1/nothing"), ("GET", "/v1/task"), ("POST", "/v1/task/job"), ("POST", "/v2/cancel")):
+            self.assertEqual(self.refused(self.admin, method, path), (404, "no such endpoint"))
         with contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(self.refused(self.admin, "POST", "/v1/cancel", {}), (400, "KeyError: 'task'"))
+            self.assertEqual(self.refused(self.admin, "POST", "/v1/cancel", ["job"]), (400, "TypeError: the body has to be a JSON object"))
+
+
+class StartTests(unittest.TestCase):
+    def setUp(self):
+        folder = Path(new_folder(self))
+        self.lock = str(folder / "hub.lock")
+        self.config = folder / "hub.json"
+        self.config.write_text(json.dumps(dict(keys={}, db=str(folder / "hub.db"), listen=["127.0.0.1:0", "127.0.0.1:0"])))
+
+    def start(self, loop):
+        """What the Hub prints if it does `loop` instead of its rounds."""
+        with mock.patch.object(hub.Hub, "loop", loop), contextlib.redirect_stdout(io.StringIO()) as said:
+            hub.main(["hub.py", str(self.config)])
+        return [json.loads(line) for line in said.getvalue().splitlines()]
+
+    def test_the_hub_answers_at_each_address_and_no_second_one_starts(self):
+        inner = []
+        outer = self.start(lambda _: inner.extend(self.start(self.fail)))
+        self.assertEqual([row["event"] for row in outer], ["hub_listening"] * 2)
+        self.assertEqual(inner, [dict(event="hub_already_running", cfg=str(self.config))])
+        for row in outer:
+            with urllib.request.urlopen(f"http://{row['addr']}/v1/health", timeout=5) as reply:
+                self.assertEqual(json.load(reply)["agent_sha"], row["agent_sha"])
+
+    def test_a_script_that_starts_the_hub_may_hold_the_lock(self):
+        with hub.only_hub(self.lock) as held, open(self.config) as other:
+            for number in ("", "x", "9999", str(other.fileno())):
+                with self.subTest(number), mock.patch.dict(os.environ, XK_LOCK_FD=number), self.assertRaises(BlockingIOError):
+                    hub.only_hub(self.lock)
+            theirs = os.dup(held.fileno())
+        with mock.patch.dict(os.environ, XK_LOCK_FD=str(theirs)), hub.only_hub(self.lock), self.assertRaises(BlockingIOError), mock.patch.dict(os.environ, XK_LOCK_FD=""):
+            hub.only_hub(self.lock)
+        hub.only_hub(self.lock).close()

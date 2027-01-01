@@ -30,7 +30,7 @@ from support.wait import wait_until
 
 from x_sched import cli, mcp_server
 from x_sched.client import code_files, hub_api, job_command, job_report, job_spec, send_code
-from x_sched.kernel import agent as A, hub_http, schema, workdir, xctl
+from x_sched.kernel import agent as A, hub_why, schema, workdir, xctl
 from x_sched.kernel.secret_names import SOURCE_EXT
 
 SHOW = "import os; print('{}', os.getcwd() == os.environ['XP_WORK'] == os.environ['PWD'], os.environ['XP_WORK'])\n"
@@ -916,7 +916,7 @@ class SubmissionTests(unittest.TestCase):
         hub.replicas[aid] = {"pool:b": "$XP_WORK"}
         with mock.patch.object(hub.relay, "reachable", return_value=True):
             hub.round(now + 1)
-        self.assertEqual(hub_http.why(hub, "use")["pools"], ["pool:a"])
+        self.assertEqual(hub_why.why(hub, "use")["pools"], ["pool:a"])
 
     def test_colab_gets_the_files_of_the_project(self):
         td = new_folder(self)

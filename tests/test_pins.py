@@ -13,7 +13,7 @@ from support.relay import RelayCase, write
 from x_sched.client import hub_api
 from x_sched.gates.directives import jobs_of
 from x_sched.gates.pin_policy import debug_pins
-from x_sched.kernel import hub as H, hub_http, schema, solver, xctl
+from x_sched.kernel import hub as H, hub_why, schema, solver, xctl
 from x_sched.kernel.schema import Artifact, Attempt, header, task_from_header
 
 
@@ -30,19 +30,19 @@ class PinTests(HubCase):
         round_(self.hub, self.now)
         v = self.hub.view['tasks']['pinned-s1']
         self.assertEqual((v['pins'], v['pin_no_reason']), (['pool:a'], True))
-        w = hub_http.why(self.hub, 'pinned-s1', unpin=True)
+        w = hub_why.why(self.hub, 'pinned-s1', unpin=True)
         self.assertIn('missing pin_reason', w['pin_warning'])
         self.assertEqual(w['unpinned_fits'], [])                                   # b lacks data replica: not an unpinned fit
         submit(self.hub, 'pinned2-s1', self.now, gpu_gib=4, machines=['a'])
         round_(self.hub, self.now)
-        self.assertEqual(hub_http.why(self.hub, 'pinned2-s1', unpin=True)['unpinned_fits'], ['b'])
-        self.assertNotIn('unpinned_fits', hub_http.why(self.hub, 'pinned2-s1'))
+        self.assertEqual(hub_why.why(self.hub, 'pinned2-s1', unpin=True)['unpinned_fits'], ['b'])
+        self.assertNotIn('unpinned_fits', hub_why.why(self.hub, 'pinned2-s1'))
 
     def test_pin_with_reason_not_marked(self):
         submit(self.hub, 'why-s1', self.now, gpu_gib=4, machines=['a'], pin_reason='debug_single_host: repro only on a')  # Reason must be a pin_policy enum
         round_(self.hub, self.now)
         self.assertFalse(self.hub.view['tasks']['why-s1']['pin_no_reason'])
-        self.assertNotIn('pin_warning', hub_http.why(self.hub, 'why-s1'))
+        self.assertNotIn('pin_warning', hub_why.why(self.hub, 'why-s1'))
 
 
 class DebugPinTests(unittest.TestCase):
@@ -79,7 +79,7 @@ class UnpinTests(HubCase):
         round_(self.hub, self.now)
         self.assertEqual(t.pools, ['pool:a'])
         self.assertFalse(self.hub.view['tasks']['stay-s1']['pin_no_reason'])
-        self.assertNotIn('pin_warning', hub_http.why(self.hub, 'stay-s1'))
+        self.assertNotIn('pin_warning', hub_why.why(self.hub, 'stay-s1'))
 
     def old(self, name, **hdr):
         t = submit(self.hub, name, self.now, gpu_gib=4, **hdr)
@@ -243,7 +243,7 @@ class ReasonTests(HubCase):
         self.assertEqual(ts.pools, ['pool:a'])
         # why() surfaces pin_softened details
         round_(self.hub, self.now)
-        w = hub_http.why(self.hub, tf.id)
+        w = hub_why.why(self.hub, tf.id)
         self.assertIn('pin_softened', w)
 
 
@@ -462,7 +462,7 @@ class MoveTests(HubCase):
         # why() exposes target_hosts and per-host rejection reason
         self.hub.snap = snap
         self.hub.publish(self.now, 0.0, 0)
-        w = hub_http.why(self.hub, 'cpu-pin', unpin=True)
+        w = hub_why.why(self.hub, 'cpu-pin', unpin=True)
         self.assertEqual(w.get('target_hosts'), ['node-1'])
         n2_row = next(r for r in w['hosts'] if r['host'] == 'node-2')
         self.assertIn('not in target hosts', n2_row['reason'])

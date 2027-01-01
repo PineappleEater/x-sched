@@ -24,7 +24,7 @@ from support.hubs import new_hub
 
 from x_sched import cli
 from x_sched.cluster import cluster_json, connections, daemons, deploy, hardware, reconnect, remote_agent, render, silent_nodes
-from x_sched.kernel import hub_http
+from x_sched.kernel import hub_why
 from x_sched.kernel.schema import Attempt, Req
 
 
@@ -585,7 +585,7 @@ class HubTests(TempCase):
         hub = self.hub(revive=dict.fromkeys(ssh, "again {hosts}"), ssh_of=ssh, pools_of_host=dict.fromkeys(ssh, "pool:lab"))
         now, doc = time.time(), dict(nodes=dict(a=dict(ssh="host-a"), b=dict(ssh="host-b")))
         hub.hosts["a"] = dict(last=now - 90)
-        note = lambda h: hub_http.offline_note(hub, h, now)
+        note = lambda h: hub_why.offline_note(hub, h, now)
         silent_nodes.note_offline(self.state, doc, dict(a="No route to host", b="Permission denied (publickey)."), dict(b=2))
         self.assertEqual(note("a"), "has not reported for 90 s: No route to host. x-sched keeps trying to connect")
         self.assertEqual(note("b"), "has not reported since x-sched started: Permission denied (publickey). x-sched keeps trying to connect")
@@ -601,7 +601,7 @@ class HubTests(TempCase):
             self.assertEqual(note("box"), f"has not reported for {said}. If the machine is on, `x-sched up` connects it again")
         hub.policy["gpu_access"] = {}
         hub.hosts["a"]["last"] = now + 60                                 # the note is from an earlier break
-        self.assertEqual(hub_http.offline_note(hub, "a", now + 150), "has not reported for 90 s. x-sched keeps trying to connect")
+        self.assertEqual(hub_why.offline_note(hub, "a", now + 150), "has not reported for 90 s. x-sched keeps trying to connect")
 
     def test_a_job_that_was_cancelled_while_its_node_was_silent(self):
         """The Hub is restarted in between, for example by `node add`. It tells the node again."""
@@ -626,9 +626,9 @@ class HubTests(TempCase):
         hub.since = now - 40
         hub.round(now)
         self.assertEqual(sorted(hub.view["offline"]), ["a", "b"])
-        self.assertEqual([r["host"] for r in hub_http.why(hub, "here")["hosts"]], ["b"])
-        self.assertEqual([r["host"] for r in hub_http.why(hub, "any")["hosts"]], ["a", "b"])
+        self.assertEqual([r["host"] for r in hub_why.why(hub, "here")["hosts"]], ["b"])
+        self.assertEqual([r["host"] for r in hub_why.why(hub, "any")["hosts"]], ["a", "b"])
         attempts = [dict(host=h, state=s, notes=["old copy"]) for h, s in (("a", "running"), ("a", "done"), ("c", "running"))]
-        hub_http.note_silence(attempts, hub.view["offline"])
+        hub_why.note_silence(attempts, hub.view["offline"])
         self.assertEqual([len(a["notes"]) for a in attempts], [2, 1, 1])
         self.assertTrue(attempts[0]["notes"][1].startswith("a has not reported since x-sched started. "))

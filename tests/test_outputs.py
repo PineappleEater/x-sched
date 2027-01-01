@@ -18,7 +18,7 @@ from support.relay import RelayCase, by_date, write
 
 from x_sched import cli, mcp_server
 from x_sched.client import hub_api, job_report
-from x_sched.kernel import agent as A, hub_http, relay as R, relay_commands, relay_runner, script_paths, solver, workdir
+from x_sched.kernel import agent as A, hub_why, relay as R, relay_commands, relay_runner, script_paths, solver, workdir
 from x_sched.kernel.runstats import err_kind
 from x_sched.kernel.schema import Artifact, Attempt, Decision, Req
 
@@ -160,7 +160,7 @@ class JobTests(RelayCase):
         return task
 
     def said(self, task) -> str:
-        notes = job_report.failure_notes(hub_http.show(self.hub, task.id))
+        notes = job_report.failure_notes(hub_why.show(self.hub, task.id))
         self.assertEqual(len(notes), 1, notes)
         return notes[0]
 
@@ -197,7 +197,7 @@ class JobTests(RelayCase):
         task = self.submit("one", "# line=rl\n# outputs=results\n# home=pool:a\ntrue\n", place="proj", code_dir=str(project))
         put(f"{self.b}/proj", one="1")
         self.finish_on(task, "b")
-        doc = hub_http.show(self.hub, "one")
+        doc = hub_why.show(self.hub, "one")
         self.assertEqual((task.state, (project / "results" / "one.txt").read_text()), ("done", "1"))
         self.assertEqual(job_report.copied_to(doc), f"copied to {workdir.tilde(str(project / 'results'))} on pool:a")
         self.assertEqual(doc["output_locations"]["paths"], [str(project / "results")])
@@ -209,7 +209,7 @@ class JobTests(RelayCase):
             doc["task"]["status"]["sync"]["state"] = state
             self.assertEqual(job_report.copied_to(doc), "")
         out = io.StringIO()
-        with mock.patch.object(hub_api, "get", side_effect=lambda path: self.hub.view if path == "/v1/snapshot" else (hub_http.show if "/task/" in path else hub_http.why)(self.hub, "one")):
+        with mock.patch.object(hub_api, "get", side_effect=lambda path: self.hub.view if path == "/v1/snapshot" else (hub_why.show if "/task/" in path else hub_why.why)(self.hub, "one")):
             self.hub.publish(time.time(), 0.0, 0)
             with redirect_stdout(out):
                 self.assertEqual(cli.main(["why", "one"]), 0)
@@ -249,7 +249,7 @@ class JobTests(RelayCase):
         self.assertEqual(self.said(task), "# outputs=: pool:a already has another version of results/one.txt. x-sched does not replace results. Move the old ones away "
                                           "and run `x-sched ctl portable sync one`, or let each job write to a directory of its own")
         self.hub.publish(time.time(), 0.0, 0)
-        ask = lambda path: self.hub.view if path == "/v1/snapshot" else (hub_http.show if "/task/" in path else hub_http.why)(self.hub, "one")
+        ask = lambda path: self.hub.view if path == "/v1/snapshot" else (hub_why.show if "/task/" in path else hub_why.why)(self.hub, "one")
         out = io.StringIO()
         with mock.patch.object(hub_api, "get", side_effect=ask), redirect_stdout(out), redirect_stderr(out):
             self.assertEqual(cli._wait_for_jobs(["one"], False)["one"]["why"], [self.said(task)])
@@ -349,7 +349,7 @@ class WhereTests(HubCase):
     def test_show_says_where_the_results_are(self):
         job = submit(self.hub, 'd1', self.now, outputs=['runs/d1/m.json'])
         job.hdr['sync'] = dict(state='synced', pool='pool:a', work_dir='/work/a', paths=['/work/a/runs/d1/m.json'])
-        self.assertEqual(hub_http.show(self.hub, 'd1')['output_locations']['paths'], ['/work/a/runs/d1/m.json'])
+        self.assertEqual(hub_why.show(self.hub, 'd1')['output_locations']['paths'], ['/work/a/runs/d1/m.json'])
 
 
 class PortableCase(RelayCase):
