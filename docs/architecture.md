@@ -179,7 +179,8 @@ Nodes need neither the repository nor any package. They get one file, `x_sched/k
 | `gpu_idle_guard.py` | Finds jobs that hold a GPU and do not use it. It reports them and puts the waiting jobs of the same family on hold, until one has shown that the problem is gone. Running jobs go on |
 | `auto_guard.py` | Runs it once a minute in a cluster that `x-sched up` has started |
 | `halving.py` | Ends the weaker jobs of a sweep early |
-| `goodput.py`, `audit.py` | How well the GPUs were used: in numbers for the dashboard, and in the weekly report `x-sched audit` |
+| `goodput.py` | How well the GPUs were used, in numbers for the dashboard |
+| `audit.py`, `audit_report.py` | The report `x-sched audit`: how many GPU hours were used and wasted, and which jobs are worth speeding up. Its numbers and its text |
 
 ## 7. Offline Simulator (`x_sched/sim/`), `perf_kit`, and Panel (`x_sched/panel/`)
 

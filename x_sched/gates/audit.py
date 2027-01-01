@@ -1,560 +1,313 @@
 #!/usr/bin/env python3
-"""Cluster compute efficiency and hotspot audit tool.
+"""How well the GPUs were used in the last days: `x-sched audit`.
 
-Read-only scan of `~/.xkernel/hub.db` (and archived jsonl history, grouped by `fam_root`), producing:
-1. Overall and per-line raw GPU-hours, wasted GPU-hours, effective GPU-hours, effective efficiency %, and recoverable GPU-hours;
-2. Top-15 GPU job families and Top-10 CPU job families with automatic root-cause tags (E1-E6);
-3. Top-5 optimization candidates ranked by recoverable GPU-hours;
-4. Markdown + JSON reports (`YYYY-MM-DD.md`, `YYYY-MM-DD.json`) and an appended `trend.tsv` history row.
-
-Usage:
-    x-sched audit [--db ~/.xkernel/hub.db] [--days 7] [--out-dir ~/.xkernel/efficiency] [--stdout]
+It reads the Hub's database and its archive, and writes a report (`YYYY-MM-DD.md` and `.json`) and a line in `trend.tsv`. They tell how many GPU
+hours each line of work and each family of jobs had, how many of them were wasted, and which families are worth speeding up first.
 """
 from __future__ import annotations
 
 import argparse
 import collections
-import glob
+import contextlib
 import json
 import os
 import sqlite3
 import statistics
 import sys
 import time
+from collections.abc import Callable, Iterable, Iterator
+from dataclasses import dataclass
+from math import fsum
+from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 from ..cluster import cluster_json
+from ..kernel.runstats import lost_category
+from ..kernel.schema import ALIVE
+from .audit_report import markdown
 from .directives import fam_root
 
-
-def _med(xs: list[float]) -> float | None:
-    return round(statistics.median(xs), 3) if xs else None
-
-
-def _parse_row(cols: list[str], row: tuple[Any, ...]) -> dict[str, Any]:
-    d = dict(zip(cols, row))
-    for k in ("doc", "data", "json", "body", "receipt"):
-        v = d.get(k)
-        if isinstance(v, str) and v.startswith("{"):
-            try:
-                j = json.loads(v)
-                if isinstance(j, dict):
-                    if k == "receipt":
-                        d["receipt"] = j
-                    else:
-                        d.update(j)
-            except ValueError:
-                pass
-    return d
+TARGET = 0.70                            # a family should use this part of its GPU hours
+UNMEASURED = 0.50                        # how busy a GPU counts if its load is not known
 
 
-def tag_family(f: dict[str, Any]) -> list[str]:
-    """Assign engineering root-cause tags (E1-E6) from measured family telemetry."""
-    tags: list[str] = []
-    busy = f["busy_med"]
-    cores = f["cores_med"]
-    vpk, vreq = f["vram_pk_med"], f["vram_req_med"]
-    waste_frac = f["wasted_gpu_h"] / max(f["gpu_h"], 1e-9)
-    if f["kind"] == "eval" and busy is not None and busy < 0.30 and cores is not None and cores >= 6.0:
-        tags.append("E1_EVAL_DECODE_BOUND")
-    elif busy is not None and busy < 0.30 and cores is not None and cores >= 6.0:
-        tags.append("E1_CPU_BOUND_GPU")
-    if busy is not None and busy < 0.30 and cores is not None and cores < 2.0:
-        tags.append("E2_SINGLE_CORE_STARVED")
-    if waste_frac >= 0.25 and f["wasted_gpu_h"] >= 1.0:
-        tags.append("E3_FAILURE_WASTE")
-    if vpk is not None and vreq is not None and vreq >= 1.4 * max(vpk, 1.0) and (vreq - vpk) >= 8.0:
-        tags.append("E4_VRAM_OVERBOOK")
-    if (f.get("cuda_procs_max") or 0) > 4:
-        tags.append("E5_CUDA_CTX_BLOAT")
-    if not tags and f["gpu_h"] >= 10.0 and (busy is None or busy >= 0.70):
-        tags.append("E6_PSEUDO_BUSY_CHECK")
-    return tags
+@dataclass
+class Run:
+    """One attempt, with what the report needs from it and from its job."""
+    family: str
+    line: str
+    kind: str
+    card: str
+    host: str
+    state: str
+    reason: str
+    begin: float
+    hours: float                         # in the days of the report
+    lasted_h: float                      # in all
+    on_gpu: bool
+    gpus: int
+    gpu_gib: float                       # asked for, on each GPU
+    cpu: float                           # cores that it asked for
+    wasted: bool                         # nothing is left of what it computed
+    receipt: dict[str, Any]
+
+    @property
+    def gpu_h(self) -> float:
+        return self.hours * self.gpus if self.on_gpu else 0.0
+
+    @property
+    def effective_h(self) -> float:
+        """Its GPU hours times how busy the GPU was. The report has those of jobs that made room for others on a line of its own."""
+        busy = self.busy if self.busy is not None else UNMEASURED
+        return 0.0 if self.wasted or self.state == "preempted" else self.gpu_h * min(1.0, max(0.0, busy))
+
+    @property
+    def busy(self) -> float | None:
+        return self.measured("gpu_busy_ratio", "card_util_avg")
+
+    def measured(self, *names: str) -> float | None:
+        """The first of these numbers that its receipt has."""
+        return next((float(self.receipt[name]) for name in names if isinstance(self.receipt.get(name), (int, float))), None)
 
 
-def _load_archive_records(archive_dir: str, cutoff: float, tasks: dict[str, dict[str, Any]], attempts: dict[str, dict[str, Any]]) -> int:
-    """Backfill historical records from archive-*.jsonl beyond the hot DB retention window (hot DB takes precedence)."""
-    if not archive_dir or not os.path.isdir(archive_dir):
-        return 0
-    added = 0
-    # Pad date pre-filter by 2 days to cover timezone boundaries and cross-day archiving.
-    cut_day = time.strftime("%Y-%m-%d", time.gmtime(cutoff - 2 * 86400))
-    for fp in sorted(glob.glob(os.path.join(archive_dir, "archive-*.jsonl"))):
-        bn = os.path.basename(fp)
-        day_s = bn[len("archive-"):-len(".jsonl")]
-        if len(day_s) == 10 and day_s < cut_day:
+def _read(db_path: str, since: float) -> tuple[dict[str, dict], dict[str, dict], int]:
+    """The jobs and the attempts by their id, and how many of the attempts come from the archive. The Hub moves jobs there a day after their end."""
+    if not os.path.isfile(db_path):
+        raise SystemExit(f"There is no database of the Hub at {db_path}. Run x-sched audit on the machine where the Hub runs, or name the file with --db.")
+    jobs, attempts = {}, {}
+    with contextlib.closing(sqlite3.connect(f"file:{quote(db_path)}?mode=ro", uri=True)) as con:
+        for table, records in (("tasks", jobs), ("attempts", attempts)):
+            records.update((name, json.loads(doc)) for name, doc in con.execute(f"SELECT id, doc FROM {table}"))
+    recent = len(attempts)
+    first = time.strftime("archive-%Y-%m-%d", time.gmtime(since - 86400))
+    for path in sorted(Path(db_path).parent.glob("archive/archive-*.jsonl")):
+        if path.name >= first:
+            with path.open(encoding="utf-8", errors="replace") as lines:
+                for line in lines:
+                    with contextlib.suppress(ValueError):                    # a line that was not written to its end
+                        row = json.loads(line)
+                        if row["kind"] in ("task", "attempt"):
+                            (jobs if row["kind"] == "task" else attempts).setdefault(row["id"], row)
+    return jobs, attempts, len(attempts) - recent
+
+
+def _runs(jobs: dict[str, dict], attempts: dict[str, dict], since: float, now: float) -> Iterator[Run]:
+    """What ran after `since`. If a run began earlier, the time before it does not count."""
+    for attempt in attempts.values():
+        begin, end = attempt.get("started_ts") or attempt.get("dispatched_ts") or 0, attempt.get("finished_ts") or now
+        if not begin or end < since:
             continue
-        try:
-            with open(fp, "r", encoding="utf-8", errors="ignore") as f:
-                for line in f:
-                    if not line.strip():
-                        continue
-                    try:
-                        obj = json.loads(line)
-                    except ValueError:
-                        continue
-                    if not isinstance(obj, dict):
-                        continue
-                    k = obj.get("kind")
-                    if k == "task" or ("script" in obj or ("req" in obj and "slot" not in obj)):
-                        tid = obj.get("id")
-                        if tid and str(tid) not in tasks:
-                            tasks[str(tid)] = obj
-                    elif k == "attempt" or ("slot" in obj and "task" in obj):
-                        aid = obj.get("id")
-                        if aid and str(aid) not in attempts:
-                            attempts[str(aid)] = obj
-                            added += 1
-        except OSError:
-            continue
-    return added
+        job, lasted_s, begin = jobs.get(attempt["task"]) or {}, end - begin, max(begin, since)
+        header, asked, slot = job.get("hdr") or {}, job.get("req") or {}, attempt.get("slot") or ""
+        state, reason = attempt.get("state") or "", str(attempt.get("reason") or "")
+        goes_on = job.get("resumable") and not any(words in reason.lower() for words in ("cancelled", "not booked", "acquire failed"))
+        yield Run(family=fam_root(attempt["task"]), line=job.get("line") or "unknown", kind=header.get("kind") or "", card=header.get("card") or "",
+                  host=attempt.get("host") or "unknown", state=state, reason=reason, begin=begin, hours=max(0.0, end - begin) / 3600, lasted_h=max(0.0, lasted_s) / 3600,
+                  on_gpu=bool(asked.get("vram")) or bool(slot) and not slot.endswith("/cpu"), gpus=len(attempt.get("slots") or ()) or 1,
+                  gpu_gib=float(asked.get("vram") or 0), cpu=float(asked.get("cpu") or 0),
+                  wasted=state in ("failed", "lost") or state == "preempted" and not goes_on, receipt=attempt.get("receipt") or {})
 
 
-def _lost_cat(reason: str) -> str:
-    """Categorize lost attempts consistently with runstats.lost_category (readiness gating vs. real disconnects)."""
-    r = str(reason or "").lower()
-    if "needs_files" in r:
-        return "needs_files"
-    if "code snapshot" in r:
-        return "code_snapshot"
-    if "env " in r and "missing" in r:
-        return "env_missing"
-    if "remote session" in r or "colab" in r:
-        return "remote_session"
-    return "disconnect"
+def _groups(runs: Iterable[Run], key: Callable[[Run], str]) -> dict[str, list[Run]]:
+    groups: dict[str, list[Run]] = {}
+    for run in runs:
+        groups.setdefault(key(run), []).append(run)
+    return groups
 
 
-def _is_preempt_loss(d: dict[str, Any], t: dict[str, Any]) -> bool:
-    """Distinguish pure-loss preemptions (cancelled/unbooked/non-resumable) from clean checkpointed yields."""
-    rsn = str(d.get("reason") or "").lower()
-    if "cancelled" in rsn or "not booked" in rsn or "acquire failed" in rsn:
-        return True
-    return not bool(t.get("resumable"))
+def _median(values: Iterable[float | None]) -> float | None:
+    known = [v for v in values if v is not None]
+    return round(statistics.median(known), 3) if known else None
 
 
-def audit_db(db_path: str, *, days: float = 7.0, now: float | None = None, target_eff: float = 0.70,
-             archive_dir: str | None = None) -> dict[str, Any]:
-    """Read-only analysis of `hub.db` and `archive-*.jsonl`, returning a structured efficiency report dict."""
-    now = float(now or time.time())
-    cutoff = now - float(days) * 86400.0
-    db_abs = os.path.abspath(os.path.expanduser(db_path))
-    con = sqlite3.connect(f"file:{db_abs}?mode=ro", uri=True)
-    cur = con.cursor()
-    tcols = [r[1] for r in cur.execute("PRAGMA table_info(tasks)")]
-    acols = [r[1] for r in cur.execute("PRAGMA table_info(attempts)")]
+def _pct(part: float, whole: float) -> float:
+    return round(100 * part / max(whole, 1e-9), 1)
 
-    tasks: dict[str, dict[str, Any]] = {}
-    for row in cur.execute("SELECT * FROM tasks"):
-        d = _parse_row(tcols, row)
-        tid = d.get("id") or d.get("task") or d.get("name")
-        if tid:
-            tasks[str(tid)] = d
 
-    hot_attempts: dict[str, dict[str, Any]] = {}
-    for row in cur.execute("SELECT * FROM attempts"):
-        d = _parse_row(acols, row)
-        aid = d.get("id")
-        if aid:
-            hot_attempts[str(aid)] = d
-    con.close()
+def _first(values: Iterable[str]) -> str:
+    return next(filter(None, values), "")
 
-    arch_dir = archive_dir if archive_dir is not None else os.path.join(os.path.dirname(db_abs), "archive")
-    archived_added = _load_archive_records(arch_dir, cutoff, tasks, hot_attempts)
 
-    fams: dict[str, dict[str, Any]] = collections.defaultdict(lambda: {
-        "line": "", "kind": "", "card": "", "n": 0, "ok": 0, "fail": 0, "cancel": 0, "running": 0,
-        "gpu_h": 0.0, "wasted_gpu_h": 0.0, "busy": [], "cores": [], "granted": [],
-        "vram_pk": [], "vram_req": [], "dur_m": [], "cuda_procs_max": 0, "hosts": collections.Counter(),
-    })
-    cpu_fams: dict[str, dict[str, Any]] = collections.defaultdict(lambda: {
-        "line": "", "card": "", "n": 0, "wall_h": 0.0, "core_h": 0.0, "cores": [], "granted": [],
-    })
-    by_line: dict[str, dict[str, float]] = collections.defaultdict(lambda: {
-        "gpu_h": 0.0, "wasted_gpu_h": 0.0, "preempt_ckpt_gpu_h": 0.0, "eff_gpu_h": 0.0, "measured_gpu_h": 0.0, "cpu_wall_h": 0.0,
-    })
-    by_node: dict[str, dict[str, Any]] = collections.defaultdict(lambda: {
-        "attempts": 0, "ended": 0, "done": 0, "failed": 0, "lost": 0, "preempted": 0,
-        "lost_by": collections.Counter(),
-    })
+def _gpu_row(family: str, runs: list[Run], total_h: float) -> dict[str, Any]:
+    gpu_h, wasted = fsum(run.gpu_h for run in runs), fsum(run.gpu_h for run in runs if run.wasted)
+    busy = _median(run.busy for run in runs)
+    effective = (gpu_h - wasted) * min(1.0, max(0.0, UNMEASURED if busy is None else busy))
+    states = collections.Counter(run.state for run in runs)
+    row = {
+        "family": family,
+        "line": _first(run.line for run in runs),
+        "kind": _first(run.kind for run in runs) or "?",
+        "card": _first(run.card for run in runs),
+        "n": len(runs),
+        "ok": states["done"],
+        "fail": states["failed"] + states["lost"],
+        "preempted": states["preempted"],
+        "running": sum(states[state] for state in ALIVE),
+        "gpu_h": round(gpu_h, 2),
+        "pct": _pct(gpu_h, total_h),
+        "wasted_gpu_h": round(wasted, 2),
+        "waste_pct": _pct(wasted, gpu_h),
+        "eff_gpu_h": round(effective, 2),
+        "eff_pct": _pct(effective, gpu_h),
+        "recoverable_gpu_h": round(max(0.0, gpu_h * TARGET - effective), 2),
+        "busy_med": busy,
+        "busy_n": sum(run.busy is not None for run in runs),
+        "cores_med": _median(run.measured("cpu_cores_avg") for run in runs),
+        "granted_med": _median(run.measured("cpu_granted") for run in runs),
+        "vram_pk_med": _median(run.measured("vram_peak_gib") for run in runs),
+        "vram_req_med": _median(run.gpu_gib or None for run in runs),
+        "dur_med_m": _median(run.lasted_h * 60 for run in runs),
+        "cuda_procs_max": max(int(run.measured("cuda_procs_peak", "cuda_procs") or 0) for run in runs),
+        "hosts": dict(collections.Counter(run.host for run in runs).most_common(3)),
+    }
+    return {**row, "tags": _tags(row)}
 
-    min_ts = 1e18
-    scanned = 0
-    lost_n = 0
-    lost_not_ready_n = 0
-    lost_disconnect_n = 0
-    done_short_n = 0
-    done_gpu_n = 0
-    all_cpu_ratios: list[float] = []
-    for d in hot_attempts.values():
-        st = float(d.get("started_ts") or d.get("dispatched_ts") or 0)
-        if not st or st < cutoff:
-            continue
-        en = float(d.get("finished_ts") or now)
-        dur_h = max(0.0, (en - st) / 3600.0)
-        if dur_h > 72.0:
-            continue
-        scanned += 1
-        min_ts = min(min_ts, st)
-        tid = str(d.get("task") or "")
-        t = tasks.get(tid) or {}
-        req = t.get("req") or {}
-        gpu_gib = float(req.get("vram") or t.get("gpu_gib") or 0)
-        slot = str(d.get("slot") or "")
-        is_gpu = gpu_gib > 0 or (bool(slot) and not slot.endswith("/cpu"))
-        line = str(t.get("line") or d.get("line") or "unknown")
-        state = str(d.get("state") or "")
-        host_name = str(d.get("host") or "unknown")
-        nd = by_node[host_name]
-        nd["attempts"] += 1
-        if state not in ("running", "starting"):
-            nd["ended"] += 1
-        if state == "done":
-            nd["done"] += 1
-        elif state in ("failed", "cancelled", "killed"):
-            nd["failed"] += 1
-        elif state == "preempted":
-            nd["preempted"] += 1
-        elif state == "lost":
-            lost_n += 1
-            nd["lost"] += 1
-            lcat = _lost_cat(str(d.get("reason") or ""))
-            nd["lost_by"][lcat] += 1
-            if lcat in ("needs_files", "code_snapshot", "env_missing"):
-                lost_not_ready_n += 1
-            elif lcat == "disconnect":
-                lost_disconnect_n += 1
-        preempt_ckpt = state == "preempted" and not _is_preempt_loss(d, t)
-        wasted = state in ("failed", "cancelled", "lost", "killed") or (state == "preempted" and not preempt_ckpt)
-        r = d.get("receipt") if isinstance(d.get("receipt"), dict) else {}
-        fr = fam_root(tid)
 
-        if not is_gpu:
-            by_line[line]["cpu_wall_h"] += dur_h
-            cf = cpu_fams[fr]
-            cf["line"] = cf["line"] or line
-            cf["card"] = cf["card"] or str((t.get("hdr") or {}).get("card") or t.get("card") or "")
-            cf["n"] += 1
-            cf["wall_h"] += dur_h
-            c_use = r.get("cpu_cores_avg") or req.get("cpu") or t.get("cpu") or 1
-            cf["core_h"] += dur_h * float(c_use)
-            if isinstance(r.get("cpu_cores_avg"), (int, float)):
-                cf["cores"].append(float(r["cpu_cores_avg"]))
-            if isinstance(r.get("cpu_granted"), (int, float)):
-                cf["granted"].append(float(r["cpu_granted"]))
-            continue
+def _tags(row: dict[str, Any]) -> list[str]:
+    """What probably keeps a family from using its GPUs better. The report explains the tags."""
+    busy, cores, peak, asked = row["busy_med"], row["cores_med"], row["vram_pk_med"], row["vram_req_med"]
+    waits = busy is not None and busy < 0.30 and cores is not None
+    found = {
+        "E1_EVAL_DECODE_BOUND": waits and cores >= 6 and row["kind"] == "eval",
+        "E1_CPU_BOUND_GPU": waits and cores >= 6 and row["kind"] != "eval",
+        "E2_SINGLE_CORE_STARVED": waits and cores < 2,
+        "E3_FAILURE_WASTE": row["wasted_gpu_h"] >= max(1.0, 0.25 * row["gpu_h"]),
+        "E4_VRAM_OVERBOOK": peak is not None and asked is not None and asked >= max(1.4 * max(peak, 1.0), peak + 8),
+        "E5_CUDA_CTX_BLOAT": row["cuda_procs_max"] > 4,
+    }
+    found["E6_PSEUDO_BUSY_CHECK"] = not any(found.values()) and row["gpu_h"] >= 10 and (busy is None or busy >= 0.70)
+    return [tag for tag, applies in found.items() if applies]
 
-        if state == "done":
-            done_gpu_n += 1
-            if dur_h * 3600.0 < 180.0:
-                done_short_n += 1
-        cg = r.get("cpu_granted") or req.get("cpu") or 0
-        ca = r.get("cpu_cores_avg")
-        if isinstance(cg, (int, float)) and cg > 0 and isinstance(ca, (int, float)):
-            all_cpu_ratios.append(float(ca) / float(cg))
 
-        b = r.get("gpu_busy_ratio")
-        if b is None:
-            b = r.get("card_util_avg")
-        by_line[line]["gpu_h"] += dur_h
-        if wasted:
-            by_line[line]["wasted_gpu_h"] += dur_h
-        elif preempt_ckpt:
-            by_line[line]["preempt_ckpt_gpu_h"] += dur_h
-        else:
-            if isinstance(b, (int, float)):
-                by_line[line]["eff_gpu_h"] += dur_h * min(1.0, max(0.0, float(b)))
-                by_line[line]["measured_gpu_h"] += dur_h
-            else:
-                # Use a conservative 0.50 busy factor when unmeasured so blind spots are not counted as 100%.
-                by_line[line]["eff_gpu_h"] += dur_h * 0.50
+def _cpu_row(family: str, runs: list[Run]) -> dict[str, Any]:
+    return {
+        "family": family,
+        "line": _first(run.line for run in runs),
+        "card": _first(run.card for run in runs),
+        "n": len(runs),
+        "core_h": round(fsum(run.hours * (run.measured("cpu_cores_avg") or run.cpu or 1) for run in runs), 1),
+        "wall_h": round(fsum(run.hours for run in runs), 2),
+        "cores_med": _median(run.measured("cpu_cores_avg") for run in runs),
+        "granted_med": _median(run.measured("cpu_granted") for run in runs),
+    }
 
-        f = fams[fr]
-        f["line"] = f["line"] or line
-        f["kind"] = f["kind"] or str(t.get("kind") or (t.get("hdr") or {}).get("kind") or "")
-        f["card"] = f["card"] or str((t.get("hdr") or {}).get("card") or t.get("card") or "")
-        f["n"] += 1
-        if state == "done":
-            f["ok"] += 1
-        elif state in ("running", "starting"):
-            f["running"] += 1
-        elif state == "cancelled":
-            f["cancel"] += 1
-        else:
-            f["fail"] += 1
-        f["gpu_h"] += dur_h
-        if wasted:
-            f["wasted_gpu_h"] += dur_h
-        f["dur_m"].append(dur_h * 60.0)
-        f["hosts"][str(d.get("host") or "?")] += 1
-        if isinstance(b, (int, float)):
-            f["busy"].append(float(b))
-        if isinstance(r.get("cpu_cores_avg"), (int, float)):
-            f["cores"].append(float(r["cpu_cores_avg"]))
-        if isinstance(r.get("cpu_granted"), (int, float)):
-            f["granted"].append(float(r["cpu_granted"]))
-        if isinstance(r.get("vram_peak_gib"), (int, float)):
-            f["vram_pk"].append(float(r["vram_peak_gib"]))
-        if gpu_gib > 0:
-            f["vram_req"].append(gpu_gib)
-        cp = r.get("cuda_procs_peak") or r.get("cuda_procs") or 0
-        if isinstance(cp, int) and cp > f["cuda_procs_max"]:
-            f["cuda_procs_max"] = cp
 
-    tot_gpu_h = sum(v["gpu_h"] for v in by_line.values())
-    tot_waste_h = sum(v["wasted_gpu_h"] for v in by_line.values())
-    tot_preempt_ckpt_h = sum(v["preempt_ckpt_gpu_h"] for v in by_line.values())
-    tot_eff_h = sum(v["eff_gpu_h"] for v in by_line.values())
+def _line_row(line: str, runs: list[Run]) -> dict[str, Any]:
+    gpu_h, wasted, effective = fsum(run.gpu_h for run in runs), fsum(run.gpu_h for run in runs if run.wasted), fsum(run.effective_h for run in runs)
+    return {
+        "line": line,
+        "gpu_h": round(gpu_h, 2),
+        "wasted_gpu_h": round(wasted, 2),
+        "waste_pct": _pct(wasted, gpu_h),
+        "eff_gpu_h": round(effective, 2),
+        "eff_pct": _pct(effective, gpu_h),
+        "cpu_wall_h": round(fsum(run.hours for run in runs if not run.on_gpu), 2),
+    }
 
-    gpu_rows = []
-    for fr, f in fams.items():
-        b_med = _med(f["busy"])
-        eff_busy = b_med if b_med is not None else 0.50
-        ok_h = max(0.0, f["gpu_h"] - f["wasted_gpu_h"])
-        eff_h = ok_h * min(1.0, max(0.0, eff_busy))
-        recov_h = max(0.0, f["gpu_h"] * target_eff - eff_h)
-        row = {
-            "family": fr,
-            "line": f["line"],
-            "kind": f["kind"] or "?",
-            "card": f["card"],
-            "n": f["n"],
-            "ok": f["ok"],
-            "fail": f["fail"],
-            "cancel": f["cancel"],
-            "running": f["running"],
-            "gpu_h": round(f["gpu_h"], 2),
-            "pct": round(100 * f["gpu_h"] / max(tot_gpu_h, 1e-9), 1),
-            "wasted_gpu_h": round(f["wasted_gpu_h"], 2),
-            "waste_pct": round(100 * f["wasted_gpu_h"] / max(f["gpu_h"], 1e-9), 1),
-            "eff_gpu_h": round(eff_h, 2),
-            "eff_pct": round(100 * eff_h / max(f["gpu_h"], 1e-9), 1),
-            "recoverable_gpu_h": round(recov_h, 2),
-            "busy_med": b_med,
-            "busy_n": len(f["busy"]),
-            "cores_med": _med(f["cores"]),
-            "granted_med": _med(f["granted"]),
-            "vram_pk_med": _med(f["vram_pk"]),
-            "vram_req_med": _med(f["vram_req"]),
-            "dur_med_m": _med(f["dur_m"]),
-            "cuda_procs_max": f["cuda_procs_max"],
-            "hosts": dict(f["hosts"].most_common(3)),
-        }
-        row["tags"] = tag_family(row)
-        gpu_rows.append(row)
 
-    gpu_rows.sort(key=lambda r: -r["gpu_h"])
-    candidates = sorted([r for r in gpu_rows if r["recoverable_gpu_h"] >= 0.5], key=lambda r: -r["recoverable_gpu_h"])
+def _node_row(host: str, runs: list[Run]) -> dict[str, Any]:
+    """`not_ready` counts the runs for which files, the code or the environment were missing on the node. Rates are for the runs that have ended."""
+    states = collections.Counter(run.state for run in runs)
+    lost_by = collections.Counter(lost_category(run.reason) for run in runs if run.state == "lost")
+    ended, not_ready = len(runs) - sum(states[state] for state in ALIVE), lost_by["needs_files"] + lost_by["code_snapshot"] + lost_by["env_missing"]
+    return {
+        "host": host,
+        "attempts": len(runs),
+        "ended": ended,
+        "done": states["done"],
+        "failed": states["failed"],
+        "lost": states["lost"],
+        "preempted": states["preempted"],
+        "lost_by": {why: n for why, n in lost_by.items() if n},
+        "not_ready": not_ready,
+        "not_ready_rate": round(not_ready / max(ended, 1), 4),
+        "disconnect": lost_by["disconnect"],
+        "disconnect_rate": round(lost_by["disconnect"] / max(ended, 1), 4),
+    }
 
-    cpu_rows = []
-    for fr, cf in cpu_fams.items():
-        cpu_rows.append({
-            "family": fr,
-            "line": cf["line"],
-            "card": cf["card"],
-            "n": cf["n"],
-            "core_h": round(cf["core_h"], 1),
-            "wall_h": round(cf["wall_h"], 2),
-            "cores_med": _med(cf["cores"]),
-            "granted_med": _med(cf["granted"]),
-        })
-    cpu_rows.sort(key=lambda r: -r["core_h"])
 
-    line_rows = []
-    for ln, v in sorted(by_line.items(), key=lambda x: -x[1]["gpu_h"]):
-        line_rows.append({
-            "line": ln,
-            "gpu_h": round(v["gpu_h"], 2),
-            "wasted_gpu_h": round(v["wasted_gpu_h"], 2),
-            "waste_pct": round(100 * v["wasted_gpu_h"] / max(v["gpu_h"], 1e-9), 1),
-            "eff_gpu_h": round(v["eff_gpu_h"], 2),
-            "eff_pct": round(100 * v["eff_gpu_h"] / max(v["gpu_h"], 1e-9), 1),
-            "cpu_wall_h": round(v["cpu_wall_h"], 2),
-        })
+def _health(runs: list[Run]) -> dict[str, Any]:
+    """How many runs of the whole cluster were lost and why, whether jobs use the cores that they ask for, and how many were very short."""
+    nodes, on_gpu = _node_row("", runs), [run for run in runs if run.on_gpu]
+    done = [run for run in on_gpu if run.state == "done"]
+    cores = [(run.measured("cpu_cores_avg"), run.measured("cpu_granted") or run.cpu) for run in on_gpu]
+    return {
+        "lost_attempts": nodes["lost"],
+        "lost_pct": _pct(nodes["lost"], len(runs)),
+        "lost_not_ready": nodes["not_ready"],
+        "not_ready_rate": nodes["not_ready_rate"],
+        "lost_disconnect": nodes["disconnect"],
+        "disconnect_rate": nodes["disconnect_rate"],
+        "cpu_used_over_grant_med": _median(used / granted for used, granted in cores if used is not None and granted > 0),
+        "done_short_under_3m_pct": _pct(sum(run.lasted_h < 0.05 for run in done), len(done)),
+    }
 
-    node_rows = []
-    for hn, nv in sorted(by_node.items()):
-        ended = int(nv["ended"])
-        lb = dict(nv["lost_by"])
-        nr_n = lb.get("needs_files", 0) + lb.get("code_snapshot", 0) + lb.get("env_missing", 0)
-        disc_n = lb.get("disconnect", 0)
-        node_rows.append({
-            "host": hn,
-            "attempts": nv["attempts"],
-            "ended": ended,
-            "done": nv["done"],
-            "failed": nv["failed"],
-            "lost": nv["lost"],
-            "preempted": nv["preempted"],
-            "lost_by": lb,
-            "not_ready": nr_n,
-            "not_ready_rate": round(nr_n / ended, 4) if ended else 0.0,
-            "disconnect": disc_n,
-            "disconnect_rate": round(disc_n / ended, 4) if ended else 0.0,
-        })
 
-    tot_ended = sum(r["ended"] for r in node_rows)
-    span_d = round((now - min_ts) / 86400.0, 2) if min_ts < 1e17 else 0.0
+def audit_db(db_path: str, *, days: float = 7.0, now: float | None = None) -> dict[str, Any]:
+    """The report as a dictionary. audit_report.markdown() makes a text of it."""
+    now = now or time.time()
+    since, db_path = now - days * 86400, os.path.abspath(os.path.expanduser(db_path))
+    jobs, attempts, archived = _read(db_path, since)
+    runs = list(_runs(jobs, attempts, since, now))
+    on_gpu, on_cpu = [run for run in runs if run.on_gpu], [run for run in runs if not run.on_gpu]
+    gpu_h, total = fsum(run.gpu_h for run in runs), _line_row("", runs)
+
+    most = lambda rows, column: sorted(rows, key=lambda row: -row[column])
+    families = most((_gpu_row(family, its, gpu_h) for family, its in _groups(on_gpu, lambda run: run.family).items()), "gpu_h")
+    candidates = most((row for row in families if row["recoverable_gpu_h"] >= 0.5), "recoverable_gpu_h")
     return {
         "generated_ts": round(now),
         "date": time.strftime("%Y-%m-%d", time.localtime(now)),
-        "span_days": span_d,
-        "scanned_attempts": scanned,
-        "archived_loaded": archived_added,
-        "tot_gpu_h": round(tot_gpu_h, 2),
-        "tot_wasted_gpu_h": round(tot_waste_h, 2),
-        "tot_waste_pct": round(100 * tot_waste_h / max(tot_gpu_h, 1e-9), 1),
-        "tot_preempt_ckpt_gpu_h": round(tot_preempt_ckpt_h, 2),
-        "tot_eff_gpu_h": round(tot_eff_h, 2),
-        "tot_eff_pct": round(100 * tot_eff_h / max(tot_gpu_h, 1e-9), 1),
-        "tot_recoverable_gpu_h": round(sum(r["recoverable_gpu_h"] for r in candidates), 2),
-        "control_health": {
-            "lost_attempts": lost_n,
-            "lost_pct": round(100 * lost_n / max(scanned, 1), 1),
-            "lost_not_ready": lost_not_ready_n,
-            "not_ready_rate": round(lost_not_ready_n / max(tot_ended, 1), 4),
-            "lost_disconnect": lost_disconnect_n,
-            "disconnect_rate": round(lost_disconnect_n / max(tot_ended, 1), 4),
-            "cpu_used_over_grant_med": _med(all_cpu_ratios),
-            "done_short_under_3m_pct": round(100 * done_short_n / max(done_gpu_n, 1), 1),
-        },
-        "nodes": node_rows,
-        "lines": line_rows,
-        "top_gpu": gpu_rows[:15],
-        "top_cpu": cpu_rows[:10],
+        "span_days": round((now - min(run.begin for run in runs)) / 86400, 2) if runs else 0.0,
+        "scanned_attempts": len(runs),
+        "archived_loaded": archived,
+        "tot_gpu_h": total["gpu_h"],
+        "tot_wasted_gpu_h": total["wasted_gpu_h"],
+        "tot_waste_pct": total["waste_pct"],
+        "tot_preempt_ckpt_gpu_h": round(fsum(run.gpu_h for run in runs if run.state == "preempted" and not run.wasted), 2),
+        "tot_eff_gpu_h": total["eff_gpu_h"],
+        "tot_eff_pct": total["eff_pct"],
+        "tot_recoverable_gpu_h": round(fsum(row["recoverable_gpu_h"] for row in candidates), 2),
+        "target": TARGET,
+        "control_health": _health(runs),
+        "nodes": [_node_row(host, its) for host, its in sorted(_groups(runs, lambda run: run.host).items())],
+        "lines": most((_line_row(line, its) for line, its in _groups(runs, lambda run: run.line).items()), "gpu_h"),
+        "top_gpu": families[:15],
+        "top_cpu": most((_cpu_row(family, its) for family, its in _groups(on_cpu, lambda run: run.family).items()), "core_h")[:10],
         "candidates": candidates[:5],
     }
 
 
-def render_markdown(rep: dict[str, Any]) -> str:
-    """Render a structured audit report dict as Markdown."""
-    ch = rep.get("control_health") or {}
-    L = [
-        f"# Compute Efficiency & Hotspot Audit ({rep['date']})",
-        "",
-        f"> Window: hot DB + archive, last **{rep['span_days']} days** ({rep['scanned_attempts']} attempts scanned, {rep.get('archived_loaded', 0)} loaded from archive); generated by `x-sched audit`.",
-        "",
-        "## 1. Cluster Overview",
-        f"- **Total GPU-hours**: `{rep['tot_gpu_h']} GPU·h`",
-        f"- **Wasted GPU-hours (failed/cancelled/non-resumable preempt)**: `{rep['tot_wasted_gpu_h']} GPU·h` (`{rep['tot_waste_pct']}%`); checkpointed preemption yields (tracked separately): `{rep.get('tot_preempt_ckpt_gpu_h', 0.0)} GPU·h`",
-        f"- **Estimated effective GPU-hours** (succeeded x measured busy; unmeasured discounted at 50%): `{rep['tot_eff_gpu_h']} GPU·h` (**effective efficiency `{rep['tot_eff_pct']}%`**)",
-        f"- **Recoverable GPU-hours to reach 70% target**: `{rep['tot_recoverable_gpu_h']} GPU·h`",
-        f"- **Control & scheduling health**: `lost` attempts `{ch.get('lost_attempts', 0)}` (`{ch.get('lost_pct', 0)}%`; not-ready `{ch.get('lost_not_ready', 0)}` `not_ready_rate={ch.get('not_ready_rate', 0):.3f}`, disconnects `{ch.get('lost_disconnect', 0)}` `disconnect_rate={ch.get('disconnect_rate', 0):.3f}`) | median GPU-job CPU used/granted `{ch.get('cpu_used_over_grant_med', '—')}` | `<3m` short GPU jobs `{ch.get('done_short_under_3m_pct', 0)}%`",
-        "",
-        "| Line | Total GPU·h | Wasted GPU·h (%) | Effective GPU·h (Eff %) | CPU Wall h |",
-        "|---|---:|---:|---:|---:|",
-    ]
-    for r in rep["lines"]:
-        L.append(f"| `{r['line']}` | {r['gpu_h']:.1f} | {r['wasted_gpu_h']:.1f} ({r['waste_pct']}%) | {r['eff_gpu_h']:.1f} ({r['eff_pct']}%) | {r['cpu_wall_h']:.1f} |")
-
-    if rep.get("nodes"):
-        L += [
-            "",
-            "### Node Readiness & Disconnect Rate (`not_ready_rate` by host)",
-            "| Host | Ended | Done | Failed | Not Ready (needs_files / code / env) | `not_ready_rate` | Disconnect (`disconnect_rate`) |",
-            "|---|---:|---:|---:|---|---:|---:|",
-        ]
-        for nr in rep["nodes"]:
-            lb = nr.get("lost_by") or {}
-            detail = f"{nr['not_ready']} ({lb.get('needs_files', 0)} / {lb.get('code_snapshot', 0)} / {lb.get('env_missing', 0)})"
-            L.append(
-                f"| `{nr['host']}` | {nr['ended']} | {nr['done']} | {nr['failed']} | "
-                f"{detail} | `{nr['not_ready_rate']:.3f}` | {nr['disconnect']} (`{nr['disconnect_rate']:.3f}`) |"
-            )
-
-    L += [
-        "",
-        "## 2. Top-5 Optimization Candidates (ranked by recoverable GPU·h)",
-        "| Rank | Line | Family | Total GPU·h | Eff % | Recoverable GPU·h | Busy / Cores / VRAM | Tags |",
-        "|---:|---|---|---:|---:|---:|---|---|",
-    ]
-    for i, r in enumerate(rep["candidates"], 1):
-        b = f"{r['busy_med']:.0%}" if r["busy_med"] is not None else "n/a"
-        c = f"{r['cores_med']}/{r['granted_med']}" if r["cores_med"] is not None else "—"
-        v = f"{r['vram_pk_med']}/{r['vram_req_med']}G" if r["vram_pk_med"] is not None else f"—/{r['vram_req_med']}G"
-        tags = ", ".join(r["tags"]) or "—"
-        L.append(f"| {i} | `{r['line']}` | `{r['family']}` | {r['gpu_h']:.1f} | {r['eff_pct']}% | **{r['recoverable_gpu_h']:.1f}** | {b} / {c} / {v} | `{tags}` |")
-
-    L += [
-        "",
-        "## 3. Top-15 GPU Job Families",
-        "| # | Line | Family | Kind | GPU·h (Share) | Waste % | Busy | Cores | VRAM Peak/Req | Runs (ok/fail/run) | Tags |",
-        "|---:|---|---|---|---:|---:|---:|---:|---:|---|---|",
-    ]
-    for i, r in enumerate(rep["top_gpu"], 1):
-        b = f"{r['busy_med']:.2f}" if r["busy_med"] is not None else "—"
-        c = f"{r['cores_med']:.1f}/{r['granted_med']:g}" if (r["cores_med"] is not None and r["granted_med"]) else "—"
-        v = f"{r['vram_pk_med']:.1f}/{r['vram_req_med']:g}G" if (r["vram_pk_med"] is not None and r["vram_req_med"]) else "—"
-        tags = ",".join(r["tags"]) or "—"
-        L.append(
-            f"| {i} | `{r['line']}` | `{r['family']}` | {r['kind']} | {r['gpu_h']:.1f} ({r['pct']}%) | "
-            f"{r['waste_pct']}% | {b} | {c} | {v} | {r['n']} ({r['ok']}/{r['fail']}/{r['running']}) | `{tags}` |"
-        )
-
-    L += [
-        "",
-        "## 4. Top-10 CPU Job Families (by core-hours)",
-        "| # | Line | Family | Core·h | Wall h | Runs | Cores Used/Granted |",
-        "|---:|---|---|---:|---:|---:|---:|",
-    ]
-    for i, r in enumerate(rep["top_cpu"], 1):
-        c = f"{r['cores_med']:.1f}/{r['granted_med']:g}" if (r["cores_med"] is not None and r["granted_med"]) else "—"
-        L.append(f"| {i} | `{r['line']}` | `{r['family']}` | {r['core_h']:.1f} | {r['wall_h']:.1f} | {r['n']} | {c} |")
-
-    L += [
-        "",
-        "## 5. Root-Cause Tags & Remediations",
-        "- `E1_EVAL_DECODE_BOUND` / `E1_CPU_BOUND_GPU`: Pre-pack offline binary shards with `x_sched/perf_kit/packed_dataset.py` or decouple with `x_sched/perf_kit/cpu_gpu_pipeline.py`.",
-        "- `E2_SINGLE_CORE_STARVED`: Single-core loop starving the GPU; parallelize/vectorize with `x_sched/perf_kit/cpu_gpu_pipeline.py` + `x_sched/perf_kit/torch_fast.py`.",
-        "- `E3_FAILURE_WASTE`: High retry waste; verify smoke probes and code-snapshot imports before scaling out.",
-        "- `E4_VRAM_OVERBOOK`: Over-requested VRAM crossing card tiers; request `peak * 1.15` and rely on `hub.gpu_oom_escalate` for OOM backoff.",
-        "- `E5_CUDA_CTX_BLOAT`: Worker processes leaking CUDA contexts; move DataLoader/workers to pure CPU via `x_sched/perf_kit/cpu_gpu_pipeline.py`.",
-        "- `E6_PSEUDO_BUSY_CHECK`: High-spend, high-busy family; run a short Roofline/torch.profiler check to confirm real throughput.",
-        "",
-    ]
-    return "\n".join(L)
-
-
 def write_outputs(rep: dict[str, Any], out_dir: str) -> tuple[str, str]:
-    """Atomically write `YYYY-MM-DD.md`, `YYYY-MM-DD.json`, and deduplicated `trend.tsv`."""
+    """Write the report, and its line in trend.tsv. Another report on the same day replaces both. Returns the paths of the .md and of trend.tsv."""
     os.makedirs(out_dir, exist_ok=True)
-    md_path = os.path.join(out_dir, f"{rep['date']}.md")
-    js_path = os.path.join(out_dir, f"{rep['date']}.json")
-    for path, content in ((md_path, render_markdown(rep)), (js_path, json.dumps(rep, ensure_ascii=False, indent=2) + "\n")):
+    report, trend = os.path.join(out_dir, rep["date"]), os.path.join(out_dir, "trend.tsv")
+    earlier = []
+    if os.path.isfile(trend):
+        with open(trend, encoding="utf-8") as f:
+            earlier = [line for line in f.read().splitlines()[1:] if line.strip() and not line.startswith(rep["date"] + "\t")]
+    best = rep["candidates"][0]["family"] if rep["candidates"] else "-"
+    row = "\t".join(str(rep[key]) for key in ("date", "span_days", "tot_gpu_h", "tot_waste_pct", "tot_eff_pct", "tot_recoverable_gpu_h"))
+    for path, text in ((report + ".md", markdown(rep)), (report + ".json", json.dumps(rep, ensure_ascii=False, indent=2) + "\n"),
+                       (trend, "\n".join(["date\tspan_days\ttot_gpu_h\twaste_pct\teff_pct\trecoverable_gpu_h\ttop_candidate", *earlier, f"{row}\t{best}", ""]))):
         with open(path + ".tmp", "w", encoding="utf-8") as f:
-            f.write(content)
+            f.write(text)
         os.replace(path + ".tmp", path)
-
-    trend_path = os.path.join(out_dir, "trend.tsv")
-    header = "date\tspan_days\ttot_gpu_h\twaste_pct\teff_pct\trecoverable_gpu_h\ttop_candidate\n"
-    top_c = rep["candidates"][0]["family"] if rep["candidates"] else "-"
-    row = (
-        f"{rep['date']}\t{rep['span_days']}\t{rep['tot_gpu_h']}\t{rep['tot_waste_pct']}\t"
-        f"{rep['tot_eff_pct']}\t{rep['tot_recoverable_gpu_h']}\t{top_c}\n"
-    )
-    existing = []
-    if os.path.isfile(trend_path):
-        with open(trend_path, "r", encoding="utf-8") as f:
-            existing = [ln for ln in f.readlines() if ln.strip() and not ln.startswith("date\t") and not ln.startswith(rep["date"] + "\t")]
-    with open(trend_path + ".tmp", "w", encoding="utf-8") as f:
-        f.write(header)
-        for ln in existing:
-            f.write(ln if ln.endswith("\n") else ln + "\n")
-        f.write(row)
-    os.replace(trend_path + ".tmp", trend_path)
-    return md_path, trend_path
+    return report + ".md", trend
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(prog="x-sched audit", description="Cluster compute efficiency and hotspot audit tool")
-    ap.add_argument("--db", default="~/.xkernel/hub.db")
-    ap.add_argument("--days", type=float, default=7.0)
-    ap.add_argument("--out-dir", default=os.path.join(cluster_json.state_dir(), "efficiency"))
-    ap.add_argument("--stdout", action="store_true")
+    ap = argparse.ArgumentParser(prog="x-sched audit", description="Report how well the GPUs were used, and which jobs are worth speeding up")
+    ap.add_argument("--db", default=os.path.join(cluster_json.state_dir(), "hub.db"), help="database of the Hub (default: %(default)s)")
+    ap.add_argument("--days", type=float, default=7.0, help="how far to look back (default: %(default)g)")
+    ap.add_argument("--out-dir", default=os.path.join(cluster_json.state_dir(), "efficiency"), help="where the report goes (default: %(default)s)")
+    ap.add_argument("--stdout", action="store_true", help="print the report, too")
     args = ap.parse_args(argv)
     rep = audit_db(args.db, days=args.days)
     md_path, trend_path = write_outputs(rep, args.out_dir)
     if args.stdout:
-        print(render_markdown(rep))
+        print(markdown(rep))
     else:
         print(json.dumps({
             "date": rep["date"],
