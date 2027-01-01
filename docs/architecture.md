@@ -32,7 +32,7 @@ x-sched consists of a Hub, which decides where jobs run, an agent on every node,
 - `workdir.py`, `job_env.py`, `env_locks.py` and `secret_names.py`: the directory and the environment variables of a job, and files that never leave your computer.
 - `machine_policy.py`, `policy_limits.py`, `vram_truth.py` and `elastic_yield.py`: the rules of a node, temporary limits, how much GPU memory a job really uses, and jobs that make room for others.
 - `runstats.py`, `provenance.py` and `hooks.py`: statistics of finished jobs, who submitted a job, and notifications.
-- `colab.py`: runs one job on a Colab machine. Its counterpart `x_sched/providers/colab.py` decides in the Hub which jobs may go there.
+- `colab.py`: runs one job on a Colab machine. `colab_sessions.py` starts and stops the machines, `colab_bundle.py` packs what goes there and unpacks what comes back, `colab_drive.py` sends large files over Google Drive, and `colab_vm.py` has the programs that run there. Which jobs may go to Colab is decided in the Hub, by `x_sched/providers/colab.py`.
 
 **The agent on the nodes**
 

@@ -493,7 +493,7 @@ class Round3NorthStar(Base):
     def test_runtime_env_guards_tf32_and_colab_telemetry(self):
         import threading
         from x_sched.kernel import agent as A
-        from x_sched.kernel import colab as C
+        from x_sched.kernel import colab_sessions as C
         # 1. TORCH_STARTUP includes TF32 setup and subprocess CUDA-leak warnings
         self.assertIn('allow_tf32', A.TORCH_STARTUP)
         self.assertIn('XP_STRICT_FP32', A.TORCH_STARTUP)
@@ -514,7 +514,7 @@ class Round3NorthStar(Base):
         self.assertEqual(env['OMP_WAIT_POLICY'], 'PASSIVE')
         self.assertEqual(env['TOKENIZERS_PARALLELISM'], 'false')
         self.assertIn('/w/phd', env['PYTHONPATH'].split(':'))
-        # 3. colab.write_gpu_status writes readings + agent._gpu_basic reads telemetry_statusfile without affecting acquirable
+        # 3. write_gpu_status writes readings + agent._gpu_basic reads telemetry_statusfile without affecting acquirable
         from pathlib import Path
         st_path = os.path.join(self.tmp, 'gpu-status.json')
         old_state = C.STATE
