@@ -6,7 +6,7 @@ import shlex
 from collections import Counter
 from pathlib import Path
 
-from ..kernel import cluster as cluster_mod
+from ..kernel import cluster, workdir
 
 
 def latest_attempts(snap: dict) -> dict[str, dict]:
@@ -28,7 +28,7 @@ def job_log(name: str, host: str) -> tuple[str, str]:
     except (OSError, ValueError):
         pass
     try:
-        node = json.loads(cluster_mod.find_cluster_config().read_text(encoding="utf-8"))["nodes"][host] or {}
+        node = json.loads(cluster.find_cluster_config().read_text(encoding="utf-8"))["nodes"][host] or {}
         alias, root = str(node.get("ssh") or ""), root or str(node.get("root") or "")
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         pass
@@ -41,7 +41,7 @@ def remote_quote(path: str) -> str:
     return "~/" + shlex.quote(path[2:]) if path.startswith("~/") else shlex.quote(path)
 
 
-def _never_ran(attempt: dict) -> bool:
+def never_ran(attempt: dict) -> bool:
     """True if the agent sent the job back before starting it, so there is no log."""
     return attempt.get("state") == "lost" and str(attempt.get("reason") or "").startswith(_NOT_STARTED)
 
@@ -52,14 +52,14 @@ def lost_parent(task: dict) -> str:
     return reason.removeprefix("after:") if task.get("state") == "failed" and reason.startswith("after:") else ""
 
 
-def _failed_on(doc: dict) -> dict[str, dict]:
+def failed_on(doc: dict) -> dict[str, dict]:
     """The last run of a job that failed on each node."""
     return {str(a.get("host") or "?"): a for a in doc.get("attempts") or [] if a.get("reason") and a.get("state") in ("lost", "failed")}
 
 
 def failure_notes(doc: dict) -> list[str]:
     """Say what went wrong with a job, one line per node, from its /v1/task document."""
-    reasons = {**(((doc.get("task") or {}).get("status") or {}).get("excluded") or {}), **{host: str(a["reason"]) for host, a in _failed_on(doc).items()}}
+    reasons = {**(((doc.get("task") or {}).get("status") or {}).get("excluded") or {}), **{host: str(a["reason"]) for host, a in failed_on(doc).items()}}
     lines, retry = [f"{host}: {_humanize_reason(r)}" for host, r in sorted(reasons.items())], f"x-sched ctl retry {(doc.get('task') or {}).get('id') or 'JOB'}"
     lines += [item_progress(doc)] if any(row["state"] == "failed" for row in doc.get("items") or ()) else []
     if reasons and all("workdir missing on host" in r for r in reasons.values()):
@@ -93,15 +93,13 @@ def item_progress(doc: dict) -> str:
     return "; ".join(said) if rows else ""
 
 
-def _ended(attempt: dict) -> str:
+def ended(attempt: dict) -> str:
     """How a run of a job ended that was not its last one."""
     return f"{attempt.get('host')}: {_humanize_reason(str(attempt.get('reason') or '')) or 'it was stopped'}"
 
 
 def copied_to(doc: dict) -> str:
     """Where the copy of a job's results is that `# home=` asks for, or ''."""
-    from ..kernel import workdir
-
     task = doc.get("task") or {}
     sync = (task.get("status") or {}).get("sync") or {}
     if sync.get("state") != "synced" or not sync.get("paths"):
@@ -173,11 +171,11 @@ def _humanize_reason(r: str) -> str:
     return r
 
 
-def _parents(doc: dict) -> str:
+def parents(doc: dict) -> str:
     return ", ".join(f"{k} ({v})" for k, v in doc["waiting_for"].items())
 
 
-def _node_note(row: dict) -> str:
+def node_note(row: dict) -> str:
     """Why a job does not start on this node, from a row of /v1/why."""
     reason, notes = str(row.get("reason") or ""), [s.split(": ", 1)[1] for s in (row.get("slots") or []) if ": " in s and not s.endswith(": fits now")]
     several = re.match(r"gang needs (\d+) GPUs, only (\d+)/", reason)
@@ -190,12 +188,12 @@ def _node_note(row: dict) -> str:
     return said + (f" ({more} more GPU{'s are' if more > 1 else ' is'} not free either)" if more else "") if said else "no usable GPU"
 
 
-def _waits(doc: dict) -> str:
+def waits(doc: dict) -> str:
     """One line on why a pending job does not start, from /v1/why. Empty if it is about to start."""
     if doc.get("blocked_reason") or doc.get("waiting_for"):
-        return doc.get("blocked_reason") or f"for {_parents(doc)}"
+        return doc.get("blocked_reason") or f"for {parents(doc)}"
     rows = doc.get("hosts") or []
     rows = [r for r in rows if not str(r.get("reason")).startswith("pool ")] or rows       # not the nodes that the user has ruled out
     if any(s.endswith("fits now") for r in rows if not r.get("reason") for s in r.get("slots") or ()):
         return ""
-    return "; ".join(f"{r.get('host')}: {_node_note(r)}" for r in rows[:4]) + (f"; and {len(rows) - 4} more nodes" if len(rows) > 4 else "")
+    return "; ".join(f"{r.get('host')}: {node_note(r)}" for r in rows[:4]) + (f"; and {len(rows) - 4} more nodes" if len(rows) > 4 else "")

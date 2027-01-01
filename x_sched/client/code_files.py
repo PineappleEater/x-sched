@@ -1,11 +1,13 @@
 """Which files of a project are its code, and how they are packed for a job."""
 import contextlib
+import fnmatch
 import functools
 import gzip
 import hashlib
 import io
 import os
 import re
+import subprocess
 import sys
 import tarfile
 
@@ -16,11 +18,11 @@ from . import hub_api
 
 def _code_exclude():
     """`code_exclude` as it is in cluster.json now. A mistake in that file must not send what the user wants to keep here."""
-    path = os.path.expanduser(os.environ.get('XK_CLUSTER_CONFIG') or os.path.join(hub_api._state_dir(), 'cluster.json'))
+    path = os.path.expanduser(os.environ.get('XK_CLUSTER_CONFIG') or os.path.join(hub_api.state_dir(), 'cluster.json'))
     if not os.path.isfile(path):
         return hub_api.client_file().get('code_exclude') or ()
     try:
-        return hub_api._settings(path, os.stat(path).st_mtime_ns).get('code_exclude') or ()
+        return hub_api.read_settings(path, os.stat(path).st_mtime_ns).get('code_exclude') or ()
     except (OSError, ValueError) as e:
         raise SystemExit(f'Nothing was sent, because {path} cannot be read and may name files to leave out: {e}') from None
 
@@ -28,15 +30,15 @@ def _code_exclude():
 # ---------------------------------------------------------------- Code shipping with jobs
 CODE_MAX_FILE = 20 * 2**20          # Larger files are data and stay behind
 CODE_MAX_TOTAL = 64 * 2**20
-_CODE_CACHE = re.compile(r'(^|/)(\.git|\.hg|\.svn|\.x-sched|__pycache__|\.?venv|\.tox|\.(mypy|pytest|ruff)_cache|\.ipynb_checkpoints|node_modules)(/|$)|'
+CODE_CACHE = re.compile(r'(^|/)(\.git|\.hg|\.svn|\.x-sched|__pycache__|\.?venv|\.tox|\.(mypy|pytest|ruff)_cache|\.ipynb_checkpoints|node_modules)(/|$)|'
                          r'\.py[co]$|(^|/)\.DS_Store$')
 LIKE_SECRET, LIKE_RESULT, WRITTEN, IGNORED, UNSURE = 'looks like a secret', 'probably a result', 'the code writes it', 'ignored by Git', 'Git cannot say if it is ignored'
 
 
-def _not_code(rel):
+def not_code(rel):
     """Why a path is not packed with the code of a job: 'cache', 'excluded' (in cluster.json), 'secret', LIKE_SECRET, 'data', or '' if it is."""
     rel = BACKUP.sub('', rel)
-    if _CODE_CACHE.search(rel):
+    if CODE_CACHE.search(rel):
         return 'cache'
     for rx in _code_exclude():
         try:
@@ -47,7 +49,7 @@ def _not_code(rel):
     return 'secret' if is_secret(rel) else LIKE_SECRET if looks_secret(rel) else 'data' if DATA.search(rel) else ''
 
 
-def _norm_code_rel(rel: str) -> str | None:
+def norm_code_rel(rel: str) -> str | None:
     """Normalize a relative path inside a code snapshot; return None for empty, absolute, or '..' traversal paths."""
     raw = str(rel or '').replace('\\', '/').strip()
     while raw.startswith('./'):
@@ -75,9 +77,8 @@ def _repository(folder):
     return folder
 
 
-def _git(folder, *args, stdin=''):
+def git(folder, *args, stdin=''):
     """What a Git command lists in `folder`, or None if that is not in a repository."""
-    import subprocess
     try:
         r = subprocess.run(['git', '-C', folder, *args, '-z'], input=stdin.encode('utf-8', 'surrogateescape'), capture_output=True, timeout=60)
         if r.returncode == 0 or r.returncode == 1 and args[0] == 'check-ignore' and b'xcode-select' not in r.stderr:       # 1: nothing is ignored
@@ -93,24 +94,24 @@ def _git(folder, *args, stdin=''):
     raise err
 
 
-def _project_files(root):
+def project_files(root):
     """Paths of all files of a project: those that Git does not ignore, or every file if it is not in a Git repository."""
-    listed = _git(root, 'ls-files', '-co', '--exclude-standard')
+    listed = git(root, 'ls-files', '-co', '--exclude-standard')
     if not listed:                                                             # or a repository around it ignores the whole project
-        return _files_below(root)
+        return files_below(root)
     out, envs = [], {rel[:-len('pyvenv.cfg')] for rel in listed if rel.endswith('/pyvenv.cfg')}
     for rel in listed:
         if any(rel.startswith(env) for env in envs):                           # a virtual environment that Git does not ignore
             continue
         path = os.path.join(root, rel)
         if os.path.isdir(path) and not os.path.islink(path):                   # a submodule or another repository
-            out += [os.path.join(rel, f) for f in _project_files(path)]
+            out += [os.path.join(rel, f) for f in project_files(path)]
         elif os.path.lexists(path):
             out.append(rel)
     return out
 
 
-def _ignored_by_git(root, files):
+def ignored_by_git(root, files):
     """{file: why it stays behind} of those `files` below `root` that Git ignores: the file, a link on the way to it, or what a link leads to.
 
     Repositories can be nested, and Git answers only for one of them. So each is asked about its files and about the next one inside it,
@@ -125,7 +126,7 @@ def _ignored_by_git(root, files):
 
     for top, rel in around(project) if files else ():
         with contextlib.suppress(GitFails):
-            silent.update([top] if _git(top, 'check-ignore', '--stdin', stdin=rel) else ())
+            silent.update([top] if git(top, 'check-ignore', '--stdin', stdin=rel) else ())
     for f in files:
         full, parts = os.path.join(root, f), f.split('/')
         links = [p for p in (os.path.join(root, *parts[:i]) for i in range(1, len(parts))) if os.path.islink(p)]
@@ -137,27 +138,26 @@ def _ignored_by_git(root, files):
                     break
     for top, paths in questions.items():
         try:
-            for rel in _git(top, 'check-ignore', '--stdin', stdin='\0'.join(paths)) or ():
+            for rel in git(top, 'check-ignore', '--stdin', stdin='\0'.join(paths)) or ():
                 ignored.update(dict.fromkeys(paths[rel], IGNORED))
         except GitFails as e:
             unsure.update({f: f'{UNSURE}: {e.why}' for asked in paths.values() for f in asked})
     return {**unsure, **ignored}
 
 
-def _files_below(top):
+def files_below(top):
     out = []
     for d, ds, fs in os.walk(top):
         rel_d = '' if d == top else os.path.relpath(d, top)
         links = [x for x in ds if os.path.islink(os.path.join(d, x))]
-        ds[:] = sorted(x for x in ds if x not in links and not _CODE_CACHE.search(os.path.join(rel_d, x) + '/')
+        ds[:] = sorted(x for x in ds if x not in links and not CODE_CACHE.search(os.path.join(rel_d, x) + '/')
                        and not os.path.exists(os.path.join(d, x, 'pyvenv.cfg')))
         out += [os.path.join(rel_d, f) for f in sorted(fs + links)]
     return out
 
 
-def _below(rel, out):
+def below(rel, out):
     """Whether a path is the declared output `out` or below it. As in a shell, `*` stands for part of one name."""
-    import fnmatch
     names, pattern = rel.split('/'), out.rstrip('/').split('/')
     return len(names) >= len(pattern) and all(map(fnmatch.fnmatchcase, names, pattern))
 
@@ -169,7 +169,7 @@ def pack_code(paths, root, left_out=None, chosen=(), inputs=(), skip=(), used=()
     file itself or is below a directory in `inputs`, one that only looks like a secret if it is in `chosen`. What is found below a path
     or pattern in `skip` is a result and not packed, except for source code in the directories `used`, such as `models/net.py`.
     `left_out` collects {path: why} of what stays behind."""
-    root_abs, home, state = os.path.abspath(root), os.path.realpath(os.path.expanduser('~')), os.path.join(os.path.realpath(hub_api._state_dir()), '')
+    root_abs, home, state = os.path.abspath(root), os.path.realpath(os.path.expanduser('~')), os.path.join(os.path.realpath(hub_api.state_dir()), '')
     top, real_dirs = os.path.realpath(root_abs), {}
 
     def reason(rel, named):
@@ -180,7 +180,7 @@ def pack_code(paths, root, left_out=None, chosen=(), inputs=(), skip=(), used=()
         real = os.path.realpath(full) if os.path.islink(full) else os.path.join(real_dirs[folder], name)
         base = next(d for d in (top, home, '/private' if sys.platform == 'darwin' else home, '') if real.startswith(d + os.sep))
         annexed = f'{os.sep}.git{os.sep}annex{os.sep}' in real                                         # git-annex and DataLad keep all large files there
-        whys = {_not_code(f) for f in {rel, rel if annexed else os.path.relpath(real, base or os.sep)}}       # a link is sent as the file it leads to
+        whys = {not_code(f) for f in {rel, rel if annexed else os.path.relpath(real, base or os.sep)}}       # a link is sent as the file it leads to
         why = 'secret' if (real + os.sep).startswith(state) else next((w for w in ('secret', 'excluded', 'cache', LIKE_SECRET, 'data') if w in whys), '')
         if why and not (why == 'data' and named or why == LIKE_SECRET and rel in chosen):
             return why
@@ -201,11 +201,11 @@ def pack_code(paths, root, left_out=None, chosen=(), inputs=(), skip=(), used=()
         if rel == '..' or rel.startswith('../'):
             continue
         named = os.path.isfile(p) or raw in inputs
-        for f in [rel] if os.path.isfile(p) else [os.path.normpath(os.path.join(rel, x)) for x in (_files_below if named else _project_files)(p)]:
-            if not named and (made := next((out for out in skip if _below(f, out)), None)):
+        for f in [rel] if os.path.isfile(p) else [os.path.normpath(os.path.join(rel, x)) for x in (files_below if named else project_files)(p)]:
+            if not named and (made := next((out for out in skip if below(f, out)), None)):
                 source = f.lower().endswith(SOURCE_EXT)
-                if not (source and any(_below(d, made) and f.startswith(d + '/') for d in used)):
-                    if source or '*' in made and f.lower().endswith(_SETTINGS_EXT):      # maybe not a result
+                if not (source and any(below(d, made) and f.startswith(d + '/') for d in used)):
+                    if source or '*' in made and f.lower().endswith(SETTINGS_EXT):      # maybe not a result
                         left[f] = 'below # outputs='
                     continue
             if why := reason(f, named):
@@ -242,4 +242,4 @@ def pack_code(paths, root, left_out=None, chosen=(), inputs=(), skip=(), used=()
     return hashlib.sha256(data).hexdigest(), data
 
 
-_SETTINGS_EXT = ('.yaml', '.yml', '.toml', '.cfg', '.ini', '.conf', '.gin', '.json')
+SETTINGS_EXT = ('.yaml', '.yml', '.toml', '.cfg', '.ini', '.conf', '.gin', '.json')

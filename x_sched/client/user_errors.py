@@ -9,7 +9,7 @@ import sys
 import urllib.error
 import urllib.parse
 
-from ..kernel import cluster as cluster_mod
+from ..kernel import cluster
 from ..kernel.agent import UnverifiedHub
 from . import hub_api
 
@@ -38,7 +38,7 @@ def _no_answer(url: str, exc: BaseException) -> str:
     cause = exc.reason if isinstance(exc, urllib.error.URLError) else exc
     if not url.startswith(("http://", "https://")) or isinstance(cause, (ValueError, http.client.InvalidURL)):
         return f"{url} is not the address of a Hub. Check the XK_HUB setting. An address looks like http://127.0.0.1:18800."
-    log = os.path.join(hub_api._state_dir(), "logs", "hub.log")
+    log = os.path.join(hub_api.state_dir(), "logs", "hub.log")
     if isinstance(cause, TimeoutError):
         return f"The Hub at {url} did not answer in time. Try again. " + (
             f"If this goes on, look at {log}." if _own(url) else "If this goes on, check the connection to that machine.")
@@ -51,7 +51,7 @@ def _no_answer(url: str, exc: BaseException) -> str:
 
 def explain(exc: BaseException) -> str | None:
     """Return a short message with a next step for an expected failure, or None."""
-    if isinstance(exc, (hub_api.NotInitialized, cluster_mod.ClusterConfigMissing, cluster_mod.ClusterConfigError)):
+    if isinstance(exc, (hub_api.NotInitialized, cluster.ClusterConfigMissing, cluster.ClusterConfigError)):
         return str(exc)
     target = getattr(exc, "hub_target", None)
     if target is None:

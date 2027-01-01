@@ -14,6 +14,7 @@ x-sched consists of a Hub, which decides where jobs run, an agent on every node,
   - `job_command.py` and `job_spec.py`: from a command, from options or from a plan file to a job. `sweep.py`: one job per settings file.
   - `code_files.py`, `code_trace.py` and `send_code.py`: which files are the code of a project, which of them a command uses, and how they get to the Hub.
   - `checks.py`: the checks before a job is sent.
+  - `staging.py`: registers and copies data (`xctl stage`), and fetches results from the archive.
   - `job_report.py` and `user_errors.py`: why a job waits or failed, and error messages that say what to do.
 - `x_sched/panel/`: the dashboard. `server.py` answers the browser, `static/` is the page, `auth.py` the sign-in, `line_palette.py` the colors of project lines. `demo.py` invents a cluster for `x-sched demo`. `personal.py` is an optional page for private numbers and is off by default.
 

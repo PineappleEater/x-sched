@@ -270,7 +270,7 @@ class RelayOomBreakerStagingTest(unittest.TestCase):
         import argparse
         import json
         from x_sched.kernel import agent as A
-        from x_sched.kernel import xctl
+        from x_sched.client import staging
 
         with self.assertRaisesRegex(ValueError, r"unknown pool 'pool:aa'.*pool:a"):
             self.hub.op_stage(dict(register=dict(id='sots-d3-resp', sha256='ab' * 32, bytes=1024,
@@ -283,24 +283,24 @@ class RelayOomBreakerStagingTest(unittest.TestCase):
 
         fake_snap = lambda _p: dict(slots={'a/0': {'host': 'node-alpha', 'pool': 'pool:alpha'}}, artifacts={})
         self.assertEqual(
-            xctl._resolve_stage_pool(argparse.Namespace(pool=None, path='phd-data/sm/raw', remote=None, allow_unknown_pool=False), snap_fn=fake_snap),
+            staging.resolve_pool(argparse.Namespace(pool=None, path='phd-data/sm/raw', remote=None, allow_unknown_pool=False), snap_fn=fake_snap),
             'pool:drive',
         )
         self.assertEqual(
-            xctl._resolve_stage_pool(argparse.Namespace(pool='auto', path='/data/x', remote='user@node-alpha-direct', allow_unknown_pool=False), snap_fn=fake_snap),
+            staging.resolve_pool(argparse.Namespace(pool='auto', path='/data/x', remote='user@node-alpha-direct', allow_unknown_pool=False), snap_fn=fake_snap),
             'pool:alpha',
         )
         # 12-02: client delegates authoritative unknown-pool rejection to hub (which knows shared pools)
         self.assertEqual(
-            xctl._resolve_stage_pool(argparse.Namespace(pool='pool:alph', path='/data/x', remote=None, allow_unknown_pool=False), snap_fn=fake_snap),
+            staging.resolve_pool(argparse.Namespace(pool='pool:alph', path='/data/x', remote=None, allow_unknown_pool=False), snap_fn=fake_snap),
             'pool:alph',
         )
         prod_snap = lambda _p: dict(hosts={'hub-host': {'pool': 'pool:hub'}, 'node-a': {'pool': 'pool:alpha'}},
                                     slots={'hub-host/0': {'host': 'hub-host'}, 'node-a/0': {'host': 'node-a'}})
         for pl in ('pool:hub', 'pool:alpha-shared'):
-            self.assertEqual(xctl._resolve_stage_pool(argparse.Namespace(pool=pl, path='/x', remote=None, allow_unknown_pool=False),
+            self.assertEqual(staging.resolve_pool(argparse.Namespace(pool=pl, path='/x', remote=None, allow_unknown_pool=False),
                                                       snap_fn=prod_snap), pl)
-        self.assertEqual(xctl._resolve_stage_pool(argparse.Namespace(pool='auto', path='/x', remote='node-a', allow_unknown_pool=False),
+        self.assertEqual(staging.resolve_pool(argparse.Namespace(pool='auto', path='/x', remote='node-a', allow_unknown_pool=False),
                                                   snap_fn=prod_snap), 'pool:alpha')
 
         t = self._sub('sots-p2r2-d3', '#!/usr/bin/env bash\necho "$XK_STAGE_SOTS_D3_RESP"\n',
@@ -407,8 +407,8 @@ class RelayOomBreakerStagingTest(unittest.TestCase):
                           pin_reason='hw_timing_fairness: 25gb local', needs=['unreg-25gb'])
         self.assertEqual(set(t_pin.pools or []), {'pool:a'})
 
-        self.assertIsNone(code_files._norm_code_rel('sub/../../escape.py'))
-        self.assertEqual(code_files._norm_code_rel('./pkg\\mod.py'), 'pkg/mod.py')
+        self.assertIsNone(code_files.norm_code_rel('sub/../../escape.py'))
+        self.assertEqual(code_files.norm_code_rel('./pkg\\mod.py'), 'pkg/mod.py')
 
         def _make_tgz(arcname: str, payload: bytes = b'print(1)\n', sym_target: str | None = None) -> tuple[str, str]:
             buf = io.BytesIO()

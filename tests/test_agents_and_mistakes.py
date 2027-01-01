@@ -96,7 +96,7 @@ class HeaderTests(unittest.TestCase):
                 for args in (["./job.sh"], ["--", "bash", "job.sh", "3"]):
                     err = io.StringIO()
                     with redirect_stdout(io.StringIO()), redirect_stderr(err):
-                        self.assertEqual(cli._cmd_run(["-C", str(here), *args]), 0)
+                        self.assertEqual(cli.cmd_run(["-C", str(here), *args]), 0)
                     self.assertIn("Warning: `# output=` in job.sh is not a header of x-sched, so it has no effect. Did you mean `# outputs=`?", err.getvalue())
                 for args in ({"script_path": "job.sh"}, {"cmd": "bash job.sh 3"}):
                     res = mcp_server._tool_run_job({**args, "workdir": str(here)})
@@ -138,9 +138,9 @@ class HeaderTests(unittest.TestCase):
             post = lambda _p, body, actor=None: sent.extend(body["tasks"]) or dict(accepted=[t["name"] for t in body["tasks"]], rejected={})
             with mock.patch.object(hub_api, "post", side_effect=post), mock.patch.object(job_spec, "stamp_provenance", return_value="me"), redirect_stdout(io.StringIO()), redirect_stderr(err), \
                     mock.patch.object(mcp_server, "_hub_client_or_hint", return_value=(mock.Mock(call=lambda _m, path, body: post(path, body)), "")):
-                self.assertEqual(cli._cmd_run(["-C", td, "--", "bash job.sh 3 | cat"]), 0)
+                self.assertEqual(cli.cmd_run(["-C", td, "--", "bash job.sh 3 | cat"]), 0)
                 self.assertEqual(sent[-1]["header"]["gpu_gib"], 6.0)
-                self.assertEqual(cli._cmd_run(["-C", td, "--", "python", "train.py"]), 0)
+                self.assertEqual(cli.cmd_run(["-C", td, "--", "python", "train.py"]), 0)
                 self.assertIn(said[0], mcp_server._tool_run_job({"cmd": "cd . && python train.py", "workdir": td})["warnings"])
             self.assertIn(f"Warning: {said[0]}\n", err.getvalue())
 

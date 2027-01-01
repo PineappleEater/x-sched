@@ -33,7 +33,7 @@ def _next_steps(cluster_file: Path) -> list[str]:
     return [*([settings] if cluster_mod.config_arg(cluster_file) else []), "x-sched run -- python train.py", "x-sched ps"]
 
 
-def _cmd_init(argv: list[str]) -> int:
+def cmd_init(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(prog="x-sched init", description="Scaffold cluster.json & compile HMAC keys/configs")
     ap.add_argument("target", nargs="?", default="~/.xkernel", help="Target directory or path to cluster.json (default: ~/.xkernel)")
     ap.add_argument("--host", default="workstation", help="Primary Hub/workstation host name")
@@ -120,7 +120,7 @@ def _cmd_init(argv: list[str]) -> int:
     return 0
 
 
-def _cmd_up(argv: list[str]) -> int:
+def cmd_up(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(prog="x-sched up", description="Start Hub, Panel, SSH tunnels & Agents (auto-initializes on first run)")
     ap.add_argument("config", nargs="?", default=None, help="Path to cluster.json (default: ~/.xkernel/cluster.json; auto-created if missing)")
     ap.add_argument("--dry-run", action="store_true", help="Validate & preview compilation without starting processes")
@@ -192,7 +192,7 @@ def _cmd_up(argv: list[str]) -> int:
     return 0 if res.get("ok") else 1
 
 
-def _cmd_down(argv: list[str]) -> int:
+def cmd_down(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(prog="x-sched down", description="Stop local Panel, Agents, SSH tunnels, and Hub cleanly")
     ap.add_argument("config", nargs="?", default=None, help="Path to cluster.json (default: ~/.xkernel/cluster.json)")
     ap.add_argument("--json", action="store_true", help="Emit machine-readable JSON output")
@@ -208,12 +208,12 @@ def _cmd_down(argv: list[str]) -> int:
     return 0 if res["ok"] else 1
 
 
-def _cmd_status(argv: list[str]) -> int:
+def cmd_status(argv: list[str]) -> int:
     from .kernel import xctl as _xctl
     return _xctl.main(["status"] + argv)
 
 
-def _cmd_node(argv: list[str]) -> int:
+def cmd_node(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(prog="x-sched node", description="Add, remove, or list cluster nodes")
     sub = ap.add_subparsers(dest="action")
 
@@ -241,10 +241,10 @@ def _cmd_node(argv: list[str]) -> int:
     p_ls.add_argument("--json", action="store_true", help="Emit machine-readable JSON output")
 
     if not argv:
-        return _cmd_status([])
+        return cmd_status([])
     args = ap.parse_args(argv)
     if args.action in (None, "list", "ls"):
-        return _cmd_status(["--json"] if getattr(args, "json", False) else [])
+        return cmd_status(["--json"] if getattr(args, "json", False) else [])
     if args.action == "add":
         res = cluster_mod.add_node_to_cluster(
             args.ssh_host,
@@ -298,7 +298,7 @@ def _cmd_node(argv: list[str]) -> int:
     return 0
 
 
-def _cmd_tunnel(argv: list[str]) -> int:
+def cmd_tunnel(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(prog="x-sched tunnel", description="Manage SSH reverse tunnels for remote nodes")
     ap.add_argument("config", nargs="?", default=None, help="Path to cluster.json (default: ~/.xkernel/cluster.json)")
     grp = ap.add_mutually_exclusive_group()
@@ -313,7 +313,7 @@ def _cmd_tunnel(argv: list[str]) -> int:
     return 0
 
 
-def _cmd_render(argv: list[str]) -> int:
+def cmd_render(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(prog="x-sched render", description="Compile cluster.json into hub.json, agent-*.json, policy.json & env.sh")
     ap.add_argument("config", nargs="?", default=None, help="Path to cluster.json (default: ~/.xkernel/cluster.json)")
     ap.add_argument("--dry-run", action="store_true")

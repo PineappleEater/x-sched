@@ -92,7 +92,7 @@ def _merge_opencode_json_mcp(cfg_path: Path, python_exe: str, *, dry_run: bool =
     return {"path": str(cfg_path), "ok": True, "action": action}
 
 
-def _cmd_install_agent(argv: list[str]) -> int:
+def cmd_install_agent(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(
         prog="x-sched install-agent",
         description="Install bundled skills (x-sched, x-sched-perf, x-sched-deploy) + configure x-sched MCP server for coding agents",
@@ -175,7 +175,7 @@ def _cmd_install_agent(argv: list[str]) -> int:
     return 0 if ok else 1
 
 
-def _cmd_install_skill(argv: list[str]) -> int:
+def cmd_install_skill(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(prog="x-sched install-skill", description="Install bundled x-sched & x-sched-deploy AI skills")
     ap.add_argument("--target", default=None, help="Target skills directory (default: ~/.agents/skills)")
     ap.add_argument("--claude", action="store_true", help="Also install into ~/.claude/skills")

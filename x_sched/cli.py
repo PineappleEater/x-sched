@@ -1,29 +1,4 @@
-"""Unified command-line interface for x-sched.
-
-Everyday commands (zero-friction path — no `source env.sh` required):
-  up            Start cluster (auto-initializes ~/.xkernel on first run)
-  run           Submit a command or script (`x-sched run -- python train.py`)
-  ps            List running, pending, and recent jobs
-  logs          View or follow a job's stdout/stderr log
-  cancel        Cancel one or more jobs
-  why           Explain why a job is pending or where it ran
-  node          Add, remove, or list cluster nodes (`x-sched node add gpu01`)
-  status        Show live nodes, GPUs, and queue summary
-  down          Stop local Hub, Panel, Agents, and tunnels (keeps running jobs)
-  demo          Try the live dashboard with a synthetic 4-node lab (zero setup)
-
-Advanced / ops commands:
-  init          Scaffold `cluster.json` with custom flags or policy profiles
-  ctl           Full low-level control CLI (same as `xctl`)
-  render        Re-compile `cluster.json` into `~/.xkernel/*` without restarting
-  tunnel        Ensure, check (`--check`), or stop (`--stop`) SSH reverse tunnels
-  guard         Run the 4-minute GPU waste detector
-  audit         Run the weekly compute efficiency audit report
-  stats         Build and query empirical runtime, VRAM, and bandwidth statistics
-  sim           Run the offline trace-driven scheduling simulator
-  install-skill Install bundled `x-sched` & `x-sched-deploy` AI skills
-  hub / agent / panel   Run individual daemons directly
-"""
+"""The `x-sched` command. `cli_cluster.py` has the commands that set up and run a cluster, `kernel/xctl.py` those of `x-sched ctl`."""
 from __future__ import annotations
 
 import argparse
@@ -39,9 +14,10 @@ from collections import Counter
 from pathlib import Path
 
 from . import __version__
-from .agent_setup import _cmd_install_agent, _cmd_install_skill
-from .cli_cluster import _cmd_down, _cmd_init, _cmd_node, _cmd_render, _cmd_status, _cmd_tunnel, _cmd_up
+from .agent_setup import cmd_install_agent, cmd_install_skill
+from .cli_cluster import cmd_down, cmd_init, cmd_node, cmd_render, cmd_status, cmd_tunnel, cmd_up
 from .client import hub_api, job_command, job_report, job_spec, send_code, sweep, user_errors
+from .kernel import job_env, provenance, schema, workdir
 
 _MAIN_HELP = f"""x-sched {__version__} — Zero-root GPU/CPU job pool for small research labs
 
@@ -78,16 +54,6 @@ Advanced / ops commands:
 
 Run `x-sched <command> --help` for command-specific options.
 """
-
-_ALL_COMMANDS = (
-    # Everyday L1
-    "up", "deploy", "run", "ps", "logs", "cancel", "why", "node", "nodes", "status", "down", "demo",
-    # Agent-native
-    "mcp", "install-agent",
-    # Advanced / Ops
-    "init", "ctl", "render", "tunnel", "guard", "audit", "stats", "sim", "install-skill",
-    "hub", "agent", "panel",
-)
 
 
 def _fmt_age(ts: float | None) -> str:
@@ -179,7 +145,7 @@ def _run_parser() -> argparse.ArgumentParser:
     return ap
 
 
-def _cmd_run(argv: list[str]) -> int:
+def cmd_run(argv: list[str]) -> int:
     ap = _run_parser()
     args = ap.parse_args(argv)
 
@@ -190,9 +156,6 @@ def _cmd_run(argv: list[str]) -> int:
         tokens = tokens[1:]
     if not tokens or not tokens[0].strip():
         ap.error("expected a command or script, e.g.: x-sched run -- python train.py")
-
-    from .kernel import job_env, workdir
-    from .kernel import schema as _schema
 
     script_file = os.path.join(workdir.absolute(args.workdir), tokens[0]) if len(tokens) == 1 and tokens[0].endswith(".sh") else ""
     is_script = os.path.isfile(script_file)
@@ -206,7 +169,7 @@ def _cmd_run(argv: list[str]) -> int:
         cmd_str = shlex.join(tokens) if len(tokens) > 1 else tokens[0]
         script_text = f"{preamble}{cmd_str}\n"
     try:
-        parsed_hdr = _schema.header(script_text)
+        parsed_hdr = schema.header(script_text)
     except ValueError as exc:
         ap.error(f"{script_file if is_script else called}: {exc}")
 
@@ -217,22 +180,22 @@ def _cmd_run(argv: list[str]) -> int:
         gpu_gib = 0.0
         gpus = 0
     elif args.gpu is not None:
-        gpu_gib = job_command._parse_gib(args.gpu)
+        gpu_gib = job_command.parse_gib(args.gpu)
         gpus = int(args.gpus) if args.gpus is not None else (1 if gpu_gib > 0 else 0)
-    elif (is_script or declared) and _schema.declares(script_text, "gpu_gib"):
+    elif (is_script or declared) and schema.declares(script_text, "gpu_gib"):
         gpu_gib = float(parsed_hdr["gpu_gib"])
         gpus = int(args.gpus) if args.gpus is not None else int(parsed_hdr.get("gpus") or 1) if gpu_gib > 0 else 0
     else:
         gpu_gib = 4.0
         gpus = int(args.gpus) if args.gpus is not None else 1
 
-    cpu = _schema.submission_cpu(args.cpu, gpu_gib, parsed_hdr)
+    cpu = schema.submission_cpu(args.cpu, gpu_gib, parsed_hdr)
     hdr["gpu_gib"] = gpu_gib
     hdr["cpu"] = cpu
     if gpus > 1:
         hdr["gpus"] = gpus
     if args.ram is not None:
-        hdr["host_mem_gib"] = job_command._parse_gib(args.ram)
+        hdr["host_mem_gib"] = job_command.parse_gib(args.ram)
     if args.exclusive:
         hdr["exclusive_gpu"] = "1"
     if args.after:
@@ -259,21 +222,20 @@ def _cmd_run(argv: list[str]) -> int:
     notes = job_command.header_warnings(script_file if is_script else called) + job_command.unread_headers(tokens, args.workdir)
     notes += job_command.env_warnings(script_text, workdir.absolute(args.workdir or str(parsed_hdr.get("workdir") or "")), passed, location.get("dir_files"), {**parsed_hdr, **hdr})
 
-    from .kernel import provenance as _prov
-    explicit_issuer = args.issuer.strip() or (_prov.format_session_key(args.agent, args.session) if (args.agent or args.session) else "")
+    explicit_issuer = args.issuer.strip() or (provenance.format_session_key(args.agent, args.session) if (args.agent or args.session) else "")
     if explicit_issuer:
         hdr["issuer"] = explicit_issuer
 
     if args.sweep:
         try:
-            rows = sweep.plan(args.sweep, tokens, name or job_command._job_stem(tokens), script_text if is_script else None,
+            rows = sweep.plan(args.sweep, tokens, name or job_command.job_stem(tokens), script_text if is_script else None,
                         workdir=workdir.absolute(chosen) if (chosen := args.workdir or parsed_hdr.get("workdir")) else "")
         except (OSError, ValueError) as exc:
             ap.error(str(exc))
         configs = {job: path for job, path, _ in rows}
         tasks = [{"name": job, "script": preamble + text, "header": {**hdr, **send_code.sweep_input(location, path)}} for job, path, text in rows]
     else:
-        job_name = name or job_command._auto_job_name(tokens)
+        job_name = name or job_command.auto_job_name(tokens)
         tasks = [{"name": job_name, "script": script_text, "header": hdr}]
     prov_actor = job_spec.stamp_provenance(tasks, explicit_issuer=explicit_issuer or None)
     if args.dry_run:
@@ -321,7 +283,7 @@ def _cmd_run(argv: list[str]) -> int:
             res_s = f"{gpus} GPU · {gpu_gib:g} GiB · {cpu} CPU" if gpu_gib > 0 else f"CPU-only · {cpu} CPU"
             print(f"Submitted {job_name} ({res_s})")
             print(f"  Runs in: {where}")
-            print(f"  Track:   x-sched ps")
+            print("  Track:   x-sched ps")
             print(f"  Logs:    x-sched logs {job_name}")
             print(f"  Explain: x-sched why {job_name}")
         return 0
@@ -381,8 +343,6 @@ def _sweep_result(configs: dict[str, str], res: dict, args: argparse.Namespace, 
 
 def _wait_for_jobs(names: list[str], as_json: bool) -> dict:
     """Poll each accepted job once per round, including after another job fails."""
-    from .kernel import schema
-
     pending = dict.fromkeys(names, "")
     results, told, seconds = {}, set(), 0
     while pending:
@@ -395,7 +355,7 @@ def _wait_for_jobs(names: list[str], as_json: bool) -> dict:
             for a in () if as_json else runs[:-1] if st in schema.TERMINAL else runs:
                 if a.get("state") in ("failed", "lost", "preempted") and a["id"] not in told:
                     told.add(a["id"])
-                    print(f"[{name}] {job_report._ended(a)}. It runs again", file=sys.stderr, flush=True)
+                    print(f"[{name}] {job_report.ended(a)}. It runs again", file=sys.stderr, flush=True)
             now = "starting" if st == "running" and not last.get("started_ts") else st           # a node without its directory hands it back
             now += f" on {last['slot']}" if last.get("slot") and st != "pending" else ""
             if now != pending[name] and not as_json:
@@ -419,7 +379,7 @@ def _wait_for_jobs(names: list[str], as_json: bool) -> dict:
         waiting = [name for name, st in pending.items() if st == "pending"]
         if waiting and seconds % 5 == 3:                 # one job at a time: with many jobs, this is a costly question
             name = waiting[seconds // 5 % len(waiting)]
-            why = job_report._waits(hub_api.get(f"/v1/why/{name}"))
+            why = job_report.waits(hub_api.get(f"/v1/why/{name}"))
             if why and (seen := re.sub(r"\d+", "#", why)) not in told:
                 told.add(seen)
                 print(f"[{name}] waits: {why}", file=sys.stderr, flush=True)
@@ -429,7 +389,7 @@ def _wait_for_jobs(names: list[str], as_json: bool) -> dict:
     return results
 
 
-def _cmd_ps(argv: list[str]) -> int:
+def cmd_ps(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(prog="x-sched ps", description="List running, pending, and recent jobs")
     ap.add_argument("-a", "--all", action="store_true", help="Show all jobs including older finished tasks")
     ap.add_argument("--state", default="", help="Filter by state (running, pending, done, failed, cancelled)")
@@ -497,7 +457,7 @@ def _cmd_ps(argv: list[str]) -> int:
     return 0
 
 
-def _cmd_logs(argv: list[str]) -> int:
+def cmd_logs(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(prog="x-sched logs", description="View or follow a job's stdout/stderr log")
     ap.add_argument("name", help="Job name")
     ap.add_argument("-n", "--lines", type=int, default=80, help="Number of trailing lines to show (default: 80)")
@@ -506,7 +466,7 @@ def _cmd_logs(argv: list[str]) -> int:
     args = ap.parse_args(argv)
 
     doc = hub_api.get(f"/v1/task/{args.name}")
-    atts = [a for a in doc.get("attempts") or [] if not job_report._never_ran(a)]
+    atts = [a for a in doc.get("attempts") or [] if not job_report.never_ran(a)]
     if not atts:
         state = doc["task"].get("state")
         notes = job_report.failure_notes(doc)
@@ -540,7 +500,7 @@ def _cmd_logs(argv: list[str]) -> int:
     return int(r.returncode)
 
 
-def _cmd_cancel(argv: list[str]) -> int:
+def cmd_cancel(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(prog="x-sched cancel", description="Cancel one or more jobs")
     ap.add_argument("names", nargs="+", help="Job name(s) to cancel")
     ap.add_argument("--why", default="", help="Optional cancellation reason")
@@ -589,15 +549,12 @@ def _why_progress(name: str, host: str) -> dict:
     return {"pct": 100.0 * done / tot, "done": done, "total": tot, "eta_s": eta, "stage": p.get("stage") or "", "metrics": p.get("metrics") or {}}
 
 
-def _cmd_why(argv: list[str]) -> int:
+def cmd_why(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(prog="x-sched why", description="Explain why a job is pending, or where and how it is running")
     ap.add_argument("name", help="Job name")
     ap.add_argument("--unpin", action="store_true", help="Also show where the job would fit without its pin")
     ap.add_argument("--json", action="store_true", help="Emit the raw solver explanation as JSON")
     args = ap.parse_args(argv)
-    from .kernel import xctl as _xctl
-    if args.json and not args.unpin:
-        return _xctl.main(["why", args.name])
     doc = hub_api.get(f"/v1/why/{args.name}" + ("?unpin=1" if args.unpin else ""))
     if args.json:
         print(json.dumps(doc, ensure_ascii=False, indent=1))
@@ -618,10 +575,10 @@ def _cmd_why(argv: list[str]) -> int:
     atts = full.get("attempts") or []
     if (items := job_report.item_progress(full)) and st != "failed":                # else it is among the reasons below
         print(f"  {_paint('items:', 'dim')} {items}")
-    below = list(job_report._failed_on(full).values()) if st in ("failed", "outputs_missing") else []
+    below = list(job_report.failed_on(full).values()) if st in ("failed", "outputs_missing") else []
     below += atts[-1:] if st != "pending" and not items else []
     runs = [a for a in atts if a.get("started_ts") and a not in below and (not items or a.get("state") in ("failed", "lost"))]         # the other workers of an array had nothing left to do
-    for said, n in Counter(map(job_report._ended, runs)).items():
+    for said, n in Counter(map(job_report.ended, runs)).items():
         print(f"  {_paint('before' + (f', {n} times' if n > 1 else '') + ':', 'dim')} {said}")
     if st in ("running", "starting") and atts:
         a = atts[-1]
@@ -656,14 +613,14 @@ def _cmd_why(argv: list[str]) -> int:
             for line in notes:
                 print(f"  {line}")
             if not job_report.lost_parent(full["task"]) and "portable sync" not in "".join(notes):
-                logs = "" if a and job_report._never_ran(a) else f"x-sched logs {args.name}   then   "
+                logs = "" if a and job_report.never_ran(a) else f"x-sched logs {args.name}   then   "
                 as_sent = (full["task"].get("hdr") or {}).get("code_sha")
                 print(f"  {_paint('next:', 'dim')} {logs}x-sched ctl retry {args.name}" + (" for the failed items" if items else "")
                       + (", or after a change to the code, submit it again" if as_sent else ""))
         return 0
 
     if doc.get("waiting_for"):
-        print(f"  {_paint('waiting for', 'yellow')} {job_report._parents(doc)}")
+        print(f"  {_paint('waiting for', 'yellow')} {job_report.parents(doc)}")
     if doc.get("blocked_reason"):
         print(f"  {_paint('blocked:', 'red')} {doc['blocked_reason']}")
     best_q, best_host, any_fit, shared = None, None, False, ""
@@ -673,13 +630,13 @@ def _cmd_why(argv: list[str]) -> int:
         host = str(r.get("host") or "?")
         fits = [s.split(":", 1)[0] for s in (r.get("slots") or []) if s.endswith("fits now")]
         if r.get("reason"):
-            print(f"  {_paint('✗', 'red')} {host:<{hw}s}  {_paint(job_report._node_note(r), 'dim')}")
+            print(f"  {_paint('✗', 'red')} {host:<{hw}s}  {_paint(job_report.node_note(r), 'dim')}")
         elif fits:
             any_fit = True
             more = f" (+{len(fits) - 1} more)" if len(fits) > 1 else ""
             print(f"  {_paint('✓', 'green')} {host:<{hw}s}  fits now on {_paint(fits[0], 'cyan')}{more}")
         else:
-            msg, q = job_report._node_note(r), r.get("queue_s")
+            msg, q = job_report.node_note(r), r.get("queue_s")
             shared = shared or r.get("owned_helps") and host
             if q is not None and (best_q is None or q < best_q):
                 best_q, best_host = q, host
@@ -709,87 +666,83 @@ def main(argv=None):
 
 
 def _dispatch(argv: list[str]):
-    if not argv or argv[0] in ("-h", "--help"):
-        print(_MAIN_HELP)
-        return 0
-    if argv[0] in ("-V", "--version"):
-        print(f"x-sched {__version__}")
-        return 0
-
-    cmd, rest = argv[0], argv[1:]
-    if cmd not in _ALL_COMMANDS:
-        print(f"x-sched: unknown command {cmd!r}\nRun `x-sched --help` for usage.", file=sys.stderr)
-        return 2
-
-    if cmd == "demo":
-        if "--live" in rest:
+    cmd, rest = argv[0] if argv else "--help", argv[1:]
+    match cmd:
+        case "-h" | "--help":
+            print(_MAIN_HELP)
+            return 0
+        case "-V" | "--version":
+            print(f"x-sched {__version__}")
+            return 0
+        case "up" | "deploy":
+            return cmd_up(rest)
+        case "run":
+            return cmd_run(rest)
+        case "ps":
+            return cmd_ps(rest)
+        case "logs":
+            return cmd_logs(rest)
+        case "cancel":
+            return cmd_cancel(rest)
+        case "why":
+            return cmd_why(rest)
+        case "node" | "nodes":
+            return cmd_node(rest)
+        case "status":
+            return cmd_status(rest)
+        case "down":
+            return cmd_down(rest)
+        case "init":
+            return cmd_init(rest)
+        case "render":
+            return cmd_render(rest)
+        case "tunnel":
+            return cmd_tunnel(rest)
+        case "install-agent":
+            return cmd_install_agent(rest)
+        case "install-skill":
+            return cmd_install_skill(rest)
+        # what follows is imported only when somebody uses it
+        case "demo" if "--live" in rest:
             from .lab import live
             return live.main([x for x in rest if x != "--live"])
-        from .panel import server
-        return server.main(["--demo"] + rest)
-    if cmd == "init":
-        return _cmd_init(rest)
-    if cmd in ("up", "deploy"):
-        return _cmd_up(rest)
-    if cmd == "down":
-        return _cmd_down(rest)
-    if cmd == "run":
-        return _cmd_run(rest)
-    if cmd == "ps":
-        return _cmd_ps(rest)
-    if cmd == "logs":
-        return _cmd_logs(rest)
-    if cmd == "cancel":
-        return _cmd_cancel(rest)
-    if cmd == "why":
-        return _cmd_why(rest)
-    if cmd == "status":
-        return _cmd_status(rest)
-    if cmd in ("node", "nodes"):
-        return _cmd_node(rest)
-    if cmd == "tunnel":
-        return _cmd_tunnel(rest)
-    if cmd == "render":
-        return _cmd_render(rest)
-    if cmd == "mcp":
-        from . import mcp_server
-        return mcp_server.main(rest)
-    if cmd == "install-agent":
-        return _cmd_install_agent(rest)
-    if cmd == "install-skill":
-        return _cmd_install_skill(rest)
-    if cmd == "panel":
-        from .panel import server
-        return server.main(rest)
-    if cmd == "hub":
-        from .kernel import hub
-        if not rest:
-            raise SystemExit("usage: x-sched hub <hub.json>")
-        sys.argv = ["x-sched hub"] + rest
-        return hub.main() if hasattr(hub, "main") else hub.serve(rest[0])
-    if cmd == "agent":
-        from .kernel import agent
-        if not rest:
-            raise SystemExit("usage: x-sched agent <agent.json>")
-        sys.argv = ["x-sched agent"] + rest
-        return agent.main() if hasattr(agent, "main") else agent.Agent(rest[0]).main()
-    if cmd == "ctl":
-        from .kernel import xctl
-        return xctl.main(rest)
-    if cmd == "guard":
-        from .gates import gpu_idle_guard
-        return gpu_idle_guard.main(["guard"] + rest)
-    if cmd == "audit":
-        from .gates import audit
-        sys.argv = ["x-sched audit"] + rest
-        return audit.main() if hasattr(audit, "main") else 0
-    if cmd == "stats":
-        from .kernel import runstats
-        return runstats.main(rest)
-    if cmd == "sim":
-        from .sim import cli as sim_cli
-        return sim_cli.main(rest)
-    return 0
+        case "demo":
+            from .panel import server
+            return server.main(["--demo", *rest])
+        case "panel":
+            from .panel import server
+            return server.main(rest)
+        case "mcp":
+            from . import mcp_server
+            return mcp_server.main(rest)
+        case "ctl":
+            from .kernel import xctl
+            return xctl.main(rest)
+        case "guard":
+            from .gates import gpu_idle_guard
+            return gpu_idle_guard.main(["guard", *rest])
+        case "audit":
+            from .gates import audit
+            return audit.main(rest)
+        case "stats":
+            from .kernel import runstats
+            return runstats.main(rest)
+        case "sim":
+            from .sim import cli as sim_cli
+            return sim_cli.main(rest)
+        case "hub":
+            if not rest:
+                raise SystemExit("usage: x-sched hub <hub.json>")
+            from .kernel import hub
+            return hub.main(["x-sched hub", *rest])
+        case "agent":
+            if not rest:
+                raise SystemExit("usage: x-sched agent <agent.json>")
+            from .kernel import agent
+            return agent.Agent(rest[0]).main()
+        case _:
+            print(f"x-sched: unknown command {cmd!r}\nRun `x-sched --help` for usage.", file=sys.stderr)
+            return 2
 
 
 if __name__ == "__main__":

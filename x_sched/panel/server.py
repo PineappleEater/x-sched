@@ -1137,7 +1137,7 @@ def _default_dash(snap=None):
 
 
 def make_server(argv=None):
-    ap = argparse.ArgumentParser(description='x-sched Web Panel (Hub-direct UI + synthetic --demo mode)')
+    ap = argparse.ArgumentParser(prog='x-sched demo' if '--demo' in (argv or ()) else 'x-sched panel', description='x-sched Web Panel (Hub-direct UI + synthetic --demo mode)')
     ap.add_argument('--demo', action='store_true', help='Run with a synthetic 4-node lab cluster (zero hardware/SSH required)')
     ap.add_argument('--hub', default=os.environ.get('XK_HUB', 'http://127.0.0.1:18800'))
     ap.add_argument('--id', default=os.environ.get('XK_ID', 'panel'))

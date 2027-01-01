@@ -8,11 +8,11 @@ import secrets
 import shlex
 from pathlib import Path
 
-from ..kernel import cluster as cluster_mod
+from ..kernel import cluster, job_env, schema, workdir
 from . import code_trace, send_code
 
 
-def _parse_gib(raw: str | float | int | None) -> float:
+def parse_gib(raw: str | float | int | None) -> float:
     """Parse human-friendly memory sizes like '12', '12G', '12GiB', '4096M' -> GiB float."""
     if raw is None:
         return 0.0
@@ -31,7 +31,7 @@ def _parse_gib(raw: str | float | int | None) -> float:
     return val
 
 
-def _job_stem(tokens: list[str]) -> str:
+def job_stem(tokens: list[str]) -> str:
     """Derive a readable short name from command tokens or a script path."""
     skip = {"python", "python3", "bash", "sh", "env", "uv", "run", "torchrun", "accelerate", "launch", "deepspeed"}
     pick = ""
@@ -50,8 +50,8 @@ def _job_stem(tokens: list[str]) -> str:
     return re.sub(r"[^a-zA-Z0-9]+", "-", pick).strip("-").lower()[:28] or "job"
 
 
-def _auto_job_name(tokens: list[str]) -> str:
-    return f"{_job_stem(tokens)}-{secrets.token_hex(2)}"
+def auto_job_name(tokens: list[str]) -> str:
+    return f"{job_stem(tokens)}-{secrets.token_hex(2)}"
 
 
 def _words(tokens: list[str]) -> list[str]:
@@ -77,8 +77,6 @@ def _script_in(tokens: list[str]) -> str:
 
 def called_script(tokens: list[str], directory: str = "") -> tuple[str, list[str]]:
     """The script that a command runs, and the lines in it that set a header. `bash job.sh 3` and `./job.sh 3` follow them too."""
-    from ..kernel import schema, workdir
-
     name = _script_in(_words(tokens)) if tokens else ""
     path = os.path.join(workdir.absolute(directory), name) if name else ""
     return (path, schema.header_lines(Path(path).read_text(encoding="utf-8", errors="replace"))) if os.path.isfile(path) else ("", [])
@@ -89,8 +87,6 @@ def locate(header: dict, script: str, directory: str = "", project: str = "", as
 
     It runs in `directory`, or in `project`, by default the current directory. Its code goes along, so that other nodes can run it in
     a copy, if `--code` says so. If it declares files that the Hub has to find, or comes after a job that does, the whole project does."""
-    from ..kernel import workdir
-
     tied, parent = workdir.workspace_headers(header), ""
     chosen = bool(directory or header.get("workdir"))
     if ask_hub and not chosen and not tied:
@@ -108,8 +104,6 @@ def locate(header: dict, script: str, directory: str = "", project: str = "", as
 
 def header_warnings(path: str) -> list[str]:
     """Which comments in the script of a job look like headers and are none. `path` is '' for a command without a script."""
-    from ..kernel import schema
-
     found = schema.misspelled(Path(path).read_text(encoding="utf-8", errors="replace")) if path else {}
     return [f"`# {said}=` in {os.path.basename(path)} is not a header of x-sched, so it has no effect. Did you mean `# {meant}=`?" for said, meant in found.items()]
 
@@ -140,8 +134,6 @@ def _python_script(command: str, directory: str) -> str:
 
 def unread_headers(tokens: list[str], directory: str = "") -> list[str]:
     """A note if the command runs a Python script that begins with headers. Only those of shell scripts are read."""
-    from ..kernel import schema, workdir
-
     path = _python_script(tokens[0] if len(tokens) == 1 else shlex.join(tokens), workdir.absolute(directory))
     if not path:
         return []
@@ -154,15 +146,13 @@ def unread_headers(tokens: list[str], directory: str = "") -> list[str]:
 def env_warnings(script: str, directory: str, passed: dict, files=None, header=()) -> list[str]:
     """Which variables of this shell a job would use and does not get. `files`: what its command uses, relative to `directory`.
     `header`: may limit the job to certain `machines` or `pools`."""
-    from ..kernel import job_env, schema
-
     if files is None:
         files = code_trace.dir_files(script, directory).get("dir_files") or {}
     shell, other = [script], []
     for name in files:
         (shell if name.endswith(".sh") else other).append(Path(directory, name).read_text(encoding="utf-8", errors="replace"))
     state, known, header = Path(os.environ.get("XK_STATE_DIR", "~/.xkernel")).expanduser(), {"nodes": {}, "pools_of_host": {}}, dict(header or ())
-    for path, key in ((cluster_mod.find_cluster_config(), "nodes"), (state / "hub.json", "pools_of_host")):
+    for path, key in ((cluster.find_cluster_config(), "nodes"), (state / "hub.json", "pools_of_host")):
         with contextlib.suppress(OSError, ValueError, AttributeError):
             known[key] = json.loads(path.read_text(encoding="utf-8")).get(key) or {}
     nodes, pools = known.values()

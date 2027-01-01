@@ -151,9 +151,9 @@ class StoppedHubTests(_Cluster):
 
     def test_bugs_are_not_swallowed_and_ctrl_c_is_quiet(self):
         for bug in (KeyError("x"), TypeError("x"), FileNotFoundError("x"), urllib.error.URLError("not the Hub")):
-            with mock.patch.object(cli, "_cmd_ps", side_effect=bug), self.assertRaises(type(bug)):
+            with mock.patch.object(cli, "cmd_ps", side_effect=bug), self.assertRaises(type(bug)):
                 _run(["ps"])
-        with mock.patch.object(cli, "_cmd_ps", side_effect=KeyboardInterrupt):
+        with mock.patch.object(cli, "cmd_ps", side_effect=KeyboardInterrupt):
             self.assertEqual(_run(["ps"]), (130, "", ""))
 
     def test_mcp_tool_errors_use_the_same_text(self):

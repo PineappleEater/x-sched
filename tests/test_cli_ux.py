@@ -45,13 +45,13 @@ class CliUxTests(unittest.TestCase):
             self.assertIn(cmd, txt)
 
     def test_parse_gib_and_auto_job_name(self):
-        self.assertAlmostEqual(job_command._parse_gib("12G"), 12.0)
-        self.assertAlmostEqual(job_command._parse_gib("16GiB"), 16.0)
-        self.assertAlmostEqual(job_command._parse_gib("4096M"), 4.0)
-        self.assertAlmostEqual(job_command._parse_gib("0"), 0.0)
-        name = job_command._auto_job_name(["python3", "train_resnet.py", "--lr", "1e-3"])
+        self.assertAlmostEqual(job_command.parse_gib("12G"), 12.0)
+        self.assertAlmostEqual(job_command.parse_gib("16GiB"), 16.0)
+        self.assertAlmostEqual(job_command.parse_gib("4096M"), 4.0)
+        self.assertAlmostEqual(job_command.parse_gib("0"), 0.0)
+        name = job_command.auto_job_name(["python3", "train_resnet.py", "--lr", "1e-3"])
         self.assertTrue(name.startswith("train-resnet-"), name)
-        name2 = job_command._auto_job_name(["torchrun", "--nproc_per_node=2", "finetune.py"])
+        name2 = job_command.auto_job_name(["torchrun", "--nproc_per_node=2", "finetune.py"])
         self.assertTrue(name2.startswith("finetune-"), name2)
 
     def test_client_auto_discovers_xctl_json_without_env_sh(self):

@@ -5,17 +5,10 @@ import os
 import re
 import sys
 
-
-PLAN_META_KEYS = ('issuer', 'watch_eta', 'on_timeout')
-GATE_FLAGS = ('kind', 'kind_exempt', 'packed', 'pack_rng', 'pack_exempt', 'ckpts', 'parent_ckpts', 'ckpt_exempt', 'workers',
-              'concurrency', 'concurrency_exempt', 'perf_receipt', 'perf_exempt', 'perf_probe', 'vram_exempt', 'probe_exempt',
-              'perf_lint_exempt', 'stream_predictions')       # Must match perf_gate.GATE_KEYS
-
-
-def _gate_mod(name):
-    """Import an efficiency-gate module from the x_sched.gates package (perf_gate, pin_policy, halving, ...)."""
-    import importlib
-    return importlib.import_module(f'..gates.{name}', __package__)
+from ..gates import halving
+from ..gates.perf_gate import GATE_KEYS
+from ..kernel import provenance
+from ..kernel.schema import header, norm_pools
 
 
 class Several(argparse.Action):
@@ -33,7 +26,7 @@ def submit_args(p):
     for k in ('--needs', '--machines', '--after', '--pools', '--requires-cap', '--outputs', '--code', '--needs-files'):
         p.add_argument(k, action=Several)
     for k in ('--card', '--line', '--why', '--pin-reason', '--probe', '--util-waiver', '--item-proto', '--fairness-group', '--privacy', '--workdir',
-              '--halving', '--issuer', '--agent', '--session', '--watch-eta', '--on-timeout') + tuple('--' + g.replace('_', '-') for g in GATE_FLAGS):
+              '--halving', '--issuer', '--agent', '--session') + tuple('--' + g.replace('_', '-') for g in GATE_KEYS):
         p.add_argument(k)
     p.add_argument('--priority', type=int, help='Priority (smaller number = higher priority: 1=urgent, 3/5=normal, 9=low)')
     for k in ('--cpu', '--cpu-max', '--max-retries', '--array', '--max-workers', '--smoked', '--gpus'):
@@ -44,7 +37,7 @@ def submit_args(p):
         p.add_argument(k, action='store_true')
 
 
-def _warn_priority_polarity(priority, *, op='submit', task='', script=''):
+def warn_priority_polarity(priority, *, op='submit', task='', script=''):
     """Warn when callers pass priority > 10 (x-sched uses smaller number = higher priority)."""
     val = priority
     if val is None and script:
@@ -73,7 +66,6 @@ def spec_from_args(a, filler=False):
     --probe/--smoke-util/--util-waiver are accepted as no-ops for backwards compatibility)."""
     if bool(a.script) == bool(a.cmd):
         raise SystemExit('submit: give exactly one of --script / --cmd')
-    from ..kernel.schema import header
     try:
         script = open(a.script).read() if a.script else f'#!/usr/bin/env bash\nset -e\ncd "$XP_WORK"\n{a.cmd}\n'
         header(script)
@@ -82,13 +74,12 @@ def spec_from_args(a, filler=False):
     h = dict(gpu_gib=a.gpu_gib, gpus=a.gpus, cpu=a.cpu, priority=a.priority, line=a.line, card=a.card, est_h=a.est_h, host_mem_gib=a.host_mem_gib,
              max_retries=a.max_retries, why=a.why, pin_reason=a.pin_reason, items=a.array, item_proto=a.item_proto,
              fairness_group=a.fairness_group, privacy=a.privacy, max_workers=a.max_workers, sm=a.sm, workdir=getattr(a, 'workdir', None))
-    _warn_priority_polarity(a.priority, op='submit', task=getattr(a, 'name', ''), script=script)
+    warn_priority_polarity(a.priority, op='submit', task=getattr(a, 'name', ''), script=script)
     for k in ('needs', 'machines', 'after', 'pools', 'requires_cap', 'outputs', 'code', 'needs_files'):
         v = getattr(a, k, None)
         if v is not None:
             vals = [x.strip() for x in v.split(',') if x.strip()]
             if k == 'pools':
-                from ..kernel.schema import norm_pools
                 vals = norm_pools(vals)
             h[k] = vals
     if a.resumable:
@@ -108,21 +99,18 @@ def spec_from_args(a, filler=False):
     if getattr(a, 'issuer', None):
         h['issuer'] = a.issuer
     elif getattr(a, 'agent', None) or getattr(a, 'session', None):
-        from ..kernel import provenance as _prov
-        h['issuer'] = _prov.format_session_key(getattr(a, 'agent', None), getattr(a, 'session', None))
+        h['issuer'] = provenance.format_session_key(getattr(a, 'agent', None), getattr(a, 'session', None))
     return dict(name=a.name, script=script, header={k: v for k, v in h.items() if v is not None})
 
 
 def stamp_provenance(specs, explicit_issuer=None, env=None):
     """Auto-attach immutable provenance fields (issuer_session/issuer_label/submitted_via) without rejecting."""
-    from ..kernel import provenance as _prov
-    from ..kernel.schema import header as _parse_header
     first_actor = None
     for sp in specs:
         h = sp.setdefault('header', {})
         sh = {}
         try:
-            sh = _parse_header(sp.get('script') or '')
+            sh = header(sp.get('script') or '')
         except Exception:  # noqa: BLE001
             sh = {}
         explicit = (
@@ -134,20 +122,19 @@ def stamp_provenance(specs, explicit_issuer=None, env=None):
         )
         card = h.get('card') or sh.get('card') or ''
         line = h.get('line') or sh.get('line') or ''
-        p = _prov.detect_provenance(env=env, explicit_issuer=explicit, card=card, line=line)
+        p = provenance.detect_provenance(env=env, explicit_issuer=explicit, card=card, line=line)
         for k in ('issuer_session', 'issuer_label', 'submitted_via'):
             if not h.get(k) and not sh.get(k) and p.get(k):
                 h[k] = p[k]
         if first_actor is None:
             lbl = h.get('issuer_label') or sh.get('issuer_label') or ''
             sk = h.get('issuer_session') or sh.get('issuer_session') or ''
-            first_actor = f'{lbl} ({_prov.short_session(sk)})' if (lbl and sk) else (lbl or _prov.short_session(sk) or None)
+            first_actor = f'{lbl} ({provenance.short_session(sk)})' if (lbl and sk) else (lbl or provenance.short_session(sk) or None)
     return first_actor
 
 
 def halving_spec(v, where):
     """Parse and canonicalize a successive-halving spec, exiting immediately on syntax errors."""
-    halving = _gate_mod('halving')
     try:
         return halving.canon(halving.parse(v))
     except ValueError as e:
@@ -202,12 +189,12 @@ def _expand_plan_jobs(raw):
 def plan_specs(path):
     """Plan JSON -> submit specs. Format: {version, name, line, card, retry: {max_attempts}, defaults: {...},
     halving, jobs: [{name, cmd | script, est_h, gpu_gib, after, pools, ..., expand_folds, name_tpl}]}.
-    Top-level perf-gate flags and issuer/watch_eta/on_timeout are read by the `plan` command from the raw file."""
+    `xctl plan` reads the top-level perf-gate flags and the issuer from the file itself."""
     with open(path) as f:
         plan = json.load(f)
     if not isinstance(plan, dict) or not isinstance(plan.get('jobs'), list):
         raise ValueError('plan must be an object with a "jobs" list')
-    raw = {k: v for k, v in plan.items() if k not in GATE_FLAGS and k not in PLAN_META_KEYS}
+    raw = dict(plan)
     hv = plan_halving(raw)
     jobs = _expand_plan_jobs(raw)
     if len(hv) != len(jobs):
@@ -236,7 +223,6 @@ def plan_specs(path):
             if isinstance(h.get(k), str):
                 h[k] = [x.strip() for x in h[k].split(',') if x.strip()]
         if h.get('pools'):
-            from ..kernel.schema import norm_pools
             h['pools'] = norm_pools(h['pools'])
         for k in ('resumable', 'exclusive_gpu', 'anywhere'):
             if j.get(k) in (True, 1, '1', 'true'):

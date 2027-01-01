@@ -15,99 +15,28 @@ XK_KEY_FILE (default ~/.xkernel/keys/admin.key). Actor identity: XP_ACTOR env va
   portable status | rollout PREFIX...|all|none | revert PREFIX | env-register TAG PATH --pool P | env-build TAG --pool P | sync NAME | adopt PREFIX...
           (portable jobs transfer checkpoints, artifacts, and envs via the hub; hard pins require a valid pin_reason
            under strict-lab (x_sched/gates/pin_policy.py); adopt registers done-job artifacts and copies them add-only back to home)"""
-import argparse, hashlib, json, os, re, sys, time
+import argparse
+import json
+import os
+import sys
+import time
+from urllib.parse import quote
 
-from ..client import checks, code_trace, hub_api, job_spec, send_code, user_errors
-from .agent import tree_sha256
+from ..client import checks, code_trace, hub_api, job_spec, send_code, staging, user_errors
+from ..client.hub_api import get, post  # noqa: F401  the documentation of 3.4 names them here
+from ..gates import perf_gate
+from ..gates.perf_gate import GATE_KEYS
+from . import env_locks
 from .machine_policy import access_text
 
 
-def _resolve_stage_pool(a, snap_fn=hub_api.get):
-    import difflib, socket
-    raw = (getattr(a, 'pool', None) or '').strip()
-    if raw in ('', 'auto'):
-        if (getattr(a, 'path', None) or '').startswith('phd-data/'):
-            return 'pool:drive'
-        if not getattr(a, 'remote', None):
-            for cand in (os.environ.get('XK_AGENT_CFG'), os.path.expanduser('~/.xkernel/agent.json'), 'agent.json'):
-                if cand and os.path.isfile(cand):
-                    try:
-                        pl = (json.load(open(cand)) or {}).get('pool')
-                        if pl:
-                            raw = str(pl).strip()
-                            break
-                    except (OSError, ValueError):
-                        pass
-    snap = None
-    try:
-        snap = snap_fn('/v1/snapshot')
-    except Exception:  # noqa: BLE001
-        snap = None
-    slots = (snap or {}).get('slots') or {}
-    host_pool = {str(h): str(v.get('pool')) for h, v in ((snap or {}).get('hosts') or {}).items() if v.get('pool')}
-    host_pool.update({str(s.get('host')): str(s.get('pool')) for s in slots.values()
-                      if s.get('host') and s.get('pool') and str(s.get('host')) not in host_pool})
-    known = {p for p in host_pool.values() if p} | {'pool:drive'}
-    for art in ((snap or {}).get('artifacts') or {}).values():
-        known.update((art.get('replicas') or {}).keys())
-    if raw in ('', 'auto'):
-        target = (getattr(a, 'remote', None) or socket.gethostname()).split('@')[-1].lower()
-        target_base = re.sub(r'-direct$', '', target)
-        for h, pl in sorted(host_pool.items()):
-            hl = h.lower()
-            if target in (hl, re.sub(r'-native$', '', hl)) or target_base == hl or hl.startswith(target_base):
-                raw = pl
-                break
-        if raw in ('', 'auto'):
-            raise SystemExit(f"cannot infer data pool automatically; pass --pool explicitly (known pools: {sorted(known)})")
-    elif raw in host_pool:
-        raw = host_pool[raw]
-    if host_pool and not getattr(a, 'allow_unknown_pool', False) and raw not in known:
-        close = difflib.get_close_matches(raw, sorted(known), n=1, cutoff=0.5)
-        hint = f" (did you mean {close[0]}?)" if close else ''
-        print(f"note: '{raw}' is not in online hosts' local pools{hint}; forwarding to hub for validation.", file=sys.stderr)
-    return raw
-
-
-def _default_env_register_sha(tag):
-    """Auto-resolve envs/<tag>/lock.txt SHA256 when portable env-register omits --sha."""
-    t = str(tag or '').strip()
-    if not t or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*', t):
-        return ''
-    base = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    for root in (os.path.join(base, 'envs'), os.path.join(os.path.dirname(base), 'tools', 'envs')):
-        p = os.path.join(root, t, 'lock.txt')
-        try:
-            with open(p, 'rb') as f:
-                return hashlib.sha256(f.read()).hexdigest()
-        except OSError:
-            continue
-    return ''
-
-
-def _stage_register_remote_cmd(path):
-    """Run remote stage-register checksum at idle IO/CPU priority so ROTA=1 HDD scans never starve training."""
-    import shlex
-    q = shlex.quote(path)
-    return (
-        f'if command -v ionice >/dev/null 2>&1; then '
-        f'ionice -c3 nice -n 19 python3 - {q}; '
-        f'else nice -n 19 python3 - {q}; fi'
-    )
-
-
-def _apply_local_stage_register_ionice(path):
-    """Best-effort lower local stage-register process IO priority on rotational (ROTA=1) disks."""
-    try:
-        from ..perf_kit import pagecache_warm as _pcw
-        return bool(_pcw.apply_idle_ionice_if_rotational(path))
-    except Exception:  # noqa: BLE001
-        return False
+def show(answer):
+    print(json.dumps(answer, ensure_ascii=False, indent=1))
 
 
 def show_submit(r, as_json):
     if as_json:
-        return print(json.dumps(r, ensure_ascii=False, indent=1))
+        return show(r)
     for n in r['accepted']:
         print(f'submitted {n}')
     for n, w in (r.get('warnings') or {}).items():
@@ -128,7 +57,7 @@ def fmt_age(ts):
 def cmd_status(a):
     v = hub_api.get('/v1/snapshot')
     if a.json:
-        return print(json.dumps(v, ensure_ascii=False, indent=1))
+        return show(v)
     print(f"hub round {fmt_age(v['ts'])} ago · solve {v.get('solve_ms')} ms · agent {str(v.get('agent_sha'))[:12]}")
     run = [x for x in v['attempts'].values() if x['state'] in ('starting', 'running')]
     for h, hv in sorted(v['hosts'].items()):
@@ -165,7 +94,6 @@ def cmd_status(a):
 
 def build_receipt_text(doc):
     """Build a perf_gate-compatible performance receipt draft from a measured hub /v1/task/<name> document."""
-    import math
     t = doc.get('task') or {}
     atts = doc.get('attempts') or []
     pick = None
@@ -198,10 +126,7 @@ def build_receipt_text(doc):
         vsrc = f'xkernel measured peak {aid}'
     rec_vram = None
     if vpeak > 0:
-        try:
-            rec_vram = job_spec._gate_mod('perf_gate').recommend_vram_gib(vpeak)
-        except Exception:                        # noqa: BLE001
-            rec_vram = float(math.ceil(vpeak * 1.15))
+        rec_vram = perf_gate.recommend_vram_gib(vpeak)
     vram_s = f"{vpeak:.2f} GiB ({vsrc})" if vpeak > 0 else "<TBD>"
     # Measured CPU utilization
     cores, granted = r.get('cpu_cores_avg'), r.get('cpu_granted') or req.get('cpu')
@@ -253,401 +178,264 @@ def cmd_list(a):
     rows = [(n, t) for n, t in sorted(v['tasks'].items(), key=lambda kv: kv[1]['submit_ts'])
             if (not a.state or t['state'] == a.state) and (not a.line or t['line'] == a.line)]
     if a.json:
-        return print(json.dumps(dict(rows), ensure_ascii=False, indent=1))
+        return show(dict(rows))
     for n, t in rows:
         items = f" items {t['done']}/{t['items']}" if t['items'] else ''
         print(f"{t['state']:9s} p{t['priority']:<3d} {t['line']:10s} {t['gpu_gib']:5.1f}G {n}{items}")
 
 
-def _auto_watch_eta(specs, eta, on_timeout=None):
-    """Register an ETA watch via scripts/xwatch.py on submit when --watch-eta is given and the script is present."""
-    if not eta or not specs:
-        return None
-    xw = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'scripts', 'xwatch.py')
-    if not os.path.isfile(xw):
-        return None
-    import subprocess
-    from . import provenance as _prov
-    line = next((sp.get('header', {}).get('line') for sp in specs if sp.get('header', {}).get('line')), '')
-    sess = os.environ.get('MIRASIM_SESSION_KEY') or _prov.detect_provenance().get('issuer_session') or ''
-    if not line and not sess:
-        return None
-    jobs = ','.join(sp['name'] for sp in specs[:12]) if len(specs) <= 8 else (os.path.commonprefix([sp['name'] for sp in specs]).rstrip('-_') + '*')
-    if jobs == '*':
-        jobs = ','.join(sp['name'] for sp in specs[:12])
-    act = (on_timeout or '').strip() or 'check `xctl status`/`xctl why` to report remaining progress and blockers'
-    what = f"track batch {specs[0]['name']}" + (f" ({len(specs)} jobs)" if len(specs) > 1 else '')
-    cmd = [sys.executable, xw, 'add', '--what', what, '--job', jobs, '--deadline', str(eta), '--on-timeout', act]
-    if line:
-        cmd += ['--line', line]
-    if sess:
-        cmd += ['--session', sess]
+def _say(what, hints):
+    for hint in hints:
+        sys.stderr.write(f'[xctl {what}] {hint["hint"]}\n')
+
+
+def cmd_submit(a):
+    specs = [job_spec.spec_from_args(a, filler=a.op == 'backlog')]
+    actor = job_spec.stamp_provenance(specs, explicit_issuer=a.issuer)
+    flags = {g: getattr(a, g) for g in GATE_KEYS}
+    checks.pin_check(specs)
+    checks.perf_check(specs, flags)
+    checks.custom_gates_check(specs, flags)
+    _say('perf-hint', checks.check_perf_exempt_eval_hints(specs, flags))
+    _say('code-lint', code_trace.check_code_imports(specs)[:8])
+    return show_submit(hub_api.post('/v1/submit', dict(tasks=send_code.ship_code(specs)), a.why or actor), a.json)
+
+
+def cmd_plan(a):
+    validate = a.args[:1] == ['validate']
+    files = [x for x in a.args if x not in ('validate', 'apply')]
+    if not files:
+        return cmd_list(argparse.Namespace(state='pending', line=None, json=a.json))
+    as_json = a.json or a.plan_json
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
-        if r.returncode == 0 and r.stdout.strip():
-            sys.stderr.write(r.stdout.strip() + '\n')
-            return r.stdout.strip()
-    except Exception:
-        pass
-    return None
+        specs = job_spec.plan_specs(files[0])
+    except Exception as e:  # noqa: BLE001
+        if as_json:
+            print(json.dumps(dict(ok=False, error=str(e)), ensure_ascii=False))
+            raise SystemExit(1)
+        raise SystemExit(f'plan: {e}')
+    if a.line and any((sp['header'].get('line') or a.line) != a.line for sp in specs):
+        raise SystemExit('plan: --line does not match the plan line')
+    with open(files[0], encoding='utf-8') as fh:
+        raw = json.load(fh)
+    actor = job_spec.stamp_provenance(specs, explicit_issuer=raw.get('issuer'))
+    flags = {k: raw.get(k) for k in GATE_KEYS}
+    checks.pin_check(specs)
+    gate = checks.perf_check(specs, flags, dry=validate)
+    custom = checks.custom_gates_check(specs, flags, dry=validate)
+    scale = checks.check_plan_eta_scale(specs, raw)
+    lint = code_trace.check_code_imports(specs)
+    hints = checks.check_perf_exempt_eval_hints(specs, raw)
+    _say('perf-hint', hints[:8])
+    if validate:
+        _say('code-lint', lint[:8])
+        out = dict(ok=True, action='validate', jobs=[sp['name'] for sp in specs], perf_gate=gate)
+        found = dict(custom_gate_warnings=[f'{r.gate}: {w}' for r in custom for w in r.warnings], perf_exempt_hints=hints,
+                     eta_scale_warnings=scale, code_import_warnings=lint)
+        return print(json.dumps(out | {k: v for k, v in found.items() if v}, ensure_ascii=False))
+    # perf_check has already told about receipts that do not match, unless it is off
+    _say('plan eta-scale', [w for w in scale if gate == 'off' or w.get('kind') != 'receipt_eta_mismatch'][:5])
+    _say('code-lint', lint[:8])
+    return show_submit(hub_api.post('/v1/submit', dict(tasks=send_code.ship_code(specs)), actor), as_json)
+
+
+def cmd_receipt(a):
+    txt, meta = build_receipt_text(hub_api.get('/v1/task/' + a.name))
+    if not a.out:
+        return show(meta | {'text': txt}) if a.json else print(txt, end='')
+    os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
+    with open(a.out, 'w', encoding='utf-8') as fh:
+        fh.write(txt)
+    return show(meta | {'written': a.out}) if a.json else print(f"wrote {a.out} (recommended --gpu-gib {meta.get('recommended_gpu_gib')})")
+
+
+def cmd_eta(a):
+    r = hub_api.get('/v1/eta' + ('?family=' + quote(a.family) if a.family else ''))
+    if a.json:
+        return show(r)
+    fmt = lambda x: time.strftime('%m-%d %H:%M', time.localtime(x))
+    for f, e in sorted(r.items(), key=lambda kv: kv[1]['eta_hi']):
+        src = f"measured n={e['n_samples']}" if e['measured'] else 'unmeasured (est_s)'
+        print(f"{f:<48} {e['line'] or '-':<8} pend {e['pending']:>3} run {e['running']:>3}  par {e['par']:>2} x {e['waves']} waves x {e['run_h']:.2f}h ({src})"
+              f" -> {fmt(e['eta_lo'])} - {fmt(e['eta_hi'])}")
+    return 0
+
+
+def cmd_retry(a):
+    out = [hub_api.post('/v1/retry', dict(task=a.name))]
+    if a.cascade:
+        tasks = hub_api.get('/v1/snapshot')['tasks']
+        todo, seen = [a.name], {a.name}
+        while todo:
+            parent = todo.pop()
+            for n, t in tasks.items():
+                if parent in t['after'] and n not in seen and t['state'] in ('failed', 'cancelled'):
+                    seen.add(n)
+                    todo.append(n)
+                    out.append(hub_api.post('/v1/retry', dict(task=n)))
+    return show(out)
+
+
+def cmd_migrate(a):
+    fields = {'pools_set' if a.replace else 'pools_add': [x.strip() for x in a.to.split(',') if x.strip()]}
+    out = {}
+    for n in a.names:
+        try:
+            res = hub_api.post('/v1/update', dict(task=n, fields=fields))
+            hosts = (res.get('status') or {}).get('target_hosts') or (res.get('hdr') or {}).get('target_hosts')
+            out[n] = dict(pools=res.get('pools'), hosts=hosts) if hosts else res.get('pools')
+        except Exception as e:                 # noqa: BLE001  report per-job errors without aborting the batch
+            out[n] = f'error: {e}'
+    return show(out)
+
+
+def cmd_set_priority(a):
+    warn = job_spec.warn_priority_polarity(a.priority, op='set-priority', task=a.name)
+    res = hub_api.post('/v1/update', dict(task=a.name, fields=dict(priority=a.priority)))
+    if warn and isinstance(res, dict):
+        res = dict(res, priority_convention='smaller_is_higher', priority_warning=warn)
+    return show(res)
+
+
+def cmd_gpu_access(a):
+    setting = dict(state=a.state, note=a.note, since=time.strftime('%Y-%m-%dT%H:%M:%S%z'), by=os.environ.get('XP_ACTOR', 'xctl'))
+    if a.evict:
+        setting.update(evict=a.evict, confirmed=a.confirmed)
+    return show(hub_api.post('/v1/policy', dict(gpu_access={a.host: {a.index: setting}})))
+
+
+def cmd_max_cards(a):
+    limit = None if a.n.lower() in ('none', 'null', '-', '') else int(a.n)
+    payload = dict(max_cards={a.host: limit})
+    meta = {key: getattr(a, key) for key in ('owner', 'reason', 'expires') if getattr(a, key) is not None}
+    if meta:
+        payload['max_cards_meta'] = {a.host: meta}
+    return show(hub_api.post('/v1/policy', payload))
+
+
+def _lock_sha(tag):
+    """The hash of envs/<tag>/lock.txt, if the settings of the Hub are on this computer."""
+    try:
+        with open(os.path.join(hub_api.state_dir(), 'hub.json'), encoding='utf-8') as fh:
+            return env_locks.lock_sha(json.load(fh), tag)
+    except (OSError, ValueError):
+        return ''
+
+
+def _asks(path, body):
+    """A command that sends one request, made from its options, and shows the answer."""
+    return lambda a: show(hub_api.post(path, body(a)))
+
+
+def _reads(path):
+    return lambda a: show(hub_api.get(path(a)))
+
+
+def _parser():
+    """The options of every command, and with `run=` the function that carries it out."""
+    p = argparse.ArgumentParser(prog='xctl', description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument('--json', action='store_true')
+    top = p.add_subparsers(dest='op', required=True)
+
+    def command(name, run, *values, of=top, **kw):
+        q = of.add_parser(name, **kw)
+        q.set_defaults(run=run)
+        for value in values:
+            q.add_argument(value)
+        return q
+
+    job_spec.submit_args(command('submit', cmd_submit))
+    q = command('plan', cmd_plan)
+    q.add_argument('args', nargs='*', help='[validate|apply] FILE (plan JSON; default action: apply)')
+    q.add_argument('--line')
+    q.add_argument('--json', action='store_true', dest='plan_json')
+    command('status', cmd_status).add_argument('-v', '--verbose', action='store_true')
+    q = command('list', cmd_list)
+    q.add_argument('--state')
+    q.add_argument('--line')
+    command('show', _reads(lambda a: '/v1/task/' + a.name), 'name')
+    command('why', _reads(lambda a: '/v1/why/' + a.name), 'name')
+    command('cancel', _asks('/v1/cancel', lambda a: dict(task=a.name)), 'name')
+    q = command('receipt', cmd_receipt, 'name', help='generate a perf_gate receipt draft from a measured task run')
+    q.add_argument('--out', help='write receipt draft to file (default: stdout)')
+    command('retry', cmd_retry, 'name').add_argument('--cascade', action='store_true')
+    q = command('migrate', cmd_migrate)            # Add or replace allowed pools/hosts on pending jobs
+    q.add_argument('names', nargs='+')
+    q.add_argument('--to', required=True, help='comma-separated pool names (pool:xxx) or host names (e.g. gpu-node-a / host:gpu-node-a)')
+    q.add_argument('--replace', action='store_true', help='replace existing pool/host whitelist (default: append)')
+    q = command('family', _asks('/v1/family', lambda a: dict(family=a.family, action=a.action)))
+    q.add_argument('action', choices=['list', 'hold', 'resume', 'colab-reset'])    # colab-reset clears per-family Colab failure backoff
+    q.add_argument('family', nargs='?', default='')
+    for name, field in (('set-gpu', 'vram'), ('set-ram', 'ram')):
+        q = command(name, _asks('/v1/update', lambda a, field=field: dict(task=a.name, fields={field: a.gib})), 'name')
+        q.add_argument('gib', type=float)
+    q = command('set-priority', cmd_set_priority, 'name', help='Update task priority (smaller number = higher priority: 1=urgent, 3/5=normal, 9=low)')
+    q.add_argument('priority', type=int, help='Smaller number = higher priority (1=urgent, 3/5=normal, 9=low)')
+    q = command('gpu-access', cmd_gpu_access, help='Lend a GPU, take it back, or switch it off')
+    for name, what in (('host', 'name of the node'), ('index', 'number of the GPU'), ('state', 'use, lent or off')):
+        q.add_argument(name, help=what)
+    q.add_argument('--evict')
+    q.add_argument('--confirmed', action='store_true')
+    q.add_argument('--note', default='')
+    q = command('max-cards', cmd_max_cards, 'host', 'n')
+    q.add_argument('--owner', help='restriction owner')
+    q.add_argument('--reason', help='reason for limiting cards')
+    q.add_argument('--expires', help='future ISO 8601 expiry with timezone')
+    backlog = top.add_parser('backlog').add_subparsers(dest='bcmd', required=True)
+    job_spec.submit_args(command('add', cmd_submit, of=backlog))
+    command('list', cmd_list, of=backlog).set_defaults(state='pending', line=None)
+    command('advice', _reads(lambda a: '/v1/advice'))
+    command('eta', cmd_eta).add_argument('family', nargs='?', default='', help='job family prefix; omit for all active/pending families')
+
+    stage = top.add_parser('stage').add_subparsers(dest='scmd', required=True)
+    q = command('unregister', lambda a: show(staging.unregister(a)), 'id', of=stage)
+    q.add_argument('--pool', help='unregister replica from this pool only (default: all pools)')
+    q = command('register', lambda a: show(staging.register(a)), 'id', 'path', of=stage)
+    q.add_argument('--pool', default=None, help='data pool (omit or pass auto to infer from path, local agent.json, or hostname)')
+    q.add_argument('--privacy', default='normal')
+    q.add_argument('--whitelist')
+    q.add_argument('--kind', default='dataset')
+    q.add_argument('--remote', help='SSH alias where PATH resides; computes size and sha256 remotely')
+    q.add_argument('--force', action='store_true', help='overwrite existing replica even if sha256 differs (default: reject)')
+    q.add_argument('--allow-unknown-pool', action='store_true', help='allow registering a pool not yet online in the cluster')
+    q = command('copy', lambda a: show(staging.copy(a)), 'id', of=stage)
+    q.add_argument('--to', required=True, help='target pool(s) (comma-separated, or `all` for all online compute pools)')
+    q.add_argument('--from', dest='from_pool')
+    q.add_argument('--delta', action='store_true', help='enable lossless temporal delta + zstd streaming for PackedShard binaries')
+    q.add_argument('--to-shm', action='store_true', help='stage directly to /dev/shm/<dir> on target hosts and register that replica')
+    q.add_argument('--dst-base', dest='dst_base', help='custom target parent directory (e.g. /dev/shm)')
+    q = command('pull-run', lambda a: show(staging.pull_run(a)), 'task', of=stage, help='download archived job outputs from the remote rclone store into a local directory')
+    q.add_argument('--out', default='.', help='destination directory for extraction (default: current directory)')
+    q.add_argument('--rclone-conf', dest='rclone_conf', help='optional path to rclone config file')
+
+    portable = top.add_parser('portable').add_subparsers(dest='pcmd', required=True)
+
+    def moves(name, body, *values):
+        return command(name, _asks('/v1/portable', body), *values, of=portable)
+
+    moves('status', lambda a: {})
+    q = moves('rollout', lambda a: dict(rollout={'all': 'all', 'none': []}.get(' '.join(a.prefixes), a.prefixes)))
+    q.add_argument('prefixes', nargs='+', help='job name prefixes; `all` enables all, `none` disables')
+    moves('revert', lambda a: dict(revert=a.prefix), 'prefix')
+    q = moves('env-register', lambda a: dict(env_register=dict(tag=a.tag, path=a.path, pool=a.pool, sha=a.sha.strip() or _lock_sha(a.tag))), 'tag', 'path')
+    q.add_argument('--pool', required=True)
+    q.add_argument('--sha', default='')
+    q = moves('env-build', lambda a: dict(env_build=dict(tag=a.tag, pool=a.pool)), 'tag')
+    q.add_argument('--pool', required=True)
+    moves('sync', lambda a: dict(sync=a.name), 'name')
+    q = moves('adopt', lambda a: dict(backfill=list(a.pattern)))      # Backfill done-job artifacts and sync add-only to home
+    q.add_argument('pattern', nargs='+', help='one or more job name prefixes')
+    return p
 
 
 def main(argv=None):
-    p = argparse.ArgumentParser(prog='xctl', description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument('--json', action='store_true')
-    sub = p.add_subparsers(dest='op', required=True)
-    job_spec.submit_args(sub.add_parser('submit'))
-    pl = sub.add_parser('plan')
-    pl.add_argument('args', nargs='*', help='[validate|apply] FILE (plan JSON; default action: apply)')
-    pl.add_argument('--line')
-    pl.add_argument('--watch-eta', dest='watch_eta', help='register an ETA watch after submit (e.g. 45m / 1.5h) if xwatch is installed')
-    pl.add_argument('--on-timeout', dest='on_timeout', help='fallback action on --watch-eta timeout')
-    pl.add_argument('--json', action='store_true', dest='plan_json')
-    sub.add_parser('status').add_argument('-v', '--verbose', action='store_true')
-    ls = sub.add_parser('list')
-    ls.add_argument('--state')
-    ls.add_argument('--line')
-    for c in ('show', 'why', 'cancel'):
-        sub.add_parser(c).add_argument('name')
-    rc = sub.add_parser('receipt', help='generate a perf_gate receipt draft from a measured task run')
-    rc.add_argument('name')
-    rc.add_argument('--out', help='write receipt draft to file (default: stdout)')
-    rt = sub.add_parser('retry')
-    rt.add_argument('name')
-    rt.add_argument('--cascade', action='store_true')
-    mg = sub.add_parser('migrate')                 # Add or replace allowed pools/hosts on pending jobs
-    mg.add_argument('names', nargs='+')
-    mg.add_argument('--to', required=True, help='comma-separated pool names (pool:xxx) or host names (e.g. gpu-node-a / host:gpu-node-a)')
-    mg.add_argument('--replace', action='store_true', help='replace existing pool/host whitelist (default: append)')
-    fm = sub.add_parser('family')
-    fm.add_argument('action', choices=['list', 'hold', 'resume', 'colab-reset'])   # colab-reset clears per-family Colab failure backoff
-    fm.add_argument('family', nargs='?', default='')
-    for c in ('set-gpu', 'set-ram'):
-        g = sub.add_parser(c)
-        g.add_argument('name')
-        g.add_argument('gib', type=float)
-    sp = sub.add_parser('set-priority', help='Update task priority (smaller number = higher priority: 1=urgent, 3/5=normal, 9=low)')
-    sp.add_argument('name')
-    sp.add_argument('priority', type=int, help='Smaller number = higher priority (1=urgent, 3/5=normal, 9=low)')
-    ga = sub.add_parser('gpu-access', help='Lend a GPU, take it back, or switch it off')
-    for k, what in (('host', 'name of the node'), ('index', 'number of the GPU'), ('state', 'use, lent or off')):
-        ga.add_argument(k, help=what)
-    ga.add_argument('--evict')
-    ga.add_argument('--confirmed', action='store_true')
-    ga.add_argument('--note', default='')
-    mc = sub.add_parser('max-cards')
-    mc.add_argument('host')
-    mc.add_argument('n')
-    mc.add_argument('--owner', help='restriction owner')
-    mc.add_argument('--reason', help='reason for limiting cards')
-    mc.add_argument('--expires', help='future ISO 8601 expiry with timezone')
-    bl = sub.add_parser('backlog').add_subparsers(dest='bcmd', required=True)
-    job_spec.submit_args(bl.add_parser('add'))
-    bl.add_parser('list')
-    sub.add_parser('advice')
-    sub.add_parser('eta').add_argument('family', nargs='?', default='', help='job family prefix; omit for all active/pending families')
-    st = sub.add_parser('stage').add_subparsers(dest='scmd', required=True)
-    su = st.add_parser('unregister')
-    su.add_argument('id')
-    su.add_argument('--pool', help='unregister replica from this pool only (default: all pools)')
-    sr = st.add_parser('register')
-    sr.add_argument('id')
-    sr.add_argument('path')
-    sr.add_argument('--pool', default=None, help='data pool (omit or pass auto to infer from path, local agent.json, or hostname)')
-    sr.add_argument('--privacy', default='normal')
-    sr.add_argument('--whitelist')
-    sr.add_argument('--kind', default='dataset')
-    sr.add_argument('--remote', help='SSH alias where PATH resides; computes size and sha256 remotely')
-    sr.add_argument('--force', action='store_true', help='overwrite existing replica even if sha256 differs (default: reject)')
-    sr.add_argument('--allow-unknown-pool', action='store_true', help='allow registering a pool not yet online in the cluster')
-    sc = st.add_parser('copy')
-    sc.add_argument('id')
-    sc.add_argument('--to', required=True, help='target pool(s) (comma-separated, or `all` for all online compute pools)')
-    sc.add_argument('--from', dest='from_pool')
-    sc.add_argument('--delta', action='store_true', help='enable lossless temporal delta + zstd streaming for PackedShard binaries')
-    sc.add_argument('--to-shm', action='store_true', help='stage directly to /dev/shm/<dir> on target hosts and register that replica')
-    sc.add_argument('--dst-base', dest='dst_base', help='custom target parent directory (e.g. /dev/shm)')
-    spr = st.add_parser('pull-run', help='download archived job outputs from the remote rclone store into a local directory')
-    spr.add_argument('task')
-    spr.add_argument('--out', default='.', help='destination directory for extraction (default: current directory)')
-    spr.add_argument('--rclone-conf', dest='rclone_conf', help='optional path to rclone config file')
-    po = sub.add_parser('portable').add_subparsers(dest='pcmd', required=True)
-    po.add_parser('status')
-    pr = po.add_parser('rollout')
-    pr.add_argument('prefixes', nargs='+', help='job name prefixes; `all` enables all, `none` disables')
-    pv = po.add_parser('revert')
-    pv.add_argument('prefix')
-    pe = po.add_parser('env-register')
-    pe.add_argument('tag')
-    pe.add_argument('path')
-    pe.add_argument('--pool', required=True)
-    pe.add_argument('--sha', default='')
-    pb = po.add_parser('env-build')
-    pb.add_argument('tag')
-    pb.add_argument('--pool', required=True)
-    ps = po.add_parser('sync')
-    ps.add_argument('name')
-    pa = po.add_parser('adopt')                       # Backfill done-job artifacts and sync add-only to home
-    pa.add_argument('pattern', nargs='+', help='one or more job name prefixes')
+    p = _parser()
     a, rest = p.parse_known_args(argv)
+    if '--json' in rest:                           # the option works behind every command
+        a.json, rest = True, [x for x in rest if x != '--json']
     if rest:
-        if '--json' in rest:
-            a.json, rest = True, [x for x in rest if x != '--json']
-        if rest:
-            p.error('unrecognized arguments: ' + ' '.join(rest))
-    j = lambda r: print(json.dumps(r, ensure_ascii=False, indent=1))
-    actor = getattr(a, 'why', None)
-    if a.op == 'submit' or (a.op == 'backlog' and a.bcmd == 'add'):
-        specs = [job_spec.spec_from_args(a, filler=a.op == 'backlog')]
-        prov_actor = job_spec.stamp_provenance(specs, explicit_issuer=getattr(a, 'issuer', None))
-        extra_flags = {g: getattr(a, g, None) for g in job_spec.GATE_FLAGS}
-        checks.pin_check(specs)
-        checks.perf_check(specs, extra_flags)
-        checks.custom_gates_check(specs, extra_flags)
-        for hint in checks.check_perf_exempt_eval_hints(specs, extra_flags):
-            sys.stderr.write('[xctl perf-hint] ' + hint['hint'] + '\n')
-        for cw in code_trace.check_code_imports(specs)[:8]:
-            sys.stderr.write('[xctl code-lint] ' + cw['hint'] + '\n')
-        res = hub_api.post('/v1/submit', dict(tasks=send_code.ship_code(specs)), actor or prov_actor)
-        if getattr(a, 'watch_eta', None) and res.get('accepted'):
-            _auto_watch_eta(specs, a.watch_eta, getattr(a, 'on_timeout', None))
-        return show_submit(res, a.json)
-    if a.op == 'plan':
-        act = a.args[0] if a.args and a.args[0] in ('validate', 'apply') else 'apply'
-        files = [x for x in a.args if x not in ('validate', 'apply')]
-        if not files:
-            return cmd_list(argparse.Namespace(state='pending', line=None, json=a.json))
-        want_json = bool(a.json or getattr(a, 'plan_json', False))
-        try:
-            specs = job_spec.plan_specs(files[0])
-        except Exception as e:  # noqa: BLE001
-            if want_json:
-                print(json.dumps(dict(ok=False, error=str(e)), ensure_ascii=False))
-                raise SystemExit(1)
-            raise SystemExit(f'plan: {e}')
-        if a.line and any((sp['header'].get('line') or a.line) != a.line for sp in specs):
-            raise SystemExit('plan: --line does not match the plan line')
-        raw = json.load(open(files[0]))
-        prov_actor = job_spec.stamp_provenance(specs, explicit_issuer=raw.get('issuer'))
-        extra_flags = {k: raw.get(k) for k in job_spec.GATE_FLAGS}
-        checks.pin_check(specs)
-        gate = checks.perf_check(specs, extra_flags, dry=act == 'validate')
-        custom_res = checks.custom_gates_check(specs, extra_flags, dry=act == 'validate')
-        eta_warn = checks.check_plan_eta_scale(specs, raw)
-        code_warn = code_trace.check_code_imports(specs)
-        exempt_hints = checks.check_perf_exempt_eval_hints(specs, raw)
-        for eh in exempt_hints[:8]:
-            sys.stderr.write('[xctl perf-hint] ' + eh['hint'] + '\n')
-        if act == 'validate':
-            out_v = dict(ok=True, action='validate', jobs=[sp['name'] for sp in specs], perf_gate=gate)
-            custom_warns = [f"{r.gate}: {w}" for r in custom_res for w in r.warnings]
-            if custom_warns:
-                out_v['custom_gate_warnings'] = custom_warns
-            if exempt_hints:
-                out_v['perf_exempt_hints'] = exempt_hints
-            if eta_warn:
-                out_v['eta_scale_warnings'] = eta_warn
-            if code_warn:
-                out_v['code_import_warnings'] = code_warn
-                for cw in code_warn[:8]:
-                    sys.stderr.write('[xctl code-lint] ' + cw['hint'] + '\n')
-            return print(json.dumps(out_v, ensure_ascii=False))
-        if eta_warn:
-            emitted = 0
-            for ew in eta_warn:
-                if gate != 'off' and ew.get('kind') == 'receipt_eta_mismatch':
-                    continue
-                sys.stderr.write('[xctl plan eta-scale] ' + ew['hint'] + '\n')
-                emitted += 1
-                if emitted >= 5:
-                    break
-        for cw in code_warn[:8]:
-            sys.stderr.write('[xctl code-lint] ' + cw['hint'] + '\n')
-        res = hub_api.post('/v1/submit', dict(tasks=send_code.ship_code(specs)), actor or prov_actor)
-        w_eta = getattr(a, 'watch_eta', None) or raw.get('watch_eta')
-        if w_eta and res.get('accepted'):
-            _auto_watch_eta(specs, w_eta, getattr(a, 'on_timeout', None) or raw.get('on_timeout'))
-        return show_submit(res, a.json or a.plan_json)
-    if a.op == 'status':
-        return cmd_status(a)
-    if a.op == 'list' or (a.op == 'backlog' and a.bcmd == 'list'):
-        if a.op == 'backlog':
-            a.state, a.line = 'pending', None
-        return cmd_list(a)
-    if a.op == 'show':
-        return j(hub_api.get('/v1/task/' + a.name))
-    if a.op == 'receipt':
-        txt, meta = build_receipt_text(hub_api.get('/v1/task/' + a.name))
-        if a.out:
-            os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
-            open(a.out, 'w', encoding='utf-8').write(txt)
-            return j(meta | {'written': a.out}) if a.json else print(f"wrote {a.out} (recommended --gpu-gib {meta.get('recommended_gpu_gib')})")
-        return j(meta | {'text': txt}) if a.json else print(txt, end='')
-    if a.op == 'why':
-        return j(hub_api.get('/v1/why/' + a.name))
-    if a.op == 'advice':
-        return j(hub_api.get('/v1/advice'))
-    if a.op == 'eta':
-        from urllib.parse import quote
-        r = hub_api.get('/v1/eta' + ('?family=' + quote(a.family) if a.family else ''))
-        if getattr(a, 'json', False):
-            return j(r)
-        fmt = lambda x: time.strftime('%m-%d %H:%M', time.localtime(x))
-        for f, e in sorted(r.items(), key=lambda kv: kv[1]['eta_hi']):
-            src = f"measured n={e['n_samples']}" if e['measured'] else 'unmeasured (est_s)'
-            print(f"{f:<48} {e['line'] or '-':<8} pend {e['pending']:>3} run {e['running']:>3}  par {e['par']:>2} x {e['waves']} waves x {e['run_h']:.2f}h ({src})"
-                  f" -> {fmt(e['eta_lo'])} - {fmt(e['eta_hi'])}")
-        return 0
-    if a.op == 'cancel':
-        return j(hub_api.post('/v1/cancel', dict(task=a.name)))
-    if a.op == 'retry':
-        out = [hub_api.post('/v1/retry', dict(task=a.name))]
-        if a.cascade:
-            tasks = hub_api.get('/v1/snapshot')['tasks']
-            todo, seen = [a.name], {a.name}
-            while todo:
-                parent = todo.pop()
-                for n, t in tasks.items():
-                    if parent in t['after'] and n not in seen and t['state'] in ('failed', 'cancelled'):
-                        seen.add(n)
-                        todo.append(n)
-                        out.append(hub_api.post('/v1/retry', dict(task=n)))
-        return j(out)
-    if a.op == 'migrate':
-        k = 'pools_set' if a.replace else 'pools_add'
-        out = {}
-        for n in a.names:
-            try:
-                res = hub_api.post('/v1/update', dict(task=n, fields={k: [x.strip() for x in a.to.split(',') if x.strip()]}))
-                hosts = (res.get('status') or {}).get('target_hosts') or (res.get('hdr') or {}).get('target_hosts')
-                out[n] = dict(pools=res.get('pools'), hosts=hosts) if hosts else res.get('pools')
-            except Exception as e:                 # noqa: BLE001  report per-job errors without aborting the batch
-                out[n] = f'error: {e}'
-        return j(out)
-    if a.op == 'family':
-        return j(hub_api.post('/v1/family', dict(family=a.family, action=a.action)))
-    if a.op in ('set-gpu', 'set-ram'):
-        return j(hub_api.post('/v1/update', dict(task=a.name, fields={'vram' if a.op == 'set-gpu' else 'ram': a.gib})))
-    if a.op == 'set-priority':
-        warn = job_spec._warn_priority_polarity(a.priority, op='set-priority', task=a.name)
-        res = hub_api.post('/v1/update', dict(task=a.name, fields=dict(priority=a.priority)))
-        if warn and isinstance(res, dict):
-            res = dict(res, priority_convention='smaller_is_higher', priority_warning=warn)
-        return j(res)
-    if a.op == 'gpu-access':
-        setting = dict(state=a.state, note=a.note, since=time.strftime('%Y-%m-%dT%H:%M:%S%z'), by=os.environ.get('XP_ACTOR', 'xctl'))
-        if a.evict:
-            setting.update(evict=a.evict, confirmed=a.confirmed)
-        return j(hub_api.post('/v1/policy', dict(gpu_access={a.host: {a.index: setting}})))
-    if a.op == 'max-cards':
-        limit = None if a.n.lower() in ('none', 'null', '-', '') else int(a.n)
-        payload = dict(max_cards={a.host: limit})
-        meta = {key: getattr(a, key) for key in ('owner', 'reason', 'expires') if getattr(a, key) is not None}
-        if meta:
-            payload['max_cards_meta'] = {a.host: meta}
-        return j(hub_api.post('/v1/policy', payload))
-    if a.op == 'stage' and a.scmd == 'unregister':
-        return j(hub_api.post('/v1/stage', dict(unregister=dict(id=a.id, pool=a.pool))))
-    if a.op == 'stage' and a.scmd == 'register':
-        a.pool = _resolve_stage_pool(a)
-    if a.op == 'stage' and a.scmd == 'register' and a.pool == 'pool:drive':
-        # Drive replicas are registered by path; size and sha256 are verified on download.
-        if not a.path.startswith('phd-data/'):
-            raise SystemExit('pool:drive path must start with phd-data/...')
-        return j(hub_api.post('/v1/stage', dict(register=dict(id=a.id, sha256='', bytes=0, privacy_tier=a.privacy, kind=a.kind, pool=a.pool,
-                                                      path=a.path.rstrip('/'), whitelist=a.whitelist.split(',') if a.whitelist else None,
-                                                      allow_unknown_pool=getattr(a, 'allow_unknown_pool', False)))))
-    if a.op == 'stage' and a.scmd == 'register' and a.remote:
-        import inspect, shlex
-        from . import agent as _agent
-        from . import relay as _relay
-        code = ('import hashlib, json, os, sys\n'
-                + (inspect.getsource(_agent.fsha) + '\n' if hasattr(_agent, 'fsha') else '')
-                + inspect.getsource(_agent.tree_sha256) +
-                'p = sys.argv[1]\n'
-                'size = sum(os.path.getsize(os.path.join(d, f)) for d, _, fs in os.walk(p) for f in fs) if os.path.isdir(p) else os.path.getsize(p)\n'
-                'print(json.dumps(dict(sha=tree_sha256(p), size=size, path=os.path.abspath(p))))\n')
-        runner = _relay.Runner()
-        rc, out_s, err_s = runner.run(runner.argv(a.remote, _stage_register_remote_cmd(a.path)), input=code, timeout=3600)
-        if rc:
-            raise SystemExit(f'remote checksum failed on {a.remote}: {err_s[-400:]}')
-        m = json.loads(out_s.strip().splitlines()[-1])
-        reg = dict(id=a.id, sha256=m['sha'], bytes=m['size'], privacy_tier=a.privacy, kind=a.kind, pool=a.pool,
-                   path=m['path'], whitelist=a.whitelist.split(',') if a.whitelist else None, force=a.force,
-                   allow_unknown_pool=getattr(a, 'allow_unknown_pool', False))
-        return j(hub_api.post('/v1/stage', dict(register=reg)))
-    if a.op == 'stage' and a.scmd == 'register':
-        _apply_local_stage_register_ionice(a.path)
-        size = sum(os.path.getsize(os.path.join(d, f)) for d, _, fs in os.walk(a.path) for f in fs) if os.path.isdir(a.path) else os.path.getsize(a.path)
-        reg = dict(id=a.id, sha256=tree_sha256(a.path), bytes=size, privacy_tier=a.privacy, kind=a.kind, pool=a.pool,
-                   path=os.path.abspath(a.path), whitelist=a.whitelist.split(',') if a.whitelist else None, force=a.force,
-                   allow_unknown_pool=getattr(a, 'allow_unknown_pool', False))
-        return j(hub_api.post('/v1/stage', dict(register=reg)))
-    if a.op == 'stage' and a.scmd == 'copy':
-        raw_targets = [x.strip() for x in a.to.split(',') if x.strip()]
-        dst_base = '/dev/shm' if getattr(a, 'to_shm', False) else getattr(a, 'dst_base', None)
-        if raw_targets == ['all'] or any(not x.startswith('pool:') for x in raw_targets):
-            snap = hub_api.get('/v1/snapshot')
-            host_pool = {s.get('host'): s.get('pool') for s in (snap.get('slots') or {}).values() if s.get('host') and s.get('pool')}
-            all_pools = sorted({s.get('pool') for s in (snap.get('slots') or {}).values()
-                                if s.get('pool') and s.get('pool') != 'pool:colab' and s.get('state') != 'off'})
-            have = set(((snap.get('artifacts') or {}).get(a.id) or {}).get('replicas') or ())
-            if raw_targets == ['all']:
-                targets = [p for p in all_pools if p not in have and p != a.from_pool]
-            else:
-                targets = [x if x.startswith('pool:') else host_pool.get(x, 'pool:' + x) for x in raw_targets]
-        else:
-            targets = raw_targets
-        out = []
-        for t_pool in targets:
-            req = dict(artifact=a.id, to_pool=t_pool, from_pool=a.from_pool)
-            if getattr(a, 'delta', False):
-                req['delta'] = True
-            if dst_base:
-                req['dst_base'] = dst_base
-            out.append(hub_api.post('/v1/stage', req))
-        return j(out[0] if len(out) == 1 else dict(artifact=a.id, targets=targets, results=out))
-    if a.op == 'stage' and a.scmd == 'pull-run':
-        import shlex, shutil, subprocess
-        tdoc = hub_api.get('/v1/task/' + a.task)
-        arc = ((((tdoc.get('status') or {}).get('drive_archive') or (tdoc.get('hdr') or {}).get('drive_archive')) or {}).get('path') or '').partition('@')[0]
-        if not arc:
-            snap = hub_api.get('/v1/snapshot')
-            arc = (((snap.get('artifacts') or {}).get('work:' + a.task) or {}).get('replicas', {}).get('pool:drive') or '').partition('@')[0]
-        if not arc:
-            raise SystemExit(f'{a.task} has no archived replica in the remote store (hdr.drive_archive is empty)')
-        _cl = checks._cluster_mod()
-        cs = _cl.colab_settings() if _cl else {'rclone': '~/.local/bin/rclone', 'rclone_conf_candidates': ('~/.config/rclone/own-client.conf', '~/.config/rclone/rclone.conf'), 'rclone_remote': 'gdrive-own'}
-        conf = a.rclone_conf or os.environ.get('XK_RCLONE_CONF') or next(
-            (os.path.expanduser(p) for p in cs['rclone_conf_candidates'] if os.path.isfile(os.path.expanduser(p))),
-            '',
-        )
-        rcl = os.environ.get('XK_RCLONE') or shutil.which('rclone') or os.path.expanduser(str(cs['rclone']))
-        remote_name = str(cs.get('rclone_remote') or 'gdrive-own')
-        cfg_arg = f'--config {shlex.quote(conf)} ' if conf else ''
-        dec = 'zstd -d -q -c |' if arc.endswith('.zst') else ('gzip -d -c |' if arc.endswith('.gz') else '')
-        os.makedirs(a.out, exist_ok=True)
-        cmd = f'set -o pipefail; {shlex.quote(rcl)} {cfg_arg}cat {shlex.quote(remote_name + ":" + arc)} | {dec} tar -xf - -C {shlex.quote(a.out)}'
-        r = subprocess.run(['bash', '-c', cmd], capture_output=True, text=True)
-        if r.returncode:
-            raise SystemExit(f'failed to pull {arc}: {r.stderr[-300:]}')
-        return j(dict(task=a.task, archive=arc, out=os.path.abspath(a.out), ok=True))
-    if a.op == 'portable':
-        if a.pcmd == 'rollout':
-            r = 'all' if a.prefixes == ['all'] else [] if a.prefixes == ['none'] else a.prefixes
-            return j(hub_api.post('/v1/portable', dict(rollout=r)))
-        if a.pcmd == 'revert':
-            return j(hub_api.post('/v1/portable', dict(revert=a.prefix)))
-        if a.pcmd == 'env-register':
-            sha = str(a.sha or '').strip() or _default_env_register_sha(a.tag)
-            return j(hub_api.post('/v1/portable', dict(env_register=dict(tag=a.tag, path=a.path, pool=a.pool, sha=sha))))
-        if a.pcmd == 'env-build':
-            return j(hub_api.post('/v1/portable', dict(env_build=dict(tag=a.tag, pool=a.pool))))
-        if a.pcmd == 'sync':
-            return j(hub_api.post('/v1/portable', dict(sync=a.name)))
-        if a.pcmd == 'adopt':
-            return j(hub_api.post('/v1/portable', dict(backfill=list(a.pattern))))
-        return j(hub_api.post('/v1/portable', {}))
+        p.error('unrecognized arguments: ' + ' '.join(rest))
+    return a.run(a)
 
 
 def console_main(argv=None):

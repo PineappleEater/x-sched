@@ -544,7 +544,7 @@ def write_outputs(rep: dict[str, Any], out_dir: str) -> tuple[str, str]:
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Cluster compute efficiency and hotspot audit tool")
+    ap = argparse.ArgumentParser(prog="x-sched audit", description="Cluster compute efficiency and hotspot audit tool")
     ap.add_argument("--db", default="~/.xkernel/hub.db")
     ap.add_argument("--days", type=float, default=7.0)
     ap.add_argument("--out-dir", default=os.path.join(state_dir(), "efficiency"))

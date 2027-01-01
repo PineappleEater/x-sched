@@ -301,13 +301,13 @@ def _tool_run_job(args: dict[str, Any]) -> dict[str, Any]:
         except ValueError as exc:
             raise ValueError(f"{called}: {exc}" if called else str(exc)) from None
 
-    job_name = str(args.get("name") or "").strip() or job_command._auto_job_name(tokens)
+    job_name = str(args.get("name") or "").strip() or job_command.auto_job_name(tokens)
     cpu_only = bool(args.get("cpu_only"))
     if cpu_only:
         gpu_gib = 0.0
         gpus = 0
     elif args.get("gpu_gib") is not None:
-        gpu_gib = job_command._parse_gib(args["gpu_gib"])
+        gpu_gib = job_command.parse_gib(args["gpu_gib"])
         gpus = int(args["gpus"]) if args.get("gpus") is not None else (1 if gpu_gib > 0 else 0)
     elif schema_mod.declares(script_text, "gpu_gib"):
         gpu_gib = float(parsed_hdr["gpu_gib"])
@@ -453,7 +453,7 @@ def _tool_job_logs(args: dict[str, Any]) -> dict[str, Any]:
 
     cli, _ = _hub_client_or_hint()
     doc = cli.call("GET", f"/v1/task/{name}")
-    atts = [a for a in doc.get("attempts") or [] if not job_report._never_ran(a)]
+    atts = [a for a in doc.get("attempts") or [] if not job_report.never_ran(a)]
     if not atts:
         return {"name": name, "state": doc["task"].get("state"), "lines": [], "note": "The job has not run on any node.", "problems": job_report.failure_notes(doc)}
 

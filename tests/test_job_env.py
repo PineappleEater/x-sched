@@ -145,7 +145,7 @@ class SubmitTests(unittest.TestCase):
         out, err = io.StringIO(), io.StringIO()
         with redirect_stdout(out), redirect_stderr(err):
             try:
-                rc = cli._cmd_run(list(args))
+                rc = cli.cmd_run(list(args))
             except SystemExit as exc:
                 rc = exc.code
         return rc, out.getvalue(), err.getvalue()
@@ -230,8 +230,8 @@ class LiveTests(ClusterCase):
         for node in ("box", "gpu01"):
             name, out, err = f"on-{node}", io.StringIO(), io.StringIO()
             with redirect_stdout(out), redirect_stderr(err):
-                rc = cli._cmd_run(["-n", name, "-C", str(proj), "--node", node, "--code", ".", "--cpu-only", "--wait", "-e", "LR=0.5", "-e", "MY_TOKEN", "--", "python3", "t.py"])
-                cli._cmd_why([name])
+                rc = cli.cmd_run(["-n", name, "-C", str(proj), "--node", node, "--code", ".", "--cpu-only", "--wait", "-e", "LR=0.5", "-e", "MY_TOKEN", "--", "python3", "t.py"])
+                cli.cmd_why([name])
             self.assertEqual((rc, (proj / "said").read_text()), (0, "0.5 s3cret"), err.getvalue())
             (proj / "said").unlink()                                      # the "server" has the same files at the same path
             self.assertIn("env: LR=0.5 MY_TOKEN=(hidden)", out.getvalue())

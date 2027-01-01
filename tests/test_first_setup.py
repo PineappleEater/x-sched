@@ -428,16 +428,16 @@ class GpuReportTests(unittest.TestCase):
 
     def test_what_a_waiting_job_waits_for(self):
         busy, limited = dict(host="a", reason="", slots=["a/0: others use it"]), dict(host="b", reason="pool pool:b not in allowed ['pool:a']")
-        self.assertEqual(job_report._waits(dict(hosts=[busy, limited])), "a: others use it")
-        self.assertEqual(job_report._waits(dict(hosts=[limited])), "b: the job may only run in pool:a")
-        self.assertEqual(job_report._waits(dict(hosts=[busy, dict(host="c", slots=["c/0: fits now"])])), "", "it is about to start")
-        self.assertEqual(job_report._waits(dict(waiting_for=dict(prep="running"))), "for prep (running)")
-        self.assertEqual(job_report._waits(dict(blocked_reason="on hold", waiting_for=dict(prep="running"))), "on hold")
-        self.assertEqual(job_report._waits(dict(hosts=[dict(busy, host=h) for h in "abcdef"])).count("others use it"), 4)
-        self.assertIn("; and 2 more nodes", job_report._waits(dict(hosts=[dict(busy, host=h) for h in "abcdef"])))
+        self.assertEqual(job_report.waits(dict(hosts=[busy, limited])), "a: others use it")
+        self.assertEqual(job_report.waits(dict(hosts=[limited])), "b: the job may only run in pool:a")
+        self.assertEqual(job_report.waits(dict(hosts=[busy, dict(host="c", slots=["c/0: fits now"])])), "", "it is about to start")
+        self.assertEqual(job_report.waits(dict(waiting_for=dict(prep="running"))), "for prep (running)")
+        self.assertEqual(job_report.waits(dict(blocked_reason="on hold", waiting_for=dict(prep="running"))), "on hold")
+        self.assertEqual(job_report.waits(dict(hosts=[dict(busy, host=h) for h in "abcdef"])).count("others use it"), 4)
+        self.assertIn("; and 2 more nodes", job_report.waits(dict(hosts=[dict(busy, host=h) for h in "abcdef"])))
         two = dict(host="a", reason="gang needs 2 GPUs, only 1/2 fit now", slots=["a/0: fits now", "a/1: state down", "a/2: others use it"])
-        self.assertEqual(job_report._waits(dict(hosts=[two])), "a: the job needs 2 GPUs at once, and 1 can take it now. About another one: others use it")
-        self.assertEqual(job_report._waits(dict(hosts=[dict(two, slots=two["slots"][:2])])), "a: the job needs 2 GPUs at once, and 1 can take it now")
+        self.assertEqual(job_report.waits(dict(hosts=[two])), "a: the job needs 2 GPUs at once, and 1 can take it now. About another one: others use it")
+        self.assertEqual(job_report.waits(dict(hosts=[dict(two, slots=two["slots"][:2])])), "a: the job needs 2 GPUs at once, and 1 can take it now")
 
     def test_nvidia_smi_is_found_in_wsl(self):
         wsl = "/usr/lib/wsl/lib/nvidia-smi"
