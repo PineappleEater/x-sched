@@ -300,7 +300,7 @@ def detect_provenance(
     root = ws or e.get('PHD_WS') or e.get('XSCHED_WS') or find_workspace()
     card_name = str(card or e.get('XK_CARD') or e.get('XR_NAME') or '').strip()
 
-    # 1. Explicit --issuer / --agent + --session / # issuer=
+    # 1. Explicit --issuer / --agent + --session / # issuer_session=
     combined_explicit = str(explicit_issuer or '').strip()
     if not combined_explicit and (agent or session_id):
         combined_explicit = format_session_key(agent, session_id)

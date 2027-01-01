@@ -107,6 +107,43 @@ class HeaderTests(unittest.TestCase):
             (here / "job.sh").write_text("# gpu_gib=8G\n")
             with self.assertRaisesRegex(ValueError, "job.sh: header field gpu_gib='8G' is not a number"):
                 mcp_server._tool_run_job({"cmd": "bash job.sh", "workdir": str(here)})
+            err = io.StringIO()
+            with redirect_stderr(err), self.assertRaises(SystemExit):
+                cli.cmd_run(["-C", str(here), "--", "# gpu_gib=8G\necho hi"])
+            self.assertIn("error: header field gpu_gib='8G' is not a number", err.getvalue())
+            mcp_server._tool_run_job({"cmd": "true", "workdir": str(here), "pool": "a, pool:b"})
+            self.assertEqual(sent[-1]["header"]["pools"], ["a", "pool:b"])
+
+    def test_how_many_gpus(self):
+        here = Path(new_folder(self)).resolve()
+        sent = []
+        post = lambda _p, body, actor=None: sent.extend(body["tasks"]) or dict(accepted=[t["name"] for t in body["tasks"]], rejected={})
+        client = mock.Mock(call=lambda _m, path, body: post(path, body))
+        # what the script says, what the user asks for, then GiB and GPUs as the Hub reads them, and the number that the user sees. None: refused
+        for lines, options, want in (
+                ("", "", (4.0, 1, 1)), ("", "--gpus 2", (4.0, 2, 2)), ("", "--gpus 0", (0.0, 1, 0)), ("", "--gpu 0", (0.0, 1, 0)), ("", "--gpu 9", (9.0, 1, 1)),
+                ("", "--gpu 9 --gpus 0", None), ("", "--gpu 0 --gpus 1", (0.0, 1, 0)), ("", "--gpu 0 --gpus 2", None), ("", "--gpus -1", None),
+                ("# gpus=2", "", (4.0, 2, 2)), ("# gpus=0", "", (0.0, 1, 0)), ("# gpu_gib=0\n# gpus=1", "", (0.0, 1, 0)), ("# gpu_gib=0", "--gpus 2", None),
+                ("# gpu_gib=8\n# gpus=2", "", (8.0, 2, 2)), ("# gpu_gib=8\n# gpus=2", "--gpus 1", (8.0, 1, 1)), ("# gpu_gib=8\n# gpus=2", "--gpu 9", (9.0, 2, 2)),
+                ("# gpu_gib=8\n# gpus=2", "--gpus 0", (0.0, 1, 0)), ("# gpu_gib=8\n# gpus=2", "--cpu-only", (0.0, 1, 0)), ("# gpu_gib=8\n# gpus=0", "", None)):
+            (here / "job.sh").write_text(f"{lines}\necho hi\n")
+            words = iter(options.split())
+            args = {"cpu_only": True} if options == "--cpu-only" else {{"--gpu": "gpu_gib", "--gpus": "gpus"}[key]: int(value) for key, value in zip(words, words)}
+            with self.subTest(lines=lines, options=options), mock.patch.object(hub_api, "post", side_effect=post), \
+                    mock.patch.object(mcp_server, "_hub_client_or_hint", return_value=(client, "")), redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
+                for run in (lambda: cli.cmd_run(["-C", str(here), "--json", *options.split(), "--", "./job.sh"]),
+                            lambda: cli.cmd_run(["-C", str(here), "--json", *options.split(), "--", f"{lines}\necho hi"]),
+                            lambda: print(json.dumps(mcp_server._tool_run_job({"cmd": "bash job.sh", "workdir": str(here), **args})))):
+                    sent.clear(), out.seek(0), out.truncate()
+                    if want is None:
+                        with self.assertRaises((SystemExit, ValueError)) as refused:
+                            run()
+                        self.assertIn("each are not possible", f"{refused.exception} {err.getvalue()}")
+                        self.assertEqual(sent, [])
+                        continue
+                    run()
+                    asked = {**schema.header(sent[0]["script"]), **sent[0]["header"]}
+                    self.assertEqual((asked["gpu_gib"], asked["gpus"], json.loads(out.getvalue())["gpus"]), want)
 
     def test_headers_in_a_python_script(self):
         td = new_folder(self)

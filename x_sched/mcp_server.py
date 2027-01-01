@@ -76,7 +76,7 @@ TOOLS: list[dict[str, Any]] = [
                 "cpu": {"type": "integer", "description": "CPU cores requested (default 4 for GPU, 1 for CPU-only)."},
                 "ram_gib": {"type": "number", "description": "Optional host RAM request in GiB."},
                 "node": {"type": "string", "description": "Run only on this node, or on one of several: a,b."},
-                "pool": {"type": "string", "description": "Run only in this pool, such as pool:gpu01. Not together with node."},
+                "pool": {"type": "string", "description": "Run only in this pool, such as pool:gpu01, or in one of several: a,b. Not together with node."},
                 "after": {
                     "type": "array",
                     "items": {"type": "string"},
@@ -312,21 +312,22 @@ def _read_script(args: dict[str, Any]) -> _Script:
 
 def _job_header(args: dict[str, Any], script: _Script) -> tuple[dict[str, Any], int]:
     """The header fields that the arguments ask for, and the number of GPUs."""
-    declares_gpu = schema_mod.declares(script.text, "gpu_gib")
-    gpu_gib, gpus = job_command.gpu_request(bool(args.get("cpu_only")), args.get("gpu_gib"), args.get("gpus"), script.header if declares_gpu else None)
-    header = job_command.job_header(
-        gpu_gib=gpu_gib, gpus=gpus, cpu=schema_mod.submission_cpu(args.get("cpu"), gpu_gib, script.header),
+    return job_command.job_header(
+        script.text,
         line=str(args.get("line") or "default"),
         priority=int(args.get("priority") if args.get("priority") is not None else 5),
+        cpu_only=bool(args.get("cpu_only")),
+        gpu_gib=args.get("gpu_gib"),
+        gpus=args.get("gpus"),
+        cpu=args.get("cpu"),
         ram_gib=float(args["ram_gib"]) if args.get("ram_gib") is not None else None,
         exclusive=bool(args.get("exclusive")),
         after=[str(x).strip() for x in args["after"] if str(x).strip()] if args.get("after") else None,
         retries=int(args["retries"]) if args.get("retries") is not None else None,
-        pools=[str(args["pool"]).strip()] if args.get("pool") else None,
+        pools=job_command.comma_list(str(args["pool"])) if args.get("pool") else None,
         machines=job_command.comma_list(str(args["node"])) if args.get("node") else None,
         code=[str(x).strip() for x in args["code"] if str(x).strip()] if args.get("code") else None,
     )
-    return header, gpus
 
 
 def _record_submitter(args: dict[str, Any], script_header: dict, header: dict[str, Any]) -> str:

@@ -116,7 +116,6 @@ def stamp_provenance(specs, explicit_issuer=None, env=None):
         explicit = (
             explicit_issuer
             or h.pop('issuer', None)
-            or sh.get('issuer')
             or h.get('issuer_session')
             or sh.get('issuer_session')
         )

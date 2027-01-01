@@ -37,30 +37,36 @@ def comma_list(text: str) -> list[str] | None:
     return [x.strip() for x in text.split(",") if x.strip()] if text else None
 
 
-def gpu_request(cpu_only: bool, size, count, script_header: dict | None) -> tuple[float, int]:
+def gpu_request(cpu_only: bool, size, count, script: dict) -> tuple[float, int]:
     """(GiB per GPU, number of GPUs) of a job: what the user asked for, else what its script says, else one GPU with 4 GiB.
 
-    `size`, `count`: None if the user did not say. `script_header`: None unless the script sets gpu_gib."""
+    `size`, `count`: None if the user did not say. `script`: `gpu_gib` and `gpus`, if its headers set them."""
     if cpu_only:
         return 0.0, 0
-    if size is not None:
-        gpu_gib = parse_gib(size)
-        return gpu_gib, int(count) if count is not None else (1 if gpu_gib > 0 else 0)
-    if script_header is not None:
-        gpu_gib = float(script_header["gpu_gib"])
-        return gpu_gib, int(count) if count is not None else int(script_header.get("gpus") or 1) if gpu_gib > 0 else 0
-    return 4.0, int(count) if count is not None else 1
+    count = None if count is None else int(count)
+    gpus = script.get("gpus") if count is None else count
+    gib = parse_gib(size) if size is not None else 0.0 if count == 0 else script.get("gpu_gib", 0.0 if gpus == 0 else 4.0)
+    if gib == 0 and count in (None, 1):                  # 1 is the default, so a CPU job may say it
+        gpus = 0
+    elif gpus is None:
+        gpus = 1
+    if gib < 0 or gpus < 0 or bool(gib) != bool(gpus):
+        raise ValueError(f"{gpus} GPUs with {gib:g} GiB each are not possible")
+    return gib, gpus
 
 
-def job_header(*, line: str, priority: int, gpu_gib: float, gpus: int, cpu: int, ram_gib: float | None, exclusive: bool,
-               after: list[str] | None, retries: int | None, pools: list[str] | None, machines: list[str] | None, code: list[str] | None) -> dict:
-    """The header fields for what the user asks of a job. None: the user did not say."""
+def job_header(script: str, *, line: str, priority: int, cpu_only: bool, gpu_gib, gpus, cpu, ram_gib: float | None, exclusive: bool,
+               after: list[str] | None, retries: int | None, pools: list[str] | None, machines: list[str] | None, code: list[str] | None) -> tuple[dict, int]:
+    """The header fields for what the user asks of a job with this script, and how many GPUs it gets. None: the user did not say."""
     if pools is not None and machines is not None:
         raise ValueError("node and pool both say where the job runs. Give one of them")
-    header = {"line": line, "priority": priority, "gpu_gib": gpu_gib, "cpu": cpu}
-    optional = {"gpus": gpus if gpus > 1 else None, "host_mem_gib": ram_gib, "exclusive_gpu": "1" if exclusive else None, "after": after,
-                "max_retries": None if retries is None else max(0, retries), "pools": pools, "machines": machines, "code": code}
-    return header | {key: value for key, value in optional.items() if value is not None}
+    says = schema.header(script)
+    in_script = {key: says[key] for key in ("gpu_gib", "gpus") if schema.declares(script, key)}
+    gpu_gib, gpus = gpu_request(cpu_only, gpu_gib, gpus, in_script)
+    header = {"line": line, "priority": priority, "gpu_gib": gpu_gib, "cpu": schema.submission_cpu(cpu, gpu_gib, says)}
+    optional = {"gpus": max(1, gpus) if gpus > 1 or "gpus" in in_script else None, "host_mem_gib": ram_gib, "exclusive_gpu": "1" if exclusive else None,
+                "after": after, "max_retries": None if retries is None else max(0, retries), "pools": pools, "machines": machines, "code": code}
+    return header | {key: value for key, value in optional.items() if value is not None}, gpus
 
 
 def job_stem(tokens: list[str]) -> str:

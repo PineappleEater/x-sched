@@ -65,7 +65,6 @@ class _Command:
     tokens: list[str]
     path: str                   # the shell script whose headers count, or ''
     is_script: bool             # the command is that script
-    declared: list[str]         # the header lines of a script that the command runs
     preamble: str               # what stands before the command in `text`, '' if the command is a script
     text: str
     header: dict                # what the headers in `text` say
@@ -86,7 +85,7 @@ def _read_command(ap: argparse.ArgumentParser, args: argparse.Namespace) -> _Com
     if script_file and not is_script and os.path.isdir(os.path.dirname(script_file)) and os.path.isfile(tokens[0]):
         ap.error(f"{args.workdir} has no {tokens[0]}. With -C, the paths in a command start in that directory.")
     if is_script:
-        path, declared, preamble = script_file, [], ""
+        path, preamble = script_file, ""
         text = Path(script_file).read_text(encoding="utf-8")
     else:
         path, declared = job_command.called_script(tokens, args.workdir)
@@ -96,20 +95,17 @@ def _read_command(ap: argparse.ArgumentParser, args: argparse.Namespace) -> _Com
     try:
         header = schema.header(text)
     except ValueError as exc:
-        ap.error(f"{path}: {exc}")
-    return _Command(tokens, path, is_script, declared, preamble, text, header)
+        ap.error(f"{path}: {exc}" if path else str(exc))
+    return _Command(tokens, path, is_script, preamble, text, header)
 
 
 def _make_header(args: argparse.Namespace, command: _Command) -> tuple[dict, int]:
     """The header fields that the options ask for, and the number of GPUs."""
-    declares_gpu = (command.is_script or command.declared) and schema.declares(command.text, "gpu_gib")
-    gpu_gib, gpus = job_command.gpu_request(args.cpu_only, args.gpu, args.gpus, command.header if declares_gpu else None)
-    header = job_command.job_header(
-        line=args.line, priority=args.priority, gpu_gib=gpu_gib, gpus=gpus, cpu=schema.submission_cpu(args.cpu, gpu_gib, command.header),
+    return job_command.job_header(
+        command.text, line=args.line, priority=args.priority, cpu_only=args.cpu_only, gpu_gib=args.gpu, gpus=args.gpus, cpu=args.cpu,
         ram_gib=None if args.ram is None else job_command.parse_gib(args.ram), exclusive=args.exclusive,
         after=job_command.comma_list(args.after), retries=args.retries, pools=job_command.comma_list(args.pool),
         machines=job_command.comma_list(args.node), code=job_command.comma_list(args.code))
-    return header, gpus
 
 
 def _make_tasks(ap: argparse.ArgumentParser, args: argparse.Namespace, command: _Command, header: dict, location: dict) -> tuple[list[dict], dict[str, str]]:
@@ -189,8 +185,8 @@ def cmd_run(argv: list[str]) -> int:
     ap = parser()
     args = ap.parse_args(argv)
     command = _read_command(ap, args)
-    header, gpus = _make_header(args, command)
     try:
+        header, gpus = _make_header(args, command)
         location, where = job_command.locate({**command.header, **header}, command.text, args.workdir, ask_hub=not args.dry_run)
         passed = job_env.parse(args.env)
     except ValueError as exc:
