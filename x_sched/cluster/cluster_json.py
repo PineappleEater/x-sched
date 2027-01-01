@@ -132,9 +132,9 @@ def stats_remote(profile: dict | None = None) -> str:
 
 
 def ssh_aliases(profile: dict | None = None) -> dict[str, str | None]:
-    """Return `{host: ssh_alias_or_None}` map for `gpu_idle_guard` / diagnostics."""
+    """How to reach each node: {node: its SSH host, or None if it is this computer}."""
     out: dict[str, str | None] = {}
-    env_raw = os.environ.get("CS_SSH_ALIASES") or os.environ.get("XK_SSH_ALIASES")
+    env_raw = os.environ.get("XK_SSH_ALIASES")
     if env_raw:
         try:
             out.update(json.loads(env_raw))
@@ -142,9 +142,7 @@ def ssh_aliases(profile: dict | None = None) -> dict[str, str | None]:
             pass
     prof = load_cluster_profile() if profile is None else profile
     for h, ncfg in (prof.get("nodes") or {}).items():
-        if isinstance(ncfg, dict) and "ssh" in ncfg:
-            s = str(ncfg.get("ssh") or "").strip()
-            out.setdefault(str(h), s if s else None)
+        out.setdefault(str(h), str((ncfg or {}).get("ssh") or "").strip() or None)
     own = prof.get("ssh_aliases")
     for k, v in own.items() if isinstance(own, dict) else ():
         out[str(k)] = None if v is None or v == "" else str(v)

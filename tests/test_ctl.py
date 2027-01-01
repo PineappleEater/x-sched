@@ -84,12 +84,21 @@ class CtlTests(StateCase):
         folder = self.tmp / "images"
         folder.mkdir()
         (folder / "a.png").write_bytes(b"1234")
-        known = json.loads(self.ctl("stage", "register", "images", str(folder), "--pool", "pool:local"))
+        known = json.loads(self.ctl("stage", "register", "images", str(folder), "--pool", "pool:lab"))
         self.assertEqual((known["id"], known["bytes"], len(known["sha256"])), ("images", 4, len(hashlib.sha256().hexdigest())))
-        for to in ("gpu01", "pool:lab"):
-            self.assertEqual(json.loads(self.ctl("stage", "copy", "images", "--to", to))["to_pool"], "pool:lab")
-        self.assertEqual(json.loads(self.ctl("stage", "copy", "images", "--to", "all"))["to_pool"], "pool:lab", "it is the only other one")
-        self.assertEqual(json.loads(self.ctl("stage", "unregister", "images")), dict(unregistered="images", pools=["pool:local"], remaining=[]))
+        for to in ("devbox", "pool:local"):
+            self.assertEqual(json.loads(self.ctl("stage", "copy", "images", "--to", to))["to_pool"], "pool:local")
+        for name, pool, cards, ago in (("gpu02", "pool:big", {"0": 24.0}, 0), ("cpu01", "pool:cpu", {}, 0), ("gone", "pool:gone", {"0": 24.0}, 3600)):
+            self.hub.call(add_host, self.hub, name, pool, self.now() - ago, cards)
+        wait_until(lambda: "gone" in hub_api.get("/v1/snapshot")["hosts"])
+        self.assertEqual(json.loads(self.ctl("stage", "copy", "images", "--to", "all"))["targets"], ["pool:big", "pool:cpu", "pool:local"], "where it is not yet")
+        code, _, said = run_cli(["ctl", "stage", "copy", "nothing", "--to", "all"])
+        self.assertEqual((code, "artifact 'nothing' is not registered" in said), (1, True), said)
+        for gpu in ("devbox/0", "devbox/1"):
+            self.hub.call(self.hub.slots.pop, gpu)
+        wait_until(lambda: "devbox/0" not in hub_api.get("/v1/snapshot")["slots"])
+        self.assertEqual(json.loads(self.ctl("stage", "copy", "images", "--to", "all"))["targets"], ["pool:big", "pool:cpu"], "the machine of the Hub has no GPU")
+        self.assertEqual(json.loads(self.ctl("stage", "unregister", "images")), dict(unregistered="images", pools=["pool:lab"], remaining=[]))
 
     def test_a_receipt_from_a_job_that_was_measured(self):
         self.submit("probe")
