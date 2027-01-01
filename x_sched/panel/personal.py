@@ -99,7 +99,7 @@ class PersonalPanelConfig:
         )
 
     def public_client_flags(self) -> dict[str, Any]:
-        """Safe subset injected into window.__DASH_CONFIG (never exposes local file paths)."""
+        """What the browser may know: that /api/personal answers, but no paths of files."""
         if not self.enabled:
             return {'enabled': False}
         return {'enabled': True, 'endpoint': '/api/personal', 'read_only': True}

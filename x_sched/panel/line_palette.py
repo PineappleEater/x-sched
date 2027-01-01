@@ -244,10 +244,18 @@ class LinePaletteRegistry:
             self._save_locked()
             return dict(ent)
 
-    def resolve_and_register(self, line=None, name="", now=None) -> str:
+    def _resolve(self, line, name) -> tuple[str, str]:
         with self._lock:
             pfx = [(str(p).lower(), lid) for lid in self._order for p in (self._entries.get(lid, {}).get("prefixes") or ())]
-        lid, dname = resolve_line(line, name=name, prefixes=pfx)
+        return resolve_line(line, name=name, prefixes=pfx)
+
+    def resolve(self, line=None, name="") -> str:
+        """The id of a line that has a color; `other` for the rest."""
+        lid = self._resolve(line, name)[0]
+        return lid if lid in self._entries else "other"
+
+    def resolve_and_register(self, line=None, name="", now=None) -> str:
+        lid, dname = self._resolve(line, name)
         if lid != "other":
             self.register(lid, dname, now=now)
         return lid

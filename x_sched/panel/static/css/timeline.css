@@ -1,0 +1,193 @@
+/* The timeline (timeline.js). A strip has everything that is loaded; --zoom and --shift say which part of it can be seen. */
+
+#timeline-tools,
+#timeline-tools > [data-key="lines"] {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+#timeline-tools {
+  margin-bottom: 16px;
+}
+#timeline-tools > [data-key="lines"] {
+  flex-basis: 100%;
+}
+#timeline-tools > [data-key="busy"] {
+  margin-left: auto;
+}
+#timeline-tools .count {
+  margin: 0 8px;
+  color: var(--text-3);
+  font: 11px var(--mono);
+}
+#timeline-tools .btn[aria-pressed="true"] {
+  border-color: var(--accent);
+  color: var(--text);
+}
+#timeline-tools .btn > .num {
+  margin-left: 4px;
+  color: var(--text-3);
+}
+.moves {
+  display: flex;
+  gap: 4px;
+}
+
+#timeline {
+  --names: 92px;
+  padding: 0 16px 12px;
+  user-select: none;
+}
+#ruler {
+  position: sticky;
+  top: 0;
+  z-index: 20;
+  height: 34px;
+  margin-left: var(--names);
+  overflow: hidden;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text-3);
+  cursor: col-resize;
+  font: 11px/34px var(--mono);
+  touch-action: pan-y;
+}
+#ruler > * {
+  position: absolute;
+  top: 0;
+  transform: translateX(-50%);
+  pointer-events: none;
+}
+#ruler > b {
+  height: 100%;
+  padding: 0 4px;
+  background: var(--surface);
+  color: var(--accent);
+}
+#ruler-selection {
+  height: 100%;
+  background: var(--accent);
+  opacity: 0.3;
+  transform: none;
+}
+
+#lanes > section {
+  padding: 12px 0 6px;
+}
+#lanes > section + section {
+  border-top: 1px solid var(--border);
+}
+#lanes header {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 8px;
+}
+#lanes header > b::before {
+  content: "";
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  margin-right: 8px;
+  border-radius: 50%;
+  background: var(--c);
+}
+#lanes header > span {
+  color: var(--text-3);
+  font-size: 12px;
+}
+.lane {
+  display: grid;
+  grid-template-columns: var(--names) minmax(0, 1fr);
+  margin-bottom: 5px;
+}
+.lane > button {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  padding: 0;
+  color: var(--text-2);
+  font-size: 12px;
+  line-height: 20px;
+}
+.lane > button:hover {
+  color: var(--text);
+}
+.lane small {
+  color: var(--text-3);
+  font-size: 11px;
+}
+
+.track {
+  position: relative;
+  height: calc(var(--rows) * 15px + 5px);
+  overflow: hidden;
+  border-radius: 4px;
+  background: var(--raised);
+  cursor: grab;
+  touch-action: pan-y;
+}
+.track:active {
+  cursor: grabbing;
+}
+.strip {
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: calc(100% * var(--zoom));
+  transform: translateX(calc(-1% * var(--shift)));
+}
+.strip > svg {
+  position: absolute;
+  height: 100%;
+}
+.strip .others {
+  fill: color-mix(in srgb, var(--others) 50%, transparent);
+}
+.strip .ours {
+  fill: color-mix(in srgb, var(--accent) 30%, transparent);
+}
+.strip > i {
+  position: absolute;
+  top: calc(var(--row) * 15px + 4px);
+  box-sizing: border-box;
+  min-width: 2px;
+  height: 12px;
+}
+.strip > .job {
+  border-right: 1px solid var(--raised);
+  border-radius: 3px;
+  background: var(--c);
+  cursor: pointer;
+}
+.strip > .job:hover {
+  filter: brightness(1.2);
+}
+/* What is left of a job that runs, as far as its progress tells. */
+.strip > .rest {
+  border: 1px dashed color-mix(in srgb, var(--c) 60%, transparent);
+  border-left: 0;
+  background: color-mix(in srgb, var(--c) 18%, transparent);
+  pointer-events: none;
+}
+.strip > .faint {
+  opacity: 0.15;
+}
+.strip > .future {
+  top: 0;
+  right: 0;
+  height: 100%;
+  border-left: 1px solid var(--accent);
+  background: repeating-linear-gradient(135deg, transparent 0 4px, color-mix(in srgb, var(--text) 4%, transparent) 4px 5px);
+}
+
+@media (max-width: 760px) {
+  #timeline {
+    --names: 52px;
+    padding: 0 8px 8px;
+  }
+  .lane small {
+    display: none;
+  }
+}

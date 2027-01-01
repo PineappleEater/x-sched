@@ -1,509 +1,235 @@
-"""Zero-dependency interactive synthetic lab backend for `x-sched demo` / `panel --demo`.
+"""An invented cluster for `x-sched demo`: a workstation, two shared GPU servers and GPUs from the cloud.
 
-Drives the live dashboard with a realistic 4-node heterogeneous lab cluster
-(`workstation` RTX 5090, `gpu-node-a` 8× A800, `gpu-node-b` 2× H200, and elastic
-`cloud-pool` L4/A100) AND invokes the real `x_sched.kernel.solver.solve()` during
-interactive scenarios (`storm`, `lend`, `guard`, `fix`, `fast`, `reset`).
+The buttons above the page play scenes on it. What the machines report follows from the jobs that run on them, and the
+jobs of the first scene are placed by the real solver.
 """
-from __future__ import annotations
-
 import copy
-import json
 import math
-import time
 import threading
+import time
 
-from x_sched.kernel import machine_policy, solver
-from x_sched.kernel.schema import HostV, Req, SlotV, Snapshot, TaskV
+from ..kernel import machine_policy, solver
+from ..kernel.schema import HostV, Req, RunV, SlotV, Snapshot, TaskV
+from . import past
+from .past import Job
 
+NODES = {
+    "workstation": dict(n=1, gpu="NVIDIA GeForce RTX 5090", total=31.8, limit=30, tier="32g", cpu=32, ram=128, disk=3700, pool="pool:local"),
+    "gpu-node-a": dict(n=8, gpu="NVIDIA A800-SXM4-80GB", total=80.0, limit=78, tier="80g", cpu=128, ram=1024, disk=14300, pool="pool:a800"),
+    "gpu-node-b": dict(n=2, gpu="NVIDIA H200 NVL", total=140.4, limit=138, tier="141g", cpu=96, ram=512, disk=7300, pool="pool:h200"),
+}
+CLOUD = {"0": ("l4", 22), "1": ("l4", 22), "2": ("a100", 38)}
+DASHBOARD = {
+    "demo": True,
+    "order": [*NODES, "cloud-pool"],
+    "roles": {"local": "workstation"},
+    "lines": [
+        {"id": "vision", "name": "Vision", "dark": "#3987e5", "light": "#2a78d6"},
+        {"id": "nlp", "name": "NLP & Agents", "dark": "#d95926", "light": "#eb6834"},
+        {"id": "bio", "name": "Bio-Sensing", "dark": "#199e70", "light": "#1baf7a"},
+        {"id": "speech", "name": "Speech", "dark": "#a78bfa", "light": "#8b5cf6"},
+        {"id": "systems", "name": "Systems", "dark": "#c98500", "light": "#eda100"},
+    ],
+    "machines": {"workstation": {"own_whole": True}},
+}
+POLICY = {
+    "gpu_access": {"gpu-node-a": {"7": {"state": "lent", "note": "A teammate has it until 22:00"}}},
+    "line_weights": {"vision": 1.0, "nlp": 1.2, "bio": 1.0, "systems": 0.8},
+    "machines": {
+        "workstation": {"mode": "greedy", "base_cards": 1},
+        "gpu-node-a": {"mode": "balanced", "base_cards": 4},
+        "gpu-node-b": {"mode": "balanced", "base_cards": 2},
+    },
+    "paid": {"balance_cu": 284.5},
+}
 
-def demo_dash_config(i18n):
-    return {
-        "version": 2,
-        "demo": True,
-        "order": ["workstation", "gpu-node-a", "gpu-node-b", "cloud-pool"],
-        "roles": {
-            "local": "workstation",
-            "shared_queue": "gpu-node-a",
-            "booked_large": "gpu-node-b",
-            "ephemeral": "cloud-pool",
-        },
-        "lines": [
-            {"id": "vision", "name": "Vision", "dark": "#3987e5", "light": "#2a78d6", "prefixes": ["vis-", "vit-"]},
-            {"id": "nlp", "name": "NLP & Agents", "dark": "#d95926", "light": "#eb6834", "prefixes": ["llm-", "nlp-", "sft-"]},
-            {"id": "bio", "name": "Bio-Sensing", "dark": "#199e70", "light": "#1baf7a", "prefixes": ["bio-", "ecg-"]},
-            {"id": "systems", "name": "Systems", "dark": "#c98500", "light": "#eda100", "prefixes": ["sys-", "bad-", "bench-"]},
-            {"id": "other", "name": "Other", "dark": "#8a8f99", "light": "#6b7280", "prefixes": []},
-        ],
-        "machines": {
-            "workstation": {
-                "name": "Lab Workstation",
-                "label": "Lab Workstation (Local)",
-                "subtitle": "1× RTX 5090 32G · 32 cores · 128 GB RAM",
-                "gpu_count": 1,
-                "allowed_gpus": ["0"],
-                "cpu_total": 32,
-                "own_whole": True,
-            },
-            "gpu-node-a": {
-                "name": "Shared A800 Node",
-                "label": "Shared A800 Cluster",
-                "subtitle": "8× A800 80G · 128 cores · 1 TB RAM",
-                "gpu_count": 8,
-                "allowed_gpus": ["0", "1", "2", "3", "4", "5", "6", "7"],
-                "cpu_total": 128,
-                "own_whole": False,
-            },
-            "gpu-node-b": {
-                "name": "H200 Compute Node",
-                "label": "H200 Large-VRAM Node",
-                "subtitle": "2× H200 141G · 96 cores · 512 GB RAM",
-                "gpu_count": 2,
-                "allowed_gpus": ["0", "1"],
-                "cpu_total": 96,
-                "own_whole": False,
-            },
-            "cloud-pool": {
-                "name": "On-Demand Cloud",
-                "label": "Elastic Cloud GPUs",
-                "subtitle": "2× L4 · 1× A100 (auto-acquire)",
-                "gpu_count": 3,
-                "allowed_gpus": ["0", "1", "2"],
-                "cpu_total": 32,
-                "own_whole": True,
-            },
-        },
-        "i18n": i18n,
-    }
+# What other people run on GPUs while these are lent: (machine, GPU) -> GiB, utilization, user
+OTHERS = {("gpu-node-a", "6"): (46.9, 78, "partner"), ("gpu-node-a", "7"): (59.8, 86, "chen")}
 
+# When the demo opens: machine, GPU, started and ends (in minutes), name, line, GiB, CPU cores, utilization, card
+RUNNING = [
+    Job("workstation", "0", -15, 16, "nlp-eval-val-v4", "nlp", 18.2, 6, 86, "agent-sft"),
+    Job("gpu-node-a", "0", -40, 17, "vis-vit-large-f0", "vision", 24.5, 8, 92, "vision-ablation"),
+    Job("gpu-node-a", "1", -39, 19, "vis-vit-large-f1", "vision", 24.1, 8, 90, "vision-ablation"),
+    Job("gpu-node-a", "3", -28, 14, "bio-ecg-packed-k12", "bio", 36.8, 8, 95, "bio-pretrain"),
+    Job("gpu-node-a", None, -14, 11, "bio-wavelet-decode", "bio", 0, 16, 0, "bio-pretrain"),
+    Job("gpu-node-b", "0", -51, 28, "nlp-qwen14b-sft-seed1", "nlp", 94.6, 12, 96, "agent-sft"),
+    Job("cloud-pool", "0", -18, 12, "sys-triton-bench-f0", "systems", 14.6, 4, 81, "kernel-perf"),
+]
+WAITING = [("nlp-qwen14b-eval-agg", "nlp", 20, 6, "agent-sft", ["nlp-qwen14b-sft-seed1"]),
+           ("bio-ecg-summary", "bio", 0, 8, "bio-pretrain", ["bio-ecg-packed-k12", "bio-wavelet-decode"])]
+REPORTED = {"nlp-eval-val-v4": (1000, "eval"), "vis-vit-large-f0": (2000, "epoch 14/20"), "vis-vit-large-f1": (2000, "epoch 13/20"),
+            "bio-ecg-packed-k12": (1200, "12 runs in one"), "nlp-qwen14b-sft-seed1": (2400, "sft step")}         # jobs that report progress: steps, stage
+BY = {"vision": dict(issuer_session="antigravity:a1b2c3d4-9e8f-4a12-b345-000000000001", submitted_via="direct"),
+      "nlp": dict(issuer_session="claude:c4d5e6f7-1122-4334-9556-000000000002", submitted_via="mcp"),
+      "bio": dict(issuer_session="opencode:ses_9f8e7d6c5b4a", submitted_via="direct"),
+      "systems": dict(issuer_session="codex:019c8e2a-7788-4990-a112-000000000003", submitted_via="mcp")}
 
-def demo_policy_template(cfg):
-    ga, pmach, params, presets = {}, {}, {}, {}
-    role_of = {v: k for k, v in (cfg.get("roles") or {}).items()}
-    bases = {"workstation": 1, "gpu-node-a": 4, "gpu-node-b": 2, "cloud-pool": 2}
-    notes = {
-        "workstation": "Owned · RTX 5090 32G",
-        "gpu-node-a": "Shared · 8× A800 (4 base)",
-        "gpu-node-b": "Shared · 2× H200 141G",
-        "cloud-pool": "Elastic · On-demand L4 / A100",
-    }
-    caps = {"workstation": 30, "gpu-node-a": 78, "gpu-node-b": 138, "cloud-pool": 22}
-    for m, mc in (cfg.get("machines") or {}).items():
-        n = int(mc.get("gpu_count", 1))
-        g_acc = {str(i): {"state": "use", "note": "", "since": None, "by": "demo"} for i in range(n)}
-        if m == "gpu-node-a" and n >= 8:
-            g_acc["7"] = {"state": "lent", "note": "Shared with teammate until 22:00", "since": None, "by": "demo"}
-        g_prio = {str(i): 5 for i in range(n)}
-        if m != "cloud-pool":
-            ga[m] = g_acc
-        mode = "greedy" if m == "workstation" else "balanced"
-        pmach[m] = {"mode": mode, "gpu_priority": g_prio, "max_cards": None, "note": notes.get(m, ""), "base_cards": bases.get(m, 1)}
-        params[m] = {
-            "mode": mode, "role": role_of.get(m, "shared_queue"), "gpu_cap_gib": caps.get(m, 24),
-            "gpu_margin_gib": machine_policy.MODE_TABLE[mode]["gpu_margin_gib"], "near_empty": True, "idle_mem_gib": 2, "idle_util_pct": 10,
-            "idle_seconds": 600, "cpu_cap": mc.get("cpu_total", 32), "cpu_hard_max": mc.get("cpu_total", 32),
-            "cpu_base": min(16, mc.get("cpu_total", 32)), "cpu_margin": 2, "cpu_absolute_cap": mc.get("cpu_total", 32),
-            "start_gap_s": 3, "stack_max": 0, "max_cards": None, "excess_resumable_only": True,
-            "stack_ours": True, "share_util_pct": machine_policy.MODE_TABLE[mode]["share_util_pct"],
-            "gpu_priority": g_prio, "gpu_access": g_acc, "exclusive_allowed": True,
-            "base_cards": bases.get(m, 1), "yield_mem_frac": None,
-            "note": notes.get(m, ""),
-        }
-        presets[m] = copy.deepcopy(machine_policy.MODE_TABLE)
-    return {
-        "policy": {
-            "revision": 12,
-            "updated": time.strftime("%F %T"),
-            "gpu_access": ga,
-            "line_weights": {"vision": 1.0, "nlp": 1.2, "bio": 1.0, "systems": 0.8},
-            "machines": pmach,
-        },
-        "parameters": params,
-        "presets": presets,
-        "booking": {"account_cards": 6, "max_hours": 8},
-        "locked": [
-            {"label": "Sealed datasets", "value": "never leave host"},
-            {"label": "Host OOM guard", "value": "sacrifices CPU jobs before GPU runs"},
-        ],
-        "sources": [{"label": "Live Policy", "path": "demo://in-memory-policy.json"}],
-        "enabled": True,
-    }
+SCENES = {"reset": "calm", "storm": "storm", "lend": "calm", "guard": "guard", "fix": "fixed"}         # button -> scene
+
+# The storm, 18 jobs at once: name, line, GiB, CPU cores, minutes, utilization, kind
+STORM = [
+    *((f"nlp-qwen32b-sft-s{i}", "nlp", 96, 12, 90, 97, "train-large") for i in range(2)),
+    *((f"vis-swin-large-f{i}", "vision", 24, 8, 45, 92, "train-small") for i in range(5)),
+    *((f"vis-depth-f{i}", "vision", 12, 4, 30, 48, "train-small") for i in range(3)),
+    ("bio-ecg-packed-k16", "bio", 36, 8, 40, 95, "train-small"),
+    ("nlp-eval-mmlu", "nlp", 18, 6, 25, 70, "eval"),
+    *((f"sys-triton-sweep-f{i}", "systems", 14, 4, 30, 85, "eval") for i in range(2)),
+    *((f"bio-preproc-{i}", "bio", 0, 16, 20, 0, "cpu") for i in range(4)),
+]
 
 
 class DemoHub:
-    """Interactive synthetic Hub backed by the real `x_sched.kernel.solver.solve()`."""
+    """Answers like a Hub."""
 
-    url = "demo://x-kernel-lab"
+    url = "demo"
 
-    def __init__(self, t0=None):
-        self.t0 = t0 or time.time()
-        self.clock_offset = 0.0
-        self.mode = "baseline"        # baseline | storm | lend | guard | fixed
-        self.last_solve_ms = 0.142
-        self.policy = self._initial_policy()
-        self._policy_lock = threading.Lock()
+    def __init__(self):
+        self.opened, self.policy = time.time(), {"revision": 11}
+        self.lock = threading.Lock()
+        self.play("reset")
 
-    def _initial_policy(self):
-        policy = demo_policy_template(demo_dash_config({}))["policy"]
-        policy["paid"] = {"balance_cu": 284.5}
-        return policy
-
-    def _run_real_solver_storm(self, now):
-        """Invoke the real pure-function x-kernel solver on an 18-job heterogeneous burst and measure solve_ms."""
-        hs = {
-            "workstation": HostV("workstation", "pool:local", 32.0, 128.0, cpu_phys=32.0, load1m=4.2),
-            "gpu-node-a": HostV("gpu-node-a", "pool:a800", 128.0, 1024.0, cpu_phys=128.0, load1m=18.0),
-            "gpu-node-b": HostV("gpu-node-b", "pool:h200", 96.0, 512.0, cpu_phys=96.0, load1m=9.5),
-            "cloud-pool": HostV("cloud-pool", "pool:drive", 32.0, 0.0, caps=frozenset({"colab"}), cpu_phys=32.0, load1m=1.0),
-        }
-        slots = [
-            SlotV("workstation/0", "workstation", "0", "32g", 30.0),
-            SlotV("workstation/cpu", "workstation", None, "cpu", 0.0),
-            SlotV("gpu-node-a/cpu", "gpu-node-a", None, "cpu", 0.0),
-            SlotV("gpu-node-b/0", "gpu-node-b", "0", "141g", 138.0),
-            SlotV("gpu-node-b/1", "gpu-node-b", "1", "141g", 138.0),
-            SlotV("gpu-node-b/cpu", "gpu-node-b", None, "cpu", 0.0),
-            SlotV("cloud-pool/0", "cloud-pool", "0", "l4", 22.0),
-            SlotV("cloud-pool/1", "cloud-pool", "1", "l4", 22.0),
-        ] + [SlotV(f"gpu-node-a/{i}", "gpu-node-a", str(i), "80g", 78.0) for i in range(7)]
-        tasks = [
-            TaskV("nlp-qwen32b-sft-s0", "nlp", 2, Req(96.0, 0.0, 12.0, 64.0), now, family="nlp-qwen32b", kind="train-large"),
-            TaskV("nlp-qwen32b-sft-s1", "nlp", 2, Req(96.0, 0.0, 12.0, 64.0), now, family="nlp-qwen32b", kind="train-large"),
-            *[TaskV(f"vis-vit-large-f{i}", "vision", 3, Req(24.0, 0.0, 8.0, 28.0), now, family="vis-vit-large", kind="train-small") for i in range(5)],
-            TaskV("bio-ecg-packed-k16", "bio", 3, Req(36.0, 0.0, 8.0, 24.0), now, family="bio-ecg-packed", kind="train-small"),
-            TaskV("nlp-eval-array-24", "nlp", 4, Req(18.0, 0.0, 6.0, 20.0), now, family="nlp-eval-array", kind="eval", array=True, todo=24),
-            TaskV("sys-triton-sweep-f0", "systems", 4, Req(14.0, 0.0, 4.0, 16.0), now, family="sys-triton", kind="eval", requires_cap=frozenset({"colab"})),
-            TaskV("sys-triton-sweep-f1", "systems", 4, Req(14.0, 0.0, 4.0, 16.0), now, family="sys-triton", kind="eval", requires_cap=frozenset({"colab"})),
-            *[TaskV(f"bio-preproc-cpu-{i}", "bio", 5, Req(0.0, 0.0, 16.0, 32.0), now, family="bio-preproc", kind="cpu") for i in range(4)],
-        ]
-        machines = self.policy["machines"]
-        modes = {h: {**machine_policy.MODE_TABLE[row["mode"]], **machine_policy.mode_settings(self.policy, h, row["mode"])}
-                 for h, row in machines.items()}
-        params = {"cpu_control_hosts": ("workstation",), "prime_hosts": ("workstation",),
-                  "host_mode_params": modes, "host_baseline": {h: row["base_cards"] for h, row in machines.items()}}
-        snap = Snapshot(tuple(slots), hs, tuple(tasks), (), line_weights=self.policy["line_weights"], params=params)
-        t_s = time.perf_counter()
-        decs = solver.solve(snap, now)
-        self.last_solve_ms = round((time.perf_counter() - t_s) * 1000.0, 3)
-        return decs
-
-    def trigger(self, action, st=None):
-        now = time.time() + self.clock_offset
+    def play(self, action):
+        """Change the scene, or let time pass. Returns the numbers that the page tells the visitor."""
+        now = time.time()
+        if action == "fast":
+            self.opened -= 900
+            self.since -= 900
+            return {}
+        self.scene, self.since, self.placed = SCENES[action], now, {}
         if action == "storm":
-            decs = self._run_real_solver_storm(now)
-            self.mode = "storm"
-            n_gpu = len({d.slot for d in decs if d.kind == "run" and not d.slot.endswith("/cpu")})
-            n_cpu = len({d.slot for d in decs if d.kind == "run" and d.slot.endswith("/cpu")})
-            msg = f"x-kernel solved 18 mixed jobs in {self.last_solve_ms:.2f} ms -> placed {n_gpu} GPUs + {n_cpu} CPU pools · 2 hard pins softened · CPU burst routed away from workstation"
-            banner = {"en": msg, "zh": msg}
-            level = "good"
-        elif action == "lend":
-            self.mode = "lend"
-            self.policy["gpu_access"]["gpu-node-a"]["6"] = {"state": "lent", "note": "Partner benchmark (2h)", "since": time.strftime("%F %T"), "by": "demo-user"}
-            self.policy["gpu_access"]["gpu-node-a"]["7"] = {"state": "lent", "note": "Shared with teammate until 22:00", "since": time.strftime("%F %T"), "by": "demo-user"}
-            self.policy["revision"] = int(self.policy.get("revision", 12)) + 1
-            self.policy["updated"] = time.strftime("%F %T")
-            msg = f"Policy v{self.policy['revision']} applied: Shared A800 GPU 6 & 7 marked LENT — scheduler drained excess work to idle GPUs with 0 failures"
-            banner = {"en": msg, "zh": msg}
-            level = "info"
-        elif action == "guard":
-            self.mode = "guard"
-            msg = "4m Waste Guard triggered: bad-decode-f0..f1 running at 9% GPU / 16 cores CPU -> auto family-hold (kind=perf) paused 6 queued siblings; 0 running jobs killed"
-            banner = {"en": msg, "zh": msg}
-            level = "warn"
-        elif action == "fix":
-            self.mode = "fixed"
-            msg = "perf_kit fix verified: bad-decode-perfkit-v2 reached 94.2% GPU util -> guard auto-cleared mark and resumed all 6 queued siblings"
-            banner = {"en": msg, "zh": msg}
-            level = "good"
-        elif action == "fast":
-            self.clock_offset += 900.0
-            msg = "Simulated clock +15m: trend curves and Gantt job bars advanced"
-            banner = {"en": msg, "zh": msg}
-            level = "info"
-        else:
-            self.mode = "baseline"
-            self.clock_offset = 0.0
-            self.policy = self._initial_policy()
-            msg = "Lab reset to baseline state (4 nodes online · 38% avg GPU util · ready for next scenario)"
-            banner = {"en": msg, "zh": msg}
-            level = "info"
-        if st is not None:
-            st.policy = copy.deepcopy(self.policy)
-            snap = self.get("/v1/snapshot")
-            tele = self.get("/v1/telemetry")["hosts"]
-            st.set(snap, tele)
-            # Replace the last 30s of ring frames with the new mode so 10s rolling averages jump cleanly to 91-97%
-            t_now = time.time()
-            live, frames = st.ad.machines(snap, tele, st.policy, t_now)
-            for h, fr in frames.items():
-                while st.hist.ring[h] and st.hist.ring[h][-1].get("ts", 0) >= t_now - 35:
-                    st.hist.ring[h].pop()
-                for k in range(30, -1, -2):
-                    st.hist.ring[h].append(dict(fr, ts=t_now - k))
-            st.set(snap, tele)
-        return {"ok": True, "mode": self.mode, "solve_ms": self.last_solve_ms, "banner": banner, "level": level}
-
-    def _slots(self):
-        ga = self.policy.get("gpu_access") or {}
-        def eff(h, i, default="up"):
-            st = ((ga.get(h) or {}).get(str(i)) or {}).get("state", "use")
-            return default if st == "use" else "down"
-
-        storm = self.mode in ("storm", "fixed")
-        slots = {
-            "workstation/0": dict(host="workstation", index="0", tier="32g", vram=30.0, state=eff("workstation", 0), idle_since=None),
-            "workstation/cpu": dict(host="workstation", index=None, tier="cpu", vram=0.0, state="up", idle_since=None),
-            "gpu-node-a/cpu": dict(host="gpu-node-a", index=None, tier="cpu", vram=0.0, state="up", idle_since=None),
-            "gpu-node-b/0": dict(host="gpu-node-b", index="0", tier="141g", vram=138.0, state=eff("gpu-node-b", 0), idle_since=None),
-            "gpu-node-b/1": dict(host="gpu-node-b", index="1", tier="141g", vram=138.0, state=eff("gpu-node-b", 1), idle_since=None if storm else self.t0 - 1800),
-            "gpu-node-b/cpu": dict(host="gpu-node-b", index=None, tier="cpu", vram=0.0, state="up", idle_since=None),
-            "cloud-pool/0": dict(host="cloud-pool", index="0", tier="l4", vram=22.0, state="up", util=0.88 if storm else 0.78, used_gib=16.4 if storm else 14.2, idle_since=None),
-            "cloud-pool/1": dict(host="cloud-pool", index="1", tier="l4", vram=22.0, state="up" if storm else "acquirable", util=0.85 if storm else None, used_gib=15.1 if storm else 0.0, idle_since=None if storm else self.t0 - 3600),
-            "cloud-pool/2": dict(host="cloud-pool", index="2", tier="a100", vram=38.0, state="acquirable", idle_since=self.t0 - 3600),
-        }
-        for i in range(8):
-            slots[f"gpu-node-a/{i}"] = dict(
-                host="gpu-node-a", index=str(i), tier="80g", vram=78.0,
-                state=eff("gpu-node-a", i), idle_since=(None if storm or i < 4 else self.t0 - 1800),
-            )
-        return slots
-
-    def _snapshot(self, now):
-        dt = max(0.0, now - self.t0 + self.clock_offset)
-        p_done = lambda base, tot, rate: min(tot, int(base + dt * rate))
-        storm = self.mode == "storm"
-        guard = self.mode == "guard"
-        fixed = self.mode == "fixed"
-
-        tasks = {
-            "vis-vit-large-f0": dict(state="running", line="vision", priority=3, gpu_gib=24.0, cpu=8, submit_ts=now - 2400, est_s=3600, family="vis-vit-large", card="vision-ablation", ram_gib=32.0, after=[], issuer_session="antigravity:a1b2c3d4-9e8f-4a12-b345-000000000001", issuer_label="vision·Antigravity(a1b2c3d4)", submitted_via="direct"),
-            "vis-vit-large-f1": dict(state="running", line="vision", priority=3, gpu_gib=24.0, cpu=8, submit_ts=now - 2350, est_s=3600, family="vis-vit-large", card="vision-ablation", ram_gib=32.0, after=[], issuer_session="antigravity:a1b2c3d4-9e8f-4a12-b345-000000000001", issuer_label="vision·Antigravity(a1b2c3d4)", submitted_via="direct"),
-            "nlp-qwen14b-sft-seed1": dict(state="running", line="nlp", priority=2, gpu_gib=96.0, cpu=12, submit_ts=now - 3100, est_s=5400, family="nlp-qwen14b-sft", card="agent-sft", ram_gib=64.0, after=[], issuer_session="claude:c4d5e6f7-1122-4334-9556-000000000002", issuer_label="nlp·Claude Code(c4d5e6f7)", submitted_via="mcp"),
-            "nlp-eval-val-v4": dict(state="running", line="nlp", priority=4, gpu_gib=18.0, cpu=6, submit_ts=now - 900, est_s=1800, family="nlp-eval-val", card="agent-sft", ram_gib=24.0, after=[], issuer_session="codex:019c8e2a-7788-4990-a112-000000000003", issuer_label="nlp·Codex(019c8e2a)", submitted_via="mcp"),
-            "bio-ecg-packed-k12": dict(state="running", line="bio", priority=3, gpu_gib=36.0, cpu=8, submit_ts=now - 1700, est_s=2700, family="bio-ecg-packed", card="bio-pretrain", ram_gib=28.0, after=[], issuer_session="opencode:ses_9f8e7d6c5b4a", issuer_label="bio·OpenCode(ses_9f8e)", submitted_via="direct"),
-            "bio-wavelet-decode": dict(state="running", line="bio", priority=5, gpu_gib=0.0, cpu=16, submit_ts=now - 840, est_s=1500, family="bio-wavelet-decode", card="bio-pretrain", ram_gib=40.0, after=[], issuer_session="opencode:ses_9f8e7d6c5b4a", issuer_label="bio·OpenCode(ses_9f8e)", submitted_via="direct"),
-            "nlp-qwen14b-eval-agg": dict(state="pending", line="nlp", priority=2, gpu_gib=20.0, cpu=6, submit_ts=now - 1200, est_s=900, family="nlp-qwen14b-eval", card="agent-sft", ram_gib=24.0, after=["nlp-qwen14b-sft-seed1"], issuer_session="claude:c4d5e6f7-1122-4334-9556-000000000002", issuer_label="nlp·Claude Code(c4d5e6f7)", submitted_via="mcp"),
-            "bio-ecg-summary": dict(state="pending", line="bio", priority=5, gpu_gib=0.0, cpu=8, submit_ts=now - 700, est_s=600, family="bio-ecg-summary", card="bio-pretrain", ram_gib=16.0, after=["bio-ecg-packed-k12", "bio-wavelet-decode"], issuer_session="opencode:ses_9f8e7d6c5b4a", issuer_label="bio·OpenCode(ses_9f8e)", submitted_via="direct"),
-        }
-        attempts = {
-            "nlp-eval-val-v4~1": dict(task="nlp-eval-val-v4", host="workstation", slot="workstation/0", state="running", started_ts=now - 880, dispatched_ts=now - 900, booked=dict(vram=18.2, ram=20.0, cpu=6.0), goodput=dict(eff=0.95, mfu=0.43, n=1)),
-            "vis-vit-large-f0~1": dict(task="vis-vit-large-f0", host="gpu-node-a", slot="gpu-node-a/0", state="running", started_ts=now - 2380, dispatched_ts=now - 2400, booked=dict(vram=24.5, ram=28.0, cpu=8.0), goodput=dict(eff=0.97, mfu=0.48, n=1)),
-            "vis-vit-large-f1~1": dict(task="vis-vit-large-f1", host="gpu-node-a", slot="gpu-node-a/1", state="running", started_ts=now - 2330, dispatched_ts=now - 2350, booked=dict(vram=24.1, ram=27.5, cpu=8.0), goodput=dict(eff=0.96, mfu=0.47, n=1)),
-            "bio-ecg-packed-k12~1": dict(task="bio-ecg-packed-k12", host="gpu-node-a", slot="gpu-node-a/3", state="running", started_ts=now - 1680, dispatched_ts=now - 1700, booked=dict(vram=36.8, ram=24.0, cpu=8.0), goodput=dict(eff=0.99, mfu=0.52, n=1)),
-            "bio-wavelet-decode~1": dict(task="bio-wavelet-decode", host="gpu-node-a", slot="gpu-node-a/cpu", state="running", started_ts=now - 820, dispatched_ts=now - 840, booked=dict(vram=0.0, ram=34.0, cpu=16.0)),
-            "nlp-qwen14b-sft-seed1~1": dict(task="nlp-qwen14b-sft-seed1", host="gpu-node-b", slot="gpu-node-b/0", state="running", started_ts=now - 3080, dispatched_ts=now - 3100, booked=dict(vram=94.6, ram=52.0, cpu=12.0), goodput=dict(eff=0.98, mfu=0.55, n=1)),
-        }
-
-        if storm:
-            extra_runs = [
-                ("vis-vit-large-f2", "vision", "gpu-node-a", "gpu-node-a/2", 24.3, 8.0),
-                ("vis-vit-large-f3", "vision", "gpu-node-a", "gpu-node-a/4", 24.0, 8.0),
-                ("vis-vit-large-f4", "vision", "gpu-node-a", "gpu-node-a/5", 24.1, 8.0),
-                ("bio-ecg-packed-k16", "bio", "gpu-node-a", "gpu-node-a/6", 38.4, 8.0),
-                ("nlp-qwen32b-sft-s1", "nlp", "gpu-node-b", "gpu-node-b/1", 108.2, 12.0),
-                ("nlp-eval-array-24", "nlp", "cloud-pool", "cloud-pool/0", 16.4, 4.0),
-                ("sys-triton-sweep-f0", "systems", "cloud-pool", "cloud-pool/1", 15.1, 4.0),
-                ("bio-preproc-cpu-0", "bio", "gpu-node-a", "gpu-node-a/cpu", 0.0, 16.0),
-                ("bio-preproc-cpu-1", "bio", "gpu-node-b", "gpu-node-b/cpu", 0.0, 16.0),
-            ]
-            for nm, ln, h, sl, vr, cp in extra_runs:
-                tasks[nm] = dict(state="running", line=ln, priority=3, gpu_gib=vr, cpu=cp, submit_ts=now - 45, est_s=2400, family=nm.rsplit("-", 1)[0], card="storm-burst", ram_gib=32.0, after=[])
-                attempts[f"{nm}~1"] = dict(task=nm, host=h, slot=sl, state="running", started_ts=now - 40, dispatched_ts=now - 45, booked=dict(vram=vr, ram=28.0, cpu=cp), goodput=dict(eff=0.96, mfu=0.51, n=1))
-        elif guard:
-            for i in range(2):
-                nm = f"bad-decode-f{i}"
-                tasks[nm] = dict(state="running", line="systems", priority=4, gpu_gib=14.0, cpu=16, submit_ts=now - 300, est_s=3600, family="bad-decode", card="decode-exp", ram_gib=24.0, after=[])
-                attempts[f"{nm}~1"] = dict(task=nm, host="gpu-node-a", slot=f"gpu-node-a/{4+i}", state="running", started_ts=now - 290, dispatched_ts=now - 300, booked=dict(vram=14.0, ram=20.0, cpu=16.0))
-            for i in range(2, 8):
-                nm = f"bad-decode-f{i}"
-                tasks[nm] = dict(state="pending", line="systems", priority=4, gpu_gib=14.0, cpu=16, submit_ts=now - 295, est_s=3600, family="bad-decode", card="decode-exp", ram_gib=24.0, after=[], why="AUTO-HELD (kind=perf): GPU 9% / CPU 16 cores")
-        elif fixed:
-            for i in range(3):
-                nm = f"bad-decode-perfkit-f{i}"
-                tasks[nm] = dict(state="running", line="systems", priority=4, gpu_gib=14.0, cpu=8, submit_ts=now - 120, est_s=1800, family="bad-decode", card="decode-exp", ram_gib=18.0, after=[])
-                attempts[f"{nm}~1"] = dict(task=nm, host="gpu-node-a", slot=f"gpu-node-a/{2+i}", state="running", started_ts=now - 115, dispatched_ts=now - 120, booked=dict(vram=14.2, ram=16.0, cpu=8.0), goodput=dict(eff=0.98, mfu=0.54, n=1))
-            tasks["sys-triton-bench-f0"] = dict(state="running", line="systems", priority=4, gpu_gib=14.0, cpu=4, submit_ts=now - 1100, est_s=1800, family="sys-triton-bench", card="kernel-perf", ram_gib=16.0, after=[])
-            attempts["sys-triton-bench-f0~1"] = dict(task="sys-triton-bench-f0", host="cloud-pool", slot="cloud-pool/0", state="running", started_ts=now - 1080, dispatched_ts=now - 1100, booked=dict(vram=14.6, ram=12.0, cpu=4.0), goodput=dict(eff=0.92, n=1))
-        else:
-            tasks["sys-triton-bench-f0"] = dict(state="running", line="systems", priority=4, gpu_gib=14.0, cpu=4, submit_ts=now - 1100, est_s=1800, family="sys-triton-bench", card="kernel-perf", ram_gib=16.0, after=[])
-            attempts["sys-triton-bench-f0~1"] = dict(task="sys-triton-bench-f0", host="cloud-pool", slot="cloud-pool/0", state="running", started_ts=now - 1080, dispatched_ts=now - 1100, booked=dict(vram=14.6, ram=12.0, cpu=4.0), goodput=dict(eff=0.92, n=1))
-
-        hosts = {
-            "workstation": dict(pool="pool:local", last=now - 1.0, stale=False, paused=False, caps=["bwrap"], ram=128.0, load1m=6.4),
-            "gpu-node-a": dict(pool="pool:a800", last=now - 0.8, stale=False, paused=False, caps=["bwrap"], ram=1024.0, load1m=62.0 if storm else (74.0 if guard else 32.0)),
-            "gpu-node-b": dict(pool="pool:h200", last=now - 1.1, stale=False, paused=False, caps=["bwrap"], ram=512.0, load1m=34.0 if storm else 14.2),
-            "cloud-pool": dict(pool="pool:drive", last=now - 1.5, stale=False, paused=False, caps=["colab"], ram=0.0, load1m=4.2 if storm else 2.1),
-        }
-        alerts = []
-        if guard:
-            alerts.append(dict(id="guard-bad-decode", kind="cpu_bound", line="systems", host="gpu-node-a", level="crit", ts=now - 20,
-                               msg="[4m Waste Guard] bad-decode-f0 & f1: 9.1% GPU util while saturating 16/16 CPU cores -> auto-held 6 queued siblings (kind=perf); 0 running jobs killed."))
-        elif not storm:
-            alerts.append(dict(id="demo-h200-idle", kind="idle_hint", line="nlp", host="gpu-node-b", level="info", ts=now - 900,
-                               msg="gpu-node-b/1 (H200 141G) is idle — ready for large-VRAM training or multi-seed fan-out."))
-
-        progress = {
-            "nlp-eval-val-v4": dict(done=p_done(620, 1000, 0.4), total=1000, stage="eval", ts=now, t0=now - 880),
-            "vis-vit-large-f0": dict(done=p_done(1420, 2000, 0.5), total=2000, stage="epoch 14/20", ts=now, t0=now - 2380),
-            "vis-vit-large-f1": dict(done=p_done(1380, 2000, 0.5), total=2000, stage="epoch 13/20", ts=now, t0=now - 2330),
-            "bio-ecg-packed-k12": dict(done=p_done(810, 1200, 0.4), total=1200, stage="packed 12 runs", ts=now, t0=now - 1680),
-            "nlp-qwen14b-sft-seed1": dict(done=p_done(1640, 2400, 0.45), total=2400, stage="sft step", ts=now, t0=now - 3080),
-        }
-        waste = dict(
-            t0=now - 43200, t1=now, refs=6,
-            total=dict(gpu_h=124.8, fail_h=0.6, cancel_h=0.4, stack_h=0.3, waste_h=1.3 if not guard else 2.1, stacked_h=4.2, stack_cov_h=4.2),
-            families=[
-                dict(family="vis-vit-large", line="vision", attempts=5, gpu_h=44.2, fail_h=0.4, cancel_h=0.0, stack_h=0.1, waste_h=0.5, eff=0.96, mfu=0.48),
-                dict(family="nlp-qwen14b-sft", line="nlp", attempts=3, gpu_h=48.6, fail_h=0.2, cancel_h=0.4, stack_h=0.0, waste_h=0.6, eff=0.98, mfu=0.55),
-                dict(family="bio-ecg-packed", line="bio", attempts=4, gpu_h=25.6, fail_h=0.0, cancel_h=0.0, stack_h=0.2, waste_h=0.2, eff=0.99, mfu=0.52),
-            ],
-        )
-        return dict(
-            ts=now, solve_ms=self.last_solve_ms, decisions=0, tasks=tasks, attempts=attempts,
-            hosts=hosts, slots=self._slots(), alerts=alerts, policy_revision=self.policy["revision"],
-            waste=waste, _progress=progress,
-        )
-
-    def _telemetry(self, now):
-        # Realistic multi-scale organic workload variation (slow training phases + subtle checkpoint dips)
-        t_min = (now - self.t0) / 60.0
-        w = 2.4 * math.sin(t_min * 0.23) + 1.5 * math.cos(t_min * 0.61 + 0.7) + 0.7 * math.sin(t_min * 1.73)
-        w2 = 2.8 * math.cos(t_min * 0.19 + 1.1) + 1.4 * math.sin(t_min * 0.53) + 0.6 * math.cos(t_min * 1.41)
-        dip = -4.5 if (int(abs(t_min)) % 19 == 0) else 0.0
-        snap = self._snapshot(now)
-        prog = snap["_progress"]
-        storm, guard, fixed = self.mode == "storm", self.mode == "guard", self.mode == "fixed"
-
-        a800_gpus = [
-            {"i": "0", "name": "NVIDIA A800-SXM4-80GB", "used": 25100, "total": 81920, "util": round(max(65.0, min(99.0, 92 + w * 0.6 + dip * 0.4)), 1), "temp": 63},
-            {"i": "1", "name": "NVIDIA A800-SXM4-80GB", "used": 24700, "total": 81920, "util": round(max(65.0, min(99.0, 90 + w2 * 0.6)), 1), "temp": 61},
-            {"i": "2", "name": "NVIDIA A800-SXM4-80GB", "used": 24900 if (storm or fixed) else 420, "total": 81920, "util": round((94 if fixed else 92) - w * 0.4, 1) if (storm or fixed) else 0.0, "temp": 63 if (storm or fixed) else 34},
-            {"i": "3", "name": "NVIDIA A800-SXM4-80GB", "used": 37600, "total": 81920, "util": round(max(70.0, min(99.0, 95 + w * 0.35)), 1), "temp": 66},
-            {"i": "4", "name": "NVIDIA A800-SXM4-80GB", "used": 24500 if storm else (14300 if guard else (14600 if fixed else 420)), "total": 81920, "util": round(91 + w2 * 0.4, 1) if storm else (9.1 if guard else (94.2 if fixed else 0.0)), "temp": 62 if (storm or fixed) else 41},
-            {"i": "5", "name": "NVIDIA A800-SXM4-80GB", "used": 24700 if storm else (14300 if guard else 420), "total": 81920, "util": round(90 - w * 0.3, 1) if storm else (8.8 if guard else 0.0), "temp": 61 if storm else 39},
-            {"i": "6", "name": "NVIDIA A800-SXM4-80GB", "used": 39200 if storm else (48000 if self.mode == "lend" else 420), "total": 81920, "util": round(93 + w * 0.3, 1) if storm else (78.0 if self.mode == "lend" else 0.0), "temp": 64 if (storm or self.mode == "lend") else 34},
-            {"i": "7", "name": "NVIDIA A800-SXM4-80GB", "used": 61200, "total": 81920, "util": round(86.0 + w2 * 0.4, 1), "temp": 65},
-        ]
-        gproc_a = {g["i"]: {"exact": True, "own_mib": 0 if (g["i"] == "7" or (g["i"] == "6" and self.mode == "lend") or g["used"] < 1000) else g["used"]} for g in a800_gpus}
-
-        h200_gpus = [
-            {"i": "0", "name": "NVIDIA H200 NVL", "used": 96870, "total": 143771, "util": round(96 + w * 0.3, 1), "temp": 67},
-            {"i": "1", "name": "NVIDIA H200 NVL", "used": 110800 if storm else 512, "total": 143771, "util": round(97 - w * 0.2, 1) if storm else 0.0, "temp": 68 if storm else 33},
-        ]
-        gproc_b = {"0": {"exact": True, "own_mib": 96870}, "1": {"exact": True, "own_mib": 110800 if storm else 0}}
-
-        cloud_gpus = [{"i": "0", "name": "Colab-L4", "used": 16800 if storm else 14950, "total": 23040, "util": round((88 if storm else 81) + w2 * 0.5, 1), "temp": 56}]
-        if storm:
-            cloud_gpus.append({"i": "1", "name": "Colab-L4", "used": 15460, "total": 23040, "util": round(85 + w * 0.4, 1), "temp": 55})
-
-        return {
-            "workstation": {
-                "ts": now, "own_whole": True, "cpu_busy_pct": round(26.0 + w, 1), "cpu_cores": 32,
-                "cpu_own_cores": 5.8, "load1": round(5.8 + w * 0.2, 2), "mem_total_gb": 128.0, "mem_avail_gb": 86.5,
-                "progress": {"nlp-eval-val-v4": prog["nlp-eval-val-v4"]},
-                "gpus": [{"i": "0", "name": "NVIDIA GeForce RTX 5090", "used": 18640, "total": 32607, "util": round(86 + w, 1), "temp": 64}],
-            },
-            "gpu-node-a": {
-                "ts": now, "own_whole": False, "cpu_busy_pct": round((68.0 if storm else (86.0 if guard else 34.0)) + w2, 1), "cpu_cores": 128,
-                "cpu_own_cores": 64.0 if storm else (68.0 if guard else 36.0), "load1": round((64.0 if storm else (74.0 if guard else 32.0)) + w2, 2),
-                "mem_total_gb": 1024.0, "mem_avail_gb": 480.0 if storm else 640.0,
-                "progress": {k: prog[k] for k in ("vis-vit-large-f0", "vis-vit-large-f1", "bio-ecg-packed-k12")},
-                "gproc": gproc_a, "gpus": a800_gpus,
-            },
-            "gpu-node-b": {
-                "ts": now, "own_whole": False, "cpu_busy_pct": round((44.0 if storm else 22.0) + w * 0.5, 1), "cpu_cores": 96,
-                "cpu_own_cores": 34.0 if storm else 12.2, "load1": round((34.0 if storm else 14.5) + w * 0.3, 2),
-                "mem_total_gb": 512.0, "mem_avail_gb": 310.0 if storm else 398.0,
-                "progress": {"nlp-qwen14b-sft-seed1": prog["nlp-qwen14b-sft-seed1"]},
-                "gproc": gproc_b, "gpus": h200_gpus,
-            },
-            "cloud-pool": {
-                "ts": now, "own_whole": True, "cpu_busy_pct": 38.0 if storm else 22.0, "cpu_cores": 32,
-                "mem_total_gb": 64.0, "mem_avail_gb": 42.0, "gpus": cloud_gpus,
-            },
-        }
-
-    def get(self, path, timeout=20.0):
-        now = time.time() + self.clock_offset
-        if path == "/v1/snapshot":
-            s = self._snapshot(now)
-            s.pop("_progress", None)
-            return s
-        if path == "/v1/telemetry":
-            return {"now": now, "hosts": self._telemetry(now)}
-        if path == "/v1/policy":
-            return copy.deepcopy(self.policy)
+            self.placed, ms = self._solve(now)
+            return {"placed": len(self.placed), "jobs": len(STORM), "ms": ms}
+        if action == "lend":
+            self.post("/v1/policy", {"patch": {"cards": {"gpu-node-a/6": {"state": "lent", "note": "For a partner, two hours"}}}, "actor": "demo"})
+        if action == "reset":
+            self.policy = {**copy.deepcopy(POLICY), "revision": self.policy["revision"] + 1}
         return {}
 
-    def post(self, path, obj):
-        if path != "/v1/policy":
-            return 404, {"error": "demo only supports /v1/policy"}
-        with self._policy_lock:
-            candidate = copy.deepcopy(self.policy)
+    def _solve(self, now):
+        """Let the real solver place the storm on what is free: {job: slot}, and how long it took in milliseconds."""
+        access = self.policy["gpu_access"]
+        slots = [SlotV(f"{name}/{i}", name, str(i), node["tier"], node["limit"]) for name, node in NODES.items() for i in range(node["n"])
+                 if machine_policy.gpu_state(access.get(name, {}).get(str(i))) == "use"]
+        slots += [SlotV(f"{name}/cpu", name, None, "cpu") for name in NODES] + [SlotV(f"cloud-pool/{i}", "cloud-pool", i, *CLOUD[i]) for i in "01"]
+        hosts = {name: HostV(name, node["pool"], node["cpu"], node["ram"], cpu_phys=node["cpu"]) for name, node in NODES.items()}
+        hosts["cloud-pool"] = HostV("cloud-pool", "pool:drive", 32, caps=frozenset({"colab"}), cpu_phys=32)
+        running = tuple(RunV(j.name, j.name, f"{j.machine}/{j.gpu or 'cpu'}", j.machine, j.line, 3, Req(j.gib, 0, j.cpu, 16), j.start) for j in self.jobs(now))
+        tasks = tuple(TaskV(name, line, 3, Req(gib, 0, cpu, 24), now, family=name.rsplit("-", 1)[0], kind=kind,
+                            requires_cap=frozenset({"colab"} if line == "systems" else ())) for name, line, gib, cpu, _, _, kind in STORM)
+        machines = self.policy["machines"]
+        params = {"cpu_control_hosts": ("workstation",), "prime_hosts": ("workstation",),
+                  "host_mode_params": {h: {**machine_policy.MODE_TABLE[row["mode"]], **machine_policy.mode_settings(self.policy, h, row["mode"])} for h, row in machines.items()},
+                  "host_baseline": {h: row["base_cards"] for h, row in machines.items()}}
+        started = time.perf_counter()
+        decisions = solver.solve(Snapshot(tuple(slots), hosts, tasks, running, line_weights=self.policy["line_weights"], params=params), now)
+        return {d.task: d.slot for d in decisions if d.kind == "run"}, round((time.perf_counter() - started) * 1000, 2)
+
+    def jobs(self, now):
+        """The jobs that run now. One that is done starts again."""
+        jobs = []
+        for j in RUNNING:
+            length, start = 60 * (j.end - j.start), self.opened + 60 * j.start
+            start += (now - start) // length * length
+            jobs.append(j._replace(start=start, end=start + length))
+        for name, line, gib, cpu, minutes, util, _ in STORM:
+            if name in self.placed:
+                machine, _, gpu = self.placed[name].partition("/")
+                jobs.append(Job(machine, gpu if gib else None, self.since, self.since + 60 * minutes, name, line, gib, cpu, util, "storm"))
+        name, cpu, util = {"guard": ("bad-decode-f", 16, 9), "fixed": ("bad-decode-perfkit-f", 8, 94)}.get(self.scene, ("", 0, 0))
+        if name:
+            jobs += [Job("gpu-node-a", str(4 + i), self.since - 290, self.since + 3300, f"{name}{i}", "systems", 14, cpu, util, "decode-exp") for i in range(2)]
+        return jobs
+
+    def others(self):
+        access = self.policy["gpu_access"]
+        return {(name, i): use for (name, i), use in OTHERS.items() if machine_policy.gpu_state(access.get(name, {}).get(i)) == "lent"}
+
+    def get(self, path, timeout=None):
+        now = time.time()
+        if path == "/v1/policy":
+            return copy.deepcopy(self.policy)
+        return self.snapshot(now) if path == "/v1/snapshot" else {"hosts": self.telemetry(now)}
+
+    def post(self, path, body):
+        with self.lock:
+            policy = copy.deepcopy(self.policy)
             try:
-                machine_policy.check_policy_revision(obj.get("expect_revision"), candidate["revision"])
-                counts = {m: len(row["gpu_priority"]) for m, row in candidate["machines"].items()}
-                machine_policy.apply_policy_patch(candidate, obj["patch"], aliases={}, counts=counts, actor="demo-user")
-            except ValueError as exc:
-                return 409, {"error": str(exc)}
-            candidate["revision"] += 1
-            candidate["updated"] = time.strftime("%F %T")
-            self.policy = candidate
-            return 200, {"revision": self.policy["revision"]}
+                machine_policy.apply_policy_patch(policy, body["patch"], aliases={}, counts={name: node["n"] for name, node in NODES.items()}, actor=body["actor"])
+            except ValueError as error:
+                return 400, {"error": str(error)}
+            policy.update(revision=policy["revision"] + 1, updated=time.strftime("%F %T"))
+            self.policy = policy
+            return 200, {"revision": policy["revision"]}
+
+    def snapshot(self, now):
+        def task(name, line, gib, cpu, card, **more):
+            return dict(line=line, gpu_gib=math.floor(gib), cpu=cpu, card=card, family=name.rsplit("-", 1)[0], **BY.get(line, {}), **more)
+
+        jobs = self.jobs(now)
+        tasks = {j.name: task(j.name, j.line, j.gib, j.cpu, j.card, state="running") for j in jobs}
+        tasks.update({name: task(name, line, gib, cpu, card, state="pending", after=after, submit_ts=self.opened - 1200) for name, line, gib, cpu, card, after in WAITING})
+        if self.scene == "storm":
+            tasks.update({name: task(name, line, gib, cpu, "storm", state="pending", submit_ts=self.since, why="Every GPU that it fits on is in use")
+                          for name, line, gib, cpu, *_ in STORM if name not in self.placed})
+        if self.scene == "guard":
+            tasks.update({f"bad-decode-f{i}": task("bad-decode-f0", "systems", 14, 16, "decode-exp", state="pending", submit_ts=self.since - 295,
+                                                   why="Held back: this kind of job keeps a GPU only 9% busy") for i in range(2, 8)})
+        on_cloud = {j.gpu for j in jobs if j.machine == "cloud-pool"}
+        slots = {f"{name}/{i}": dict(host=name, index=str(i), tier=node["tier"], vram=node["limit"], state="up") for name, node in NODES.items() for i in range(node["n"])}
+        slots.update({f"cloud-pool/{i}": dict(host="cloud-pool", index=i, tier=tier, vram=gib, state="up" if i in on_cloud else "acquirable") for i, (tier, gib) in CLOUD.items()})
+        alerts = [dict(id="outputs", line="bio", level="warn", ts=self.opened - 900,
+                       msg="bio-ecg-eval-k11 has finished, but it did not write results/ecg/k11.json. Run it again with `xctl retry bio-ecg-eval-k11`.")]
+        if self.scene == "guard":
+            alerts.insert(0, dict(id="guard-bad-decode", line="systems", level="crit", ts=self.since,
+                                  msg="bad-decode-f0 and bad-decode-f1 keep their GPUs 9% busy and use all of their 16 CPU cores. Six waiting jobs of this kind are held back."))
+        return dict(
+            ts=now, tasks=tasks, slots=slots, alerts=[dict(alert, host="gpu-node-a") for alert in alerts],
+            throughput=[dict(family="vis-vit-large", tier="80g", by_n={"1": 0.58, "2": 0.41, "3": 0.28}), dict(family="bio-ecg-packed", tier="80g", by_n={"1": 0.48})],
+            hosts={**{name: dict(pool=node["pool"], last=now, stale=False) for name, node in NODES.items()}, "cloud-pool": dict(pool="pool:drive", last=now, caps=["colab"])},
+            attempts={f"{j.name}~{j.start:.0f}": dict(task=j.name, host=j.machine, slot=f"{j.machine}/{j.gpu or 'cpu'}", state="running", started_ts=j.start,
+                                                      booked=dict(vram=j.gib, cpu=j.cpu), receipt=self.receipt(j),
+                                                      goodput=dict(eff=0.97, mfu=round(j.util / 190, 2), n=1) if j.util > 50 else {}) for j in jobs},
+            waste=dict(total=dict(gpu_h=124.8, fail_h=0.6, cancel_h=0.4, stack_h=0.3, stacked_h=4.2, stack_cov_h=4.2), families=[
+                dict(family="nlp-qwen14b-sft", gpu_h=48.6, fail_h=0.2, cancel_h=0.4, stack_h=0.0, waste_h=0.6, eff=0.98),
+                dict(family="vis-vit-large", gpu_h=44.2, fail_h=0.4, cancel_h=0.0, stack_h=0.1, waste_h=0.5, eff=0.96),
+                dict(family="bio-ecg-packed", gpu_h=25.6, fail_h=0.0, cancel_h=0.0, stack_h=0.2, waste_h=0.2, eff=0.99)]))
+
+    @staticmethod
+    def receipt(job):
+        return {"rate_per_s": REPORTED[job.name][0] / (job.end - job.start)} if job.name in REPORTED else {}
+
+    def telemetry(self, now):
+        jobs, others, t = self.jobs(now), self.others(), (now - self.opened) / 60
+        out = {"cloud-pool": dict(recv=now, gpus=[dict(i=j.gpu, used=1024 * j.gib, util=j.util) for j in jobs if j.machine == "cloud-pool"])}
+        for n, (name, node) in enumerate(NODES.items()):
+            here = [j for j in jobs if j.machine == name]
+            wave = 2.4 * math.sin(t * 0.23 + n) + 1.5 * math.cos(t * 0.61 + n) + 0.7 * math.sin(t * 1.73)
+            gpus, processes = [], {}
+            for i in map(str, range(node["n"])):
+                mine, (gib, busy, user) = [j for j in here if j.gpu == i], others.get((name, i), (0, 0, ""))
+                own, util = sum(j.gib for j in mine), sum(j.util for j in mine) + busy
+                util = round(max(0, min(99, util + 0.6 * wave)), 1) if util else 0.0
+                gpus.append(dict(i=i, name=node["gpu"], used=1024 * min(node["total"], own + gib + 0.4), total=1024 * node["total"], util=util, temp=round(34 + 0.33 * util)))
+                processes[i] = dict(exact=True, own_mib=1024 * own, other_procs=[dict(user=user, pid=4242, comm="python", mib=1024 * gib)] if gib else [])
+            cores = 0.9 * sum(j.cpu for j in here)
+            used = 0.14 * node["ram"] + 14 * len(here)
+            out[name] = dict(
+                recv=now, own_whole=name == "workstation", gpus=gpus, gproc=processes, cpu_cores=node["cpu"], cpu_own_cores=round(cores, 1),
+                cpu_busy_pct=round(min(98, 100 * cores / node["cpu"] + 8 + wave), 1), load1=round(cores + 0.08 * node["cpu"], 1), mem_total_gb=node["ram"],
+                mem_avail_gb=node["ram"] - used, mem_own_gb=14 * len(here), disks=[dict(path="/data", total_gb=node["disk"], free_gb=round(node["disk"] * (0.44 - 0.1 * n)))],
+                cpu_by_job={j.name: round(0.9 * j.cpu, 1) for j in here},
+                progress={j.name: dict(done=int(REPORTED[j.name][0] * (now - j.start) / (j.end - j.start)), total=REPORTED[j.name][0], stage=REPORTED[j.name][1], ts=now, t0=j.start)
+                          for j in here if j.name in REPORTED})
+        return out
 
 
-def seed_demo_history(st, minutes=360):
-    """Pre-fill realistic historical frames, KPIs, and completed jobs so Trends and Timeline shine immediately."""
-    now = time.time()
-    hub = st.hub
-    st.policy = hub.get("/v1/policy")
-    base_snap = hub.get("/v1/snapshot")
-    base_tele = hub.get("/v1/telemetry")["hosts"]
-    with st.hist.lock:
-        for m in range(minutes, 0, -1):
-            t = int((now - m * 60) // 60) * 60
-            tele = hub._telemetry(t)
-            _, frames = st.ad.machines(base_snap, tele, st.policy, t)
-            for h, fr in frames.items():
-                fr = dict(fr, ts=t)
-                st.hist.db.execute("INSERT OR REPLACE INTO frame VALUES (?,?,?)", (h, t, json.dumps(fr, ensure_ascii=False)))
-            kpi = {
-                "alerts": 1, "available_cards": 10, "available_gib": 954.0, "backfill": 0,
-                "colab_total_gib": 22.5, "colab_used_gib": 14.6, "coverage": 4, "idle_cards": 4,
-                "notified": 0, "own_cards": 5, "own_gib": round(210.0 + 14.0 * math.sin(m / 18.0), 1),
-                "placeable_gib": 490.0, "pool_mem_pct": round(46.0 + 5.0 * math.cos(m / 24.0), 1),
-                "pool_util": round(56.0 + 8.0 * math.sin(m / 15.0), 1), "queued": 2, "running": 7,
-                "total_cards": 11, "waiting_dep": 2,
-            }
-            st.hist.db.execute("INSERT OR REPLACE INTO kpi VALUES (?,?)", (t, json.dumps(kpi)))
-        hist_jobs = [
-            ("workstation", "0", 16.5, 13.0, "nlp-eval-val-v2", "nlp", 16.0, 6),
-            ("workstation", "0", 11.5, 8.2, "sys-kernel-bench-r3", "systems", 14.0, 4),
-            ("workstation", "0", 6.5, 2.5, "nlp-eval-val-v3", "nlp", 18.0, 6),
-            ("gpu-node-a", "0", 18.0, 11.0, "vis-pretrain-s0", "vision", 42.0, 8),
-            ("gpu-node-a", "0", 10.5, 4.0, "vis-finetune-f0", "vision", 28.0, 8),
-            ("gpu-node-a", "1", 17.5, 10.2, "vis-pretrain-s1", "vision", 42.0, 8),
-            ("gpu-node-a", "1", 9.8, 3.6, "vis-finetune-f1", "vision", 28.0, 8),
-            ("gpu-node-a", "2", 16.0, 9.0, "bio-ecg-sweep-k16", "bio", 32.0, 8),
-            ("gpu-node-a", "2", 8.5, 3.2, "vis-finetune-f2", "vision", 28.0, 8),
-            ("gpu-node-a", "3", 15.0, 7.5, "bio-ppg-pretrain", "bio", 36.0, 8),
-            ("gpu-node-a", "3", 6.8, 2.0, "bio-ecg-eval-v2", "bio", 22.0, 8),
-            ("gpu-node-b", "0", 17.0, 9.5, "nlp-qwen14b-sft-seed0", "nlp", 92.0, 12),
-            ("gpu-node-b", "0", 8.8, 3.4, "nlp-qwen14b-dpo-r1", "nlp", 98.0, 12),
-            ("gpu-node-b", "1", 14.0, 6.2, "nlp-qwen32b-eval-v1", "nlp", 112.0, 12),
-        ]
-        for h, g, h0, h1, name, line, vram, cpu in hist_jobs:
-            t_start, t_end = now - h0 * 3600, now - h1 * 3600
-            doc = dict(name=name, attempt=f"{name}~1", gpu=g, gib=vram, gpu_gib=vram, cpu=cpu, line=line,
-                       card=f"{line}-exp", t0=t_start, est_h=round(h0 - h1, 1), state="done")
-            st.hist.db.execute("INSERT OR REPLACE INTO job VALUES (?,?,?,?,?,?)",
-                               (f"{name}~1", h, g, t_start, t_end, json.dumps(doc)))
-        st.hist.db.commit()
-    for s in range(180, 0, -1):
-        t = now - s * 10
-        tele = hub._telemetry(t)
-        _, frames = st.ad.machines(base_snap, tele, st.policy, t)
-        for h, fr in frames.items():
-            st.hist.ring[h].append(dict(fr, ts=t))
-    st.set(base_snap, base_tele)
+def seed_history(st, hours=24):
+    """Invent the last day up to the jobs that run when the demo opens."""
+    now, hub, nodes = st.hub.opened, st.hub, {**NODES, "cloud-pool": dict(n=1, gpu="L4", total=22.0, tier="24g", cpu=None, rented=True)}
+    running = hub.jobs(now)
+    starts = {(j.machine, j.gpu): j.start for j in running}
+    jobs = past.invent_jobs(nodes, hub.others(), now - hours * 3600, lambda machine, gpu: starts.get((machine, gpu), now - 1800))
+    past.write(st.hist, nodes, hub.others(), jobs + running, now - hours * 3600, now)
+    st.hist.load_recent(now)
+    st.refresh()

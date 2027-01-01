@@ -1,261 +1,220 @@
-"""End-to-end tests for the Hub-direct Web Panel + interactive --demo mode + bilingual assets + live policy editing."""
+"""The dashboard's web server with the invented cluster of `x-sched demo`: pages, answers, scenes and writes."""
+import gzip
+import http.client
 import json
+import re
+import signal
+import socket
+import subprocess
+import sys
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
 
-from x_sched.panel import server as P
-from x_sched.panel.adapter import Adapter, queue_rows
-
-
-class QueueTests(unittest.TestCase):
-    def test_the_queue_has_only_jobs_that_have_not_started(self):
-        states = ("pending", "running", "verifying_outputs", "outputs_missing", "done", "failed", "cancelled")
-        rows = queue_rows({"tasks": {state: {"state": state} for state in states}}, {}, Adapter({}, {}), 0.0)
-        self.assertEqual([r["name"] for r in rows], ["pending"])
+from x_sched.panel import demo, server
+from x_sched.panel.adapter import Adapter
+from x_sched.panel.history import History
+from x_sched.panel.state import State
 
 
 class PanelDemoTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.srv = P.make_server(["--demo", "--bind", "127.0.0.1", "--port", "0"])
+        cls.srv = server.make_server(["--demo", "--bind", "127.0.0.1", "--port", "0"])
         cls.port = cls.srv.server_port
         cls.base = f"http://127.0.0.1:{cls.port}"
-        cls.t = threading.Thread(target=cls.srv.serve_forever, daemon=True)
-        cls.t.start()
+        threading.Thread(target=cls.srv.serve_forever, args=(0.02,), daemon=True).start()
 
     @classmethod
     def tearDownClass(cls):
         cls.srv.shutdown()
         cls.srv.server_close()
 
-    def _get(self, path):
-        with urllib.request.urlopen(self.base + path, timeout=10) as r:
-            return r.status, r.headers.get("Content-Type", ""), r.read()
-
-    def _post(self, path, obj, headers=None):
-        req = urllib.request.Request(
-            self.base + path,
-            data=json.dumps(obj).encode(),
-            method="POST",
-            headers={"Content-Type": "application/json", **(headers or {})},
-        )
-        with urllib.request.urlopen(req, timeout=10) as r:
-            return r.status, json.loads(r.read())
-
-    def test_a_bad_number_in_the_address_gets_an_answer(self):
-        for path in ("/api/snapshot?offset=x", "/api/trends?width=wide", "/api/timeline?begin=yesterday"):
-            with self.assertRaises(urllib.error.HTTPError) as e:
-                self._get(path)
-            self.assertEqual(e.exception.code, 400, path)
-            self.assertIn("error", json.loads(e.exception.read()))
-
-    def test_index_config_and_bilingual_demo_assets_served(self):
-        st, ct, body = self._get("/")
-        self.assertEqual(st, 200)
-        self.assertIn("text/html", ct)
-        self.assertIn(b"dynamic-cluster-theme", body)
-        self.assertIn(b"activeLineInfo", body)
-        self.assertIn(b"data-legend-line", body)
-        self.assertIn(b"/static/i18n-runtime.js", body)
-        self.assertIn(b"/static/demo-bar.js", body)
-        self.assertIn(b"/static/polish.css", body)
-
-        for asset, want_ct in (
-            ("/static/i18n-runtime.js", "javascript"),
-            ("/static/demo-bar.js", "javascript"),
-            ("/static/polish.css", "css"),
-        ):
-            st_a, ct_a, raw_a = self._get(asset)
-            self.assertEqual(st_a, 200, asset)
-            self.assertIn(want_ct, ct_a)
-            self.assertGreater(len(raw_a), 500)
-
-        st2, ct2, cfg_js = self._get("/api/config.js")
-        self.assertEqual(st2, 200)
-        self.assertIn("text/javascript", ct2)
-        self.assertTrue(cfg_js.startswith(b"window.__DASH_CONFIG="))
-        cfg = json.loads(cfg_js[len(b"window.__DASH_CONFIG="):-1])
-        self.assertTrue(cfg["demo"])
-        self.assertEqual(cfg["order"], ["workstation", "gpu-node-a", "gpu-node-b", "cloud-pool"])
-        self.assertIn("zh", cfg["i18n"])
-
-    def test_live_snapshot_trends_kpi_and_timeline_endpoints(self):
-        for ep in (
-            "/api/live",
-            "/api/live-gpu",
-            "/api/snapshot",
-            "/api/policy",
-            "/api/kpi-history?range=6h",
-            "/api/trends?range=6h&metric=gpu",
-            "/api/history?range=30m",
-            "/api/timeline?range=6h",
-            "/api/core",
-        ):
-            st, _, raw = self._get(ep)
-            self.assertEqual(st, 200, ep)
-            data = json.loads(raw)
-            self.assertIsInstance(data, dict, ep)
-
-        snap = json.loads(self._get("/api/snapshot")[2])
-        self.assertGreaterEqual(len(snap["machines"]), 4)
-        self.assertGreaterEqual(snap["queue_page"]["total"], 8)
-
-        tl = json.loads(self._get("/api/timeline?range=6h")[2])
-        self.assertGreaterEqual(len(tl["lanes"]), 10)
-
-    def test_demo_scenarios_run_real_solver_and_mutate_state(self):
-        # 1. Storm invokes real x-kernel solver
-        st, res = self._post("/api/demo/action", {"action": "storm"})
-        self.assertEqual(st, 200)
-        self.assertTrue(res["ok"])
-        self.assertEqual(res["mode"], "storm")
-        self.assertGreater(res["solve_ms"], 0.0)
-        self.assertIn("x-kernel solved 18 mixed jobs", res["banner"]["en"])
-        self.assertIn("x-kernel", res["banner"]["zh"])
-        snap_storm = json.loads(self._get("/api/snapshot")[2])
-        self.assertGreaterEqual(snap_storm["queue_page"]["total"], 16)
-
-        # 2. 4m Waste Guard pauses 6 queued siblings & raises critical alert
-        _, res_g = self._post("/api/demo/action", {"action": "guard"})
-        self.assertEqual(res_g["mode"], "guard")
-        snap_g = json.loads(self._get("/api/snapshot")[2])
-        self.assertTrue(any(a.get("key") == "guard-bad-decode" for a in snap_g["alerts"]))
-
-        # 3. perf_kit fix clears alert & resumes
-        _, res_f = self._post("/api/demo/action", {"action": "fix"})
-        self.assertEqual(res_f["mode"], "fixed")
-        snap_f = json.loads(self._get("/api/snapshot")[2])
-        self.assertFalse(any(a.get("key") == "guard-bad-decode" for a in snap_f["alerts"]))
-
-        # 4. Lend marks A800 GPU 6 lent
-        _, res_l = self._post("/api/demo/action", {"action": "lend"})
-        self.assertEqual(res_l["mode"], "lend")
-        pol = json.loads(self._get("/api/policy")[2])
-        self.assertEqual(pol["policy"]["gpu_access"]["gpu-node-a"]["6"]["state"], "lent")
-
-        # 5. Reset returns clean baseline
-        _, res_r = self._post("/api/demo/action", {"action": "reset"})
-        self.assertEqual(res_r["mode"], "baseline")
-
-    def test_interactive_policy_dry_run_and_apply(self):
-        tok = json.loads(self._get("/api/write-token")[2])["token"]
-        _, res = self._post(
-            "/api/policy/apply",
-            {
-                "dry_run": False,
-                "gpu_access_request": {
-                    "changes": [{"machine": "gpu-node-a", "gpu": "6", "state": "lent", "note": "demo-test"}]
-                },
-            },
-            headers={"Origin": self.base, "X-Policy-Token": tok},
-        )
-        self.assertEqual(res["dry_run"], False)
-        self.assertGreater(res["revision"], 12)
-        pol = json.loads(self._get("/api/policy")[2])
-        self.assertEqual(pol["policy"]["gpu_access"]["gpu-node-a"]["6"]["state"], "lent")
-        # Reset back to baseline for order independence
-        self._post("/api/demo/action", {"action": "reset"})
-
-    def test_http11_keepalive_etag_and_immutable_assets(self):
-        import http.client
-
-        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+    def get(self, path, want=200):
         try:
-            conn.request("GET", "/", headers={"Accept-Encoding": "gzip"})
-            r1 = conn.getresponse()
-            body1 = r1.read()
-            fd1 = conn.sock.fileno()
-            etag = r1.getheader("ETag")
-            self.assertEqual(r1.status, 200)
-            self.assertTrue(etag)
-            self.assertIn(b"window.__DASH_CONFIG=", body1 if r1.getheader("Content-Encoding") != "gzip" else __import__("gzip").decompress(body1))
+            with urllib.request.urlopen(self.base + path, timeout=10) as r:
+                code, headers, body = r.status, r.headers, r.read()
+        except urllib.error.HTTPError as e:
+            code, headers, body = e.code, e.headers, e.read()
+        self.assertEqual(code, want, path)
+        return json.loads(body) if headers["Content-Type"].startswith("application/json") else body.decode()
 
-            # Second GET on the exact same persistent HTTP/1.1 TCP connection returns 304 (0 bytes)
-            conn.request("GET", "/", headers={"If-None-Match": etag})
-            r2 = conn.getresponse()
-            body2 = r2.read()
-            self.assertEqual(r2.status, 304)
-            self.assertEqual(body2, b"")
-            self.assertEqual(conn.sock.fileno(), fd1)
+    def post(self, path, body, want=200, **headers):
+        headers = {"Content-Type": "application/json", "Origin": self.base, "X-Policy-Token": self.get("/api/write-token")["token"], **headers}
+        try:
+            with urllib.request.urlopen(urllib.request.Request(self.base + path, json.dumps(body).encode(), headers), timeout=10) as r:
+                code, answer = r.status, json.loads(r.read())
+        except urllib.error.HTTPError as e:
+            code, answer = e.code, json.loads(e.read())
+        self.assertEqual(code, want, answer)
+        return answer
 
-            # Versioned static asset gets immutable Cache-Control + ETag 304
-            conn.request("GET", "/static/polish.css?v=test123")
-            r3 = conn.getresponse()
-            r3.read()
-            self.assertEqual(r3.status, 200)
-            self.assertIn("immutable", r3.getheader("Cache-Control", ""))
-            self.assertEqual(conn.sock.fileno(), fd1)
-        finally:
-            conn.close()
+    def test_the_page_has_its_configuration_and_the_versions_of_its_files(self):
+        page = self.get("/")
+        config = json.loads(re.search(r'<script id="config" type="application/json">(.*?)</script>', page)[1])
+        self.assertEqual((config["demo"], config["order"]), (True, ["workstation", "gpu-node-a", "gpu-node-b", "cloud-pool"]))
+        modules = json.loads(re.search(r'<script type="importmap">(.*?)</script>', page)[1])["imports"]
+        self.assertIn("/static/js/main.js", modules)
+        for url in (*modules.values(), *re.findall(r'(?:href|src)="(/static/[^"]+)"', page)):
+            self.assertRegex(url, r"\?v=[0-9a-f]+$")
+            self.assertGreater(len(self.get(url)), 20, url)
+        self.assertEqual(server.in_script({"name": "</script>"}), '{"name":"<\\/script>"}')
 
-    def test_backlog_batch_machine_history_preloaded_css_and_sse_baseline(self):
-        import socket as _sock
-        self.assertGreaterEqual(P.FastThreadingHTTPServer.request_queue_size, 128)
-        code, hdrs, body = self._get("/")
-        self.assertEqual(code, 200)
-        self.assertIn(b'/api/trends?asset=trend-chart.css&v=', body)
+    def test_every_address_of_the_api_answers(self):
+        live = self.get("/api/live")
+        self.assertEqual(list(live["machines"]), ["workstation", "gpu-node-a", "gpu-node-b", "cloud-pool"])
+        self.assertLessEqual({g["own"] > 0 for g in live["machines"]["gpu-node-a"]["gpus"]}, {True, False})
+        self.assertEqual({line["id"] for line in live["lines"]} - {"other"}, {"vision", "nlp", "bio", "speech", "systems"})
+        snapshot = self.get("/api/snapshot?category=dependency")
+        self.assertEqual([j["name"] for j in snapshot["queue"]["rows"]], ["nlp-qwen14b-eval-agg", "bio-ecg-summary"])
+        self.assertEqual(self.get("/api/snapshot?category=running&machine=gpu-node-b")["queue"]["counts"]["running"], 1)
+        self.assertEqual(set(self.get("/api/gpu-history")), set(live["machines"]))
+        columns = self.get("/api/kpi-history")
+        self.assertEqual({len(column) for column in columns.values()}, {len(columns["ts"])})
+        now = time.time()
+        trends = self.get(f"/api/trends?metric=mem&begin={now - 21600:.0f}&end={now:.0f}&step=300")
+        self.assertEqual(({len(v) for v in trends["values"].values()}, trends["step"]), ({73 if now % 300 else 72}, 300))
+        machines = self.get(f"/api/timeline?begin={now - 21600:.0f}&end={now + 3600:.0f}")["machines"]
+        self.assertEqual([len(m["lanes"]) for m in machines], [2, 9, 3, 1])
+        self.assertTrue(all(any(lane["jobs"] for lane in m["lanes"]) for m in machines))
+        self.assertEqual(self.get("/api/policy")["machines"]["gpu-node-a"]["mode"], "balanced")
 
-        code, _, raw = self._get("/api/machine-history?host=all&range=1h")
-        self.assertEqual(code, 200)
-        data = json.loads(raw)
-        self.assertEqual(data["host"], "all")
-        self.assertIsInstance(data.get("hosts"), dict)
+    def test_wrong_addresses_get_an_answer(self):
+        for path in ("/api/snapshot?offset=x", "/api/trends?step=wide", "/api/trends?metric=mood", "/api/trends?begin=1&end=9999999999", "/api/trends?step=1",
+                     "/api/timeline?begin=yesterday", "/api/timeline?begin=5&end=5"):
+            self.assertIn("error", self.get(path, 400))
+        for path in ("/api/nothing", "/nothing", "/static/nothing.js", "/static/../server.py", "/api/personal"):
+            self.assertIn("error", self.get(path, 404))
 
-        with _sock.create_connection(("127.0.0.1", self.port), timeout=5) as s:
-            s.sendall(b"GET /api/dashboard-events HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
-            s.settimeout(1.4)
-            buf = b""
+    def test_a_gpu_is_lent_with_one_request(self):
+        before = self.get("/api/policy")["revision"]
+        answer = self.post("/api/policy", {"cards": {"gpu-node-a/5": {"state": "lent", "note": "for a test"}}})
+        self.assertGreater(answer["revision"], before)
+        gpu = self.get("/api/live")["machines"]["gpu-node-a"]["gpus"][5]
+        self.assertEqual((gpu["access"], gpu["note"], gpu["idle"]), ("lent", "for a test", False))
+        self.post("/api/demo", {"action": "reset"})
+        self.assertEqual(self.get("/api/live")["machines"]["gpu-node-a"]["gpus"][5]["access"], "use")
+
+    def test_writes_need_a_token_and_the_page_itself(self):
+        change = {"lines": {"nlp": {"weight": 2}}}
+        for want, headers in ((403, {"X-Policy-Token": "guess"}), (403, {"Origin": "http://elsewhere.example"}), (403, {"Content-Type": "text/plain"})):
+            self.assertEqual(self.post("/api/policy", change, want, **headers)["token"], "")
+        for path, body in (("/api/policy", {"lines": {"nlp": {"weight": -1}}}), ("/api/policy", {"cards": {"gpu-node-a/99": {"state": "off"}}}), ("/api/policy", [1]),
+                           ("/api/demo", {}), ("/api/nothing", {})):
+            answer = self.post(path, body, 409)
+            self.assertTrue(answer["error"] and answer["token"], "the page can try again")
+
+    def test_connections_stay_open_and_files_are_kept(self):
+        con = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        self.addCleanup(con.close)
+
+        def get(path, **headers):
+            con.request("GET", path, headers={k.replace("_", "-"): v for k, v in headers.items()})
+            answer = con.getresponse()
+            return answer, answer.read(), con.sock.fileno()
+
+        first, body, connection = get("/", Accept_Encoding="gzip")
+        self.assertIn(b'id="config"', gzip.decompress(body))
+        again, body, same = get("/", If_None_Match=first.getheader("ETag"))
+        self.assertEqual((again.status, body, same), (304, b"", connection))
+        kept, _, same = get("/static/favicon.svg?v=1")
+        self.assertEqual((kept.status, "immutable" in kept.getheader("Cache-Control"), same), (200, True, connection))
+        self.assertEqual(get("/static/favicon.svg")[0].getheader("Cache-Control"), "no-cache")
+
+    def test_the_body_of_a_refused_write_is_not_taken_for_the_next_request(self):
+        con = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        self.addCleanup(con.close)
+
+        def ask(method, path, body=None, **headers):
+            con.request(method, path, body, {"Content-Type": "application/json", **headers})
+            answer = con.getresponse()
+            return answer.status, answer.getheader("Connection"), json.loads(answer.read())
+
+        self.assertEqual(ask("POST", "/api/policy", b"{}", Origin="http://elsewhere")[:2], (403, None))
+        connection = con.sock
+        self.assertIn("machines", ask("GET", "/api/live")[2])
+        self.assertIs(con.sock, connection)
+        self.assertEqual(ask("POST", "/api/policy", b" " * 32769, Origin=self.base)[:2], (409, "close"))
+
+    def test_the_page_hears_of_a_new_snapshot(self):
+        with socket.create_connection(("127.0.0.1", self.port), timeout=5) as s:
+            s.sendall(b"GET /api/events HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            heard, until = b"", time.time() + 5
+            while b"retry: 1000" not in heard:
+                heard += s.recv(4096)
+            self.assertNotIn(b"event: changed", heard)
+            self.srv.state.version += 1
+            while b"event: changed" not in heard and time.time() < until:
+                heard += s.recv(4096)
+        self.assertIn(b"200 OK", heard)
+        self.assertIn(b"event: changed", heard)
+
+    def test_ctrl_c_ends_the_demo_without_a_traceback(self):
+        # A test run in the background ignores Ctrl-C, and its children would too.
+        self.addCleanup(signal.signal, signal.SIGINT, signal.signal(signal.SIGINT, signal.default_int_handler))
+        with subprocess.Popen([sys.executable, "-m", "x_sched", "demo", "--port", "0"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) as proc:
             try:
-                while True:
-                    chunk = s.recv(4096)
-                    if not chunk:
-                        break
-                    buf += chunk
-            except _sock.timeout:
-                pass
-        self.assertIn(b"200 OK", buf)
-        self.assertIn(b"retry: 1000", buf)
-        self.assertNotIn(b"event: changed", buf)
-
-    def test_demo_clean_sigint_shutdown_no_traceback(self):
-        import signal
-        import socket as _sock
-        import subprocess
-        import sys
-        import time
-
-        with _sock.socket() as s:
-            s.bind(("127.0.0.1", 0))
-            free_port = s.getsockname()[1]
-
-        proc = subprocess.Popen(
-            [sys.executable, "-m", "x_sched", "demo", "--port", str(free_port)],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-        )
-        try:
-            ready = False
-            for _ in range(40):
-                try:
-                    with urllib.request.urlopen(f"http://127.0.0.1:{free_port}/", timeout=1) as r:
-                        if r.status == 200:
-                            ready = True
-                            break
-                except Exception:
-                    time.sleep(0.15)
-            self.assertTrue(ready, "x-sched demo did not become ready")
-            proc.send_signal(signal.SIGINT)
-            out, _ = proc.communicate(timeout=5)
-            self.assertEqual(proc.returncode, 0, msg=f"rc={proc.returncode}\n{out}")
-            self.assertNotIn("Traceback", out)
-            self.assertNotIn("KeyboardInterrupt", out)
-        finally:
-            if proc.poll() is None:
+                self.assertIn("x-sched Panel: http://127.0.0.1:", proc.stdout.readline())
+                proc.send_signal(signal.SIGINT)
+                out, _ = proc.communicate(timeout=10)
+            finally:
                 proc.kill()
-                proc.wait()
+        self.assertEqual((proc.returncode, out), (0, ""))
+
+
+class SceneTests(unittest.TestCase):
+    """What the buttons of the demo do."""
+
+    def setUp(self):
+        self.hub = demo.DemoHub()
+        self.st = State(self.hub, History(":memory:"), Adapter(demo.DASHBOARD, {}))
+        self.st.refresh()
+
+    def play(self, action):
+        self.said = self.hub.play(action)
+        self.st.refresh()
+        return self.st.view()
+
+    def test_the_storm_shows_what_the_solver_decides(self):
+        view = self.play("storm")
+        storm = {name for name, *_ in demo.STORM}
+        placed = {j["name"]: j for row in view["machines"].values() for j in row["jobs"] if j["name"] in storm}
+        waiting = {j["name"] for j in view["queue"] if j["status"] == "resource"}
+        self.assertEqual((set(placed) | waiting, set(placed) & waiting), (storm, set()))
+        self.assertEqual((self.said["placed"], self.said["jobs"], self.said["ms"] > 0), (len(placed), 18, True))
+        self.assertGreater(len(placed), 10)
+        for name, node in demo.NODES.items():
+            gpus = view["machines"][name]["gpus"]
+            self.assertTrue(all(g["used"] <= node["total"] for g in gpus))
+            self.assertTrue(all(sum(j["gib"] for j in view["machines"][name]["jobs"] if j["gpu"] == g["i"]) <= node["limit"] for g in gpus))
+        self.assertFalse([j for j in placed.values() if j["gpu"] == "7"], "GPU 7 is lent")
+
+    def test_the_guard_holds_back_what_wastes_gpus(self):
+        view = self.play("guard")
+        self.assertEqual([a["level"] for a in view["alerts"]], ["crit", "warn"])
+        self.assertEqual(sorted(j["name"] for j in view["queue"] if j["name"].startswith("bad-decode") and j["status"] == "resource"), [f"bad-decode-f{i}" for i in range(2, 8)])
+        self.assertLess(view["machines"]["gpu-node-a"]["gpus"][4]["util"], 15)
+        view = self.play("fix")
+        self.assertNotIn("crit", [a["level"] for a in view["alerts"]])
+        self.assertGreater(view["machines"]["gpu-node-a"]["gpus"][4]["util"], 80)
+
+    def test_a_partner_uses_the_gpu_that_is_lent(self):
+        gpu = self.play("lend")["machines"]["gpu-node-a"]["gpus"][6]
+        self.assertEqual((gpu["access"], gpu["own"], [p["user"] for p in gpu["processes"]]), ("lent", 0, ["partner"]))
+        self.assertEqual(self.play("reset")["machines"]["gpu-node-a"]["gpus"][6]["access"], "use")
+
+    def test_jobs_go_on_and_start_again_when_they_are_done(self):
+        def progress():
+            return next(j for j in self.st.view()["machines"]["workstation"]["jobs"] if j["name"] == "nlp-eval-val-v4")
+
+        first = progress()
+        self.play("fast")
+        later = progress()
+        self.assertGreater(later["prog"]["pct"], first["prog"]["pct"] + 30)
+        self.play("fast")
+        self.assertGreater(progress()["t0"], later["t0"])
 
 
 if __name__ == "__main__":

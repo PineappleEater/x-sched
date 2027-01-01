@@ -384,7 +384,7 @@ class LentGpuTests(Base):
         self.assertTrue(self.hub.host_all_off("a"))
 
     def test_the_dashboard_shows_a_gpu_that_was_taken_back(self):
-        shown = lambda **setting: Adapter({}, {}).access(dict(gpu_access={"a": {"1": setting}}), "a", "1")["state"]
+        shown = lambda **setting: Adapter({}, {}).access(dict(gpu_access={"a": {"1": setting}}), "a", "1")["access"]
         self.assertEqual([shown(state="lent"), shown(state="on"), shown()], ["lent", "use", "use"])
 
 

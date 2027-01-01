@@ -10,27 +10,23 @@ import unittest
 import urllib.error
 import urllib.request
 
-from x_sched.panel import demo as _demo
+from x_sched.panel import demo
 from x_sched.panel import personal as _personal
 from x_sched.panel import server as _server
 from x_sched.panel.adapter import Adapter
 from x_sched.panel.history import History
-from x_sched.panel.policy_write import Writes
+from x_sched.panel.rules import Writes
 from x_sched.panel.state import State
 
 
 def _start_test_server(personal_cfg=None, dash_extra=None):
-    i18n = _server._default_i18n()
-    dash = _demo.demo_dash_config(i18n)
-    if dash_extra:
-        dash.update(dash_extra)
-    tmpl = _demo.demo_policy_template(dash)
-    st = State(_demo.DemoHub(), History(':memory:'), Adapter(dash, {}), tmpl)
+    dash = {**demo.DASHBOARD, **(dash_extra or {})}
+    st = State(demo.DemoHub(), History(':memory:'), Adapter(dash, {}))
     srv = _server.FastThreadingHTTPServer(
         ('127.0.0.1', 0),
         _server.make_handler(st, Writes(st), dash, personal_cfg=personal_cfg, login=_server._auth.Login(None, required=False)),
     )
-    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t = threading.Thread(target=srv.serve_forever, args=(0.02,), daemon=True)
     t.start()
     return srv, f'http://127.0.0.1:{srv.server_port}'
 
@@ -64,7 +60,7 @@ class PersonalPanelIsolationTest(unittest.TestCase):
             st_static, _, _ = _http_get(base + '/static/core-quota-stats.js')
             self.assertEqual(st_static, 404)
 
-            st_cfg, _, body_cfg = _http_get(base + '/api/config.js')
+            st_cfg, _, body_cfg = _http_get(base + '/')
             self.assertEqual(st_cfg, 200)
             self.assertIn('"personal_panel":{"enabled":false}', body_cfg)
             self.assertNotIn('snapshot_file', body_cfg)
@@ -120,8 +116,8 @@ class PersonalPanelIsolationTest(unittest.TestCase):
                 dash_extra={'personal_panel': {'enabled': True, 'snapshot_file': str(snap_p)}},
             )
             try:
-                # /api/config.js must expose enabled=true WITHOUT leaking filesystem paths
-                _, _, body_cfg = _http_get(base + '/api/config.js')
+                # The configuration in the page must expose enabled=true WITHOUT leaking filesystem paths
+                _, _, body_cfg = _http_get(base + '/')
                 self.assertIn('"personal_panel":{"enabled":true,"endpoint":"/api/personal","read_only":true}', body_cfg)
                 self.assertNotIn(str(snap_p), body_cfg)
 

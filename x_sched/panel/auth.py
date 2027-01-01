@@ -17,6 +17,8 @@ COOKIE_MAX_AGE_S = 30 * 86400
 # A page left open past its cookie, or past a key change, goes back to the sign-in page instead of showing errors.
 RELOAD_ON_401_JS = ("(()=>{const f=window.fetch;window.fetch=async(...a)=>{const r=await f(...a);"
                     "if(r.status===401)location.reload();return r}})();")
+HINT = "Run `x-sched up` on the machine that runs the Hub and open the link it prints. You can also paste the token from that link here."
+REJECTED = "This token is not valid for this dashboard. Run `x-sched up` again and use the link it prints."
 _PAGE = """<!doctype html><html lang="{lang}"><head><meta charset="utf-8"><title>x-sched</title>
 <meta name="viewport" content="width=device-width,initial-scale=1"><link rel="icon" href="/favicon.svg">
 <style>:root{{color-scheme:light dark}}body{{font:16px/1.6 system-ui,sans-serif;max-width:27rem;margin:16vh auto;padding:0 1.25rem}}
@@ -69,12 +71,13 @@ class Login:
     def ping(self, nonce: str) -> dict:
         return {"proof": _mac(self.token.encode(), "ping\n" + nonce), "login": self.required}
 
-    def page(self, i18n: dict, accept_language: str, rejected: bool) -> bytes:
-        lang = "zh" if accept_language.strip().lower().startswith("zh") else "en"
-        text = {k: re.sub("`([^`]+)`", r"<code>\1</code>", html.escape(str(v))) for k, v in (i18n.get(lang) or {}).items() if k.startswith("login_")}
-        return _PAGE.format(lang=lang, title=text.get("login_title", "x-sched"), field=text.get("login_field", "Token"),
-                            button=text.get("login_button", "OK"), bad=' class="bad"' if rejected else "",
-                            hint=text.get("login_rejected" if rejected else "login_hint", "")).encode()
+    def page(self, lang: str, texts: dict, rejected: bool) -> bytes:
+        """`texts` has the translations of the English texts."""
+        def t(text):
+            return re.sub("`([^`]+)`", r"<code>\1</code>", html.escape(texts.get(text, text)))
+
+        return _PAGE.format(lang=lang, title=t("Sign in to x-sched"), field=t("Token"), button=t("Open"), bad=' class="bad"' if rejected else "",
+                            hint=t(REJECTED if rejected else HINT)).encode()
 
 
 def probe(port: int, token: str, required: bool, timeout: float = 1.0) -> str:

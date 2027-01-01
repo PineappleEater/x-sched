@@ -1,0 +1,439 @@
+/* Colors, type and the small parts that all pages share. */
+
+@font-face {
+  font-family: "Inter";
+  font-weight: 100 900;
+  font-display: swap;
+  src: url("/static/fonts/Inter-latin-3100e775e861.woff2") format("woff2");
+}
+@font-face {
+  font-family: "JetBrains Mono";
+  font-weight: 100 800;
+  font-display: swap;
+  src: url("/static/fonts/JetBrainsMono-latin-18be452724bf.woff2") format("woff2");
+}
+
+:root {
+  color-scheme: dark;
+  --bg: #0e1014;
+  --surface: #14161b;
+  --raised: #1a1d23;
+  --hover: #20242b;
+  --track: #232730;
+  --border: #252a32;
+  --border-strong: #333944;
+  --shadow: 0 18px 48px rgba(0, 0, 0, 0.55), 0 2px 6px rgba(0, 0, 0, 0.25);
+  --lift: inset 0 1px 0 rgba(255, 255, 255, 0.045), 0 1px 2px rgba(0, 0, 0, 0.22);
+
+  --text: #e6e8ec;
+  --text-2: #a3a9b5;
+  --text-3: #969eae;
+
+  /* what we do */
+  --accent: #958df0;
+  --link: #8ebaff;
+  /* what others do on the same machine */
+  --others: #5b6170;
+  --stripes: repeating-linear-gradient(135deg, #8a93a6 0 2px, #5c6373 2px 5px);
+
+  /* marks, and the same colors for text */
+  --green: #2ea56a;
+  --amber: #d29922;
+  --red: #e5484d;
+  --green-text: #77d5a0;
+  --amber-text: #e8bd6c;
+  --violet-text: #c3a6ff;
+
+  /* machines, in the order of the list */
+  --machine-0: #3b82f6;
+  --machine-1: #10b981;
+  --machine-2: #e879f9;
+  --machine-3: #f43f5e;
+  --machine-4: #f59e0b;
+  --machine-5: #67e8f9;
+  --machine-6: #fde047;
+
+  --sans: "Inter", -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", system-ui, sans-serif;
+  --mono: "JetBrains Mono", "SF Mono", ui-monospace, Menlo, monospace;
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+  --bg: #f1f4f9;
+  --surface: #ffffff;
+  --raised: #f7f9fc;
+  --hover: #eef0f3;
+  --track: #eaecf0;
+  --border: #dfe4ec;
+  --border-strong: #c8d1de;
+  --shadow: 0 18px 48px rgba(20, 23, 28, 0.18), 0 2px 6px rgba(20, 23, 28, 0.08);
+  --lift: 0 1px 2px rgba(15, 23, 42, 0.045), 0 4px 14px rgba(15, 23, 42, 0.03);
+
+  --text: #14171c;
+  --text-2: #4f5663;
+  --text-3: #616976;
+
+  --accent: #5d50cc;
+  --link: #19589c;
+  --others: #b8bec9;
+  --stripes: repeating-linear-gradient(135deg, #94a3b8 0 2px, #cbd5e1 2px 5px);
+
+  --green: #1f8f55;
+  --amber: #b7791f;
+  --red: #d13438;
+  --green-text: #146c43;
+  --amber-text: #80540c;
+  --violet-text: #6745a3;
+
+  --machine-0: #2563eb;
+  --machine-1: #047857;
+  --machine-2: #c026d3;
+  --machine-3: #9f1239;
+  --machine-4: #f97316;
+  --machine-5: #06b6d4;
+  --machine-6: #a3a30a;
+}
+
+* {
+  box-sizing: border-box;
+}
+[hidden] {
+  display: none !important;
+}
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font: 13px/1.5 var(--sans);
+  font-variant-numeric: tabular-nums;
+  -webkit-font-smoothing: antialiased;
+}
+button,
+input,
+select {
+  font: inherit;
+  color: inherit;
+}
+button {
+  border: 0;
+  background: none;
+  cursor: pointer;
+}
+:focus-visible {
+  outline: 1px solid var(--text);
+  outline-offset: 2px;
+}
+h1,
+h2,
+h3,
+h4,
+p,
+ul {
+  margin: 0;
+}
+
+/* ---------- text ---------- */
+
+.num {
+  font-family: var(--mono);
+  letter-spacing: -0.01em;
+}
+.mono {
+  font-family: var(--mono);
+  font-size: 12px;
+}
+.dim {
+  color: var(--text-3);
+}
+.clip {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.empty {
+  padding: 16px;
+  color: var(--text-3);
+  font-size: 12px;
+}
+
+/* ---------- small parts ---------- */
+
+.btn {
+  padding: 4px 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--text-2);
+  font-size: 12px;
+  font-weight: 500;
+  transition:
+    border-color 0.14s,
+    color 0.14s,
+    background-color 0.14s;
+}
+.btn:hover:enabled {
+  border-color: var(--border-strong);
+  background: var(--hover);
+  color: var(--text);
+}
+.btn.primary:enabled {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: #0b0b10;
+}
+.btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.chip {
+  padding: 0 6px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  color: var(--text-2);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 18px;
+  white-space: nowrap;
+}
+
+.dot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--green);
+}
+.dot.bad {
+  background: var(--red);
+}
+
+/* The name of a business line after a square of its color. */
+.line {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text-2);
+  font-size: 12px;
+  white-space: nowrap;
+}
+.line::before {
+  content: "";
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
+  background: var(--c);
+}
+
+/* A bar with parts of different colors. */
+.bar {
+  display: flex;
+  gap: 2px;
+  height: 6px;
+  overflow: hidden;
+  border-radius: 999px;
+  background: var(--track);
+}
+.bar > i {
+  flex: none;
+  min-width: 2px;
+  background: var(--c);
+  transition: width 0.6s cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+.bar > i:first-child {
+  border-radius: 999px 0 0 999px;
+}
+.bar > i:last-child {
+  border-radius: 0 999px 999px 0;
+}
+.bar > i:only-child {
+  border-radius: 999px;
+}
+
+/* A row of buttons of which one is chosen. The highlight slides to it (see switches.js). */
+.seg {
+  position: relative;
+  display: inline-flex;
+  flex-wrap: wrap;
+  padding: 2px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--raised);
+  touch-action: pan-y;
+}
+.seg > button {
+  position: relative;
+  z-index: 1;
+  padding: 3px 8px;
+  border-radius: 4px;
+  color: var(--text-2);
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  transition: color 0.12s;
+}
+.seg > button:hover:enabled {
+  color: var(--text);
+}
+.seg > button:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+.seg > button[aria-pressed="true"] {
+  color: var(--text);
+  font-weight: 600;
+  cursor: grab;
+}
+.seg > .thumb {
+  position: absolute;
+  top: 0;
+  left: 0;
+  border-radius: 5px;
+  background: color-mix(in oklab, var(--text) 10%, transparent);
+  pointer-events: none;
+  transition:
+    transform 0.34s cubic-bezier(0.3, 0.8, 0.25, 1),
+    width 0.34s cubic-bezier(0.3, 0.8, 0.25, 1),
+    height 0.34s;
+}
+
+/* A surface with a frame. */
+.panel {
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface);
+  box-shadow: var(--lift);
+}
+
+.section {
+  margin-top: 32px;
+}
+.section-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+.section-head h2 {
+  font-size: 14px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  white-space: nowrap;
+}
+.section-head .count {
+  color: var(--text-3);
+  font-size: 12px;
+}
+.section-head .right {
+  margin-left: auto;
+}
+
+/* Lines of a name and a value that appear next to a number. */
+.pop-head {
+  margin: 10px 0 2px;
+  color: var(--text-3);
+  font-size: 11.5px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+}
+.pop-head:first-child {
+  margin-top: 0;
+}
+.pop-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 5px 0;
+  border-top: 1px solid var(--border);
+  line-height: 20px;
+}
+.pop-row:first-child,
+.pop-head + .pop-row {
+  border-top: 0;
+}
+.pop-row > span {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text-2);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.pop-row > b {
+  flex: none;
+  font: 500 12px var(--mono);
+}
+.pop-note {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+  color: var(--text-3);
+  font-size: 11.5px;
+  line-height: 1.6;
+}
+
+/* More about what is under the pointer (tip.js). */
+.tip {
+  position: fixed;
+  z-index: 90;
+  max-width: min(420px, 100vw - 16px);
+  padding: 8px 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  background: var(--raised);
+  box-shadow: var(--shadow);
+  font-size: 12px;
+  pointer-events: none;
+}
+
+/* A short message at the top of the page (toast.js). Clicks go through it. */
+.toast {
+  position: fixed;
+  top: 16px;
+  left: 50%;
+  z-index: 95;
+  width: max-content;
+  max-width: min(440px, 100vw - 32px);
+  transform: translateX(-50%);
+  pointer-events: none;
+  padding: 10px 14px;
+  border: 1px solid var(--border-strong);
+  border-left: 3px solid var(--green);
+  border-radius: 8px;
+  background: var(--raised);
+  box-shadow: var(--shadow);
+  transition: opacity 0.35s;
+}
+.toast.failed {
+  border-left-color: var(--red);
+}
+.toast.fade {
+  opacity: 0;
+}
+
+/* The part of the page that a link leads to lights up for a moment. */
+.found {
+  animation: found 0.9s;
+}
+@keyframes found {
+  from {
+    outline: 2px solid var(--accent);
+    outline-offset: 4px;
+  }
+  to {
+    outline: 2px solid transparent;
+    outline-offset: 4px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  ::before,
+  ::after {
+    transition: none !important;
+    animation: none !important;
+    scroll-behavior: auto !important;
+  }
+}

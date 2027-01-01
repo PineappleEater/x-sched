@@ -282,19 +282,9 @@ def render_cluster(doc_or_path: dict | str | os.PathLike[str], dry_run: bool = F
             cur_m["base_cards"] = host_baseline[h]
         cur_m.setdefault("own_whole", own_whole)
         machines_pol[h] = cur_m
-        dash_machines[h] = {
-            "label": cur_m["label"],
-            "name": cur_m["label"],
-            "subtitle": _machine_subtitle(ncfg, gpus_cfg),
-            "gpu_count": len(gpus_cfg),
-            "allowed_gpus": [str(x) for x in (ncfg.get("allowed_gpus") if ncfg.get("allowed_gpus") is not None else sorted(gpus_cfg, key=lambda k: (len(str(k)), str(k))))],
-            "cpu_total": int(ncfg.get("cpu") or 0) or None,
-            "own_whole": bool(cur_m.get("own_whole", own_whole)),
-            "retired": bool(ncfg.get("retired", False)),
-        }
+        dash_machines[h] = {"name": cur_m["label"], "subtitle": _machine_subtitle(ncfg, gpus_cfg), "own_whole": bool(cur_m["own_whole"])}
     dash_doc = {
-        "version": 2,
-        "order": [h for h in raw_nodes if not dash_machines[h]["retired"]],
+        "order": [h for h, ncfg in raw_nodes.items() if not (ncfg or {}).get("retired")],
         "roles": {"local": ctrl_host},
         "lines": _dash_lines(line_weights, doc),
         "machines": dash_machines,

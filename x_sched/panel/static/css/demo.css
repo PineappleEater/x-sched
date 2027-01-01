@@ -1,0 +1,18 @@
+/* The bar of `x-sched demo` (demo-bar.js). */
+
+#demo-bar {
+  margin-bottom: 16px;
+  padding: 12px 16px;
+  border: 1px solid color-mix(in srgb, var(--link) 30%, var(--border));
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--link) 7%, var(--surface));
+}
+#demo-bar > p {
+  color: var(--text);
+}
+#demo-bar > div {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 10px;
+}

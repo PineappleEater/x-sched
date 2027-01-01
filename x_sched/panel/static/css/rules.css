@@ -1,0 +1,303 @@
+/* The Rules page (rules.js, access-menu.js). */
+
+.rules {
+  padding: 16px 20px;
+}
+.rule-name::before {
+  content: "";
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  margin-right: 8px;
+  border-radius: 50%;
+  background: var(--c);
+}
+.rules small {
+  color: var(--text-3);
+  font-size: 12px;
+}
+/* What was changed but not applied yet. */
+.edited > .num,
+.edited.seg > button[aria-pressed="true"],
+.edited > div > b {
+  color: var(--amber-text);
+}
+
+/* ---------- machines and GPUs ---------- */
+
+.rule + .rule {
+  border-top: 1px solid var(--border);
+}
+.rule {
+  padding: 16px 0;
+}
+.rule > header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+}
+.rule > header > .seg {
+  margin-left: auto;
+}
+.rule-gpus {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(128px, 1fr));
+  gap: 8px;
+  margin: 12px 0;
+}
+.rule-gpu {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+  padding: 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--raised);
+  color: var(--text-2);
+  font-size: 12px;
+  text-align: left;
+}
+.rule-gpu:hover {
+  border-color: var(--text-2);
+}
+.rule-gpu > span:first-child {
+  display: flex;
+  justify-content: space-between;
+}
+.rule-gpu b {
+  color: var(--text);
+}
+.rule-gpu > .bar {
+  height: 4px;
+}
+.rule-gpu.lent {
+  border-color: color-mix(in srgb, var(--amber-text) 55%, var(--border));
+  border-style: dashed;
+}
+.rule-gpu.lent .num {
+  color: var(--amber-text);
+}
+.rule-gpu.off {
+  opacity: 0.55;
+}
+
+.rule-inputs,
+.numbers {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 24px;
+  color: var(--text-2);
+  font-size: 12px;
+}
+.number {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  white-space: nowrap;
+}
+.number > input {
+  width: 66px;
+  padding: 4px 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--raised);
+  text-align: right;
+}
+.number > input::placeholder {
+  color: var(--text-3);
+}
+
+/* ---------- sharing ---------- */
+
+.sharing {
+  display: grid;
+  grid-template-columns: minmax(150px, 1fr) repeat(3, minmax(0, 1.3fr));
+  gap: 12px 40px;
+  padding: 14px 0;
+}
+.sharing + .sharing {
+  border-top: 1px solid var(--border);
+}
+.sharing.help {
+  color: var(--text-3);
+  font-size: 12px;
+  line-height: 1.6;
+}
+.sharing > div:first-child {
+  display: flex;
+  flex-direction: column;
+}
+.control > div:first-child {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  margin-bottom: 6px;
+  color: var(--text-2);
+  font-size: 12px;
+}
+.control b {
+  color: var(--text);
+  font-size: 14px;
+  font-weight: 600;
+}
+.pips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.pip {
+  width: 16px;
+  height: 20px;
+  padding: 0;
+  border: 1.5px solid var(--accent);
+  border-radius: 4px;
+}
+.pip.on {
+  background: var(--accent);
+}
+.pip:is(.lent, .off) {
+  border: 1px dashed var(--text-3);
+}
+.control input {
+  width: 100%;
+  height: 20px;
+  margin: 0;
+  appearance: none;
+  background: linear-gradient(to right, var(--accent) var(--part), var(--track) var(--part)) center / 100% 4px no-repeat;
+  cursor: pointer;
+}
+.control input::-webkit-slider-thumb {
+  width: 16px;
+  height: 16px;
+  appearance: none;
+  border: 2px solid var(--accent);
+  border-radius: 50%;
+  background: var(--surface);
+}
+.control input::-moz-range-thumb {
+  width: 12px;
+  height: 12px;
+  border: 2px solid var(--accent);
+  border-radius: 50%;
+  background: var(--surface);
+}
+.ends {
+  display: flex;
+  justify-content: space-between;
+  color: var(--text-3);
+  font-size: 11px;
+}
+
+/* ---------- limits and weights ---------- */
+
+.limit {
+  display: grid;
+  grid-template-columns: minmax(150px, 1fr) 3.9fr;
+  gap: 12px 40px;
+  padding: 14px 0;
+}
+.limit + .limit {
+  border-top: 1px solid var(--border);
+}
+.limit h3 {
+  font-size: 13px;
+}
+.limit p {
+  margin-top: 4px;
+  color: var(--text-3);
+  font-size: 12px;
+}
+.limit .numbers {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
+}
+.limit .number {
+  overflow: hidden;
+}
+.limit .number > input {
+  margin-left: auto;
+}
+.line-tools {
+  display: flex;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+#line-filter {
+  flex: 1;
+  max-width: 280px;
+}
+
+/* ---------- the edits, and the menu of a GPU ---------- */
+
+.apply-bar {
+  position: sticky;
+  bottom: 16px;
+  z-index: 50;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 24px;
+  padding: 12px 16px;
+  border-color: var(--border-strong);
+  background: var(--raised);
+  box-shadow: var(--shadow);
+}
+.apply-bar > ul {
+  flex: 1;
+  max-height: 30vh;
+  padding: 0;
+  overflow: auto;
+  color: var(--text-2);
+  font-size: 12px;
+  list-style: none;
+}
+.access-menu {
+  position: fixed;
+  z-index: 80;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  width: 230px;
+  padding: 8px;
+  border-color: var(--border-strong);
+  background: var(--raised);
+  box-shadow: var(--shadow);
+}
+.access-menu > button {
+  padding: 6px 10px;
+  border-radius: 6px;
+  text-align: left;
+}
+.access-menu > button:is(:hover, [aria-pressed="true"]) {
+  background: var(--hover);
+}
+.access-menu > button[aria-pressed="true"]::after {
+  content: " \2713";
+  color: var(--accent);
+}
+.access-menu > label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 10px;
+  color: var(--text-2);
+  font-size: 12px;
+}
+#access-note {
+  flex: 1;
+  min-width: 0;
+}
+#access-impact {
+  padding: 0 10px;
+}
+
+@media (max-width: 900px) {
+  .sharing,
+  .limit {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .sharing.help {
+    display: none;
+  }
+}

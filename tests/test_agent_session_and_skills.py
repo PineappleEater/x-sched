@@ -65,23 +65,16 @@ class AgentSessionAndSkillsTests(unittest.TestCase):
                 oc_cfg = json.loads((fake_home / ".config" / "opencode" / "opencode.json").read_text(encoding="utf-8"))
                 self.assertEqual(oc_cfg["mcp"]["x-sched"]["environment"]["XSCHED_AGENT"], "opencode")
 
-    def test_panel_demo_and_html_expose_agent_badges_and_session_hover(self):
-        dh = demo_mod.DemoHub()
-        snap = dh.get("/v1/snapshot")
-        tele = dh.get("/v1/telemetry")["hosts"]
-        cfg = demo_mod.demo_dash_config({})
-        ad = Adapter(cfg, {})
-        live, _ = ad.machines(snap, tele, dh.policy, snap["ts"])
-        rows = queue_rows(snap, live, ad, snap["ts"])
-        sessions = {r.get("issuer_session") for r in rows if r.get("issuer_session")}
-        self.assertTrue(any(s.startswith("antigravity:") for s in sessions), sessions)
-        self.assertTrue(any(s.startswith("claude:") for s in sessions), sessions)
-        self.assertTrue(any(s.startswith("codex:") for s in sessions), sessions)
-        self.assertTrue(any(s.startswith("opencode:") for s in sessions), sessions)
-
-        html = (ROOT / "x_sched" / "panel" / "static" / "index.html").read_text(encoding="utf-8")
-        for tok in ("issuerMeta", "issuerBadge", "Antigravity", "Claude Code", "OpenCode", "Codex", "Session: "):
-            self.assertIn(tok, html)
+    def test_the_dashboard_says_which_agent_submitted_a_job(self):
+        hub = demo_mod.DemoHub()
+        snap = hub.get("/v1/snapshot")
+        adapter = Adapter(demo_mod.DASHBOARD, {})
+        rows = queue_rows(snap, adapter.machines(snap, hub.get("/v1/telemetry")["hosts"], hub.policy, snap["ts"]), adapter)
+        agents = {row["issuer_session"].partition(":")[0] for row in rows}
+        self.assertEqual(agents, {"antigravity", "claude", "codex", "opencode"})
+        names = (ROOT / "x_sched" / "panel" / "static" / "js" / "issuer.js").read_text(encoding="utf-8")
+        for name in ("Antigravity", "Claude Code", "OpenCode", "Codex"):
+            self.assertIn(name, names)
 
     def test_fast_eval_primitives_stdlib_helpers(self):
         self.assertEqual(fep.parallel_cpu_map(lambda x: x * 2, [1, 2, 3, 4], max_workers=2), [2, 4, 6, 8])
