@@ -14,6 +14,7 @@ import sys
 import threading
 import time
 
+from ..client import hub_api
 from ..kernel import cluster
 
 INTERVAL_S = 60
@@ -69,10 +70,9 @@ def ensure(deployment: dict, *, disabled: bool = False) -> dict:
 
 def check_once(state: Path) -> None:
     """Use a fresh Hub snapshot only. Do not probe devices, SSH or attach to jobs."""
-    from ..kernel import xctl
     from . import gpu_idle_guard as guard
 
-    snap = xctl.client().call("GET", "/v1/snapshot", timeout=5)
+    snap = hub_api.client().call("GET", "/v1/snapshot", timeout=5)
     now = time.time()
     if not 0 <= now - float(snap.get("ts") or 0) <= 2 * INTERVAL_S:
         return

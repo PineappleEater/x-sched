@@ -11,7 +11,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from x_sched import cli
-from x_sched.kernel import xctl
+from x_sched.client import hub_api
 
 
 SESSION = "codex:00000000-0000-4000-8000-000000000001"
@@ -28,7 +28,7 @@ class RunSweep(unittest.TestCase):
         env.start()
         self.addCleanup(env.stop)
         for key in ("post", "get"):
-            mock = patch.object(xctl, key)
+            mock = patch.object(hub_api, key)
             setattr(self, key, mock.start())
             self.addCleanup(mock.stop)
         self.get.return_value = {}                                        # no parent job declares outputs

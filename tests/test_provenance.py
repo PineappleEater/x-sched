@@ -6,8 +6,8 @@ import time
 import unittest
 
 
+from x_sched.client import job_spec
 from x_sched.kernel import provenance as P  # noqa: E402
-from x_sched.kernel import xctl  # noqa: E402
 from test_calib_pin import mk_hub, add_host, submit, run_att, round_  # noqa: E402
 
 
@@ -64,7 +64,7 @@ class ProvenanceTests(unittest.TestCase):
             script='#!/bin/bash\n# issuer_session=antigravity:aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee\necho ok\n',
             header=dict(gpu_gib=4, line='alpha'),
         )]
-        xctl.stamp_provenance(specs, env={'USER': 'remoteuser'})
+        job_spec.stamp_provenance(specs, env={'USER': 'remoteuser'})
         self.assertEqual(specs[0]['header']['submitted_via'], 'direct')
         self.assertNotIn('remoteuser@', specs[0]['header']['issuer_label'])
         self.assertIn('Antigravity', specs[0]['header']['issuer_label'])
@@ -75,7 +75,7 @@ class ProvenanceTests(unittest.TestCase):
             now = time.time()
             add_host(hub, 'a', 'pool:a', now)
             specs = [dict(name='prov-1', script='#!/bin/bash\nsleep 1\n', header=dict(gpu_gib=4, line='alpha'))]
-            actor = xctl.stamp_provenance(
+            actor = job_spec.stamp_provenance(
                 specs,
                 env={'XSCHED_SESSION_KEY': 'antigravity:aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee', 'XSCHED_WS': self.td},
             )

@@ -23,15 +23,13 @@ import urllib.error
 from pathlib import Path
 from typing import Any, BinaryIO
 
-from . import __version__, user_errors
-from .cli import (_auto_job_name, _never_ran, _parse_gib, called_script, copied_to, env_warnings, failure_notes, header_warnings, item_progress,
-                  job_log, latest_attempts, locate, remote_quote, start_notes, unread_headers)
+from . import __version__
+from .client import hub_api, job_command, job_report, send_code, user_errors
 from .kernel import cluster as cluster_mod
 from .kernel import job_env
 from .kernel import provenance as prov_mod
 from .kernel import schema as schema_mod
 from .kernel import workdir as workdir_mod
-from .kernel import xctl as xctl_mod
 
 PROTOCOL_VERSION = "2024-11-05"
 
@@ -202,13 +200,13 @@ TOOLS: list[dict[str, Any]] = [
 
 
 def _hub_client_or_hint():
-    hub_url, who, key_file = xctl_mod.resolve_client_config()
+    hub_url, who, key_file = hub_api.resolve_client_config()
     if not os.path.isfile(key_file):
         raise RuntimeError(
             f"x-sched is not initialized yet (missing {key_file}). "
             "Run `x-sched up` first to auto-initialize and start the cluster."
         )
-    return xctl_mod.client(), hub_url
+    return hub_api.client(), hub_url
 
 
 def _tool_cluster_status(_args: dict[str, Any]) -> dict[str, Any]:
@@ -296,20 +294,20 @@ def _tool_run_job(args: dict[str, Any]) -> dict[str, Any]:
             tokens = shlex.split(cmd)
         except ValueError:
             tokens = cmd.split()
-        called, declared = called_script(tokens, str(args.get("workdir") or "") or _project_dir())
+        called, declared = job_command.called_script(tokens, str(args.get("workdir") or "") or _project_dir())
         script_text = "\n".join(["#!/usr/bin/env bash", *declared, "set -euo pipefail", cmd, ""])
         try:
             parsed_hdr = schema_mod.header(script_text)
         except ValueError as exc:
             raise ValueError(f"{called}: {exc}" if called else str(exc)) from None
 
-    job_name = str(args.get("name") or "").strip() or _auto_job_name(tokens)
+    job_name = str(args.get("name") or "").strip() or job_command._auto_job_name(tokens)
     cpu_only = bool(args.get("cpu_only"))
     if cpu_only:
         gpu_gib = 0.0
         gpus = 0
     elif args.get("gpu_gib") is not None:
-        gpu_gib = _parse_gib(args["gpu_gib"])
+        gpu_gib = job_command._parse_gib(args["gpu_gib"])
         gpus = int(args["gpus"]) if args.get("gpus") is not None else (1 if gpu_gib > 0 else 0)
     elif schema_mod.declares(script_text, "gpu_gib"):
         gpu_gib = float(parsed_hdr["gpu_gib"])
@@ -345,7 +343,7 @@ def _tool_run_job(args: dict[str, Any]) -> dict[str, Any]:
         hdr["code"] = [str(x).strip() for x in args["code"] if str(x).strip()]
     wanted = str(args.get("workdir") or "")
     project = "" if wanted or parsed_hdr.get("workdir") else _project_dir()
-    location, where = locate({**parsed_hdr, **hdr}, script_text, wanted, project)
+    location, where = job_command.locate({**parsed_hdr, **hdr}, script_text, wanted, project)
     hdr.update(location)
     if passed := job_env.parse(args.get("env")):
         hdr["env_vars"] = passed
@@ -373,10 +371,10 @@ def _tool_run_job(args: dict[str, Any]) -> dict[str, Any]:
 
     cli, _ = _hub_client_or_hint()
     task = {"name": job_name, "script": script_text, "header": hdr}
-    warnings = header_warnings(called) + unread_headers([cmd or str(p)], wanted or project)
-    warnings += env_warnings(script_text, workdir_mod.absolute(wanted or str(parsed_hdr.get("workdir") or "") or project), passed, location.get("dir_files"), {**parsed_hdr, **hdr})
+    warnings = job_command.header_warnings(called) + job_command.unread_headers([cmd or str(p)], wanted or project)
+    warnings += job_command.env_warnings(script_text, workdir_mod.absolute(wanted or str(parsed_hdr.get("workdir") or "") or project), passed, location.get("dir_files"), {**parsed_hdr, **hdr})
     if not location.get("workdir"):
-        xctl_mod.ship_code([task], wanted or project, say=warnings.append)
+        send_code.ship_code([task], wanted or project, say=warnings.append)
     res = cli.call("POST", "/v1/submit", {"tasks": [task], "actor": actor})
     rejected = res.get("rejected") or {}
     if job_name in rejected:
@@ -406,7 +404,7 @@ def _tool_list_jobs(args: dict[str, Any]) -> dict[str, Any]:
     include_all = bool(args.get("include_all"))
     limit = min(200, max(1, int(args.get("limit") or 30)))
 
-    latest_att = latest_attempts(snap)
+    latest_att = job_report.latest_attempts(snap)
 
     rows = []
     for name, t in (snap.get("tasks") or {}).items():
@@ -455,13 +453,13 @@ def _tool_job_logs(args: dict[str, Any]) -> dict[str, Any]:
 
     cli, _ = _hub_client_or_hint()
     doc = cli.call("GET", f"/v1/task/{name}")
-    atts = [a for a in doc.get("attempts") or [] if not _never_ran(a)]
+    atts = [a for a in doc.get("attempts") or [] if not job_report._never_ran(a)]
     if not atts:
-        return {"name": name, "state": doc["task"].get("state"), "lines": [], "note": "The job has not run on any node.", "problems": failure_notes(doc)}
+        return {"name": name, "state": doc["task"].get("state"), "lines": [], "note": "The job has not run on any node.", "problems": job_report.failure_notes(doc)}
 
     host = str(atts[-1].get("host") or "")
-    ssh_alias, log_path = job_log(name, host)
-    found = {"name": name, "host": host, "log_path": log_path, "directory": atts[-1].get("cwd"), "notes": start_notes(atts[-1])}
+    ssh_alias, log_path = job_report.job_log(name, host)
+    found = {"name": name, "host": host, "log_path": log_path, "directory": atts[-1].get("cwd"), "notes": job_report.start_notes(atts[-1])}
     if not ssh_alias:
         if not os.path.isfile(log_path):
             return {**found, "lines": [], "note": "Log file not found yet."}
@@ -469,7 +467,7 @@ def _tool_job_logs(args: dict[str, Any]) -> dict[str, Any]:
         return {**found, "lines": text.splitlines()[-lines_n:]}
 
     r = subprocess.run(
-        ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", ssh_alias, f"tail -n {lines_n} {remote_quote(log_path)}"],
+        ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", ssh_alias, f"tail -n {lines_n} {job_report.remote_quote(log_path)}"],
         capture_output=True, text=True, timeout=15,
     )
     if r.returncode != 0:
@@ -490,9 +488,9 @@ def _tool_why_job(args: dict[str, Any]) -> dict[str, Any]:
         "name": name,
         "state": (task_doc.get("task") or {}).get("state"),
         "why": why_doc,
-        "problems": failure_notes(task_doc),
-        **({"items": items} if (items := item_progress(task_doc)) else {}),
-        **({"results": copied} if (copied := copied_to(task_doc)) else {}),
+        "problems": job_report.failure_notes(task_doc),
+        **({"items": items} if (items := job_report.item_progress(task_doc)) else {}),
+        **({"results": copied} if (copied := job_report.copied_to(task_doc)) else {}),
         "latest_attempt": {
             "id": latest.get("id"),
             "host": latest.get("host"),
@@ -501,7 +499,7 @@ def _tool_why_job(args: dict[str, Any]) -> dict[str, Any]:
             "rc": latest.get("rc"),
             "reason": latest.get("reason"),
             "directory": latest.get("cwd"),
-            "notes": start_notes(latest),
+            "notes": job_report.start_notes(latest),
             "receipt": latest.get("receipt"),
         } if latest else None,
     }

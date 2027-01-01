@@ -182,7 +182,7 @@ Restart the Hub. Live dispatch remains 100% controlled by `'legacy'`, while `'co
 Inspect `GET /v1/metrics` over 24–72 hours of normal lab traffic (using an admin/panel HMAC key or `xctl` client):
 
 ```bash
-python3 -c "from x_sched.kernel.xctl import get; import json; print(json.dumps(get('/v1/metrics')['solver_shadow'], indent=2))"
+python3 -c "from x_sched.client.hub_api import get; import json; print(json.dumps(get('/v1/metrics')['solver_shadow'], indent=2))"
 ```
 
 Verify:

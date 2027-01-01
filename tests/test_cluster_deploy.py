@@ -16,6 +16,7 @@ from pathlib import Path
 from own_home import setUpModule  # noqa: F401
 
 from x_sched import cli as xcli
+from x_sched.client import checks
 from x_sched.kernel import cluster, xctl
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -125,13 +126,13 @@ class ClusterConfigAndDeployTests(unittest.TestCase):
             os.environ["XK_PERF_GATE_MODE"] = "warn"
             err_buf = io.StringIO()
             with redirect_stderr(err_buf):
-                verdict = xctl.perf_check(specs)
+                verdict = checks.perf_check(specs)
             self.assertEqual(verdict, "warn")
             self.assertIn("[perf_gate warn]", err_buf.getvalue())
 
             os.environ["XK_PERF_GATE_MODE"] = "enforce"
             with self.assertRaises(SystemExit):
-                xctl.perf_check([{
+                checks.perf_check([{
                     "name": "untagged-gpu-job-2",
                     "script": "#!/usr/bin/env bash\npython3 -c 'print(1)'\n",
                     "header": {"gpu_gib": 8.0, "cpu": 4, "est_h": 0.5},
@@ -302,7 +303,6 @@ class ClusterConfigAndDeployTests(unittest.TestCase):
             "assert isinstance(colab.RCLONE, str) and colab.RCLONE\n"
             "assert isinstance(colab.TOKEN_CONF, str) and colab.TOKEN_CONF\n"
             "assert runstats._default_stats_remote() == ''\n"
-            "assert xctl._cluster_mod() is not None\n"
             "class DummyHub(portable.PortableHub):\n"
             "    def __init__(self):\n"
             "        self.cfg = {'relay': {'home_alias': {'pool:shared': 'pool:main'}}}\n"

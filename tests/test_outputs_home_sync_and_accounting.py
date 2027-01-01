@@ -12,11 +12,11 @@ import importlib.util
 _HAS_NUMPY = importlib.util.find_spec("numpy") is not None
 
 
+from x_sched.client import checks
 from x_sched.kernel import agent as A  # noqa: E402
 from x_sched.kernel import hub as H  # noqa: E402
 from x_sched.kernel import hub_http  # noqa: E402
 from x_sched.kernel import relay as R  # noqa: E402
-from x_sched.kernel import xctl as XC  # noqa: E402
 from test_calib_pin import add_host, mk_hub, run_att, submit  # noqa: E402
 from x_sched.perf_kit import (  # noqa: E402
     append_prediction_journal,
@@ -101,7 +101,7 @@ class OutputsHomeSyncAccountingTests(unittest.TestCase):
     def test_plan_eta_scale_and_perf_kit_operators(self):
         rec_p = os.path.join(self._td.name, 'rc.md')
         open(rec_p, 'w').write('clips: 95\n')
-        warns = XC.check_plan_eta_scale([{'name': 'eval-s2', 'header': {'est_h': 0.25, 'perf_receipt': rec_p}}], {'manifest_clips': 171})
+        warns = checks.check_plan_eta_scale([{'name': 'eval-s2', 'header': {'est_h': 0.25, 'perf_receipt': rec_p}}], {'manifest_clips': 171})
         self.assertEqual(len(warns), 1)
         self.assertAlmostEqual(warns[0]['recommended_est_h'], 0.45, places=2)
 

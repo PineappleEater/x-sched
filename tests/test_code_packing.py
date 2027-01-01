@@ -1,6 +1,7 @@
 """What `x-sched ctl submit` sends with a job: all of the code it uses, no secrets, and a word about everything left behind."""
 from __future__ import annotations
 
+import base64
 import io
 import json
 import os
@@ -15,7 +16,8 @@ from unittest import mock
 
 from own_home import setUpModule  # noqa: F401
 
-from x_sched.kernel import workdir, xctl
+from x_sched.client import code_files, code_trace, hub_api, send_code
+from x_sched.kernel import workdir
 
 
 class PackingCase(unittest.TestCase):
@@ -24,8 +26,8 @@ class PackingCase(unittest.TestCase):
         self.addCleanup(td.cleanup)
         self.root = Path(td.name).resolve() / "proj"
         self.root.mkdir()
-        self.settings, self.client_file = {}, xctl.client_file
-        patch = mock.patch.object(xctl, "client_file", side_effect=lambda: self.settings)
+        self.settings, self.client_file = {}, hub_api.client_file
+        patch = mock.patch.object(hub_api, "client_file", side_effect=lambda: self.settings)
         patch.start()
         self.addCleanup(patch.stop)
 
@@ -37,15 +39,15 @@ class PackingCase(unittest.TestCase):
 
     def packed(self, *paths: str) -> tuple[list[str], dict]:
         left: dict = {}
-        _, data = xctl.pack_code(list(paths), str(self.root), left)
+        _, data = code_files.pack_code(list(paths), str(self.root), left)
         return (tarfile.open(fileobj=io.BytesIO(data)).getnames() if data else []), left
 
     def ship(self, script: str, **header) -> tuple[list[str], str, dict]:
         """(files that were sent, what the user was told, the header) for one job."""
         said, posted, spec = [], [], dict(name="j", script=script, header=header)
-        with mock.patch.object(xctl, "post", side_effect=lambda path, doc, *a: posted.append(doc)):
-            xctl.ship_code([spec], str(self.root), said.append)
-        names = [n for d in posted for n in tarfile.open(fileobj=io.BytesIO(xctl.base64.b64decode(d["data"]))).getnames()]
+        with mock.patch.object(hub_api, "post", side_effect=lambda path, doc, *a: posted.append(doc)):
+            send_code.ship_code([spec], str(self.root), said.append)
+        names = [n for d in posted for n in tarfile.open(fileobj=io.BytesIO(base64.b64decode(d["data"]))).getnames()]
         return names, " ".join(said), spec["header"]
 
 
@@ -85,7 +87,7 @@ class PackCodeTests(PackingCase):
         (self.root / "conf" / "current.yaml").symlink_to("v3.yaml")
         (self.root / "conf" / "shared").symlink_to("../shared")
         (self.root / "conf" / "gone").symlink_to("nowhere")
-        _, data = xctl.pack_code(["conf"], str(self.root))
+        _, data = code_files.pack_code(["conf"], str(self.root))
         with tarfile.open(fileobj=io.BytesIO(data)) as tf:
             self.assertEqual({m.name: tf.extractfile(m).read() for m in tf}, {"conf/current.yaml": b"lr: 3", "conf/v3.yaml": b"lr: 3"})
         self.assertEqual(self.packed("conf")[1], {"conf/shared": "a link to a directory", "conf/gone": "a broken link"})
@@ -124,8 +126,8 @@ class PackCodeTests(PackingCase):
 
     def test_too_much_is_refused_with_the_cause(self):
         self.write(**{"train.py": "1", "images/a.jpg": "x" * 3_000_000, "images/b.jpg": "x" * 3_000_000})
-        with mock.patch.object(xctl, "CODE_MAX_TOTAL", 500_000), self.assertRaisesRegex(SystemExit, r"6 MiB exceeds.*Largest parts: images \(6 MiB\).*\.gitignore"):
-            xctl.pack_code(["."], str(self.root))
+        with mock.patch.object(code_files, "CODE_MAX_TOTAL", 500_000), self.assertRaisesRegex(SystemExit, r"6 MiB exceeds.*Largest parts: images \(6 MiB\).*\.gitignore"):
+            code_files.pack_code(["."], str(self.root))
 
 
 class ShipCodeTests(PackingCase):
@@ -151,14 +153,14 @@ class ShipCodeTests(PackingCase):
             with self.subTest(script):
                 self.assertEqual(self.ship(script)[0], expected)
         self.assertIn("Not sent with the code: configs/b.yaml (probably a result); log.yaml, out.json (probably a result).", self.ship("python3 job/step.py --out out.json -o log.yaml --save-config configs/b.yaml")[1])
-        used = xctl.dir_files("python3 tools/train.py --config configs/a.yaml", str(self.root))
+        used = code_trace.dir_files("python3 tools/train.py --config configs/a.yaml", str(self.root))
         self.assertEqual(used["dir_needs"], ["tools/train.py"])
         self.assertEqual(sorted(used["dir_files"]), ["configs/a.yaml", "src/layers.py", "src/model.py", "tools/train.py"], "unrelated neighbours are not compared")
-        used = xctl.dir_files("python3 ../tools/train.py --config a.yaml", str(self.root / "configs"))
+        used = code_trace.dir_files("python3 ../tools/train.py --config a.yaml", str(self.root / "configs"))
         self.assertEqual(used["dir_needs"], ["../tools/train.py"])
         self.assertEqual(sorted(used["dir_files"]), ["../src/layers.py", "../src/model.py", "../tools/train.py", "a.yaml"])
         with mock.patch.dict(os.environ, HOME=str(self.root)):
-            self.assertEqual(xctl.dir_files("python3 ../tools/train.py", str(self.root / "configs")), {}, "the home directory is not a project")
+            self.assertEqual(code_trace.dir_files("python3 ../tools/train.py", str(self.root / "configs")), {}, "the home directory is not a project")
 
     def test_lists_what_git_ignores_and_the_code_names(self):
         self.write(**{".gitignore": "data/\n*.bin\n.venv/\ncache/\nresults/\n", "data/d.bin": "", "w.bin": "", ".venv/x": "", "cache/c": "", "results/r.csv": "",
@@ -180,7 +182,7 @@ class ShipCodeTests(PackingCase):
         subprocess.run(["git", "init", "-q", str(self.root)], check=True)
         files, began, cache = sorted(p.name for p in self.root.glob("*.py")), time.process_time(), {}
         for script in ("python3 train.py", "python3 train.py --also=src/f00009.o"):
-            found = xctl._ignored_but_named(str(self.root), script, files, cache)
+            found = send_code._ignored_but_named(str(self.root), script, files, cache)
         self.assertEqual(found, ["src/f00007.o", "src/f00009.o"])
         self.assertLess(time.process_time() - began, 3, "each of the files was searched for in all of the code, which took a minute")
 
@@ -374,10 +376,10 @@ def read(): open(words); Path("steps.txt").read_text(); Path("steps.txt").write_
         self.write(**{"sub/x.py": ""})
         for script in ("if true; then cd sub; python3 x.py; fi", "for i in 1 2; do cd sub && python3 x.py; done", "{ cd sub; python3 x.py; }"):
             self.assertEqual(self.ship(script)[0], ["sub/x.py"], script)
-        warn = xctl.check_code_imports([dict(name="j", script="python3 a.py")], str(self.root))
+        warn = code_trace.check_code_imports([dict(name="j", script="python3 a.py")], str(self.root))
         self.assertEqual(warn, [])
         self.write(**{"a.py": "from lib.helper import V", "lib/__init__.py": ""})
-        self.assertRegex(xctl.check_code_imports([dict(name="j", script="python3 a.py")], str(self.root))[0]["hint"], "imports 'lib.helper', which is not in lib/. A node may still have an old copy")
+        self.assertRegex(code_trace.check_code_imports([dict(name="j", script="python3 a.py")], str(self.root))[0]["hint"], "imports 'lib.helper', which is not in lib/. A node may still have an old copy")
 
     def test_a_script_with_a_file_in_it_is_read_quickly(self):
         self.write(**{"a.py": "", "conf/my run.yaml": ""})
@@ -398,8 +400,8 @@ def read(): open(words); Path("steps.txt").read_text(); Path("steps.txt").write_
         self.assertIn("conf/my_token.yaml", self.ship(cmd, code=["conf/my_token.yaml"])[0])
         self.assertIn("Sent the code that the command uses: a.py, and 3 other files that it may use.", self.ship(cmd)[1], "not the token")
         many = {f"img/{i}.npy": "data" for i in range(9)} | {f"{i}.pt": "data" for i in range(7)} | {".env": "secret", "x/a.npy": "data", "x/.env": "secret"}
-        self.assertEqual(xctl._listed(many), ".env (secret); 0.pt, 1.pt, 2.pt, 3.pt, 4.pt and 2 more (data); img/ (9 files, data); x/.env (secret); x/a.npy (data)")
-        self.assertRegex(xctl._listed({f"d{i}/x.npy": "data" for i in range(20)}), r"d9/x.npy \(data\).*; and more in 8 other places$|; and more in 8 other places$")
+        self.assertEqual(send_code._listed(many), ".env (secret); 0.pt, 1.pt, 2.pt, 3.pt, 4.pt and 2 more (data); img/ (9 files, data); x/.env (secret); x/a.npy (data)")
+        self.assertRegex(send_code._listed({f"d{i}/x.npy": "data" for i in range(20)}), r"d9/x.npy \(data\).*; and more in 8 other places$|; and more in 8 other places$")
         self.write(**{".env": "K", "x/run.log": ""})
         self.assertEqual(self.ship("make", code=["a.py", ".env"])[:2], (["a.py"], "Not sent with the code: .env (secret). x-sched does not send secrets."))
         self.assertEqual(self.ship("make train", code=["x"])[0], ["x/run.log"])
@@ -423,7 +425,7 @@ def read(): open(words); Path("steps.txt").read_text(); Path("steps.txt").write_
         for name in ("run.py", "util.py", "other.py"):
             (self.root / name).unlink()
         self.assertEqual(self.ship(cmd, code=["."])[0], ["configs/a.yaml", "data/big.csv", "data/x.csv", "src/m.py", "train.py"])
-        self.assertEqual(xctl.check_code_imports([dict(name="j", script="# code=.\n" + cmd)], str(self.root)), [])
+        self.assertEqual(code_trace.check_code_imports([dict(name="j", script="# code=.\n" + cmd)], str(self.root)), [])
         for bad in ("srcc", "../other"):
             with self.assertRaisesRegex(SystemExit, f"j: --code names {bad}, which is not in"):
                 self.ship(cmd, code=["src", bad])
@@ -434,7 +436,7 @@ def read(): open(words); Path("steps.txt").read_text(); Path("steps.txt").write_
         self.assertIn("data/mean.npy", self.ship(cmd, code=["."], needs_files=["data/mean.npy"])[0], "a node may have an old copy")
         self.assertEqual(self.ship(cmd + " --stats data/mean.npy", code=["."])[1], "Not sent with the code: data/mean.npy (data); src/vocab.bin (data). "
                                                                                    "To send such a file anyway, name the file itself in --code.")
-        with mock.patch.object(xctl, "CODE_MAX_FILE", 1000):
+        with mock.patch.object(code_files, "CODE_MAX_FILE", 1000):
             names, said, _ = self.ship(cmd, needs_files=["data"])
         self.assertEqual(names, ["configs/a.yaml", "train.py"], "the Hub moves large inputs between nodes")
         self.assertIn("Not sent with the code: data (over 0 MiB). Put files over 0 MiB into the directory of the project on the node yourself, by default ~/workspace/", said)
@@ -448,7 +450,7 @@ def read(): open(words); Path("steps.txt").read_text(); Path("steps.txt").write_
         for name, doc in (("xctl.json", dict(hub="http://h", code_exclude=["old"])), ("cluster.json", dict(code_exclude=["(^|/)mine/"]))):
             (state / name).write_text(json.dumps(doc))
         self.write(**{"a.py": "", "mine/x.py": "", "old.py": ""})
-        with mock.patch.dict(os.environ, XK_STATE_DIR=str(state)), mock.patch.object(xctl, "client_file", self.client_file):
+        with mock.patch.dict(os.environ, XK_STATE_DIR=str(state)), mock.patch.object(hub_api, "client_file", self.client_file):
             self.assertEqual(self.client_file()["hub"], "http://h")
             self.assertEqual(self.packed("a.py", "mine", "old.py")[0], ["a.py", "old.py"])
             for text, why in (('{"code_exclude": ["(^|/)mine/"],}', "line 1 column"), ("[]", "not a JSON object")):
@@ -466,7 +468,7 @@ def read(): open(words); Path("steps.txt").read_text(); Path("steps.txt").write_
 
     def test_results_from_here_do_not_replace_those_of_the_job(self):
         self.write(**{"train.py": "", "best.json": "old", "runs/a/log.txt": "old", "eval.txt": "old"})
-        with mock.patch.object(xctl, "parent_outputs", return_value={"train": [f"{workdir.place(str(self.root))}/{o}" for o in ("best.json", "runs/a")]}):
+        with mock.patch.object(send_code, "parent_outputs", return_value={"train": [f"{workdir.place(str(self.root))}/{o}" for o in ("best.json", "runs/a")]}):
             self.assertEqual(self.ship("python3 train.py", code=["."], after=["train"], outputs=["eval.txt"])[0], ["train.py"])
             self.assertEqual(self.ship("python3 train.py", code=[".", "best.json"], after=["train"])[0], ["best.json", "eval.txt", "train.py"], "unless a file is named")
 
@@ -491,7 +493,7 @@ def read(): open(words); Path("steps.txt").read_text(); Path("steps.txt").write_
         self.assertIn("eval/a.json", self.ship("python3 eval.py", outputs=["eval/a.json"], code=["eval/a.json"])[0], "unless it is named")
         for same in ("./eval/a.json", "eval//a.json", "eval/./a.json", '"eval/a.json"', "./eval", "eval/."):
             self.assertEqual(self.ship("python3 eval.py", outputs=[same], code=["."])[0], ["eval.py", "exp/a.yaml", "exp/last.yaml", "exp/net.py", "made.sh"], same)
-        with mock.patch.object(xctl, "parent_outputs", return_value={"train": [f"{workdir.place(str(self.root))}/{o}" for o in ("exp", "made.sh")]}):
+        with mock.patch.object(send_code, "parent_outputs", return_value={"train": [f"{workdir.place(str(self.root))}/{o}" for o in ("exp", "made.sh")]}):
             names, said, _ = self.ship("bash made.sh\npython3 exp/net.py --config exp/a.yaml", after=["train"])
         self.assertIn("exp/net.py", names)
         self.assertFalse({"exp/a.yaml", "made.sh", "exp/last.yaml"} & set(names), "the job before writes them")
@@ -500,8 +502,8 @@ def read(): open(words); Path("steps.txt").read_text(); Path("steps.txt").write_
 
     def test_a_command_that_uses_files_above_the_project(self):
         self.write(**{"train.py": "", "exp/conf.yaml": ""})
-        with mock.patch.object(xctl, "post"), self.assertRaisesRegex(SystemExit, r"j: the command uses \.\./train\.py, but only files below .*/exp can be sent\. Submit from .*/proj instead"):
-            xctl.ship_code([dict(name="j", script="python3 ../train.py --config conf.yaml", header=dict(code=["."]))], str(self.root / "exp"))
+        with mock.patch.object(hub_api, "post"), self.assertRaisesRegex(SystemExit, r"j: the command uses \.\./train\.py, but only files below .*/exp can be sent\. Submit from .*/proj instead"):
+            send_code.ship_code([dict(name="j", script="python3 ../train.py --config conf.yaml", header=dict(code=["."]))], str(self.root / "exp"))
 
 
 if __name__ == "__main__":

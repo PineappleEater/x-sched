@@ -19,6 +19,7 @@ import importlib.util
 _HAS_NUMPY = importlib.util.find_spec("numpy") is not None
 
 from own_home import setUpModule  # noqa: E402, F401
+from x_sched.client import code_files, hub_api, send_code
 from x_sched.kernel import hub as H  # noqa: E402
 from x_sched.kernel import relay as R  # noqa: E402
 from x_sched.kernel.schema import Artifact, Attempt, Slot  # noqa: E402
@@ -196,20 +197,19 @@ class RelayOomBreakerStagingTest(unittest.TestCase):
 
     def test_pack_code_zeroes_gzip_mtime_and_dedupes_shards(self):
         from unittest import mock
-        from x_sched.kernel import xctl
         src = tempfile.mkdtemp()
         os.makedirs(os.path.join(src, 'proj'))
         _write(os.path.join(src, 'proj', 'main.py'), 'print(42)\n')
         with mock.patch('time.time', return_value=1700000000.0):
-            sha1, b1 = xctl.pack_code(['proj'], src)
+            sha1, b1 = code_files.pack_code(['proj'], src)
         with mock.patch('time.time', return_value=1700099999.0):
-            sha2, b2 = xctl.pack_code(['proj'], src)
+            sha2, b2 = code_files.pack_code(['proj'], src)
         self.assertEqual(b1[4:8], b'\x00\x00\x00\x00')
         self.assertEqual((sha1, b1), (sha2, b2))
         posts = []
         specs = [dict(name=f's{i}', script='#!/usr/bin/env bash\n# code=proj\nexit 0\n', header={}) for i in range(5)]
-        with mock.patch.object(xctl, 'post', side_effect=lambda p, o, actor=None: posts.append(o['sha'])):
-            xctl.ship_code(specs, root=src)
+        with mock.patch.object(hub_api, 'post', side_effect=lambda p, o, actor=None: posts.append(o['sha'])):
+            send_code.ship_code(specs, root=src)
         self.assertEqual(posts, [sha1])
         self.assertEqual({s['header']['code_sha'] for s in specs}, {sha1})
 
@@ -363,7 +363,6 @@ class RelayOomBreakerStagingTest(unittest.TestCase):
         import json
         import tarfile
         from x_sched.kernel import agent as A
-        from x_sched.kernel import xctl
         from x_sched.kernel.schema import Attempt, Req
         from test_portable import FakeSSH
 
@@ -408,8 +407,8 @@ class RelayOomBreakerStagingTest(unittest.TestCase):
                           pin_reason='hw_timing_fairness: 25gb local', needs=['unreg-25gb'])
         self.assertEqual(set(t_pin.pools or []), {'pool:a'})
 
-        self.assertIsNone(xctl._norm_code_rel('sub/../../escape.py'))
-        self.assertEqual(xctl._norm_code_rel('./pkg\\mod.py'), 'pkg/mod.py')
+        self.assertIsNone(code_files._norm_code_rel('sub/../../escape.py'))
+        self.assertEqual(code_files._norm_code_rel('./pkg\\mod.py'), 'pkg/mod.py')
 
         def _make_tgz(arcname: str, payload: bytes = b'print(1)\n', sym_target: str | None = None) -> tuple[str, str]:
             buf = io.BytesIO()

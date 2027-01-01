@@ -12,9 +12,9 @@ import tempfile
 import unittest
 from unittest import mock
 
+from x_sched.client import code_trace, hub_api, send_code
 from x_sched.gates import gpu_idle_guard as GIG
 from x_sched.kernel import hub as H
-from x_sched.kernel import xctl as XC
 from own_home import setUpModule  # noqa: F401
 from test_nas_io_stall_guard import _make_agent, _make_hub
 
@@ -71,7 +71,7 @@ class CodeSnapshotAndStageEnvLintTests(unittest.TestCase):
     def test_auto_code_ast_and_unresolved_lint(self):
         self._build_topic_tree()
         script = '#!/bin/bash\npython3 topics/demo/experiments/phase6/run_entry.py --epochs 10\n'
-        res = XC.analyze_code_imports(script, self.td)
+        res = code_trace.analyze_code_imports(script, self.td)
         paths = set(res['paths'])
         for exp in (
             'topics/demo/experiments/phase6/run_entry.py',
@@ -85,15 +85,15 @@ class CodeSnapshotAndStageEnvLintTests(unittest.TestCase):
         self.assertEqual(res['unresolved'], [])
 
         spec = {'name': 'demo-job', 'script': '# code=topics/demo/experiments/phase6\n' + script, 'header': {}}
-        self.assertEqual(XC.check_code_imports([spec], root=self.td), [])
-        with mock.patch.object(XC, 'post'):
-            XC.ship_code([spec], root=self.td, say=lambda text: None)
+        self.assertEqual(code_trace.check_code_imports([spec], root=self.td), [])
+        with mock.patch.object(hub_api, 'post'):
+            send_code.ship_code([spec], root=self.td, say=lambda text: None)
         self.assertLessEqual({'topics/demo/src/v6_models.py', 'topics/demo/proposal/protocol-v6.md'}, set(spec['header']['code']), 'they are sent as well')
 
         fp = os.path.join(self.td, 'topics/demo/experiments/phase6/dyn_entry.py')
         with open(fp, 'w', encoding='utf-8') as f:
             f.write('import sys, os\nsys.path.insert(0, os.environ.get("DYN", ""))\nimport hidden_local\nfrom ..missing_pkg import x\n')
-        res2 = XC.analyze_code_imports('python3 topics/demo/experiments/phase6/dyn_entry.py\n', self.td)
+        res2 = code_trace.analyze_code_imports('python3 topics/demo/experiments/phase6/dyn_entry.py\n', self.td)
         h2 = [u['hint'] for u in res2['unresolved']]
         self.assertTrue(any('hidden_local' in h and 'topics/demo/src/hidden_local.py' in h for h in h2), h2)
         self.assertTrue(any('..missing_pkg' in h for h in h2), h2)

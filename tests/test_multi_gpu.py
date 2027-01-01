@@ -9,10 +9,10 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from x_sched.client import job_spec
 from x_sched.kernel import agent as A
 from x_sched.kernel import hub as H
 from x_sched.kernel import solver
-from x_sched.kernel import xctl
 from x_sched.kernel.schema import (
     Attempt,
     Decision,
@@ -153,9 +153,9 @@ class MultiGpuSchemaAndCliTests(unittest.TestCase):
 
     def test_xctl_submit_and_plan_preserve_gpus(self):
         p = argparse.ArgumentParser()
-        xctl.submit_args(p)
+        job_spec.submit_args(p)
         args = p.parse_args(['--name', 'ddp-job', '--cmd', 'torchrun train.py', '--gpu-gib', '24', '--gpus', '4', '--cpu', '16'])
-        sp = xctl.spec_from_args(args)
+        sp = job_spec.spec_from_args(args)
         self.assertEqual(sp['header']['gpus'], 4)
         self.assertEqual(sp['header']['gpu_gib'], 24.0)
 
@@ -172,7 +172,7 @@ class MultiGpuSchemaAndCliTests(unittest.TestCase):
             }
             with open(plan_path, 'w') as fh:
                 json.dump(plan, fh)
-            specs = xctl.plan_specs(plan_path)
+            specs = job_spec.plan_specs(plan_path)
             self.assertEqual(specs[0]['header']['gpus'], 4)
             self.assertEqual(specs[1]['header']['gpus'], 1)
 

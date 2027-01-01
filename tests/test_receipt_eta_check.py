@@ -11,9 +11,9 @@ import tempfile
 import unittest
 from unittest import mock
 
+from x_sched.client import checks
 from x_sched.gates import perf_gate as PG
 from x_sched.kernel import schema as S
-from x_sched.kernel import xctl as XC
 
 
 def _full_receipt_text(step_line: str, extra_lines: str = '') -> str:
@@ -126,7 +126,7 @@ class ReceiptEtaCrossCheckTests(unittest.TestCase):
                 },
             ]
 
-            warns = XC.check_plan_eta_scale(specs, raw={}, root=td)
+            warns = checks.check_plan_eta_scale(specs, raw={}, root=td)
             by_job = {w['job']: w for w in warns if w.get('kind') == 'receipt_eta_mismatch'}
             self.assertEqual(sorted(by_job.keys()), ['demo-a0-under', 'demo-a3-under', 'demo-over'])
             self.assertEqual(by_job['demo-a0-under']['direction'], 'underestimate')

@@ -9,9 +9,9 @@ import sys
 import urllib.error
 import urllib.parse
 
-from .kernel import cluster as cluster_mod
-from .kernel import xctl
-from .kernel.agent import UnverifiedHub
+from ..kernel import cluster as cluster_mod
+from ..kernel.agent import UnverifiedHub
+from . import hub_api
 
 _NO_TASK = re.compile(r"^(?:no such task: (.+)|KeyError: [\"']no task (.+)[\"'])$")
 
@@ -25,7 +25,7 @@ def no_job(name: str) -> str:
 
 def _own(url: str) -> bool:
     """Whether this is the Hub that `x-sched up` starts on this machine, and not another one that XK_HUB names."""
-    return urllib.parse.urlsplit(url).hostname in ("127.0.0.1", "localhost", "::1") and url == xctl.resolve_client_config({})[0].rstrip("/")
+    return urllib.parse.urlsplit(url).hostname in ("127.0.0.1", "localhost", "::1") and url == hub_api.resolve_client_config({})[0].rstrip("/")
 
 
 def _fix(url: str) -> str:
@@ -38,7 +38,7 @@ def _no_answer(url: str, exc: BaseException) -> str:
     cause = exc.reason if isinstance(exc, urllib.error.URLError) else exc
     if not url.startswith(("http://", "https://")) or isinstance(cause, (ValueError, http.client.InvalidURL)):
         return f"{url} is not the address of a Hub. Check the XK_HUB setting. An address looks like http://127.0.0.1:18800."
-    log = os.path.join(xctl._state_dir(), "logs", "hub.log")
+    log = os.path.join(hub_api._state_dir(), "logs", "hub.log")
     if isinstance(cause, TimeoutError):
         return f"The Hub at {url} did not answer in time. Try again. " + (
             f"If this goes on, look at {log}." if _own(url) else "If this goes on, check the connection to that machine.")
@@ -51,7 +51,7 @@ def _no_answer(url: str, exc: BaseException) -> str:
 
 def explain(exc: BaseException) -> str | None:
     """Return a short message with a next step for an expected failure, or None."""
-    if isinstance(exc, (xctl.NotInitialized, cluster_mod.ClusterConfigMissing, cluster_mod.ClusterConfigError)):
+    if isinstance(exc, (hub_api.NotInitialized, cluster_mod.ClusterConfigMissing, cluster_mod.ClusterConfigError)):
         return str(exc)
     target = getattr(exc, "hub_target", None)
     if target is None:
@@ -83,7 +83,7 @@ def run_guarded(fn, argv: list[str], *, wants_json):
         if debug:
             raise
         return 130
-    except (*HUB_ERRORS, xctl.NotInitialized) as exc:
+    except (*HUB_ERRORS, hub_api.NotInitialized) as exc:
         message = None if debug else explain(exc)
         if message is None:
             raise

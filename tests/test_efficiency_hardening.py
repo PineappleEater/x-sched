@@ -21,6 +21,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 XK = os.path.join(os.path.dirname(HERE), 'x_sched', 'kernel')
 SCRIPTS = os.path.join(os.path.dirname(XK), 'gates')
 
+from x_sched.client import hub_api, send_code
 from x_sched.kernel import hub as H  # noqa: E402
 from x_sched.kernel import relay as R  # noqa: E402
 from x_sched.kernel import solver  # noqa: E402
@@ -543,8 +544,8 @@ class Round3NorthStar(Base):
         open(os.path.join(self.tmp, 'exp', 'train.py'), 'w').write('from x_sched.perf_kit import X\n')
         specs = [dict(name='t-pk', script='#!/usr/bin/env bash\npython3 exp/train.py\n', header={})]
         posted = []
-        with unittest.mock.patch.object(xctl, 'post', side_effect=lambda p, o, *a: posted.append((p, o)) or {'ok': True}):
-            xctl.ship_code(specs, root=self.tmp)
+        with unittest.mock.patch.object(hub_api, 'post', side_effect=lambda p, o, *a: posted.append((p, o)) or {'ok': True}):
+            send_code.ship_code(specs, root=self.tmp)
         self.assertIn('tools/perf_kit', specs[0]['header']['code'])
         self.assertEqual(len(posted), 1)
         # 2. Fields emitted by build_receipt_text satisfy perf_gate parser rules

@@ -21,10 +21,10 @@ import unittest
 from unittest import mock
 
 
+from x_sched.client import checks
 from x_sched.kernel import hub as H  # noqa: E402
 from x_sched.gates import perf_gate as PG  # noqa: E402
 from x_sched.kernel import solver  # noqa: E402
-from x_sched.kernel import xctl  # noqa: E402
 from x_sched.kernel.schema import Attempt, HostV, Req, RunV, Slot, SlotV, Snapshot, TaskV, header  # noqa: E402
 
 NOW = 10000.0
@@ -309,7 +309,7 @@ class TestReceiptGpuBusyEndToEnd(unittest.TestCase):
         _write_receipt(self.td, rec_rel, gpu_busy_line='0.87')
         specs = [dict(name='ev-xctl-p1', script=f'#!/bin/bash\n# kind=eval\n# perf_receipt={rec_rel}\necho ok\n', header={})]
         hs = PG.merged_headers(specs, header)
-        xctl._attach_receipt_busy(specs, hs, PG, self.td)
+        checks._attach_receipt_busy(specs, hs, PG, self.td)
         self.assertAlmostEqual(specs[0]['header']['receipt_gpu_busy'], 0.87, places=3)
 
 
