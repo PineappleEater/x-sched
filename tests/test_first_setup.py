@@ -13,7 +13,8 @@ from support.wait import wait_until
 
 from x_sched import cli
 from x_sched.client import hub_api, run
-from x_sched.cluster import connections, daemons, deploy, hardware
+from x_sched.cluster import connections, daemons, hardware
+from x_sched.cluster.nodes import add_node
 
 # One card here, two on the remote machine. The file `used` says how many MiB other programs use, and `broken` what nvidia-smi complains about.
 SMI = """#!/bin/bash
@@ -209,7 +210,7 @@ class FirstSetupTests(ClusterCase):
         self.assertIn("Note:   gpu99 did not start: ssh: Could not resolve hostname gpu99", said)
         self.assertIn("Status: deployed & online", said)
         res = {"ok": False, "error": "no space left on device", "agents": []}
-        with mock.patch.object(deploy, "deploy_cluster", return_value=res):
+        with mock.patch("x_sched.cluster.nodes.deploy_cluster", return_value=res):
             rc, said = self.cli("node", "add", "gpu01")
         self.assertEqual(rc, 1)
         self.assertIn("Status: saved, but it did not start: no space left on device\n          When this is fixed, run: x-sched up", said)
@@ -250,7 +251,7 @@ class FirstSetupTests(ClusterCase):
     def test_why_names_what_keeps_a_shared_gpu_or_a_node_busy(self):
         path = self.start(panel=False)
         (self.root / "bin" / "used").write_text("3072")
-        deploy.add_node_to_cluster("gpu01", deploy=False)
+        add_node("gpu01", deploy=False)
         self.edit(path, lambda doc: doc["nodes"]["gpu01"].update(mem_floor_gib=0.1, disk_floor_gib=0.1, agent_extra=dict(sample_s=0.5)))
         rc, said = self.cli("run", "-n", "shared", "--gpu", "4G", "--node", "gpu01", "--", "true")
         self.assertEqual(rc, 0, said)
@@ -279,7 +280,7 @@ class FirstSetupTests(ClusterCase):
 
     def test_up_gives_a_tunnel_another_port_or_says_why_it_cannot(self):
         path = self.start(panel=False)
-        deploy.add_node_to_cluster("gpu01", deploy=False)
+        add_node("gpu01", deploy=False)
         other = socket.create_server(("127.0.0.1", 0))                    # the server still holds the port of a tunnel that broke off
         self.addCleanup(other.close)
         taken = other.getsockname()[1]
@@ -317,7 +318,7 @@ class FirstSetupTests(ClusterCase):
 
     def test_up_after_the_laptop_has_slept(self):
         path = self.start(panel=False)
-        deploy.add_node_to_cluster("gpu01", deploy=False)
+        add_node("gpu01", deploy=False)
         def often(doc):
             doc["hub_extra"] = dict(stale_s=3, round_s=0.5)
             for node in doc["nodes"].values():

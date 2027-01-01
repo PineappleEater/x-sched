@@ -25,7 +25,7 @@ from typing import Any, BinaryIO, NamedTuple
 
 from . import __version__
 from .client import hub_api, job_command, job_report, send_code, user_errors
-from .cluster import deploy
+from .cluster.nodes import add_node
 from .kernel import job_env, provenance as prov_mod, schema as schema_mod, workdir as workdir_mod
 
 PROTOCOL_VERSION = "2024-11-05"
@@ -496,7 +496,7 @@ def _tool_add_node(args: dict[str, Any]) -> dict[str, Any]:
     ssh_host = str(args.get("ssh_host") or "").strip()
     if not ssh_host:
         raise ValueError("`ssh_host` is required.")
-    return deploy.add_node_to_cluster(
+    return add_node(
         ssh_host,
         name=args.get("name"),
         work=args.get("work"),

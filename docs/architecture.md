@@ -18,9 +18,9 @@ x-sched consists of a Hub, which decides where jobs run, an agent on every node,
   - `staging.py`: registers and copies data (`xctl stage`), and fetches results from the archive.
   - `job_report.py` and `user_errors.py`: why a job waits or failed, and error messages that say what to do.
 - `x_sched/cluster/`: sets up a cluster and keeps it running.
-  - `cli.py`: the commands `up`, `down`, `node`, `status`, `init`, `render` and `tunnel`. `deploy.py`: what they do.
-  - `cluster_json.py`: finds and reads `cluster.json`. `render.py`: makes the settings of the Hub, the agents and the dashboard from it.
-  - `daemons.py`: the processes on this computer. `remote_agent.py`: the agent on another one. `hardware.py`: what a machine has.
+  - `cli.py`: the commands `up`, `down`, `node`, `status`, `init`, `render` and `tunnel`. `deploy.py` starts and stops a cluster, `nodes.py` adds and removes a node.
+  - `cluster_json.py`: finds, reads and checks `cluster.json`. `render.py`: makes the settings of the Hub, the agents and the dashboard from it.
+  - `services.py`: the Hub, the dashboard and the agents on this computer. `daemons.py`: how such processes are started, found and stopped. `remote_agent.py`: the agent on another one. `hardware.py`: what a machine has.
   - `connections.py`: SSH, and the tunnels to the Hub. `silent_nodes.py`: why a node is offline. `reconnect.py`: connects it again.
 - `x_sched/panel/`: the dashboard.
   - `server.py` answers the browser with the page in `static/` and with data. `views.py` makes the data for each request, `auth.py` is the sign-in.

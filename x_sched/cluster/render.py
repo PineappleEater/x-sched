@@ -8,16 +8,11 @@ import re
 import secrets
 import shlex
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 
 from ..gates import profiles as policy_profiles
 from . import cluster_json
-
-
-def config_arg(cluster_file: Path) -> str:
-    """What a command that we suggest needs to work on this cluster: nothing, if x-sched finds it by itself."""
-    found = cluster_json.find_cluster_config()
-    return "" if found and found.resolve() == cluster_file.resolve() else f" --config {shlex.quote(str(cluster_file))}"
 
 
 def scaffold_cluster_doc(
@@ -85,45 +80,164 @@ def scaffold_cluster_doc(
     }
 
 
-def _check_node(h: str, node: dict) -> None:
-    """People write these settings by hand. "50GB" would end in a traceback here, or stop the agent."""
-    wrong = lambda key, want, value: cluster_json.ClusterConfigError(f"In cluster.json, {key} has to be {want}, not {json.dumps(value)}")
-    if not isinstance(node, dict):
-        raise wrong(f"node {h}", f'like {{"ssh": "{h}"}}', node)
-    floors, gpus = node.get("disk_floors_gib") or {}, node.get("gpus")
-    if not isinstance(floors, dict):
-        raise wrong(f"disk_floors_gib of node {h}", 'like {"/data": 50}', floors)
-    numbers = {k: node.get(k) for k in ("cpu", "ram_gib", "mem_floor_gib", "disk_floor_gib", "tunnel_port", "gpu_total_gib")}
-    numbers.update({f'disk_floors_gib "{path}"': v for path, v in floors.items()})
-    for i, g in gpus.items() if isinstance(gpus, dict) else ():
-        numbers.update({f'{k} of GPU {i}': g.get(k) for k in ("total_gib", "limit_gib")} if isinstance(g, dict) else {f"GPU {i}": g})
-    for key, value in numbers.items():
-        try:
-            float(value or 0)
-        except (TypeError, ValueError):
-            raise wrong(f"{key} of node {h}", "a number", value) from None
+@dataclass(frozen=True)
+class _Node:
+    """A node of cluster.json."""
+
+    name: str
+    said: dict                   # its settings
+    ssh: str                     # '' for this computer
+    pool: str
+    work: str
+    slot_mode: str
+
+    @property
+    def gpus(self) -> dict:
+        return self.said.get("gpus") or {}
+
+    @property
+    def baseline_cards(self) -> int:
+        n = self.said.get("baseline_cards")
+        return int(n) if isinstance(n, int) and n > 0 else 0
+
+
+@dataclass(frozen=True)
+class _Cluster:
+    """What cluster.json says, with the defaults filled in."""
+
+    doc: dict
+    state_dir: Path
+    control_host: str            # the node that has the Hub
+    bind_host: str
+    hub_port: int
+    panel_port: int
+    work: str                    # the workspace on this computer
+    nodes: dict[str, _Node]
+
+    def key_file(self, who: str) -> str:
+        return str(self.state_dir / "keys" / f"{who}.key")
+
+    @property
+    def hub_url(self) -> str:
+        """Where commands on the computer of the Hub reach it."""
+        host = "127.0.0.1" if self.bind_host in ("127.0.0.1", "0.0.0.0", "localhost") else self.bind_host
+        return f"http://{host}:{self.hub_port}"
+
+
+def _pool_id(name) -> str:
+    return name if str(name).startswith("pool:") else f"pool:{name}"
+
+
+def _read(doc: dict) -> _Cluster:
+    """Check the settings and fill in the defaults."""
+    cluster_json.check(doc)
+    hub, defaults = dict(doc.get("hub") or {}), dict(doc.get("defaults") or {})
+    control_host, hub_work = str(hub.get("host") or "workstation").strip(), str(hub.get("work") or "~/workspace")
+    bind_host, hub_port = cluster_json.parse_host_port(str(hub.get("listen") or "127.0.0.1:18800").strip(), 18800)
+    only_node = {"ssh": str(hub.get("ssh") or ""), "pool": "pool:local", "work": hub_work, "slot_mode": "owned", "tunnel": False}
+    panel_port = hub.get("panel_port")
+    nodes = {}
+    for name, said in (dict(doc.get("nodes") or {}) or {control_host: only_node}).items():
+        said = said or {}
+        ssh = str(said.get("ssh") or "").strip()
+        pool = str(said.get("pool") or ("local" if name == control_host and not ssh else name)).strip()
+        slot_mode = said.get("slot_mode") or defaults.get("slot_mode") or ("shared" if ssh else "owned")
+        nodes[name] = _Node(name, said, ssh, _pool_id(pool), str(said.get("work") or ("~/workspace" if ssh else hub_work)), str(slot_mode))
+    return _Cluster(doc, Path(doc.get("state_dir") or "~/.xkernel").expanduser().resolve(), control_host, bind_host, hub_port,
+                    8791 if panel_port is None else int(float(panel_port)), hub_work, nodes)
+
+
+def _agent_json(cluster: _Cluster, node: _Node) -> dict:
+    """agent-<node>.json: where the agent finds the Hub and its files, and what it may use of the machine."""
+    said, defaults = node.said, cluster.doc.get("defaults") or {}
+    state_dir = str(said.get("state_dir") or "~/.xkernel") if node.ssh else str(cluster.state_dir)
+    if node.ssh and not said.get("tunnel", True):
+        hub_url = f"http://{cluster.bind_host}:{cluster.hub_port}"
+    else:
+        hub_url = f"http://127.0.0.1:{int(float(node.ssh and said.get('tunnel_port') or cluster.hub_port))}"
+    ram_gib = int(float(said.get("ram_gib") or (64 if node.ssh else 24)))
+    mem_floor, disk_floor = said.get("mem_floor_gib"), said.get("disk_floor_gib")
+    always = {
+        "host": node.name,
+        "id": node.name,
+        "hub": str(said.get("hub_url") or hub_url),
+        "key_file": f"{state_dir}/keys/{node.name}.key",
+        "root": f"{state_dir}/agent-{node.name}",
+        "work": node.work,
+        "pool": node.pool,
+        "slot_mode": node.slot_mode,
+        "gpu_source": str(said.get("gpu_source") or "nvidia-smi:"),
+        "cpu": int(float(said.get("cpu") or os.cpu_count() or 8)),
+        "ram_gib": ram_gib,
+        "mem_floor_gib": float(mem_floor) if mem_floor is not None else round(min(16.0, max(1.5, ram_gib * 0.1)), 1),
+        "disk_path": node.work,
+        "disk_min_gb": float(disk_floor) if disk_floor is not None else 1.0,
+        "auto_update": bool(said.get("auto_update", defaults.get("auto_update", True))),
+    }
+    if_set = {
+        "shared_pools": [_pool_id(name) for name in said.get("shared_pools") or ()],
+        "quota_group": str(said.get("quota_group") or ""),
+        "extra_path": list(said.get("extra_path") or ()),
+        "capabilities": list(said.get("capabilities") or ()),
+        "extra_disk_floors": {path: float(v or 0) for path, v in (said.get("disk_floors_gib") or {}).items()},
+        # from `x-sched node add` or the first `up`. An agent that does not know of its GPUs offers none
+        "gpus": {str(i): dict(gpu) if isinstance(gpu, dict) else {"limit_gib": float(gpu or 0)} for i, gpu in node.gpus.items()},
+        **{key: said.get(key) for key in ("tier", "gpu_total_gib", "sample_s", "job_machine", "code_sync")},
+        "env": {str(k): str(v) for k, v in (said.get("env") or {}).items()},
+    }
+    # agent_extra: any other setting of the agent, like hub_extra for the Hub
+    return always | {k: v for k, v in if_set.items() if v not in (None, "", [], {})} | (said.get("agent_extra") or {})
+
+
+def _read_policy(path: Path) -> dict:
+    """policy.json as it is. The Hub writes it, and so do people."""
+    try:
+        policy = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(policy, dict):
+            return policy
+        why = "it has to begin with { and end with }"
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as exc:
+        why = str(exc)
+    raise cluster_json.ClusterConfigError(f"Cannot read {path}: {why}. It says which GPUs are lent, so x-sched does not replace it. "
+                                          "Correct it, or delete it to begin without rules.")
+
+
+def _policy_json(cluster: _Cluster, before: dict) -> dict:
+    """policy.json: the rules that change while the Hub runs. What the file said `before` stays."""
+    machines = dict(before.get("machines") or {})
+    for node in cluster.nodes.values():
+        rules = machines[node.name] = dict(machines.get(node.name) or {})
+        rules.setdefault("label", str(node.said.get("label") or node.name))
+        rules.setdefault("mode", str(node.said.get("mode") or "balanced"))
+        if node.baseline_cards and node.gpus:
+            rules.setdefault("base_cards", node.baseline_cards)
+        rules.setdefault("own_whole", node.slot_mode == "owned")
+    lines = {**(cluster.doc.get("lines") or {"default": 1.0}), **(before.get("line_weights") or {})}
+    return {"revision": 1, "gpu_access": {}, **before, "line_weights": lines, "machines": machines}
 
 
 _LINE_PALETTE = (("#3987e5", "#2a78d6"), ("#d95926", "#eb6834"), ("#199e70", "#1baf7a"), ("#c98500", "#eda100"),
                  ("#9b6bdf", "#8250df"), ("#d6409f", "#bf3989"), ("#2ab0c5", "#1b8fa1"))
 
 
-def _machine_subtitle(ncfg: dict, gpus_cfg: dict) -> str:
+def _machine_subtitle(node: _Node) -> str:
     """Human summary for the dashboard, e.g. `8× A800 80G · 128 cores · 1024 GB RAM`."""
-    parts = []
-    if gpus_cfg:
-        first = next(iter(gpus_cfg.values()))
+    said, parts = node.said, []
+    if node.gpus:
+        first = next(iter(node.gpus.values()))
         first = first if isinstance(first, dict) else {}
-        name = re.sub(r"^(NVIDIA\s+)?(GeForce\s+)?", "", str(first.get("name") or ncfg.get("gpu_name") or "GPU")).strip()
+        name = re.sub(r"^(NVIDIA\s+)?(GeForce\s+)?", "", str(first.get("name") or said.get("gpu_name") or "GPU")).strip()
         name = re.sub(r"-SXM\d.*|-PCIE.*|\s+\d+GB$", "", name, flags=re.I)
-        total = first.get("total_gib") or ncfg.get("gpu_total_gib")
-        parts.append(f"{len(gpus_cfg)}× {name}" + (f" {int(round(float(total)))}G" if total else ""))
+        total = first.get("total_gib") or said.get("gpu_total_gib")
+        parts.append(f"{len(node.gpus)}× {name}" + (f" {round(float(total))}G" if total else ""))
     else:
         parts.append("CPU only")
-    if ncfg.get("cpu"):
-        parts.append(f"{int(ncfg['cpu'])} cores")
-    if ncfg.get("ram_gib"):
-        parts.append(f"{int(round(float(ncfg['ram_gib'])))} GB RAM")
+    if said.get("cpu"):
+        parts.append(f"{int(float(said['cpu']))} cores")
+    if said.get("ram_gib"):
+        parts.append(f"{round(float(said['ram_gib']))} GB RAM")
     return " · ".join(parts)
 
 
@@ -143,295 +257,143 @@ def _dash_lines(line_weights: dict, doc: dict) -> list[dict]:
     return out
 
 
-def render_cluster(doc_or_path: dict | str | os.PathLike[str], dry_run: bool = False, ssh_bin: str = "ssh", local_only: bool = False) -> dict:
-    """Idempotently compile `cluster.json` into `hub.json`, `policy.json`, `agent-*.json`, `keys/`, and `env.sh`.
-    `local_only`: the Hub does not connect to the other nodes on its own."""
-    doc, src_path = cluster_json.load_doc_and_source(doc_or_path)
-    state_dir = Path(doc.get("state_dir") or "~/.xkernel").expanduser().resolve()
-    keys_dir = state_dir / "keys"
+def _dashboard_json(cluster: _Cluster, policy: dict) -> dict:
+    """dashboard.config.json: the order, the names and the colors of machines and lines."""
+    machines = {}
+    for name, node in cluster.nodes.items():
+        rules = policy["machines"][name]
+        machines[name] = {"name": rules["label"], "subtitle": _machine_subtitle(node), "own_whole": bool(rules["own_whole"])}
+    return {"order": [name for name, node in cluster.nodes.items() if not node.said.get("retired")], "roles": {"local": cluster.control_host},
+            "lines": _dash_lines(policy["line_weights"], cluster.doc), "machines": machines}
 
-    hub_sec = dict(doc.get("hub") or {})
-    defaults = dict(doc.get("defaults") or {})
-    ctrl_host = str(hub_sec.get("host") or "workstation").strip()
-    listen = str(hub_sec.get("listen") or "127.0.0.1:18800").strip()
-    bind_host, hub_port = cluster_json.parse_host_port(listen, 18800)
-    panel_port = int(hub_sec.get("panel_port", 8791))
-    hub_work = str(hub_sec.get("work") or "~/workspace")
 
-    raw_nodes = dict(doc.get("nodes") or {})
-    if not raw_nodes:
-        raw_nodes[ctrl_host] = {
-            "ssh": str(hub_sec.get("ssh") or ""),
-            "pool": "pool:local",
-            "work": hub_work,
-            "slot_mode": "owned",
-            "tunnel": False,
-        }
-
-    all_hosts = list(raw_nodes.keys())
-    key_principals = ["admin", "panel"] + [h for h in all_hosts if h not in ("admin", "panel")]
-
-    pools_of_host: dict[str, str] = {}
-    pools_cfg: dict[str, dict] = {}
-    host_baseline: dict[str, int] = {}
-    prime_hosts: list[str] = []
-    cpu_control_hosts: list[str] = list((doc.get("solver") or {}).get("cpu_control_hosts") or [])
-    local_pools: list[str] = []
-    agent_cfgs: dict[str, dict] = {}
-
-    for h, ncfg in raw_nodes.items():
-        _check_node(h, ncfg or {})
-        ncfg = dict(ncfg or {})
-        ssh_target = str(ncfg.get("ssh") or "").strip()
-        is_local = (ssh_target == "")
-        raw_pool = str(ncfg.get("pool") or ("pool:local" if h == ctrl_host and is_local else f"pool:{h}")).strip()
-        pool_id = raw_pool if raw_pool.startswith("pool:") else f"pool:{raw_pool}"
-        pools_of_host[h] = pool_id
-
-        p_entry: dict[str, object] = {"ssh": ssh_target}
-        work_dir = str(ncfg.get("work") or (hub_work if is_local else "~/workspace"))
-        p_entry["work"] = work_dir
-        if ncfg.get("data"):
-            p_entry["data"] = str(ncfg["data"])
-        pools_cfg.setdefault(pool_id, p_entry)
-        if is_local and pool_id not in local_pools:
-            local_pools.append(pool_id)
-
-        for sp in ncfg.get("shared_pools") or ():
-            sp_id = sp if str(sp).startswith("pool:") else f"pool:{sp}"
-            pools_cfg.setdefault(sp_id, {"ssh": ssh_target})
-
-        if isinstance(ncfg.get("baseline_cards"), int) and ncfg["baseline_cards"] > 0:
-            host_baseline[h] = int(ncfg["baseline_cards"])
-        if ncfg.get("prime"):
-            prime_hosts.append(h)
-
-        remote_root = str(ncfg.get("state_dir") or "~/.xkernel")
-        tunnel = bool(ncfg.get("tunnel", not is_local))
-        near_port = int(ncfg.get("tunnel_port") or hub_port) if tunnel and not is_local else hub_port
-        default_hub_url = f"http://127.0.0.1:{near_port}" if (is_local or tunnel) else f"http://{bind_host}:{hub_port}"
-        hub_url = str(ncfg.get("hub_url") or default_hub_url)
-
-        ram_gib = int(ncfg.get("ram_gib") or (24 if is_local else 64))
-        default_mem_floor = round(min(16.0, max(1.5, ram_gib * 0.1)), 1)
-        acfg: dict[str, object] = {
-            "host": h,
-            "id": h,
-            "hub": hub_url,
-            "key_file": str(keys_dir / f"{h}.key") if is_local else f"{remote_root}/keys/{h}.key",
-            "root": str(state_dir / f"agent-{h}") if is_local else f"{remote_root}/agent-{h}",
-            "work": work_dir,
-            "pool": pool_id,
-            "slot_mode": str(ncfg.get("slot_mode") or defaults.get("slot_mode") or ("owned" if is_local else "shared")),
-            "gpu_source": str(ncfg.get("gpu_source") or "nvidia-smi:"),
-            "cpu": int(ncfg.get("cpu") or (os.cpu_count() or 8)),
-            "ram_gib": ram_gib,
-            "mem_floor_gib": float(ncfg.get("mem_floor_gib", default_mem_floor)),
-            "disk_path": work_dir,
-            "disk_min_gb": float(ncfg.get("disk_floor_gib", 1.0)),
-            "auto_update": bool(ncfg.get("auto_update", defaults.get("auto_update", True))),
-        }
-        if ncfg.get("shared_pools"):
-            acfg["shared_pools"] = [sp if str(sp).startswith("pool:") else f"pool:{sp}" for sp in ncfg["shared_pools"]]
-        if ncfg.get("quota_group"):
-            acfg["quota_group"] = str(ncfg["quota_group"])
-        if ncfg.get("extra_path"):
-            acfg["extra_path"] = list(ncfg["extra_path"])
-        if ncfg.get("capabilities"):
-            acfg["capabilities"] = list(ncfg["capabilities"])
-        if ncfg.get("disk_floors_gib"):
-            acfg["extra_disk_floors"] = {path: float(v or 0) for path, v in ncfg["disk_floors_gib"].items()}
-        # GPU inventory probed by `x-sched node add` / first-run `up` must reach the agent, otherwise it registers zero GPU slots.
-        if isinstance(ncfg.get("gpus"), dict) and ncfg["gpus"]:
-            acfg["gpus"] = {str(i): (dict(v) if isinstance(v, dict) else {"limit_gib": float(v)}) for i, v in ncfg["gpus"].items()}
-        for k in ("tier", "gpu_total_gib", "sample_s", "job_machine", "code_sync"):
-            if ncfg.get(k) not in (None, ""):
-                acfg[k] = ncfg[k]
-        if isinstance(ncfg.get("env"), dict) and ncfg["env"]:
-            acfg["env"] = {str(k): str(v) for k, v in ncfg["env"].items()}
-        if isinstance(ncfg.get("agent_extra"), dict):          # escape hatch for any other agent.json key (like hub_extra)
-            acfg.update(ncfg["agent_extra"])
-        agent_cfgs[h] = acfg
-
-    ctrl_pool = pools_of_host.get(ctrl_host) or next(iter(pools_of_host.values()), "pool:local")
-    if not local_pools:
-        local_pools = [ctrl_pool]
-    if not prime_hosts and ctrl_host in raw_nodes and len(raw_nodes) == 1:
-        prime_hosts = [ctrl_host]
-
-    policy_path = state_dir / "policy.json"
-    existing_policy: dict = {}
-    if policy_path.is_file():
-        try:
-            existing_policy = json.loads(policy_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            existing_policy = {}
-
-    line_weights = dict(doc.get("lines") or {"default": 1.0})
-    line_weights.update(existing_policy.get("line_weights") or {})
-    machines_pol = dict(existing_policy.get("machines") or {})
-    dash_machines: dict[str, dict] = {}
-    for h, ncfg in raw_nodes.items():
-        ncfg = dict(ncfg or {})
-        own_whole = str(ncfg.get("slot_mode") or defaults.get("slot_mode") or "") == "owned"
-        cur_m = dict(machines_pol.get(h) or {})
-        cur_m.setdefault("label", str(ncfg.get("label") or h))
-        cur_m.setdefault("mode", str(ncfg.get("mode") or "balanced"))
-        gpus_cfg = ncfg.get("gpus") if isinstance(ncfg.get("gpus"), dict) else {}
-        if "base_cards" not in cur_m and h in host_baseline and gpus_cfg:
-            cur_m["base_cards"] = host_baseline[h]
-        cur_m.setdefault("own_whole", own_whole)
-        machines_pol[h] = cur_m
-        dash_machines[h] = {"name": cur_m["label"], "subtitle": _machine_subtitle(ncfg, gpus_cfg), "own_whole": bool(cur_m["own_whole"])}
-    dash_doc = {
-        "order": [h for h, ncfg in raw_nodes.items() if not (ncfg or {}).get("retired")],
-        "roles": {"local": ctrl_host},
-        "lines": _dash_lines(line_weights, doc),
-        "machines": dash_machines,
-    }
-
-    policy_doc = dict(existing_policy)
-    policy_doc.setdefault("revision", 1)
-    policy_doc.setdefault("gpu_access", {})
-    policy_doc["line_weights"] = line_weights
-    policy_doc["machines"] = machines_pol
-
-    resolved_policy = policy_profiles.resolve_policy(cluster_profile=doc, env={})
-    policy_name = resolved_policy["policy_profile"]
-    gate_mode = resolved_policy["perf_gate_mode"]
-    pin_mode = resolved_policy["pin_gate_mode"]
-
-    hub_cfg: dict[str, object] = {
-        "listen": f"{bind_host}:{hub_port}",
-        "db": str(state_dir / "hub.db"),
-        "archive_dir": str(state_dir / "archive"),
-        "policy_path": str(policy_path),
-        "control_host": ctrl_host,
-        "colab_relay_pool": ctrl_pool,
-        "policy_profile": policy_name,
-        "perf_gate_mode": gate_mode,
-        "pin_gate_mode": pin_mode,
+def _hub_json(cluster: _Cluster, modes: dict[str, str], reconnect: str) -> dict:
+    """hub.json. `reconnect`: the command that connects silent nodes again, or ''."""
+    doc, nodes = cluster.doc, cluster.nodes
+    section = lambda key: dict(doc.get(key) or {})
+    pools: dict[str, dict] = {}
+    for node in nodes.values():
+        data = {"data": str(node.said["data"])} if node.said.get("data") else {}
+        pools.setdefault(node.pool, {"ssh": node.ssh, "work": node.work, **data})
+        for name in node.said.get("shared_pools") or ():
+            pools.setdefault(_pool_id(name), {"ssh": node.ssh})
+    control_pool = nodes.get(cluster.control_host, next(iter(nodes.values()))).pool
+    prime = [name for name, node in nodes.items() if node.said.get("prime")] or ([cluster.control_host] if [*nodes] == [cluster.control_host] else [])
+    hub = {
+        "listen": f"{cluster.bind_host}:{cluster.hub_port}",
+        "db": str(cluster.state_dir / "hub.db"),
+        "archive_dir": str(cluster.state_dir / "archive"),
+        "policy_path": str(cluster.state_dir / "policy.json"),
+        "control_host": cluster.control_host,
+        "colab_relay_pool": control_pool,
+        **modes,
         "script_path_guard": cluster_json.script_path_guard(doc),
         "strict_outputs": cluster_json.profile_switch("strict_outputs", doc),
         "admins": ["admin", "panel"],
-        "keys": {who: str(keys_dir / f"{who}.key") for who in key_principals},
-        "pools_of_host": pools_of_host,
-        "pools": pools_cfg,
-        "line_home": dict(doc.get("line_home") or {}),
-        "host_aliases": dict(doc.get("host_aliases") or {}),
-        "policy_twins": dict(doc.get("policy_twins") or {}),
-        "relay": {
-            "local_pools": local_pools,
-            "home_alias": dict(doc.get("home_alias") or {}),
-            **dict(doc.get("relay") or {}),
-        },
-        "pin_soften": {
-            "enabled": True,
-            "debug_max_24h": 2,
-            "debug_max_est_s": 3600,
-            "vram_min_gib": 22.0,
-            "hw_fairness_group": True,
-            **dict(doc.get("pin_soften") or {}),
-        },
-        "solver": {
-            "cpu_control_hosts": cpu_control_hosts,
-            "prime_hosts": prime_hosts,
-            "host_baseline": host_baseline,
-            **dict(doc.get("solver") or {}),
-        },
+        "keys": {who: cluster.key_file(who) for who in _key_names(cluster)},
+        "pools_of_host": {name: node.pool for name, node in nodes.items()},
+        "pools": pools,
+        "line_home": section("line_home"),
+        "host_aliases": section("host_aliases"),
+        "policy_twins": section("policy_twins"),
+        "relay": {"local_pools": list(dict.fromkeys(node.pool for node in nodes.values() if not node.ssh)) or [control_pool],
+                  "home_alias": section("home_alias"), **section("relay")},
+        "pin_soften": {"enabled": True, "debug_max_24h": 2, "debug_max_est_s": 3600, "vram_min_gib": 22.0, "hw_fairness_group": True, **section("pin_soften")},
+        "solver": {"cpu_control_hosts": [], "prime_hosts": prime, "host_baseline": {name: node.baseline_cards for name, node in nodes.items() if node.baseline_cards},
+                   **section("solver")},
     }
-    if remote := {h: ssh for h, n in raw_nodes.items() if (ssh := str((n or {}).get("ssh") or "").strip()) and not local_only}:
-        again = shlex.join([sys.executable, "-m", "x_sched.cluster.reconnect", "--ssh-bin", ssh_bin, str(state_dir)]) + " {hosts}"
-        hub_cfg.update(revive=dict.fromkeys(remote, again), revive_after_s=75, revive_backoff_s=[15, 300], ssh_of=remote)
+    if reconnect and (ssh_of := {name: node.ssh for name, node in nodes.items() if node.ssh}):
+        hub.update(revive=dict.fromkeys(ssh_of, reconnect), revive_after_s=75, revive_backoff_s=[15, 300], ssh_of=ssh_of)
     if doc.get("booking_quota_group"):
-        hub_cfg["booking_quota_group"] = str(doc["booking_quota_group"])
+        hub["booking_quota_group"] = str(doc["booking_quota_group"])
     if doc.get("colab_deny_inputs"):
-        hub_cfg["colab_deny_inputs"] = list(doc["colab_deny_inputs"])
-    if doc.get("gates") or defaults.get("gates"):
-        hub_cfg["gates"] = list(doc.get("gates") or defaults.get("gates") or [])
-    if isinstance(doc.get("hub_extra"), dict):
-        hub_cfg.update(doc["hub_extra"])
+        hub["colab_deny_inputs"] = list(doc["colab_deny_inputs"])
+    if gates := doc.get("gates") or (doc.get("defaults") or {}).get("gates"):
+        hub["gates"] = [gate.strip() for gate in gates.split(",")] if isinstance(gates, str) else list(gates)
+    return hub | section("hub_extra")
 
-    cluster_out = state_dir / "cluster.json"
-    env_sh_path = state_dir / "env.sh"
-    hub_url_client = f"http://127.0.0.1:{hub_port}" if bind_host in ("127.0.0.1", "0.0.0.0", "localhost") else f"http://{bind_host}:{hub_port}"
-    env_sh_text = (
-        "# Generated by x-sched — source in ~/.bashrc or ~/.zshrc\n"
-        f"export XK_STATE_DIR={shlex.quote(str(state_dir))}\n"
-        f"export XK_CLUSTER_CONFIG={shlex.quote(str(cluster_out))}\n"
-        f"export XK_HUB={shlex.quote(hub_url_client)}\n"
-        f"export XK_KEY_FILE={shlex.quote(str(keys_dir / 'admin.key'))}\n"
-        f"export XK_POLICY_PROFILE={shlex.quote(policy_name)}\n"
-        f"export XK_PERF_GATE_MODE={shlex.quote(gate_mode)}\n"
-        f"export XK_PIN_GATE_MODE={shlex.quote(pin_mode)}\n"
-    )
 
-    written: list[str] = []
-    open_to_others = ""
-    if not dry_run:
-        if not state_dir.is_dir():
-            state_dir.mkdir(mode=0o700, parents=True)
-        keys_dir.mkdir(exist_ok=True)
-        os.chmod(keys_dir, 0o700)
+def _key_names(cluster: _Cluster) -> list[str]:
+    """Who has a key: the user, the dashboard and every node."""
+    return list(dict.fromkeys(["admin", "panel", *cluster.nodes]))
 
-        for who in key_principals:
-            kp = keys_dir / f"{who}.key"
-            if not kp.exists():
-                kp.write_text(secrets.token_hex(32) + "\n", encoding="utf-8")
-            os.chmod(kp, 0o600)
 
-        def _atomic_json(target: Path, payload: dict) -> None:
-            tmp = target.with_suffix(target.suffix + ".tmp")
-            tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-            os.replace(tmp, target)
-            written.append(str(target))
+def _client_json(cluster: _Cluster) -> dict:
+    """xctl.json: how commands on this computer reach the Hub."""
+    patterns = [str(x) for x in cluster.doc.get("code_exclude") or ()]
+    return {
+        "hub": cluster.hub_url,
+        "id": "admin",
+        "key_file": cluster.key_file("admin"),
+        "state_dir": str(cluster.state_dir),
+        "cluster_config": str(cluster.state_dir / "cluster.json"),
+        "panel_port": cluster.panel_port,
+        "work": os.path.abspath(os.path.expanduser(cluster.work)),
+        **({"code_exclude": patterns} if patterns else {}),
+    }
 
-        if src_path is None or src_path.resolve() != cluster_out.resolve():
-            _atomic_json(cluster_out, doc)
+
+def _env_sh(cluster: _Cluster, modes: dict[str, str]) -> str:
+    values = {"XK_STATE_DIR": cluster.state_dir, "XK_CLUSTER_CONFIG": cluster.state_dir / "cluster.json", "XK_HUB": cluster.hub_url, "XK_KEY_FILE": cluster.key_file("admin"),
+              **{f"XK_{name.upper()}": value for name, value in modes.items()}}
+    return "# Generated by x-sched — source in ~/.bashrc or ~/.zshrc\n" + "".join(f"export {name}={shlex.quote(str(value))}\n" for name, value in values.items())
+
+
+def _write(cluster: _Cluster, files: dict[str, dict | str]) -> str:
+    """Write these files and the keys that are missing. Return a warning if other accounts can open the state directory."""
+    keys = cluster.state_dir / "keys"
+    if not cluster.state_dir.is_dir():
+        cluster.state_dir.mkdir(mode=0o700, parents=True)
+    keys.mkdir(mode=0o700, exist_ok=True)
+    os.chmod(keys, 0o700)
+    for path in map(Path, map(cluster.key_file, _key_names(cluster))):
+        if not path.exists():
+            cluster_json.replace_file(path, secrets.token_hex(32) + "\n")
+        os.chmod(path, 0o600)
+    for name, content in files.items():
+        if isinstance(content, str):
+            cluster_json.replace_file(cluster.state_dir / name, content)
         else:
-            written.append(str(cluster_out))
+            cluster_json.replace_json(cluster.state_dir / name, content)
+    cluster_json.reset_profile_cache()
+    return make_private(cluster.state_dir)
 
-        _atomic_json(policy_path, policy_doc)
-        _atomic_json(state_dir / "dashboard.config.json", dash_doc)
-        _atomic_json(state_dir / "hub.json", hub_cfg)
-        for h, acfg in agent_cfgs.items():
-            _atomic_json(state_dir / f"agent-{h}.json", acfg)
 
-        env_sh_path.write_text(env_sh_text, encoding="utf-8")
-        os.chmod(env_sh_path, 0o600)
-        written.append(str(env_sh_path))
-
-        xctl_cfg_path = state_dir / "xctl.json"
-        xctl_doc = {
-            "hub": hub_url_client,
-            "id": "admin",
-            "key_file": str(keys_dir / "admin.key"),
-            "state_dir": str(state_dir),
-            "cluster_config": str(cluster_out),
-            "panel_port": panel_port,
-            "work": os.path.abspath(os.path.expanduser(hub_work)),
-            **({"code_exclude": [re.compile(str(x)).pattern for x in doc["code_exclude"]]} if doc.get("code_exclude") else {}),
-        }
-        _atomic_json(xctl_cfg_path, xctl_doc)
-        open_to_others = make_private(state_dir)
-        cluster_json.reset_profile_cache()
-
+def render_cluster(doc_or_path: dict | str | os.PathLike[str], dry_run: bool = False, ssh_bin: str = "ssh", local_only: bool = False) -> dict:
+    """Idempotently compile `cluster.json` into `hub.json`, `policy.json`, `agent-*.json`, `keys/`, and `env.sh`.
+    `local_only`: the Hub does not connect to the other nodes on its own."""
+    doc, source = cluster_json.load_doc_and_source(doc_or_path)
+    cluster, modes = _read(doc), policy_profiles.resolve_policy(cluster_profile=doc, env={})
+    state_dir = cluster.state_dir
+    policy = _policy_json(cluster, _read_policy(state_dir / "policy.json"))
+    reconnect = shlex.join([sys.executable, "-m", "x_sched.cluster.reconnect", "--ssh-bin", ssh_bin, str(state_dir)]) + " {hosts}"
+    files = {
+        "cluster.json": doc,
+        "policy.json": policy,
+        "dashboard.config.json": _dashboard_json(cluster, policy),
+        "hub.json": _hub_json(cluster, modes, "" if local_only else reconnect),
+        **{f"agent-{name}.json": _agent_json(cluster, node) for name, node in cluster.nodes.items()},
+        "env.sh": _env_sh(cluster, modes),
+        "xctl.json": _client_json(cluster),
+    }
+    names = list(files)
+    if source and source.resolve() == (state_dir / "cluster.json").resolve():
+        del files["cluster.json"]
+    open_to_others = "" if dry_run else _write(cluster, files)
     return {
         "ok": True,
         "dry_run": dry_run,
         "state_dir": str(state_dir),
-        "cluster_config": str(cluster_out),
+        "cluster_config": str(state_dir / "cluster.json"),
         "hub_json": str(state_dir / "hub.json"),
-        "policy_json": str(policy_path),
-        "env_sh": str(env_sh_path),
+        "policy_json": str(state_dir / "policy.json"),
+        "env_sh": str(state_dir / "env.sh"),
         "xctl_json": str(state_dir / "xctl.json"),
-        "hub_url": hub_url_client,
-        "panel_port": panel_port,
-        "policy_profile": policy_name,
-        "perf_gate_mode": gate_mode,
-        "pin_gate_mode": pin_mode,
-        "hosts": all_hosts,
-        "written": written,
+        "hub_url": cluster.hub_url,
+        "panel_port": cluster.panel_port,
+        **modes,
+        "hosts": list(cluster.nodes),
+        "written": [] if dry_run else [str(state_dir / name) for name in names],
         "warnings": [open_to_others] if open_to_others else [],
     }
 

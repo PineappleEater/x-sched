@@ -16,7 +16,8 @@ from support.hubs import HubCase
 
 from x_sched import cli, mcp_server
 from x_sched.client import hub_api, job_spec, send_code
-from x_sched.cluster import cluster_json, deploy
+from x_sched.cluster import cluster_json
+from x_sched.cluster.nodes import add_node
 from x_sched.kernel import colab, hub_why, job_env, schema
 
 
@@ -214,7 +215,7 @@ class LiveTests(ClusterCase):
         self.addCleanup(os.chdir, os.getcwd())
         os.chdir(self.home)                                               # where Python does not find x-sched by chance
         self.start(panel=False)
-        deploy.add_node_to_cluster("gpu01")
+        add_node("gpu01")
         proj = self.home / "proj"
         proj.mkdir()
         (proj / "t.py").write_text('import os\nopen("said", "w").write(f"{os.environ[\'LR\']} {os.environ[\'MY_TOKEN\']}")\n')

@@ -29,13 +29,14 @@ from support.wait import wait_until
 from x_sched import cli, mcp_server
 from x_sched.client import hub_api
 from x_sched.cluster import daemons, deploy, remote_agent, silent_nodes
+from x_sched.cluster.nodes import add_node, remove_node
 from x_sched.kernel import agent
 
 
 class RemoteNodeTests(ClusterCase):
     def test_a_node_joins_a_running_cluster_and_follows_it(self):
         path = self.start()
-        added = deploy.add_node_to_cluster("gpu01")["deploy"]
+        added = add_node("gpu01")["deploy"]
         self.assertEqual(added["nodes_online"], ["box", "gpu01"], "the running Hub must learn about the new node")
         self.assertEqual(added["hub"]["status"], "restarted")
         near = json.loads(path.read_text())["nodes"]["gpu01"]["tunnel_port"]
@@ -153,12 +154,12 @@ class RemoteNodeTests(ClusterCase):
         self.addCleanup(lambda: (other.kill(), other.wait()))
         os.kill(int(agent.read_text()), signal.SIGTERM)                   # after a restart of the server, its PID belongs to another program
         agent.write_text(f"{other.pid}\n")
-        self.assertEqual(deploy.remove_node_from_cluster("gpu01")["warnings"], [])
+        self.assertEqual(remove_node("gpu01")["warnings"], [])
         self.assertIsNone(other.poll())
         doc = json.loads(path.read_text())
         doc["nodes"]["gpu99"] = dict(ssh="gpu99")
         path.write_text(json.dumps(doc))
-        self.assertEqual(deploy.remove_node_from_cluster("gpu99")["warnings"],
+        self.assertEqual(remove_node("gpu99")["warnings"],
                          ["the agent there could not be stopped: ssh: Could not resolve hostname gpu99. Without the Hub it starts no jobs"])
 
     def test_agent_moves_state_that_an_earlier_version_kept_under_a_literal_tilde(self):
@@ -398,7 +399,7 @@ class ReconnectTests(ClusterCase):
         os.kill(int(agent.read_text()), signal.SIGKILL)
         os.kill(self.tunnel(), signal.SIGKILL)
         self.wait(begun.exists)                                           # the Hub is about to start the agent
-        self.assertEqual(deploy.remove_node_from_cluster("gpu01")["warnings"], [])
+        self.assertEqual(remove_node("gpu01")["warnings"], [])
         time.sleep(2.5)
         self.assertFalse(agent.exists())
 

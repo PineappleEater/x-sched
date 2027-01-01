@@ -24,6 +24,7 @@ from support.hubs import new_hub
 
 from x_sched import cli
 from x_sched.cluster import cluster_json, connections, daemons, deploy, hardware, reconnect, remote_agent, render, silent_nodes
+from x_sched.cluster.nodes import remove_node
 from x_sched.kernel import hub_why
 from x_sched.kernel.schema import Attempt, Req
 
@@ -466,7 +467,7 @@ class OpenSshTests(TempCase):
         path = self.state / "cluster.json"
         path.write_text(json.dumps(dict(self.doc, hub=dict(self.doc["hub"], host="box"), nodes=dict(box={}, **self.doc["nodes"]))))
         with mock.patch.object(cluster_json, "reset_profile_cache"):
-            deploy.remove_node_from_cluster("a", config_path=path, ssh_bin=str(self.bin), deploy=False)
+            remove_node("a", config_path=path, ssh_bin=str(self.bin), deploy=False)
         self.wait_until_closed()
         socket.create_connection(("127.0.0.1", self.notebook), 5).close()          # what the user forwards goes on
         self.assertEqual(self.tunnel("ensure"), "shared")
@@ -525,7 +526,7 @@ class WordsTests(TempCase):
         path.write_text(json.dumps(dict(state_dir=str(self.state), hub=dict(host="box", listen="127.0.0.1:1"), nodes=dict(box={}, a={}, b={}))))
         with ThreadPoolExecutor(1) as pool, mock.patch.object(cluster_json, "reset_profile_cache"):
             with daemons.only_one(self.state):
-                removed = pool.submit(deploy.remove_node_from_cluster, "a", config_path=path)
+                removed = pool.submit(remove_node, "a", config_path=path)
                 time.sleep(0.3)
                 path.write_text(path.read_text().replace('"b": {}', '"b": {"tunnel_port": 5}'))
             self.assertTrue(removed.result(20)["ok"])
@@ -540,12 +541,12 @@ class WordsTests(TempCase):
                     tasks={"job-0": task(items=3), "job-1": task(items=3, todo=1), "job-2": task("running"), "next": task(), "other": task(pins=("pool:a", "pool:local")), "any": task(pins=None)})
         config = path.read_text()
         with mock.patch.object(daemons, "is_ours", side_effect=lambda pid, *m: m[0] == str(self.state)), mock.patch.object(daemons, "probe_hub", return_value=("ok", snap)), \
-                mock.patch.object(remote_agent, "stop_remote_agent", return_value=""), mock.patch.object(deploy, "deploy_cluster", return_value=dict(ok=True)), \
+                mock.patch.object(remote_agent, "stop_remote_agent", return_value=""), mock.patch("x_sched.cluster.nodes.deploy_cluster", return_value=dict(ok=True)), \
                 mock.patch.object(cluster_json, "reset_profile_cache"):
-            notes = deploy.remove_node_from_cluster("a", config_path=path)["warnings"]
+            notes = remove_node("a", config_path=path)["warnings"]
             snap["tasks"].update({"job-1": task(items=3), "elsewhere": task(items=3, todo=1, pins=None)})
             path.write_text(config)
-            other = deploy.remove_node_from_cluster("a", config_path=path)["warnings"]
+            other = remove_node("a", config_path=path)["warnings"]
         running = "jobs still run there: job-0, job-1, job-2, job-3, job-4 and 2 more. They go on, but x-sched follows them "
         wait = "jobs that may only run there wait: next. Cancel them, or add the node again"
         self.assertEqual(notes, [running + "and starts the other items of an array only if you add the node again", wait])

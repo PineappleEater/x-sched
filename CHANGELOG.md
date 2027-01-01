@@ -79,6 +79,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Nodes delete the code snapshots that they have not used for three days. They kept all of them. `x-sched node rm` says what stays on the node.
 - `x-sched run --gpus 0`, and `gpus: 0` in `run_job`, start a job without a GPU. It got one. `--gpus 1` counts for a script with `# gpus=2`, and so does `--cpu-only`. Two GPUs with 0 GiB each are refused.
 - `x-sched run` follows a `# gpu_gib=` in a command of several lines, as `run_job` does. `pool` in `run_job` can name several: `a,b`.
+- `x-sched up` does not replace a `policy.json` that it cannot read. It started again with empty rules, and a GPU that you had lent was used. Now it says what is wrong in the file.
+- A word in `cluster.json` where a list belongs, such as `"shared_pools": "nas"`, is an error. It was taken for a list of letters.
+- The dashboard calls a machine without `slot_mode` *owned* if it is the computer that you are on, as its node does.
 - `x-sched ps` and the MCP tool `list_jobs` show the ten jobs that ended last. Ten failed jobs, however old, hid one that had just finished.
 - `x-sched audit` counts every GPU of a job, and the part of a long job that lies in the days of the report. It counted one GPU, and left out jobs that ran for more than three days or began earlier. Runs that were stopped, or gave way to other jobs, have a column of their own, and `preempted` in the JSON report. They counted as failed.
 - `x-sched audit` writes its report to `~/.xkernel/efficiency`, and the performance gate keeps its records in the state directory. They went to the directory in which x-sched is installed.

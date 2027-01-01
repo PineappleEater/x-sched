@@ -13,7 +13,7 @@ from support.hubs import HubCase, round_
 
 from x_sched import cli, mcp_server
 from x_sched.client import hub_api, job_command, job_report, job_spec
-from x_sched.cluster import cluster_json, deploy
+from x_sched.cluster import cluster_json
 from x_sched.gates import audit
 from x_sched.kernel import agent as A, hub_why, schema, xctl
 
@@ -292,7 +292,7 @@ class FilesOfTheUserTests(unittest.TestCase):
 
     def test_removing_a_node_says_what_stays(self):
         said = dict(ok=True, removed="gpu01", hosts=["box"], warnings=[], kept_there=["~/.xkernel", "~/work"])
-        with mock.patch.object(deploy, "remove_node_from_cluster", return_value=said):
+        with mock.patch("x_sched.cluster.cli.remove_node", return_value=said):
             self.assertEqual(cli.main(["node", "rm", "gpu01"]), 0)
         self.assertIn("x-sched deletes none there. ~/.xkernel has logs and code, ~/work the projects and their results", sys.stdout.getvalue())
 

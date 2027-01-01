@@ -15,7 +15,7 @@ from support.hubs import HubCase
 
 from x_sched import cli
 from x_sched.client import user_errors
-from x_sched.cluster import render
+from x_sched.cluster import cluster_json, render
 from x_sched.kernel import agent as A, hub_why
 from x_sched.kernel.agent import Agent
 
@@ -107,7 +107,24 @@ class MistakeTests(unittest.TestCase):
                                (dict(disk_floors_gib=50), 'In cluster.json, disk_floors_gib of node gpu01 has to be like {"/data": 50}, not 50'),
                                (dict(disk_floor_gib="7", cpu="", tunnel_port=None, disk_floors_gib={"/data": "50", "/b": None}, gpus={"0": 20, "1": dict(limit_gib=8)}), "")):
             self.assertEqual(self.up(self.node(**settings)), said)
-        self.assertEqual(self.up(json.dumps(dict(nodes=dict(gpu01="me@gpu01")))), 'In cluster.json, node gpu01 has to be like {"ssh": "gpu01"}, not "me@gpu01"')
+        for settings, said in ((dict(shared_pools="nas"), 'shared_pools of node gpu01 has to be like ["nas"], not "nas"'), (dict(env=["A=1"]), 'env of node gpu01 has to be like {"HF_HOME": "/data/hf"}, not ["A=1"]'),
+                               (dict(extra_path="~/bin"), 'extra_path of node gpu01 has to be like ["~/.local/bin"], not "~/bin"'), (dict(gpus=[20]), 'gpus of node gpu01 has to be like {"0": {"limit_gib": 22}}, not [20]')):
+            self.assertEqual(self.up(self.node(**settings)), f"In cluster.json, {said}")
+        self.assertEqual(self.up(self.node(cpu="3.5", mem_floor_gib=None, disk_floor_gib=None)), "")
+
+    def test_settings_of_the_cluster(self):
+        for doc, said in ((dict(nodes=dict(gpu01="me@gpu01")), 'node gpu01 has to be like {"ssh": "gpu01"}, not "me@gpu01"'), (dict(nodes=["gpu01"]), 'nodes has to be like {"gpu01": {"ssh": "gpu01"}}, not ["gpu01"]'),
+                          (dict(gates=5), 'gates has to be like ["my_gate"], not 5'), (dict(defaults=dict(gates={"a": 1})), 'gates of defaults has to be like ["my_gate"], not {"a": 1}'),
+                          (dict(relay=dict(local_pools="pool:nas")), 'local_pools of relay has to be like ["pool:local"], not "pool:nas"'),
+                          (dict(ssh_aliases=["gpu01"]), 'ssh_aliases has to be like {"gpu01": "me@gpu01"}, not ["gpu01"]'), (dict(hub=dict(panel_port="auto")), 'hub.panel_port has to be a number, not "auto"'),
+                          (dict(code_exclude=["^data/", "*.ckpt"]), 'code_exclude has to be a list of regular expressions (nothing to repeat at position 0), not "*.ckpt"')):
+            for command in ((), ("node", "add", "gpu02", "--no-probe", "--no-deploy", "--config")):
+                self.assertEqual(self.up(json.dumps(dict(state_dir=str(self.path.parent / "state"), **doc)), *command), f"In cluster.json, {said}")
+        self.assertEqual(list(self.path.parent.iterdir()), [self.path], "nothing was written")
+
+    def test_ssh_names_that_are_no_table(self):
+        with mock.patch.dict(os.environ, XK_SSH_ALIASES="5"):
+            self.assertEqual(cluster_json.ssh_aliases(dict(nodes=dict(gpu01=dict(ssh="me@gpu01"), box=dict(ssh="")), ssh_aliases=["gpu01"])), dict(gpu01="me@gpu01", box=None))
 
     def test_an_agent_goes_on(self):
         for least in ("50GB", None):
