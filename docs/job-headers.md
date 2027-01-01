@@ -6,7 +6,9 @@ Parsing rules (`x_sched/kernel/schema.py:header()`):
 - Leading `#` characters and surrounding whitespace are stripped.
 - Comma-separated list fields accept optional spaces after commas (for example `# after=prep-1, prep-2`).
 - Text fields preserve spaces to end of line; scalar numeric/token fields take the first whitespace-delimited token.
-- CLI flags passed to `xctl submit` override script header comments when both are present.
+- In `# resumable=`, `# exclusive_gpu=`, `# anywhere=` and `# dep_local=`, `yes`, `true` and `on` mean `1`, and `no`, `false` and `off` mean `0`.
+- A job with a value that makes no sense, such as `# cpu=many`, is rejected.
+- CLI flags passed to `xctl submit` and the fields of a [plan](operations.md#plans) override script header comments when both are present. Of the directives in section 6, the flags are only for scripts that do not have them.
 
 ## 1. Resource Directives
 
@@ -45,7 +47,7 @@ Parsing rules (`x_sched/kernel/schema.py:header()`):
 |---|---|---|---|
 | `# pools=` | `list[str]` | `[]` | Hard pool whitelist (normalized to `pool:<id>`, e.g., `# pools=pool:a800,pool:h200`). |
 | `# machines=` | `list[str]` | `[]` | Host or pool list. Acts as a hard whitelist unless `# anywhere=1` downgrades it to soft preference (`prefer`). |
-| `# anywhere=` | `text` | `""` | When non-empty (e.g., `1`), treats `# machines=` as a soft preference and relaxes `# after=` locality. |
+| `# anywhere=` | `0 \| 1` | `0` | Treats `# machines=` as a soft preference and relaxes `# after=` locality. |
 | `# pin=` | `str` | `""` | Explicit pin mode (e.g., `hard` or `compliance`). |
 | `# pin_reason=` | `text` | `""` | Structured justification for hard pins or `exclusive_gpu=1`: `<enum>[: note]`. Enforced under `strict-lab`, warned under `warn`, optional under `default`. Valid enums: `hw_timing_fairness`, `vram_physical_min`, `vllm_whole_card`, `debug_single_host`, `checkpoint_resume`, `huge_data`, `sealed_data`, `eval_holdout`, `shared_fs_pool`, `host_credentials`. |
 | `# requires_cap=` | `list[str]` | `[]` | Required host capabilities (for example `colab`, `a100`, `bwrap`). |
@@ -97,7 +99,7 @@ In Python, answer with `os.write(int(os.environ["XK_ACK_FD"]), f"{item} 0\n".enc
 
 ## 6. Performance Gate Directives (`strict-lab` / `warn`)
 
-These headers are parsed by `x_sched/gates/perf_gate.py` (and honored by the solver when present even under `policy_profile="default"`):
+The [performance gate](architecture.md#6-policy-profiles-and-pluggable-gates-x_schedgates) reads these headers. Even if it is off, as with `policy_profile="default"`, the solver goes by `# kind=`, `# packed=` and the `gpu_busy` of the receipt:
 
 | Directive | Description |
 |---|---|

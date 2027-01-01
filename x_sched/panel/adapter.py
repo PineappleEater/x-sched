@@ -26,6 +26,7 @@ REPORT = dict(
     gproc={str: dict(exact=bool, own_mib=number, other_procs=[dict(user=text, comm=text, mib=number)])},
     disks=[dict(path=text, total_gb=number, free_gb=number)], cpu_by_job={str: number},
     progress={str: dict(done=number, total=number, stage=text, ts=number, t0=number)})
+OLD_PROCESSES = [dict(pid=number, cmd=text, comm=text, kind=text, age_s=number, cpu_pct=number, d_duration_s=number)]
 
 
 def checked(value, shape):
@@ -92,7 +93,8 @@ class Adapter:
         for host, known in (snap.get('hosts') or {}).items():
             facts = checked(telemetry.get(host), REPORT)
             jobs = [self.job(aid, attempt, tasks.get(attempt.get('task')) or {}, facts, slots[host]) for aid, attempt in runs[host]]
-            row = {'ok': not known.get('stale'), 'ts': max(known.get('last') or 0, facts['recv'] or 0) or now, 'jobs': jobs}
+            row = {'ok': not known.get('stale'), 'ts': max(known.get('last') or 0, facts['recv'] or 0) or now, 'jobs': jobs,
+                   'old_processes': [p for p in checked(known.get('d_zombies'), OLD_PROCESSES) if p['pid']]}
             gpus = {slot['index']: slot for slot in slots[host].values()}
             if 'colab' in (known.get('caps') or []) or gpus and not facts['gpus'] and CLOUD_TIERS.issuperset(s.get('tier') for s in gpus.values()):
                 rows[self.name(host)] = self.cloud(row, gpus, facts, policy, now)

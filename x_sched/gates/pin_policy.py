@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import re
 
+from .directives import is_probe
+
 PIN_REASONS = {
     'hw_timing_fairness': 'Latency/throughput comparison requires identical GPU hardware',
     'vram_physical_min': 'Minimum physical VRAM per GPU; smaller GPUs cannot fit or shard the workload',
@@ -30,6 +32,7 @@ RETIRED = {
 HUGE_DATA_MIN_BYTES = 300 * 10**9  # Minimum registered needs size for huge_data (>=300 GB)
 # Allowed reasons for hard-pinned submissions (explicit pools=, pin=hard, or hard machines=).
 HARD_PIN_REASONS = frozenset(k for k in PIN_REASONS if k not in RETIRED)
+_SHORT_RUN = re.compile(r'(?:^|[-_])(smoke|probe|preflight|dbg|debug|repro|canary)(?:[-_]|$)', re.I)
 _HEAD = re.compile(r'^\s*([a-z_]+(?:\s*[,+]\s*[a-z_]+)*)\s*(?::|$|\s)')
 
 
@@ -112,3 +115,31 @@ def check_specs(specs, header_fn, *, mode='enforce', artifact_bytes=None):
             else:
                 errors.append(msg)
     return warnings, errors
+
+
+def debug_pins(jobs):
+    """Pins that the Hub is going to loosen (hub_submit.soften_pin), from `directives.jobs_of()`: (problems, warnings).
+
+    `debug_single_host` is for a short run or two. Jobs that were copied from one often still say it."""
+    problems, warnings, pinned = [], [], [(job, set(parse(job.h.get('pin_reason')))) for job in jobs if job.pinned]
+    debug = [job for job, reasons in pinned if 'debug_single_host' in reasons
+             and not reasons & {'sealed_data', 'checkpoint_resume', 'vllm_whole_card', 'huge_data'}]
+    for job, reasons in pinned:
+        if job not in debug and 'vram_physical_min' in reasons and job.gpu_gib <= 22:
+            warnings.append(f'{job.name} declared hard pin pools/machines + vram_physical_min with gpu_gib={job.gpu_gib:g}<=22G: '
+                            f'hub.soften_pin will downgrade this to soft prefer and allow cross-pool dispatch')
+    for job in debug:
+        why = []
+        if not is_probe(job.name, job.d) and not _SHORT_RUN.search(job.name):
+            why.append('not a probe job (no # perf_probe=1 and name has no smoke/probe/debug)')
+        if job.hours > 1:
+            why.append(f'est {job.hours:.2g}h > 1h limit')
+        if len(debug) > 2:
+            why.append(f'{len(debug)} jobs in batch > 2 limit')
+        if why:
+            problems.append(f'{job.name} declared hard pin (pools/machines) + pin_reason=debug_single_host, but {", ".join(why)}: '
+                            f'hub.soften_pin will strip pools and dispatch cross-pool. '
+                            f'Use the accurate reason instead: (1) hw_timing_fairness for fair same-hardware comparisons; '
+                            f'(2) sealed_data / vram_physical_min / vllm_whole_card / huge_data / checkpoint_resume when genuinely pinned; '
+                            f'(3) if portable, remove # pools=/# machines= and declare # needs=<tag> / # env= / # outputs=')
+    return problems, warnings

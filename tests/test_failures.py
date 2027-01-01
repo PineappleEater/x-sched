@@ -14,8 +14,8 @@ from support.hubs import HubCase, run_att, submit
 from support.relay import RelayCase, write
 
 from x_sched import cli, mcp_server
-from x_sched.client import hub_api, job_command, job_report
-from x_sched.kernel import hub_attempts, hub_http, schema
+from x_sched.client import hub_api, job_command, job_report, run
+from x_sched.kernel import hub_attempts, hub_why, schema
 from x_sched.kernel.schema import Attempt, Req, Slot
 
 
@@ -138,7 +138,7 @@ class NoNodeLeftTests(HubCase):
         a.state, a.dispatched_ts = "starting", self.now - 5
         self.hub.end_attempt(a, None, self.now, "lost: workdir missing on host: ~/p")
         self.assertEqual(t.state, "failed")
-        self.assertIn("No node that can run this job has the project. Copy it to one, then: x-sched ctl retry j. Or send it", "\n".join(job_report.failure_notes(hub_http.show(self.hub, "j"))))
+        self.assertIn("No node that can run this job has the project. Copy it to one, then: x-sched ctl retry j. Or send it", "\n".join(job_report.failure_notes(hub_why.show(self.hub, "j"))))
 
     def test_a_node_that_has_not_reported_yet_may_be_the_one(self):
         self.hub.pool_of["c"], self.hub.pools_of["c"] = "pool:c", ["pool:c"]
@@ -172,13 +172,13 @@ class SameNameTests(HubCase):
         old = submit(self.hub, "j", self.now - 90)
         self.hub.end_attempt(run_att(self.hub, old, "a/cpu", self.now - 80), 1, self.now - 70, "rc=1: of the old one")
         submit(self.hub, "j", self.now)
-        self.assertEqual(hub_http.show(self.hub, "j")["attempts"], [])
+        self.assertEqual(hub_why.show(self.hub, "j")["attempts"], [])
         self.hub.publish(self.now, 0.0, 0)
         self.assertEqual(job_report.latest_attempts(self.hub.view), {})
         new = Attempt("j~2", "j", "b", "b/cpu", None, Req(), "running", self.now + 1, self.now + 1)
         self.hub.attempts[new.id] = new
         self.hub.publish(self.now + 2, 0.0, 0)
-        self.assertEqual([a["id"] for a in hub_http.show(self.hub, "j")["attempts"]], ["j~2"])
+        self.assertEqual([a["id"] for a in hub_why.show(self.hub, "j")["attempts"]], ["j~2"])
         self.assertEqual(job_report.latest_attempts(self.hub.view)["j"]["host"], "b")
 
 
@@ -268,9 +268,9 @@ class WhatTheUserSeesTests(unittest.TestCase):
         for as_json in (False, True):
             docs = iter([dict(task=dict(state=s), attempts=self.RUNS[:n]) for s, n in (("running", 1), ("running", 2), ("running", 2), ("pending", 3), ("done", 4))])
             out, err = io.StringIO(), io.StringIO()
-            with mock.patch.object(hub_api, "get", side_effect=lambda path: {} if "/why/" in path else next(docs)), mock.patch.object(cli.time, "sleep"), \
+            with mock.patch.object(hub_api, "get", side_effect=lambda path: {} if "/why/" in path else next(docs)), mock.patch("time.sleep"), \
                     redirect_stdout(out), redirect_stderr(err):
-                result = cli._wait_for_jobs(["x"], as_json)["x"]
+                result = run.wait_for_jobs(["x"], as_json)["x"]
             self.assertEqual(result, dict(ok=True, name="x", state="done", rc=0, runs=3))
             self.assertEqual(err.getvalue(), "" if as_json else "[x] n2: exit code 1: boom. It runs again\n" * 2)
 
@@ -280,14 +280,14 @@ class WhatTheUserSeesTests(unittest.TestCase):
             "running", [a, dict(b, state="running", started_ts=2.0)]), ("done", [a, dict(b, state="done", started_ts=2.0, rc=0)]))]
         out = io.StringIO()
         with mock.patch.object(hub_api, "get", side_effect=docs), mock.patch.object(time, "sleep"), redirect_stdout(out), redirect_stderr(io.StringIO()):
-            cli._wait_for_jobs(["j"], False)
+            run.wait_for_jobs(["j"], False)
         self.assertEqual(out.getvalue().splitlines(), ["[j] starting on a/cpu", "[j] pending", "[j] starting on b/cpu", "[j] running on b/cpu", "[j] done on b/cpu"])
 
     def test_the_last_failure_is_not_followed_by_another_run(self):
         docs = iter([dict(task=dict(id="x", state="failed"), attempts=self.RUNS[:3])])
         err = io.StringIO()
         with mock.patch.object(hub_api, "get", side_effect=lambda path: next(docs)), redirect_stdout(io.StringIO()), redirect_stderr(err):
-            cli._wait_for_jobs(["x"], False)
+            run.wait_for_jobs(["x"], False)
         self.assertEqual(err.getvalue().count("It runs again"), 1)
 
     def why(self, state, attempts, hdr=None, **doc):

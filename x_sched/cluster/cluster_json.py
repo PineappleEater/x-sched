@@ -1,4 +1,4 @@
-"""Finds and reads `cluster.json`, the one file that describes a cluster. Everybody else asks here for its settings.
+"""Finds, reads and checks `cluster.json`, the one file that describes a cluster. Everybody else asks here for its settings.
 
 Where `load_cluster_profile()` looks:
   1. Explicit `path` argument
@@ -10,8 +10,10 @@ Where `load_cluster_profile()` looks:
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
+import shlex
 import shutil
 from pathlib import Path
 
@@ -45,6 +47,11 @@ def _candidate_paths(explicit: str | os.PathLike[str] | None = None) -> list[Pat
     return cands
 
 
+def state_dir() -> str:
+    """Where x-sched keeps what belongs to this cluster."""
+    return os.path.expanduser(os.environ.get("XK_STATE_DIR") or "~/.xkernel")
+
+
 def find_cluster_config(explicit: str | os.PathLike[str] | None = None) -> Path | None:
     for p in _candidate_paths(explicit):
         try:
@@ -53,6 +60,12 @@ def find_cluster_config(explicit: str | os.PathLike[str] | None = None) -> Path 
         except OSError:
             continue
     return None
+
+
+def config_arg(cluster_file: Path) -> str:
+    """What a command that we suggest needs to work on this cluster: nothing, if x-sched finds it by itself."""
+    found = find_cluster_config()
+    return "" if found and found.resolve() == cluster_file.resolve() else f" --config {shlex.quote(str(cluster_file))}"
 
 
 def load_cluster_profile(path: str | os.PathLike[str] | None = None) -> dict:
@@ -117,14 +130,15 @@ def ssh_aliases(profile: dict | None = None) -> dict[str, str | None]:
     if env_raw:
         try:
             out.update(json.loads(env_raw))
-        except ValueError:
+        except (TypeError, ValueError):
             pass
     prof = load_cluster_profile() if profile is None else profile
     for h, ncfg in (prof.get("nodes") or {}).items():
         if isinstance(ncfg, dict) and "ssh" in ncfg:
             s = str(ncfg.get("ssh") or "").strip()
             out.setdefault(str(h), s if s else None)
-    for k, v in (prof.get("ssh_aliases") or {}).items():
+    own = prof.get("ssh_aliases")
+    for k, v in own.items() if isinstance(own, dict) else ():
         out[str(k)] = None if v is None or v == "" else str(v)
     return out
 
@@ -276,6 +290,61 @@ def load_doc_and_source(doc_or_path: dict | str | os.PathLike[str] | None) -> tu
     if not isinstance(doc, dict):
         raise ClusterConfigError(f"{p} has to begin with {{ and end with }}")
     return doc, p
+
+
+# One example for each setting that is more than a word or a number
+_EXAMPLES = {
+    "hub": {"host": "workstation"}, "defaults": {"slot_mode": "shared", "gates": ["my_gate"]}, "nodes": {"gpu01": {"ssh": "gpu01"}},
+    "solver": {"prime_hosts": ["gpu01"], "cpu_control_hosts": ["gpu01"]}, "ssh_aliases": {"gpu01": "me@gpu01"},
+    "lines": {"default": 1}, "line_names": {"nlp": "Language"}, "line_prefixes": {"bert-": "nlp"}, "line_home": {"nlp": "pool:gpu01"},
+    "host_aliases": {"gpu01-old": "gpu01"}, "policy_twins": {"gpu01": ["gpu01-docker"]}, "home_alias": {"pool:nas": "pool:gpu01"},
+    "relay": {"local_pools": ["pool:local"]}, "pin_soften": {"enabled": False}, "hub_extra": {"max_retries": 2},
+    "colab": {"rclone_remote": "drive", "deny_inputs": ["patients"], "extra_red_patterns": ["patient"], "helpers": ["tools/startup.py"]},
+    "gates": ["my_gate"], "colab_deny_inputs": ["patients"], "code_exclude": ["^data/"]}
+_NODE_EXAMPLES = {
+    "gpus": {"0": {"limit_gib": 22}}, "disk_floors_gib": {"/data": 50}, "env": {"HF_HOME": "/data/hf"}, "agent_extra": {"sample_s": 5},
+    "shared_pools": ["nas"], "extra_path": ["~/.local/bin"], "capabilities": ["netns"]}
+
+
+def check(doc: dict) -> None:
+    """People write cluster.json by hand. What is wrong in it would end in a traceback somewhere else, or stop an agent. Raises ClusterConfigError."""
+    def wrong(key: str, want: str, value) -> ClusterConfigError:
+        return ClusterConfigError(f"In cluster.json, {key} has to be {want}, not {json.dumps(value)}")
+
+    def check_types(settings: dict, where: str, examples: dict) -> None:
+        for key, example in examples.items():
+            if (value := settings.get(key)) and not isinstance(value, (type(example), str) if key == "gates" else type(example)):
+                raise wrong(key + where, f"like {json.dumps(example)}", value)
+            if value and isinstance(example, dict):
+                check_types(value, f" of {key}{where}", {name: inside for name, inside in example.items() if isinstance(inside, list)})
+
+    def check_number(key: str, value) -> None:
+        try:
+            possible = math.isfinite(float(value or 0))
+        except (TypeError, ValueError):
+            possible = False
+        if not possible:
+            raise wrong(key, "a number", value)
+
+    check_types(doc, "", _EXAMPLES)
+    check_number("hub.panel_port", (doc.get("hub") or {}).get("panel_port"))
+    for pattern in doc.get("code_exclude") or ():
+        try:
+            re.compile(str(pattern))
+        except re.error as exc:
+            raise wrong("code_exclude", f"a list of regular expressions ({exc})", pattern) from None
+    for name, node in (doc.get("nodes") or {}).items():
+        node = node or {}
+        if not isinstance(node, dict):
+            raise wrong(f"node {name}", f'like {{"ssh": "{name}"}}', node)
+        check_types(node, f" of node {name}", _NODE_EXAMPLES)
+        for key in ("cpu", "ram_gib", "mem_floor_gib", "disk_floor_gib", "tunnel_port", "gpu_total_gib"):
+            check_number(f"{key} of node {name}", node.get(key))
+        for path, value in (node.get("disk_floors_gib") or {}).items():
+            check_number(f'disk_floors_gib "{path}" of node {name}', value)
+        for i, gpu in (node.get("gpus") or {}).items():
+            for where, value in {f"{key} of ": gpu.get(key) for key in ("total_gib", "limit_gib")}.items() if isinstance(gpu, dict) else (("", gpu),):
+                check_number(f"{where}GPU {i} of node {name}", value)
 
 
 def replace_file(path: Path, text: str) -> None:

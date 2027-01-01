@@ -15,6 +15,7 @@ import threading
 import time
 import uuid
 
+from .background import MayHang
 from .capabilities import CapabilityMixin
 from .code_sync import CodeSyncMixin
 from .failures import FailureMixin
@@ -22,12 +23,14 @@ from .files import _read_json, _safe_log, _write_json
 from .gpus import GpuMixin, _job_gpu_list
 from .hub_client import Client, UnverifiedHub
 from .job_env import JobEnvMixin
-from .processes import group_alive, group_mem_gib
+from .job_processes import JobProcessMixin
+from .job_usage import CPU_RCPT_V, JobUsageMixin
+from .processes import group_alive, measure_jobs
 from .protect import ProtectMixin
 from .runner import RunnerMixin
 from .stale_processes import StaleProcessMixin
 from .storage import StorageMixin
-from .telemetry import CPU_RCPT_V, TelemetryMixin
+from .telemetry import TelemetryMixin
 
 
 def _settle_root(root):
@@ -41,7 +44,10 @@ def _settle_root(root):
     return path
 
 
-class Agent(GpuMixin, TelemetryMixin, StorageMixin, StaleProcessMixin, CapabilityMixin, ProtectMixin, CodeSyncMixin, JobEnvMixin, FailureMixin, RunnerMixin):
+class Agent(RunnerMixin, CodeSyncMixin, JobEnvMixin, JobProcessMixin, JobUsageMixin, FailureMixin, GpuMixin, TelemetryMixin, ProtectMixin, StorageMixin,
+            StaleProcessMixin, CapabilityMixin):
+    proc = '/proc'      # where Linux describes its processes. A Mac has nothing there, and a test something made up
+
     def __init__(self, cfg_path: str):
         self.cfg_path = os.path.abspath(cfg_path)
         cfg = self.cfg = json.load(open(cfg_path))
@@ -69,10 +75,13 @@ class Agent(GpuMixin, TelemetryMixin, StorageMixin, StaleProcessMixin, Capabilit
         self.lock = threading.RLock()
         self.jobs, self.procs, self.waiting, self.stages, self.handled = {}, {}, {}, {}, set()
         self.outbox = _read_json(os.path.join(self.root, 'outbox.json'), []) or []
-        self.acks, self.gs, self.mem, self.caps, self.seq = set(), None, {}, [], 0
+        self.acks, self.gs, self.mem, self.memrow, self.caps, self.seq = set(), None, {}, None, [], 0
         self.connected, self.oom_last = False, 0.0
         # Wake monitor immediately on job events or process exit instead of waiting for the next sample_s tick.
         self.wake = threading.Event()
+        self.d_zombies, self._proc_cpu_hist, self._d_state_hist = [], {}, {}      # old processes to report, and what the last look at them has seen
+        self._scan_thread, self._scan_hangs = MayHang(), False
+        self.io_health, self._probe_thread = None, MayHang()                      # what the last measurement of shared storage has found
         self.sha = hashlib.sha256(open(os.path.abspath(__file__), 'rb').read()).hexdigest()
         self.adopt()
 
@@ -154,13 +163,13 @@ class Agent(GpuMixin, TelemetryMixin, StorageMixin, StaleProcessMixin, Capabilit
                     pool=c.get('pool', 'pool:' + self.host), cpu=cpu_c, ram_gib=c.get('ram_gib', 0),
                     paused=self.paused(), caps=hb_caps, cards=cards, running=running, agent_sha=self.sha,
                     acquire_cost=c.get('acquire_cost', 0), boot_s=c.get('boot_s', 0), quota_group=c.get('quota_group', ''),
-                    release_idle_s=c.get('release_idle_s', 600), mem=getattr(self, 'memrow', None), shared_pools=c.get('shared_pools', []),
+                    release_idle_s=c.get('release_idle_s', 600), mem=self.memrow, shared_pools=c.get('shared_pools', []),
                     cpu_phys=(float(c.get('cpu_phys') or cpu_c) if is_remote
                               else (c.get('cpu_phys') or getattr(self, 'cpu_view', (None, None))[1] or os.cpu_count() or 0)),   # cfg override for emulation/containers
                     load1m=(None if is_remote else getattr(self, 'host_load1m', None)),
-                    d_zombies=([] if is_remote else (getattr(self, 'd_zombies', None) or [])),
+                    d_zombies=[] if is_remote else self.d_zombies,
                     disk_write_err=getattr(self, '_disk_write_err', None),
-                    io_health=getattr(self, 'io_health', None),
+                    io_health=self.io_health,
                     **({'nvml_mismatch': self.nvml_mismatch} if getattr(self, 'nvml_mismatch', None) else {}),
                     pause_reason=self.pause_reason())
 
@@ -350,7 +359,8 @@ class Agent(GpuMixin, TelemetryMixin, StorageMixin, StaleProcessMixin, Capabilit
     def monitor(self):
         # Two cadences: immediate wakeups (emit / job exit) do cheap reap + sync(0);
         # every sample_s runs full sampling, memory protection, and SIGKILL escalation.
-        caps_ts, last_full, period = 0.0, 0.0, float(self.cfg.get('sample_s', 5))
+        last_full, period = 0.0, float(self.cfg.get('sample_s', 5))
+        looked, probed, caps_ts = 0.0, 0.0, 0.0         # when it last looked for strays, measured the storage, and asked what the node can do
         while True:
             self.wake.clear()
             now = time.time()
@@ -361,33 +371,29 @@ class Agent(GpuMixin, TelemetryMixin, StorageMixin, StaleProcessMixin, Capabilit
                     with self.lock:
                         pids = [j['pid'] for j in self.jobs.values() if j.get('pid')]
                     try:
-                        self._mem_pre = group_mem_gib(pids)
+                        self._measured = measure_jobs(pids, self.proc)
                     except Exception:  # noqa: BLE001 — fall back to in-lock scan on failure
-                        self._mem_pre = None
+                        self._measured = None
                     now = time.time()
                 with self.lock:
                     self.reap()
                     if full:
                         last_full = now
+                        self.kill_after_grace(now)
                         self.sample(now)
                         self.memory_protect(now)
                         for j in self.jobs.values():
-                            if j.get('term_at') and not j.get('kill_at') and now - j['term_at'] >= 20 and j.get('pid') and group_alive(j['pid']):
-                                self._signal_job(j, signal.SIGKILL)
-                                j['kill_at'] = now
                             if not j.get('array'):
                                 self.save_job(j)
-                if full and now - getattr(self, '_strays_ts', 0) > float(self.cfg.get('strays_s', 300)):
-                    self._strays_ts = now        # reap detached strays left by finished attempts (age >= strays_min_age_s)
+                if full and now - looked > float(self.cfg.get('strays_s', 300)):
+                    looked = now
                     with self.lock:
-                        self.reap_strays(None, min_age=float(self.cfg.get('strays_min_age_s', 600)))
-                        jmap = {int(j['pid']): (j.get('name', ''), j.get('line', '')) for j in self.jobs.values() if j.get('pid')}
-                    self.run_d_zombie_scan(jmap)
-                if full and now - getattr(self, '_io_probe_ts', 0) > float(
-                    (self.cfg.get('io_probe') or {}).get('interval_s', 30) if isinstance(self.cfg.get('io_probe'), dict) else self.cfg.get('io_probe_interval_s', 30)
-                ):
-                    self._io_probe_ts = now
-                    self.run_io_probe(now)
+                        self.stop_strays(float(self.cfg.get('strays_min_age_s', 600)))
+                        jobs = {j['pid']: (j.get('name', ''), j.get('line', '')) for j in self.jobs.values() if j.get('pid')}
+                    self.update_stale_processes(jobs)
+                if full and now - probed > float(self._io_probe().get('interval_s', 30)):
+                    probed = now
+                    self.probe_storage(now)
                 if full and now - caps_ts > float(self.cfg.get('caps_interval_s', 600)):
                     caps_ts = now
                     threading.Thread(target=self.detect_capabilities, daemon=True).start()
@@ -431,7 +437,7 @@ class Agent(GpuMixin, TelemetryMixin, StorageMixin, StaleProcessMixin, Capabilit
             lock.flush()
         except OSError:
             pass
-        self._mem_pre = {}      # skip PSS scan on initial tick so startup heartbeats are immediate; monitor fills it on first cycle
+        self._measured = {}     # skip PSS scan on initial tick so startup heartbeats are immediate; monitor fills it on first cycle
         self.sample(time.time())
         threading.Thread(target=self.monitor, daemon=True).start()
         threading.Thread(target=self.telemetry_loop, daemon=True).start()

@@ -1,8 +1,11 @@
 """Estimates from what earlier jobs of the same kind have used."""
+from pathlib import Path
+from unittest import mock
+
 from support.hubs import HubCase, round_, run_att, submit
 from support.relay import RelayCase
 
-from x_sched.kernel import schema
+from x_sched.kernel import hub_calibration, schema
 from x_sched.kernel.schema import Req, Task, family
 
 
@@ -108,6 +111,34 @@ class ShortJobTests(HubCase):
         self.assertEqual(by_id[t_new.id].req.cpu, 4.0, 'family measured 1.0 core should calibrate declared 16 down to GPU_CPU_MIN=4')
         self.assertLess(by_id[t_new.id].req.vram, 12.0, 'short done job measuring 6G VRAM should trigger VRAM calibration')
         self.assertEqual(by_id[t_strict.id].req.cpu, 16.0, '# cpu_strict=1 should opt out of CPU calibration')
+
+
+class ReceiptTests(HubCase):
+    """Nothing of this kind has run yet, but its performance receipt says how busy it keeps a GPU."""
+
+    def receipt(self, busy):
+        Path(self.td, 'r.md').write_text(f'gpu_busy: {busy}\n')
+
+    def test_it_counts_until_there_is_a_measurement(self):
+        self.receipt('83% @ gpu-node-a')
+        job = submit(self.hub, 'eval-s1', self.now, '# perf_receipt=r.md (of the whole family)\nrun', gpu_gib=12)
+        self.assertEqual((job.hdr['receipt_gpu_busy'], round_(self.hub, self.now).fam_sm, self.hub.view['tasks']['eval-s1']['receipt_gpu_busy']), (0.83, {'eval': 0.83}, 0.83))
+        for measured, busy in (([0.15, 0.18], 0.165), ([0.9], 0.9), ([0.1], 0.83)):
+            self.hub.fam[('eval', '24g')] = {'sm': measured}
+            self.assertEqual(self.hub.family_sm([]), {'eval': busy}, 'a single low value is not enough to say that the job is light')
+
+    def test_a_low_one_proves_nothing(self):
+        self.receipt(0.12)
+        submit(self.hub, 'eval-s1', self.now, '# perf_receipt=r.md\nrun', gpu_gib=12)
+        self.assertEqual(self.hub.family_sm([]), {})
+
+    def test_the_hub_looks_again_after_a_while(self):
+        jobs = [dict(name=f'eval-s{i}', script='# perf_receipt=r.md\nrun', header={}) for i in range(3)]
+        for job, clock, busy in zip(jobs, (0, 299, 301), (None, None, 0.9)):
+            with mock.patch.object(hub_calibration.time, 'time', return_value=self.now + clock):
+                self.hub.op_submit([job], self.now)
+            self.assertEqual(self.hub.tasks[job['name']].hdr.get('receipt_gpu_busy'), busy)
+            self.receipt(0.9)
 
 
 class CoarseTests(RelayCase):

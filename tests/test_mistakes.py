@@ -13,9 +13,9 @@ from support.hubs import HubCase, round_
 
 from x_sched import cli, mcp_server
 from x_sched.client import hub_api, job_command, job_report, job_spec
-from x_sched.cluster import cluster_json, deploy
-from x_sched.gates import audit, perf_gate
-from x_sched.kernel import agent as A, hub_http, schema, xctl
+from x_sched.cluster import cluster_json
+from x_sched.gates import audit
+from x_sched.kernel import agent as A, hub_why, schema, xctl
 
 
 def call(tool: str, **args) -> dict:
@@ -107,6 +107,43 @@ class HeaderTests(unittest.TestCase):
             (here / "job.sh").write_text("# gpu_gib=8G\n")
             with self.assertRaisesRegex(ValueError, "job.sh: header field gpu_gib='8G' is not a number"):
                 mcp_server._tool_run_job({"cmd": "bash job.sh", "workdir": str(here)})
+            err = io.StringIO()
+            with redirect_stderr(err), self.assertRaises(SystemExit):
+                cli.cmd_run(["-C", str(here), "--", "# gpu_gib=8G\necho hi"])
+            self.assertIn("error: header field gpu_gib='8G' is not a number", err.getvalue())
+            mcp_server._tool_run_job({"cmd": "true", "workdir": str(here), "pool": "a, pool:b"})
+            self.assertEqual(sent[-1]["header"]["pools"], ["a", "pool:b"])
+
+    def test_how_many_gpus(self):
+        here = Path(new_folder(self)).resolve()
+        sent = []
+        post = lambda _p, body, actor=None: sent.extend(body["tasks"]) or dict(accepted=[t["name"] for t in body["tasks"]], rejected={})
+        client = mock.Mock(call=lambda _m, path, body: post(path, body))
+        # what the script says, what the user asks for, then GiB and GPUs as the Hub reads them, and the number that the user sees. None: refused
+        for lines, options, want in (
+                ("", "", (4.0, 1, 1)), ("", "--gpus 2", (4.0, 2, 2)), ("", "--gpus 0", (0.0, 1, 0)), ("", "--gpu 0", (0.0, 1, 0)), ("", "--gpu 9", (9.0, 1, 1)),
+                ("", "--gpu 9 --gpus 0", None), ("", "--gpu 0 --gpus 1", (0.0, 1, 0)), ("", "--gpu 0 --gpus 2", None), ("", "--gpus -1", None),
+                ("# gpus=2", "", (4.0, 2, 2)), ("# gpus=0", "", (0.0, 1, 0)), ("# gpu_gib=0\n# gpus=1", "", (0.0, 1, 0)), ("# gpu_gib=0", "--gpus 2", None),
+                ("# gpu_gib=8\n# gpus=2", "", (8.0, 2, 2)), ("# gpu_gib=8\n# gpus=2", "--gpus 1", (8.0, 1, 1)), ("# gpu_gib=8\n# gpus=2", "--gpu 9", (9.0, 2, 2)),
+                ("# gpu_gib=8\n# gpus=2", "--gpus 0", (0.0, 1, 0)), ("# gpu_gib=8\n# gpus=2", "--cpu-only", (0.0, 1, 0)), ("# gpu_gib=8\n# gpus=0", "", None)):
+            (here / "job.sh").write_text(f"{lines}\necho hi\n")
+            words = iter(options.split())
+            args = {"cpu_only": True} if options == "--cpu-only" else {{"--gpu": "gpu_gib", "--gpus": "gpus"}[key]: int(value) for key, value in zip(words, words)}
+            with self.subTest(lines=lines, options=options), mock.patch.object(hub_api, "post", side_effect=post), \
+                    mock.patch.object(mcp_server, "_hub_client_or_hint", return_value=(client, "")), redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
+                for run in (lambda: cli.cmd_run(["-C", str(here), "--json", *options.split(), "--", "./job.sh"]),
+                            lambda: cli.cmd_run(["-C", str(here), "--json", *options.split(), "--", f"{lines}\necho hi"]),
+                            lambda: print(json.dumps(mcp_server._tool_run_job({"cmd": "bash job.sh", "workdir": str(here), **args})))):
+                    sent.clear(), out.seek(0), out.truncate()
+                    if want is None:
+                        with self.assertRaises((SystemExit, ValueError)) as refused:
+                            run()
+                        self.assertIn("each are not possible", f"{refused.exception} {err.getvalue()}")
+                        self.assertEqual(sent, [])
+                        continue
+                    run()
+                    asked = {**schema.header(sent[0]["script"]), **sent[0]["header"]}
+                    self.assertEqual((asked["gpu_gib"], asked["gpus"], json.loads(out.getvalue())["gpus"]), want)
 
     def test_headers_in_a_python_script(self):
         td = new_folder(self)
@@ -177,6 +214,20 @@ class ArrayTests(unittest.TestCase):
 
 
 class HubAnswerTests(HubCase):
+    def test_no_header_stops_the_hub(self):
+        """Jobs of others start, whatever somebody writes into the header of a job."""
+        odd = ("", 0, -1, 0.5, 10**30, True, False, "x", "nan", "a b", "\0", [], ["a"], [None], [["a"]], {"a": 1})
+        jobs = [dict(name=f"{name}-{i}", script="true\n", header={"gpu_gib": 1, name: value})
+                for name in sorted(schema.header_names() | {"env_vars", "receipt_gpu_busy"}) for i, value in enumerate(odd)]
+        answer = self.hub.op_submit(jobs, self.now)
+        self.assertEqual({*answer["accepted"], *answer["rejected"]}, {job["name"] for job in jobs})
+        self.assertEqual(self.hub.op_submit([dict(name="good", script="true\n", header={"priority": -5})], self.now)["accepted"], ["good"])
+        self.hub.round(self.now)
+        self.assertIn("good", {a.task for a in self.hub.attempts.values()})
+        for name, value, why in (("priority", "high", "header field priority='high' is not a number"), ("items", 10**7, "out of range"), ("env", {"A": "1"}, "takes one value"),
+                                 ("code_sha", "../x", "checksums")):
+            self.assertIn(why, self.hub.op_submit([dict(name="j", script="true\n", header={name: value})], self.now)["rejected"]["j"][0])
+
     def test_names_of_jobs(self):
         for name in ("a b", "", ".", "..", "x/y", "x" * 161):
             self.assertIn("cannot be the name of a job. Use up to 160 letters, digits and . _ - + @", self.hub.op_submit([dict(name=name, script="true\n")], self.now)["rejected"][name][0])
@@ -189,7 +240,7 @@ class HubAnswerTests(HubCase):
         for slot in self.hub.slots.values():
             slot.state = "down"                                           # so that it waits
         round_(self.hub, self.now)
-        rows = {r["host"]: str(r.get("reason")) for r in hub_http.why(self.hub, "j")["hosts"]}
+        rows = {r["host"]: str(r.get("reason")) for r in hub_why.why(self.hub, "j")["hosts"]}
         self.assertIn("which x-sched did not write", rows["a"])
 
     def test_who_has_a_gpu(self):
@@ -252,14 +303,10 @@ class FilesOfTheUserTests(unittest.TestCase):
                 os.environ.pop("XK_STATE_DIR", None) if not env else None
                 self.assertEqual(audit.main([]), 0)
                 self.assertEqual(write.call_args[0][1], str(where / "efficiency"))
-                with mock.patch.object(perf_gate.hooks, "audit_log"), mock.patch.object(perf_gate.hooks, "notify"):
-                    perf_gate.record_exempt([{"name": "j"}], [{"line": "l", "card": "c"}], 1.0, "perf_exempt=short run", "me")
-                self.assertTrue((where / "_alerts" / "perf_exempt_day.json").is_file())
-                self.assertEqual(perf_gate.flush_exempt_agg(), [])
 
     def test_removing_a_node_says_what_stays(self):
         said = dict(ok=True, removed="gpu01", hosts=["box"], warnings=[], kept_there=["~/.xkernel", "~/work"])
-        with mock.patch.object(deploy, "remove_node_from_cluster", return_value=said):
+        with mock.patch("x_sched.cluster.cli.remove_node", return_value=said):
             self.assertEqual(cli.main(["node", "rm", "gpu01"]), 0)
         self.assertIn("x-sched deletes none there. ~/.xkernel has logs and code, ~/work the projects and their results", sys.stdout.getvalue())
 

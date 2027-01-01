@@ -207,7 +207,7 @@ class HostMemoryTests(HubCase):
         for pid, parent, mib in ((1000, 1, 512), (1001, 1000, 20 * 1024)):
             write_process(proc, pid, state='S', ppid=parent)
             (proc / str(pid) / 'smaps_rollup').write_text(f'Pss_Anon: {mib * 1024} kB\nPss_Shmem: 0 kB\nPss_File: 0 kB\n')
-        self.assertAlmostEqual(A.group_mem_gib([1000], proc=str(proc))[1000], 20.5)
+        self.assertAlmostEqual(A.measure_jobs([1000], proc=str(proc))[1000].gib, 20.5)
 
 
 class ProtectionTests(HubCase):

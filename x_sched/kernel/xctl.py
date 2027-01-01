@@ -5,7 +5,7 @@ XK_KEY_FILE (default ~/.xkernel/keys/admin.key). Actor identity: XP_ACTOR env va
   submit  --name N (--script F | --cmd C) [header options...] [--array N --item-proto stdin|env --fairness-group G --privacy restricted --pools a,b]
           --kind train-small|train-large|eval|llm-serve|cpu|api (or # kind= in script; optional in default profile, required under strict-lab)
           [--packed K --pack-rng per-run|init-only --ckpts N --workers N --concurrency N --perf-receipt FILE | --<rule>-exempt REASON]
-          (gate rules in x_sched/gates/perf_gate.py KIND_RULES)
+          (gate rules in x_sched/gates/kinds.py)
           [--halving group:metric:min|max:rungs:keep[:min_members[:timeout_x]]] (see x_sched/gates/halving.py)
   plan [validate|apply] FILE.json | status | list | show N | why N | receipt N | eta [FAMILY_PREFIX]
   cancel N | retry N [--cascade] | migrate N... --to POOLS [--replace] | set-priority N P | set-gpu N GIB | set-ram N GIB
@@ -24,8 +24,8 @@ from urllib.parse import quote
 
 from ..client import checks, code_trace, hub_api, job_spec, send_code, staging, user_errors
 from ..client.hub_api import get, post  # noqa: F401  the documentation of 3.4 names them here
-from ..gates import perf_gate
-from ..gates.perf_gate import GATE_KEYS
+from ..gates.directives import GATE_KEYS
+from ..gates.vram_plan import recommend_vram_gib
 from . import env_locks
 from .machine_policy import access_text
 
@@ -126,7 +126,7 @@ def build_receipt_text(doc):
         vsrc = f'xkernel measured peak {aid}'
     rec_vram = None
     if vpeak > 0:
-        rec_vram = perf_gate.recommend_vram_gib(vpeak)
+        rec_vram = recommend_vram_gib(vpeak)
     vram_s = f"{vpeak:.2f} GiB ({vsrc})" if vpeak > 0 else "<TBD>"
     # Measured CPU utilization
     cores, granted = r.get('cpu_cores_avg'), r.get('cpu_granted') or req.get('cpu')

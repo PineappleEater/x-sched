@@ -1,4 +1,4 @@
-"""Reads the command of a job: its name, its script, the headers in it, and what it may have forgotten."""
+"""Reads the command of a job: its name, its script, the headers in it, what it asks for, and what it may have forgotten."""
 import contextlib
 import itertools
 import json
@@ -30,6 +30,43 @@ def parse_gib(raw: str | float | int | None) -> float:
     if unit.startswith("m"):
         return round(val / 1024.0, 3)
     return val
+
+
+def comma_list(text: str) -> list[str] | None:
+    """The values of an option like `a,b`, or None if it was not given."""
+    return [x.strip() for x in text.split(",") if x.strip()] if text else None
+
+
+def gpu_request(cpu_only: bool, size, count, script: dict) -> tuple[float, int]:
+    """(GiB per GPU, number of GPUs) of a job: what the user asked for, else what its script says, else one GPU with 4 GiB.
+
+    `size`, `count`: None if the user did not say. `script`: `gpu_gib` and `gpus`, if its headers set them."""
+    if cpu_only:
+        return 0.0, 0
+    count = None if count is None else int(count)
+    gpus = script.get("gpus") if count is None else count
+    gib = parse_gib(size) if size is not None else 0.0 if count == 0 else script.get("gpu_gib", 0.0 if gpus == 0 else 4.0)
+    if gib == 0 and count in (None, 1):                  # 1 is the default, so a CPU job may say it
+        gpus = 0
+    elif gpus is None:
+        gpus = 1
+    if gib < 0 or gpus < 0 or bool(gib) != bool(gpus):
+        raise ValueError(f"{gpus} GPUs with {gib:g} GiB each are not possible")
+    return gib, gpus
+
+
+def job_header(script: str, *, line: str, priority: int, cpu_only: bool, gpu_gib, gpus, cpu, ram_gib: float | None, exclusive: bool,
+               after: list[str] | None, retries: int | None, pools: list[str] | None, machines: list[str] | None, code: list[str] | None) -> tuple[dict, int]:
+    """The header fields for what the user asks of a job with this script, and how many GPUs it gets. None: the user did not say."""
+    if pools is not None and machines is not None:
+        raise ValueError("node and pool both say where the job runs. Give one of them")
+    says = schema.header(script)
+    in_script = {key: says[key] for key in ("gpu_gib", "gpus") if schema.declares(script, key)}
+    gpu_gib, gpus = gpu_request(cpu_only, gpu_gib, gpus, in_script)
+    header = {"line": line, "priority": priority, "gpu_gib": gpu_gib, "cpu": schema.submission_cpu(cpu, gpu_gib, says)}
+    optional = {"gpus": max(1, gpus) if gpus > 1 or "gpus" in in_script else None, "host_mem_gib": ram_gib, "exclusive_gpu": "1" if exclusive else None,
+                "after": after, "max_retries": None if retries is None else max(0, retries), "pools": pools, "machines": machines, "code": code}
+    return header | {key: value for key, value in optional.items() if value is not None}, gpus
 
 
 def job_stem(tokens: list[str]) -> str:
@@ -81,6 +118,11 @@ def called_script(tokens: list[str], directory: str = "") -> tuple[str, list[str
     name = _script_in(_words(tokens)) if tokens else ""
     path = os.path.join(workdir.absolute(directory), name) if name else ""
     return (path, schema.header_lines(Path(path).read_text(encoding="utf-8", errors="replace"))) if os.path.isfile(path) else ("", [])
+
+
+def preamble(declared: list[str]) -> str:
+    """The lines before the command in the script of a job. `declared`: the header lines of the script that the command runs."""
+    return "\n".join(["#!/usr/bin/env bash", *declared, "set -euo pipefail", ""])
 
 
 def locate(header: dict, script: str, directory: str = "", project: str = "", ask_hub: bool = True) -> tuple[dict, str]:

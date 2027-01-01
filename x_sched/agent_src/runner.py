@@ -1,4 +1,4 @@
-"""Start jobs and the workers of arrays, wait for their end, and clean up after them."""
+"""Start jobs and the workers of arrays, wait for their end, and report it."""
 from __future__ import annotations
 
 import json
@@ -14,7 +14,7 @@ import uuid
 
 from .files import tree_sha256
 from .gpus import _job_gpu_list
-from .processes import _proc_attempt_env, _proc_stat_fields, _proc_uid, attempt_procs, collect_job_descendants, group_alive, job_group, kill_strays
+from .processes import group_alive
 
 
 def _preflight_vram_fits(dispatch_vram_gib, declared_vram_gib, slot_free_gib, safety_margin_gib=1.0):
@@ -357,117 +357,6 @@ class RunnerMixin:
             return start(j['cwd'], None)
         return self._with_code(dict(j['_cmd'], in_workspace=True, rerun=True), start, lambda: not (j.get('term_at') or j.get('draining')))
 
-    @staticmethod
-    def _record_job_start_ticks(j, pid, proc='/proc'):
-        st = _proc_stat_fields(pid, proc) if pid and os.path.isdir(proc) else None
-        if st is not None:
-            j['pid_start_ticks'] = int(st[3])
-
-    @staticmethod
-    def _remember_job_desc(j, pid, proc='/proc'):
-        if not j or not pid or int(pid) == int(j.get('pid') or 0) or int(pid) == os.getpid():
-            return
-        st = _proc_stat_fields(pid, proc) if os.path.isdir(proc) else None
-        if st is None:
-            return
-        desc = j.setdefault('desc_pids', {})
-        if not isinstance(desc, dict):
-            desc = {}
-            j['desc_pids'] = desc
-        if len(desc) >= 256 and str(int(pid)) not in desc:
-            return
-        desc[str(int(pid))] = int(st[3])
-
-    def _resolve_job_pid(self, pid, own, proc='/proc'):
-        want = {int(x) for x in (own or ()) if isinstance(x, int) and x > 0}
-        pg = job_group(pid, want, proc=proc)
-        if pg in want:
-            j = next((x for x in self.jobs.values() if x.get('pid') == pg), None)
-            if j is not None and os.path.isdir(proc):
-                st = _proc_stat_fields(pid, proc)
-                if st is not None and st[1] != pg:
-                    self._remember_job_desc(j, pid, proc=proc)
-            return pg
-        if os.path.isdir(proc) and want:
-            st = _proc_stat_fields(pid, proc)
-            if st is not None and _proc_uid(pid, proc) == os.getuid():
-                spid, cur_ticks = str(int(pid)), int(st[3])
-                for j in self.jobs.values():
-                    jpid = j.get('pid')
-                    if jpid not in want:
-                        continue
-                    desc = j.get('desc_pids')
-                    if isinstance(desc, dict) and desc.get(spid) == cur_ticks:
-                        return jpid
-                owner = (self.path('checkpoints') + os.sep) if getattr(self, 'root', None) else None
-                if owner is not None:
-                    aid = _proc_attempt_env(pid, proc=proc, owner=owner)
-                    if aid:
-                        j = self.jobs.get(aid)
-                        if j is not None and j.get('pid') in want:
-                            rt = j.get('pid_start_ticks')
-                            if rt is None or cur_ticks >= int(rt):
-                                self._remember_job_desc(j, pid, proc=proc)
-                                return j['pid']
-        return pg
-
-    def _signal_job(self, j, sig, proc='/proc'):
-        root_pid = j.get('pid')
-        if not root_pid:
-            return
-        my_uid = os.getuid()
-        me = os.getpid()
-        try:
-            my_pgrp = os.getpgrp()
-        except OSError:
-            my_pgrp = -1
-        other_live = {
-            int(x['pid']) for x in self.jobs.values()
-            if x is not j and isinstance(x.get('pid'), int) and x.get('pid') > 0
-        }
-        tree = collect_job_descendants(
-            root_pid, proc=proc, uid=my_uid, tracked=j.get('desc_pids'),
-            root_start_ticks=j.get('pid_start_ticks'), exclude_pids=other_live,
-        )
-        for dpid, (_, _, dticks) in tree.items():
-            if dpid != root_pid:
-                self._remember_job_desc(j, dpid, proc=proc)
-        root_i = int(root_pid) if isinstance(root_pid, int) else 0
-        root_ok = False
-        if root_i > 1 and root_i != me and root_i != my_pgrp and root_i not in other_live:
-            if os.path.isdir(proc):
-                rst = _proc_stat_fields(root_i, proc)
-                if rst is not None:
-                    ruid = _proc_uid(root_i, proc)
-                    exp_rt = j.get('pid_start_ticks')
-                    root_ok = (ruid == my_uid) and (exp_rt is None or rst[3] == int(exp_rt))
-                else:
-                    root_ok = any(d_pgid == root_i for dpid, (d_pgid, _, _) in tree.items() if dpid != me and dpid not in other_live)
-            else:
-                root_ok = True
-        if root_ok:
-            try:
-                os.killpg(root_i, sig)
-            except (ProcessLookupError, PermissionError, TypeError, OSError):
-                pass
-        for dpid, (d_pgid, _, dticks) in tree.items():
-            if dpid == root_pid or dpid == me or dpid in other_live or d_pgid == root_pid or d_pgid == my_pgrp:
-                continue
-            if _proc_uid(dpid, proc) != my_uid:
-                continue
-            st = _proc_stat_fields(dpid, proc)
-            if st is None or st[3] != dticks:
-                continue
-            try:
-                os.kill(dpid, sig)
-            except OSError:
-                pass
-            if d_pgid == dpid and d_pgid not in other_live and d_pgid != my_pgrp:
-                try:
-                    os.killpg(d_pgid, sig)
-                except OSError:
-                    pass
-
     def finish(self, j, rc, reason=''):
         aid = j['attempt']
         rcpt = self.receipt(j, final=True)
@@ -516,18 +405,7 @@ class RunnerMixin:
             # for a new GPU sample before asking another worker to yield.
             self._yielded_sample = self.gs
         else:
-            extra_desc = {}
-            if j.get('pid') and not self.cfg.get('exec_wrapper') and self.cfg.get('reap_strays') is not False:
-                other_live = {
-                    int(x['pid']) for a2, x in self.jobs.items()
-                    if a2 != aid and isinstance(x.get('pid'), int) and x.get('pid') > 0
-                }
-                tree = collect_job_descendants(
-                    j['pid'], tracked=j.get('desc_pids'), root_start_ticks=j.get('pid_start_ticks'),
-                    exclude_pids=other_live,
-                )
-                extra_desc = {dp: dt for dp, (_, _, dt) in tree.items() if dp != j.get('pid')}
-            self.reap_strays({aid}, extra_desc=extra_desc) if extra_desc else self.reap_strays({aid})
+            self.stop_what_is_left(j)
         self.jobs.pop(aid, None)
         self.procs.pop(aid, None)
         cleanup = [self.path('running', aid + '.json'), self.path('running', aid + '.rc')]
@@ -538,56 +416,6 @@ class RunnerMixin:
                 os.remove(p)
             except OSError:
                 pass
-
-    def reap_strays(self, aids=None, min_age=0.0, extra_desc=None):
-        """Terminate detached processes carrying XK_ATTEMPT matching `aids` or verified descendant start_ticks."""
-        if self.cfg.get('exec_wrapper') or self.cfg.get('reap_strays') is False:
-            return []
-        live = set(self.jobs) | set(self.waiting)
-        owner = self.path('checkpoints') + os.sep
-        other_live_pids = {
-            int(x['pid']) for a2, x in self.jobs.items()
-            if (a2 not in aids if aids is not None else True) and isinstance(x.get('pid'), int) and x.get('pid') > 0
-        }
-        hits = {p: a for p, (a, age) in attempt_procs(owner=owner).items()
-                if (a in aids if aids is not None else a not in live) and age >= min_age and p not in other_live_pids}
-        expected_ticks = {}
-        my_uid = os.getuid()
-        for p in list(hits):
-            if _proc_uid(p) != my_uid:
-                hits.pop(p, None)
-                continue
-            st = _proc_stat_fields(p)
-            if st is not None:
-                expected_ticks[p] = st[3]
-            else:
-                hits.pop(p, None)
-        tag = next(iter(sorted(aids)), 'desc') if aids else 'desc'
-        for raw_p, raw_ticks in (extra_desc or {}).items():
-            try:
-                p, tk = int(raw_p), int(raw_ticks)
-            except (TypeError, ValueError):
-                continue
-            if p <= 1 or p == os.getpid() or p in other_live_pids:
-                continue
-            if _proc_uid(p) != my_uid:
-                continue
-            st = _proc_stat_fields(p)
-            if st is not None and st[3] == tk:
-                hits.setdefault(p, tag)
-                expected_ticks[p] = tk
-        if hits:
-            threading.Thread(
-                target=kill_strays,
-                args=(sorted(hits),),
-                kwargs={'expected_ticks': expected_ticks},
-                daemon=True,
-            ).start()
-            for a in sorted(set(hits.values())):
-                pids = sorted(p for p, x in hits.items() if x == a)
-                self.emit('strays', attempt=a, pids=pids[:20], n=len(pids))
-                print(json.dumps(dict(ts=time.time(), event='STRAYS_KILLED', attempt=a, pids=pids[:20])), flush=True)
-        return sorted(hits)
 
     def reap(self):
         for aid, j in list(self.jobs.items()):

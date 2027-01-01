@@ -64,26 +64,28 @@ class ProtectMixin:
                 return f'disk_err:the limit for {path} is not a number: {least!r}'
             if free < least:
                 return f'disk_low:{path} has {free:.1f} GiB free, and {least:g} GiB have to stay free'
-        if self.cfg.get('mem_min_avail_gb') and (getattr(self, 'memrow', None) or {}).get('avail_gib', 1e9) < self.cfg['mem_min_avail_gb']:
-            return 'mem_low'
-        if self.cfg.get('hot_c') and self.gs:
-            if max(v['temp'] for v in self.gs.values()) >= self.cfg['hot_c']:
-                return 'hot'
-        ih = getattr(self, 'io_health', None) or {}
-        if ih.get('paused'):
-            meta_s = f", meta={ih['meta_ms']}ms" if ih.get('meta_ms') is not None else ''
-            return f"IO_DEGRADED:nas_io_stall({ih.get('mb_s')} MB/s{meta_s} @{ih.get('path') or 'nas'})"
+        free, least = (self.memrow or {}).get('avail_gib', 1e9), self.cfg.get('mem_min_avail_gb') or 0
+        if free < least:
+            return f'mem_low:{free:.1f} GiB of memory are free, and {least:g} GiB have to stay free'
+        if self.cfg.get('hot_c') and self.gs and (hottest := max(v['temp'] for v in self.gs.values())) >= self.cfg['hot_c']:
+            return f"hot:a GPU has {hottest:g} °C, and the limit is {self.cfg['hot_c']:g} °C"
+        storage = self.io_health or {}
+        if storage.get('paused'):
+            return f"slow_storage:{storage['path']} is on shared storage that is too slow at the moment ({storage['err'] or 'it was until now'})"
         return ''
 
     def paused(self):
         return bool(self.pause_reason())
 
-    def memory_protect(self, now):
-        """When available host RAM falls below max(floor, floor_pct * total), terminate agent-owned job groups by (non-cold, CPU-first, filler-first, lowest PreemptCost, highest PSS)."""
+    def kill_after_grace(self, now):
+        """Kill the jobs that were asked to end 20 seconds ago and have not."""
         for j in self.jobs.values():
-            if j.get('term_at') and not j.get('kill_at') and now - j['term_at'] >= 20 and group_alive(j['pid']):
+            if j.get('pid') and j.get('term_at') and not j.get('kill_at') and now - j['term_at'] >= 20 and group_alive(j['pid']):
                 self._signal_job(j, signal.SIGKILL)
                 j['kill_at'] = now
+
+    def memory_protect(self, now):
+        """When available host RAM falls below max(floor, floor_pct * total), terminate agent-owned job groups by (non-cold, CPU-first, filler-first, lowest PreemptCost, highest PSS)."""
         try:
             avail, total = effective_available_gib()
         except (OSError, ValueError, IndexError):

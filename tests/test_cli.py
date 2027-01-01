@@ -10,8 +10,8 @@ from unittest import mock
 from support.cluster import StateCase, free_port, run_cli
 from support.home import new_folder
 
-from x_sched import cli
-from x_sched.client import hub_api, job_command
+from x_sched import cli, mcp_server
+from x_sched.client import hub_api, job_command, job_report
 from x_sched.cluster import hardware
 from x_sched.kernel import xctl
 
@@ -184,6 +184,38 @@ class OutputTests(unittest.TestCase):
         with mock.patch.object(hub_api, "get", side_effect=self._get), mock.patch.dict(os.environ, {"NO_COLOR": "", "FORCE_COLOR": "1"}), redirect_stdout(buf):
             cli.main(["ps"])
         self.assertIn("\033[32m", buf.getvalue())
+
+    def test_ps_shows_the_ten_jobs_that_ended_last(self):
+        tasks = {f"old-{i:02}": {"state": "failed", "submit_ts": 100.0 + i, "finished_ts": 200.0 + i} for i in range(12)}
+        tasks |= {"new": {"state": "done", "submit_ts": 50.0, "finished_ts": 900.0}, "later": {"state": "pending", "submit_ts": 300.0},
+                  "checked": {"state": "verifying_outputs", "submit_ts": 40.0, "finished_ts": 60.0}}
+        said = {}
+        with mock.patch.object(hub_api, "get", return_value={"tasks": tasks}), mock.patch.dict(os.environ, {"NO_COLOR": "1"}):
+            for options in ("", "--all", "--state failed", "--json"):
+                rc, said[options], _ = run_cli(["ps", *options.split()])
+                self.assertEqual(rc, 0)
+        last = ["later", "checked", *(f"old-{i:02}" for i in range(11, 2, -1)), "new"]
+        self.assertEqual([line.split()[0] for line in said[""].splitlines()[1:-1]], last)
+        self.assertTrue(said[""].endswith("... and 3 older finished jobs (pass --all to show)\n"), said[""])
+        self.assertEqual([job["name"] for job in json.loads(said["--json"])], last)
+        self.assertEqual(len(said["--all"].splitlines()), 1 + 15)
+        self.assertEqual(len(said["--state failed"].splitlines()), 1 + 12)
+        with mock.patch.object(mcp_server, "_hub_client_or_hint", return_value=(mock.Mock(call=lambda *_: {"tasks": tasks}), None)):
+            found = mcp_server._tool_list_jobs({"limit": 3})
+        self.assertEqual([job["name"] for job in found["jobs"]], last[:3])
+        self.assertEqual((found["total"], found["shown"], found["older_jobs_left_out"]), (12, 3, 3))
+
+    def test_logs_of_a_job_on_another_machine(self):
+        ran = mock.Mock(returncode=3, stdout="a\nb\n")
+        with mock.patch.object(hub_api, "get", side_effect=self._get), mock.patch.object(job_report, "job_log", return_value=("gpu01", "~/my agent/logs/j.log")), \
+                mock.patch("subprocess.run", return_value=ran) as run:
+            self.assertEqual(cli.main(["logs", "ddp-run", "-n", "5", "-f", "--ssh-bin", "/opt/ssh"]), 3)
+            self.assertEqual(run.call_args[0][0], ["/opt/ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "gpu01", "tail -n 5 -f ~/'my agent/logs/j.log'"])
+            ran.returncode = 0
+            with mock.patch.object(mcp_server, "_hub_client_or_hint", return_value=(mock.Mock(call=lambda _, path: self._get(path)), None)):
+                self.assertEqual(mcp_server._tool_job_logs({"name": "ddp-run", "lines": 7})["lines"], ["a", "b"])
+            self.assertEqual(run.call_args[0][0][0], "ssh")
+            self.assertEqual(run.call_args[0][0][-1], "tail -n 7 ~/'my agent/logs/j.log'")
 
 
 class ErrorTests(unittest.TestCase):

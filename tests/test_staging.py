@@ -13,7 +13,7 @@ from support.hubs import HubCase, new_hub, run_att
 from support.relay import RelayCase, write
 
 from x_sched.client import staging
-from x_sched.kernel import agent as A, hub_http, schema, solver
+from x_sched.kernel import agent as A, hub_why, schema, solver
 from x_sched.kernel.schema import Artifact, Req, Task
 from x_sched.perf_kit import pack_dir_tar_zst, stage_bundle_to_local_tmp
 
@@ -67,7 +67,7 @@ class InputTests(RelayCase):
         self.hub.relay.pump()
         self._round(2)
 
-        w = hub_http.why(self.hub, t.id)
+        w = hub_why.why(self.hub, t.id)
         self.assertFalse(w['ready'])
         self.assertIn(rel, w.get('portable_wait', ''))
         self.assertRegex(w.get('blocked_reason', ''), rf'^needs_files missing on pool:b: /\S+/{rel}\. x-sched looks for this every minute$')
@@ -104,7 +104,7 @@ class InputTests(RelayCase):
         self._round(1)
         self.assertEqual(t.state, 'pending')
         self.assertIn(t.id, self.hub.dispatch_hold)
-        w1 = hub_http.why(self.hub, t.id)
+        w1 = hub_why.why(self.hub, t.id)
         self.assertFalse(w1['ready'])
         self.assertIn('dispatch_blocked', w1)
         hb1 = {r['host']: r for r in w1['hosts']}['b']
@@ -120,7 +120,7 @@ class InputTests(RelayCase):
         # Round 2: solver sees stage_det_fail -> emits NO decisions, /v1/why explains src_missing cleanly
         self._round(2)
         self.assertEqual(solver.solve(self.hub.snap, self.now + 2), [])
-        w2 = hub_http.why(self.hub, t.id)
+        w2 = hub_why.why(self.hub, t.id)
         self.assertFalse(w2['ready'])
         self.assertIn('stage_det_fail', w2)
         self.assertIn('src_missing', w2.get('blocked_reason', ''))
@@ -144,7 +144,7 @@ class InputTests(RelayCase):
         self._round(1)
         self.hub.relay.pump()
         self._round(2)
-        w = hub_http.why(self.hub, t.id)
+        w = hub_why.why(self.hub, t.id)
         self.assertFalse(w['ready'])
         self.assertIn('needs_files missing on pool:a', w.get('blocked_reason', ''))
         self.assertIn(rel, w.get('blocked_reason', ''))
@@ -180,7 +180,7 @@ class WhyTests(RelayCase):
         self.hub.replicas['model-14b-awq'] = {'pool:a': '/storage/models/14b', 'pool:b': '/data/models/14b'}
         t = self.submit('job-art-why', line='rl', gpu_gib=20.0, needs=['model-14b-awq'])
         self.hub.round(self.now + 1)
-        self.assertEqual(hub_http.why(self.hub, t.id)['artifact_pools']['model-14b-awq']['pool:a'], '/storage/models/14b')
+        self.assertEqual(hub_why.why(self.hub, t.id)['artifact_pools']['model-14b-awq']['pool:a'], '/storage/models/14b')
 
 
 class StageTests(RelayCase):

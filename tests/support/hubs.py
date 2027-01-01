@@ -33,7 +33,7 @@ def serve(case, hub, port=0, rounds=True):
         loop.start()
         case.addCleanup(loop.join, 5.0)
         case.addCleanup(hub.stop)
-    server = hub_http._ReusableHTTPServer(('127.0.0.1', port), hub_http.make_handler(hub))
+    server = hub_http.Server(('127.0.0.1', port), hub_http.make_handler(hub))
     threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True).start()
     case.addCleanup(server.server_close)
     case.addCleanup(server.shutdown)

@@ -11,6 +11,7 @@ from support.home import new_folder
 
 from x_sched.gates import gpu_idle_guard, perf_gate
 from x_sched.kernel import hooks
+from x_sched.kernel.schema import header
 
 
 class HooksTestCase(unittest.TestCase):
@@ -125,9 +126,8 @@ class GateRoutingTests(HooksTestCase):
         seen = []
         hooks.register(notify=lambda kind, text, **m: seen.append(('n', kind, m.get('line'), m.get('digest'))),
                        audit_log=lambda actor, text, **m: seen.append(('a', actor, m.get('job'))))
-        specs = [dict(name='exp-a-f1', script='#!/bin/bash\n')]
-        hs = [dict(line='line-a', card='card-1')]
-        perf_gate.record_exempt(specs, hs, 1.0, 'perf_exempt=short smoke run', actor='tester', ws=self.td)
+        jobs = [dict(name='exp-a-f1', script='# line=line-a\n# card=card-1\n')]
+        perf_gate.record(jobs, header, dict(problems=[], receipt_warnings=[], exempts=[('perf_exempt', 'short smoke run')], gpu_h=1), actor='tester')
         self.assertIn(('a', 'tester', 'exp-a-f1'), seen)
         self.assertIn(('n', 'perf_exempt', 'line-a', True), seen)      # below push thresholds -> digest only
 

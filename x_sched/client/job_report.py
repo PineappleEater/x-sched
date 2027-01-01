@@ -7,7 +7,7 @@ from collections import Counter
 from pathlib import Path
 
 from ..cluster import cluster_json
-from ..kernel import workdir
+from ..kernel import schema, workdir
 
 
 def latest_attempts(snap: dict) -> dict[str, dict]:
@@ -18,6 +18,24 @@ def latest_attempts(snap: dict) -> dict[str, dict]:
         if (a.get("dispatched_ts") or 0) >= ((tasks.get(name) or {}).get("submit_ts") or 0) and (a.get("started_ts") or 0) >= (latest.get(name, {}).get("started_ts") or 0):
             latest[name] = a
     return latest
+
+
+_ORDER = {state: n for n, state in enumerate(("running", "starting", "pending", "verifying_outputs", "failed", "outputs_missing", "done", "cancelled"))}
+
+
+def listed(snap: dict, *, state: str = "", line: str = "", everything: bool = False) -> tuple[list[tuple[str, dict, dict]], int]:
+    """The jobs to show, as (name, job, its last attempt), and how many are left out.
+
+    Of the jobs that have ended, only the last 10 are shown, unless the user wants `everything` or those in one `state`."""
+    last = latest_attempts(snap)
+    rows = [(name, task, last.get(name) or {}) for name, task in (snap.get("tasks") or {}).items()
+            if state in ("", task.get("state")) and line in ("", task.get("line"))]
+    rows.sort(key=lambda row: (_ORDER.get(row[1].get("state"), len(_ORDER)), -(row[1].get("submit_ts") or 0)))
+    if everything or state:
+        return rows, 0
+    ended = sorted((row for row in rows if row[1].get("state") in schema.TERMINAL), key=lambda row: -(row[1].get("finished_ts") or 0))
+    old = {name for name, _, _ in ended[10:]}
+    return [row for row in rows if row[0] not in old], len(old)
 
 
 def job_log(name: str, host: str) -> tuple[str, str]:
@@ -37,9 +55,10 @@ def job_log(name: str, host: str) -> tuple[str, str]:
     return alias, path if alias else os.path.expanduser(path)
 
 
-def remote_quote(path: str) -> str:
-    """Quote a path for a remote shell, which still has to expand a leading ~/."""
-    return "~/" + shlex.quote(path[2:]) if path.startswith("~/") else shlex.quote(path)
+def tail(alias: str, path: str, lines: int, *, follow: bool = False, ssh: str = "ssh") -> list[str]:
+    """The command that reads the end of a log on another machine. The shell there has to expand a leading ~/."""
+    quoted = "~/" + shlex.quote(path[2:]) if path.startswith("~/") else shlex.quote(path)
+    return [ssh, "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", alias, f"tail -n {lines} {'-f ' if follow else ''}{quoted}"]
 
 
 def never_ran(attempt: dict) -> bool:

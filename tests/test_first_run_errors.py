@@ -20,8 +20,8 @@ from support.hubs import new_hub
 from support.wait import wait_until
 
 from x_sched import cli, mcp_server
-from x_sched.client import hub_api, job_report, send_code, user_errors
-from x_sched.kernel import agent as A, hub_http, solver, xctl
+from x_sched.client import hub_api, job_report, run, send_code, user_errors
+from x_sched.kernel import agent as A, hub_why, solver, xctl
 from x_sched.kernel.schema import Attempt, Req, Slot, Task
 
 
@@ -197,8 +197,8 @@ class LiveHubTests(StateCase):
         for as_json in (False, True):
             asked, answers = [], iter(["pending"] * 17 + ["done"])
             out, err = io.StringIO(), io.StringIO()
-            with mock.patch.object(hub_api, "get", side_effect=get), mock.patch.object(cli.time, "sleep"), redirect_stdout(out), redirect_stderr(err):
-                self.assertTrue(cli._wait_for_jobs(["x"], as_json)["x"]["ok"])
+            with mock.patch.object(hub_api, "get", side_effect=get), mock.patch("time.sleep"), redirect_stdout(out), redirect_stderr(err):
+                self.assertTrue(run.wait_for_jobs(["x"], as_json)["x"]["ok"])
             self.assertEqual((err.getvalue(), len(asked)), ("[x] waits: jobs of the family x are on hold: 5 attempts failed the same way\n", 3))
 
     def test_wait_says_once_that_the_node_has_gone_silent(self):
@@ -206,8 +206,8 @@ class LiveHubTests(StateCase):
         for as_json, said in ((False, ("61 s", "2 min", "2 min: no route")), (True, ())):
             docs = iter([dict(task=dict(state="running" if i < 7 else "done"), attempts=[dict(id="x~1", rc=0, notes=n)]) for i, n in enumerate(notes)])
             out, err = io.StringIO(), io.StringIO()
-            with mock.patch.object(hub_api, "get", side_effect=lambda path: next(docs)), mock.patch.object(cli.time, "sleep"), redirect_stdout(out), redirect_stderr(err):
-                self.assertEqual(cli._wait_for_jobs(["x"], as_json)["x"], dict(ok=True, name="x", state="done", rc=0))
+            with mock.patch.object(hub_api, "get", side_effect=lambda path: next(docs)), mock.patch("time.sleep"), redirect_stdout(out), redirect_stderr(err):
+                self.assertEqual(run.wait_for_jobs(["x"], as_json)["x"], dict(ok=True, name="x", state="done", rc=0))
             self.assertEqual(err.getvalue(), "".join(f"[x] n1 has not reported for {since}\n" for since in said))
 
     def test_mcp_cancels_the_other_jobs_when_one_name_is_wrong(self):
@@ -226,7 +226,7 @@ class LiveHubTests(StateCase):
         hub.attempts["real~1"] = Attempt("real~1", "real", "devbox", "devbox/cpu", None, Req(0, 0, 1, 0), "running", time.time(), time.time())
         log = self.tmp / "real.log"
         log.write_text("hello\n", encoding="utf-8")
-        with mock.patch.object(job_report, "job_log", return_value=("", str(log))), mock.patch.object(cli.time, "sleep", side_effect=KeyboardInterrupt):
+        with mock.patch.object(job_report, "job_log", return_value=("", str(log))), mock.patch("time.sleep", side_effect=KeyboardInterrupt):
             self.assertEqual(run_cli(["logs", "-f", "real"]), (130, "hello\n", ""))
 
     def test_script_path_guard_is_read_from_hub_json(self):
@@ -313,13 +313,13 @@ class FailingJobTests(ClusterCase):
         self.assertEqual(hub.tasks["fold-s3"].state, "pending", "another problem: tried again when the hold ends")
         fail("fold-s3", 2)
         self.assertEqual(hub.tasks["fold-s3"].state, "failed")
-        said = "\n".join(job_report.failure_notes(hub_http.show(hub, "fold-s3")))
+        said = "\n".join(job_report.failure_notes(hub_why.show(hub, "fold-s3")))
         self.assertIn("It was not tried again, because this and similar jobs kept failing in the same way.", said)
-        self.assertNotIn("not tried again", "\n".join(job_report.failure_notes(dict(hub_http.show(hub, "fold-s3"), attempts=[{}] * 3))), "it had all its tries")
+        self.assertNotIn("not tried again", "\n".join(job_report.failure_notes(dict(hub_why.show(hub, "fold-s3"), attempts=[{}] * 3))), "it had all its tries")
         self.assertIn("No module named 'x'", said)
         hub.publish(now, 0.0, 0)
         family = hub.tasks["fold-s2"].family
-        self.assertIn(f"No module named 'x'. When the cause is fixed, run: x-sched ctl family resume {family}", hub_http.why(hub, "fold-s2")["blocked_reason"])
+        self.assertIn(f"No module named 'x'. When the cause is fixed, run: x-sched ctl family resume {family}", hub_why.why(hub, "fold-s2")["blocked_reason"])
         self.assertIn("FAMILY_HOLD_ACTIVE", submit("fold-s4")["warnings"]["fold-s4"])
         for detail, said in {"rc=1: NameError: x": "exit code 1: NameError: x", "rc=137 (SIGKILL) [log: /s/f/a~1.txt]": "exit code 137 (SIGKILL)"}.items():
             hold = dict(hub.breaker.fam_hold, **{family: dict(hub.breaker.fam_hold[family], detail=detail)})

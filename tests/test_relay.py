@@ -10,7 +10,7 @@ from support.home import new_folder
 from support.hubs import HubCase, round_, submit
 from support.relay import RelayCase, write
 
-from x_sched.kernel import hub_http, relay_commands, relay_runner, schema, solver
+from x_sched.kernel import hub_why, relay_commands, relay_runner, schema, solver
 from x_sched.kernel.relay import Relay
 from x_sched.kernel.schema import Artifact
 
@@ -270,7 +270,7 @@ class RouteTests(HubCase):
         self.hub.port_err[('work-static:sm:foo', 'pool:b')] = 'sha mismatch'
         job = submit(self.hub, 'cool-task', self.now, gpu_gib=4, pools=['pool:b'], pin_reason='debug_single_host: test', needs=['work-static:sm:foo'])
         self.assertEqual(solver.solve(round_(self.hub, self.now), self.now), [])
-        reason = {row['host']: row['reason'] for row in hub_http.why(self.hub, job.id)['hosts']}['b']
+        reason = {row['host']: row['reason'] for row in hub_why.why(self.hub, job.id)['hosts']}['b']
         self.assertIn('cooling', reason)
         self.assertIn('sha mismatch', reason)
 

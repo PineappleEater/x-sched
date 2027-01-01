@@ -96,6 +96,12 @@ class GpuTests(unittest.TestCase):
             self.assertEqual((only["i"], only["total"], only["util"], only.get("temp"), row["cpu_cores"], row["load1"], row["disks"]), ("0", 78, None, None, None, None, []), bad)
             self.assertNotIn("<img", text)
 
+    def test_old_processes(self):
+        old = dict(pid=31, cmd="python3 probe.py", comm="python3", kind="orphan_py", age_s=90000, cpu_pct=64.0, d_duration_s=None)
+        row = machine(snapshot(host={"d_zombies": [dict(old, wchan="0", job="", line="scheduler"), {"pid": "x"}, 5]}))
+        self.assertEqual(row["old_processes"], [old])
+        self.assertEqual(machine(snapshot())["old_processes"], [])
+
     def test_the_tiles_leave_out_machines_without_contact(self):
         row = machine(snapshot([("j", "nlp", ["a/0"], 40)]), {"gpus": [gpu("0", 40, util=90), gpu("1", 0, util=0.0)]})
         gone = machine(snapshot(host={"stale": True, "last": NOW - 500}), {"recv": NOW - 490})

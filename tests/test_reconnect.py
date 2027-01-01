@@ -24,7 +24,8 @@ from support.hubs import new_hub
 
 from x_sched import cli
 from x_sched.cluster import cluster_json, connections, daemons, deploy, hardware, reconnect, remote_agent, render, silent_nodes
-from x_sched.kernel import hub_http
+from x_sched.cluster.nodes import remove_node
+from x_sched.kernel import hub_why
 from x_sched.kernel.schema import Attempt, Req
 
 
@@ -466,7 +467,7 @@ class OpenSshTests(TempCase):
         path = self.state / "cluster.json"
         path.write_text(json.dumps(dict(self.doc, hub=dict(self.doc["hub"], host="box"), nodes=dict(box={}, **self.doc["nodes"]))))
         with mock.patch.object(cluster_json, "reset_profile_cache"):
-            deploy.remove_node_from_cluster("a", config_path=path, ssh_bin=str(self.bin), deploy=False)
+            remove_node("a", config_path=path, ssh_bin=str(self.bin), deploy=False)
         self.wait_until_closed()
         socket.create_connection(("127.0.0.1", self.notebook), 5).close()          # what the user forwards goes on
         self.assertEqual(self.tunnel("ensure"), "shared")
@@ -525,7 +526,7 @@ class WordsTests(TempCase):
         path.write_text(json.dumps(dict(state_dir=str(self.state), hub=dict(host="box", listen="127.0.0.1:1"), nodes=dict(box={}, a={}, b={}))))
         with ThreadPoolExecutor(1) as pool, mock.patch.object(cluster_json, "reset_profile_cache"):
             with daemons.only_one(self.state):
-                removed = pool.submit(deploy.remove_node_from_cluster, "a", config_path=path)
+                removed = pool.submit(remove_node, "a", config_path=path)
                 time.sleep(0.3)
                 path.write_text(path.read_text().replace('"b": {}', '"b": {"tunnel_port": 5}'))
             self.assertTrue(removed.result(20)["ok"])
@@ -540,12 +541,12 @@ class WordsTests(TempCase):
                     tasks={"job-0": task(items=3), "job-1": task(items=3, todo=1), "job-2": task("running"), "next": task(), "other": task(pins=("pool:a", "pool:local")), "any": task(pins=None)})
         config = path.read_text()
         with mock.patch.object(daemons, "is_ours", side_effect=lambda pid, *m: m[0] == str(self.state)), mock.patch.object(daemons, "probe_hub", return_value=("ok", snap)), \
-                mock.patch.object(remote_agent, "stop_remote_agent", return_value=""), mock.patch.object(deploy, "deploy_cluster", return_value=dict(ok=True)), \
+                mock.patch.object(remote_agent, "stop_remote_agent", return_value=""), mock.patch("x_sched.cluster.nodes.deploy_cluster", return_value=dict(ok=True)), \
                 mock.patch.object(cluster_json, "reset_profile_cache"):
-            notes = deploy.remove_node_from_cluster("a", config_path=path)["warnings"]
+            notes = remove_node("a", config_path=path)["warnings"]
             snap["tasks"].update({"job-1": task(items=3), "elsewhere": task(items=3, todo=1, pins=None)})
             path.write_text(config)
-            other = deploy.remove_node_from_cluster("a", config_path=path)["warnings"]
+            other = remove_node("a", config_path=path)["warnings"]
         running = "jobs still run there: job-0, job-1, job-2, job-3, job-4 and 2 more. They go on, but x-sched follows them "
         wait = "jobs that may only run there wait: next. Cancel them, or add the node again"
         self.assertEqual(notes, [running + "and starts the other items of an array only if you add the node again", wait])
@@ -585,7 +586,7 @@ class HubTests(TempCase):
         hub = self.hub(revive=dict.fromkeys(ssh, "again {hosts}"), ssh_of=ssh, pools_of_host=dict.fromkeys(ssh, "pool:lab"))
         now, doc = time.time(), dict(nodes=dict(a=dict(ssh="host-a"), b=dict(ssh="host-b")))
         hub.hosts["a"] = dict(last=now - 90)
-        note = lambda h: hub_http.offline_note(hub, h, now)
+        note = lambda h: hub_why.offline_note(hub, h, now)
         silent_nodes.note_offline(self.state, doc, dict(a="No route to host", b="Permission denied (publickey)."), dict(b=2))
         self.assertEqual(note("a"), "has not reported for 90 s: No route to host. x-sched keeps trying to connect")
         self.assertEqual(note("b"), "has not reported since x-sched started: Permission denied (publickey). x-sched keeps trying to connect")
@@ -601,7 +602,7 @@ class HubTests(TempCase):
             self.assertEqual(note("box"), f"has not reported for {said}. If the machine is on, `x-sched up` connects it again")
         hub.policy["gpu_access"] = {}
         hub.hosts["a"]["last"] = now + 60                                 # the note is from an earlier break
-        self.assertEqual(hub_http.offline_note(hub, "a", now + 150), "has not reported for 90 s. x-sched keeps trying to connect")
+        self.assertEqual(hub_why.offline_note(hub, "a", now + 150), "has not reported for 90 s. x-sched keeps trying to connect")
 
     def test_a_job_that_was_cancelled_while_its_node_was_silent(self):
         """The Hub is restarted in between, for example by `node add`. It tells the node again."""
@@ -626,9 +627,9 @@ class HubTests(TempCase):
         hub.since = now - 40
         hub.round(now)
         self.assertEqual(sorted(hub.view["offline"]), ["a", "b"])
-        self.assertEqual([r["host"] for r in hub_http.why(hub, "here")["hosts"]], ["b"])
-        self.assertEqual([r["host"] for r in hub_http.why(hub, "any")["hosts"]], ["a", "b"])
+        self.assertEqual([r["host"] for r in hub_why.why(hub, "here")["hosts"]], ["b"])
+        self.assertEqual([r["host"] for r in hub_why.why(hub, "any")["hosts"]], ["a", "b"])
         attempts = [dict(host=h, state=s, notes=["old copy"]) for h, s in (("a", "running"), ("a", "done"), ("c", "running"))]
-        hub_http.note_silence(attempts, hub.view["offline"])
+        hub_why.note_silence(attempts, hub.view["offline"])
         self.assertEqual([len(a["notes"]) for a in attempts], [2, 1, 1])
         self.assertTrue(attempts[0]["notes"][1].startswith("a has not reported since x-sched started. "))

@@ -148,9 +148,10 @@ def _summarize_gcp_readonly(gcp_config_file: str, now: float, *, forbidden_roots
     if not os.path.isfile(rp):
         return None
     from ..providers import gcp as _gcp
+    from ..providers.gcp.budget import pacific_date
     pol, _, accounts, quotas, _ = _gcp.load_gcp_config(rp)
     ledger = _gcp.GcpBudgetLedger(pol)
-    today = _gcp._today_pt(now)
+    today = pacific_date(now)
     rows = []
     for acc in accounts:
         rows.append({
@@ -176,7 +177,6 @@ def _summarize_gcp_readonly(gcp_config_file: str, now: float, *, forbidden_roots
     return {
         'mode': 'default_disabled_dry_run' if all((not a.enabled or a.dry_run) for a in accounts) else 'active',
         'assume_credit_refresh': bool(pol.get('assume_credit_refresh', False)),
-        'allow_spot': bool(pol.get('allow_spot', False)),
         'accounts': rows,
     }
 

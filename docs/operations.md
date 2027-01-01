@@ -108,6 +108,24 @@ By default both log via Python `logging` (`x_sched.hooks`) and append JSONL reco
 
 `x-sched run --sweep "configs/*.yaml" -- python train.py` appends `--config PATH` for each file. Place `{config}` explicitly to use another argument format. The jobs run in the current directory, on nodes that have it. Names include a path digest. A nonzero exit may mean partial admission. Inspect the per-job results with `--json` before submitting more work. Plain CPU jobs request one core by default. Use `--cpu` for larger reservations.
 
+## Plans
+
+`xctl plan jobs.json` submits the jobs of a file, for example those that wait for each other. `xctl plan validate jobs.json` only checks them.
+
+```json
+{
+  "line": "vision",
+  "defaults": {"gpu_gib": 10, "est_h": 2},
+  "jobs": [
+    {"name": "prepare", "cmd": "python prepare.py", "gpu_gib": 0, "cpu": 8},
+    {"name_tpl": "train-f{fold}", "expand_folds": [0, 1, 2], "script": "train.sh", "after": "prepare"},
+    {"name": "report", "cmd": "python report.py", "gpu_gib": 0, "after": ["train-f0", "train-f1", "train-f2"]}
+  ]
+}
+```
+
+A job has a `cmd` or a `script`, whose path starts at the file, and all that a script can say in its [headers](job-headers.md). `defaults` is for all of them, a job can say something else, and both count more than the headers of the script. `name_tpl` and `expand_folds` give one job for each number. At the top of the file, `line`, `card` and the [directives for the performance gate](job-headers.md#6-performance-gate-directives-strict-lab--warn) apply to jobs that do not name their own, and `"retry": {"max_attempts": 3}` runs a job that fails up to three times.
+
 ## Cooperative checkpoints
 
 Set the guaranteed GPU count and the external-pressure threshold per host in Rules. On a four-card machine with two guaranteed cards, the other two are eligible when total memory use crosses your threshold and external process memory is positively attributed. The threshold is a fraction (0.8 for 80%). The monitor asks the newest eligible task for a checkpoint. Each task must explicitly opt in. The agent never kills a task to force a checkpoint.
@@ -225,6 +243,7 @@ Reverting is a single config change back to `"scoring": "legacy"` and Hub restar
 | Task rejected with `touches excluded segment` | `script_path_guard` is on (default under `strict-lab`). | Point the script at a non-test path, or set `defaults.script_path_guard` to `false` in `cluster.json`, then run `x-sched up`. |
 | A job ends as `outputs_missing` although its exit code is 0 | It wrote no new file to one of its `# outputs=`, fewer files than `# expect_files=`, or another version of a file is already at `# home=`. `x-sched why <job>` says which. | Fix the path or the script, then run `x-sched ctl retry <job>`. If only the copy failed, move the old file away and run `x-sched ctl portable sync <job>`, which does not run the job again. |
 | `x-sched why` says that a node is `paused` because of its disk | The disk has less free space than `disk_floor_gib` (or `disk_floors_gib`) in the node's settings. | Free some space, or change the limit in `cluster.json` and run `x-sched up`. |
+| `x-sched why` says that a node is `paused` because shared storage is too slow | NFS, or whatever its workspace or data is on, is very slow at the moment or does not answer. The nodes with the same `shared_pools` wait too. | None: jobs start again once the storage has been fast twice in a row. `io_probe` in the [settings of the node](configuration.md#5-agentjson) changes the limits or turns this off. |
 | WSL2 agent hangs inside `bwrap` | WSL2 kernel network-namespace deadlock with `bwrap --unshare-net`. | Run `x-sched up`. The current agent probes `bwrap --share-net` and puts a guard on the `PATH`. |
-| A daemon of yours is reported as an orphaned process | A process that is not a job has used the CPU for more than a day. x-sched only reports it, and never stops it. | To leave it out, add a part of its command line to `"agent_extra": {"protected_processes": []}` in the settings of the node, and run `x-sched up`. |
+| A daemon of yours is among the old processes of a machine (in the dashboard, click the name of the machine, then Resources) | It is not a job, and has used the CPU for more than a day. x-sched only reports it, and never stops it. | To leave it out, add a part of its command line, or the name of a process that hangs, to `"agent_extra": {"protected_processes": []}` in the settings of the node, and run `x-sched up`. |
 | Hub refuses to start (`hub_already_running`) | Another Hub holds `hub.lock` (`flock`). | Check `curl http://127.0.0.1:18800/v1/health` or `ps` before removing stale wrappers. |

@@ -8,6 +8,7 @@ from pathlib import Path
 from ..gates import auto_guard
 from ..kernel import xctl
 from . import cluster_json, connections, daemons, deploy, hardware, render
+from .nodes import add_node, remove_node
 
 
 def _fmt_hw(node: dict) -> str:
@@ -32,7 +33,7 @@ def _fmt_hw(node: dict) -> str:
 def _next_steps(cluster_file: Path) -> list[str]:
     """What to run after `up`. Other terminals find a cluster outside ~/.xkernel only with its settings."""
     settings = f"source {shlex.quote(str(cluster_file.parent / 'env.sh'))}    # in every terminal where you use this cluster"
-    return [*([settings] if render.config_arg(cluster_file) else []), "x-sched run -- python train.py", "x-sched ps"]
+    return [*([settings] if cluster_json.config_arg(cluster_file) else []), "x-sched run -- python train.py", "x-sched ps"]
 
 
 def cmd_init(argv: list[str]) -> int:
@@ -69,7 +70,7 @@ def cmd_init(argv: list[str]) -> int:
         state_dir = raw_target.resolve()
         cluster_file = state_dir / "cluster.json"
     if cluster_file.exists():
-        conf = render.config_arg(cluster_file)
+        conf = cluster_json.config_arg(cluster_file)
         error = (f"{cluster_file} already exists. Edit it and run `x-sched up{conf.replace(' --config', '')}`, or add a machine with "
                  f"`x-sched node add HOST{conf}`. To start over, move the file away first.")
         print(json.dumps(dict(ok=False, error=error), ensure_ascii=False, indent=2) if args.json else error, file=sys.stdout if args.json else sys.stderr)
@@ -88,10 +89,9 @@ def cmd_init(argv: list[str]) -> int:
         gate_mode=args.gate_mode,
     )
     unknown, notes = ({}, {}) if args.no_probe else hardware.probe_nodes(doc, ssh_bin=args.ssh_bin)
-    cluster_file.parent.mkdir(parents=True, exist_ok=True)
-    cluster_file.write_text(json.dumps(doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    cluster_json.replace_json(cluster_file, doc)
     rendered = render.render_cluster(cluster_file)
-    conf = render.config_arg(cluster_file)
+    conf = cluster_json.config_arg(cluster_file)
     payload = {
         "ok": True,
         "initialized": str(state_dir),
@@ -246,7 +246,7 @@ def cmd_node(argv: list[str]) -> int:
     if args.action in (None, "list", "ls"):
         return cmd_status(["--json"] if getattr(args, "json", False) else [])
     if args.action == "add":
-        res = deploy.add_node_to_cluster(
+        res = add_node(
             args.ssh_host,
             config_path=args.config,
             name=args.name,
@@ -269,7 +269,7 @@ def cmd_node(argv: list[str]) -> int:
                 print(f"  Note:   {w}")
             if not args.dry_run:
                 print(f"  Pool:   {res.get('pool')} · Mode: {res.get('slot_mode')} · Work: {res.get('work')}")
-                up = "x-sched up" + render.config_arg(Path(res["cluster_config"])).replace(" --config", "")
+                up = "x-sched up" + cluster_json.config_arg(Path(res["cluster_config"])).replace(" --config", "")
                 if args.no_deploy:
                     print(f"  Status: saved (run `{up}` to deploy)")
                 elif not res["ok"]:
@@ -281,7 +281,7 @@ def cmd_node(argv: list[str]) -> int:
         return 0 if res.get("ok") else 1
     if args.action in ("rm", "remove"):
         try:
-            res = deploy.remove_node_from_cluster(args.name, config_path=args.config, ssh_bin=args.ssh_bin, deploy=not args.no_deploy)
+            res = remove_node(args.name, config_path=args.config, ssh_bin=args.ssh_bin, deploy=not args.no_deploy)
         except TimeoutError as e:
             res = {"ok": False, "error": str(e)}
         if args.json:

@@ -3,7 +3,11 @@ import dataclasses
 import statistics
 import timeit
 import unittest
+from pathlib import Path
 
+from support.agents import bare_agent
+from support.home import new_folder
+from support.hubs import HubCase, add_host, submit
 from support.snapshots import NOW, busy_cluster, cpu, gpu, host, run, snap, task
 
 from x_sched.kernel import solver, solver_plugins
@@ -554,6 +558,28 @@ class SolverTests(unittest.TestCase):
         r_light = run('r_l', 'exp', 'gpu-node-a/0', vram=25, cpu=2, kind='eval')
         d_ok = solver.solve(snap(sl1, hs1, [t1], [r_light], fam_sm={'exp': 0.1, 'rawpng-f1': 0.1}), NOW)
         self.assertEqual(kinds(d_ok), [('run', 'rawpng-f1', 'gpu-node-a/0')])
+
+
+class LoopbackTests(HubCase):
+    """WSL with mirrored networking answers on 127.0.0.1 itself, so a server of a job cannot use this address there."""
+
+    def test_a_server_on_127_0_0_1_goes_to_another_node(self):
+        add_host(self.hub, 'a', 'pool:a', self.now, {'0': 24.0}, caps=['wsl_mirrored_loopback'])
+        for serve, fields, hosts in (('vllm serve --host 127.0.0.1', {}, ['b']), ('vllm serve --host localhost', {}, ['b']), ('vllm serve --host "${XP_LOCAL_HOST:-127.0.0.1}"', {}, ['a', 'b']), ('vllm serve --host 127.0.0.2', {}, ['a', 'b']),
+                                     ('# 127.0.0.1\nvllm serve', {}, ['a', 'b']), ('curl http://127.0.0.1:8000', {'kind': 'eval'}, ['a', 'b']), ('vllm serve --host 127.0.0.1', {'pools': ['pool:a']}, ['a'])):
+            with self.subTest(serve, **fields):
+                self.hub.tasks.clear()
+                submit(self.hub, 'serve', self.now, serve, gpu_gib=8, **{'kind': 'llm-serve', **fields})
+                answer = solver.explain(self.hub.build_snapshot(self.now), 'serve', self.now)
+                self.assertEqual(sorted(h['host'] for h in answer['hosts'] if not h['reason']), hosts, answer)
+
+    def test_who_says_so(self):
+        folder = Path(new_folder(self))
+        for name, text in (('wsl', 'Linux version 6.6 (Microsoft)'), ('linux', 'Linux version 6.6')):
+            (folder / name).write_text(text)
+        for version, device, config, expected in (('wsl', folder, {}, True), ('linux', folder, {}, False), ('wsl', folder / 'gone', {}, False), ('wsl', folder, {'exec_wrapper': ['python3', 'colab.py']}, False)):
+            with self.subTest(version, device=device, **config):
+                self.assertEqual(bare_agent(cfg=config)._is_wsl_mirrored_loopback(str(folder / version), str(device)), expected)
 
 
 class PipelineTests(unittest.TestCase):

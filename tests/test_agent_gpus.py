@@ -1,4 +1,5 @@
 """What a node says about its GPUs."""
+import json
 import os
 import subprocess
 import time
@@ -13,7 +14,7 @@ from support.hubs import HubCase, new_hub
 
 from x_sched.client import job_report
 from x_sched.cluster import hardware
-from x_sched.kernel import agent, agent as A, colab_sessions, hub_http, schema
+from x_sched.kernel import agent, agent as A, colab_sessions, hub_why, schema
 from x_sched.kernel.agent import Agent
 
 
@@ -59,6 +60,34 @@ class GpuTests(unittest.TestCase):
         self.assertEqual((self.state["0"]["own_procs"], "own" in self.state["0"], self.state["1"]["own"]), ({7: 1}, False, {}))
 
 
+class StatusFileTests(unittest.TestCase):
+    """GPUs whose readings another program writes to a file."""
+
+    def setUp(self):
+        self.file = Path(new_folder(self)) / "gpus.json"
+
+    def read(self, doc, **cfg):
+        self.file.write_text(json.dumps(doc))
+        a = make_agent(**(cfg or dict(gpu_source=f"statusfile:{self.file}")))
+        a.sample(time.time())
+        return a
+
+    def test_readings(self):
+        gpu = {"mem_used_mib": 2048, "util_pct": 35}
+        a = self.read({"ts": time.time(), "gpus": {"0": dict(gpu, external_mib=512), "1": gpu}})
+        self.assertEqual(a.gs, {"0": dict(used=2.0, util=35.0, temp=0.0, ext=0.5), "1": dict(used=2.0, util=35.0, temp=0.0, ext=None)})
+        self.assertIsNone(self.read({"ts": time.time() - 200, "gpus": {"0": gpu}}).gs, "too old")
+        self.assertIsNone(self.read({"ts": time.time(), "ok": False, "gpus": {"0": gpu}}).gs)
+
+    def test_something_else_in_the_file(self):
+        """The node goes on without the readings. An exception would also keep it from watching the memory."""
+        no_readings = ([1], {"0": 5}, {"0": {"mem_used_mib": "x", "util_pct": 1}})
+        for doc in ([1], "x", 5, {"ts": "now"}, *({"ts": time.time(), "gpus": gpus} for gpus in no_readings)):
+            with self.subTest(doc):
+                self.assertIsNone(self.read(doc).gs)
+                self.assertEqual(self.read(doc, telemetry_statusfile=str(self.file)).gs, {})
+
+
 class GpuReportTests(unittest.TestCase):
     """What the agent and the Hub say about GPUs and nodes that take no jobs."""
 
@@ -96,11 +125,11 @@ class GpuReportTests(unittest.TestCase):
         self.poll("b", dict(others, why="nvidia-smi does not work there"))
         self.hub.op_submit([dict(name=f"t{gib}-{n}", script="true", header=dict(gpu_gib=gib, gpus=n)) for gib, n in ((12, 1), (12, 2), (18, 1), (18, 2), (20, 1))], self.now)
         self.hub.round(self.now)
-        helps = {t: [r["host"] for r in hub_http.why(self.hub, t)["hosts"] if r.get("owned_helps")] for t in self.hub.tasks}
+        helps = {t: [r["host"] for r in hub_why.why(self.hub, t)["hosts"] if r.get("owned_helps")] for t in self.hub.tasks}
         self.assertEqual(helps, {"t12-1": ["a"], "t12-2": ["a"], "t18-1": ["a"], "t18-2": [], "t20-1": []})
         self.hub.policy = {"gpu_access": {"a": {"1": {"state": "off"}}}}
         self.hub.round(self.now)
-        self.assertFalse(hub_http.why(self.hub, "t18-1")["hosts"][0]["owned_helps"])
+        self.assertFalse(hub_why.why(self.hub, "t18-1")["hosts"][0]["owned_helps"])
 
     def test_why_says_what_is_wrong_with_each_gpu(self):
         self.poll("a", {}, dict(limit_gib=10, cap_gib=10), dict(state="absent", why="others use 9 of its 24 GiB"), dict(limit_gib=5))
@@ -108,7 +137,7 @@ class GpuReportTests(unittest.TestCase):
         self.hub.policy = {"gpu_access": {"a": {"0": {"state": "off"}}}}
         self.hub.op_submit([dict(name="t", script="true", header=dict(gpu_gib=12))], self.now)
         self.hub.round(self.now)
-        a, b = hub_http.why(self.hub, "t")["hosts"]
+        a, b = hub_why.why(self.hub, "t")["hosts"]
         self.assertEqual(a["slots"], ["a/0: switched off", "a/1: card limit 10.0 GiB < request 12.0 GiB", "a/2: others use 9 of its 24 GiB",
                                       "a/3: other programs use this GPU: 5.0 of 22 GiB are free, the job asks for 12 GiB"])
         self.assertIn("has not reported for 5 min", b["reason"])
@@ -155,13 +184,13 @@ class GpuReportTests(unittest.TestCase):
     def test_why_a_node_takes_no_jobs(self):
         def why(age=0, **node):
             hub = mock.Mock(hosts={"gpu01": dict(dict(last=1000 - age, ram=8.0, hb={}), **node)}, base="/nowhere", cfg={})
-            return hub_http._paused(hub, "gpu01", 1000, 60)
+            return hub_why._paused(hub, "gpu01", 1000, 60)
         self.assertEqual(why(age=70), "has not reported for 70 s. If the machine is on, `x-sched up` connects it again")
         self.assertIn("for 5 min", why(age=300))
         self.assertIn("for 3 h", why(age=10800))
         self.assertEqual(why(hb=dict(mem=dict(avail_gib=1.2, floor_gib=2.4))), "has 1.2 GiB of free memory. It starts jobs only above 2.4 GiB (mem_floor_gib in cluster.json)")
-        self.assertEqual([why(pause_reason=r) for r in ("disk_low", "disk_low:/data", "pause_file", "hot")],
-                         ["paused: its disk is nearly full", "paused: /data is nearly full", "paused by a PAUSE file", "paused: hot"])
+        self.assertEqual([why(pause_reason=r) for r in ("disk_low", "disk_low:/data", "pause_file", "hot", "slow_storage:/nas is too slow")],
+                         ["paused: its disk is nearly full", "paused: /data is nearly full", "paused by a PAUSE file", "paused: hot", "paused: /nas is too slow"])
         self.assertIn("storage", why(shared_io_pause=dict(path="/nas")))
 
 

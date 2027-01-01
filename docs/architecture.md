@@ -6,20 +6,21 @@ x-sched consists of a Hub, which decides where jobs run, an agent on every node,
 
 **What you use**
 
-- `x_sched/cli.py`: the `x-sched` command.
+- `x_sched/cli.py`: the `x-sched` command. It hands each subcommand to the module that has it.
 - `x_sched/kernel/xctl.py`: the `xctl` command (`x-sched ctl`) with all low-level operations.
 - `x_sched/mcp_server.py`: the tools for coding agents (`x-sched mcp`). `x_sched/agent/` has the texts for them, and `install.py`, which is `x-sched install-agent`.
-- `x_sched/client/`: what these three share. It runs on your computer.
+- `x_sched/client/`: what you do with jobs, and what these three share. It runs on your computer.
   - `hub_api.py`: where the Hub is, and requests to it.
+  - `run.py`: `x-sched run`. `jobs.py`: `x-sched ps`, `logs`, `cancel` and `why`.
   - `job_command.py` and `job_spec.py`: from a command, from options or from a plan file to a job. `sweep.py`: one job per settings file.
   - `code_files.py`, `code_trace.py` and `send_code.py`: which files are the code of a project, which of them a command uses, and how they get to the Hub.
   - `checks.py`: the checks before a job is sent.
   - `staging.py`: registers and copies data (`xctl stage`), and fetches results from the archive.
   - `job_report.py` and `user_errors.py`: why a job waits or failed, and error messages that say what to do.
 - `x_sched/cluster/`: sets up a cluster and keeps it running.
-  - `cli.py`: the commands `up`, `down`, `node`, `status`, `init`, `render` and `tunnel`. `deploy.py`: what they do.
-  - `cluster_json.py`: finds and reads `cluster.json`. `render.py`: makes the settings of the Hub, the agents and the dashboard from it.
-  - `daemons.py`: the processes on this computer. `remote_agent.py`: the agent on another one. `hardware.py`: what a machine has.
+  - `cli.py`: the commands `up`, `down`, `node`, `status`, `init`, `render` and `tunnel`. `deploy.py` starts and stops a cluster, `nodes.py` adds and removes a node.
+  - `cluster_json.py`: finds, reads and checks `cluster.json`. `render.py`: makes the settings of the Hub, the agents and the dashboard from it.
+  - `services.py`: the Hub, the dashboard and the agents on this computer. `daemons.py`: how such processes are started, found and stopped. `remote_agent.py`: the agent on another one. `hardware.py`: what a machine has.
   - `connections.py`: SSH, and the tunnels to the Hub. `silent_nodes.py`: why a node is offline. `reconnect.py`: connects it again.
 - `x_sched/panel/`: the dashboard.
   - `server.py` answers the browser with the page in `static/` and with data. `views.py` makes the data for each request, `auth.py` is the sign-in.
@@ -46,7 +47,7 @@ x-sched consists of a Hub, which decides where jobs run, an agent on every node,
 
 **Around them**
 
-- `x_sched/providers/`: machines that are started when they are needed (Colab, shell commands). `gcp.py` computes prices and budgets for Google Cloud. The Hub does not start machines with it yet.
+- `x_sched/providers/`: machines that are started when they are needed (Colab, shell commands). In `gcp/`, for Google Cloud, `prices.py` has what a machine costs, `budget.py` the accounts, reservations and caps, `choice.py` which machine to take, and `machines.py` how it is started and deleted. The Hub does not start machines with it yet.
 - `x_sched/gates/`: checks at submission, the monitor for idle GPUs, and the efficiency report ([details](#6-policy-profiles-and-pluggable-gates-x_schedgates)).
 - `x_sched/perf_kit/`: helpers that job scripts can import ([README](../x_sched/perf_kit/README.md)).
 - `x_sched/sim/`: the simulator ([guide](simulator.md)).
@@ -99,8 +100,9 @@ The class `Hub` has these parts:
 
 | Module | What it does |
 |---|---|
-| `hub.py` | The main loop and the round: takes the snapshot, asks the solver, carries out its decisions, and publishes the view |
-| `hub_http.py` | The HTTP API with its HMAC-SHA256 signatures, `/v1/health`, `/v1/why` and `/v1/task`, and the lock that lets only one Hub run (`hub.lock`) |
+| `hub.py` | The main loop and the round: takes the snapshot, asks the solver, carries out its decisions, and publishes the view. Takes the lock that lets only one Hub run (`hub.lock`) |
+| `hub_http.py` | The [HTTP API](api.md): checks the signatures and who may ask what |
+| `hub_why.py` | What a job waits for and what speaks against each node (`x-sched why`), and since when a node is silent |
 | `hub_uplink.py` | What the agents send: heartbeats, GPUs, and events of their attempts |
 | `hub_submit.py` | New jobs: what is refused, what gets a warning, and pins that become a mere preference (`pin_policy`) |
 | `hub_ops.py` | Cancel, retry, change, `xctl stage`, and families on hold |
@@ -148,26 +150,42 @@ Nodes need neither the repository nor any package. They get one file, `x_sched/k
 | `hub_client.py` | Signed requests to the Hub. Replies without the signature of the cluster are refused |
 | `code_sync.py` | Brings the code of a job to its directory, without touching files that x-sched did not write |
 | `job_env.py` | The Python, the environment variables, the CPU cores and the GPU memory that a job gets |
-| `runner.py` | Starts jobs in process groups of their own and the workers of arrays, and cleans up after them |
+| `runner.py` | Starts jobs in process groups of their own and the workers of arrays, and reports how they ended |
 | `failures.py` | Why a job failed: out of GPU memory, a missing module or file, or the last line of its log |
 | `gpus.py` | What `nvidia-smi` says, which of it belongs to jobs, and what is left to offer |
-| `telemetry.py` | Samples of memory, CPU, GPU and progress, and what a job has used in the end |
-| `processes.py` | Reads `/proc`: which process belongs to which job |
+| `job_usage.py` | What each job uses, measured every 5 seconds: memory, CPU, GPU and progress. All of it is added up in the receipt of the job |
+| `telemetry.py` | What the whole node uses, measured every second and sent to the Hub for the dashboard |
+| `processes.py` | What `/proc` says about processes: which job they belong to, and how much memory and CPU they use |
+| `job_processes.py` | Stops jobs, also what they have started in other process groups or left behind, and never a process that is not theirs |
 | `protect.py` | When to start no more jobs, and which job to stop before the node runs out of memory (CPU jobs first) |
 | `storage.py` | Measures shared storage, and pauses the node while it is very slow |
 | `stale_processes.py` | Finds old processes that hang in the kernel or still compute after their session has ended |
 | `capabilities.py` | What a job can ask for with `# requires_cap=`, such as a sandbox |
+| `background.py` | Runs what can hang, such as reading from NFS, without waiting for it forever |
 | `files.py` | JSON files, fingerprints and links |
 
 `python3 scripts/build_agent.py` builds the file, and with `--check`, as in CI, it tells whether it is up to date. All parts end up in one namespace, so a name can only be defined once, and imports have no `as`. The script says so if that is not the case.
 
 ## 6. Policy Profiles and Pluggable Gates (`x_sched/gates/`)
 
-- **`profiles.py`**: Named submission presets — `default` (alias `open`, permissive `off`/`off`), `warn` (`warn`/`warn`), and `strict-lab` (`enforce`/`enforce`).
-- **`registry.py`**: `Gate` protocol (`name`, `check(specs, ctx) -> GateResult`) and `GateRegistry`. Built-in gates are `PinPolicyGate` (`pin_policy.py`) and `PerfGate` (`perf_gate.py`). Custom gates load via `registry.register()`, `cluster.json -> gates`, `XK_GATES`, or Python entry points (`x_sched.gates`).
-- **`gpu_idle_guard.py`**: 4-minute GPU waste detector and 1-hour short-batch detector that holds queued siblings (`kind=perf`) without killing active runs, then auto-resumes after verified recovery. **`auto_guard.py`** runs it once a minute for a cluster that `x-sched up` started.
-- **`probe_receipt_gate.py`**: Checks the signature and the numbers of a performance receipt that `perf_kit/train_runner.py` wrote.
-- **`halving.py`**, **`goodput.py`**, **`audit.py`**: Successive halving for sweeps, BF16 MFU / goodput accounting, and weekly cluster efficiency auditing.
+| File | What it does |
+|---|---|
+| `profiles.py` | What the profiles `default`, `warn` and `strict-lab` turn on |
+| `registry.py` | What a gate is: `check(specs, ctx) -> GateResult`. Two are built in, `pin_policy` and `perf_gate`. Others come from `gates` in `cluster.json`, `XK_GATES`, entry points (`x_sched.gates`) or `registry.register()` |
+| `pin_policy.py` | The reasons for which a job may insist on certain nodes |
+| `perf_gate.py` | The performance gate. It asks the files below, and keeps a record of the rules that were skipped |
+| `directives.py` | What a job says in its `# key=value` lines |
+| `kinds.py` | Rules for each `# kind=`, for example several checkpoints in one evaluation |
+| `receipt_rules.py` | Which jobs need a performance receipt, and what it has to show |
+| `receipts.py`, `receipt_eta.py`, `vram_plan.py` | What is in a receipt, and how much time and GPU memory a job needs according to it |
+| `signed_receipts.py`, `probe_receipt_gate.py` | Receipts that `perf_kit/train_runner.py` has measured and signed |
+| `lint.py`, `training_step.py` | Mistakes in the code of a job that leave the GPU waiting |
+| `gpu_idle_guard.py` | Finds jobs that hold a GPU and do not use it. It reports them and puts the waiting jobs of the same family on hold, until one has shown that the problem is gone. Running jobs go on |
+| `waste_rules.py` | What counts as a waste: an idle GPU, one that waits for the CPU, too many cores or processes, short jobs that hardly use the GPU. Jobs that wait for storage or load a model are left alone |
+| `auto_guard.py` | Runs it once a minute in a cluster that `x-sched up` has started |
+| `halving.py` | Ends the weaker jobs of a sweep early |
+| `goodput.py` | How well the GPUs were used, in numbers for the dashboard |
+| `audit.py`, `audit_report.py` | The report `x-sched audit`: how many GPU hours were used and wasted, and which jobs are worth speeding up. Its numbers and its text |
 
 ## 7. Offline Simulator (`x_sched/sim/`), `perf_kit`, and Panel (`x_sched/panel/`)
 

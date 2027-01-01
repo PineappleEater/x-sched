@@ -206,6 +206,8 @@ class PageTests(PageCase):
             self.page.click(f'#machine-drawer [data-view="{view}"]')
             self.wait("#machine-drawer " + found)
         self.page.click('#machine-drawer [data-view="resources"]')
+        self.page.click('#machine-drawer [data-show-gpu=""]')
+        self.wait("#machine-drawer .facts + p", "node.previousElementSibling.innerText.includes('python3 probe.py')")
         self.page.click("#machine-drawer [data-queue]")
         self.gone("#machine-drawer")
         self.wait("#queue-machine", "node.value === 'gpu-node-a'")

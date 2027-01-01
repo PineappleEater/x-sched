@@ -80,7 +80,16 @@ function resources(machine, gpus) {
     [t("Last message"), t("{0} ago", span(now() - machine.ts))],
   ];
   const compute = shown.gpu ? "" : gpus.map((gpu) => computeMeter([gpu], `GPU${gpu.i} · ${esc(modelName(gpu.name))}`)).join("");
-  return `${facts(rows)}<button type="button" class="btn" data-queue>${t("Jobs that wait for this machine")}</button>${compute && `<h3>${t("Compute of each GPU")}</h3>${compute}`}`;
+  return `${facts(rows)}<button type="button" class="btn" data-queue>${t("Jobs that wait for this machine")}</button>${compute && `<h3>${t("Compute of each GPU")}</h3>${compute}`}${shown.gpu ? "" : oldProcesses(machine)}`;
+}
+
+/** Processes of the user that hang in the kernel, or that still compute although what has started them is gone. */
+function oldProcesses(machine) {
+  const rows = (machine.old_processes || []).map(({ pid, cmd, comm, kind, age_s, cpu_pct, d_duration_s }) => [
+    `<span class="mono" title="${esc(cmd || comm)}">${pid} ${esc(cmd || comm)}</span>`,
+    kind === "d_state" ? t("hangs for {0}", span(d_duration_s)) : t("{0}% CPU, started {1} ago", Math.round(cpu_pct), span(age_s)),
+  ]);
+  return rows.length ? `<h3>${t("Old processes")}</h3>${facts(rows)}<p>${t("They hang in the kernel, or compute on without a job or a login. x-sched only reports them.")}</p>` : "";
 }
 
 /* ---------- throughput ---------- */

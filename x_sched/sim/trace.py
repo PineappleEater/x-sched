@@ -14,11 +14,14 @@ from __future__ import annotations
 import gzip
 import json
 import statistics
+import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterable, Iterator
 
 from ..kernel.schema import HostV, Req, SlotV
+
+_LAST_S = 1e11      # the year 5138. A later time is one in milliseconds
 
 
 @dataclass(frozen=True, slots=True)
@@ -477,16 +480,35 @@ def iter_jsonl(path: str | Path) -> Iterator[dict]:
     p = Path(path)
     opener = gzip.open if p.suffix == ".gz" else open
     with opener(p, "rt", encoding="utf-8") as fh:
-        for line in fh:
+        for number, line in enumerate(fh, 1):
             s = line.strip()
             if not s:
                 continue
-            yield json.loads(s)
+            try:
+                yield json.loads(s)
+            except ValueError as exc:
+                raise ValueError(f"line {number} is not JSON: {exc}") from None
 
 
 def load_trace(path: str | Path) -> Trace:
-    """Load a trace from a `.jsonl` or `.jsonl.gz` file."""
-    return trace_from_rows(iter_jsonl(path))
+    """Load a trace from a `.jsonl` or `.jsonl.gz` file. Raises a ValueError that says what is wrong with it."""
+    row = None
+
+    def rows():
+        nonlocal row
+        for row in iter_jsonl(path):
+            yield row
+    try:
+        trace = trace_from_rows(rows())
+    except KeyError as exc:
+        raise ValueError(f"a row has no {exc}. Slots need `slot`, hosts `host`, and tasks `id`") from None
+    except (TypeError, AttributeError) as exc:
+        raise ValueError(f"a value of the wrong kind in {json.dumps(row)[:200]} ({exc})") from None
+    except (EOFError, zlib.error):
+        raise ValueError("the file is damaged, or only a part of it was copied") from None
+    if any(task.submit_ts > _LAST_S for task in trace.tasks):
+        raise ValueError("submit_ts has to be in seconds, and here it is in milliseconds")
+    return trace
 
 
 def save_trace(trace: Trace, path: str | Path) -> None:

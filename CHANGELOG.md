@@ -17,6 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - The dashboard lists the alerts of the last 24 hours, and `GET /v1/snapshot` has them as `alerts`. They were only written to `notify.jsonl`.
+- The dashboard shows processes of yours that hang in the kernel, or that still compute although their job or login ended a day ago: click the name of a machine, then *Resources*. Nodes reported them, and nothing showed it. `protected_processes` leaves out your own programs, now also hanging ones.
 - `x-sched run -C DIR`, `workdir` in the MCP tool `run_job`, and the headers `# workdir=` and `# venv=` choose where a job runs. The submission shows it as `Runs in:`.
 - `x-sched run --code PATHS`, and `code` in `run_job`, send code with the job, for nodes without a copy of the project: these paths and the files that the command uses. `--code .` sends the whole project except for what Git ignores.
 - `x-sched run --env NAME[=VALUE]`, and `env` in `run_job`, give a job environment variables. Of the others in your shell, it gets only the virtual or conda environment. The submission now names those that your shell has and the scripts of the job read, and says that a `CUDA_VISIBLE_DEVICES` of your shell has no effect.
@@ -50,7 +51,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`# outputs=` can name a directory that has files of earlier jobs.** Such a job failed. Now each path needs at least one new file, and `# expect_files=` is the least number of new files. `strict_outputs: true`, the default with `policy_profile: strict-lab`, keeps the old rules.
 - **Words in a path no longer decide what a job may do.** By default, jobs were rejected if their script named a path with `test`, `private` or `keys` in it, such as `data/test`. Outputs with such names stayed on their node and could end as `outputs_missing`. This is now off, except with `policy_profile: strict-lab`. `defaults.script_path_guard: true` turns it on after the next `x-sched up`. It is separate from `no_privacy_rules`.
 - Jobs on Colab get all of their code, and the log names files that are held back because their names look like credentials, such as `hf_tokens` or `passwords.txt`. `tokenizer.json`, `tests/` and paths with `mimic` were left out without a word. To keep your own names off Colab, use `colab.red_patterns` or `privacy_hard_exclude`.
-- For those who import x-sched: what `x-sched`, `xctl` and the MCP server share is now in `x_sched.client`, also the former `x_sched.sweep` and `x_sched.user_errors`. `x_sched.kernel.cluster` is now a package, `x_sched.cluster`. `x_sched.kernel.portable` is split into `hub_inputs`, `hub_outputs`, `hub_relay` and `hub_portable`, and the relay into `relay*.py`. [Architecture](docs/architecture.md) has the new map. `from x_sched.kernel.xctl import get, post` still works.
+- The performance gate (`policy_profile: strict-lab`) keeps one record for each submission that skips a rule: in the audit log, and as a notice, which waits for the daily digest if the jobs need less than 15 GPU hours. Such notices were collected for ten minutes, and some never came.
+- For those who import x-sched: what `x-sched`, `xctl` and the MCP server share is now in `x_sched.client`, also the former `x_sched.sweep` and `x_sched.user_errors`. `x_sched.kernel.cluster` is now a package, `x_sched.cluster`. `x_sched.kernel.portable` is split into `hub_inputs`, `hub_outputs`, `hub_relay` and `hub_portable`, and the relay into `relay*.py`. `x_sched.gates.perf_gate` has `check()`, `record()` and `stamp_spec_metadata()`, and its parts are in files of their own, such as `receipts`, `kinds` and `lint`. What counts as a waste is in `waste_rules`, apart from `gpu_idle_guard`. `x_sched.providers.gcp` is a package. [Architecture](docs/architecture.md) has the new map. `from x_sched.kernel.xctl import get, post` still works.
 
 ### Fixed
 
@@ -76,7 +78,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `x-sched why` gives the whole reason. Some were cut off in the middle, so that `which x-sched did not write` became `which x-sched did`.
 - `x-sched run --wait` no longer says that a job runs on a node which then hands it back.
 - Nodes delete the code snapshots that they have not used for three days. They kept all of them. `x-sched node rm` says what stays on the node.
+- `x-sched run --gpus 0`, and `gpus: 0` in `run_job`, start a job without a GPU. It got one. `--gpus 1` counts for a script with `# gpus=2`, and so does `--cpu-only`. Two GPUs with 0 GiB each are refused.
+- `x-sched run` follows a `# gpu_gib=` in a command of several lines, as `run_job` does. `pool` in `run_job` can name several: `a,b`.
+- `x-sched up` does not replace a `policy.json` that it cannot read. It started again with empty rules, and a GPU that you had lent was used. Now it says what is wrong in the file.
+- A word in `cluster.json` where a list belongs, such as `"shared_pools": "nas"`, is an error. It was taken for a list of letters.
+- The dashboard calls a machine without `slot_mode` *owned* if it is the computer that you are on, as its node does.
+- `x-sched ps` and the MCP tool `list_jobs` show the ten jobs that ended last. Ten failed jobs, however old, hid one that had just finished.
+- What a job starts with `sudo` counts as a part of it. Its GPU memory was taken for that of somebody else.
+- A node whose workspace is on NFS starts jobs again after the workspace was deleted. The missing directory counted as broken storage. And while the NFS server does not answer, the node goes on watching the memory of its jobs. It could stop doing that.
+- `x-sched audit` counts every GPU of a job, and the part of a long job that lies in the days of the report. It counted one GPU, and left out jobs that ran for more than three days or began earlier. Runs that were stopped, or gave way to other jobs, have a column of their own, and `preempted` in the JSON report. They counted as failed.
 - `x-sched audit` writes its report to `~/.xkernel/efficiency`, and the performance gate keeps its records in the state directory. They went to the directory in which x-sched is installed.
+- Alerts about a GPU that is not used have the stacks of the job again, if py-spy is installed on the node. The guard looked for the processes of the job by the wrong name and never found any.
+- `x-sched sim` says what is wrong with a trace or with `--params`. It ended in a traceback, and with times in milliseconds it did not end at all.
+- The performance gate decides by `# est_s=` too which jobs need a signed receipt, and reads `its/s` in a receipt. If the weights of a model are larger than the measured peak, it suggests enough memory for them. `if step % args.log_interval == 0:` counts as logging now and then. A reason in a job without a GPU no longer speaks for the other jobs of a large submission.
+- **A job with a wrong value in its header no longer stops the Hub.** After a plan with `"priority": "high"`, for example, no job of anybody started until that one was cancelled. Now such a job is rejected, and the answer says why. An array can have up to a million items.
+- `# resumable=yes` and `# exclusive_gpu=true` count. They were ignored without a word, and `# anywhere=0` meant yes.
+- A job in a plan (`xctl plan`) can have all that a script can say in its headers. `kind`, `code`, `env`, `items` and others were ignored there and in `defaults`, without a word. A name that looks misspelled gives a warning. [Operations](docs/operations.md#plans) describes the format.
+- An empty `# perf_exempt=` is no reason. It took the next line of the script for one.
 - `x-sched why --unpin --json` no longer ends with an error.
 - The reasons for running out of GPU memory are readable, and true. On the largest GPU they said, for example, `need 8G > pool max 22G`.
 - **`x-sched run --node` holds.** After 30 minutes in the queue such a job could move to any node.

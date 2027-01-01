@@ -10,6 +10,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import hmac
+import itertools
 import json
 import os
 import re
@@ -24,12 +25,35 @@ import time
 import unicodedata
 import urllib.request
 import uuid
+from collections import Counter
 from datetime import datetime
 from datetime import timedelta
 from datetime import timezone
+from typing import NamedTuple
+
+
+# -------------------- background.py: Work that can hang, such as reading from NFS while its server is gone.
+
+class MayHang:
+    """Runs functions in a thread, one at a time, and waits only so long for each. While one hangs, no other is started."""
+
+    def __init__(self):
+        self.thread = None
+
+    def run(self, work, timeout_s):
+        """Whether `work` has been started and has come to its end in time."""
+        if self.thread and self.thread.is_alive():
+            return False
+        self.thread = threading.Thread(target=work, daemon=True)
+        self.thread.start()
+        self.thread.join(timeout_s)
+        return not self.thread.is_alive()
 
 
 # -------------------- processes.py: What /proc says about processes: which job they belong to, how much memory and CPU they use, and how to stop them.
+
+MEM_FILE_FRAC = float(os.environ.get('XK_MEM_FILE_FRAC', '0.3'))
+
 
 def _read_proc(path: str, default: str = '') -> str:
     """Best-effort text read for /proc or /sys pseudo-files."""
@@ -40,175 +64,118 @@ def _read_proc(path: str, default: str = '') -> str:
         return default
 
 
-MEM_FILE_FRAC = float(os.environ.get('XK_MEM_FILE_FRAC', '0.3'))
+class ProcessStat(NamedTuple):
+    """What x-sched needs from the `stat` of a process or thread."""
+    name: str
+    state: str              # D: hangs in the kernel. Z: has ended
+    ppid: int
+    pgrp: int
+    sid: int
+    cpu_ticks: int
+    children_ticks: int     # CPU time of its children that have ended
+    start_ticks: int        # when it started. Another process can get the same PID later, but not with the same start
 
 
-def _proc_stat_fields(pid, proc='/proc'):
-    """Read (ppid, pgrp, sid, start_ticks) from <proc>/<pid>/stat safely."""
+def _stat_in(folder):
+    """The stat of the process or thread that has this directory in /proc. None if it is gone."""
+    text = _read_proc(os.path.join(folder, 'stat'))
     try:
-        with open(os.path.join(proc, str(int(pid)), 'stat'), encoding='utf-8', errors='replace') as fh:
-            raw = fh.read()
-        fields = raw.rsplit(')', 1)[1].split()
-        if len(fields) < 20:
-            return None
-        return int(fields[1]), int(fields[2]), int(fields[3]), int(fields[19])
-    except (OSError, ValueError, IndexError):
+        name, rest = text[text.index('(') + 1:].rsplit(')', 1)
+        f = rest.split()
+        return ProcessStat(name, f[0], int(f[1]), int(f[2]), int(f[3]), int(f[11]) + int(f[12]), int(f[13]) + int(f[14]), int(f[19]))
+    except (ValueError, IndexError):
         return None
+
+
+def process_stat(pid, proc='/proc'):
+    return _stat_in(os.path.join(proc, str(pid)))
 
 
 def _proc_uid(pid, proc='/proc'):
     try:
-        return os.stat(os.path.join(proc, str(int(pid)))).st_uid
-    except (OSError, ValueError):
+        return os.stat(os.path.join(proc, str(pid))).st_uid
+    except OSError:
         return None
 
 
-def _proc_attempt_env(pid, proc='/proc', uid=None, owner=None):
-    """Read XK_ATTEMPT from an own-UID process environ (strictly scoped by owner when given)."""
-    my_uid = os.getuid() if uid is None else uid
-    if _proc_uid(pid, proc) != my_uid:
+def stat_if_same(pid, start_ticks, proc='/proc'):
+    """The stat of a PID if it still is the process of this user that started at `start_ticks`, otherwise None."""
+    stat = process_stat(pid, proc)
+    return stat if stat and stat.start_ticks == start_ticks and _proc_uid(pid, proc) == os.getuid() else None
+
+
+def environ_value(environ, name):
+    """The value of a variable in the contents of /proc/<pid>/environ, or None."""
+    start = name.encode() + b'='
+    return next((entry[len(start):].decode(errors='replace') for entry in environ.split(b'\0') if entry.startswith(start)), None)
+
+
+def attempt_of(pid, owner, proc='/proc'):
+    """XK_ATTEMPT of a process of this user, or None. Whatever a job starts has it, also outside of the job's process group and session.
+    `owner`: the directory for the checkpoints of this agent, by which it knows its jobs from those of another agent on the same node."""
+    if _proc_uid(pid, proc) != os.getuid():
         return None
     try:
-        with open(os.path.join(proc, str(int(pid)), 'environ'), 'rb') as fh:
-            env = fh.read()
-    except (OSError, ValueError):
+        with open(os.path.join(proc, str(pid), 'environ'), 'rb') as fh:
+            environ = fh.read()
+    except OSError:
         return None
-    i = env.find(b'XK_ATTEMPT=')
-    if i < 0 or (i > 0 and env[i - 1] != 0):
-        return None
-    if owner is not None and b'\0XK_CHECKPOINT_FILE=' + owner.encode() not in b'\0' + env:
-        return None
-    end = env.find(b'\0', i)
-    aid = env[i + 11:end if end >= 0 else None].decode(errors='replace').strip()
-    return aid or None
+    return environ_value(environ, 'XK_ATTEMPT') if (environ_value(environ, 'XK_CHECKPOINT_FILE') or '').startswith(owner) else None
 
 
-def job_group(pid, own, proc='/proc', uid=None):
-    """Map pid to its owning job group via pgid, sid, or own-UID /proc PPID ancestor chain (monotonic start_ticks)."""
-    want = {int(x) for x in (own or ()) if isinstance(x, int) and x > 0}
-    if pid in want:
+def leader_of(pid, leaders, stat_of):
+    """Which of `leaders` a process belongs to: it is that process, is in its group or session, or an ancestor of it is. None if there is none."""
+    if pid in leaders:
         return pid
-    st = _proc_stat_fields(pid, proc) if os.path.isdir(proc) else None
-    if st is not None:
-        ppid, pg, sid, start_ticks = st
-        if pg in want:
-            return pg
-        if sid in want:
-            return sid
-        my_uid = os.getuid() if uid is None else uid
-        if want and _proc_uid(pid, proc) == my_uid:
-            seen, cur, child_ticks = {int(pid)}, ppid, start_ticks
-            for _ in range(64):
-                if cur <= 1 or cur in seen:
-                    break
-                seen.add(cur)
-                if _proc_uid(cur, proc) != my_uid:
-                    break
-                pst = _proc_stat_fields(cur, proc)
-                if pst is None:
-                    break
-                p_ppid, p_pg, p_sid, p_ticks = pst
-                if p_ticks > child_ticks:
-                    break
-                if cur in want:
-                    return cur
-                if p_pg in want:
-                    return p_pg
-                if p_sid in want:
-                    return p_sid
-                child_ticks, cur = p_ticks, p_ppid
-        return pg
-    pg = os.getpgid(pid)
-    if pg in want:
-        return pg
-    try:
-        sid = os.getsid(pid)
-    except OSError:
-        return pg
-    return sid if sid in want else pg
+    passed, stat = set(), stat_of(pid)
+    while stat and pid not in passed:
+        for each in (pid, stat.pgrp, stat.sid):
+            if each in leaders:
+                return each
+        passed.add(pid)
+        parent = stat_of(stat.ppid)
+        if parent and parent.start_ticks > stat.start_ticks:
+            break                   # it is not the parent, but has got its PID
+        pid, stat = stat.ppid, parent
+    return None
 
 
-def collect_job_descendants(root_pid, proc='/proc', uid=None, tracked=None, root_start_ticks=None, exclude_pids=None):
-    """Collect own-UID live job tree {pid: (pgid, sid, start_ticks)} including detached sessions."""
-    if not os.path.isdir(proc):
-        return {}
-    my_uid = os.getuid() if uid is None else uid
-    me = os.getpid()
-    try:
-        my_pgrp = os.getpgrp()
+def job_group(pid, leaders, proc='/proc'):
+    """Which of `leaders`, the first processes of jobs, a process belongs to. None if it belongs to none, or is gone."""
+    if os.path.isdir(proc):
+        return leader_of(pid, leaders, lambda each: process_stat(each, proc))
+    try:                            # a Mac
+        return next((each for each in (pid, os.getpgid(pid), os.getsid(pid)) if each in leaders), None)
     except OSError:
-        my_pgrp = -1
-    excluded = {int(x) for x in (exclude_pids or ()) if isinstance(x, int) and x > 0}
+        return None
+
+
+def job_processes(leader, start_ticks=None, known=None, others=(), proc='/proc'):
+    """{PID: stat} of the processes of a job: the first one, and all that it and these have started, also in other groups and sessions and if their
+    parent has ended. Only processes of this user, and none of the agent's own.
+    `start_ticks`: of the first one. `known`: {PID: start_ticks} of some that were seen earlier. `others`: the first processes of other jobs."""
     try:
-        names = os.listdir(proc)
+        pids = [int(name) for name in os.listdir(proc) if name.isdigit()]
     except OSError:
         return {}
-    ptbl = {}
-    for n in names:
-        if not n.isdigit():
-            continue
-        p = int(n)
-        if p <= 1 or p == me or p in excluded:
-            continue
-        if _proc_uid(p, proc) != my_uid:
-            continue
-        st = _proc_stat_fields(p, proc)
-        if st is not None:
-            ptbl[p] = st
-    matched, matched_groups = {}, set()
-    root_i = int(root_pid) if isinstance(root_pid, int) and root_pid > 1 else 0
-    if root_i and root_i not in excluded:
-        rst = ptbl.get(root_i)
-        if rst is not None and (root_start_ticks is None or rst[3] == int(root_start_ticks)):
-            matched[root_i] = (rst[1], rst[2], rst[3])
-            if root_i != my_pgrp:
-                matched_groups.add(root_i)
-        elif rst is None and root_start_ticks is not None and root_i != my_pgrp:
-            matched_groups.add(root_i)
-    for raw_p, raw_ticks in (tracked or {}).items():
-        try:
-            tp, tticks = int(raw_p), int(raw_ticks)
-        except (TypeError, ValueError):
-            continue
-        if tp <= 1 or tp == me or tp in excluded:
-            continue
-        tst = ptbl.get(tp)
-        if tst is not None and tst[3] == tticks:
-            matched[tp] = (tst[1], tst[2], tst[3])
-            if (tst[1] == tp or tst[2] == tp) and tp != my_pgrp:
-                matched_groups.add(tp)
-    if not matched and not matched_groups:
-        return {}
-    changed, iters = True, 0
-    while changed and iters < 64:
-        changed = False
-        iters += 1
-        for p, (ppid, pgid, sid, ticks) in ptbl.items():
-            if p in matched:
-                continue
-            if root_start_ticks is not None and ticks < int(root_start_ticks):
-                continue
-            hit = (pgid in matched_groups) or (sid in matched_groups)
-            if not hit:
-                seen, cur, child_ticks = {p}, ppid, ticks
-                for _ in range(64):
-                    if cur <= 1 or cur in seen or cur in excluded:
-                        break
-                    seen.add(cur)
-                    if cur in matched:
-                        if matched[cur][2] <= child_ticks:
-                            hit = True
-                        break
-                    pinfo = ptbl.get(cur)
-                    if pinfo is None or pinfo[3] > child_ticks:
-                        break
-                    child_ticks, cur = pinfo[3], pinfo[0]
-            if hit:
-                matched[p] = (pgid, sid, ticks)
-                if (pgid == p or sid == p) and p != my_pgrp:
-                    matched_groups.add(p)
-                changed = True
-    return matched
+    uid, agent, skip = os.getuid(), os.getpgrp(), {1, os.getpid(), *others}
+    mine = {pid: stat for pid in pids if pid not in skip and _proc_uid(pid, proc) == uid and (stat := process_stat(pid, proc)) and stat.pgrp != agent}
+    seen = {int(pid): ticks for pid, ticks in {**(known or {}), leader: start_ticks}.items()}
+    found = {pid: mine[pid] for pid, ticks in seen.items() if pid in mine and ticks in (None, mine[pid].start_ticks)}
+    groups = set(found)             # the process groups and sessions of the job have the PIDs of those that have started them
+    if leader not in mine and leader not in (agent, *skip) and start_ticks is not None:
+        groups.add(leader)          # it has ended, maybe before others in its group
+    grows = True
+    while grows:
+        grows = False
+        for pid, stat in mine.items():
+            parent = found.get(stat.ppid)
+            if pid not in found and stat.start_ticks >= (start_ticks or 0) and (
+                    stat.pgrp in groups or stat.sid in groups or parent and parent.start_ticks <= stat.start_ticks):
+                found[pid] = stat
+                groups.add(pid)
+                grows = True
+    return found
 
 
 def group_alive(pgid):
@@ -219,89 +186,47 @@ def group_alive(pgid):
         return False
 
 
-def attempt_procs(proc='/proc', uid=None, owner=None):
-    """Return {pid: (attempt, age_s)} for processes owned by this user carrying XK_ATTEMPT in /proc/<pid>/environ.
-    Env vars survive setsid/nohup detachment; `owner` filters by XK_CHECKPOINT_FILE prefix so co-located agents do not interfere.
-    Returns empty on systems without /proc."""
-    out, uid = {}, os.getuid() if uid is None else uid
+def attempt_procs(owner, proc='/proc'):
+    """{PID: (attempt, age in seconds, start_ticks)} of all processes that `attempt_of` knows. Empty on a Mac, which has no /proc."""
     try:
         names = os.listdir(proc)
-        boot = time.time() - float(open(os.path.join(proc, 'uptime')).read().split()[0])
-        hz = os.sysconf('SC_CLK_TCK')
+        uptime_s = float(_read_proc(os.path.join(proc, 'uptime')).split()[0])
+        ticks_per_s = os.sysconf('SC_CLK_TCK')
     except (OSError, ValueError, IndexError):
-        return out
-    me = os.getpid()
-    for n in names:
-        if not n.isdigit() or int(n) == me:
-            continue
-        d = os.path.join(proc, n)
-        try:
-            if os.stat(d).st_uid != uid:
-                continue
-            env = open(os.path.join(d, 'environ'), 'rb').read()
-            i = env.find(b'XK_ATTEMPT=')
-            if i < 0 or (i > 0 and env[i - 1] != 0):
-                continue
-            if owner is not None and b'\0XK_CHECKPOINT_FILE=' + owner.encode() not in b'\0' + env:
-                continue
-            aid = env[i + 11:env.find(b'\0', i) if env.find(b'\0', i) >= 0 else None].decode(errors='replace')
-            st = open(os.path.join(d, 'stat')).read()
-            start = int(st.rsplit(')', 1)[1].split()[19]) / hz
-            if aid:
-                out[int(n)] = (aid, time.time() - (boot + start))
-        except (OSError, ValueError, IndexError):
-            continue
+        return {}
+    out = {}
+    for pid in (int(name) for name in names if name.isdigit()):
+        if pid != os.getpid() and (attempt := attempt_of(pid, owner, proc)) and (stat := process_stat(pid, proc)):
+            out[pid] = attempt, uptime_s - stat.start_ticks / ticks_per_s, stat.start_ticks
     return out
 
 
-def kill_strays(pids, grace=10.0, expected_ticks=None, proc='/proc', uid=None):
-    """Send SIGTERM, wait up to grace seconds, then SIGKILL survivors. When expected_ticks is given, verify UID and start_ticks before each signal (skip missing entries)."""
-    my_uid = os.getuid() if uid is None else uid
-    strict_identity = expected_ticks is not None
-    ticks_map = {int(k): int(v) for k, v in (expected_ticks or {}).items() if isinstance(v, (int, float)) and not isinstance(v, bool)}
+def kill_strays(processes, grace, proc='/proc'):
+    """Ask processes, given as {PID: start_ticks}, to end, and after `grace` seconds kill those that are still there."""
+    def there(pid):
+        stat = stat_if_same(pid, processes[pid], proc)
+        return stat is not None and stat.state != 'Z'
 
-    def _same_proc(p):
-        if not strict_identity:
-            return True
-        exp = ticks_map.get(int(p))
-        if exp is None:
-            return False
-        if _proc_uid(p, proc) != my_uid:
-            return False
-        st = _proc_stat_fields(p, proc)
-        return st is not None and st[3] == exp
-
-    for p in pids:
-        if not _same_proc(p):
-            continue
-        try:
-            os.kill(p, signal.SIGTERM)
-        except OSError:
-            pass
-    end = time.time() + grace
-    while time.time() < end and any(_alive(p) and _same_proc(p) for p in pids):
-        time.sleep(0.5)
-    for p in pids:
-        if _alive(p) and _same_proc(p):
+    def send(sig):
+        for pid in filter(there, processes):
             try:
-                os.kill(p, signal.SIGKILL)
+                os.kill(pid, sig)
             except OSError:
                 pass
 
-
-def _alive(p):
-    try:
-        os.kill(p, 0)
-    except OSError:
-        return False
-    try:
-        return open(f'/proc/{p}/stat').read().rsplit(')', 1)[1].split()[0] != 'Z'
-    except (OSError, IndexError):
-        return True
+    send(signal.SIGTERM)
+    end = time.time() + grace
+    while time.time() < end and any(map(there, processes)):
+        time.sleep(0.5)
+    send(signal.SIGKILL)
 
 
-GROUP_TICKS = {}     # pgid -> cumulative utime+stime (+ cutime+cstime) ticks from latest scan; updated by group_mem_gib
-GROUP_D_STATE = {}   # pgid -> {'pids': [...], 'wchan': str} for child processes currently in kernel D state
+class JobUse:
+    """What the processes of a job use together."""
+
+    def __init__(self, gib=0.0, ticks=None):
+        self.gib, self.ticks = gib, ticks       # memory, and CPU time since the job started (None on a Mac)
+        self.hanging, self.wchan = [], ''       # PIDs of processes in state D, and the kernel function in which one of them waits
 
 
 def _pss_charge_kb(path):
@@ -319,77 +244,44 @@ def _pss_charge_kb(path):
     return v['Pss_Anon'] + v.get('Pss_Shmem', 0) + MEM_FILE_FRAC * v.get('Pss_File', 0)
 
 
-def group_mem_gib(pgids, proc='/proc'):
-    """Return {pgid: GiB} for the given groups via /proc/<pid>/smaps_rollup on Linux (see _pss_charge_kb) or ps RSS elsewhere.
-    On Linux, also accumulates utime+stime+cutime+cstime into GROUP_TICKS (including reaped short-lived children)
-    and falls back to session ID and PPID ancestry so wrappers like `timeout` or setsid children stay attributed."""
-    want, out = set(pgids), {g: 0.0 for g in pgids}
-    if not want:
-        return out
-    if os.path.isdir(os.path.join(proc, 'self')):
-        ticks = {g: 0 for g in want}
-        d_state = {}
-        # Build a full (pid -> state, ppid, pgid, sid, ticks, path) table, attribute whole trees via pgid/sid/PPID,
-        # and record D-state processes and wchan (skipping smaps_rollup on D-state processes to avoid NFS mmap_lock stalls).
-        ptbl = {}
-        for e in os.scandir(proc):
-            if not e.name.isdigit():
-                continue
-            try:
-                f_ = open(e.path + '/stat').read().rsplit(')', 1)[1].split()
-                ptbl[int(e.name)] = (f_[0], int(f_[1]), int(f_[2]), int(f_[3]),
-                                     int(f_[11]) + int(f_[12]) + int(f_[13]) + int(f_[14]), e.path)
-            except (OSError, ValueError, IndexError, StopIteration):
-                continue
-        for pid, (st, ppid, pgid, sid, tk, epath) in ptbl.items():
-            g = pgid if pgid in want else (sid if sid in want else None)
-            if g is None:
-                seen, cur = {pid}, ppid
-                while cur > 1 and cur not in seen:
-                    if cur in want:
-                        g = cur
-                        break
-                    seen.add(cur)
-                    pinfo = ptbl.get(cur)
-                    if not pinfo:
-                        break
-                    if pinfo[2] in want:
-                        g = pinfo[2]
-                        break
-                    if pinfo[3] in want:
-                        g = pinfo[3]
-                        break
-                    cur = pinfo[1]
-            if g in want:
-                ticks[g] += tk
-                if st == 'D':
-                    wchan = _read_proc(epath + '/wchan').strip()[:80]
-                    ent = d_state.setdefault(g, dict(pids=[], wchan=''))
-                    ent['pids'].append(pid)
-                    if wchan and wchan != '0' and not ent['wchan']:
-                        ent['wchan'] = wchan
-                else:
-                    try:
-                        out[g] += _pss_charge_kb(epath + '/smaps_rollup') / 2**20
-                    except OSError:
-                        pass
-        GROUP_TICKS.clear()
-        GROUP_TICKS.update(ticks)
-        GROUP_D_STATE.clear()
-        GROUP_D_STATE.update(d_state)
-        return out
-    ps = subprocess.run(['ps', '-axo', 'pgid=,sess=,rss='], capture_output=True, text=True).stdout
-    for line in ps.splitlines():
-        f_ = line.split()
-        try:
-            g, rss = int(f_[0]), int(f_[-1])
-        except (ValueError, IndexError):
+def measure_jobs(leaders, proc='/proc'):
+    """{first process of a job: JobUse}. Reads /proc/<pid>/smaps_rollup, or asks `ps` on a Mac."""
+    if not leaders:
+        return {}
+    if not os.path.isdir(os.path.join(proc, 'self')):
+        return _measure_with_ps(leaders)
+    use = {pid: JobUse(ticks=0) for pid in leaders}
+    stats = {int(name): stat for name in os.listdir(proc) if name.isdigit() and (stat := process_stat(name, proc))}
+    for pid, stat in stats.items():
+        job = use.get(leader_of(pid, use, stats.get))
+        if job is None:
             continue
-        if g not in want and len(f_) == 3 and f_[1].isdigit():   # macOS sess is a kernel pointer, not a numeric SID
-            g = int(f_[1])
-        if g in want:
-            out[g] += rss / 2**20
-    return out
+        job.ticks += stat.cpu_ticks + stat.children_ticks
+        folder = os.path.join(proc, str(pid))
+        if stat.state == 'D':       # whoever asks for its memory could hang too, as with files on NFS
+            job.hanging.append(pid)
+            wchan = _read_proc(os.path.join(folder, 'wchan')).strip()[:80]
+            if not job.wchan and wchan != '0':
+                job.wchan = wchan
+            continue
+        try:
+            job.gib += _pss_charge_kb(os.path.join(folder, 'smaps_rollup')) / 2**20
+        except OSError:
+            pass
+    return use
+
+
+def _measure_with_ps(leaders):
+    use = {pid: JobUse() for pid in leaders}
+    for line in subprocess.run(['ps', '-axo', 'pgid=,sess=,rss='], capture_output=True, text=True).stdout.splitlines():
+        try:
+            group, *session, rss = line.split()
+            job = use.get(int(group)) or (use.get(int(session[0])) if session and session[0].isdigit() else None)     # a Mac prints a pointer for the session
+            if job:
+                job.gib += int(rss) / 2**20
+        except ValueError:
+            pass
+    return use
 
 
 # -------------------- capabilities.py: What this node can do (`# requires_cap=`): sandboxes, network namespaces, vLLM, access to Google Drive.
@@ -1466,154 +1358,179 @@ def _reading(text):
         return 0.0 if text.strip('[]').lower() in ('n/a', 'not supported') else None
 
 
+def _compute_apps(exe, uuids, timeout_s):
+    """The processes that nvidia-smi lists on the GPUs in `uuids`, as (uuid, index, pid, MiB), all strings. None if it does not list them."""
+    apps = subprocess.run([exe, '--query-compute-apps=gpu_uuid,pid,used_memory', '--format=csv,noheader,nounits'],
+                          capture_output=True, text=True, timeout=timeout_s)
+    if apps.returncode != 0:
+        return None
+    found = []
+    for line in apps.stdout.splitlines():
+        f = [x.strip() for x in line.split(',')]
+        if len(f) >= 3 and f[1].isdigit() and f[0] in uuids:
+            found.append((f[0], uuids[f[0]], f[1], f[2]))
+    return found
+
+
+def _parse_gpu_lines(out):
+    """The GPUs in what nvidia-smi printed: ({index: reading}, {uuid: index}). A line that cannot be read is left out."""
+    readings, uuids = {}, {}
+    for line in out.strip().splitlines():
+        f = [x.strip() for x in line.split(',')]
+        if len(f) < 5 or not f[0].isdigit() or None in (row := [_reading(x) for x in f[1:4]]):
+            continue                             # a warning, or a GPU that has failed: the others still work
+        readings[f[0]] = dict(used=row[0] / 1024, util=row[1], temp=row[2], ext=None)
+        uuids[f[4]] = f[0]
+    return readings, uuids
+
+
+def _add_process_vram(readings, processes, own_pids):
+    """Split the VRAM of each GPU by its processes, given as (index, MiB, pid of their job group): 'own' per job, 'ext' for all others."""
+    for i, mib, group in processes:
+        g = readings[i]
+        if group in own_pids:
+            g['own_procs'][group] = g['own_procs'].get(group, 0) + 1
+            g['card_own_procs'] += 1
+        if g['ext'] is None or not mib.replace('.', '').isdigit():
+            g['ext'], g['own'] = None, {}            # WSL does not say how much each process uses
+        elif group in own_pids:
+            g['own'][group] = g['own'].get(group, 0.0) + float(mib) / 1024
+        else:
+            g['ext'] += float(mib) / 1024
+    for g in readings.values():
+        if g['ext'] is None:
+            del g['own']                 # as if nvidia-smi had not listed any processes
+
+
 class GpuMixin:
     def gpu_state(self):
         """Return {index: {used, util, temp, ext}}, or None if unreadable (blocks new GPU jobs). ext is external VRAM (None if unknown)."""
         src = self.cfg.get('gpu_source', '')
         try:
             if src.startswith('statusfile:'):
-                st = json.load(open(src.split(':', 1)[1]))
-                if not st.get('ok', True) or time.time() - st.get('ts', 0) > 180:
-                    return None
-                rows = st.get('gpus') or {next(iter(self.gpus), '0'): st}
-                return {str(k): dict(used=v['mem_used_mib'] / 1024, util=float(v['util_pct']), temp=float(v.get('temp_c', 0)),
-                                     ext=v.get('external_mib', 0) / 1024 if 'external_mib' in v else None) for k, v in rows.items()}
+                return self._gpus_from_statusfile(src.split(':', 1)[1])
             if not src.startswith('nvidia-smi:'):
                 return {}
             exe = _nvidia_smi_exe(src)
             if not exe:
                 return {} if not self.gpus else None
-            sample = subprocess.run([exe, '--query-gpu=index,memory.used,utilization.gpu,temperature.gpu,uuid', '--format=csv,noheader,nounits'],
-                                    capture_output=True, text=True, timeout=25)
-            if sample.returncode != 0:
-                if _is_nvml_mismatch_output(sample.stdout, sample.stderr):
-                    first_line = ((sample.stderr or sample.stdout or '').strip().splitlines() or ['NVML version mismatch'])[0]
-                    self.nvml_mismatch = first_line[:200]
-                    if self.cfg.get('allow_nvml_mismatch_fallback'):
-                        obs_ts, raw = self._libcuda_gpu_rows()
-                        if raw:
-                            return {
-                                gid: dict(
-                                    used=round(float(row['used_mib']) / 1024.0, 4),
-                                    free=round(float(row['free_mib']) / 1024.0, 4),
-                                    total=round(float(row['total_mib']) / 1024.0, 4),
-                                    util=0.0, temp=0.0, ext=None, obs_ts=obs_ts,
-                                    nvml_fallback='libcuda',
-                                )
-                                for gid, row in raw.items()
-                            }
-                else:
-                    self.nvml_mismatch = None
-                return None
-            self.nvml_mismatch = None
-            out = sample.stdout
-            r, uuids = {}, {}
-            for line in out.strip().splitlines():
-                f = [x.strip() for x in line.split(',')]
-                if len(f) < 5 or not f[0].isdigit() or None in (row := [_reading(x) for x in f[1:4]]):
-                    continue                             # a warning, or a GPU that has failed: the others still work
-                r[f[0]] = dict(used=row[0] / 1024, util=row[1], temp=row[2], ext=None)
-                uuids[f[4]] = f[0]
-            if not r and self.gpus:
-                return None
-            if self.cfg.get('device_pids_foreign'):
-                # Inside containers with host PIDs, process ownership cannot be matched directly;
-                # treat compute PIDs first seen before our earliest job on that GPU as external (ext_known) as a lower bound.
-                for g in r.values():
-                    g['pids_foreign'] = True
-                apps = subprocess.run([exe, '--query-compute-apps=gpu_uuid,pid,used_memory', '--format=csv,noheader,nounits'],
-                                      capture_output=True, text=True, timeout=10)
-                if apps.returncode == 0:
-                    now, seen, live = time.time(), self._pid_seen(), set()
-                    first = {}
-                    with self.lock:
-                        for j in self.jobs.values():
-                            for gi in _job_gpu_list(j):
-                                first[gi] = min(first.get(gi, now), j.get('t0') or now)
-                    for g in r.values():
-                        g['ext_known'] = 0.0
-                        g['card_own_procs'] = 0
-                    for line in apps.stdout.splitlines():
-                        f = [x.strip() for x in line.split(',')]
-                        if len(f) < 3 or not f[1].isdigit():
-                            continue
-                        i = uuids.get(f[0])
-                        if i is None:
-                            continue
-                        key = f[0] + ':' + f[1]
-                        live.add(key)
-                        t = seen.setdefault(key, now)
-                        if t < first.get(i, now) - 5:
-                            r[i]['ext_known'] += float(f[2]) / 1024 if f[2].replace('.', '').isdigit() else 0.0
-                        elif i in first:
-                            r[i]['card_own_procs'] += 1
-                    self._pid_seen_save({k: v for k, v in seen.items() if k in live})
-                return r
-            apps = subprocess.run([exe, '--query-compute-apps=gpu_uuid,pid,used_memory', '--format=csv,noheader,nounits'],
-                                  capture_output=True, text=True, timeout=60)
-            if apps.returncode == 0:
-                own = {j['pid'] for j in self.jobs.values()}
-                for g in r.values():
-                    g['ext'], g['own'], g['own_procs'], g['card_own_procs'] = 0.0, {}, {}, 0
-                has_proc = os.path.isdir('/proc/1')
-                parsed_apps, n_local = [], 0
-                for line in apps.stdout.splitlines():
-                    f = [x.strip() for x in line.split(',')]
-                    if len(f) < 3:
-                        continue
-                    gu, pid, mib = f[:3]
-                    g = r.get(uuids.get(gu))
-                    if g is None or not pid.isdigit():
-                        continue
-                    try:
-                        pg = self._resolve_job_pid(int(pid), own)
-                    except OSError:
-                        pg = None
-                    if pg in own or (has_proc and os.path.exists(f'/proc/{pid}')):
-                        n_local += 1
-                    parsed_apps.append((gu, uuids.get(gu), pid, mib, pg))
-                has_gpu_job = any(bool(_job_gpu_list(j)) for j in self.jobs.values())
-                if has_proc and parsed_apps and n_local == 0 and has_gpu_job:
-                    now, seen, live = time.time(), self._pid_seen(), set()
-                    first = {}
-                    with self.lock:
-                        for j in self.jobs.values():
-                            for gi in _job_gpu_list(j):
-                                first[gi] = min(first.get(gi, now), j.get('t0') or now)
-                    for g in r.values():
-                        g['pids_foreign'] = True
-                        g['ext'] = None
-                        g.pop('own', None)
-                        g.pop('own_procs', None)
-                        g['ext_known'] = 0.0
-                        g['card_own_procs'] = 0
-                    for gu, i, pid, mib, _ in parsed_apps:
-                        key = gu + ':' + pid
-                        live.add(key)
-                        t = seen.setdefault(key, now)
-                        if t < first.get(i, now) - 5:
-                            r[i]['ext_known'] += float(mib) / 1024 if mib.replace('.', '').isdigit() else 0.0
-                        elif i in first:
-                            r[i]['card_own_procs'] += 1
-                    self._pid_seen_save({k: v for k, v in seen.items() if k in live})
-                else:
-                    for _, i, _, mib, pg in parsed_apps:
-                        g = r[i]
-                        if pg in own:
-                            g['own_procs'][pg] = g['own_procs'].get(pg, 0) + 1
-                            g['card_own_procs'] += 1
-                        if g['ext'] is None or not mib.replace('.', '').isdigit():
-                            g['ext'], g['own'] = None, {}            # WSL does not say how much each process uses
-                        elif pg in own:
-                            g['own'][pg] = g['own'].get(pg, 0.0) + float(mib) / 1024
-                        else:
-                            g['ext'] += float(mib) / 1024
-                    for g in r.values():
-                        if g['ext'] is None:
-                            del g['own']                 # as if nvidia-smi had not listed any processes
-            return r
+            return self._gpus_from_nvidia_smi(exe)
         except (OSError, ValueError, KeyError, subprocess.TimeoutExpired):
             return None
+
+    def _gpus_from_statusfile(self, path):
+        """`gpu_state` of a node where another program writes the readings to a file. None if they are old, marked as not ok, or not readings."""
+        st = json.load(open(path))
+        try:
+            if not st.get('ok', True) or time.time() - st.get('ts', 0) > 180:
+                return None
+            rows = st.get('gpus') or {next(iter(self.gpus), '0'): st}
+            return {str(k): dict(used=v['mem_used_mib'] / 1024, util=float(v['util_pct']), temp=float(v.get('temp_c', 0)),
+                                 ext=v.get('external_mib', 0) / 1024 if 'external_mib' in v else None) for k, v in rows.items()}
+        except (AttributeError, TypeError):      # other JSON than expected
+            return None
+
+    def _gpus_from_nvidia_smi(self, exe):
+        """`gpu_state` as nvidia-smi tells it."""
+        sample = subprocess.run([exe, '--query-gpu=index,memory.used,utilization.gpu,temperature.gpu,uuid', '--format=csv,noheader,nounits'],
+                                capture_output=True, text=True, timeout=25)
+        if sample.returncode != 0:
+            return self._gpus_after_failed_query(sample)
+        self.nvml_mismatch = None
+        readings, uuids = _parse_gpu_lines(sample.stdout)
+        if not readings and self.gpus:
+            return None
+        if self.cfg.get('device_pids_foreign'):
+            # Inside containers with host PIDs, process ownership cannot be matched directly;
+            # treat compute PIDs first seen before our earliest job on that GPU as external (ext_known) as a lower bound.
+            for g in readings.values():
+                g['pids_foreign'] = True
+            processes = _compute_apps(exe, uuids, 10)
+            if processes is not None:
+                self._count_external_by_first_seen(readings, processes)
+        else:
+            processes = _compute_apps(exe, uuids, 60)
+            if processes is not None:
+                self._split_vram_by_owner(readings, processes)
+        return readings
+
+    def _gpus_after_failed_query(self, sample):
+        """None, except with an NVML version mismatch on a node that allows asking libcuda instead: then the memory that libcuda reports."""
+        if not _is_nvml_mismatch_output(sample.stdout, sample.stderr):
+            self.nvml_mismatch = None
+            return None
+        first_line = ((sample.stderr or sample.stdout or '').strip().splitlines() or ['NVML version mismatch'])[0]
+        self.nvml_mismatch = first_line[:200]
+        if self.cfg.get('allow_nvml_mismatch_fallback'):
+            obs_ts, raw = self._libcuda_gpu_rows()
+            if raw:
+                return {
+                    gid: dict(
+                        used=round(float(row['used_mib']) / 1024.0, 4),
+                        free=round(float(row['free_mib']) / 1024.0, 4),
+                        total=round(float(row['total_mib']) / 1024.0, 4),
+                        util=0.0, temp=0.0, ext=None, obs_ts=obs_ts,
+                        nvml_fallback='libcuda',
+                    )
+                    for gid, row in raw.items()
+                }
+        return None
+
+    def _remote_gpu_readings(self):
+        """GPU readings from telemetry_statusfile, which do not change what the node offers. None if they are old, marked as not ok, or not readings."""
+        st = _read_json(self.cfg['telemetry_statusfile'], {}) or {}
+        try:
+            if not st.get('ok', True) or time.time() - float(st.get('ts') or 0) > 300:
+                return None
+            return {str(k): dict(used=float(v.get('mem_used_mib', 0)) / 1024, util=float(v.get('util_pct', 0)),
+                                 temp=float(v.get('temp_c', 0)), ext=0.0) for k, v in (st.get('gpus') or {}).items() if isinstance(v, dict)}
+        except (AttributeError, TypeError, ValueError):      # other JSON than expected
+            return None
+
+    def _split_vram_by_owner(self, readings, processes):
+        """Add to each GPU which VRAM is used by which of our jobs and which by others, as far as the PIDs tell."""
+        own_pids = {j['pid'] for j in self.jobs.values()}
+        for g in readings.values():
+            g['ext'], g['own'], g['own_procs'], g['card_own_procs'] = 0.0, {}, {}, 0
+        has_proc = os.path.isdir('/proc/1')
+        matched, n_local = [], 0
+        for _, i, pid, mib in processes:
+            group = self._resolve_job_pid(int(pid), own_pids)
+            if group in own_pids or (has_proc and os.path.exists(f'/proc/{pid}')):
+                n_local += 1
+            matched.append((i, mib, group))
+        if has_proc and processes and n_local == 0 and any(_job_gpu_list(j) for j in self.jobs.values()):
+            # None of the PIDs exists here, although a job uses a GPU: they are PIDs of the host, as with `device_pids_foreign`.
+            for g in readings.values():
+                g['pids_foreign'] = True
+                g['ext'] = None
+                g.pop('own', None)
+                g.pop('own_procs', None)
+            self._count_external_by_first_seen(readings, processes)
+        else:
+            _add_process_vram(readings, matched, own_pids)
+
+    def _count_external_by_first_seen(self, readings, processes):
+        """For PIDs that cannot be matched with jobs: 'ext_known' is the VRAM of processes that were there before our first job on that
+        GPU, 'card_own_procs' the number of the others on a GPU with a job of ours."""
+        now, seen, live = time.time(), self._pid_seen(), set()
+        first_start = {}
+        with self.lock:
+            for j in self.jobs.values():
+                for gi in _job_gpu_list(j):
+                    first_start[gi] = min(first_start.get(gi, now), j.get('t0') or now)
+        for g in readings.values():
+            g['ext_known'] = 0.0
+            g['card_own_procs'] = 0
+        for uuid, i, pid, mib in processes:
+            key = uuid + ':' + pid
+            live.add(key)
+            t = seen.setdefault(key, now)
+            if t < first_start.get(i, now) - 5:
+                readings[i]['ext_known'] += float(mib) / 1024 if mib.replace('.', '').isdigit() else 0.0
+            elif i in first_start:
+                readings[i]['card_own_procs'] += 1
+        self._pid_seen_save({k: v for k, v in seen.items() if k in live})
 
     def _pid_seen(self):
         if getattr(self, '_seen', None) is None:       # persisted so restarts still know which PIDs predated our jobs
@@ -1625,6 +1542,23 @@ class GpuMixin:
         self._seen = seen
         if changed:
             self._persist_json(self.path('memory', 'gpu_pids_seen.json'), seen, label='pid_seen')
+
+    def _record_shared_use(self, now):
+        """On a shared node, feed the sliding windows by which `cards` judges what others use of each GPU."""
+        mine = {gi for j in self.jobs.values() for gi in _job_gpu_list(j)}
+        util_hist = getattr(self, '_util_hist', None)
+        for idx, st in self.gs.items():
+            k = str(idx)
+            if k in mine:
+                if util_hist is not None:
+                    util_hist.pop(k, None)
+                ext = st['ext'] if st.get('ext') is not None else st.get('ext_known')
+            else:
+                if 'util' in st:
+                    self._share_util_mean(k, st['util'], now)
+                ext = st['ext'] if st.get('ext') is not None else st.get('used')
+            if ext is not None:
+                self._share_ext_peak(k, ext, now)
 
     def _share_util_mean(self, idx, cur_util, now=None):
         """Evaluate shared-mode GPU utilization over a sliding window (default 60s) to ignore brief spikes and transient dips."""
@@ -1764,6 +1698,7 @@ class GpuMixin:
         return now, raw
 
     def _gpu_basic(self):
+        """What the dashboard shows of each GPU, read every second: ([{i, used, total, util, temp, name}], {uuid: index}). In MiB."""
         src = self.cfg.get('gpu_source', '')
         if not src and self.cfg.get('telemetry_statusfile'):
             st = _read_json(self.cfg['telemetry_statusfile'], {}) or {}
@@ -1798,18 +1733,17 @@ class GpuMixin:
                                  util=None, temp=None, name=str(row.get('name') or 'GPU'))
                             for gid, row in raw.items()], {}
             return [], {}
-        out = proc.stdout
-        rows, uu = [], {}
-        for line in out.strip().splitlines():
+        rows, uuids = [], {}
+        for line in proc.stdout.strip().splitlines():
             f = [x.strip() for x in line.split(',')]
             if len(f) < 7 or not f[1].replace('.', '').isdigit():
                 continue
             rows.append(dict(i=f[0], used=float(f[1]), total=float(f[2]), util=float(f[3]) if f[3].replace('.', '').isdigit() else None,
                              temp=float(f[4]) if f[4].replace('.', '').isdigit() else None, name=f[5]))
-            uu[f[6]] = f[0]
-        return rows, uu
+            uuids[f[6]] = f[0]
+        return rows, uuids
 
-    def _gproc(self, uu):
+    def _gproc(self, uuids):
         """Per-GPU own vs external VRAM. In container mode (device_pids_foreign) host PIDs cannot be matched, so hub falls back to job accounting."""
         exe = _nvidia_smi_exe(self.cfg.get('gpu_source', ''))
         if not exe or self.cfg.get('device_pids_foreign'):
@@ -1817,7 +1751,7 @@ class GpuMixin:
         out = subprocess.run([exe, '--query-compute-apps=gpu_uuid,pid,used_memory', '--format=csv,noheader,nounits'],
                              capture_output=True, text=True, timeout=30).stdout
         me, mine_pg = os.getuid(), {j.get('pid') for j in self.jobs.values() if j.get('pid')}
-        res = {i: dict(own_mib=0.0, other_mib=0.0, own_n=0, other_n=0, exact=True, other_procs=[], jobs_mib={}) for i in uu.values()}
+        res = {i: dict(own_mib=0.0, other_mib=0.0, own_n=0, other_n=0, exact=True, other_procs=[], jobs_mib={}) for i in uuids.values()}
         import pwd
         for line in out.strip().splitlines():
             try:
@@ -1825,17 +1759,14 @@ class GpuMixin:
                 pid, mib = int(pid), float(mib)
             except ValueError:
                 continue
-            g = res.get(uu.get(gu))
+            g = res.get(uuids.get(gu))
             if g is None:
                 continue
             try:
                 uid = os.stat(f'/proc/{pid}').st_uid
             except OSError:
                 uid = None
-            try:
-                pg = self._resolve_job_pid(pid, mine_pg)
-            except OSError:
-                pg = None
+            pg = self._resolve_job_pid(pid, mine_pg)
             if uid == me or pg in mine_pg:
                 g['own_mib'] += mib
                 g['own_n'] += 1
@@ -2501,31 +2432,111 @@ class JobEnvMixin:
                       'The job uses the default PATH of this node.')
 
 
-# -------------------- telemetry.py: Regular samples of jobs and of the node: memory, CPU, GPU, progress and checkpoints, and what a job has used in the end.
+# -------------------- job_processes.py: Which processes belong to the jobs of this agent, and how it stops them. A signal never goes to a PID that another process has got since.
+
+class JobProcessMixin:
+    def _other_leaders(self, j=None):
+        """The first processes of all other jobs. No signal for this job may reach them."""
+        return {other['pid'] for other in self.jobs.values() if other is not j and other.get('pid')}
+
+    def _record_job_start_ticks(self, j, pid):
+        stat = process_stat(pid, self.proc)
+        if stat:
+            j['pid_start_ticks'] = stat.start_ticks
+
+    @staticmethod
+    def _remember_process(j, pid, start_ticks):
+        """Note a process of a job. Once its parent has ended, nothing else may tell where it comes from."""
+        known = j.setdefault('desc_pids', {})
+        if pid not in (j.get('pid'), os.getpid()) and (len(known) < 256 or str(pid) in known):
+            known[str(pid)] = start_ticks
+
+    def _owner(self):
+        """What XK_CHECKPOINT_FILE of a job begins with if this agent has started it."""
+        return self.path('checkpoints') + os.sep
+
+    def _processes_of(self, j):
+        return job_processes(j['pid'], j.get('pid_start_ticks'), j.get('desc_pids'), self._other_leaders(j), self.proc)
+
+    def _resolve_job_pid(self, pid, leaders):
+        """Which of `leaders`, the first processes of jobs, a process belongs to. None if it belongs to none."""
+        leader, stat = job_group(pid, leaders, self.proc), process_stat(pid, self.proc)
+        if leader is not None:
+            job = next((j for j in self.jobs.values() if j.get('pid') == leader), None)
+            if job and stat and stat.pgrp != leader:
+                self._remember_process(job, pid, stat.start_ticks)
+            return leader
+        if stat is None:
+            return None
+        jobs = {aid: j for aid, j in self.jobs.items() if j.get('pid') and j['pid'] in leaders}
+        for j in jobs.values():
+            if (j.get('desc_pids') or {}).get(str(pid)) == stat.start_ticks:
+                return j['pid']
+        job = jobs.get(attempt_of(pid, self._owner(), self.proc))
+        if job and stat.start_ticks >= (job.get('pid_start_ticks') or 0):
+            self._remember_process(job, pid, stat.start_ticks)
+            return job['pid']
+        return None
+
+    def _signal_job(self, j, sig):
+        """Send a signal to all processes of a job: to the group of the first one, and to each that has left this group."""
+        leader, others = j.get('pid'), self._other_leaders(j)
+        if not leader or leader in (1, os.getpid(), os.getpgrp(), *others):
+            return
+        found = self._processes_of(j)
+        for pid, stat in found.items():
+            self._remember_process(j, pid, stat.start_ticks)
+
+        def send(kill, pid):
+            try:
+                kill(pid, sig)
+            except OSError:         # it has ended meanwhile
+                pass
+
+        # The first process can have ended before others in its group. If its PID means another process now, the group is gone.
+        if leader in found or not os.path.isdir(self.proc) or process_stat(leader, self.proc) is None and any(stat.pgrp == leader for stat in found.values()):
+            send(os.killpg, leader)
+        for pid, stat in found.items():
+            if stat.pgrp != leader and stat_if_same(pid, stat.start_ticks, self.proc):
+                send(os.kill, pid)
+                if stat.pgrp == pid:
+                    send(os.killpg, pid)
+
+    def stop_what_is_left(self, j):
+        """When a job has ended: stop what it has started and not waited for."""
+        if self._leaves_strays_alone():
+            return
+        rest = self._processes_of(j) if j.get('pid') else {}
+        found = {pid: (j['attempt'], stat.start_ticks) for pid, stat in rest.items() if pid != j['pid']}
+        self._stop_strays(found, lambda attempt, age_s: attempt == j['attempt'], self._other_leaders(j))
+
+    def stop_strays(self, min_age_s):
+        """Stop processes of jobs that are not here any more, for example because they ended while the agent was down."""
+        if not self._leaves_strays_alone():
+            here = {*self.jobs, *self.waiting}
+            self._stop_strays({}, lambda attempt, age_s: attempt not in here and age_s >= min_age_s, self._other_leaders())
+
+    def _leaves_strays_alone(self):
+        return self.cfg.get('exec_wrapper') or self.cfg.get('reap_strays') is False
+
+    def _stop_strays(self, found, is_stray, leaders):
+        """Stop the processes in `found`, {PID: (attempt, start_ticks)}, and those whose XK_ATTEMPT says that they are strays."""
+        for pid, (attempt, age_s, start_ticks) in attempt_procs(self._owner(), self.proc).items():
+            if is_stray(attempt, age_s) and pid not in leaders:
+                found[pid] = attempt, start_ticks
+        if not found:
+            return
+        processes = {pid: start_ticks for pid, (_, start_ticks) in sorted(found.items())}
+        threading.Thread(target=kill_strays, args=(processes, 10.0, self.proc), daemon=True).start()
+        for attempt in sorted({attempt for attempt, _ in found.values()}):
+            pids = sorted(pid for pid, (of, _) in found.items() if of == attempt)
+            self.emit('strays', attempt=attempt, pids=pids[:20], n=len(pids))
+            _safe_log(dict(ts=time.time(), event='STRAYS_KILLED', attempt=attempt, pids=pids[:20]))
+
+
+# -------------------- job_usage.py: What each job uses: measured every few seconds, and added up in its receipt.
 
 CPU_RCPT_V = 2      # CPU receipt algorithm version; discard older cpu_* accumulators on adoption (see tick_cores)
-
-
-def effective_available_gib():
-    """Return (available, total) GiB: min of MemAvailable and cgroup headroom (limit - (current - inactive_file)); uses vm_stat on macOS."""
-    if os.path.exists('/proc/meminfo'):
-        mi = {l.split(':')[0]: int(l.split()[1]) for l in open('/proc/meminfo')}
-        avail, total = mi.get('MemAvailable', 0) * 1024, mi.get('MemTotal', 0) * 1024
-        try:
-            mx = open('/sys/fs/cgroup/memory.max').read().strip()
-            if mx.isdigit():
-                cur = int(open('/sys/fs/cgroup/memory.current').read().strip() or 0)
-                inactive = next((int(l.split()[1]) for l in open('/sys/fs/cgroup/memory.stat') if l.startswith('inactive_file ')), 0)
-                avail, total = min(avail, max(0, int(mx) - (cur - inactive))), min(total, int(mx))
-        except (OSError, ValueError):
-            pass
-        return avail / 2**30, total / 2**30
-    total = int(subprocess.run(['sysctl', '-n', 'hw.memsize'], capture_output=True, text=True).stdout.strip())
-    vm = subprocess.run(['vm_stat'], capture_output=True, text=True).stdout
-    page = int(vm.split('page size of')[1].split()[0]) if 'page size of' in vm else 4096
-    pages = {l.split(':')[0].strip(): int(l.split(':')[1].strip().rstrip('.')) for l in vm.splitlines()[1:] if ':' in l}
-    free = sum(pages.get(k, 0) for k in ('Pages free', 'Pages inactive', 'Pages speculative', 'Pages purgeable'))
-    return free * page / 2**30, total / 2**30
 
 
 def tick_cores(prev_t, cur_t, debt, dt_s, hz, cap):
@@ -2543,7 +2554,116 @@ def tick_cores(prev_t, cur_t, debt, dt_s, hz, cap):
     return per, new_debt
 
 
-class TelemetryMixin:
+def _seconds_since_write(path, now):
+    """Age of a file in whole seconds, or None if there is none."""
+    try:
+        return round(now - os.stat(path).st_mtime)
+    except OSError:
+        return None
+
+
+def _add_to_average(r, value, now, count, total, first, last):
+    """Add a value to one of the averages of receipt r, which is kept under these four keys."""
+    r[count] = r.get(count, 0) + 1
+    r[total] = r.get(total, 0.0) + value
+    r.setdefault(first, now)
+    r[last] = now
+
+
+def _keep_recent(r, key, value):
+    """Append a value to the list r[key], which keeps the last 60."""
+    tail = r.setdefault(key, [])
+    tail.append(round(value, 3))
+    if len(tail) > 60:
+        del tail[:-60]
+
+
+class JobUsageMixin:
+    def sample(self, now):
+        """Read the GPUs into self.gs and measure every job once: its memory, CPU, GPU and progress, added to its receipt in j['rcpt']."""
+        cfg = self.cfg
+        # Use short warmup and final windows so short GPU jobs still produce valid utilization and CPU receipts.
+        warm, minw, mins = cfg.get('receipt_warmup_s', 30), cfg.get('receipt_min_window_s', 120), cfg.get('receipt_min_samples', 3)
+        self.gs = self.gpu_state()
+        if self.gs and cfg.get('slot_mode') == 'shared':
+            self._record_shared_use(now)
+        if self.gs and self.jobs:
+            self._refresh_vram_caps()
+        if not self.gs and cfg.get('telemetry_statusfile'):
+            remote = self._remote_gpu_readings()
+            if remote is not None:
+                self.gs = remote
+        use = getattr(self, '_measured', None)      # monitor() has measured it without holding the lock, because that can take seconds
+        self._measured = None
+        if use is None:
+            use = measure_jobs([j['pid'] for j in self.jobs.values() if j.get('pid')], self.proc)
+        self.mem = {pid: u.gib for pid, u in use.items()}
+        self.own_mem_gib = round(sum(self.mem.values()), 2)
+        self._record_d_state(use, now)
+        self._measure_job_cores(use, now)
+        jobs_on_gpu = Counter(gi for j in self.jobs.values() for gi in _job_gpu_list(j))
+        for j in self.jobs.values():
+            r = self._sample_job(j, now, warm)
+            gids = _job_gpu_list(j)
+            g = (self.gs or {}).get(gids[0]) if gids else None
+            j['busy'] = None
+            if not g:
+                continue
+            card_jobs = max(jobs_on_gpu[gi] for gi in gids)     # the job and those that share one of its GPUs
+            alone = self._sample_job_vram(j, g, now, card_jobs)
+            if now - j['t0'] >= warm and isinstance(g.get('util'), (int, float)):
+                self._record_utilization(j, min(max(g['util'], 0.0), 100.0) / 100, now, card_jobs, alone)
+            self._sample_job_processes(j, g, now)
+            r['min'] = (mins, minw)
+
+    def _record_d_state(self, use, now):
+        """Add the time since the last sample to the jobs that have processes in uninterruptible sleep (state D), and end the streak of the others."""
+        before = getattr(self, '_own_ts', None)
+        dt_s = max(0.0, now - before) if before else 0.0
+        for j in self.jobs.values():
+            u = use.get(j.get('pid'))
+            if u and u.hanging:
+                j['d_state_s'] = round(float(j.get('d_state_s') or 0.0) + dt_s, 1)
+                j['d_state_streak_s'] = round(float(j.get('d_state_streak_s') or 0.0) + dt_s, 1)
+                if u.wchan:
+                    j['d_state_wchan'] = u.wchan
+                j['d_state_pids'] = u.hanging
+            else:
+                j['d_state_streak_s'] = 0.0
+                j['d_state_pids'] = []
+
+    def _measure_job_cores(self, use, now):
+        """Set j['cpu_cores'] and self.own_cpu_cores from the CPU ticks since the last sample."""
+        prev_t, prev_ts = getattr(self, '_own_ticks', None), getattr(self, '_own_ts', None)
+        cur_t = {pid: u.ticks for pid, u in use.items() if u.ticks is not None}
+        if prev_t is not None and prev_ts and now > prev_ts:
+            hz = os.sysconf('SC_CLK_TCK') if hasattr(os, 'sysconf') else 100
+            cap = (getattr(self, 'cpu_view', (None, None)) or (None, None))[1] or os.cpu_count() or 64
+            per, self._tick_debt = tick_cores(prev_t, cur_t, getattr(self, '_tick_debt', {}), now - prev_ts, hz, cap)
+            self.own_cpu_cores = round(sum(per.values()), 2)
+            for j in self.jobs.values():
+                if j.get('pid') in per:
+                    j['cpu_cores'] = round(per[j['pid']], 2)
+        self._own_ticks, self._own_ts = cur_t, now
+
+    def _sample_job(self, j, now, warm):
+        """Measure what every job has, with or without a GPU: host memory, CPU, checkpoint and progress. Returns its receipt."""
+        r = j.setdefault('rcpt', {})
+        r.setdefault('cpu_v', CPU_RCPT_V)
+        pss = self.mem.get(j.get('pid'), 0.0)
+        j['pss_gib'] = round(pss, 3)
+        r['pss_peak'] = round(max(r.get('pss_peak', 0), pss), 3)
+        j['ckpt_ts'] = self.checkpoint_ts(j, now) if j.get('resumable') or j.get('checkpoint_files') else None
+        j['progress_age_s'] = _seconds_since_write(self.path('progress', j['name'] + '.json'), now)
+        j['log_age_s'] = _seconds_since_write(self.path('logs', j['name'] + '.log'), now)
+        self.sample_rate(j, now)
+        if j.get('gpu') is not None and not r.get('first_gpu_busy_ts'):
+            self._sample_startup_activity(j, now)
+        # Sample CPU cores before the GPU check so CPU-only jobs also report cpu_cores_avg.
+        if now - j['t0'] >= warm and j.get('cpu_cores') is not None:
+            _add_to_average(r, j['cpu_cores'], now, 'cpu_n', 'cpu_sum', 'cpu_first', 'cpu_last')
+        return r
+
     def checkpoint_ts(self, j, now):
         """Read checkpoint timestamp from <root>/checkpoints/<name>.json or the latest stable mtime of declared checkpoint_files."""
         rec = _read_json(self.path('checkpoints', j['name'] + '.json'), {}) or {}
@@ -2564,213 +2684,6 @@ class TelemetryMixin:
             except OSError:
                 continue
         return best
-
-    def preempt_cost(self, j, now):
-        if j.get('array'):
-            return now - j.get('item_t0', now)
-        base = j.get('ckpt_ts') if j.get('resumable') and j.get('ckpt_ts') else j['t0']
-        return now - base
-
-    def sample(self, now):
-        cfg = self.cfg
-        # Use short warmup and final windows so short GPU jobs still produce valid utilization and CPU receipts.
-        warm, minw, mins = cfg.get('receipt_warmup_s', 30), cfg.get('receipt_min_window_s', 120), cfg.get('receipt_min_samples', 3)
-        self.gs = self.gpu_state()
-        if self.gs and self.cfg.get('slot_mode') == 'shared':
-            _mine_gpus = {gi for j in self.jobs.values() for gi in _job_gpu_list(j)}
-            _uh = getattr(self, '_util_hist', None)
-            for _idx, _st in self.gs.items():
-                if not isinstance(_st, dict):
-                    continue
-                _k = str(_idx)
-                if _k in _mine_gpus:
-                    if _uh is not None:
-                        _uh.pop(_k, None)
-                    _ext_obs = _st['ext'] if _st.get('ext') is not None else _st.get('ext_known')
-                else:
-                    if 'util' in _st:
-                        self._share_util_mean(_k, _st['util'], now)
-                    _ext_obs = _st['ext'] if _st.get('ext') is not None else _st.get('used')
-                if _ext_obs is not None:
-                    self._share_ext_peak(_k, _ext_obs, now)
-        if self.gs and self.jobs:
-            self._refresh_vram_caps()
-        if not self.gs and self.cfg.get('telemetry_statusfile'):
-            # Remote exec_wrapper hosts can report GPU readings via a read-only telemetry_statusfile without affecting slot availability.
-            st = _read_json(self.cfg['telemetry_statusfile'], {}) or {}
-            if st.get('ok', True) and time.time() - float(st.get('ts') or 0) <= 300:
-                rows = st.get('gpus') or {}
-                self.gs = {str(k): dict(used=float(v.get('mem_used_mib', 0)) / 1024, util=float(v.get('util_pct', 0)),
-                                        temp=float(v.get('temp_c', 0)), ext=0.0) for k, v in rows.items() if isinstance(v, dict)}
-        pre = getattr(self, '_mem_pre', None)       # pre-scanned outside self.lock by monitor() to avoid blocking heartbeats
-        self._mem_pre = None
-        self.mem = pre if pre is not None else group_mem_gib([j['pid'] for j in self.jobs.values() if j.get('pid')])
-        prev_t, prev_ts = getattr(self, '_own_ticks', None), getattr(self, '_own_ts', None)
-        cur_t = dict(GROUP_TICKS)
-        cur_d = dict(GROUP_D_STATE)
-        dt_d = max(0.0, now - prev_ts) if (prev_ts and now > prev_ts) else 0.0
-        for j in self.jobs.values():
-            ds = cur_d.get(j.get('pid'))
-            if ds:
-                j['d_state_s'] = round(float(j.get('d_state_s') or 0.0) + dt_d, 1)
-                j['d_state_streak_s'] = round(float(j.get('d_state_streak_s') or 0.0) + dt_d, 1)
-                if ds.get('wchan'):
-                    j['d_state_wchan'] = ds['wchan']
-                j['d_state_pids'] = list(ds.get('pids') or ())
-            else:
-                j['d_state_streak_s'] = 0.0
-                j['d_state_pids'] = []
-        if prev_t is not None and prev_ts and now > prev_ts:
-            hz = os.sysconf('SC_CLK_TCK') if hasattr(os, 'sysconf') else 100
-            cap = (getattr(self, 'cpu_view', (None, None)) or (None, None))[1] or os.cpu_count() or 64
-            per, self._tick_debt = tick_cores(prev_t, cur_t, getattr(self, '_tick_debt', {}), now - prev_ts, hz, cap)
-            self.own_cpu_cores = round(sum(per.values()), 2)
-            for j in self.jobs.values():
-                if j.get('pid') in per:
-                    j['cpu_cores'] = round(per[j['pid']], 2)
-        self._own_ticks, self._own_ts = cur_t, now
-        self.own_mem_gib = round(sum(self.mem.values()), 2)
-        on_card = {}
-        for j in self.jobs.values():
-            for gi in _job_gpu_list(j):
-                on_card.setdefault(gi, []).append(j)
-        for j in self.jobs.values():
-            r = j.setdefault('rcpt', {})
-            r.setdefault('cpu_v', CPU_RCPT_V)
-            pss = self.mem.get(j.get('pid'), 0.0)
-            j['pss_gib'] = round(pss, 3)
-            r['pss_peak'] = round(max(r.get('pss_peak', 0), pss), 3)
-            j['ckpt_ts'] = self.checkpoint_ts(j, now) if j.get('resumable') or j.get('checkpoint_files') else None
-            try:
-                j['progress_age_s'] = round(now - os.stat(self.path('progress', j['name'] + '.json')).st_mtime)
-            except OSError:
-                j['progress_age_s'] = None
-            try:
-                j['log_age_s'] = round(now - os.stat(self.path('logs', j['name'] + '.log')).st_mtime)
-            except OSError:
-                j['log_age_s'] = None
-            self.sample_rate(j, now)
-            if j.get('gpu') is not None and not r.get('first_gpu_busy_ts'):
-                self._sample_startup_activity(j, now)
-            # Sample CPU cores before the GPU check so CPU-only jobs also report cpu_cores_avg.
-            if now - j['t0'] >= warm and j.get('cpu_cores') is not None:
-                r['cpu_n'] = r.get('cpu_n', 0) + 1
-                r['cpu_sum'] = r.get('cpu_sum', 0.0) + j['cpu_cores']
-                r.setdefault('cpu_first', now)
-                r['cpu_last'] = now
-            j_gids = _job_gpu_list(j)
-            g = (self.gs or {}).get(j_gids[0]) if j_gids else None
-            j['busy'] = None
-            if not g:
-                continue
-            peak = (_read_json(self.path('peaks', j['name'] + '.peak.json'), {}) or {}).get('gib')
-            pids_foreign = bool(self.cfg.get('device_pids_foreign') or g.get('pids_foreign'))
-            if pids_foreign:
-                r['pids_foreign'] = True
-            own = (g.get('own') or {}).get(j['pid'])
-            known_ext = g['ext'] if g.get('ext') is not None else (g.get('ext_known') or 0.0)   # container mode: subtract only confirmed external VRAM
-            ext_unknown_shared = (not pids_foreign) and g.get('ext') is None and self.cfg.get('slot_mode') == 'shared'
-            alone = all(len(on_card.get(gi, [])) == 1 for gi in j_gids) and known_ext < 0.5 and not ext_unknown_shared
-            t_cur, t_peak = (None, None)
-            if own is None:
-                # Prefer per-process PyTorch memory snapshots from XP_MEMORY_DIR so shared-card external tenants never pollute VRAM.
-                t_cur, t_peak = self.torch_mem(j['name'], now)
-                if t_peak is not None:
-                    peak = max(peak or 0.0, t_peak)
-                if pids_foreign and t_cur is not None and alone and (g['used'] - known_ext - t_cur) >= 2.0:
-                    alone = False
-            if own is not None:
-                cur = own
-            elif t_cur is not None:
-                cur = t_cur
-            elif (not pids_foreign) and ('own' in g):
-                cur = None
-            elif alone and not ext_unknown_shared:
-                cur = max(0.0, g['used'] - known_ext)
-            else:
-                cur = None
-            if cur is None and (known_ext >= 0.5 or ext_unknown_shared) and not r.get('vram_peak'):
-                r['vram_unattributed'] = True
-            elif cur is not None:
-                r.pop('vram_unattributed', None)
-            vals = [v for v in (peak, cur) if isinstance(v, (int, float))]
-            if vals:
-                j['vram_gib'] = round(max(vals), 3)
-                r['vram_peak'] = round(max(r.get('vram_peak', 0), *vals), 3)
-                if r.get('cuda_active_ts') is None and r['vram_peak'] >= 1.5:
-                    r['cuda_active_ts'] = now
-            # Always record card-level utilization (upper bound even when co-located) while preserving exclusive gpu_busy_ratio semantics.
-            card_jobs = max((len(on_card.get(gi, [])) for gi in j_gids), default=0)
-            if now - j['t0'] >= warm and isinstance(g.get('util'), (int, float)):
-                cu = min(max(g['util'], 0.0), 100.0) / 100
-                if r.get('cuda_active_ts') is None and cu >= 0.05:
-                    r['cuda_active_ts'] = now
-                r['card_n'] = r.get('card_n', 0) + 1
-                r['card_util_sum'] = r.get('card_util_sum', 0.0) + cu
-                r.setdefault('card_first', now)
-                r['card_last'] = now
-                r['card_jobs'] = card_jobs
-                ct = r.setdefault('card_tail', [])
-                ct.append(round(cu, 3))
-                if len(ct) > 60:
-                    del ct[:-60]
-                if alone:
-                    j['busy'] = cu
-                    if cu >= 0.05:
-                        r.setdefault('first_gpu_busy_ts', now)
-                    if cu == 0 and r.get('first_gpu_busy_ts') and now - r.get('last', 0) <= max(30, 3 * (r.get('sample_gap_s') or 0)):
-                        r.setdefault('gpu_zero_since', now)
-                    else:
-                        r.pop('gpu_zero_since', None)
-                    if r.get('last'):
-                        r['sample_gap_s'] = now - r['last']
-                    r['n'] = r.get('n', 0) + 1
-                    r['busy_sum'] = r.get('busy_sum', 0.0) + cu
-                    r.setdefault('first', now)
-                    r['last'] = now
-                    bt = r.setdefault('busy_tail', [])
-                    bt.append(round(cu, 3))
-                    if len(bt) > 60:
-                        del bt[:-60]
-                    if r.get('cuda_active_ts') is not None:
-                        r['ss_n'] = r.get('ss_n', 0) + 1
-                        r['ss_busy_sum'] = r.get('ss_busy_sum', 0.0) + cu
-                        r.setdefault('ss_first', now)
-                        r['ss_last'] = now
-                else:
-                    r.pop('gpu_zero_since', None)
-                    if cu >= 0.05 and (r.get('cuda_active_ts') is not None or (j.get('cuda_procs') or 0) > 0):
-                        r.setdefault('first_gpu_busy_ts', now)
-            own_p = (g.get('own_procs') or {}).get(j['pid'])
-            if own_p is None:
-                own_p = self._torch_cuda_procs(j['name'], now)
-            j['cuda_procs'] = own_p
-            j['card_own_procs'] = g.get('card_own_procs')
-            if isinstance(own_p, int) and own_p > 0:
-                r['cuda_procs_peak'] = max(r.get('cuda_procs_peak', 0), own_p)
-            r['min'] = (mins, minw)
-
-    def _sample_startup_activity(self, j, now):
-        # Read only a short tail of this user's job log and send a boolean, never the text.
-        log_age = j.get('log_age_s')
-        if log_age is None or log_age > 90:
-            j.pop('startup_activity', None)
-            return
-        log_ts = now - log_age
-        if abs(log_ts - j.get('startup_log_ts', -1)) < 2:
-            return
-        j['startup_log_ts'] = log_ts
-        try:
-            with open(self.path('logs', j['name'] + '.log'), 'rb') as fh:
-                fh.seek(max(0, os.fstat(fh.fileno()).st_size - 2048))
-                lines = fh.read(2048).splitlines()[-3:]
-        except OSError:
-            return
-        j['startup_activity'] = any(
-            re.search(rb'loading (?:model|weight|checkpoint|safetensor)|(?:extract|unpack|decompress|decod)(?:ing|ed).*?(?:[0-9]|shard)', line, re.I)
-            for line in lines
-        )
-
 
     def sample_rate(self, j, now):
         """Compute recent 10-minute progress rate (units/s) from the job's progress file (done/ts)."""
@@ -2797,6 +2710,136 @@ class TelemetryMixin:
         elif h and h[-1][0] <= now - 900:
             j['rate'] = 0.0                        # no progress for 15 minutes
         j['prog_total'] = pr.get('total')
+
+    def _sample_startup_activity(self, j, now):
+        # Read only a short tail of this user's job log and send a boolean, never the text.
+        log_age = j.get('log_age_s')
+        if log_age is None or log_age > 90:
+            j.pop('startup_activity', None)
+            return
+        log_ts = now - log_age
+        if abs(log_ts - j.get('startup_log_ts', -1)) < 2:
+            return
+        j['startup_log_ts'] = log_ts
+        try:
+            with open(self.path('logs', j['name'] + '.log'), 'rb') as fh:
+                fh.seek(max(0, os.fstat(fh.fileno()).st_size - 2048))
+                lines = fh.read(2048).splitlines()[-3:]
+        except OSError:
+            return
+        j['startup_activity'] = any(
+            re.search(rb'loading (?:model|weight|checkpoint|safetensor)|(?:extract|unpack|decompress|decod)(?:ing|ed).*?(?:[0-9]|shard)', line, re.I)
+            for line in lines
+        )
+
+    def _sample_job_vram(self, j, g, now, card_jobs):
+        """Record the VRAM that job j holds on its GPU g. Returns whether the utilization of the GPU is that of this job alone."""
+        r = j['rcpt']
+        peak = (_read_json(self.path('peaks', j['name'] + '.peak.json'), {}) or {}).get('gib')
+        pids_foreign = bool(self.cfg.get('device_pids_foreign') or g.get('pids_foreign'))
+        if pids_foreign:
+            r['pids_foreign'] = True
+        cur = own = (g.get('own') or {}).get(j['pid'])
+        known_ext = g['ext'] if g.get('ext') is not None else (g.get('ext_known') or 0.0)   # container mode: subtract only confirmed external VRAM
+        ext_unknown_shared = (not pids_foreign) and g.get('ext') is None and self.cfg.get('slot_mode') == 'shared'
+        alone = card_jobs == 1 and known_ext < 0.5 and not ext_unknown_shared
+        if own is None:
+            # Prefer per-process PyTorch memory snapshots from XP_MEMORY_DIR so shared-card external tenants never pollute VRAM.
+            t_cur, t_peak = self.torch_mem(j['name'], now)
+            if t_peak is not None:
+                peak = max(peak or 0.0, t_peak)
+            if pids_foreign and t_cur is not None and alone and (g['used'] - known_ext - t_cur) >= 2.0:
+                alone = False
+            if t_cur is not None:
+                cur = t_cur
+            elif alone and (pids_foreign or 'own' not in g):       # nothing says whose the memory is, and there is nobody else
+                cur = max(0.0, g['used'] - known_ext)
+        if cur is None and (known_ext >= 0.5 or ext_unknown_shared) and not r.get('vram_peak'):
+            r['vram_unattributed'] = True
+        elif cur is not None:
+            r.pop('vram_unattributed', None)
+        vals = [v for v in (peak, cur) if isinstance(v, (int, float))]
+        if vals:
+            j['vram_gib'] = round(max(vals), 3)
+            r['vram_peak'] = round(max(r.get('vram_peak', 0), *vals), 3)
+            if r.get('cuda_active_ts') is None and r['vram_peak'] >= 1.5:
+                r['cuda_active_ts'] = now
+        return alone
+
+    def torch_mem(self, name, now, ctx_gib=0.5, fresh_s=60):
+        """Return (current, peak) GiB summed from recent PyTorch reserved-memory snapshots (plus CUDA context overhead); (None, None) if absent."""
+        d = self.path('memory', name)
+        cur = pk = 0.0
+        n = 0
+        try:
+            files = [f for f in os.listdir(d) if f.endswith('.json')]
+        except OSError:
+            return None, None
+        for f in files:
+            v = _read_json(os.path.join(d, f), {}) or {}
+            if not isinstance(v.get('current_gib'), (int, float)) or now - float(v.get('ts') or 0) > fresh_s:
+                continue
+            cur += v['current_gib'] + ctx_gib
+            pk += float(v.get('peak_gib') or v['current_gib']) + ctx_gib
+            n += 1
+        return (round(cur, 3), round(pk, 3)) if n else (None, None)
+
+    def _record_utilization(self, j, busy, now, card_jobs, alone):
+        """Add a utilization of 0 to 1 to the receipt: always as that of the GPU, and as that of the job if it is alone on it."""
+        r = j['rcpt']
+        # Always record card-level utilization (upper bound even when co-located) while preserving exclusive gpu_busy_ratio semantics.
+        if r.get('cuda_active_ts') is None and busy >= 0.05:
+            r['cuda_active_ts'] = now
+        _add_to_average(r, busy, now, 'card_n', 'card_util_sum', 'card_first', 'card_last')
+        r['card_jobs'] = card_jobs
+        _keep_recent(r, 'card_tail', busy)
+        if busy >= 0.05:
+            r.setdefault('first_gpu_busy_ts', now)
+        if not alone:
+            r.pop('gpu_zero_since', None)
+            return
+        j['busy'] = busy
+        if busy == 0 and r.get('first_gpu_busy_ts') and now - r.get('last', 0) <= max(30, 3 * (r.get('sample_gap_s') or 0)):
+            r.setdefault('gpu_zero_since', now)
+        else:
+            r.pop('gpu_zero_since', None)
+        if r.get('last'):
+            r['sample_gap_s'] = now - r['last']
+        _add_to_average(r, busy, now, 'n', 'busy_sum', 'first', 'last')
+        _keep_recent(r, 'busy_tail', busy)
+        if r.get('cuda_active_ts') is not None:
+            _add_to_average(r, busy, now, 'ss_n', 'ss_busy_sum', 'ss_first', 'ss_last')
+
+    def _sample_job_processes(self, j, g, now):
+        """Record how many processes of job j use the GPU."""
+        r = j['rcpt']
+        own_p = (g.get('own_procs') or {}).get(j['pid'])
+        if own_p is None:
+            own_p = self._torch_cuda_procs(j['name'], now)
+        j['cuda_procs'] = own_p
+        j['card_own_procs'] = g.get('card_own_procs')
+        if isinstance(own_p, int) and own_p > 0:
+            r['cuda_procs_peak'] = max(r.get('cuda_procs_peak', 0), own_p)
+
+    def _torch_cuda_procs(self, name, now, fresh_s=60):
+        """Count active PyTorch CUDA processes reported in memory/<job>/<pid>.json within fresh_s; None if unavailable."""
+        d = self.path('memory', name)
+        try:
+            files = [f for f in os.listdir(d) if f.endswith('.json')]
+        except OSError:
+            return None
+        n = 0
+        for f in files:
+            v = _read_json(os.path.join(d, f), {}) or {}
+            if isinstance(v.get('current_gib'), (int, float)) and now - float(v.get('ts') or 0) <= fresh_s:
+                n += 1
+        return n if n else None
+
+    def preempt_cost(self, j, now):
+        if j.get('array'):
+            return now - j.get('item_t0', now)
+        base = j.get('ckpt_ts') if j.get('resumable') and j.get('ckpt_ts') else j['t0']
+        return now - base
 
     def receipt(self, j, final=False):
         """Host-side resource receipt: exclusive-GPU utilization average (gpu_busy_ratio) plus peak VRAM, host PSS, and CPU cores."""
@@ -2871,39 +2914,155 @@ class TelemetryMixin:
             out['card_own_procs'] = j['card_own_procs']
         return out
 
-    def _torch_cuda_procs(self, name, now, fresh_s=60):
-        """Count active PyTorch CUDA processes reported in memory/<job>/<pid>.json within fresh_s; None if unavailable."""
-        d = self.path('memory', name)
-        try:
-            files = [f for f in os.listdir(d) if f.endswith('.json')]
-        except OSError:
-            return None
-        n = 0
-        for f in files:
-            v = _read_json(os.path.join(d, f), {}) or {}
-            if isinstance(v.get('current_gib'), (int, float)) and now - float(v.get('ts') or 0) <= fresh_s:
-                n += 1
-        return n if n else None
 
-    def torch_mem(self, name, now, ctx_gib=0.5, fresh_s=60):
-        """Return (current, peak) GiB summed from recent PyTorch reserved-memory snapshots (plus CUDA context overhead); (None, None) if absent."""
-        d = self.path('memory', name)
-        cur = pk = 0.0
-        n = 0
+# -------------------- telemetry.py: What the whole node uses: measured every second, and sent to the Hub for the dashboard.
+
+def effective_available_gib():
+    """Return (available, total) GiB: min of MemAvailable and cgroup headroom (limit - (current - inactive_file)); uses vm_stat on macOS."""
+    if os.path.exists('/proc/meminfo'):
+        mi = {l.split(':')[0]: int(l.split()[1]) for l in open('/proc/meminfo')}
+        avail, total = mi.get('MemAvailable', 0) * 1024, mi.get('MemTotal', 0) * 1024
         try:
-            files = [f for f in os.listdir(d) if f.endswith('.json')]
-        except OSError:
-            return None, None
-        for f in files:
-            v = _read_json(os.path.join(d, f), {}) or {}
-            if not isinstance(v.get('current_gib'), (int, float)) or now - float(v.get('ts') or 0) > fresh_s:
+            mx = open('/sys/fs/cgroup/memory.max').read().strip()
+            if mx.isdigit():
+                cur = int(open('/sys/fs/cgroup/memory.current').read().strip() or 0)
+                inactive = next((int(l.split()[1]) for l in open('/sys/fs/cgroup/memory.stat') if l.startswith('inactive_file ')), 0)
+                avail, total = min(avail, max(0, int(mx) - (cur - inactive))), min(total, int(mx))
+        except (OSError, ValueError):
+            pass
+        return avail / 2**30, total / 2**30
+    total = int(subprocess.run(['sysctl', '-n', 'hw.memsize'], capture_output=True, text=True).stdout.strip())
+    vm = subprocess.run(['vm_stat'], capture_output=True, text=True).stdout
+    page = int(vm.split('page size of')[1].split()[0]) if 'page size of' in vm else 4096
+    pages = {l.split(':')[0].strip(): int(l.split(':')[1].strip().rstrip('.')) for l in vm.splitlines()[1:] if ':' in l}
+    free = sum(pages.get(k, 0) for k in ('Pages free', 'Pages inactive', 'Pages speculative', 'Pages purgeable'))
+    return free * page / 2**30, total / 2**30
+
+
+def _log_telemetry_error(error, fails):
+    """Print the 1st, the 10th and every 300th of the failures in a row."""
+    if fails in (1, 10) or fails % 300 == 0:
+        print(json.dumps(dict(event='telemetry_error', error=repr(error)[:200], fails=fails)), flush=True)
+
+
+class GpuProcessWatch:
+    """Asks in a thread of its own which processes use the GPUs: that can take seconds, and the sample loop runs every second."""
+
+    def __init__(self, query, every_s, min_gap_s):
+        self.query, self.every_s, self.min_gap_s = query, every_s, min_gap_s
+        self.uuids, self.processes, self.ts = {}, {}, 0.0       # {uuid: index} to ask about, and the last answer and its time
+        self.wake = threading.Event()
+        self.last_used, self.last_job_ids, self.last_wake = {}, None, 0.0
+
+    def run(self):
+        while True:
+            self.wake.clear()
+            t1 = time.time()
+            try:
+                if self.uuids:
+                    self.processes, self.ts = self.query(dict(self.uuids)), t1
+            except Exception:  # noqa: BLE001
+                pass
+            elapsed = time.time() - t1
+            if self.wake.is_set():
+                time.sleep(max(0.0, self.min_gap_s - elapsed))
+            else:
+                self.wake.wait(max(1.0, self.every_s - elapsed))
+
+    def latest(self, now, gpus, job_ids):
+        """(processes, time of that answer). Asks for a new one at once if the jobs have changed, or the VRAM of a GPU by 256 MiB."""
+        used = {str(g['i']): float(g.get('used') or 0) for g in gpus}
+        vram_jumped = any(abs(used.get(k, 0.0) - self.last_used.get(k, 0.0)) >= 256.0 for k in set(used) | set(self.last_used))
+        jobs_changed = self.last_job_ids is not None and job_ids != self.last_job_ids
+        if (self.ts == 0.0 or vram_jumped or jobs_changed) and now - self.last_wake >= self.min_gap_s and self.uuids:
+            self.last_wake = now
+            self.wake.set()
+        self.last_used, self.last_job_ids = used, job_ids
+        return self.processes, self.ts
+
+
+class TelemetrySender:
+    """Posts the newest report to the Hub from a thread of its own; a report that a newer one has replaced is never sent."""
+
+    def __init__(self, client, period_s):
+        self.client, self.period_s = client, period_s
+        self.body = None
+        self.wake = threading.Event()
+
+    def offer(self, body):
+        self.body = body
+        self.wake.set()
+
+    def run(self):
+        fails = 0
+        while True:
+            self.wake.wait(5)
+            self.wake.clear()
+            body = self.body
+            if body is None:
                 continue
-            cur += v['current_gib'] + ctx_gib
-            pk += float(v.get('peak_gib') or v['current_gib']) + ctx_gib
-            n += 1
-        return (round(cur, 3), round(pk, 3)) if n else (None, None)
+            try:
+                self.client.call('POST', '/v1/telemetry', body, timeout=10)
+                fails = 0
+            except Exception as e:  # noqa: BLE001 — telemetry errors must not affect scheduling or jobs
+                fails += 1
+                _log_telemetry_error(e, fails)
+                time.sleep(min(30.0, self.period_s * fails) if fails >= 5 else 0)
 
-    # ------------------------------------------------------------ Telemetry
+
+def _configured_size(override, report):
+    """What a node with `host_override` reports instead. The nodes of the live demo use it: they share one computer and pretend to be servers."""
+    out, cores, jobs = {}, report['cpu_cores'], report['cpu_grant_by_job']
+    if override.get('nproc'):
+        cores = int(override['nproc'])
+        out.update(cpu_cores=cores, nproc=cores)
+    if override.get('emulate_cpu'):
+        used = min(float(cores), sum(float(v or 0) for v in jobs.values()))
+        out.update(cpu_own_cores=round(used, 1), cpu_busy_pct=round(min(96.0, 100.0 * (used + cores * 0.08) / max(1.0, float(cores))), 1))
+    if override.get('mem_total_gb'):
+        out['mem_total_gb'] = total = float(override['mem_total_gb'])
+        if override.get('emulate_mem'):
+            used = min(total * 0.82, round(total * 0.14 + len(jobs) * 14.0, 1))
+            out.update(mem_own_gb=round(min(used, len(jobs) * 14.0), 1), mem_avail_gb=round(max(0.0, total - used), 1))
+        else:
+            out['mem_avail_gb'] = max(0.0, total - max(0.0, report['mem_total_gb'] - report['mem_avail_gb']))
+    return out
+
+
+class TelemetryMixin:
+    def telemetry_loop(self):
+        """Measure the node every tele_s seconds and send that to the Hub, with what was measured shortly before. Never returns."""
+        period, gp_every = float(self.cfg.get('tele_s', 1)), float(self.cfg.get('gproc_s', 10))
+        gp_min_gap = float(self.cfg.get('gproc_min_gap_s', 1.5))
+        watch = GpuProcessWatch(self._gproc, gp_every, gp_min_gap)
+        threading.Thread(target=watch.run, daemon=True).start()
+        # Decouple sampling from HTTP posting so transient link stalls do not drop samples; include a 30s recent ring buffer for backfill.
+        sender = TelemetrySender(self.client, period)
+        threading.Thread(target=sender.run, daemon=True).start()
+        before, recent, fails = (None, None), [], 0
+        while True:
+            t0 = time.time()
+            try:
+                gpus, uuids = self._gpu_basic()
+                if uuids:
+                    watch.uuids = uuids
+                with self.lock:
+                    job_ids = frozenset(self.jobs.keys())
+                gp, gp_ts = watch.latest(t0, gpus, job_ids)
+                counters = self._cpu_sample(), self._proc_stat_sample()
+                busy = self._host_cpu_use(before, counters)
+                before = counters
+                body = self._telemetry_report(t0, gpus, gp, gp_ts, busy, counters[0][2])
+                recent.append(dict(ts=t0, cpu=body['cpu_busy_pct'], g=[[g['i'], g['used'], g['util']] for g in gpus]))
+                del recent[:-30]
+                body['recent'] = list(recent)
+                sender.offer(body)
+                fails = 0
+            except Exception as e:  # noqa: BLE001 — telemetry errors must not affect scheduling or jobs
+                fails += 1
+                _log_telemetry_error(e, fails)
+            time.sleep(max(0.2, period - (time.time() - t0)) if fails < 5 else min(60, period * fails))
+
     def _cpu_sample(self):
         """Return (busy_s, total_s, cores); uses cgroup CPU quota when configured."""
         quota = None
@@ -2920,6 +3079,16 @@ class TelemetryMixin:
         v = list(map(int, open('/proc/stat').readline().split()[1:]))
         hz = os.sysconf('SC_CLK_TCK')
         return (sum(v) - v[3] - v[4]) / hz, sum(v) / hz, float(os.cpu_count() or 1)
+
+    def _proc_stat_sample(self):
+        """Read host-wide /proc/stat CPU priority breakdown, or None when unavailable."""
+        try:
+            if not os.path.exists('/proc/stat'):
+                return None
+            with open('/proc/stat') as f:
+                return self._parse_proc_stat_line(f.readline())
+        except OSError:
+            return None
 
     @staticmethod
     def _parse_proc_stat_line(line):
@@ -2943,145 +3112,55 @@ class TelemetryMixin:
         reclaimable = max(0, nice + idle)
         return non_nice, reclaimable, total
 
-    def _proc_stat_sample(self):
-        """Read host-wide /proc/stat CPU priority breakdown, or None when unavailable."""
+    def _host_cpu_use(self, before, now):
+        """Percentage of CPU busy between two pairs of counters, None for the first. Also updates what the agent knows about the load of the host."""
+        (prev, prev_ps), (cur, cur_ps) = before, now
+        busy = None
+        if prev and cur[1] > prev[1]:
+            busy = round(100 * min(1.0, max(0.0, (cur[0] - prev[0]) / (cur[1] - prev[1]))), 1)
+            self.cpu_view = (busy, cur[2])
+        if prev_ps and cur_ps and cur_ps[2] > prev_ps[2]:
+            dt = float(cur_ps[2] - prev_ps[2])
+            nn_pct = round(100.0 * min(1.0, max(0.0, (cur_ps[0] - prev_ps[0]) / dt)), 1)
+            rec_pct = round(100.0 * min(1.0, max(0.0, (cur_ps[1] - prev_ps[1]) / dt)), 1)
+            self.cpu_nice_view = (nn_pct, rec_pct)
         try:
-            if not os.path.exists('/proc/stat'):
-                return None
-            with open('/proc/stat') as f:
-                return self._parse_proc_stat_line(f.readline())
+            self.host_load1m = round(os.getloadavg()[0], 2)
         except OSError:
-            return None
+            self.host_load1m = None
+        return busy
 
-    def telemetry_loop(self):
-        period, gp_every = float(self.cfg.get('tele_s', 1)), float(self.cfg.get('gproc_s', 10))
-        gp_min_gap = float(self.cfg.get('gproc_min_gap_s', 1.5))
-        prev, prev_ps, fails = None, None, 0
-        gpx = dict(uu={}, gp={}, ts=0.0)
-        gp_ev = threading.Event()
-        last_used, last_jids, last_gp_trig = {}, None, 0.0
+    def _telemetry_report(self, t0, gpus, gproc, gproc_ts, busy, cores):
+        """The body of POST /v1/telemetry, without 'recent'."""
+        avail, total = effective_available_gib()
+        disks = self._disk_space()
+        with self.lock:
+            names = [j['name'] for j in self.jobs.values()]
+            cpu_by_job = {j['name']: j['cpu_cores'] for j in self.jobs.values() if j.get('cpu_cores') is not None}
+            granted = {j['name']: j.get('cpu_granted') or j.get('cpu') for j in self.jobs.values()}
+        progress = {}
+        for n in names:
+            pr = _read_json(self.path('progress', n + '.json'))
+            if isinstance(pr, dict):
+                progress[n] = pr
+        report = dict(host=self.host, ts=t0, gpus=gpus, gproc=gproc, gproc_ts=gproc_ts, cpu_busy_pct=busy, cpu_cores=int(cores),
+                      nproc=os.cpu_count() or 1, load1=self.host_load1m, mem_total_gb=total, mem_avail_gb=avail, disks=disks,
+                      progress=progress, own_whole=bool(self.cfg.get('own_whole')),
+                      cpu_own_cores=getattr(self, 'own_cpu_cores', None), mem_own_gb=getattr(self, 'own_mem_gib', None),
+                      cpu_by_job=cpu_by_job, cpu_grant_by_job=granted)
+        return {**report, **_configured_size(self.cfg.get('host_override') or {}, report)}
 
-        def gproc_loop():       # per-process GPU attribution can take several seconds; run off the 1s sample loop
-            while True:
-                gp_ev.clear()
-                t1 = time.time()
+    def _disk_space(self):
+        """Total and free space of disk_path and disk_paths; a path that cannot be read is left out."""
+        disks = []
+        for d in [self.cfg.get('disk_path')] + list(self.cfg.get('disk_paths') or []):
+            if d:
                 try:
-                    if gpx['uu']:
-                        gpx['gp'], gpx['ts'] = self._gproc(dict(gpx['uu'])), t1
-                except Exception:  # noqa: BLE001
-                    pass
-                elapsed = time.time() - t1
-                if gp_ev.is_set():
-                    time.sleep(max(0.0, gp_min_gap - elapsed))
-                else:
-                    gp_ev.wait(max(1.0, gp_every - elapsed))
-        threading.Thread(target=gproc_loop, daemon=True).start()
-        # Decouple sampling from HTTP posting so transient link stalls do not drop samples; include a 30s recent ring buffer for backfill.
-        recent, box, ev = [], dict(body=None), threading.Event()
-
-        def sender():
-            sfails = 0
-            while True:
-                ev.wait(5)
-                ev.clear()
-                body = box['body']
-                if body is None:
-                    continue
-                try:
-                    self.client.call('POST', '/v1/telemetry', body, timeout=10)
-                    sfails = 0
-                except Exception as e:  # noqa: BLE001 — telemetry errors must not affect scheduling or jobs
-                    sfails += 1
-                    if sfails in (1, 10) or sfails % 300 == 0:
-                        print(json.dumps(dict(event='telemetry_error', error=repr(e)[:200], fails=sfails)), flush=True)
-                    time.sleep(min(30.0, period * sfails) if sfails >= 5 else 0)
-        threading.Thread(target=sender, daemon=True).start()
-        while True:
-            t0 = time.time()
-            try:
-                gpus, uu = self._gpu_basic()
-                if uu:
-                    gpx['uu'] = uu
-                cur_used = {str(g['i']): float(g.get('used') or 0) for g in gpus}
-                with self.lock:
-                    cur_jids = frozenset(self.jobs.keys())
-                # Wake _gproc immediately when VRAM shifts >=256 MiB, active jobs change, or on startup.
-                vram_jumped = any(abs(cur_used.get(k, 0.0) - last_used.get(k, 0.0)) >= 256.0
-                                  for k in set(cur_used) | set(last_used))
-                jobs_changed = (last_jids is not None and cur_jids != last_jids)
-                if (gpx['ts'] == 0.0 or vram_jumped or jobs_changed) and (t0 - last_gp_trig >= gp_min_gap) and gpx['uu']:
-                    last_gp_trig = t0
-                    gp_ev.set()
-                last_used, last_jids = cur_used, cur_jids
-                gp, gp_ts = gpx['gp'], gpx['ts']
-                cur = self._cpu_sample()
-                busy = None
-                if prev and cur[1] > prev[1]:
-                    busy = round(100 * min(1.0, max(0.0, (cur[0] - prev[0]) / (cur[1] - prev[1]))), 1)
-                    self.cpu_view = (busy, cur[2])
-                cur_ps = self._proc_stat_sample()
-                if prev_ps and cur_ps and cur_ps[2] > prev_ps[2]:
-                    dt = float(cur_ps[2] - prev_ps[2])
-                    nn_pct = round(100.0 * min(1.0, max(0.0, (cur_ps[0] - prev_ps[0]) / dt)), 1)
-                    rec_pct = round(100.0 * min(1.0, max(0.0, (cur_ps[1] - prev_ps[1]) / dt)), 1)
-                    self.cpu_nice_view = (nn_pct, rec_pct)
-                try:
-                    self.host_load1m = round(os.getloadavg()[0], 2)
+                    u = shutil.disk_usage(os.path.expanduser(d))
+                    disks.append(dict(path=d, total_gb=u.total / 2**30, free_gb=u.free / 2**30))
                 except OSError:
-                    self.host_load1m = None
-                prev, prev_ps = cur, cur_ps
-                avail, total = effective_available_gib()
-                ho = self.cfg.get('host_override') or {}    # virtual/emulated hosts: report configured size, keep real usage
-                if ho.get('mem_total_gb'):
-                    used = max(0.0, total - avail)
-                    total = float(ho['mem_total_gb'])
-                    avail = max(0.0, total - used)
-                disks = []
-                for d in [self.cfg.get('disk_path')] + list(self.cfg.get('disk_paths') or []):
-                    if d:
-                        try:
-                            u = shutil.disk_usage(os.path.expanduser(d))
-                            disks.append(dict(path=d, total_gb=u.total / 2**30, free_gb=u.free / 2**30))
-                        except OSError:
-                            pass
-                with self.lock:
-                    names = [j['name'] for j in self.jobs.values()]
-                    cbj = {j['name']: j.get('cpu_cores') for j in self.jobs.values() if j.get('cpu_cores') is not None}
-                    cgj = {j['name']: j.get('cpu_granted') or j.get('cpu') for j in self.jobs.values()}
-                nproc_eff = int(ho.get('nproc') or cur[2])
-                own_cpu = getattr(self, 'own_cpu_cores', None)
-                own_mem = getattr(self, 'own_mem_gib', None)
-                if ho.get('emulate_cpu'):
-                    # Emulated nodes share one local machine; derive host CPU usage from active jobs' granted cores.
-                    est_own = min(float(nproc_eff), sum(float(v or 0) for v in cgj.values()))
-                    own_cpu = round(est_own, 1)
-                    busy = round(min(96.0, 100.0 * (est_own + nproc_eff * 0.08) / max(1.0, float(nproc_eff))), 1)
-                if ho.get('mem_total_gb') and ho.get('emulate_mem'):
-                    total = float(ho['mem_total_gb'])
-                    est_mem = min(total * 0.82, round(total * 0.14 + len(names) * 14.0, 1))
-                    own_mem = round(min(est_mem, len(names) * 14.0), 1)
-                    avail = round(max(0.0, total - est_mem), 1)
-                prog = {}
-                for n in names:
-                    pr = _read_json(self.path('progress', n + '.json'))
-                    if isinstance(pr, dict):
-                        prog[n] = pr
-                body = dict(host=self.host, ts=t0, gpus=gpus, gproc=gp, gproc_ts=gp_ts, cpu_busy_pct=busy, cpu_cores=nproc_eff,
-                            nproc=int(ho.get('nproc') or os.cpu_count() or 1), load1=os.getloadavg()[0], mem_total_gb=total, mem_avail_gb=avail, disks=disks,
-                            progress=prog, own_whole=bool(self.cfg.get('own_whole')),
-                            cpu_own_cores=own_cpu, mem_own_gb=own_mem,
-                            cpu_by_job=cbj, cpu_grant_by_job=cgj)
-                recent.append(dict(ts=t0, cpu=busy, g=[[g['i'], g['used'], g['util']] for g in gpus]))
-                del recent[:-30]
-                body['recent'] = list(recent)
-                box['body'] = body
-                ev.set()
-                fails = 0
-            except Exception as e:  # noqa: BLE001 — telemetry errors must not affect scheduling or jobs
-                fails += 1
-                if fails in (1, 10) or fails % 300 == 0:
-                    print(json.dumps(dict(event='telemetry_error', error=repr(e)[:200], fails=fails)), flush=True)
-            time.sleep(max(0.2, period - (time.time() - t0)) if fails < 5 else min(60, period * fails))
+                    pass
+        return disks
 
 
 # -------------------- protect.py: When to start no more jobs, and which job to stop before the node runs out of memory.
@@ -3137,26 +3216,28 @@ class ProtectMixin:
                 return f'disk_err:the limit for {path} is not a number: {least!r}'
             if free < least:
                 return f'disk_low:{path} has {free:.1f} GiB free, and {least:g} GiB have to stay free'
-        if self.cfg.get('mem_min_avail_gb') and (getattr(self, 'memrow', None) or {}).get('avail_gib', 1e9) < self.cfg['mem_min_avail_gb']:
-            return 'mem_low'
-        if self.cfg.get('hot_c') and self.gs:
-            if max(v['temp'] for v in self.gs.values()) >= self.cfg['hot_c']:
-                return 'hot'
-        ih = getattr(self, 'io_health', None) or {}
-        if ih.get('paused'):
-            meta_s = f", meta={ih['meta_ms']}ms" if ih.get('meta_ms') is not None else ''
-            return f"IO_DEGRADED:nas_io_stall({ih.get('mb_s')} MB/s{meta_s} @{ih.get('path') or 'nas'})"
+        free, least = (self.memrow or {}).get('avail_gib', 1e9), self.cfg.get('mem_min_avail_gb') or 0
+        if free < least:
+            return f'mem_low:{free:.1f} GiB of memory are free, and {least:g} GiB have to stay free'
+        if self.cfg.get('hot_c') and self.gs and (hottest := max(v['temp'] for v in self.gs.values())) >= self.cfg['hot_c']:
+            return f"hot:a GPU has {hottest:g} °C, and the limit is {self.cfg['hot_c']:g} °C"
+        storage = self.io_health or {}
+        if storage.get('paused'):
+            return f"slow_storage:{storage['path']} is on shared storage that is too slow at the moment ({storage['err'] or 'it was until now'})"
         return ''
 
     def paused(self):
         return bool(self.pause_reason())
 
-    def memory_protect(self, now):
-        """When available host RAM falls below max(floor, floor_pct * total), terminate agent-owned job groups by (non-cold, CPU-first, filler-first, lowest PreemptCost, highest PSS)."""
+    def kill_after_grace(self, now):
+        """Kill the jobs that were asked to end 20 seconds ago and have not."""
         for j in self.jobs.values():
-            if j.get('term_at') and not j.get('kill_at') and now - j['term_at'] >= 20 and group_alive(j['pid']):
+            if j.get('pid') and j.get('term_at') and not j.get('kill_at') and now - j['term_at'] >= 20 and group_alive(j['pid']):
                 self._signal_job(j, signal.SIGKILL)
                 j['kill_at'] = now
+
+    def memory_protect(self, now):
+        """When available host RAM falls below max(floor, floor_pct * total), terminate agent-owned job groups by (non-cold, CPU-first, filler-first, lowest PreemptCost, highest PSS)."""
         try:
             avail, total = effective_available_gib()
         except (OSError, ValueError, IndexError):
@@ -3188,7 +3269,7 @@ class ProtectMixin:
             print(json.dumps(dict(ts=now, event='HOST_OOM_PREVENTED', job=j['name'], **j['oom'])), flush=True)
 
 
-# -------------------- runner.py: Start jobs and the workers of arrays, wait for their end, and clean up after them.
+# -------------------- runner.py: Start jobs and the workers of arrays, wait for their end, and report it.
 
 def _preflight_vram_fits(dispatch_vram_gib, declared_vram_gib, slot_free_gib, safety_margin_gib=1.0):
     """Canonical Hub/Agent preflight VRAM check (pure stdlib mirror of vram_truth.preflight_vram_fits)."""
@@ -3530,117 +3611,6 @@ class RunnerMixin:
             return start(j['cwd'], None)
         return self._with_code(dict(j['_cmd'], in_workspace=True, rerun=True), start, lambda: not (j.get('term_at') or j.get('draining')))
 
-    @staticmethod
-    def _record_job_start_ticks(j, pid, proc='/proc'):
-        st = _proc_stat_fields(pid, proc) if pid and os.path.isdir(proc) else None
-        if st is not None:
-            j['pid_start_ticks'] = int(st[3])
-
-    @staticmethod
-    def _remember_job_desc(j, pid, proc='/proc'):
-        if not j or not pid or int(pid) == int(j.get('pid') or 0) or int(pid) == os.getpid():
-            return
-        st = _proc_stat_fields(pid, proc) if os.path.isdir(proc) else None
-        if st is None:
-            return
-        desc = j.setdefault('desc_pids', {})
-        if not isinstance(desc, dict):
-            desc = {}
-            j['desc_pids'] = desc
-        if len(desc) >= 256 and str(int(pid)) not in desc:
-            return
-        desc[str(int(pid))] = int(st[3])
-
-    def _resolve_job_pid(self, pid, own, proc='/proc'):
-        want = {int(x) for x in (own or ()) if isinstance(x, int) and x > 0}
-        pg = job_group(pid, want, proc=proc)
-        if pg in want:
-            j = next((x for x in self.jobs.values() if x.get('pid') == pg), None)
-            if j is not None and os.path.isdir(proc):
-                st = _proc_stat_fields(pid, proc)
-                if st is not None and st[1] != pg:
-                    self._remember_job_desc(j, pid, proc=proc)
-            return pg
-        if os.path.isdir(proc) and want:
-            st = _proc_stat_fields(pid, proc)
-            if st is not None and _proc_uid(pid, proc) == os.getuid():
-                spid, cur_ticks = str(int(pid)), int(st[3])
-                for j in self.jobs.values():
-                    jpid = j.get('pid')
-                    if jpid not in want:
-                        continue
-                    desc = j.get('desc_pids')
-                    if isinstance(desc, dict) and desc.get(spid) == cur_ticks:
-                        return jpid
-                owner = (self.path('checkpoints') + os.sep) if getattr(self, 'root', None) else None
-                if owner is not None:
-                    aid = _proc_attempt_env(pid, proc=proc, owner=owner)
-                    if aid:
-                        j = self.jobs.get(aid)
-                        if j is not None and j.get('pid') in want:
-                            rt = j.get('pid_start_ticks')
-                            if rt is None or cur_ticks >= int(rt):
-                                self._remember_job_desc(j, pid, proc=proc)
-                                return j['pid']
-        return pg
-
-    def _signal_job(self, j, sig, proc='/proc'):
-        root_pid = j.get('pid')
-        if not root_pid:
-            return
-        my_uid = os.getuid()
-        me = os.getpid()
-        try:
-            my_pgrp = os.getpgrp()
-        except OSError:
-            my_pgrp = -1
-        other_live = {
-            int(x['pid']) for x in self.jobs.values()
-            if x is not j and isinstance(x.get('pid'), int) and x.get('pid') > 0
-        }
-        tree = collect_job_descendants(
-            root_pid, proc=proc, uid=my_uid, tracked=j.get('desc_pids'),
-            root_start_ticks=j.get('pid_start_ticks'), exclude_pids=other_live,
-        )
-        for dpid, (_, _, dticks) in tree.items():
-            if dpid != root_pid:
-                self._remember_job_desc(j, dpid, proc=proc)
-        root_i = int(root_pid) if isinstance(root_pid, int) else 0
-        root_ok = False
-        if root_i > 1 and root_i != me and root_i != my_pgrp and root_i not in other_live:
-            if os.path.isdir(proc):
-                rst = _proc_stat_fields(root_i, proc)
-                if rst is not None:
-                    ruid = _proc_uid(root_i, proc)
-                    exp_rt = j.get('pid_start_ticks')
-                    root_ok = (ruid == my_uid) and (exp_rt is None or rst[3] == int(exp_rt))
-                else:
-                    root_ok = any(d_pgid == root_i for dpid, (d_pgid, _, _) in tree.items() if dpid != me and dpid not in other_live)
-            else:
-                root_ok = True
-        if root_ok:
-            try:
-                os.killpg(root_i, sig)
-            except (ProcessLookupError, PermissionError, TypeError, OSError):
-                pass
-        for dpid, (d_pgid, _, dticks) in tree.items():
-            if dpid == root_pid or dpid == me or dpid in other_live or d_pgid == root_pid or d_pgid == my_pgrp:
-                continue
-            if _proc_uid(dpid, proc) != my_uid:
-                continue
-            st = _proc_stat_fields(dpid, proc)
-            if st is None or st[3] != dticks:
-                continue
-            try:
-                os.kill(dpid, sig)
-            except OSError:
-                pass
-            if d_pgid == dpid and d_pgid not in other_live and d_pgid != my_pgrp:
-                try:
-                    os.killpg(d_pgid, sig)
-                except OSError:
-                    pass
-
     def finish(self, j, rc, reason=''):
         aid = j['attempt']
         rcpt = self.receipt(j, final=True)
@@ -3689,18 +3659,7 @@ class RunnerMixin:
             # for a new GPU sample before asking another worker to yield.
             self._yielded_sample = self.gs
         else:
-            extra_desc = {}
-            if j.get('pid') and not self.cfg.get('exec_wrapper') and self.cfg.get('reap_strays') is not False:
-                other_live = {
-                    int(x['pid']) for a2, x in self.jobs.items()
-                    if a2 != aid and isinstance(x.get('pid'), int) and x.get('pid') > 0
-                }
-                tree = collect_job_descendants(
-                    j['pid'], tracked=j.get('desc_pids'), root_start_ticks=j.get('pid_start_ticks'),
-                    exclude_pids=other_live,
-                )
-                extra_desc = {dp: dt for dp, (_, _, dt) in tree.items() if dp != j.get('pid')}
-            self.reap_strays({aid}, extra_desc=extra_desc) if extra_desc else self.reap_strays({aid})
+            self.stop_what_is_left(j)
         self.jobs.pop(aid, None)
         self.procs.pop(aid, None)
         cleanup = [self.path('running', aid + '.json'), self.path('running', aid + '.rc')]
@@ -3711,56 +3670,6 @@ class RunnerMixin:
                 os.remove(p)
             except OSError:
                 pass
-
-    def reap_strays(self, aids=None, min_age=0.0, extra_desc=None):
-        """Terminate detached processes carrying XK_ATTEMPT matching `aids` or verified descendant start_ticks."""
-        if self.cfg.get('exec_wrapper') or self.cfg.get('reap_strays') is False:
-            return []
-        live = set(self.jobs) | set(self.waiting)
-        owner = self.path('checkpoints') + os.sep
-        other_live_pids = {
-            int(x['pid']) for a2, x in self.jobs.items()
-            if (a2 not in aids if aids is not None else True) and isinstance(x.get('pid'), int) and x.get('pid') > 0
-        }
-        hits = {p: a for p, (a, age) in attempt_procs(owner=owner).items()
-                if (a in aids if aids is not None else a not in live) and age >= min_age and p not in other_live_pids}
-        expected_ticks = {}
-        my_uid = os.getuid()
-        for p in list(hits):
-            if _proc_uid(p) != my_uid:
-                hits.pop(p, None)
-                continue
-            st = _proc_stat_fields(p)
-            if st is not None:
-                expected_ticks[p] = st[3]
-            else:
-                hits.pop(p, None)
-        tag = next(iter(sorted(aids)), 'desc') if aids else 'desc'
-        for raw_p, raw_ticks in (extra_desc or {}).items():
-            try:
-                p, tk = int(raw_p), int(raw_ticks)
-            except (TypeError, ValueError):
-                continue
-            if p <= 1 or p == os.getpid() or p in other_live_pids:
-                continue
-            if _proc_uid(p) != my_uid:
-                continue
-            st = _proc_stat_fields(p)
-            if st is not None and st[3] == tk:
-                hits.setdefault(p, tag)
-                expected_ticks[p] = tk
-        if hits:
-            threading.Thread(
-                target=kill_strays,
-                args=(sorted(hits),),
-                kwargs={'expected_ticks': expected_ticks},
-                daemon=True,
-            ).start()
-            for a in sorted(set(hits.values())):
-                pids = sorted(p for p, x in hits.items() if x == a)
-                self.emit('strays', attempt=a, pids=pids[:20], n=len(pids))
-                print(json.dumps(dict(ts=time.time(), event='STRAYS_KILLED', attempt=a, pids=pids[:20])), flush=True)
-        return sorted(hits)
 
     def reap(self):
         for aid, j in list(self.jobs.items()):
@@ -3800,390 +3709,242 @@ class RunnerMixin:
 
 # -------------------- stale_processes.py: Old processes of this user that hang in the kernel, or that keep computing after their session has ended. They are reported, not stopped.
 
-class StaleProcessMixin:
-    _ORPHAN_PY_WHITELIST = (
-        'agent.py', 'mem_guard.py', 'gpu_idle_guard.py', 'hub.py', 'colab.py',
-        'jupyter', 'ipykernel', 'vscode', 'tensorboard',
-        '-m x_sched', 'bin/x-sched',       # scheduler daemons started as `python -m x_sched...` or via the console script
-    )
+class _OwnProcesses:
+    """What /proc says about the processes of one user, during one scan. A file is read when a question first needs it, and only once."""
 
-    @staticmethod
-    def _parse_proc_stat(st):
-        lp, rp = st.find('('), st.rfind(')')
-        if lp < 0 or rp <= lp:
-            return None
-        comm = st[lp + 1:rp][:48]
-        fields = st[rp + 2:].split()
-        if len(fields) < 20:
-            return None
-        try:
-            return dict(
-                comm=comm, state=fields[0], ppid=int(fields[1]), pgrp=int(fields[2]), sid=int(fields[3]),
-                utime=int(fields[11]), stime=int(fields[12]), start_ticks=int(fields[19]),
-            )
-        except ValueError:
-            return None
+    def __init__(self, proc, uid, me, jobs):
+        self.proc, self.uid = proc, uid
+        self.me, self.jobs = me, jobs           # PID of the agent, and {first process of a job: (job, project)}
+        self.stats = {}                         # {PID: stat} of the user's processes
+        self._other_stats = {}                  # the same for ancestors that are not among them, None if unreadable
+        self._hanging = {}
+        self._files = {}
 
-    _TRANSIENT_D_WCHANS = frozenset(('folio_wait_bit_common', 'wait_on_page_bit_common', 'wait_on_page_bit', 'io_schedule', 'blk_mq_get_tag'))
-    _NON_JOB_DAEMON_COMMS = frozenset(('hermes', 'node', 'sshd', 'tailscaled', 'dockerd', 'containerd', 'rclone', 'code', 'cursor', 'syncthing'))
+    def find(self, names):
+        """Fill `stats` with the processes of the user among `names`, the entries of /proc."""
+        for pid in (int(name) for name in names if name.isdigit()):
+            if _proc_uid(pid, self.proc) == self.uid and (stat := process_stat(pid, self.proc)):
+                self.stats[pid] = stat
 
-    def scan_d_zombies(self, job_by_pgid=None, proc='/proc', uid=None, agent_pid=None):
-        """Non-blocking scan (run outside self.lock) for long-lived stale processes owned by this uid:
-        1) D-state zombies (kind='d_state'): reads only /proc/uptime, stat, and wchan (never cmdline/environ/cwd on D-state processes);
-           ignores mangled C++ wchan (_ZN...) and restricts uid=0 containers to agent/job descendants.
-        2) High-CPU orphaned Python processes (kind='orphan_py'): owned by this uid, non-D, reparented to init/systemd,
-           age >= d_zombie_min_age_s, sustained CPU >= orphan_py_min_cpu, not in active jobs or protected_processes."""
-        if not os.path.isdir(proc):
-            return []
-        try:
-            with open(os.path.join(proc, 'uptime')) as _uf:
-                uptime_s = float(_uf.read().split()[0])
-            hz = float(os.sysconf('SC_CLK_TCK') or 100)
-        except (OSError, ValueError, AttributeError):
-            return []
-        cfg = getattr(self, 'cfg', None) or {}
-        min_age_s = float(cfg.get('d_zombie_min_age_s', 86400.0))
-        min_cpu = float(cfg.get('orphan_py_min_cpu', 0.30))
-        raw_protected = cfg.get('protected_processes') or ()
-        if isinstance(raw_protected, str):
-            raw_protected = [x for x in raw_protected.split(',') if x.strip()]
-        orphan_whitelist = self._ORPHAN_PY_WHITELIST + tuple(
-            str(x).strip().lower() for x in raw_protected if str(x).strip()
-        )
-        my_uid = os.getuid() if uid is None else int(uid)
-        me = os.getpid() if agent_pid is None else int(agent_pid)
-        jmap = {int(k): v for k, v in (job_by_pgid or {}).items()}
-        live_attempts = set(getattr(self, 'jobs', None) or {}) | set(getattr(self, 'waiting', None) or {})
-        try:
-            entries = os.listdir(proc)
-        except OSError:
-            return []
-
-        own_procs = {}
-        for pid_s in entries:
-            if not pid_s.isdigit():
-                continue
-            pid = int(pid_s)
-            pdir = os.path.join(proc, pid_s)
+    def _has_hanging_thread(self, pid):
+        if pid not in self._hanging:
+            folder = os.path.join(self.proc, str(pid), 'task')
             try:
-                if os.stat(pdir).st_uid != my_uid:
-                    continue
-                with open(os.path.join(pdir, 'stat')) as _sf:
-                    inf = self._parse_proc_stat(_sf.read())
+                threads = os.listdir(folder)
             except OSError:
-                continue
-            if inf is not None:
-                own_procs[pid] = inf
+                threads = ()
+            stats = [self.stats[pid], *(_stat_in(os.path.join(folder, thread)) for thread in threads)]
+            self._hanging[pid] = any(stat and stat.state == 'D' for stat in stats)
+        return self._hanging[pid]
 
-        ext_procs = {}
-
-        def anc_info(p):
-            if p in own_procs:
-                return own_procs[p]
-            if p in ext_procs:
-                return ext_procs[p]
-            inf = None
-            if p > 0:
+    def _read_unless_hanging(self, pid, name, size):
+        """The start of /proc/<pid>/<name>. Empty if a thread of the process is in state D: Linux can let the reader wait for it."""
+        if (pid, name) not in self._files:
+            self._files[pid, name] = b''
+            if not self._has_hanging_thread(pid):
                 try:
-                    with open(os.path.join(proc, str(p), 'stat')) as _af:
-                        inf = self._parse_proc_stat(_af.read())
-                except OSError:
-                    inf = None
-            ext_procs[p] = inf
-            return inf
-
-        def job_of(p):
-            cur = p
-            seen = set()
-            for _ in range(32):
-                if cur in seen or cur <= 0:
-                    break
-                seen.add(cur)
-                inf = own_procs.get(cur)
-                if inf is None:
-                    hit = jmap.get(cur)
-                    if hit:
-                        return hit
-                    break
-                hit = jmap.get(cur) or jmap.get(inf['pgrp']) or jmap.get(inf['ppid'])
-                if hit:
-                    return hit
-                cur = inf['ppid']
-            return ('', '')
-
-        cmd_cache = {}
-        env_cache = {}
-        d_thr_cache = {}
-
-        def has_d_thread(p):
-            if p in d_thr_cache:
-                return d_thr_cache[p]
-            inf = own_procs.get(p)
-            if inf and inf['state'] == 'D':
-                d_thr_cache[p] = True
-                return True
-            tdir = os.path.join(proc, str(p), 'task')
-            res = False
-            if os.path.isdir(tdir):
-                try:
-                    for tid in os.listdir(tdir):
-                        if not tid.isdigit():
-                            continue
-                        with open(os.path.join(tdir, tid, 'stat')) as _tf:
-                            tinf = self._parse_proc_stat(_tf.read())
-                        if tinf and tinf['state'] == 'D':
-                            res = True
-                            break
+                    with open(os.path.join(self.proc, str(pid), name), 'rb') as file:
+                        self._files[pid, name] = file.read(size)
                 except OSError:
                     pass
-            d_thr_cache[p] = res
-            return res
+        return self._files[pid, name]
 
-        def read_non_d_cmdline(p):
-            if p in cmd_cache:
-                return cmd_cache[p]
-            inf = own_procs.get(p)
-            if not inf or has_d_thread(p):
-                return ''
-            txt = ''
-            try:
-                with open(os.path.join(proc, str(p), 'cmdline'), 'rb') as _cf:
-                    raw = _cf.read(512)
-                txt = raw.replace(b'\x00', b' ').decode('utf-8', errors='replace').strip()
-            except OSError:
-                txt = ''
-            cmd_cache[p] = txt
-            return txt
+    def cmdline(self, pid):
+        return self._read_unless_hanging(pid, 'cmdline', 512).replace(b'\x00', b' ').decode(errors='replace').strip()
 
-        def read_non_d_environ(p):
-            if p in env_cache:
-                return env_cache[p]
-            inf = own_procs.get(p)
-            if not inf or has_d_thread(p):
-                return b''
-            raw = b''
-            try:
-                with open(os.path.join(proc, str(p), 'environ'), 'rb') as _ef:
-                    raw = _ef.read(16384)
-            except OSError:
-                raw = b''
-            env_cache[p] = raw
-            return raw
+    def variable(self, pid, name):
+        """A variable in the environment of the process, or None."""
+        return environ_value(self._read_unless_hanging(pid, 'environ', 16384), name)
 
-        our_roots = {me} | set(jmap.keys())
+    def wchan(self, pid):
+        """The kernel function in which the process waits."""
+        return _read_proc(os.path.join(self.proc, str(pid), 'wchan')).strip()[:64]
 
-        def in_our_container_scope(p, allow_env=False):
-            cur = p
-            seen = set()
-            for _ in range(32):
-                if cur in seen or cur <= 0:
-                    break
-                seen.add(cur)
-                if cur in our_roots:
-                    return True
-                inf = own_procs.get(cur)
-                if inf is None:
-                    break
-                if inf['pgrp'] in our_roots or inf['ppid'] in our_roots:
-                    return True
-                cur = inf['ppid']
-            if allow_env:
-                env_b = b'\x00' + read_non_d_environ(p)
-                if any(k in env_b for k in (b'\x00XK_ATTEMPT=', b'\x00XK_RTOK=', b'\x00XP_WORK=')):
-                    return True
-            return False
+    def job_of(self, pid):
+        """(job, project), or ('', '')."""
+        return self.jobs.get(leader_of(pid, self.jobs, self.stats.get), ('', ''))
 
-        def is_whitelisted_py(p):
-            cur = p
-            seen = set()
-            for _ in range(16):
-                if cur in seen or cur <= 0:
-                    break
-                seen.add(cur)
-                if cur == me:
-                    return True
-                inf = own_procs.get(cur)
-                if inf is None:
-                    break
-                cl = read_non_d_cmdline(cur).lower()
-                if cl and any(w in cl for w in orphan_whitelist):
-                    return True
-                cur = inf['ppid']
-            return False
+    def descends_from_agent_or_job(self, pid):
+        return leader_of(pid, {self.me, *self.jobs}, self.stats.get) is not None
 
-        def has_live_attempt_env(p):
-            if not live_attempts:
+    def _ancestors(self, pid):
+        """(PID, stat) of its parent, of the parent of that, and so on. They can belong to other users. The stat is None if it cannot be read."""
+        passed, stat = {pid}, self.stats[pid]
+        while stat and stat.ppid > 0 and stat.ppid not in passed:
+            pid = stat.ppid
+            passed.add(pid)
+            if pid not in self.stats and pid not in self._other_stats:
+                self._other_stats[pid] = process_stat(pid, self.proc)
+            stat = self.stats.get(pid) or self._other_stats.get(pid)
+            yield pid, stat
+
+    def left_by_session(self, pid):
+        """Whether init or systemd has adopted it or one of its ancestors, with no login, terminal, editor or the agent in between."""
+        if self.stats[pid].ppid <= 1:
+            return True
+        for ancestor, stat in self._ancestors(pid):
+            if ancestor == self.me or stat is None:
                 return False
-            env_b = read_non_d_environ(p)
-            idx = env_b.find(b'XK_ATTEMPT=')
-            if idx < 0 or (idx > 0 and env_b[idx - 1] != 0):
+            name = stat.name.lower()
+            if name.startswith(('sshd', 'tmux', 'screen', 'code', 'cursor')):
                 return False
-            end = env_b.find(b'\x00', idx)
-            aid = env_b[idx + 11:end if end >= 0 else None].decode('utf-8', errors='replace')
-            return aid in live_attempts
-
-        def is_orphan_from_session(p):
-            inf = own_procs.get(p)
-            if not inf:
-                return False
-            parent = inf['ppid']
-            if parent <= 1:
+            if name in ('systemd', 'init', 'tini', 'dumb-init', 'docker-init') or stat.ppid <= 1:
                 return True
-            anc = parent
-            seen = {p}
-            for _ in range(32):
-                if anc in seen or anc <= 0:
-                    break
-                seen.add(anc)
-                if anc == me:
-                    return False
-                ainf = anc_info(anc)
-                if ainf is None:
-                    return anc <= 1
-                ac = ainf['comm'].lower()
-                if ac.startswith(('sshd', 'tmux', 'screen', 'code', 'cursor')):
-                    return False
-                if ac in ('systemd', 'init', 'tini', 'dumb-init', 'docker-init'):
-                    return True
-                if ainf['ppid'] <= 1:
-                    return True
-                anc = ainf['ppid']
-            return False
+        return False
 
-        def read_wchan(p):
-            return _read_proc(os.path.join(proc, str(p), 'wchan')).strip()[:64]
+    def runs_any_of(self, pid, words):
+        """Whether it is the agent or started by it, or the command line of it or of an ancestor contains one of `words`."""
+        for each in (pid, *(ancestor for ancestor, _ in self._ancestors(pid))):
+            if each == self.me:
+                return True
+            if each not in self.stats:
+                return False
+            command = self.cmdline(each).lower()
+            if any(word in command for word in words):
+                return True
+        return False
 
-        hist = getattr(self, '_proc_cpu_hist', None)
-        if hist is None:
-            hist = self._proc_cpu_hist = {}
-        next_hist = {}
-        d_min_samples = max(1, int(cfg.get('d_zombie_min_samples', 3)))
-        d_min_span_s = float(cfg.get('d_zombie_min_span_s', 60.0))
-        d_daemon_min_span_s = float(cfg.get('d_zombie_daemon_min_span_s', 1800.0))
-        d_hist = getattr(self, '_d_state_hist', None)
-        if d_hist is None:
-            d_hist = self._d_state_hist = {}
-        next_d_hist = {}
-        found = []
 
-        for pid in sorted(own_procs):
-            if pid == me:
-                continue
-            inf = own_procs[pid]
-            age_s = uptime_s - (inf['start_ticks'] / hz)
-            state = inf['state']
-            comm = inf['comm']
-            is_py = comm == 'python' or comm.startswith(('python3', 'python2'))
+# Parts of the command lines of Python programs that are meant to run on without a session.
+_DAEMONS = ('agent.py', 'mem_guard.py', 'gpu_idle_guard.py', 'hub.py', 'colab.py', '-m x_sched', 'bin/x-sched', 'jupyter', 'ipykernel', 'vscode', 'tensorboard')
 
-            sustained_hot = False
-            eff_cores = 0.0
-            if is_py:
-                cpu_s = (inf['utime'] + inf['stime']) / hz
-                avg_cores = cpu_s / max(1.0, age_s)
-                prev = hist.get(pid)
-                if prev is not None and prev[2] == inf['start_ticks']:
-                    dt = uptime_s - prev[0]
-                    if dt >= 5.0:
-                        recent_cores = max(0.0, (cpu_s - prev[1]) / dt)
-                        hot = (prev[3] + 1) if recent_cores >= min_cpu else 0
-                        next_hist[pid] = (uptime_s, cpu_s, inf['start_ticks'], hot)
-                        sustained_hot = (hot >= 2) or (hot >= 1 and avg_cores >= min_cpu)
-                        eff_cores = recent_cores
-                    else:
-                        next_hist[pid] = prev
-                        sustained_hot = (prev[3] >= 2) or (prev[3] >= 1 and avg_cores >= min_cpu)
-                        eff_cores = avg_cores
-                else:
-                    hot = 1 if avg_cores >= min_cpu else 0
-                    next_hist[pid] = (uptime_s, cpu_s, inf['start_ticks'], hot)
-                    sustained_hot = avg_cores >= min_cpu
-                    eff_cores = avg_cores
 
-            if age_s < min_age_s:
-                continue
+class _StaleScan:
+    """Judges the processes one by one, and compares them with what the scan before has seen."""
 
-            if state == 'D':
-                if my_uid == 0 and not in_our_container_scope(pid, allow_env=False):
-                    continue
-                wchan = read_wchan(pid)
-                if wchan.startswith('_ZN'):
-                    continue
-                prev_d = d_hist.get(pid)
-                if prev_d is not None and prev_d[0] == inf['start_ticks']:
-                    first_d, streak = prev_d[1], prev_d[3] + 1
-                else:
-                    first_d, streak = uptime_s, 1
-                d_span = max(0.0, uptime_s - first_d)
-                next_d_hist[pid] = (inf['start_ticks'], first_d, uptime_s, streak)
-                jname, jline = job_of(pid)
-                is_slow_daemon = (not jname) and (
-                    comm.lower() in self._NON_JOB_DAEMON_COMMS or wchan in self._TRANSIENT_D_WCHANS
-                )
-                req_span = max(d_min_span_s, d_daemon_min_span_s) if is_slow_daemon else d_min_span_s
-                if streak < d_min_samples or d_span < req_span:
-                    continue
-                found.append(dict(pid=pid, comm=comm, kind='d_state', state='D',
-                                  age_s=round(age_s), d_duration_s=round(d_span), d_samples=streak,
-                                  wchan=wchan, job=jname, line=jline))
-            elif is_py and sustained_hot:
-                if my_uid == 0 and not in_our_container_scope(pid, allow_env=True):
-                    continue
-                jname, _ = job_of(pid)
-                if jname or has_live_attempt_env(pid):
-                    continue
-                if not is_orphan_from_session(pid) or is_whitelisted_py(pid):
-                    continue
-                wchan = read_wchan(pid)
-                cmd_snip = read_non_d_cmdline(pid)[:120]
-                found.append(dict(pid=pid, comm=comm, kind='orphan_py', state=state,
-                                  age_s=round(age_s), cpu_pct=round(eff_cores * 100.0, 1),
-                                  wchan=wchan, cmd=cmd_snip, job='', line='scheduler'))
+    # a process in state D that waits for one of these, or has one of these names, gets more time if it belongs to no job
+    _TRANSIENT_D_WCHANS = frozenset(('folio_wait_bit_common', 'wait_on_page_bit_common', 'wait_on_page_bit', 'io_schedule', 'blk_mq_get_tag'))
+    _NON_JOB_DAEMON_COMMS = frozenset(('node', 'sshd', 'tailscaled', 'dockerd', 'containerd', 'rclone', 'code', 'cursor', 'syncthing'))
 
-        self._proc_cpu_hist = next_hist
-        self._d_state_hist = next_d_hist
-        found.sort(key=lambda x: (-int(x.get('age_s') or 0), int(x.get('pid') or 0)))
-        return found[:20]
+    def __init__(self, agent, uptime_s, ticks_per_s):
+        cfg = agent.cfg
+        self.uptime_s, self.ticks_per_s = uptime_s, ticks_per_s
+        self.min_age_s = float(cfg.get('d_zombie_min_age_s', 86400.0))
+        self.min_cpu = float(cfg.get('orphan_py_min_cpu', 0.30))
+        protected = cfg.get('protected_processes') or ()
+        if isinstance(protected, str):
+            protected = protected.split(',')
+        self.protected = tuple(word for each in protected if (word := str(each).strip().lower()))
+        self.live_attempts = {*agent.jobs, *agent.waiting}
+        self.min_samples = max(1, int(cfg.get('d_zombie_min_samples', 3)))
+        self.min_span_s = float(cfg.get('d_zombie_min_span_s', 60.0))
+        self.daemon_min_span_s = float(cfg.get('d_zombie_daemon_min_span_s', 1800.0))
+        self.cpu_before = agent._proc_cpu_hist          # {PID: (uptime, CPU seconds, start, busy scans in a row)}
+        self.hanging_before = agent._d_state_hist       # {PID: (start, first seen in D, scans in a row)}
+        self.cpu_seen, self.hanging_seen = {}, {}       # the same, for the next scan
 
-    def run_d_zombie_scan(self, jmap, timeout_s=None, scan_fn=None):
-        """Run scan_d_zombies in a single-flight daemon thread (default 10s timeout) so a stalled proc read
-        never blocks the monitor loop; on timeout, reuse the last snapshot and emit one stall event."""
-        cfg = getattr(self, 'cfg', None) or {}
-        tmo = float(cfg.get('d_zombie_scan_timeout_s', 10.0) if timeout_s is None else timeout_s)
-        prev_th = getattr(self, '_dz_thread', None)
-        if prev_th is not None and prev_th.is_alive():
-            if not getattr(self, '_dz_stall_warned', False):
-                self._dz_stall_warned = True
-                if hasattr(self, 'emit') and hasattr(self, 'outbox'):
-                    self.emit('d_zombie_scan_stalled', timeout_s=tmo)
-                print(json.dumps(dict(ts=time.time(), event='D_ZOMBIE_SCAN_STALLED', timeout_s=tmo)), flush=True)
-            return getattr(self, 'd_zombies', None) or []
+    def reports(self, processes):
+        """One row for each of `processes` that is stale, in the order of the PIDs. The agent itself is left out."""
+        rows = (self._report(processes, pid) for pid in sorted(processes.stats) if pid != processes.me)
+        return [row for row in rows if row]
 
-        if getattr(self, '_dz_stall_warned', False):
-            self._dz_stall_warned = False
-            print(json.dumps(dict(ts=time.time(), event='D_ZOMBIE_SCAN_RECOVERED')), flush=True)
+    def _report(self, processes, pid):
+        """The row for one process, or None. It also notes what the next scan compares with, whatever the answer is."""
+        stat = processes.stats[pid]
+        age_s = self.uptime_s - stat.start_ticks / self.ticks_per_s
+        busy, cores = False, 0.0
+        if stat.name == 'python' or stat.name.startswith(('python3', 'python2')):
+            busy, cores = self._cpu_use(pid, stat, age_s)
+        if age_s < self.min_age_s:
+            return None
+        if stat.state == 'D':
+            return self._hanging_report(processes, pid, stat, age_s)
+        if busy:
+            return self._orphan_report(processes, pid, stat, age_s, cores)
+        return None
 
-        fn = scan_fn or self.scan_d_zombies
-        done = threading.Event()
+    def _cpu_use(self, pid, stat, age_s):
+        """(whether it has been computing for a while, how many cores it uses now)"""
+        used_s = stat.cpu_ticks / self.ticks_per_s
+        average = used_s / max(1.0, age_s)
+        before = self.cpu_before.get(pid)
+        cores = average
+        if before is None or before[2] != stat.start_ticks:
+            sample = (self.uptime_s, used_s, stat.start_ticks, 1 if average >= self.min_cpu else 0)
+        elif self.uptime_s - before[0] >= 5.0:
+            cores = max(0.0, (used_s - before[1]) / (self.uptime_s - before[0]))
+            sample = (self.uptime_s, used_s, stat.start_ticks, before[3] + 1 if cores >= self.min_cpu else 0)
+        else:
+            sample = before        # too soon after the last scan to measure again
+        self.cpu_seen[pid] = sample
+        busy_scans = sample[3]
+        return busy_scans >= 2 or (busy_scans >= 1 and average >= self.min_cpu), cores
 
-        def _worker():
+    def _hanging_report(self, processes, pid, stat, age_s):
+        """For a process in state D, once enough scans in a row have seen it there for long enough."""
+        # as root, as in a container, other people's processes have the same uid
+        if processes.uid == 0 and not processes.descends_from_agent_or_job(pid):
+            return None
+        job, project = processes.job_of(pid)
+        if not job and any(word in stat.name.lower() for word in self.protected):        # its command line must not be read
+            return None
+        wchan = processes.wchan(pid)
+        if wchan.startswith('_ZN'):        # a C++ name: one thread waits for another
+            return None
+        before = self.hanging_before.get(pid)
+        if before is not None and before[0] == stat.start_ticks:
+            first_seen, scans = before[1], before[2] + 1
+        else:
+            first_seen, scans = self.uptime_s, 1
+        duration_s = max(0.0, self.uptime_s - first_seen)
+        self.hanging_seen[pid] = (stat.start_ticks, first_seen, scans)
+        slow_daemon = not job and (stat.name.lower() in self._NON_JOB_DAEMON_COMMS or wchan in self._TRANSIENT_D_WCHANS)
+        needed_s = max(self.min_span_s, self.daemon_min_span_s) if slow_daemon else self.min_span_s
+        if scans < self.min_samples or duration_s < needed_s:
+            return None
+        return dict(pid=pid, comm=stat.name, kind='d_state', state='D',
+                    age_s=round(age_s), d_duration_s=round(duration_s), d_samples=scans,
+                    wchan=wchan, job=job, line=project)
+
+    def _orphan_report(self, processes, pid, stat, age_s, cores):
+        """For a busy Python process that belongs to no job and no session, and is not one to keep."""
+        if processes.uid == 0 and not (processes.descends_from_agent_or_job(pid)
+                                       or any(processes.variable(pid, name) is not None for name in ('XK_ATTEMPT', 'XK_RTOK', 'XP_WORK'))):
+            return None
+        job, _ = processes.job_of(pid)
+        if job or processes.variable(pid, 'XK_ATTEMPT') in self.live_attempts:
+            return None
+        if not processes.left_by_session(pid) or processes.runs_any_of(pid, _DAEMONS + self.protected):
+            return None
+        wchan = processes.wchan(pid)
+        return dict(pid=pid, comm=stat.name, kind='orphan_py', state=stat.state,
+                    age_s=round(age_s), cpu_pct=round(cores * 100.0, 1),
+                    wchan=wchan, cmd=processes.cmdline(pid)[:120], job='', line='scheduler')
+
+
+class StaleProcessMixin:
+    def find_stale_processes(self, jobs):
+        """Old processes of this user that hang in the kernel (kind 'd_state'), or compute after their session has ended (kind 'orphan_py').
+        `jobs`: {first process of a job: (job, project)}. Returns at most 20 rows, the oldest process first. Called every few minutes: what is
+        busy or hangs is compared with the time before."""
+        try:
+            with open(os.path.join(self.proc, 'uptime')) as file:
+                uptime_s = float(file.read().split()[0])
+            names = os.listdir(self.proc)
+        except (OSError, ValueError, IndexError):       # a Mac has no /proc
+            return []
+        scan = _StaleScan(self, uptime_s, os.sysconf('SC_CLK_TCK'))
+        processes = _OwnProcesses(self.proc, os.getuid(), os.getpid(), jobs)
+        processes.find(names)
+        found = scan.reports(processes)
+        self._proc_cpu_hist, self._d_state_hist = scan.cpu_seen, scan.hanging_seen
+        return sorted(found, key=lambda row: (-row['age_s'], row['pid']))[:20]
+
+    def update_stale_processes(self, jobs):
+        """Look for them again. What is known from before stays if that hangs."""
+        def look():
             try:
-                self.d_zombies = fn(jmap)
+                self.d_zombies = self.find_stale_processes(jobs)
             except Exception as exc:  # noqa: BLE001
-                print(json.dumps(dict(ts=time.time(), event='D_ZOMBIE_SCAN_ERR', error=repr(exc)[:200])), flush=True)
-            finally:
-                done.set()
+                _safe_log(dict(ts=time.time(), event='D_ZOMBIE_SCAN_ERR', error=repr(exc)[:200]))
 
-        th = threading.Thread(target=_worker, name='xk-dz-scan', daemon=True)
-        self._dz_thread = th
-        th.start()
-        if done.wait(max(0.05, tmo)):
-            return getattr(self, 'd_zombies', None) or []
-
-        self._dz_stall_warned = True
-        if hasattr(self, 'emit') and hasattr(self, 'outbox'):
-            self.emit('d_zombie_scan_stalled', timeout_s=tmo)
-        print(json.dumps(dict(ts=time.time(), event='D_ZOMBIE_SCAN_STALLED', timeout_s=tmo)), flush=True)
-        return getattr(self, 'd_zombies', None) or []
+        timeout_s, hung = float(self.cfg.get('d_zombie_scan_timeout_s', 10.0)), self._scan_hangs
+        self._scan_hangs = not self._scan_thread.run(look, timeout_s)
+        if self._scan_hangs and not hung:
+            self.emit('d_zombie_scan_stalled', timeout_s=timeout_s)
+            _safe_log(dict(ts=time.time(), event='D_ZOMBIE_SCAN_STALLED', timeout_s=timeout_s))
+        elif hung and not self._scan_hangs:
+            _safe_log(dict(ts=time.time(), event='D_ZOMBIE_SCAN_RECOVERED'))
 
 
 # -------------------- storage.py: Is shared storage (NFS, Lustre and the like) so slow that no new job should start?
@@ -4191,298 +3952,182 @@ class StaleProcessMixin:
 NET_FS_TYPES = frozenset({'nfs', 'nfs4', 'lustre', 'gpfs', 'ceph', 'beegfs', 'glusterfs', 'panfs', 'wekafs', 'cifs', 'smb3'})
 
 
-def detect_net_fs_paths(candidates, mounts_path='/proc/mounts', dedup_mount=False):
-    """Return directories residing on network/shared filesystems (NFS/Lustre/GPFS/Ceph, etc.); real mounts override autofs."""
-    by_mp = {}
-    try:
-        with open(mounts_path, encoding='utf-8', errors='replace') as fh:
-            for line in fh:
-                parts = line.split()
-                if len(parts) >= 3:
-                    mp = parts[1].replace('\\040', ' ').rstrip('/') or '/'
-                    fstype = parts[2].lower()
-                    if fstype == 'autofs' and mp in by_mp:
-                        continue
-                    by_mp[mp] = fstype
-    except OSError:
-        return []
-    if not by_mp:
-        return []
-    mounts = sorted(((0 if mp == '/' else len(mp), mp, ft) for mp, ft in by_mp.items()), key=lambda x: -x[0])
-    out, seen_mp = [], set()
-    for p in candidates:
-        if not p:
-            continue
-        rp = os.path.realpath(os.path.expanduser(str(p)))
-        for _, mp, fstype in mounts:
-            if mp == '/' or rp == mp or rp.startswith(mp + '/'):
-                if fstype in NET_FS_TYPES and rp not in out and (not dedup_mount or mp not in seen_mp):
-                    out.append(rp)
-                    seen_mp.add(mp)
-                break
-    return out
+def network_paths(paths, mounts='/proc/mounts'):
+    """Those of `paths` that are on network storage, one for each mount."""
+    types = {}              # {mount point: file system}
+    for line in _read_proc(mounts).splitlines():
+        where, kind = ([*line.split(), '', '', ''])[1:3]
+        where = where.replace('\\040', ' ').rstrip('/') or '/'
+        if kind and (kind != 'autofs' or where not in types):           # autofs is listed again next to what it has mounted
+            types[where] = kind
+    found = {}
+    for path in (os.path.realpath(os.path.expanduser(str(path))) for path in paths if path):
+        mount = max((where for where in types if where in ('/', path) or path.startswith(where + '/')), key=len, default=None)
+        if types.get(mount) in NET_FS_TYPES:
+            found.setdefault(mount, path)
+    return list(found.values())
 
 
-def measure_dir_read_mb_s(directory, host='node', probe_bytes=4 * 1024 * 1024):
-    """Measure sequential read throughput (MB/s) bypassing page cache (posix_fadvise DONTNEED), default 4 MB, to detect stalled NAS mounts."""
-    d = os.path.expanduser(str(directory))
-    if not os.path.isdir(d):
-        raise FileNotFoundError(f'probe dir missing: {d}')
-    safe_h = re.sub(r'[^A-Za-z0-9_.-]+', '_', str(host or 'node'))
-    probe_path = os.path.join(d, f'.xk_io_probe.{safe_h}.bin')
-    target = max(1024 * 1024, int(probe_bytes))
-    read_target = probe_path
+def _is_missing(path):
+    """Whether there is nothing at this path. Storage that is broken says something else, such as `Stale file handle`."""
     try:
-        need_write = (not os.path.isfile(probe_path)) or os.path.getsize(probe_path) < target
-        if need_write:
-            tmp = f'{probe_path}.tmp.{os.getpid()}'
-            chunk = b'XKIO' * 262144
-            rem = target
-            with open(tmp, 'wb') as f:
-                while rem > 0:
-                    n = min(rem, len(chunk))
-                    f.write(chunk[:n])
-                    rem -= n
-                f.flush()
-                os.fsync(f.fileno())
-            os.replace(tmp, probe_path)
+        os.stat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return True
     except OSError:
-        read_target = ''
-        try:
-            for e in os.scandir(d):
-                if e.is_file(follow_symlinks=True):
-                    st = e.stat()
-                    if st.st_size >= 1024 * 1024:
-                        read_target = e.path
-                        target = min(target, st.st_size)
-                        break
-        except OSError:
-            pass
-        if not read_target:
+        pass
+    return False
+
+
+def _uncache(fd):
+    """Let the next read of this file ask the storage, and not the memory of this node."""
+    try:
+        os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+    except (AttributeError, OSError):       # a Mac cannot do that
+        pass
+
+
+def _probe_file(folder, kind, host):
+    return os.path.join(folder, f'.xk_io_{kind}.' + re.sub(r'[^A-Za-z0-9_.-]+', '_', host))
+
+
+def read_mb_s(folder, host, size):
+    """How fast this node reads `size` bytes from a directory. It keeps a file there for this, or takes another one if it may not write."""
+    path = _probe_file(folder, 'probe', host) + '.bin'
+    try:
+        if not os.path.isfile(path) or os.path.getsize(path) < size:
+            new = f'{path}.tmp.{os.getpid()}'
+            with open(new, 'wb') as file:
+                file.write((b'XKIO' * (size // 4 + 1))[:size])
+                file.flush()
+                os.fsync(file.fileno())
+            os.replace(new, path)
+    except OSError:
+        path = next((entry.path for entry in os.scandir(folder) if entry.is_file() and entry.stat().st_size >= 2**20), None)
+        if path is None:
             raise
-    fd = os.open(read_target, os.O_RDONLY)
+    fd = os.open(path, os.O_RDONLY)
     try:
-        if hasattr(os, 'posix_fadvise') and hasattr(os, 'POSIX_FADV_DONTNEED'):
-            try:
-                os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
-            except OSError:
-                pass
-        t0 = time.monotonic()
-        total = 0
-        while total < target:
-            buf = os.read(fd, min(1024 * 1024, target - total))
-            if not buf:
-                break
-            total += len(buf)
-        dt = max(time.monotonic() - t0, 1e-4)
-        if hasattr(os, 'posix_fadvise') and hasattr(os, 'POSIX_FADV_DONTNEED'):
-            try:
-                os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
-            except OSError:
-                pass
+        _uncache(fd)
+        begin, done = time.monotonic(), 0
+        while done < size and (block := os.read(fd, min(2**20, size - done))):
+            done += len(block)
+        return round(done / 2**20 / max(time.monotonic() - begin, 1e-4), 2)
     finally:
         os.close(fd)
-    return round((total / float(1024 * 1024)) / dt, 2), read_target
 
 
-def measure_dir_meta_ms(directory, host='node', n_files=16):
-    """Measure small-file metadata + cold-read latency (ms) via stat+open+DONTNEED+read(4KB)*n_files to detect degraded shared storage."""
-    d = os.path.expanduser(str(directory))
-    if not os.path.isdir(d):
-        raise FileNotFoundError(f'meta probe dir missing: {d}')
-    cnt = max(4, int(n_files))
-    safe_h = re.sub(r'[^A-Za-z0-9_.-]+', '_', str(host or 'node'))
-    mdir = os.path.join(d, f'.xk_io_meta.{safe_h}')
-    targets = []
+def small_files_ms(folder, host, count):
+    """How long this node takes to find, open and read `count` small files in a directory. Imports and datasets of images do that all the time."""
+    own = _probe_file(folder, 'meta', host)
+    paths = [os.path.join(own, f'f{i:02d}.bin') for i in range(count)]
     try:
-        os.makedirs(mdir, exist_ok=True)
-        payload = b'XKM0' * 1024
-        for i in range(cnt):
-            fp = os.path.join(mdir, f'f{i:02d}.bin')
-            if not os.path.isfile(fp) or os.path.getsize(fp) < 4096:
-                with open(fp, 'wb') as f:
-                    f.write(payload)
-            targets.append(fp)
+        os.makedirs(own, exist_ok=True)
+        for path in paths:
+            if not os.path.isfile(path) or os.path.getsize(path) < 4096:
+                with open(path, 'wb') as file:
+                    file.write(b'XKM0' * 1024)
     except OSError:
-        targets = []
+        paths = list(itertools.islice((entry.path for entry in os.scandir(folder) if entry.is_file()), count))
+    begin = time.monotonic()
+    for path in paths:
+        os.stat(path)
+        fd = os.open(path, os.O_RDONLY)
         try:
-            for e in os.scandir(d):
-                if e.is_file(follow_symlinks=True):
-                    targets.append(e.path)
-                    if len(targets) >= cnt:
-                        break
-        except OSError:
-            pass
-    if not targets:
-        return 0.0
-    t0 = time.monotonic()
-    for fp in targets:
-        os.stat(fp)
-        fd = os.open(fp, os.O_RDONLY)
-        try:
-            if hasattr(os, 'posix_fadvise') and hasattr(os, 'POSIX_FADV_DONTNEED'):
-                try:
-                    os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
-                except OSError:
-                    pass
+            _uncache(fd)
             os.read(fd, 4096)
-            if hasattr(os, 'posix_fadvise') and hasattr(os, 'POSIX_FADV_DONTNEED'):
-                try:
-                    os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
-                except OSError:
-                    pass
         finally:
             os.close(fd)
-    return round((time.monotonic() - t0) * 1000.0, 1)
+    return round((time.monotonic() - begin) * 1000, 1)
+
+
+def storage_limits(cfg):
+    """From which speed on storage is slow (min, max), does hardly work (stall) or is good again (resume), and how many measurements in a row count."""
+    least, most = float(cfg.get('min_mb_s', 12.0)), float(cfg.get('meta_max_ms', 800.0))
+    speeds = dict(min_mb_s=least, stall_mb_s=min(2.0, least), resume_mb_s=max(least * 1.5, 20.0),
+                  meta_max_ms=most, meta_stall_ms=max(2000.0, most * 2), meta_resume_ms=min(400.0, most * 0.6))
+    return {**{key: float(cfg.get(key, value)) for key, value in speeds.items()},
+            **{key: max(1, int(cfg.get(key, 2))) for key in ('pause_rounds', 'resume_rounds')}}
+
+
+def judge_storage(seen, before, limits):
+    """Whether the node should start no more jobs (`paused`), and why. `seen`: the last measurement. `before`: the last judgment.
+    It pauses at once if the storage hardly works, and after `pause_rounds` slow measurements. It goes on after `resume_rounds` good ones in a row."""
+    mb_s, meta_ms = seen['mb_s'], seen['meta_ms'] or 0.0
+    why = [seen['err']] if seen['err'] else []
+    if not why and mb_s < limits['min_mb_s']:
+        why.append(f"read {mb_s} MB/s < {limits['min_mb_s']:g} MB/s")
+    if not seen['err'] and meta_ms > limits['meta_max_ms']:
+        why.append(f"meta {meta_ms} ms > {limits['meta_max_ms']:g} ms")
+    stalled = bool(seen['err']) or mb_s < limits['stall_mb_s'] or meta_ms >= limits['meta_stall_ms']
+    good = not why and meta_ms <= limits['meta_resume_ms']
+    good_streak = before.get('good_streak', 0) + 1 if good else 0
+    bad_streak = before.get('bad_streak', 0)
+    if why:
+        bad_streak += 1
+    elif good and mb_s >= limits['resume_mb_s']:        # a storage that goes up and down does not get here, and is paused in the end
+        bad_streak = 0
+    if stalled or why and bad_streak >= limits['pause_rounds']:
+        paused = True
+    else:
+        paused = bool(before.get('paused')) and good_streak < limits['resume_rounds']
+    return dict(seen, **limits, ok=not why, stalled=stalled, paused=paused, status='IO_DEGRADED' if paused else 'degraded' if why else 'ok',
+                err='; '.join(why)[:160], bad_streak=bad_streak, good_streak=good_streak)
 
 
 class StorageMixin:
-    def io_probe_paths(self):
-        """Shared/network storage paths to probe: use explicit io_probe config if set, else auto-detect network mounts under work/data/XP_DATA."""
-        cfg_io = self.cfg.get('io_probe')
-        if cfg_io is False or (isinstance(cfg_io, dict) and cfg_io.get('enabled') is False):
-            return []
-        paths = []
-        if isinstance(cfg_io, list):
-            paths.extend(str(x) for x in cfg_io if x)
-        elif isinstance(cfg_io, dict):
-            for x in (cfg_io.get('paths') or ()):
-                if x:
-                    paths.append(str(x))
-            if cfg_io.get('path'):
-                paths.append(str(cfg_io['path']))
-        if not paths:
-            xp_data = (self.cfg.get('env') or {}).get('XP_DATA') or ''
-            cands = [getattr(self, 'work', ''), getattr(self, 'data', ''), xp_data]
-            paths = detect_net_fs_paths([c for c in cands if c], dedup_mount=True)
-        out = []
-        for p in paths:
-            ep = os.path.expanduser(str(p))
-            if ep not in out:
-                out.append(ep)
-        return out
+    def _io_probe(self):
+        """`io_probe` of the node: a table of settings, only the directories, or false to measure nothing."""
+        given = self.cfg.get('io_probe')
+        if isinstance(given, dict):
+            return given
+        return dict(enabled=given is not False, paths=given if isinstance(given, list) else [], interval_s=self.cfg.get('io_probe_interval_s', 30))
 
-    def run_io_probe(self, now=None, probe_fn=None, meta_fn=None):
-        """Single-flight background probe for shared-storage read throughput and small-file metadata latency.
-        Marks IO_DEGRADED immediately on timeout, read < stall_mb_s, or metadata >= meta_stall_ms, or after pause_rounds degraded probes;
-        auto-resumes after resume_rounds healthy probes without blocking heartbeats."""
-        paths = self.io_probe_paths()
-        if not paths:
-            return getattr(self, 'io_health', None)
-        tnow = time.time() if now is None else float(now)
-        cfg_io = self.cfg.get('io_probe') if isinstance(self.cfg.get('io_probe'), dict) else {}
-        min_mb_s = float(cfg_io.get('min_mb_s', 12.0))
-        stall_mb_s = float(cfg_io.get('stall_mb_s', min(2.0, min_mb_s)))
-        resume_mb_s = float(cfg_io.get('resume_mb_s', max(min_mb_s * 1.5, 20.0)))
-        pause_rounds = max(1, int(cfg_io.get('pause_rounds', 2)))
-        resume_rounds = max(1, int(cfg_io.get('resume_rounds', 2)))
-        probe_mb = float(cfg_io.get('probe_mb', 4.0))
-        probe_bytes = int(probe_mb * 1024 * 1024)
-        timeout_s = float(cfg_io.get('timeout_s', 6.0))
-        meta_files = int(cfg_io.get('meta_files', 16))
-        meta_max_ms = float(cfg_io.get('meta_max_ms', 800.0))
-        meta_stall_ms = float(cfg_io.get('meta_stall_ms', max(2000.0, meta_max_ms * 2.0)))
-        meta_resume_ms = float(cfg_io.get('meta_resume_ms', min(400.0, meta_max_ms * 0.6)))
+    def _storage_paths(self):
+        """The directories to measure: those in `io_probe`, or the workspace and the data directory if they are on network storage."""
+        cfg = self._io_probe()
+        named = [os.path.expanduser(str(path)) for path in (*(cfg.get('paths') or ()), cfg.get('path')) if path]
+        if named:
+            return list(dict.fromkeys(named))
+        own = (os.path.expanduser(os.path.expandvars(str(path))) for path in (self.work, (self.cfg.get('env') or {}).get('XP_DATA')) if path)
+        return network_paths(path for path in own if not _is_missing(path))     # a missing workspace is made again when a job needs it
 
-        prev = dict(getattr(self, 'io_health', None) or {})
-        was_paused = bool(prev.get('paused'))
+    def _measure_storage(self, seen):
+        """Put the slowest answers of all directories into `seen`, and while one of them hangs, its path. Leaves it empty if there are none."""
+        cfg, mb_s, meta_ms, slowest, err = self._io_probe(), None, None, '', ''
+        size, files = max(2**20, int(float(cfg.get('probe_mb', 4.0)) * 2**20)), int(cfg.get('meta_files', 16))
+        for path in self._storage_paths():
+            seen['path'] = path
+            try:
+                speed = read_mb_s(path, self.host, size)
+                ms = small_files_ms(path, self.host, max(4, files)) if files > 0 else None
+            except Exception as exc:  # noqa: BLE001
+                mb_s, slowest, err = 0.0, path, f'{type(exc).__name__}: {exc}'
+                break
+            if mb_s is None or speed < mb_s:
+                mb_s, slowest = speed, path
+            if ms is not None and (meta_ms is None or ms > meta_ms):
+                meta_ms = ms
+                if mb_s >= float(cfg.get('min_mb_s', 12.0)):
+                    slowest = path
+        if slowest:
+            seen.update(mb_s=mb_s, meta_ms=meta_ms, path=slowest, err=err)
+        else:
+            seen.clear()
 
-        def _apply(ok, stalled, worst_mb, worst_path, err, worst_meta=None):
-            meta_healthy = (worst_meta is None) or (worst_meta <= meta_resume_ms)
-            mb_healthy = (worst_mb is None) or (worst_mb >= resume_mb_s)
-            fully_healthy = bool(ok and mb_healthy and meta_healthy)
-            prev_bad = int(prev.get('bad_streak') or 0)
-            if not ok:
-                bad_s = prev_bad + 1
-            elif fully_healthy:
-                bad_s = 0
-            else:
-                # Keep bad_streak in the hysteresis band (min_mb_s <= mb_s < resume_mb_s) so jitter does not bypass pausing.
-                bad_s = prev_bad
-            # Resume once throughput is back >= min_mb_s and metadata <= meta_resume_ms for resume_rounds; bad_streak resets only at >= resume_mb_s.
-            recovered = bool(ok and ((worst_mb is None) or (worst_mb >= min_mb_s)) and meta_healthy)
-            good_s = (int(prev.get('good_streak') or 0) + 1) if recovered else 0
-            if stalled or (not ok and bad_s >= pause_rounds):
-                paused = True
-            elif was_paused:
-                paused = not (good_s >= resume_rounds)
-            else:
-                paused = False
-            read_s = round(probe_mb / worst_mb, 2) if (worst_mb is not None and worst_mb > 0) else None
-            rec = dict(
-                ok=ok, paused=paused, stalled=bool(stalled),
-                status='IO_DEGRADED' if paused else ('degraded' if not ok else 'ok'),
-                mb_s=worst_mb, read_s=read_s, meta_ms=worst_meta, path=worst_path,
-                min_mb_s=min_mb_s, stall_mb_s=stall_mb_s, resume_mb_s=resume_mb_s,
-                meta_max_ms=meta_max_ms, meta_stall_ms=meta_stall_ms, meta_resume_ms=meta_resume_ms,
-                resume_rounds=resume_rounds,
-                err=err[:160] if err else '',
-                bad_streak=bad_s, good_streak=good_s, ts=round(tnow, 1),
-            )
-            self.io_health = rec
-            if paused and not was_paused:
-                print(json.dumps(dict(event='NAS_IO_STALL', host=getattr(self, 'host', ''), **rec)), flush=True)
-            elif not paused and was_paused:
-                print(json.dumps(dict(event='NAS_IO_RECOVERED', host=getattr(self, 'host', ''), **rec)), flush=True)
-            return rec
-
-        prev_th = getattr(self, '_io_probe_thread', None)
-        if prev_th is not None and prev_th.is_alive():
-            return _apply(False, True, 0.0, prev.get('path') or paths[0], f'probe thread still hung (> {timeout_s:g}s)')
-
-        run_default_meta = (probe_fn is None and meta_fn is None and meta_files > 0)
-        fn = probe_fn or (lambda p: measure_dir_read_mb_s(p, host=getattr(self, 'host', 'node'), probe_bytes=probe_bytes))
-        mfn = meta_fn or ((lambda p: measure_dir_meta_ms(p, host=getattr(self, 'host', 'node'), n_files=meta_files)) if run_default_meta else None)
-        res_box = {}
-        done = threading.Event()
-
-        def _worker():
-            worst_mb, worst_meta, worst_path, err = None, None, paths[0], ''
-            for p in paths:
-                try:
-                    raw_r = fn(p)
-                    if isinstance(raw_r, (tuple, list)) and len(raw_r) >= 3:
-                        mb_s, _, m_ms = raw_r[0], raw_r[1], raw_r[2]
-                    else:
-                        mb_s = raw_r[0]
-                        m_ms = mfn(p) if mfn is not None else None
-                    mb_s = round(float(mb_s), 2)
-                    if m_ms is not None:
-                        m_ms = round(float(m_ms), 1)
-                    if worst_mb is None or mb_s < worst_mb:
-                        worst_mb, worst_path = mb_s, p
-                    if m_ms is not None and (worst_meta is None or m_ms > worst_meta):
-                        worst_meta = m_ms
-                        if worst_mb is None or worst_mb >= min_mb_s:
-                            worst_path = p
-                except Exception as exc:  # noqa: BLE001
-                    worst_mb, worst_path, err = 0.0, p, f'{type(exc).__name__}: {exc}'
-                    break
-            res_box['out'] = (worst_mb, worst_meta, worst_path, err)
-            done.set()
-
-        th = threading.Thread(target=_worker, name='xk-io-probe', daemon=True)
-        self._io_probe_thread = th
-        th.start()
-        if not done.wait(max(0.05, timeout_s)):
-            return _apply(False, True, 0.0, paths[0], f'timeout after {timeout_s:g}s')
-        worst_mb, worst_meta, worst_path, err = res_box.get('out') or (0.0, None, paths[0], 'no probe output')
-        if err:
-            return _apply(False, True, 0.0, worst_path, err, worst_meta)
-        if worst_mb is None and worst_meta is None:
-            return _apply(True, False, None, worst_path, '', None)
-        mb_stall = (worst_mb is not None and worst_mb < stall_mb_s)
-        meta_stall = (worst_meta is not None and worst_meta >= meta_stall_ms)
-        stalled = bool(mb_stall or meta_stall)
-        mb_ok = (worst_mb is None or worst_mb >= min_mb_s)
-        meta_ok = (worst_meta is None or worst_meta <= meta_max_ms)
-        ok = bool(mb_ok and meta_ok)
-        why_parts = []
-        if not mb_ok:
-            why_parts.append(f'read {worst_mb} MB/s < {min_mb_s:g} MB/s')
-        if not meta_ok:
-            why_parts.append(f'meta {worst_meta} ms > {meta_max_ms:g} ms')
-        return _apply(ok, stalled, worst_mb, worst_path, '; '.join(why_parts), worst_meta)
+    def probe_storage(self, now):
+        """Measure shared storage, and say in self.io_health whether the node should start no more jobs until it is faster."""
+        cfg, before = self._io_probe(), self.io_health or {}
+        if cfg.get('enabled') is False:
+            return
+        timeout_s = float(cfg.get('timeout_s', 6.0))
+        seen = dict(mb_s=0.0, meta_ms=None, path=before.get('path') or '', err=f'no answer within {timeout_s:g} s')
+        self._probe_thread.run(lambda: self._measure_storage(seen), timeout_s)
+        if not seen:                # there is no shared storage
+            return
+        self.io_health = found = dict(judge_storage(dict(seen), before, storage_limits(cfg)), ts=round(now, 1))
+        if found['paused'] != bool(before.get('paused')):
+            _safe_log(dict(found, event='NAS_IO_STALL' if found['paused'] else 'NAS_IO_RECOVERED', host=self.host))
 
 
 # -------------------- core.py: The x-sched agent: python3 agent.py agent.json
@@ -4498,7 +4143,10 @@ def _settle_root(root):
     return path
 
 
-class Agent(GpuMixin, TelemetryMixin, StorageMixin, StaleProcessMixin, CapabilityMixin, ProtectMixin, CodeSyncMixin, JobEnvMixin, FailureMixin, RunnerMixin):
+class Agent(RunnerMixin, CodeSyncMixin, JobEnvMixin, JobProcessMixin, JobUsageMixin, FailureMixin, GpuMixin, TelemetryMixin, ProtectMixin, StorageMixin,
+            StaleProcessMixin, CapabilityMixin):
+    proc = '/proc'      # where Linux describes its processes. A Mac has nothing there, and a test something made up
+
     def __init__(self, cfg_path: str):
         self.cfg_path = os.path.abspath(cfg_path)
         cfg = self.cfg = json.load(open(cfg_path))
@@ -4526,10 +4174,13 @@ class Agent(GpuMixin, TelemetryMixin, StorageMixin, StaleProcessMixin, Capabilit
         self.lock = threading.RLock()
         self.jobs, self.procs, self.waiting, self.stages, self.handled = {}, {}, {}, {}, set()
         self.outbox = _read_json(os.path.join(self.root, 'outbox.json'), []) or []
-        self.acks, self.gs, self.mem, self.caps, self.seq = set(), None, {}, [], 0
+        self.acks, self.gs, self.mem, self.memrow, self.caps, self.seq = set(), None, {}, None, [], 0
         self.connected, self.oom_last = False, 0.0
         # Wake monitor immediately on job events or process exit instead of waiting for the next sample_s tick.
         self.wake = threading.Event()
+        self.d_zombies, self._proc_cpu_hist, self._d_state_hist = [], {}, {}      # old processes to report, and what the last look at them has seen
+        self._scan_thread, self._scan_hangs = MayHang(), False
+        self.io_health, self._probe_thread = None, MayHang()                      # what the last measurement of shared storage has found
         self.sha = hashlib.sha256(open(os.path.abspath(__file__), 'rb').read()).hexdigest()
         self.adopt()
 
@@ -4611,13 +4262,13 @@ class Agent(GpuMixin, TelemetryMixin, StorageMixin, StaleProcessMixin, Capabilit
                     pool=c.get('pool', 'pool:' + self.host), cpu=cpu_c, ram_gib=c.get('ram_gib', 0),
                     paused=self.paused(), caps=hb_caps, cards=cards, running=running, agent_sha=self.sha,
                     acquire_cost=c.get('acquire_cost', 0), boot_s=c.get('boot_s', 0), quota_group=c.get('quota_group', ''),
-                    release_idle_s=c.get('release_idle_s', 600), mem=getattr(self, 'memrow', None), shared_pools=c.get('shared_pools', []),
+                    release_idle_s=c.get('release_idle_s', 600), mem=self.memrow, shared_pools=c.get('shared_pools', []),
                     cpu_phys=(float(c.get('cpu_phys') or cpu_c) if is_remote
                               else (c.get('cpu_phys') or getattr(self, 'cpu_view', (None, None))[1] or os.cpu_count() or 0)),   # cfg override for emulation/containers
                     load1m=(None if is_remote else getattr(self, 'host_load1m', None)),
-                    d_zombies=([] if is_remote else (getattr(self, 'd_zombies', None) or [])),
+                    d_zombies=[] if is_remote else self.d_zombies,
                     disk_write_err=getattr(self, '_disk_write_err', None),
-                    io_health=getattr(self, 'io_health', None),
+                    io_health=self.io_health,
                     **({'nvml_mismatch': self.nvml_mismatch} if getattr(self, 'nvml_mismatch', None) else {}),
                     pause_reason=self.pause_reason())
 
@@ -4807,7 +4458,8 @@ class Agent(GpuMixin, TelemetryMixin, StorageMixin, StaleProcessMixin, Capabilit
     def monitor(self):
         # Two cadences: immediate wakeups (emit / job exit) do cheap reap + sync(0);
         # every sample_s runs full sampling, memory protection, and SIGKILL escalation.
-        caps_ts, last_full, period = 0.0, 0.0, float(self.cfg.get('sample_s', 5))
+        last_full, period = 0.0, float(self.cfg.get('sample_s', 5))
+        looked, probed, caps_ts = 0.0, 0.0, 0.0         # when it last looked for strays, measured the storage, and asked what the node can do
         while True:
             self.wake.clear()
             now = time.time()
@@ -4818,33 +4470,29 @@ class Agent(GpuMixin, TelemetryMixin, StorageMixin, StaleProcessMixin, Capabilit
                     with self.lock:
                         pids = [j['pid'] for j in self.jobs.values() if j.get('pid')]
                     try:
-                        self._mem_pre = group_mem_gib(pids)
+                        self._measured = measure_jobs(pids, self.proc)
                     except Exception:  # noqa: BLE001 — fall back to in-lock scan on failure
-                        self._mem_pre = None
+                        self._measured = None
                     now = time.time()
                 with self.lock:
                     self.reap()
                     if full:
                         last_full = now
+                        self.kill_after_grace(now)
                         self.sample(now)
                         self.memory_protect(now)
                         for j in self.jobs.values():
-                            if j.get('term_at') and not j.get('kill_at') and now - j['term_at'] >= 20 and j.get('pid') and group_alive(j['pid']):
-                                self._signal_job(j, signal.SIGKILL)
-                                j['kill_at'] = now
                             if not j.get('array'):
                                 self.save_job(j)
-                if full and now - getattr(self, '_strays_ts', 0) > float(self.cfg.get('strays_s', 300)):
-                    self._strays_ts = now        # reap detached strays left by finished attempts (age >= strays_min_age_s)
+                if full and now - looked > float(self.cfg.get('strays_s', 300)):
+                    looked = now
                     with self.lock:
-                        self.reap_strays(None, min_age=float(self.cfg.get('strays_min_age_s', 600)))
-                        jmap = {int(j['pid']): (j.get('name', ''), j.get('line', '')) for j in self.jobs.values() if j.get('pid')}
-                    self.run_d_zombie_scan(jmap)
-                if full and now - getattr(self, '_io_probe_ts', 0) > float(
-                    (self.cfg.get('io_probe') or {}).get('interval_s', 30) if isinstance(self.cfg.get('io_probe'), dict) else self.cfg.get('io_probe_interval_s', 30)
-                ):
-                    self._io_probe_ts = now
-                    self.run_io_probe(now)
+                        self.stop_strays(float(self.cfg.get('strays_min_age_s', 600)))
+                        jobs = {j['pid']: (j.get('name', ''), j.get('line', '')) for j in self.jobs.values() if j.get('pid')}
+                    self.update_stale_processes(jobs)
+                if full and now - probed > float(self._io_probe().get('interval_s', 30)):
+                    probed = now
+                    self.probe_storage(now)
                 if full and now - caps_ts > float(self.cfg.get('caps_interval_s', 600)):
                     caps_ts = now
                     threading.Thread(target=self.detect_capabilities, daemon=True).start()
@@ -4888,7 +4536,7 @@ class Agent(GpuMixin, TelemetryMixin, StorageMixin, StaleProcessMixin, Capabilit
             lock.flush()
         except OSError:
             pass
-        self._mem_pre = {}      # skip PSS scan on initial tick so startup heartbeats are immediate; monitor fills it on first cycle
+        self._measured = {}     # skip PSS scan on initial tick so startup heartbeats are immediate; monitor fills it on first cycle
         self.sample(time.time())
         threading.Thread(target=self.monitor, daemon=True).start()
         threading.Thread(target=self.telemetry_loop, daemon=True).start()

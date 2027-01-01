@@ -11,7 +11,9 @@ Usage: python -m x_sched.kernel.hub hub.json
 from __future__ import annotations
 
 import collections
+import contextlib
 import dataclasses
+import fcntl
 import hashlib
 import hmac
 import json
@@ -36,7 +38,7 @@ from .hub_breaker import FamilyBreaker
 from .hub_calibration import HubCalibrationMixin
 from .hub_code import HubCodeMixin
 from .hub_drive import DriveLeaseCoordinator
-from .hub_http import note_silence, offline_now, run_hub_main
+from .hub_http import listen
 from .hub_inputs import HubInputsMixin
 from .hub_metrics import HubMetricsMixin, new_shadow_counters
 from .hub_ops import HubOpsMixin
@@ -48,6 +50,7 @@ from .hub_relay import HubRelayMixin
 from .hub_snapshot import HubSnapshotMixin
 from .hub_submit import HubSubmitMixin
 from .hub_uplink import HubUplinkMixin
+from .hub_why import note_silence, offline_now
 from .lifecycle import transition_task
 from .schema import ALIVE, DB, GPU_CPU_MIN, TERMINAL, Artifact, Attempt, Slot, norm_pools
 from .solver_plugins import task_kind
@@ -750,12 +753,36 @@ class Hub(HubUplinkMixin, HubSubmitMixin, HubOpsMixin, HubAttemptsMixin, HubArra
             self.revivers[cmd] = subprocess.Popen(run, shell=True, start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
+def only_hub(path):
+    """Take the lock that lets only one Hub run: the open file that holds it, or BlockingIOError if another Hub does.
+
+    A script that starts the Hub may have the lock already. Then it passes the number of its open file in XK_LOCK_FD."""
+    lock = open(path, 'a')
+    with contextlib.suppress(ValueError, OSError):
+        if os.path.sameopenfile(theirs := int(os.environ.get('XK_LOCK_FD', '')), lock.fileno()):
+            lock = open(theirs, 'a')
+    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    return lock
+
+
 def main(argv=None):
-    """Run the hub: `python -m x_sched.kernel.hub hub.json` (argv follows sys.argv: argv[1] is the config path)."""
+    """Run the Hub: `python -m x_sched.kernel.hub hub.json`. `argv` is like sys.argv."""
     argv = sys.argv if argv is None else argv
     if len(argv) < 2:
         raise SystemExit('usage: python -m x_sched.kernel.hub <hub.json>')
-    return run_hub_main(argv, Hub)
+    with open(argv[1]) as fh:
+        cfg = json.load(fh)
+    base = os.path.dirname(os.path.abspath(argv[1]))
+    try:
+        lock = only_hub(os.path.join(base, 'hub.lock'))
+    except BlockingIOError:
+        print(json.dumps(dict(event='hub_already_running', cfg=argv[1])), flush=True)
+        return
+    with lock:
+        hub, addresses = Hub(cfg, base), cfg.get('listen', '127.0.0.1:18800')
+        for address in [addresses] if isinstance(addresses, str) else addresses:
+            listen(hub, address)
+        hub.loop()
 
 
 if __name__ == '__main__':

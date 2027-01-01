@@ -16,8 +16,9 @@ from support.hubs import HubCase
 
 from x_sched import cli, mcp_server
 from x_sched.client import hub_api, job_spec, send_code
-from x_sched.cluster import cluster_json, deploy
-from x_sched.kernel import colab, hub_http, job_env, schema
+from x_sched.cluster import cluster_json
+from x_sched.cluster.nodes import add_node
+from x_sched.kernel import colab, hub_why, job_env, schema
 
 
 class VariablesTests(unittest.TestCase):
@@ -99,7 +100,7 @@ class HubTests(HubCase):
         res = self.hub.op_submit([dict(name="j", script="true\n", header={"gpu_gib": 0, "env_vars": {"LR": 0.5, "HF_TOKEN": "s3cret"}})], self.now)
         self.assertEqual(res["accepted"], ["j"], res)
         self.assertEqual(self.hub.tasks["j"].hdr["env_vars"], {"LR": "0.5", "HF_TOKEN": "s3cret"})
-        for doc in (hub_http.show(self.hub, "j"), self.hub.op_update("j", dict(priority=3, actor="me"))):
+        for doc in (hub_why.show(self.hub, "j"), self.hub.op_update("j", dict(priority=3, actor="me"))):
             self.assertNotIn("s3cret", json.dumps(doc))
             self.assertEqual((doc.get("task") or doc)["hdr"]["env_vars"], {"LR": "0.5", "HF_TOKEN": "(hidden)"})
         self.assertEqual(self.hub.tasks["j"].hdr["env_vars"]["HF_TOKEN"], "s3cret", "the job still gets it")
@@ -214,7 +215,7 @@ class LiveTests(ClusterCase):
         self.addCleanup(os.chdir, os.getcwd())
         os.chdir(self.home)                                               # where Python does not find x-sched by chance
         self.start(panel=False)
-        deploy.add_node_to_cluster("gpu01")
+        add_node("gpu01")
         proj = self.home / "proj"
         proj.mkdir()
         (proj / "t.py").write_text('import os\nopen("said", "w").write(f"{os.environ[\'LR\']} {os.environ[\'MY_TOKEN\']}")\n')

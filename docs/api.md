@@ -22,7 +22,9 @@ reply\n<X-XK-Sig of the request>\n<HTTP status>\n<SHA256_HEX(RAW_BODY)>
 
 Clients must check it before using a reply. Any local account can listen on the Hub's port while the Hub or its SSH tunnel is down, and an agent runs what its Hub tells it to. The bundled agent, CLI, MCP server and dashboard reject replies without a valid signature.
 
-Principals listed in `hub.json -> admins` (default `["admin", "panel"]`) may call mutating admin endpoints (`/v1/submit`, `/v1/cancel`, `/v1/retry`, `/v1/update`, `/v1/family`, `/v1/stage`, `/v1/policy`, `/v1/portable`, `POST /v1/code`). Non-admin host principals may only poll, post telemetry, lease array items, fetch code/agent bundles, and read status endpoints.
+The names in `hub.json -> admins` (default `["admin", "panel"]`) may make every request. A node may poll and report telemetry for itself, take and report the items of a job, use the write leases for cloud storage, fetch code, and read everything else. It may not change jobs, the policy or artifacts (`403`).
+
+An error has the reason in `error`. Its status is `400` if the request makes no sense, `401` without a valid signature, `403` if the caller may not do this, and `404` if there is no such address, or no job for `GET /v1/task/NAME`. Other requests about an unknown job answer `400`, and `GET /v1/why/NAME` answers `200` with an `error`. The body of a request has to be a JSON object.
 
 ---
 
@@ -132,7 +134,7 @@ Request body:
 Response: `{"accepted": ["train-vit-s0"], "rejected": {}, "warnings": {}}`.
 
 - Task names must match `[\w.@+-]{1,160}`.
-- Submission gates (`pin_policy`, `perf_gate`, plus any registered custom gates) run according to the active `policy_profile`.
+- The Hub checks the reasons of pins, as the active `policy_profile` says. The performance gate and gates of your own run in `xctl submit` and `xctl plan`, before they send the jobs.
 
 ### `POST /v1/cancel`
 
@@ -164,7 +166,9 @@ Inspects or mutates per-family circuit-breaker holds and Colab failure blocks.
 
 ---
 
-## Policy, Staging, and Portability (Admin Only)
+## Policy, Staging, and Portability
+
+Every key may read the policy and fetch code. Only admins may change something.
 
 ### `GET /v1/policy` and `POST /v1/policy`
 

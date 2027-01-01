@@ -51,6 +51,8 @@ Submission governance is controlled by `policy_profile` (`x_sched/gates/profiles
 
 `strict_outputs` checks `# outputs=` more strictly. All files there have to be written by the job, so each job needs a directory of its own, and `# expect_files=` is the exact number of files.
 
+`perf_gate` also looks for `cp -a` or `cp -r` from shared storage: `/storage/`, `/mnt/nas/`, and the directories in `extra_abs_roots`, a list in `cluster.json`.
+
 `script_path_guard` and `strict_outputs` in `cluster.json -> defaults` override the profile. Run `x-sched up` after changing them. The environment variables below do not affect them.
 
 Resolution precedence (highest to lowest):
@@ -136,13 +138,14 @@ Custom gates implement `name: str` and `check(specs: list[dict], ctx: dict) -> G
 | `code_sync` | `bool` | `false` | `true` if the workspace belongs to x-sched alone: the code of a job is always unpacked there and may replace any file. |
 | `pool`, `shared_pools` | `str`, `list[str]` | required, `[]` | Primary local storage pool and directly readable shared pools. |
 | `slot_mode` | `str` | `"owned"` | `"owned"`, `"shared"`, or `"reserve"`. |
-| `gpu_source` | `str` | `"nvidia-smi:"` | Telemetry source (`"nvidia-smi:"`, `"statusfile:/path"`, or `""` for virtual/CPU-only hosts). |
+| `gpu_source` | `str` | `"nvidia-smi:"` | Where the readings of the GPUs come from: `"nvidia-smi:"`, `""` on a node without GPUs, or `"statusfile:/path"` if another program writes them, at least every 3 minutes: `{"ts": 1767225600, "gpus": {"0": {"mem_used_mib": 1024, "util_pct": 35, "external_mib": 0}}}`. `external_mib` is what others than the jobs of x-sched use. |
 | `telemetry_statusfile` | `str` | `""` | Optional read-only GPU telemetry JSON (reports util/VRAM without altering `acquirable` state). |
 | `cpu`, `ram_gib` | `int`, `float` | auto | Declared host CPU cores and RAM capacity. |
 | `mem_floor_gib` | `float` | auto | Available host RAM floor below which `memory_protect()` intervenes (sacrificing CPU jobs before GPU jobs). |
 | `disk_path`, `disk_min_gb` | `str`, `float` | `""`, `0` | The node starts no jobs while this disk has less free space (GiB). `x-sched up` enters the workspace and `disk_floor_gib` of `cluster.json`, which is `1` by default. |
 | `extra_disk_floors` | `dict[str, float]` | `{}` | The same for other disks, e.g. `{"/home": 30}`. Set by `disk_floors_gib` in `cluster.json`. |
-| `protected_processes` | `list[str]` | `[]` | Parts of the command lines of processes to leave out when the node reports orphaned or hanging ones, such as daemons and long-running servers. x-sched never stops a process that is not a job. In `cluster.json`, put it into `agent_extra` of the node. |
+| `io_probe` | `dict`, `list[str]` or `false` | on for network storage | If the workspace or `XP_DATA` is on NFS, Lustre or the like, the node reads 4 MiB and 16 small files there every 30 seconds. For this it keeps `.xk_io_probe.<node>.bin` and `.xk_io_meta.<node>/` in that directory. It starts no new jobs while the storage is slow: twice in a row less than 12 MB/s (`min_mb_s`), or more than 800 ms for the small files (`meta_max_ms`). Once is enough if it hardly works: less than 2 MB/s, 2 seconds for the small files, an error, or no answer within 6 seconds (`timeout_s`). Nodes with the same `shared_pools` wait too. A list, or `paths` in the table, names other directories, and `false` turns this off. In `cluster.json`, put it into `agent_extra` of the node. |
+| `protected_processes` | `list[str]` | `[]` | Parts of the command lines of processes to leave out when the node reports orphaned or hanging ones, such as daemons and long-running servers. Of a hanging process only the name counts, like `python3`, because Linux can let whoever reads its command line hang, too. x-sched never stops a process that is not a job. In `cluster.json`, put it into `agent_extra` of the node. |
 | `auto_update` | `bool` | `true` | Automatically fetch updated `agent.py` from Hub when `agent_sha` changes and `os.execv` without killing running jobs. |
 | `master_addr`, `master_port` | `str`, `int` | `"127.0.0.1"`, ephemeral | Optional DDP `MASTER_ADDR` / `MASTER_PORT` overrides for multi-GPU gang launches. |
 | `gpus` | `dict[str, dict]` | `{}` | GPU inventory (`{"0": {"total_gib": 80, "limit_gib": 78, "tier": "80g"}}`); rendered from the node's `gpus` in `cluster.json`. Without it the agent offers no GPU slots. |

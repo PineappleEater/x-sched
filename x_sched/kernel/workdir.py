@@ -138,6 +138,9 @@ def workspace_headers(header: dict) -> list[str]:
     return [k for k in WORKSPACE_HEADERS if header.get(k) and header[k] != ['none']]
 
 
+LOCATION = ('workdir', 'venv', 'code_dir', 'place', 'dir_id', 'dir_files', 'dir_needs')
+
+
 def task_fields(h: dict) -> dict:
     """Check the location headers of a submission and return those to store with the task."""
     out = {}

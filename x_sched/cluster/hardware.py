@@ -7,7 +7,7 @@ import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from . import cluster_json, connections, render
+from . import cluster_json, connections
 
 # ---------------------------------------------------------------- Hardware probe & ergonomic node management
 _PROBE_PY = connections.USED_PY + r"""
@@ -134,7 +134,7 @@ def probe_nodes(doc: dict, ssh_bin: str = "ssh") -> tuple[dict[str, str], dict[s
         found = pool.map(lambda n: probe_host_hardware(str(n.get("ssh") or ""), ssh_bin=ssh_bin, port=hub_port if n.get("ssh") else 0), nodes.values())
         for (name, node), hw in zip(nodes.items(), found):
             if hw.get("ok"):
-                if said := update_hardware(node, hw, name + render.config_arg(Path(doc["state_dir"]).expanduser() / "cluster.json")):
+                if said := update_hardware(node, hw, name + cluster_json.config_arg(Path(doc["state_dir"]).expanduser() / "cluster.json")):
                     notes[name] = "; ".join(said)
                 if hw.get("free_port", hub_port) not in (0, hub_port):
                     node["tunnel_port"] = hw["free_port"]

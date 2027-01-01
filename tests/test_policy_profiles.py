@@ -21,7 +21,7 @@ from support.hubs import new_hub
 from x_sched import cli
 from x_sched.client import checks
 from x_sched.cluster import cluster_json, deploy, render
-from x_sched.gates import perf_gate, profiles, registry
+from x_sched.gates import profiles, registry
 from x_sched.gates.registry import Gate, GateRegistry, GateResult
 from x_sched.kernel import xctl
 
@@ -124,11 +124,8 @@ class OutOfBoxAndProfileSwitchTests(unittest.TestCase):
             os.environ.pop(k, None)
         cluster_json.reset_profile_cache()
         registry.reset()
-        self._old_grace = perf_gate.GRACE_DIGEST
-        perf_gate.GRACE_DIGEST = False
 
     def tearDown(self):
-        perf_gate.GRACE_DIGEST = self._old_grace
         os.environ.clear()
         os.environ.update(self._saved_env)
         cluster_json.reset_profile_cache()

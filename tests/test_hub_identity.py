@@ -21,6 +21,7 @@ from support.agents import new_agent
 from support.home import new_folder
 
 from x_sched.cluster import cluster_json, connections, daemons, deploy, render
+from x_sched.cluster.nodes import remove_node
 from x_sched.kernel import agent as A
 from x_sched.panel.auth import login_token, probe
 
@@ -279,6 +280,6 @@ class ClusterLifecycleTests(unittest.TestCase):
         path.write_text(json.dumps(doc))
         self.assertEqual(connections.manage_tunnels(path, action="check")[0]["status"], "down")
         self.assertEqual(deploy.stop_cluster(path)["stopped"], [])
-        self.assertTrue(deploy.remove_node_from_cluster("gpu01", config_path=path)["ok"])
+        self.assertTrue(remove_node("gpu01", config_path=path)["ok"])
         self.assertIsNone(other.poll())
         self.assertFalse((state / "pids" / "hub.pid").exists())
