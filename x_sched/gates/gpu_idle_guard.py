@@ -17,7 +17,7 @@ import shlex
 import subprocess
 import sys
 import time
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager, nullcontext, suppress
 
 from ..client import hub_api
 from ..cluster import cluster_json
@@ -28,12 +28,21 @@ from .waste_rules import GOOD_BUSY, IO_STALL_D_STREAK_S, IO_STALL_PROGRESS_MIN, 
 ALERT_COOLDOWN_MIN = 60
 HOLD_MIN_JOBS = 2
 IO_STALL_ROUNDS = 2                      # so many times in a row, or it is not worth an alert
-PYSPY_CANDIDATES = ('py-spy', '/root/miniconda3/bin/py-spy', '$HOME/.local/bin/py-spy', '/root/.local/bin/py-spy', '$HOME/miniconda3/bin/py-spy')
+PYSPY_CANDIDATES = ('py-spy', '$HOME/.local/bin/py-spy', '$HOME/miniconda3/bin/py-spy')
 
 
 # ---------------------------------------------------------------- What it remembers
 def state_path(ws=None, name='idle_families'):
-    return os.path.join(ws or cluster_json.state_dir(), '_xpool', 'perf', name + '.json')
+    return os.path.join(ws or cluster_json.state_dir(), 'guard', name + '.json')
+
+
+def take_over_old_files(ws):
+    """Up to 3.4 they were in _xpool/perf. Without them, the guard would not end the holds that it has begun."""
+    folder = os.path.dirname(state_path(ws))
+    with suppress(OSError):
+        if not os.path.exists(folder):
+            os.rename(os.path.join(ws or cluster_json.state_dir(), '_xpool', 'perf'), folder)
+            os.rmdir(os.path.join(ws or cluster_json.state_dir(), '_xpool'))
 
 
 def load(ws=None):
@@ -48,6 +57,7 @@ def save(marks, ws=None):
 @contextmanager
 def _writer(ws):
     """Lets only one guard at a time change the files and the holds: True, or False if another one is at work."""
+    take_over_old_files(ws)
     path = state_path(ws, 'guard')[:-len('json')] + 'lock'
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, 'a') as lock:

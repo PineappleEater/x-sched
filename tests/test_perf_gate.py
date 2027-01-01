@@ -276,7 +276,7 @@ class IdleFamilyTests(GateCase):
     def setUp(self):
         super().setUp()
         self.mark = time.time() - 1000
-        folder = self.root / 'state' / '_xpool' / 'perf'
+        folder = self.root / 'state' / 'guard'
         folder.mkdir(parents=True)
         (folder / 'idle_families.json').write_text(json.dumps({'tune': dict(first_ts=self.mark, evidence=[dict(task='tune-v1', gpu_busy=0.04, cores=1, granted=16)])}))
 

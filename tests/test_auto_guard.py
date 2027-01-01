@@ -144,6 +144,21 @@ class AutoGuardTests(unittest.TestCase):
             self.assertEqual(auto_guard.ensure(result)["status"], "disabled")
             spawn.assert_not_called()
 
+    def test_up_replaces_the_guard_of_an_older_version(self):
+        for folder in ("pids", "logs", "_xpool/perf"):
+            (self.state / folder).mkdir(parents=True)
+        (self.state / "_xpool/perf/idle_families.json").write_text('{"train": {"line": "vision"}}')
+        cluster = dict(state_dir=str(self.state), hub={"url": "http://127.0.0.1:1"})
+        self.addCleanup(auto_guard.ensure, cluster, disabled=True)
+        old = auto_guard.ensure(cluster)
+        self.assertEqual((old["status"], auto_guard.ensure(cluster)), ("started", dict(status="already_running", pid=old["pid"])))
+        self.assertEqual(gpu_idle_guard.load(self.state), {"train": {"line": "vision"}}, "what 3.4 has marked")
+        (self.state / "pids/guard.started").write_text("started by an older version")
+        new = auto_guard.ensure(cluster)
+        self.assertEqual((new["status"], daemons.pid_alive(old["pid"]), daemons.pid_alive(new["pid"])), ("restarted", False, True))
+        self.assertEqual(auto_guard.ensure(cluster, disabled=True), {"status": "disabled"})
+        self.assertEqual((daemons.pid_alive(new["pid"]), (self.state / "pids/guard.pid").exists()), (False, False))
+
     def test_up_reuses_one_guard_and_down_stops_it(self):
         config = self.state / "cluster.json"
         config.write_text(json.dumps({"state_dir": str(self.state)}))
