@@ -1,0 +1,2 @@
+# The agent is built from x_sched/agent_src/ (see CONTRIBUTING.md). GitHub folds it in reviews.
+x_sched/kernel/agent.py linguist-generated=true

@@ -333,29 +333,3 @@ class Engine:
             if src:
                 out[k] = src
         return out
-
-
-# ---------------------------------------------------------------- Hub integration glue
-def for_xcluster(hub, state):
-    """Create an Engine wired to hub persistence and critical redline alerts."""
-    return Engine(state, save=lambda t: hub.save('task', t),
-                  alert=lambda g, m: hub.alert(f'halving_refused:{g}', 'crit', m),
-                  persist=lambda st: hub.db.put('kv', 'halving', st))
-
-
-def xc_round(hub, now):
-    """Per-tick hub hook: ingest halving reports from attempt receipts, evaluate rungs, and cancel eliminated tasks."""
-    seen = hub.__dict__.setdefault('_hv_seen', {})
-    for a in list(hub.attempts.values()):
-        rep = (a.receipt or {}).get('halving')
-        if rep and seen.get(a.id) != rep and (a.state in ('starting', 'running') or now - (a.finished_ts or 0) < 600):
-            seen[a.id] = rep
-            hub.hv.report(hub.tasks.get(a.task), rep, a.started_ts or None, now)
-    for k in [k for k in seen if k not in hub.attempts]:
-        del seen[k]
-    started = {a.task: a.started_ts for a in hub.attempts.values() if a.state == 'running' and a.started_ts}
-
-    def cancel(e):
-        hub.op_cancel(e['task'], now, e['reason'])
-        hub.log('halving_elim', **{k: e[k] for k in ('task', 'group', 'rung', 'metric', 'rank', 'n', 'threshold', 'late', 'reason')})
-    return hub.hv.tick(hub.tasks.values(), started, now, cancel)

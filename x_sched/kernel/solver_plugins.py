@@ -177,14 +177,6 @@ class EvalCtx:
         self.slot = None
         self.usage = None
 
-    @classmethod
-    def for_host_static(cls, pools, host) -> EvalCtx:
-        ctx = cls()
-        ctx.pools = pools
-        ctx.hname = host.name
-        ctx.host = host
-        return ctx
-
     def init_task(self, rnd, task, pools, eligible_hosts=None) -> EvalCtx:
         P = rnd.P
         rq = task.req

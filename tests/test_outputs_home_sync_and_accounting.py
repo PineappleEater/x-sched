@@ -14,6 +14,7 @@ _HAS_NUMPY = importlib.util.find_spec("numpy") is not None
 
 from x_sched.kernel import agent as A  # noqa: E402
 from x_sched.kernel import hub as H  # noqa: E402
+from x_sched.kernel import hub_http  # noqa: E402
 from x_sched.kernel import relay as R  # noqa: E402
 from x_sched.kernel import xctl as XC  # noqa: E402
 from test_calib_pin import add_host, mk_hub, run_att, submit  # noqa: E402
@@ -54,7 +55,7 @@ class OutputsHomeSyncAccountingTests(unittest.TestCase):
         self.assertEqual(self.hub.line_home('proj-sub'), 'pool:a')
         t2 = submit(self.hub, 'proj-d1', self.now, line='proj-sub', gpu_gib=12.0, outputs=['runs/d1/m.json'])
         t2.hdr['sync'] = dict(state='synced', pool='pool:a', work_dir='/work/a', paths=['/work/a/runs/d1/m.json'])
-        sh = H.show(self.hub, 'proj-d1')
+        sh = hub_http.show(self.hub, 'proj-d1')
         self.assertEqual(sh['output_locations']['paths'], ['/work/a/runs/d1/m.json'])
 
     def test_sibling_journal_resume_merges_and_backfills(self):

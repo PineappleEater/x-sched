@@ -16,7 +16,7 @@ from pathlib import Path
 from own_home import setUpModule  # noqa: F401
 
 from x_sched import cli as xcli
-from x_sched.kernel import cluster, view, xctl
+from x_sched.kernel import cluster, xctl
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -113,23 +113,6 @@ class ClusterConfigAndDeployTests(unittest.TestCase):
             doc = json.loads(path.read_text(encoding="utf-8"))
             self.assertTrue(created)
             self.assertEqual({doc["hub"]["work"], *(n["work"] for n in doc["nodes"].values())}, {str(Path(td).resolve() / "workspace")})
-
-    def test_normalize_line_rules_and_prefixes(self):
-        prof = {
-            "line_rules": [
-                {"target": "alpha2", "lines": ["alpha2", "legacy-alpha"], "prefixes": ["a2-"]},
-                {"target": "med", "prefixes": ["med-", "ecg-"]},
-                {"target": "vis", "prefixes": ["vis-", "img-"], "only_when_empty": True},
-            ],
-            "line_prefixes": {"nlp-": "nlp"},
-        }
-        self.assertEqual(cluster.normalize_line("legacy-alpha", "foo", profile=prof), "alpha2")
-        self.assertEqual(cluster.normalize_line("vis", "a2-run1", profile=prof), "alpha2")
-        self.assertEqual(cluster.normalize_line("nlp", "ecg-eval", profile=prof), "med")
-        # `only_when_empty: True` must NOT override an explicit non-empty line
-        self.assertEqual(cluster.normalize_line("nlp", "vis-probe", profile=prof), "nlp")
-        self.assertEqual(cluster.normalize_line("other", "xp-xp-vis-probe", profile=prof), "vis")
-        self.assertEqual(cluster.normalize_line("", "nlp-bert", profile=prof), "nlp")
 
     def test_perf_gate_mode_warn_vs_enforce(self):
         with tempfile.TemporaryDirectory() as td:
@@ -315,13 +298,11 @@ class ClusterConfigAndDeployTests(unittest.TestCase):
         import subprocess
         probe = (
             "import types\n"
-            "from x_sched.kernel import colab, portable, runstats, view, xctl\n"
+            "from x_sched.kernel import colab, portable, runstats, xctl\n"
             "assert isinstance(colab.RCLONE, str) and colab.RCLONE\n"
             "assert isinstance(colab.TOKEN_CONF, str) and colab.TOKEN_CONF\n"
             "assert runstats._default_stats_remote() == ''\n"
             "assert xctl._cluster_mod() is not None\n"
-            "assert view.PANEL_TO_XK == {}\n"
-            "assert view.line_tag('ml', 'ml-1') == 'ml'\n"
             "class DummyHub(portable.PortableHub):\n"
             "    def __init__(self):\n"
             "        self.cfg = {'relay': {'home_alias': {'pool:shared': 'pool:main'}}}\n"

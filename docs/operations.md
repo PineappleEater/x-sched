@@ -1,6 +1,6 @@
 # Operations, Rollout, and Troubleshooting
 
-## 1. Production Layout
+## Production Layout
 
 Keep **code** and **private cluster state** separate:
 
@@ -35,28 +35,20 @@ x-sched opens connections of its own, also if your terminals share one (`Control
 
 Ports that your configuration forwards for a node (`LocalForward`, for example for a notebook) are also open while x-sched is connected to it. A terminal that forwards them too warns that they are in use. If you do not want that, give x-sched a `Host` entry of its own.
 
-### Zero-Downtime Code Updates
+### Updating x-sched
 
 ```bash
-CS_TARGET_HOST=my-hub-host \
-CS_TARGET_DIR=~/x-sched \
-CS_HUB_CONFIG=~/.xkernel/hub.json \
-bash scripts/deploy_prod.sh
+pip install -U x-sched
+x-sched up
 ```
 
-Deployment steps:
-1. Pulls the target branch/tag on the Hub host (`git pull --ff-only`).
-2. Runs the unit test suite before touching the running Hub.
-3. Restarts the Hub process while remote node agents keep active jobs running untouched.
-4. Connected agents observe the new `agent_sha` on their next `/v1/poll` heartbeat, verify SHA-256, and self-update via `os.execv` without interrupting running jobs.
+`up` restarts the Hub, the dashboard and the agent on this machine if they belong to another version. The agents on the other nodes then update themselves as soon as no array job is running there. Jobs keep running. Only the items of an array that are in progress on this machine start again.
 
-### Rollback
+In a Git checkout, run `git pull --ff-only`, then `x-sched down` and `x-sched up`. Between two releases the version number stays the same, so `up` alone cannot tell that the code is newer.
 
-Because `~/.xkernel/hub.db` is backward-compatible across point releases (and v3 transparently migrates legacy `Task.hdr` rows into `Task.status` on load), rolling back to a tagged release is:
+### Going Back to an Older Version
 
-```bash
-CS_TARGET_HOST=my-hub-host CS_TARGET_DIR=~/x-sched CS_BRANCH=v2.2.0 bash scripts/deploy_prod.sh
-```
+Older versions can read the job database `~/.xkernel/hub.db` too: install the version that you want and run `x-sched up`.
 
 Agents newer than 3.4.1 ignore a Hub that does not sign its replies, and `x-sched up` of an older version does not replace a running agent. To go back to 3.4.1 or older with pip, stop the agents first. Running jobs continue.
 
@@ -69,7 +61,7 @@ x-sched up
 
 ---
 
-## 2. Monitoring and Day-2 Commands
+## Monitoring and Day-2 Commands
 
 ```bash
 # Hub liveness probe (loopback only, no auth headers needed; returns 200 or 503)
@@ -97,6 +89,10 @@ x-sched stats build && x-sched stats node
 x-sched audit                         # writes its report to ~/.xkernel/efficiency
 ```
 
+### The Waste Monitor
+
+`x-sched up` starts one local monitor per cluster. It reads the Hub once a minute. To opt out, use `x-sched up --no-guard`, `XK_AUTO_GUARD=0` or `defaults.auto_guard=false`. Stop it with `x-sched down`. A manual tick shares its writer lock. Retire any previous site-specific guard schedule or disable the built-in guard. Check `logs/guard.log` in your cluster state directory. Active jobs continue during a family hold. Startup, missing samples and unassignable activity delay or suppress automatic decisions.
+
 ### Alert and Audit Hooks
 
 Gates, the Hub, and the Colab provider report through `x_sched.kernel.hooks`:
@@ -108,9 +104,50 @@ By default both log via Python `logging` (`x_sched.hooks`) and append JSONL reco
 
 ---
 
-## 3. Shadow-Mode Rollout Guide: Switching `legacy` -> `cost`
+## Sweeps
 
-`x-sched` v3 keeps `scoring='legacy'` as the default soft scorer so upgrades are behavior-preserving. Follow these steps to evaluate and switch a live cluster to the unified seconds-based cost model (`scoring='cost'`, documented in [docs/cost-model.md](cost-model.md)):
+`x-sched run --sweep "configs/*.yaml" -- python train.py` appends `--config PATH` for each file. Place `{config}` explicitly to use another argument format. The jobs run in the current directory, on nodes that have it. Names include a path digest. A nonzero exit may mean partial admission. Inspect the per-job results with `--json` before submitting more work. Plain CPU jobs request one core by default. Use `--cpu` for larger reservations.
+
+## Cooperative checkpoints
+
+Set the guaranteed GPU count and the external-pressure threshold per host in Rules. On a four-card machine with two guaranteed cards, the other two are eligible when total memory use crosses your threshold and external process memory is positively attributed. The threshold is a fraction (0.8 for 80%). The monitor asks the newest eligible task for a checkpoint. Each task must explicitly opt in. The agent never kills a task to force a checkpoint.
+
+Use a unique regular file below `XP_WORK` and a single-GPU job. At a safe step boundary, save every component needed for an exact restart, including the optimizer, RNG and sampler. The illustration uses a counter only.
+
+```bash
+#!/usr/bin/env bash
+# gpu_gib=4
+# resumable=1
+# checkpoint_files=counter-a.json
+# elastic_yield=1
+set -eu
+cd "$XP_WORK"
+exec python3 - <<'PY'
+import json, os, time
+from pathlib import Path
+
+checkpoint = Path("counter-a.json")
+resume = os.environ["XK_RESUME_FROM"]
+step = json.loads(Path(resume).read_text()) if resume else 0
+while step < 120:
+    time.sleep(1)  # replace with one training step
+    step += 1
+    if Path(os.environ["XK_YIELD_FILE"]).exists():
+        tmp = checkpoint.with_suffix(".tmp")
+        tmp.write_text(json.dumps(step))
+        os.replace(tmp, checkpoint)
+        raise SystemExit(85)
+print(step)
+PY
+```
+
+Submit the file with `x-sched run --name counter-a -- counter.sh`. Use an upgraded Hub and agent. The worker confirms a new, nonempty replacement tied to this attempt before automatic requeue. Recovery stays on the original host, checks the saved file identity and avoids the pressured card while external use persists. The application validates checkpoint contents. A missing or changed checkpoint causes a failure that requires inspection. Arrays, wrapped execution and multi-GPU jobs do not participate.
+
+---
+
+## Shadow-Mode Rollout Guide: Switching `legacy` -> `cost`
+
+`scoring='legacy'` is the default soft scorer, so that an upgrade does not change where jobs run. Follow these steps to evaluate and switch a live cluster to the unified seconds-based cost model (`scoring='cost'`, documented in [docs/cost-model.md](cost-model.md)):
 
 ### Step 1: Offline Replay in the Simulator
 
@@ -170,7 +207,7 @@ Reverting is a single config change back to `"scoring": "legacy"` and Hub restar
 
 ---
 
-## 4. Troubleshooting
+## Troubleshooting
 
 | Symptom | Diagnosis | Resolution |
 |---|---|---|
@@ -188,72 +225,6 @@ Reverting is a single config change back to `"scoring": "legacy"` and Hub restar
 | Task rejected with `touches excluded segment` | `script_path_guard` is on (default under `strict-lab`). | Point the script at a non-test path, or set `defaults.script_path_guard` to `false` in `cluster.json`, then run `x-sched up`. |
 | A job ends as `outputs_missing` although its exit code is 0 | It wrote no new file to one of its `# outputs=`, fewer files than `# expect_files=`, or another version of a file is already at `# home=`. `x-sched why <job>` says which. | Fix the path or the script, then run `x-sched ctl retry <job>`. If only the copy failed, move the old file away and run `x-sched ctl portable sync <job>`, which does not run the job again. |
 | `x-sched why` says that a node is `paused` because of its disk | The disk has less free space than `disk_floor_gib` (or `disk_floors_gib`) in the node's settings. | Free some space, or change the limit in `cluster.json` and run `x-sched up`. |
-| WSL2 agent hangs inside `bwrap` | WSL2 kernel network-namespace deadlock with `bwrap --unshare-net`. | Ensure the node is running v3 `agent.py` (which probes `bwrap --share-net` and injects a PATH guard automatically). |
+| WSL2 agent hangs inside `bwrap` | WSL2 kernel network-namespace deadlock with `bwrap --unshare-net`. | Run `x-sched up`. The current agent probes `bwrap --share-net` and puts a guard on the `PATH`. |
 | A daemon of yours is reported as an orphaned process | A process that is not a job has used the CPU for more than a day. x-sched only reports it, and never stops it. | To leave it out, add a part of its command line to `"agent_extra": {"protected_processes": []}` in the settings of the node, and run `x-sched up`. |
 | Hub refuses to start (`hub_already_running`) | Another Hub holds `hub.lock` (`flock`). | Check `curl http://127.0.0.1:18800/v1/health` or `ps` before removing stale wrappers. |
-
----
-
-## 5. Frequently Asked Questions
-
-### How does `x-sched` differ from Slurm?
-
-Slurm is designed for dedicated HPC clusters administered with root privileges (`munge`, `slurmctld`, `slurmd`) and excels at large multi-node MPI/NCCL jobs. `x-sched` requires zero root access and zero third-party packages, connects heterogeneous machines over standard SSH user accounts, tracks external non-pool users on shared lab servers, and provides live GPU lending (`use` / `lent` / `off`) without draining whole nodes. If you run multi-node distributed training across a dedicated HPC cluster with root access, use Slurm.
-
-### How does `x-sched` differ from SkyPilot and dstack?
-
-SkyPilot and dstack focus on provisioning and managing cloud GPU VMs across AWS, GCP, Azure, Lambda, and RunPod (including spot recovery and multi-node cloud jobs). `x-sched` focuses on turning hardware a lab already has — personal workstations, shared multi-GPU servers with colleagues, plus optional elastic cloud overflow via `Provider` hooks — into a single measurement-calibrated queue with co-location learning, host OOM protection, and waste detection. If your workload is primarily cloud-VM provisioning or multi-cloud spot orchestration, use SkyPilot or dstack.
-
-### How does `x-sched` differ from Ray?
-
-Ray is a distributed Python execution framework (actors, Ray Train, Ray Data, Ray Serve) suited to fine-grained distributed training, RL rollouts, and model serving inside a unified Ray cluster. `x-sched` is a lightweight batch job pool that launches arbitrary shell/Python/PyTorch scripts across loosely coupled SSH machines with different filesystems and shared colleagues. You can run a single-host Ray or `torchrun` job inside an `x-sched` `--gpus N` allocation, while multi-node Ray clusters are managed by Ray itself.
-
-### Can I run multi-node distributed training with `x-sched`?
-
-Not directly. `x-sched` v3 supports **single-host multi-GPU gang scheduling** (`--gpus N`, e.g., 2, 4, or 8 GPUs on one server with `CUDA_VISIBLE_DEVICES`, `XP_GPUS`, `MASTER_ADDR`, and `MASTER_PORT`), which covers the vast majority of small-lab workloads. Multi-node distributed training across separate hosts is intentionally out of scope.
-
-### Do I have to use `perf_gate` receipts and `pin_reason` enums?
-
-No. In v3, the default `policy_profile` is `"default"` (`perf_gate_mode="off"`, `pin_gate_mode="off"`). Jobs submit immediately without `# kind=`, `# perf_receipt=`, or `# pin_reason=`. Those checks are strictly opt-in via `--policy-profile warn` or `--policy-profile strict-lab`.
-
-
-## Sweeps and monitoring
-
-`x-sched up` starts one local monitor per cluster. It reads the Hub once a minute. To opt out, use `x-sched up --no-guard`, `XK_AUTO_GUARD=0` or `defaults.auto_guard=false`. Stop it with `x-sched down`. A manual tick shares its writer lock. Retire any previous site-specific guard schedule or disable the built-in guard. Check `logs/guard.log` in your cluster state directory. Active jobs continue during a family hold. Startup, missing samples and unassignable activity delay or suppress automatic decisions.
-
-`x-sched run --sweep "configs/*.yaml" -- python train.py` appends `--config PATH` for each file. Place `{config}` explicitly to use another argument format. The jobs run in the current directory, on nodes that have it. Names include a path digest. A nonzero exit may mean partial admission. Inspect the per-job results with `--json` before submitting more work. Plain CPU jobs request one core by default. Use `--cpu` for larger reservations.
-
-## Cooperative checkpoints
-
-Set the guaranteed GPU count and the external-pressure threshold per host in Rules. On a four-card machine with two guaranteed cards, the other two are eligible when total memory use crosses your threshold and external process memory is positively attributed. The threshold is a fraction (0.8 for 80%). The monitor asks the newest eligible task for a checkpoint. Each task must explicitly opt in. The agent never kills a task to force a checkpoint.
-
-Use a unique regular file below `XP_WORK` and a single-GPU job. At a safe step boundary, save every component needed for an exact restart, including the optimizer, RNG and sampler. The illustration uses a counter only.
-
-```bash
-#!/usr/bin/env bash
-# gpu_gib=4
-# resumable=1
-# checkpoint_files=counter-a.json
-# elastic_yield=1
-set -eu
-cd "$XP_WORK"
-exec python3 - <<'PY'
-import json, os, time
-from pathlib import Path
-
-checkpoint = Path("counter-a.json")
-resume = os.environ["XK_RESUME_FROM"]
-step = json.loads(Path(resume).read_text()) if resume else 0
-while step < 120:
-    time.sleep(1)  # replace with one training step
-    step += 1
-    if Path(os.environ["XK_YIELD_FILE"]).exists():
-        tmp = checkpoint.with_suffix(".tmp")
-        tmp.write_text(json.dumps(step))
-        os.replace(tmp, checkpoint)
-        raise SystemExit(85)
-print(step)
-PY
-```
-
-Submit the file with `x-sched run --name counter-a -- counter.sh`. Use an upgraded Hub and agent. The worker confirms a new, nonempty replacement tied to this attempt before automatic requeue. Recovery stays on the original host, checks the saved file identity and avoids the pressured card while external use persists. The application validates checkpoint contents. A missing or changed checkpoint causes a failure that requires inspection. Arrays, wrapped execution and multi-GPU jobs do not participate.

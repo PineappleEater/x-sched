@@ -44,7 +44,7 @@ requests sent to it, for example job commands, but cannot answer them.
 
 ## Deployment Security Notes
 
-- **Keep secrets and deployment facts out of Git**: HMAC keys (`admin.key`, `agent.key`),
+- **Keep secrets and deployment facts out of Git**: HMAC keys (`admin.key`, `panel.key` and one `<node>.key` per node),
   `cluster.json`, host addresses, and private denylists belong in `~/.xkernel/` (or another
   local directory outside the repository), never in committed files.
 - **Bind to loopback and tunnel remote nodes**: bind `hub` and `panel` to `127.0.0.1` and

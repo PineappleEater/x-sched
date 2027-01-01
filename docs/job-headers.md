@@ -62,6 +62,7 @@ Parsing rules (`x_sched/kernel/schema.py:header()`):
 | `# venv=` | `str` | active one | Virtual or conda environment to use with `# workdir=` and `x-sched run`. Relative paths start at the job's directory. |
 | `# needs_files=` | `list[str]` | `[]` | Relative paths under `$XP_WORK` required before launch (must not start with `/` or contain `..`). |
 | `# checkpoint_files=` | `list[str]` | `[]` | Relative checkpoint paths under `$XP_WORK` required for resume (must not start with `/` or contain `..`). |
+| `# elastic_yield=` | `0 \| 1` | `0` | The job saves a checkpoint and makes room when somebody else needs the GPU ([details](operations.md#cooperative-checkpoints)). Needs `# resumable=1` and one `# checkpoint_files=`. |
 | `# code=` | `list[str]` | `[]` | Paths to send with the job besides the files that the script uses, relative to the directory you submit from (`.` for the whole project, [details](concepts.md#10-where-a-job-runs)). |
 | `# code_sha=` | `str` | `""` | SHA-256 of an already-uploaded code tarball (usually populated by `xctl submit`). |
 | `# env=` | `str` | `""` | Locked Python environment tag under `envs/<tag>/` (rebuilt or staged automatically as `env:<tag>`). |
@@ -124,6 +125,8 @@ When `agent.py` launches an attempt, it exports the following environment variab
 | `XP_CPU`, `XP_CPU_DECLARED` | `"8"`, `"8"` | Effective granted CPU cores and originally declared cores (also sets `OMP_NUM_THREADS`, `MKL_NUM_THREADS`, `OPENBLAS_NUM_THREADS`, `TORCH_NUM_THREADS`, `OMP_WAIT_POLICY=PASSIVE`, `TOKENIZERS_PARALLELISM=false`). |
 | `XP_WORK`, `XP_MACHINE`, `XP_JOB`, `XP_JOB_BASE` | `"/data/ws"`, `"gpu01"`, `"train-f0"`, `"train-f0"` | Directory the job runs in ([details](concepts.md#10-where-a-job-runs)), host identity, task name, and base job name. |
 | `XK_TASK`, `XK_ATTEMPT` | `"train-f0"`, `"train-f0~1"` | Task ID and current attempt ID. |
+| `XP_LOCAL_HOST` | `"127.0.0.1"` | Address for a server that only this node uses. On WSL2 with mirrored networking it is `127.0.0.2`. |
+| `XK_YIELD_FILE`, `XK_RESUME_FROM` | paths | Only with `# elastic_yield=1`: the file whose presence asks for a checkpoint, and the checkpoint to continue from, or an empty string ([details](operations.md#cooperative-checkpoints)). |
 | `JOB_PROGRESS`, `XK_CHECKPOINT_FILE`, `XP_PEAK_FILE` | `~/.xkernel/agent-.../progress/...json` | Paths for optional structured progress, checkpoint, and peak-memory reporting. |
 
 ## Example Script

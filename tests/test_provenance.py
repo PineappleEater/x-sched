@@ -8,7 +8,6 @@ import unittest
 
 from x_sched.kernel import provenance as P  # noqa: E402
 from x_sched.kernel import xctl  # noqa: E402
-from x_sched.kernel import view as V  # noqa: E402
 from test_calib_pin import mk_hub, add_host, submit, run_att, round_  # noqa: E402
 
 
@@ -86,7 +85,7 @@ class ProvenanceTests(unittest.TestCase):
             round_(hub, now)
             vt = hub.view['tasks']['prov-1']
             self.assertEqual(vt['issuer_session'], 'antigravity:aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee')
-            self.assertEqual(V._prov(vt)['submitted_via'], 'direct')
+            self.assertEqual(vt['submitted_via'], 'direct')
         finally:
             hub.db.con.close()
 

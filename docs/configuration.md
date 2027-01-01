@@ -24,7 +24,7 @@ Search order for `load_cluster_profile()`:
 | `nodes` | `dict[str, dict]` | Per-host definitions (key = host name). Fields: `ssh` (`""` for local), `pool`, `shared_pools`, `work` (default `"~/workspace"`), `data`, `slot_mode` (`"owned"` \| `"shared"` \| `"reserve"`), `tunnel` (`bool`), `tunnel_port` (the port of the Hub as seen from the node, if another program there uses `hub.listen`; x-sched chooses it), `baseline_cards`, `prime`, `cpu`, `ram_gib`, `mem_floor_gib`, `disk_floor_gib` (the node starts no jobs while the disk of `work` has less free space, default `1`), `disk_floors_gib` (the same for other disks, e.g. `{"/data": 50}`), `quota_group`, `extra_path`, `capabilities`, `gpu_source`, `label`, `mode`, `allowed_gpus`, `retired`, `gpus` (per-GPU `total_gib` / `limit_gib`, the most that x-sched may use of it / `tier` / `name`, filled in by `x-sched node add`; GPUs that you remove from it are not used), `gpu_total_gib`, `tier`, `env` (extra job environment), `code_sync`, `agent_extra` (any other `agent.json` key). |
 | `code_exclude` | `list[str]` | Regular expressions for paths that are never sent with a job, for example `["(^\|/)private/"]` ([details](concepts.md#10-where-a-job-runs)). |
 | `lines` | `dict[str, float]` | Project line fair-share weights (for example `{"vision": 1.0, "llm": 1.5}`). |
-| `line_rules`, `line_exact`, `line_prefixes` | `list` / `dict` | Automatic line-name normalization rules applied to incoming jobs. |
+| `line_prefixes` | `dict[str, str]` | The line under which the dashboard shows jobs that name none, by the start of their names (for example `{"ecg-": "cardio"}`). `lines` has to list this line, too. |
 | `line_home` | `dict[str, str]` | Default home storage pool per line for `# outputs=` sync. |
 | `home_alias` | `dict[str, str]` | Maps read-only shared pools to writable home pools for `# home=`. |
 | `host_aliases`, `policy_twins` | `dict` | Optional Hub hostname -> display/policy name mapping and twin-host policy sharing. |
@@ -33,7 +33,6 @@ Search order for `load_cluster_profile()`:
 | `relay` | `dict` | Relay settings (`local_pools`, `home_alias`, `drive_write_max`). |
 | `colab` | `dict` | Elastic Colab settings (`deny_inputs`, `extra_red_patterns`, `rclone`, `rclone_conf`, `rclone_remote`, `drive_exclude_restricted_lines`, `helpers`). |
 | `gates` | `list[str]` | Custom submission gate module specs (for example `["my_pkg.gates:BudgetGate"]`). |
-| `ui` | `dict` | Panel display hints (`panel_to_xk`, `skip_hosts`, `own_whole_hosts`). |
 | `hub_extra` | `dict` | Additional keys merged directly into generated `hub.json` (for example `solver_shadow`, `privacy_hard_exclude`, `providers`). `"revive": {}` keeps the Hub from connecting silent nodes again on its own. |
 
 ---
@@ -173,5 +172,3 @@ Live mutable policy stored at `hub.json -> policy_path` (edited atomically via `
 ## 7. `dashboard.json` (Optional Panel Config)
 
 Generated as `dashboard.config.json` by `x-sched render` / `x-sched up` (and passed to the panel automatically), or passed via `--dash-config` to `x-sched panel`: defines `order` (machine card order), `machines` (display labels, `subtitle`, `gpu_count`, `cpu_total`, `own_whole`, `retired`, `allowed_gpus`), and `lines` (`id`, `name`, `dark`, `light`, `prefixes`). Bundled `i18n.json` is merged automatically when `i18n` is omitted.
-
-See [examples/single-machine/](../examples/single-machine/) and [examples/multi-node-lab/](../examples/multi-node-lab/) for complete templates.

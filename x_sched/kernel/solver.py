@@ -16,14 +16,9 @@ from __future__ import annotations
 import collections, heapq, math, re
 from .schema import Req, Decision
 from .solver_plugins import (
-    DRIVE, COLAB_CAP, COLAB_MAX_EST_S, COLAB_STABLE_S, COLAB_AUTO, _SOFT_CAPS, _NOSTAGE,
-    KINDS, HEAVY_KINDS, WHOLE_KINDS, FILL_KINDS,
-    _max_fit, stage_plan, _stage_block_reason,
-    Filter, EvalCtx,
-    CORE_STATIC_HOST_FILTERS, CORE_DYNAMIC_HOST_FILTERS, CORE_PRE_SLOT_FILTERS, CORE_POST_SLOT_FILTERS,
-    SolverProviderPlugin, ColabProviderPlugin, DEFAULT_PROVIDER_PLUGINS, build_filter_pipeline,
-    STATIC_HOST_FILTERS, DYNAMIC_HOST_FILTERS, HOST_FILTERS, SLOT_FILTERS,
-    legacy_score, cost_score, SCORERS, resolve_scoring,
+    DRIVE, COLAB_CAP, COLAB_STABLE_S, COLAB_AUTO, KINDS, HEAVY_KINDS, WHOLE_KINDS, FILL_KINDS, stage_plan, Filter,
+    EvalCtx, SolverProviderPlugin, ColabProviderPlugin, DEFAULT_PROVIDER_PLUGINS, build_filter_pipeline,
+    STATIC_HOST_FILTERS, DYNAMIC_HOST_FILTERS, HOST_FILTERS, SLOT_FILTERS, legacy_score, cost_score, resolve_scoring,
 )
 _COARSE_RE = re.compile(r'((?:^|(?<=-))(?:p\d+r\d+|v\d+(?:\.\d+)?|r\d+)(?=-|$))|\d+', re.I)
 
@@ -867,15 +862,6 @@ class _Round:
             if len(out) >= limit:
                 break
         return out
-
-    def heavy_min_vram(self):
-        """Map hosts reachable by pending heavy GPU tasks to the minimum requested VRAM."""
-        hp = self.heavy_pending_by_host()
-        return {n: min(c) for n, c in hp.items() if c}
-
-    def heavy_hosts(self):
-        """Hosts reachable by pending heavy GPU tasks (by pool/caps); used by eval/api to preserve empty cards."""
-        return set(self.heavy_min_vram())
 
     def oversized_hosts(self):
         """Hosts reachable by pending oversized GPU tasks (req.vram > h200_only_gib); lazily computed once per round."""

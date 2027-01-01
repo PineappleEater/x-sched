@@ -14,6 +14,8 @@ Zero-dependency (Python stdlib at import time, optional NumPy/PyTorch fast paths
 | [`paired_stats.py`](paired_stats.py) | Window-level bootstrap producing narrow CIs, or silent NaN/unmatched ID drops | `align_paired_records`, `paired_bootstrap_ci`, `paired_sign_flip_pvalue`, `format_paired_summary` |
 | [`shared_vllm.py`](shared_vllm.py) | Greedy vLLM full-GPU pre-allocation and unbounded REPL sandbox CPU oversubscription | `build_vllm_cmd`, `BoundedSandboxPool` |
 | [`torch_fast.py`](torch_fast.py) | Missing TF32/bf16, serial K-fold inference, Python-loop SciPy FFT/PSD, missing numerical checks | `enable_fast_torch`, `stack_folds_vmap`, `batched_fft_bandpass`, `batched_welch_psd`, `verify_numerical_equiv` |
+| [`train_runner.py`](train_runner.py) | Hidden waits for the GPU in the training loop, a newly pinned buffer per batch, VRAM left unused by a small micro-batch | `ZeroSyncGuard`, `PinBumpArena`, `choose_vram_config`, `run_perf_probe` |
+| [`pagecache_warm.py`](pagecache_warm.py) | Random reads of a memory-mapped dataset on a hard disk | `warm_mmap_pagecache` |
 | [`api_eval_runner.py`](api_eval_runner.py) | Partial-subject writes, budget overruns, and inaccurate draining ETA in concurrent API evals | `LockedBudgetLedger`, `tapered_concurrency_limit`, `compute_api_eta`, `run_subject_window_eval` |
 | [`fast_eval_primitives.py`](fast_eval_primitives.py) | Repeated prefill in multi-token eval, >15m serial multi-benchmark evals, recomputing frozen backbones across seeds, single-core CPU preproc | `kv_greedy_decode`, `merge_eval_shards`, `FrozenFeatureCache`, `parallel_cpu_map`, `project_perf_gate` |
 

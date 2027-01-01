@@ -4,6 +4,8 @@ Thank you for your interest in contributing to `x-sched`. By participating in th
 you agree to abide by the [Code of Conduct](CODE_OF_CONDUCT.md). To report a security
 vulnerability, follow [SECURITY.md](SECURITY.md) instead of opening a public issue.
 
+To find your way in the code, start with [Where Things Are](docs/architecture.md#where-things-are).
+
 ## Development Setup
 
 `x-sched` targets **Python 3.10+** and runs with zero third-party runtime dependencies.

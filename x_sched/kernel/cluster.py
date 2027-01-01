@@ -41,9 +41,6 @@ from .machine_policy import gpu_state
 
 HERE = Path(__file__).resolve().parent
 _CACHE: dict[str, object] = {"key": None, "doc": {}}
-_EMPTY_LINES = frozenset({"", "other", "xkernel", "none", "unknown"})
-
-
 def _candidate_paths(explicit: str | os.PathLike[str] | None = None) -> list[Path]:
     if explicit is not None:
         s = str(explicit).strip()
@@ -108,57 +105,10 @@ def reset_profile_cache() -> None:
     _CACHE["doc"] = {}
 
 
-def normalize_line(
-    line: str | None,
-    name: str = "",
-    profile: dict | None = None,
-    prefix_map: dict[str, str] | None = None,
-) -> str:
-    """Normalize project/line label from job `line` and `name` using `cluster.json` rules."""
-    prof = load_cluster_profile() if profile is None else profile
-    l = str(line or "").strip().lower()
-    n = re.sub(r"^(xp-)+", "", str(name or "").strip().lower())
-
-    # 1. Explicit ordered `line_rules` (supports both always-match and only_when_empty rules)
-    for rule in prof.get("line_rules") or ():
-        if not isinstance(rule, dict) or not rule.get("target"):
-            continue
-        target = str(rule["target"]).strip().lower()
-        if rule.get("only_when_empty") and l not in _EMPTY_LINES:
-            continue
-        lines_match = {str(x).strip().lower() for x in (rule.get("lines") or ())}
-        if l and l in lines_match:
-            return target
-        prefs = tuple(str(x).strip().lower() for x in (rule.get("prefixes") or ()) if str(x).strip())
-        if prefs and n.startswith(prefs):
-            return target
-
-    # 2. Exact alias map (`line_exact`: {"old-name": "canonical"})
-    exact = prof.get("line_exact") or {}
-    if l and l in exact:
-        return str(exact[l]).strip().lower()
-
-    if l and l not in _EMPTY_LINES:
-        return l
-
-    # 3. Simple prefix map (`prefix_map` arg or `cluster.json` `line_prefixes`)
-    pmap = prefix_map if prefix_map is not None else (prof.get("line_prefixes") or {})
-    for pref, target in pmap.items():
-        if pref and n.startswith(str(pref).lower()):
-            return str(target).strip().lower()
-
-    return l or "other"
-
-
 def policy_settings(profile: dict | None = None, hub_cfg: dict | None = None) -> dict[str, str]:
     """Return resolved ``{'policy_profile', 'perf_gate_mode', 'pin_gate_mode'}`` (defaults to ``default``/``off``)."""
     prof = load_cluster_profile() if profile is None else profile
     return policy_profiles.resolve_policy(cluster_profile=prof, hub_cfg=hub_cfg)
-
-
-def policy_profile_name(profile: dict | None = None, hub_cfg: dict | None = None) -> str:
-    """Return the active policy profile name (``'default' | 'warn' | 'strict-lab'``)."""
-    return policy_settings(profile=profile, hub_cfg=hub_cfg)["policy_profile"]
 
 
 def perf_gate_mode(profile: dict | None = None, hub_cfg: dict | None = None) -> str:
@@ -179,20 +129,6 @@ def stats_remote(profile: dict | None = None) -> str:
     prof = load_cluster_profile() if profile is None else profile
     hub = prof.get("hub") or {}
     return str(hub.get("stats_remote") or hub.get("ssh") or "").strip()
-
-
-def ui_settings(profile: dict | None = None) -> tuple[dict[str, str], tuple[str, ...], frozenset[str]]:
-    """Return `(panel_to_xk, skip_hosts, own_whole_hosts)` from `cluster.json`."""
-    prof = load_cluster_profile() if profile is None else profile
-    ui = prof.get("ui") or {}
-    panel_to_xk = {str(k): str(v) for k, v in (ui.get("panel_to_xk") or {}).items()}
-    skip_raw = ui.get("skip_hosts")
-    skip_hosts = tuple(str(x) for x in skip_raw) if isinstance(skip_raw, list) else ("colab",)
-    own_whole = frozenset(str(x) for x in (ui.get("own_whole_hosts") or ()))
-    for h, ncfg in (prof.get("nodes") or {}).items():
-        if isinstance(ncfg, dict) and str(ncfg.get("slot_mode") or "") == "owned":
-            own_whole |= {str(h)}
-    return panel_to_xk, skip_hosts, own_whole
 
 
 def ssh_aliases(profile: dict | None = None) -> dict[str, str | None]:
@@ -273,42 +209,6 @@ def booking_quota_group(profile: dict | None = None) -> str:
     return str(prof.get("booking_quota_group") or "").strip()
 
 
-def solver_defaults(profile: dict | None = None) -> dict[str, object]:
-    prof = load_cluster_profile() if profile is None else profile
-    slv = prof.get("solver") or {}
-    prime = tuple(str(x) for x in (slv.get("prime_hosts") or ()))
-    if not prime:
-        prime = tuple(str(h) for h, c in (prof.get("nodes") or {}).items() if isinstance(c, dict) and c.get("prime"))
-    base: dict[str, int] = {}
-    for h, c in (prof.get("nodes") or {}).items():
-        if isinstance(c, dict) and isinstance(c.get("baseline_cards"), int) and c["baseline_cards"] > 0:
-            base[str(h)] = int(c["baseline_cards"])
-    for k, v in (slv.get("host_baseline") or {}).items():
-        base[str(k)] = int(v)
-    cpu_ctrl = tuple(str(x) for x in (slv.get("cpu_control_hosts") or ()))
-    extra_mounts = tuple(str(x) for x in (prof.get("extra_disk_mounts") or ()))
-    return {
-        "colab_relay_pool": colab_relay_pool(prof),
-        "prime_hosts": prime,
-        "host_baseline": base,
-        "cpu_control_hosts": cpu_ctrl,
-        "extra_disk_mounts": extra_mounts,
-    }
-
-
-def abs_path_regex(profile: dict | None = None) -> re.Pattern[str]:
-    prof = load_cluster_profile() if profile is None else profile
-    roots = [
-        "data", "storage", "home", "root", "mnt", "nfs", "opt", "srv",
-        "scratch", "Users", "media", "public", "share", "workspace",
-    ]
-    for extra in prof.get("extra_abs_roots") or ():
-        s = str(extra).strip("/")
-        if s and s not in roots:
-            roots.append(s)
-    return re.compile(r"(?<![\w$}.~-])/(" + "|".join(roots) + r")(/|\b)")
-
-
 def colab_settings(profile: dict | None = None) -> dict[str, object]:
     prof = load_cluster_profile() if profile is None else profile
     c = dict(prof.get("colab") or {})
@@ -354,17 +254,6 @@ def profile_switch(key: str, profile: dict | None = None) -> bool:
     own = extra.get(key, (prof.get("defaults") or {}).get(key))
     name = policy_profiles.resolve_policy(cluster_profile=prof, hub_cfg=extra, env={})["policy_profile"]
     return bool(policy_profiles.PROFILES[name][key] if own is None else own)
-
-
-def ssh_gate_group(alias: str, profile: dict | None = None) -> str:
-    prof = load_cluster_profile() if profile is None else profile
-    for prefix in prof.get("ssh_gate_prefixes") or ():
-        p = str(prefix).strip("-")
-        if p and (alias == p or alias.startswith(p + "-")):
-            return p
-    if re.search(r"-(h200|nas)$", alias):
-        return alias.split("-", 1)[0]
-    return alias
 
 
 # ------------------------------------------------------------------ Compilation (`cluster.json` -> `~/.xkernel/*`)
@@ -454,10 +343,6 @@ def scaffold_cluster_doc(
         "lines": {"default": 1.0},
         "line_prefixes": {},
         "line_home": {},
-        "ui": {
-            "panel_to_xk": {},
-            "skip_hosts": ["colab"],
-        },
     }
 
 

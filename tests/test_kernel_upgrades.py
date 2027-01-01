@@ -16,6 +16,7 @@ from pathlib import Path
 
 
 from x_sched.kernel import hub as H
+from x_sched.kernel import hub_http
 from x_sched.kernel import resumable_transfer as rt
 from x_sched.kernel import runstats
 from x_sched.kernel import solver
@@ -44,7 +45,7 @@ class ArtifactLocalityAndHealthTests(PortableBase):
         self.assertNotIn("work:parent-train", tv2.artifacts_in)
 
     def test_health_endpoint_200_and_503_when_loop_stalled(self):
-        srv = H._ReusableHTTPServer(("127.0.0.1", 0), H.make_handler(self.hub))
+        srv = hub_http._ReusableHTTPServer(("127.0.0.1", 0), hub_http.make_handler(self.hub))
         port = srv.server_address[1]
         th = threading.Thread(target=srv.serve_forever, daemon=True)
         th.start()

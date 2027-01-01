@@ -1,18 +1,43 @@
 # Architecture
 
-`x-sched` v3 separates **scheduling decisions**, **control-plane state**, **elastic providers**, **node execution**, **submission governance**, **offline simulation**, and **visualization** into zero-dependency Python 3.10+ standard-library packages under `x_sched/`.
+x-sched consists of a Hub, which decides where jobs run, an agent on every node, which runs them, and the commands and the dashboard that talk to the Hub. All of it uses only the Python standard library (3.10 or later).
 
-```text
-x_sched/
-├── cli.py                 # Unified CLI (`x-sched demo|init|up|down|sim|guard|audit|stats|ctl`)
-├── kernel/                # Pure solver, Hub subsystems, lifecycle FSM, relay, xctl, built agent.py
-├── agent_src/             # Modular node-agent sources compiled into x_sched/kernel/agent.py
-├── providers/             # Elastic compute provider plugins (`Provider`, `ColabProvider`, `ShellProvider`)
-├── gates/                 # Policy profiles, GateRegistry, pin_policy, perf_gate, waste guard, halving, audit
-├── sim/                   # Offline trace-driven discrete-event scheduling simulator
-├── perf_kit/              # Drop-in GPU/CPU data-loading and serving utilities
-└── panel/                 # Single-process Hub-direct bilingual web dashboard + synthetic demo
-```
+## Where Things Are
+
+**What you use**
+
+- `x_sched/cli.py`: the `x-sched` command.
+- `x_sched/kernel/xctl.py`: the `xctl` command (`x-sched ctl`) with all low-level operations. It also finds and sends the code of a job.
+- `x_sched/mcp_server.py`: the tools for coding agents (`x-sched mcp`). `x_sched/agent/` has the texts that `x-sched install-agent` installs for them.
+- `x_sched/sweep.py` and `x_sched/user_errors.py`: one job per settings file, and error messages that say what to do.
+- `x_sched/panel/`: the dashboard. `server.py` answers the browser, `static/` is the page, `auth.py` the sign-in, `line_palette.py` the colors of project lines. `demo.py` invents a cluster for `x-sched demo`. `personal.py` is an optional page for private numbers and is off by default.
+
+**The Hub, in `x_sched/kernel/`**
+
+- `hub.py`: the main loop, and what happens to jobs and attempts in it. `hub_http.py`, `hub_array.py`, `hub_metrics.py`, `hub_rerun.py`, `hub_breaker.py` and `hub_drive.py` are parts of it: the HTTP API, job arrays, measurements, whether a job runs again, families on hold, and the limit for uploads to Google Drive.
+- `solver.py` and `solver_plugins.py`: where the next jobs run. A pure function of a snapshot.
+- `schema.py`: the database, and how `# key=value` headers become a job. `lifecycle.py`: the states of a job.
+- `portable.py`, `relay.py`, `resumable_transfer.py` and `remote_exec.py`: outputs, inputs and environments that move between nodes.
+- `workdir.py`, `job_env.py`, `env_locks.py` and `secret_names.py`: the directory and the environment variables of a job, and files that never leave your computer.
+- `machine_policy.py`, `policy_limits.py`, `vram_truth.py` and `elastic_yield.py`: the rules of a node, temporary limits, how much GPU memory a job really uses, and jobs that make room for others.
+- `runstats.py`, `provenance.py` and `hooks.py`: statistics of finished jobs, who submitted a job, and notifications.
+- `cluster.py` and `reconnect.py`: `cluster.json`, `x-sched up`, `down` and `node`, and the SSH connections to the nodes.
+- `colab.py`: runs one job on a Colab machine. Its counterpart `x_sched/providers/colab.py` decides in the Hub which jobs may go there.
+
+**The agent on the nodes**
+
+- `x_sched/agent_src/` is its source. `scripts/build_agent.py` joins the parts to `x_sched/kernel/agent.py`, the one file that is copied to the nodes. Do not edit that file.
+
+**Around them**
+
+- `x_sched/providers/`: machines that are started when they are needed (Colab, shell commands). `gcp.py` computes prices and budgets for Google Cloud. The Hub does not start machines with it yet.
+- `x_sched/gates/`: checks at submission, the monitor for idle GPUs, and the efficiency report ([details](#6-policy-profiles-and-pluggable-gates-x_schedgates)).
+- `x_sched/perf_kit/`: helpers that job scripts can import ([README](../x_sched/perf_kit/README.md)).
+- `x_sched/sim/`: the simulator ([guide](simulator.md)).
+- `x_sched/lab/`: `x-sched demo --live`. `live.py` starts a cluster with pretended GPUs on your computer, and `sim_job.py` is the job that runs there.
+- `skills/`: the skills for coding agents, for people who copy them from the repository. `x_sched/agent/skills/` are the same files in the package, and a test keeps both equal.
+- `scripts/`: building the agent, the search for secrets, the recordings in the README, and the checks before a release.
+- `examples/`: a `cluster.json` for several nodes, and a sweep.
 
 ## 1. Pure Solver and Filter/Score Pipeline (`x_sched/kernel/solver.py`, `solver_plugins.py`)
 
@@ -56,7 +81,7 @@ See [docs/concepts.md](concepts.md) for the full state transition diagram.
 
 The Hub runs a single-writer control loop backed by SQLite WAL (`schema.py:DB`, 6 core tables + periodic `VACUUM` + daily JSONL archival). Read endpoints serve the latest published immutable view (`hub.view`), while mutating API calls marshal onto the Hub main thread.
 
-In v3, Hub responsibilities are decomposed into focused subsystems:
+The Hub is divided into these modules:
 
 | Module | Responsibility |
 |---|---|
@@ -87,7 +112,7 @@ Backend-specific cloud/elastic behavior lives behind the `Provider` interface (`
 
 Remote compute nodes execute a single standalone Python file (`x_sched/kernel/agent.py`) fetched from the Hub over HTTP (`/v1/agent`), requiring no remote repository checkout or third-party packages.
 
-In v3, the agent source is modularized into six files under `x_sched/agent_src/`:
+Its source are six files under `x_sched/agent_src/`:
 
 | Module | Responsibility |
 |---|---|
@@ -104,7 +129,8 @@ Run `python3 scripts/build_agent.py` to regenerate `x_sched/kernel/agent.py` det
 
 - **`profiles.py`**: Named submission presets — `default` (alias `open`, permissive `off`/`off`), `warn` (`warn`/`warn`), and `strict-lab` (`enforce`/`enforce`).
 - **`registry.py`**: `Gate` protocol (`name`, `check(specs, ctx) -> GateResult`) and `GateRegistry`. Built-in gates are `PinPolicyGate` (`pin_policy.py`) and `PerfGate` (`perf_gate.py`). Custom gates load via `registry.register()`, `cluster.json -> gates`, `XK_GATES`, or Python entry points (`x_sched.gates`).
-- **`gpu_idle_guard.py`**: 4-minute GPU waste detector and 1-hour short-batch detector that holds queued siblings (`kind=perf`) without killing active runs, then auto-resumes after verified recovery.
+- **`gpu_idle_guard.py`**: 4-minute GPU waste detector and 1-hour short-batch detector that holds queued siblings (`kind=perf`) without killing active runs, then auto-resumes after verified recovery. **`auto_guard.py`** runs it once a minute for a cluster that `x-sched up` started.
+- **`probe_receipt_gate.py`**: Checks the signature and the numbers of a performance receipt that `perf_kit/train_runner.py` wrote.
 - **`halving.py`**, **`goodput.py`**, **`audit.py`**: Successive halving for sweeps, BF16 MFU / goodput accounting, and weekly cluster efficiency auditing.
 
 ## 7. Offline Simulator (`x_sched/sim/`), `perf_kit`, and Panel (`x_sched/panel/`)

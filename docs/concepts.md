@@ -1,6 +1,6 @@
 # Core Concepts
 
-This document defines the domain objects and lifecycle rules used across `x-sched` v3.
+This document defines the domain objects and lifecycle rules used across `x-sched`.
 
 ## 1. Storage Pools (`pool:<id>`)
 
@@ -16,7 +16,7 @@ A **pool** represents a shared filesystem boundary (for example `pool:local`, `p
 A **line** is a research project or team queue used for fair-share accounting and home-storage routing.
 
 - Fair-share weights live in `policy.json -> line_weights` (configured via `cluster.json -> lines`).
-- `cluster.json` supports automatic line normalization via `line_rules`, `line_exact`, and `line_prefixes`.
+- A job that names no line counts as `unassigned`. The dashboard can sort such jobs by their names: see `cluster.json -> line_prefixes`.
 - `line_home` names the pool that gets a copy of the outputs of each line, unless a job has its own `# home=`.
 
 ## 3. Job Families (`family`)
@@ -81,15 +81,7 @@ An **artifact** (`Artifact` in `x_sched/kernel/schema.py`) is any versioned inpu
 
 ## 8. Policy Profiles (`default`, `warn`, `strict-lab`)
 
-Submission-time governance is configured via `policy_profile` (`x_sched/gates/profiles.py`):
-
-| Profile | Alias | `perf_gate_mode` | `pin_gate_mode` | Intended Use |
-|---|---|---|---|---|
-| `default` | `open` | `off` | `off` | Out-of-the-box setup; hard pins and scripts without `# kind=` or `# perf_receipt=` are accepted immediately (optional headers are still honored when present) |
-| `warn` | — | `warn` | `warn` | Advisory rollout; emits warnings on missing receipts, kinds, or pin reasons without rejecting submissions (retired pin tokens remain rejected) |
-| `strict-lab` | — | `enforce` | `enforce` | Full lab efficiency enforcement (`perf_gate` receipts/packing/anti-pattern lint + `pin_policy` enum validation) |
-
-Precedence (highest to lowest): explicit API/CLI profile argument > environment variables (`XK_PERF_GATE_MODE` / `XK_PIN_GATE_MODE` > `XK_POLICY_PROFILE`) > `hub.json` > `cluster.json -> defaults` > fallback (`default`). Custom gates can be registered via `x_sched/gates/registry.py`, `cluster.json -> gates`, `XK_GATES`, or Python entry points (`x_sched.gates`).
+A profile decides what x-sched asks for when a job is submitted. `default` accepts jobs as they are. `warn` says what is missing, such as a `# kind=`, a performance receipt or the reason for a pin. `strict-lab` rejects such jobs. The [configuration reference](configuration.md#2-policy-profiles-and-custom-gates) lists what each of them checks, where to set it, and how to add checks of your own.
 
 ## 9. Task Lifecycle State Machine
 
@@ -139,7 +131,7 @@ The log of a job shows where a new run begins, and `x-sched why <job>` lists the
 
 ### Spec vs. Runtime Status Separation
 
-v3 separates immutable user-declared spec metadata (`Task.hdr`) from mutable scheduler runtime state (`Task.status`, dataclass `TaskStatus`):
+The Hub separates immutable user-declared spec metadata (`Task.hdr`) from mutable scheduler runtime state (`Task.status`, dataclass `TaskStatus`):
 
 - **`Task.hdr`**: User headers (`kind`, `card`, `outputs`, `code`, `code_sha`, `pin_reason`, `perf_receipt`, `env`, `home`, `packed`, `halving`, etc.).
 - **`Task.status`**: Runtime tracking (`sync`, `drive_archive`, `gpu_oom_n`, `gpu_oom`, `co_loc_oom`, `co_loc_avoid_slots`, `excluded`, `pin_softened`, `halving_elim`, `rc0_attempts`, `api_dispatches`, `last_transition_*`, `transitions`).

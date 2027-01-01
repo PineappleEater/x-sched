@@ -16,9 +16,10 @@ from test_calib_pin import Base, add_host, run_att, submit
 
 from x_sched import cli, mcp_server
 from x_sched.kernel import agent as A
-from x_sched.kernel import cluster, elastic_yield, hub_http, machine_policy, schema, view, xctl
+from x_sched.kernel import cluster, elastic_yield, hub_http, machine_policy, schema, xctl
 from x_sched.kernel.hub_rerun import EARLY_S
 from x_sched.kernel.schema import Attempt, Req, Slot
+from x_sched.panel import server
 
 
 class RunOnceTests(Base):
@@ -383,7 +384,8 @@ class LentGpuTests(Base):
         self.assertTrue(self.hub.host_all_off("a"))
 
     def test_the_dashboard_shows_a_gpu_that_was_taken_back(self):
-        self.assertIs(view.gpu_state, machine_policy.gpu_state)
+        shown = lambda **setting: server.Adapter({}, {}).access(dict(gpu_access={"a": {"1": setting}}), "a", "1")["state"]
+        self.assertEqual([shown(state="lent"), shown(state="on"), shown()], ["lent", "use", "use"])
 
 
 if __name__ == "__main__":

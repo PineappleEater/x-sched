@@ -29,6 +29,7 @@ from x_sched.kernel import agent as A  # noqa: E402
 from x_sched.kernel import hub as H  # noqa: E402
 from x_sched.kernel import solver  # noqa: E402
 from x_sched.kernel.schema import Artifact, HostV, Req, RunV, SlotV, Snapshot, TaskV  # noqa: E402
+from x_sched.providers.colab import colab_static_block  # noqa: E402
 from test_calib_pin import add_host, mk_hub, run_att, submit  # noqa: E402
 
 
@@ -556,7 +557,7 @@ class ColabExpiryAndNoPrivacyTests(unittest.TestCase):
 
         t_env = schema.Task(id='env-leak', line='line-a', script='#!/bin/bash\nsource .env\npython3 run.py\n',
                             hdr={'code': ['exp'], 'code_sha': 'abc'})
-        self.assertTrue(H.colab_static_block(t_env, no_privacy=True))
+        self.assertTrue(colab_static_block(t_env, no_privacy=True))
 
 
 if __name__ == '__main__':

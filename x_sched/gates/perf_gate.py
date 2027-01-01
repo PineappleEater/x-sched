@@ -31,7 +31,6 @@ PROBE_MAX_GPU_H, PROBE_MAX_PER_FAMILY, PROBE_WINDOW_S = 0.5, 2, 86400.0
 BUSY_MIN = 0.5       # Minimum measured gpu_busy in receipt without `# perf_exempt=`
 ALL_KEYS = ('gpu_busy', 'vram_peak', 'step_s')
 CPU_UTIL_MIN = 0.7
-CPU_KEYS = ('cpu_util',)
 # Guard against large high-CPU / low-GPU batches bypassing decoupling via perf_exempt.
 CPU_BOUND_BUSY_MAX = 0.30
 CPU_BOUND_EXEMPT_GPU_H = 5.0
@@ -74,7 +73,6 @@ VRAM_CROSS_X = 1.25
 VRAM_OVER_DIFF = 6.0
 UNDERPACKED_VRAM_FRAC = 0.80
 UNDERPACKED_BUSY_MIN = 0.65
-ZERO_SYNC_GUARD_TOKEN = 'ZERO_SYNC_GUARD_OK'
 HOWTO = ('Run an n=1 exclusive smoke test + torch.profiler (>=20 steps) and record results in a receipt file '
          '(one `key: value` per line):\n'
          '    n1_step_s: <step/s> @ <host/gpu>, bf16=on, compile=on, vram=<used/total>GB\n'

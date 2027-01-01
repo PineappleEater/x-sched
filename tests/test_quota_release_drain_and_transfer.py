@@ -1,10 +1,8 @@
 """Kernel regression tests for quota-group fast release, drain metadata, orphan hold pruning, D-state scan, submit lints, resumable transfer & Drive fallback."""
 from __future__ import annotations
 
-import hashlib
 import json
 import os
-import subprocess
 import sys
 import tempfile
 import time
@@ -14,7 +12,6 @@ import unittest
 from x_sched.kernel import agent as A  # noqa: E402
 from x_sched.kernel import hub as H  # noqa: E402
 from x_sched.kernel import relay as R  # noqa: E402
-from x_sched.kernel import resumable_transfer as RT  # noqa: E402
 from x_sched.kernel import solver as S  # noqa: E402
 from x_sched.kernel.schema import HostV, Req, RunV, SlotV, Snapshot, TaskV  # noqa: E402
 
@@ -135,28 +132,6 @@ class QuotaReleaseDrainTransferTests(unittest.TestCase):
             zs = ag.scan_d_zombies({}, proc=td)
             self.assertEqual(len(zs), 1)
             self.assertEqual(zs[0]["pid"], 12345)
-
-        payload = os.urandom(300 * 1024)
-        with tempfile.TemporaryDirectory() as td2:
-            rhome = os.path.join(td2, "home")
-            os.makedirs(rhome)
-            state = {"n": 0}
-
-            def flaky(_h, script, stdin_bytes=None, timeout=60):
-                env = dict(os.environ, HOME=rhome)
-                if stdin_bytes is not None:
-                    state["n"] += 1
-                    if state["n"] == 1:
-                        lines = [ln for ln in script.splitlines() if ln.startswith(("mkdir ", "cat >", "cat >>"))]
-                        subprocess.run(["bash", "-c", "\n".join(lines)], input=stdin_bytes[:150 * 1024], env=env, check=True)
-                        return subprocess.CompletedProcess(["ssh"], 255, b"", b"Connection closed by remote proxy")
-                return subprocess.run(["bash", "-c", script], input=stdin_bytes, capture_output=True, env=env, timeout=timeout)
-
-            up = RT.push_bytes_resumable(payload, "node-a", "~/mirror/sync.bundle", prefer_rsync=False, ssh_run=flaky)
-            self.assertTrue(up["ok"], up)
-            self.assertEqual(up["resumed_from"], 150 * 1024)
-            with open(os.path.join(rhome, "mirror", "sync.bundle"), "rb") as _bf:
-                self.assertEqual(hashlib.sha256(_bf.read()).hexdigest(), hashlib.sha256(payload).hexdigest())
 
         with tempfile.TemporaryDirectory() as td3:
             drive_dir = os.path.join(td3, "drive")

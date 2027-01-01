@@ -8,34 +8,27 @@ latest published snapshot. Usage: python -m x_sched.kernel.hub hub.json
 """
 from __future__ import annotations
 import collections, copy, dataclasses, hashlib, hmac, json, math, os, queue, re, shlex, statistics, subprocess, sys, threading, time, traceback
-from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
-from urllib.parse import urlparse, parse_qs, unquote
 
 from .lifecycle import transition_task
-from .schema import (GPU_CPU_MIN, Req, SlotV, HostV, TaskV, RunV, Snapshot, Task, Attempt, Slot, Artifact, DB, TERMINAL,
-                    declares, header, task_from_header, to_doc)
+from .schema import (
+    GPU_CPU_MIN, Req, SlotV, HostV, TaskV, RunV, Snapshot, Attempt, Slot, Artifact, DB, TERMINAL, declares, header,
+    task_from_header, to_doc,
+)
 from . import runstats
 from . import elastic_yield
 from . import solver
 from . import env_locks, machine_policy, policy_limits, vram_truth, workdir
-from .machine_policy import MODE_RANK, MODE_TABLE, _MODE_ALIASES
+from .machine_policy import MODE_RANK, MODE_TABLE
 from .portable import PortableHub     # Portable task output registration, input resolution, and relay transfers
 from .hub_array import HubArrayMixin
 from .hub_breaker import FamilyBreaker, _family_hold_submit_warning
 from .hub_drive import DriveLeaseCoordinator
 from .hub_metrics import HubMetricsMixin
 from .hub_rerun import HubRerunMixin, SENT_CODE
-from .hub_http import _ReusableHTTPServer, make_handler, note_silence, offline_now, run_hub_main, show, task_doc, why
-from ..gates import halving, goodput as GP, pin_policy as PIN, profiles as policy_profiles
-from ..providers import Provider, ProviderRegistry, ColabProvider, ShellProvider, build_shell_providers
-from ..providers.colab import (
-    COLAB_POOL, COLAB_AUTO, COLAB_HELPERS, RC_STAGE, RC_ENV, COLAB_STAGE_MAX,
-    COLAB_BACKOFF_S, COLAB_BACKOFF_MAX, COLAB_RELAY_POOL, COLAB_DENY_INPUTS,
-    COLAB_MAX_UPLOAD_MIB, COLAB_BIG, _CA_VLLM, _CA_VLLM_INSTALL, _CA_ENV,
-    _CA_RED, _CA_CRED_ONLY, _CA_SEG, _CA_ABS, _CA_PATH, _CA_WORK, _CA_DATA,
-    _CA_BLOB, _ENV_FALLBACK_RE, _match_red_patterns, script_unaliased_abs_paths,
-    _ca_bad_path, colab_static_block, colab_work_reads, colab_denied, script_data_mounts,
-)
+from .hub_http import note_silence, offline_now, run_hub_main, task_doc, why
+from ..gates import halving, pin_policy as PIN, profiles as policy_profiles
+from ..providers import ProviderRegistry, ColabProvider, ShellProvider, build_shell_providers
+from ..providers.colab import COLAB_POOL, COLAB_AUTO, COLAB_RELAY_POOL, script_unaliased_abs_paths
 
 DOOM_AFTER_S = 3600.0     # Fail ready tasks blocked purely by static config issues after 60 min
 DOOM_STATIC = ('pool ', 'missing capability', 'Colab only', 'Colab requires', 'needed artifact has no replica anywhere')
@@ -265,12 +258,6 @@ class Hub(PortableHub, HubArrayMixin, HubRerunMixin, HubMetricsMixin):
     colab_auto = property(lambda self: self.colab.auto, lambda self, v: setattr(self.colab, 'auto', v))
     colab_why = property(lambda self: self.colab.why, lambda self, v: setattr(self.colab, 'why', v))
     _colab_static = property(lambda self: self.colab._static, lambda self, v: setattr(self.colab, '_static', v))
-    _colab_pkg = property(lambda self: self.colab._pkg, lambda self, v: setattr(self.colab, '_pkg', v))
-    _colab_expiry_cache = property(lambda self: self.colab._expiry_cache, lambda self, v: setattr(self.colab, '_expiry_cache', v))
-    _drive_leases = property(lambda self: self.drive.leases, lambda self, v: setattr(self.drive, 'leases', v))
-    _drive_backoff = property(lambda self: self.drive.backoff, lambda self, v: setattr(self.drive, 'backoff', v))
-    _drive_host_backoff = property(lambda self: self.drive.host_backoff, lambda self, v: setattr(self.drive, 'host_backoff', v))
-
     # ------------------------------------------------------------ Threading model
     def call(self, fn, *args):
         box, ev = {}, threading.Event()
@@ -1242,7 +1229,6 @@ class Hub(PortableHub, HubArrayMixin, HubRerunMixin, HubMetricsMixin):
 
     # Keep the Hub API available to callers that use the profile helpers directly.
     _norm_mode = staticmethod(machine_policy.normalize_mode)
-    _lookup_mode_map = staticmethod(machine_policy.lookup_mode_map)
     mode_settings = staticmethod(machine_policy.mode_settings)
     check_policy_revision = staticmethod(machine_policy.check_policy_revision)
     apply_policy_patch = staticmethod(machine_policy.apply_policy_patch)
@@ -3017,9 +3003,6 @@ class Hub(PortableHub, HubArrayMixin, HubRerunMixin, HubMetricsMixin):
                 out[key] = st
         return out
 
-    def _provider_lock(self, key):
-        return self.shell_provider.lock_for(key)
-
     def _finish_provider_result(self, sid, kind, qgroup, rc, out):
         if rc and kind == 'acquire':
             self.q.put((self.acquire_failed, (sid, rc, out), {}, threading.Event()))
@@ -3168,9 +3151,6 @@ class Hub(PortableHub, HubArrayMixin, HubRerunMixin, HubMetricsMixin):
     # ------------------------------------------------------------ Global cloud-storage write lease & backoff (hub_drive.py)
     def drive_write_max(self) -> int:
         return self.drive.drive_write_max()
-
-    def _prune_drive_leases(self, now: float) -> None:
-        return self.drive.prune(now)
 
     def drive_lease_snapshot(self, now: float | None = None) -> dict:
         return self.drive.snapshot(now)
