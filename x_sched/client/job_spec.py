@@ -4,6 +4,7 @@ import json
 import os
 import re
 import sys
+from pathlib import Path
 
 from ..gates import halving
 from ..gates.directives import GATE_KEYS
@@ -67,7 +68,7 @@ def spec_from_args(a, filler=False):
     if bool(a.script) == bool(a.cmd):
         raise SystemExit('submit: give exactly one of --script / --cmd')
     try:
-        script = open(a.script).read() if a.script else f'#!/usr/bin/env bash\nset -e\ncd "$XP_WORK"\n{a.cmd}\n'
+        script = Path(a.script).read_text(encoding='utf-8') if a.script else f'#!/usr/bin/env bash\nset -e\ncd "$XP_WORK"\n{a.cmd}\n'
         header(script)
     except (OSError, ValueError) as e:
         raise SystemExit(f'submit: {e}' if isinstance(e, OSError) else f'submit: {a.script or "--cmd"}: {e}') from None
@@ -234,7 +235,7 @@ def plan_specs(path):
             raise SystemExit(f"plan: job {j['name']} uses a metric gate, which is not supported; split it into a separate CPU job")
         if j.get('script'):
             sp = j['script'] if os.path.isabs(j['script']) else os.path.join(base, j['script'])
-            script = open(sp).read()
+            script = Path(sp).read_text(encoding='utf-8')
         elif j.get('cmd'):
             script = f'#!/usr/bin/env bash\nset -e\ncd "$XP_WORK"\n{j["cmd"]}\n'
         else:

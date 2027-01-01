@@ -87,6 +87,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A word in `cluster.json` where a list belongs, such as `"shared_pools": "nas"`, is an error. It was taken for a list of letters.
 - The dashboard calls a machine without `slot_mode` *owned* if it is the computer that you are on, as its node does.
 - `x-sched ps` and the MCP tool `list_jobs` show the ten jobs that ended last. Ten failed jobs, however old, hid one that had just finished.
+- A node keeps reporting its GPUs when somebody uses one with a program whose name is long and not in English. Linux cuts such names in the middle of a letter, and the agent then lost all readings.
 - What a job starts with `sudo` counts as a part of it. Its GPU memory was taken for that of somebody else.
 - A node whose workspace is on NFS starts jobs again after the workspace was deleted. The missing directory counted as broken storage. And while the NFS server does not answer, the node goes on watching the memory of its jobs. It could stop doing that.
 - `x-sched audit` counts every GPU of a job, and the part of a long job that lies in the days of the report. It counted one GPU, and left out jobs that ran for more than three days or began earlier. Runs that were stopped, or gave way to other jobs, have a column of their own, and `preempted` in the JSON report. They counted as failed.

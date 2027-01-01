@@ -6,6 +6,7 @@ import copy
 import json
 import os
 import time
+from pathlib import Path
 
 from ..cluster import cluster_json
 from . import machine_policy, policy_limits, solver
@@ -21,7 +22,7 @@ class HubPolicyMixin:
         try:
             m = os.stat(self.policy_path).st_mtime_ns if self.policy_path else None
             if m is not None and m != self._policy_m:
-                self.policy, self._policy_m = json.load(open(self.policy_path)), m
+                self.policy, self._policy_m = json.loads(Path(self.policy_path).read_text(encoding='utf-8')), m
         except (OSError, ValueError):
             pass
 

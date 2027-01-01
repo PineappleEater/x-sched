@@ -12,7 +12,7 @@ import threading
 import time
 import uuid
 
-from .files import tree_sha256
+from .files import _read_text, tree_sha256
 from .gpus import _job_gpu_list
 from .processes import group_alive
 
@@ -439,7 +439,7 @@ class RunnerMixin:
             if (j.get('term_at') or 'yield_before' in j) and group_alive(j['pid']):
                 continue                 # wrapper exited while child processes in the group are still shutting down
             try:
-                rc = int(open(j['rcf']).read().strip())
+                rc = int(_read_text(j['rcf']).strip())
             except (OSError, ValueError):
                 rc = -signal.SIGKILL if j.get('kill_at') else -1
             self.finish(j, rc)

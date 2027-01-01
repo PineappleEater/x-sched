@@ -18,6 +18,11 @@ def fsha(path: str) -> str:
     return h.hexdigest()
 
 
+def _read_text(path) -> str:
+    with open(path, encoding='utf-8') as f:
+        return f.read()
+
+
 def dir_id(path: str) -> str:
     """Identify a directory, so that the same path on another machine is not taken for it."""
     st, machine = os.stat(path), ''

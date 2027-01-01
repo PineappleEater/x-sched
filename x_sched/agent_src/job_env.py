@@ -7,7 +7,7 @@ import re
 import socket
 import time
 
-from .files import _read_json
+from .files import _read_json, _read_text
 from .gpus import _job_gpu_list
 
 
@@ -154,7 +154,7 @@ class JobEnvMixin:
         d = self.path('runtime')
         os.makedirs(d, exist_ok=True)
         p = os.path.join(d, 'sitecustomize.py')
-        if not os.path.exists(p) or open(p).read() != TORCH_STARTUP:
+        if not os.path.exists(p) or _read_text(p) != TORCH_STARTUP:
             with open(p + '.tmp', 'w') as f:
                 f.write(TORCH_STARTUP)
             os.replace(p + '.tmp', p)

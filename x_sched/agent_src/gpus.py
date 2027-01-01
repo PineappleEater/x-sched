@@ -9,7 +9,8 @@ import subprocess
 import sys
 import time
 
-from .files import _read_json
+from .files import _read_json, _read_text
+from .processes import _proc_uid, _read_proc
 
 
 def _job_gpu_list(obj) -> list[str]:
@@ -159,7 +160,7 @@ class GpuMixin:
 
     def _gpus_from_statusfile(self, path):
         """`gpu_state` of a node where another program writes the readings to a file. None if they are old, marked as not ok, or not readings."""
-        st = json.load(open(path))
+        st = json.loads(_read_text(path))
         try:
             if not st.get('ok', True) or time.time() - st.get('ts', 0) > 180:
                 return None
@@ -451,7 +452,7 @@ class GpuMixin:
                         for k, v in rows.items() if isinstance(v, dict)], {}
             return [], {}
         if src.startswith('statusfile:'):
-            st = json.load(open(src.split(':', 1)[1]))
+            st = json.loads(_read_text(src.split(':', 1)[1]))
             rows = st.get('gpus') or {next(iter(self.gpus), '0'): st}
             age = time.time() - st.get('ts', 0)
             return [dict(i=str(k), used=float(v['mem_used_mib']), total=float(v.get('mem_total_mib') or self.gpus.get(str(k), {}).get('total_gib', 24) * 1024),
@@ -501,10 +502,7 @@ class GpuMixin:
             g = res.get(uuids.get(gu))
             if g is None:
                 continue
-            try:
-                uid = os.stat(f'/proc/{pid}').st_uid
-            except OSError:
-                uid = None
+            uid = _proc_uid(pid, self.proc)
             pg = self._resolve_job_pid(pid, mine_pg)
             if uid == me or pg in mine_pg:
                 g['own_mib'] += mib
@@ -521,9 +519,5 @@ class GpuMixin:
                         user = pwd.getpwuid(uid).pw_name if uid is not None else '?'
                     except KeyError:
                         user = f'uid{uid}'
-                    try:
-                        comm = open(f'/proc/{pid}/comm').read().strip()
-                    except OSError:
-                        comm = '?'
-                    g['other_procs'].append(dict(user=user, pid=pid, mib=mib, comm=comm))
+                    g['other_procs'].append(dict(user=user, pid=pid, mib=mib, comm=_read_proc(os.path.join(self.proc, str(pid), 'comm'), '?').strip()))
         return res

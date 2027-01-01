@@ -8,19 +8,19 @@ import subprocess
 import threading
 import time
 
-from .files import _read_json
+from .files import _read_json, _read_text
 
 
 def effective_available_gib():
     """Return (available, total) GiB: min of MemAvailable and cgroup headroom (limit - (current - inactive_file)); uses vm_stat on macOS."""
     if os.path.exists('/proc/meminfo'):
-        mi = {l.split(':')[0]: int(l.split()[1]) for l in open('/proc/meminfo')}
+        mi = {l.split(':')[0]: int(l.split()[1]) for l in _read_text('/proc/meminfo').splitlines()}
         avail, total = mi.get('MemAvailable', 0) * 1024, mi.get('MemTotal', 0) * 1024
         try:
-            mx = open('/sys/fs/cgroup/memory.max').read().strip()
+            mx = _read_text('/sys/fs/cgroup/memory.max').strip()
             if mx.isdigit():
-                cur = int(open('/sys/fs/cgroup/memory.current').read().strip() or 0)
-                inactive = next((int(l.split()[1]) for l in open('/sys/fs/cgroup/memory.stat') if l.startswith('inactive_file ')), 0)
+                cur = int(_read_text('/sys/fs/cgroup/memory.current').strip() or 0)
+                inactive = next((int(l.split()[1]) for l in _read_text('/sys/fs/cgroup/memory.stat').splitlines() if l.startswith('inactive_file ')), 0)
                 avail, total = min(avail, max(0, int(mx) - (cur - inactive))), min(total, int(mx))
         except (OSError, ValueError):
             pass
@@ -161,16 +161,16 @@ class TelemetryMixin:
         """Return (busy_s, total_s, cores); uses cgroup CPU quota when configured."""
         quota = None
         try:
-            q, per = open('/sys/fs/cgroup/cpu.max').read().split()[:2]
+            q, per = _read_text('/sys/fs/cgroup/cpu.max').split()[:2]
             quota = None if q == 'max' else int(q) / int(per)
         except (OSError, ValueError):
             pass
         if quota:
-            us = next(int(l.split()[1]) for l in open('/sys/fs/cgroup/cpu.stat') if l.startswith('usage_usec'))
+            us = next(int(l.split()[1]) for l in _read_text('/sys/fs/cgroup/cpu.stat').splitlines() if l.startswith('usage_usec'))
             return us / 1e6, time.time() * quota, quota
         if not os.path.exists('/proc/stat'):      # macOS: no /proc; report 0 busy time rather than failing telemetry
             return 0.0, time.time() * (os.cpu_count() or 1), float(os.cpu_count() or 1)
-        v = list(map(int, open('/proc/stat').readline().split()[1:]))
+        v = list(map(int, _read_text('/proc/stat').split('\n', 1)[0].split()[1:]))
         hz = os.sysconf('SC_CLK_TCK')
         return (sum(v) - v[3] - v[4]) / hz, sum(v) / hz, float(os.cpu_count() or 1)
 

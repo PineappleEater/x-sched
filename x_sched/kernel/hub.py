@@ -26,6 +26,7 @@ import sys
 import threading
 import time
 import traceback
+from pathlib import Path
 
 from ..gates import halving
 from ..providers import ColabProvider, ProviderRegistry, ShellProvider, build_shell_providers
@@ -64,7 +65,7 @@ class Hub(HubUplinkMixin, HubSubmitMixin, HubOpsMixin, HubAttemptsMixin, HubArra
     def __init__(self, cfg: dict, base: str = '.'):
         self.cfg, self.base = cfg, base
         p = lambda x: os.path.join(base, os.path.expanduser(x))
-        self.keys = {k: open(p(v), 'rb').read().strip() for k, v in cfg['keys'].items()}
+        self.keys = {k: Path(p(v)).read_bytes().strip() for k, v in cfg['keys'].items()}
         self.admins = set(cfg.get('admins', ['admin']))
         self.db = DB(p(cfg.get('db', 'xkernel.db')), p(cfg['archive_dir']) if cfg.get('archive_dir') else None)
         st = self.db.load()
@@ -154,9 +155,9 @@ class Hub(HubUplinkMixin, HubSubmitMixin, HubOpsMixin, HubAttemptsMixin, HubArra
         self.policy_path = p(cfg['policy_path']) if cfg.get('policy_path') else None
         if self.policy_path:                       # production hub: default alert/audit sinks live next to hub.json
             hooks.configure(state_dir=os.path.abspath(base))
-        self.policy = json.load(open(self.policy_path)) if self.policy_path and os.path.exists(self.policy_path) else {}
+        self.policy = json.loads(Path(self.policy_path).read_text(encoding='utf-8')) if self.policy_path and os.path.exists(self.policy_path) else {}
         agent_path = p(cfg.get('agent_path', os.path.join(os.path.dirname(os.path.abspath(__file__)), 'agent.py')))
-        self.agent_code = open(agent_path, 'rb').read()
+        self.agent_code = Path(agent_path).read_bytes()
         self.agent_sha = hashlib.sha256(self.agent_code).hexdigest()
         self.view, self.snap, self.last_round, self.last_archive, self.revived = {'ts': 0}, None, 0.0, time.time(), {}
         self.since, self.revivers, self.killed = time.time(), {}, set()
@@ -290,7 +291,7 @@ class Hub(HubUplinkMixin, HubSubmitMixin, HubOpsMixin, HubAttemptsMixin, HubArra
         for label, pool in self.mreps:
             (self.replicas.get(label) or {}).pop(pool, None)
         self.mreps = set()
-        for host, m in json.load(open(path)).get('machines', {}).items():
+        for host, m in json.loads(Path(path).read_text(encoding='utf-8')).get('machines', {}).items():
             pool = (self.pools_of.get(host) or [None])[-1]      # Attach labels to the host's data pool (shared pool if present)
             for label in m.get('data', []) if pool else []:
                 self.artifacts.setdefault(label, Artifact(label, kind='dataset'))
