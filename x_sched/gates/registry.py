@@ -26,7 +26,8 @@ from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Protocol, runtime_checkable
 
-from . import perf_gate as _perf_gate, pin_policy as _pin_policy, profiles as _profiles
+from ..cluster import profiles as _profiles
+from . import perf_gate as _perf_gate, pin_policy as _pin_policy
 
 log = logging.getLogger("x_sched.gates.registry")
 

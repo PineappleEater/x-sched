@@ -1,4 +1,4 @@
-"""The performance gate: what a job has to say and to show before it may use a GPU for long. By default it is off, see profiles.py.
+"""The performance gate: what a job has to say and to show before it may use a GPU for long. By default it is off, see `cluster/profiles.py`.
 
 - kinds.py: the kind of its work, and how this fills its GPU or its cores
 - receipt_rules.py: what a short run has measured, which has to fit what the job asks for

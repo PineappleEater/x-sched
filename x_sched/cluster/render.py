@@ -11,8 +11,7 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
-from ..gates import profiles as policy_profiles
-from . import cluster_json
+from . import cluster_json, profiles as policy_profiles
 
 
 def scaffold_cluster_doc(

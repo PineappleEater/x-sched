@@ -17,7 +17,7 @@ import shlex
 import shutil
 from pathlib import Path
 
-from ..gates import profiles as policy_profiles
+from . import profiles as policy_profiles
 
 _CACHE: dict[str, object] = {"key": None, "doc": {}}
 

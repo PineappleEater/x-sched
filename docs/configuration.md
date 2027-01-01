@@ -39,7 +39,7 @@ Search order for `load_cluster_profile()`:
 
 ## 2. Policy Profiles and Custom Gates
 
-Submission governance is controlled by `policy_profile` (`x_sched/gates/profiles.py`):
+Submission governance is controlled by `policy_profile` (`x_sched/cluster/profiles.py`):
 
 | Profile | `perf_gate_mode` | `pin_gate_mode` | `script_path_guard` | `strict_outputs` | Behavior |
 |---|---|---|---|---|---|

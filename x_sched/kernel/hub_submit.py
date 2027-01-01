@@ -4,7 +4,8 @@ from __future__ import annotations
 import difflib
 import re
 
-from ..gates import pin_policy as PIN, profiles as policy_profiles
+from ..cluster import profiles as policy_profiles
+from ..gates import pin_policy as PIN
 from ..providers.colab import COLAB_POOL, script_unaliased_abs_paths
 from . import elastic_yield, solver, workdir
 from .hub_breaker import held_family_warning

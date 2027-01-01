@@ -19,7 +19,7 @@ x-sched consists of a Hub, which decides where jobs run, an agent on every node,
   - `job_report.py` and `user_errors.py`: why a job waits or failed, and error messages that say what to do.
 - `x_sched/cluster/`: sets up a cluster and keeps it running.
   - `cli.py`: the commands `up`, `down`, `node`, `status`, `init`, `render` and `tunnel`. `deploy.py` starts and stops a cluster, `nodes.py` adds and removes a node.
-  - `cluster_json.py`: finds, reads and checks `cluster.json`. `render.py`: makes the settings of the Hub, the agents and the dashboard from it.
+  - `cluster_json.py`: finds, reads and checks `cluster.json`. `profiles.py`: what the policy profiles turn on. `render.py`: makes the settings of the Hub, the agents and the dashboard from it.
   - `services.py`: the Hub, the dashboard and the agents on this computer. `daemons.py`: how such processes are started, found and stopped. `remote_agent.py`: the agent on another one. `hardware.py`: what a machine has.
   - `connections.py`: SSH, and the tunnels to the Hub. `silent_nodes.py`: why a node is offline. `reconnect.py`: connects it again.
 - `x_sched/panel/`: the dashboard.
@@ -168,9 +168,10 @@ Nodes need neither the repository nor any package. They get one file, `x_sched/k
 
 ## 6. Policy Profiles and Pluggable Gates (`x_sched/gates/`)
 
+What the profiles `default`, `warn` and `strict-lab` turn on is in `x_sched/cluster/profiles.py`.
+
 | File | What it does |
 |---|---|
-| `profiles.py` | What the profiles `default`, `warn` and `strict-lab` turn on |
 | `registry.py` | What a gate is: `check(specs, ctx) -> GateResult`. Two are built in, `pin_policy` and `perf_gate`. Others come from `gates` in `cluster.json`, `XK_GATES`, entry points (`x_sched.gates`) or `registry.register()` |
 | `pin_policy.py` | The reasons for which a job may insist on certain nodes |
 | `perf_gate.py` | The performance gate. It asks the files below, and keeps a record of the rules that were skipped |
