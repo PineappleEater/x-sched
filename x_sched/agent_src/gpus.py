@@ -234,10 +234,7 @@ class GpuMixin:
         has_proc = os.path.isdir('/proc/1')
         matched, n_local = [], 0
         for _, i, pid, mib in processes:
-            try:
-                group = self._resolve_job_pid(int(pid), own_pids)
-            except OSError:
-                group = None
+            group = self._resolve_job_pid(int(pid), own_pids)
             if group in own_pids or (has_proc and os.path.exists(f'/proc/{pid}')):
                 n_local += 1
             matched.append((i, mib, group))
@@ -508,10 +505,7 @@ class GpuMixin:
                 uid = os.stat(f'/proc/{pid}').st_uid
             except OSError:
                 uid = None
-            try:
-                pg = self._resolve_job_pid(pid, mine_pg)
-            except OSError:
-                pg = None
+            pg = self._resolve_job_pid(pid, mine_pg)
             if uid == me or pg in mine_pg:
                 g['own_mib'] += mib
                 g['own_n'] += 1

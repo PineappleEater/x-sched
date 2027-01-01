@@ -79,7 +79,7 @@ class GrantTests(unittest.TestCase):
         j1 = dict(attempt='a1', name='rawpng-f0', pid=101, t0=t0, gpu='0', gpu_gib=12, cpu=16, cpu_granted=16, rcpt={})
         j2 = dict(attempt='a2', name='rawpng-f1', pid=102, t0=t0, gpu='0', gpu_gib=12, cpu=16, cpu_granted=16, rcpt={})
         a.jobs = {'a1': j1, 'a2': j2}
-        with mock.patch.object(A, 'group_mem_gib', return_value={101: 10.0, 102: 10.0}):
+        with mock.patch.object(A, 'measure_jobs', return_value={101: A.JobUse(10.0), 102: A.JobUse(10.0)}):
             for k in range(7):
                 a.sample(t0 + 200 + k * 60)
         rc = a.receipt(j1)

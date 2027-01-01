@@ -83,6 +83,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A word in `cluster.json` where a list belongs, such as `"shared_pools": "nas"`, is an error. It was taken for a list of letters.
 - The dashboard calls a machine without `slot_mode` *owned* if it is the computer that you are on, as its node does.
 - `x-sched ps` and the MCP tool `list_jobs` show the ten jobs that ended last. Ten failed jobs, however old, hid one that had just finished.
+- What a job starts with `sudo` counts as a part of it. Its GPU memory was taken for that of somebody else.
 - `x-sched audit` counts every GPU of a job, and the part of a long job that lies in the days of the report. It counted one GPU, and left out jobs that ran for more than three days or began earlier. Runs that were stopped, or gave way to other jobs, have a column of their own, and `preempted` in the JSON report. They counted as failed.
 - `x-sched audit` writes its report to `~/.xkernel/efficiency`, and the performance gate keeps its records in the state directory. They went to the directory in which x-sched is installed.
 - The performance gate decides by `# est_s=` too which jobs need a signed receipt, and reads `its/s` in a receipt. If the weights of a model are larger than the measured peak, it suggests enough memory for them. `if step % args.log_interval == 0:` counts as logging now and then. A reason in a job without a GPU no longer speaks for the other jobs of a large submission.

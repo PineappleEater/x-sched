@@ -19,7 +19,7 @@ class ReceiptTests(unittest.TestCase):
         t0 = 2000.0
         j = dict(attempt='short~1', name='short-eval', pid=201, t0=t0, gpu='0', gpu_gib=8, cpu=4, cpu_granted=4, cpu_cores=1.4, rcpt={})
         ag.jobs = {'short~1': j}
-        with mock.patch.object(A, 'group_mem_gib', return_value={201: 2.0}):
+        with mock.patch.object(A, 'measure_jobs', return_value={201: A.JobUse(2.0)}):
             for dt in range(5, 75, 5):
                 ag.sample(t0 + dt)
         rc = ag.receipt(j, final=True)
@@ -85,7 +85,7 @@ class ReceiptTests(unittest.TestCase):
         ag.checkpoint_ts = lambda *a, **kw: None
         ag.torch_mem = lambda name, now: (None, None)
         ag._torch_cuda_procs = lambda name, now: None
-        with mock.patch.object(A, 'group_mem_gib', return_value={12345: 2.0}):
+        with mock.patch.object(A, 'measure_jobs', return_value={12345: A.JobUse(2.0)}):
             ag.sample(200.0)
         r = ag.jobs['j1']['rcpt']
         self.assertIsNone(r.get('vram_peak'))
@@ -93,7 +93,7 @@ class ReceiptTests(unittest.TestCase):
         self.assertEqual(r.get('n', 0), 0)
 
         ag.torch_mem = lambda name, now: (20.5, 20.8)
-        with mock.patch.object(A, 'group_mem_gib', return_value={12345: 2.0}):
+        with mock.patch.object(A, 'measure_jobs', return_value={12345: A.JobUse(2.0)}):
             ag.sample(210.0)
         self.assertAlmostEqual(r['vram_peak'], 20.8, places=2)
         self.assertNotIn('vram_unattributed', r)

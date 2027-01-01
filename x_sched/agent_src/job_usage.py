@@ -8,7 +8,7 @@ from collections import Counter
 
 from .files import _read_json
 from .gpus import _job_gpu_list
-from .processes import GROUP_D_STATE, GROUP_TICKS, group_mem_gib
+from .processes import measure_jobs
 
 CPU_RCPT_V = 2      # CPU receipt algorithm version; discard older cpu_* accumulators on adoption (see tick_cores)
 
@@ -67,13 +67,14 @@ class JobUsageMixin:
             remote = self._remote_gpu_readings()
             if remote is not None:
                 self.gs = remote
-        pre = getattr(self, '_mem_pre', None)       # pre-scanned outside self.lock by monitor() to avoid blocking heartbeats
-        self._mem_pre = None
-        self.mem = pre if pre is not None else group_mem_gib([j['pid'] for j in self.jobs.values() if j.get('pid')])
-        prev_ts = getattr(self, '_own_ts', None)
-        self._record_d_state(max(0.0, now - prev_ts) if (prev_ts and now > prev_ts) else 0.0)
-        self._measure_job_cores(now)
+        use = getattr(self, '_measured', None)      # monitor() has measured it without holding the lock, because that can take seconds
+        self._measured = None
+        if use is None:
+            use = measure_jobs([j['pid'] for j in self.jobs.values() if j.get('pid')], self.proc)
+        self.mem = {pid: u.gib for pid, u in use.items()}
         self.own_mem_gib = round(sum(self.mem.values()), 2)
+        self._record_d_state(use, now)
+        self._measure_job_cores(use, now)
         jobs_on_gpu = Counter(gi for j in self.jobs.values() for gi in _job_gpu_list(j))
         for j in self.jobs.values():
             r = self._sample_job(j, now, warm)
@@ -89,25 +90,26 @@ class JobUsageMixin:
             self._sample_job_processes(j, g, now)
             r['min'] = (mins, minw)
 
-    def _record_d_state(self, dt_s):
-        """Add dt_s to the jobs that have processes in uninterruptible sleep (D state), and end the streak of the others."""
-        cur_d = dict(GROUP_D_STATE)
+    def _record_d_state(self, use, now):
+        """Add the time since the last sample to the jobs that have processes in uninterruptible sleep (state D), and end the streak of the others."""
+        before = getattr(self, '_own_ts', None)
+        dt_s = max(0.0, now - before) if before else 0.0
         for j in self.jobs.values():
-            ds = cur_d.get(j.get('pid'))
-            if ds:
+            u = use.get(j.get('pid'))
+            if u and u.hanging:
                 j['d_state_s'] = round(float(j.get('d_state_s') or 0.0) + dt_s, 1)
                 j['d_state_streak_s'] = round(float(j.get('d_state_streak_s') or 0.0) + dt_s, 1)
-                if ds.get('wchan'):
-                    j['d_state_wchan'] = ds['wchan']
-                j['d_state_pids'] = list(ds.get('pids') or ())
+                if u.wchan:
+                    j['d_state_wchan'] = u.wchan
+                j['d_state_pids'] = u.hanging
             else:
                 j['d_state_streak_s'] = 0.0
                 j['d_state_pids'] = []
 
-    def _measure_job_cores(self, now):
+    def _measure_job_cores(self, use, now):
         """Set j['cpu_cores'] and self.own_cpu_cores from the CPU ticks since the last sample."""
         prev_t, prev_ts = getattr(self, '_own_ticks', None), getattr(self, '_own_ts', None)
-        cur_t = dict(GROUP_TICKS)
+        cur_t = {pid: u.ticks for pid, u in use.items() if u.ticks is not None}
         if prev_t is not None and prev_ts and now > prev_ts:
             hz = os.sysconf('SC_CLK_TCK') if hasattr(os, 'sysconf') else 100
             cap = (getattr(self, 'cpu_view', (None, None)) or (None, None))[1] or os.cpu_count() or 64

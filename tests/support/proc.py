@@ -21,7 +21,8 @@ class Machine:
     """The /proc in `folder` is that of a machine which has been running for ten days."""
 
     def __init__(self, folder):
-        self.proc, self.began, self.up = folder, 10 * 86400.0, 10 * 86400.0
+        self.proc, self.began, self.up = str(folder), 10 * 86400.0, 10 * 86400.0
+        Path(folder).mkdir(parents=True, exist_ok=True)
         self.wait(0)
 
     def wait(self, seconds):

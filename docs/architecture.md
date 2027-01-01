@@ -150,16 +150,18 @@ Nodes need neither the repository nor any package. They get one file, `x_sched/k
 | `hub_client.py` | Signed requests to the Hub. Replies without the signature of the cluster are refused |
 | `code_sync.py` | Brings the code of a job to its directory, without touching files that x-sched did not write |
 | `job_env.py` | The Python, the environment variables, the CPU cores and the GPU memory that a job gets |
-| `runner.py` | Starts jobs in process groups of their own and the workers of arrays, and cleans up after them |
+| `runner.py` | Starts jobs in process groups of their own and the workers of arrays, and reports how they ended |
 | `failures.py` | Why a job failed: out of GPU memory, a missing module or file, or the last line of its log |
 | `gpus.py` | What `nvidia-smi` says, which of it belongs to jobs, and what is left to offer |
 | `job_usage.py` | What each job uses, measured every 5 seconds: memory, CPU, GPU and progress. All of it is added up in the receipt of the job |
 | `telemetry.py` | What the whole node uses, measured every second and sent to the Hub for the dashboard |
-| `processes.py` | Reads `/proc`: which process belongs to which job |
+| `processes.py` | What `/proc` says about processes: which job they belong to, and how much memory and CPU they use |
+| `job_processes.py` | Stops jobs, also what they have started in other process groups or left behind, and never a process that is not theirs |
 | `protect.py` | When to start no more jobs, and which job to stop before the node runs out of memory (CPU jobs first) |
 | `storage.py` | Measures shared storage, and pauses the node while it is very slow |
 | `stale_processes.py` | Finds old processes that hang in the kernel or still compute after their session has ended |
 | `capabilities.py` | What a job can ask for with `# requires_cap=`, such as a sandbox |
+| `background.py` | Runs what can hang, such as reading from NFS, without waiting for it forever |
 | `files.py` | JSON files, fingerprints and links |
 
 `python3 scripts/build_agent.py` builds the file, and with `--check`, as in CI, it tells whether it is up to date. All parts end up in one namespace, so a name can only be defined once, and imports have no `as`. The script says so if that is not the case.
