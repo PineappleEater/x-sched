@@ -35,7 +35,3 @@ class ImportTests(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr[-2000:])
         broken = [x for x in r.stdout.splitlines() if x.split('|')[1] not in OPTIONAL]
         self.assertEqual(broken, [])
-
-
-if __name__ == '__main__':
-    unittest.main()

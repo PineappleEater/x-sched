@@ -4,6 +4,7 @@ It serves the page in `static/` and answers its requests from what the Hub has s
 cluster. `x-sched panel` runs it by hand, and `x-sched demo` with an invented cluster.
 """
 import argparse
+import contextlib
 import gzip
 import hashlib
 import ipaddress
@@ -20,14 +21,13 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlencode, urlparse
 
 from .. import __version__
-from . import auth as _auth
-from . import personal as _personal
+from . import auth as _auth, personal as _personal
 from .adapter import Adapter
-from .history import History, KEEP_S
+from .history import KEEP_S, History
 from .line_palette import LinePaletteRegistry
-from .rules import rules, Writes
+from .rules import Writes, rules
 from .state import Hub, State
-from .views import gpu_history, kpi_history, live, METRICS, snapshot, timeline, trends
+from .views import METRICS, gpu_history, kpi_history, live, snapshot, timeline, trends
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 STATIC = os.path.join(HERE, 'static')
@@ -359,21 +359,13 @@ def make_server(argv=None):
 
 
 def main(argv=None):
-    srv = make_server(argv)
-
-    def _stop(_signum, _frame):
-        threading.Thread(target=srv.shutdown, daemon=True).start()
-
     try:
-        signal.signal(signal.SIGTERM, _stop)
-    except (ValueError, OSError):
-        pass
-    try:
-        srv.serve_forever()
+        with make_server(argv) as srv:
+            with contextlib.suppress(ValueError, OSError):
+                signal.signal(signal.SIGTERM, lambda *_: threading.Thread(target=srv.shutdown, daemon=True).start())
+            srv.serve_forever()
     except KeyboardInterrupt:
         pass
-    finally:
-        srv.server_close()
     return 0
 
 

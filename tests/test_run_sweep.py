@@ -1,29 +1,28 @@
-"""Offline checks for x-sched run and its batch submission contract."""
+"""`x-sched run` with many jobs at once."""
 import io
 import json
 import os
 import shlex
 import subprocess
-import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
+from support.home import new_folder
+
 from x_sched import cli
 from x_sched.client import hub_api
-
 
 SESSION = "codex:00000000-0000-4000-8000-000000000001"
 
 
 class RunSweep(unittest.TestCase):
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
+        tmp = new_folder(self)
         self.addCleanup(os.chdir, os.getcwd())
-        os.chdir(tmp.name)
-        env = patch.dict(os.environ, HOME=tmp.name, XK_STATE_DIR=str(Path.cwd() / "state"),
+        os.chdir(tmp)
+        env = patch.dict(os.environ, HOME=tmp, XK_STATE_DIR=str(Path.cwd() / "state"),
                          CUDA_VISIBLE_DEVICES="", NVIDIA_VISIBLE_DEVICES="none", XSCHED_SESSION_KEY=SESSION)
         env.start()
         self.addCleanup(env.stop)

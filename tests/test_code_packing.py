@@ -1,20 +1,22 @@
 """What `x-sched ctl submit` sends with a job: all of the code it uses, no secrets, and a word about everything left behind."""
-from __future__ import annotations
-
 import base64
+import gzip
+import hashlib
 import io
 import json
 import os
 import shutil
 import subprocess
 import tarfile
-import tempfile
 import time
 import unittest
 from pathlib import Path
 from unittest import mock
 
-from own_home import setUpModule  # noqa: F401
+from support.agents import new_agent
+from support.home import new_folder
+from support.hubs import HubCase, submit
+from support.relay import RelayCase, write
 
 from x_sched.client import code_files, code_trace, hub_api, send_code
 from x_sched.kernel import workdir
@@ -22,9 +24,8 @@ from x_sched.kernel import workdir
 
 class PackingCase(unittest.TestCase):
     def setUp(self):
-        td = tempfile.TemporaryDirectory()
-        self.addCleanup(td.cleanup)
-        self.root = Path(td.name).resolve() / "proj"
+        td = new_folder(self)
+        self.root = Path(td).resolve() / "proj"
         self.root.mkdir()
         self.settings, self.client_file = {}, hub_api.client_file
         patch = mock.patch.object(hub_api, "client_file", side_effect=lambda: self.settings)
@@ -506,5 +507,222 @@ def read(): open(words); Path("steps.txt").read_text(); Path("steps.txt").write_
             send_code.ship_code([dict(name="j", script="python3 ../train.py --config conf.yaml", header=dict(code=["."]))], str(self.root / "exp"))
 
 
-if __name__ == "__main__":
-    unittest.main()
+class ImportTests(unittest.TestCase):
+    def setUp(self):
+        self.td = new_folder(self)
+        self.now = 1_800_000_000.0
+
+    def _build_topic_tree(self):
+        def w(rel, text):
+            fp = os.path.join(self.td, rel)
+            os.makedirs(os.path.dirname(fp), exist_ok=True)
+            with open(fp, 'w', encoding='utf-8') as f:
+                f.write(text)
+
+        w('topics/demo/proposal/protocol-v6.md', '# Frozen Protocol\n')
+        w('topics/demo/src/v5_models.py', 'import math\ndef base_fn(): return 1\n')
+        w('topics/demo/src/v6_models.py', 'from v5_models import base_fn\ndef v6_fn(): return base_fn() + 1\n')
+        w('topics/demo/src/hidden_local.py', 'def secret(): return 42\n')
+        w('topics/demo/experiments/phase4/helper.py', 'def extract(): return []\n')
+        w(
+            'topics/demo/experiments/phase6/judge.py',
+            'from pathlib import Path\n'
+            'def verify():\n'
+            '    p = Path(__file__).resolve().parents[2] / "proposal/protocol-v6.md"\n'
+            '    return p.read_text()\n',
+        )
+        w(
+            'topics/demo/experiments/phase6/run_entry.py',
+            'import os, sys\n'
+            'from pathlib import Path\n'
+            'import torch, numpy, momentfm\n'
+            'HERE = Path(__file__).resolve().parent\n'
+            'TOPIC_DIR = HERE.parents[1]\n'
+            'SRC_DIR = TOPIC_DIR / "src"\n'
+            '_ext = os.environ.get("XK_STAGE_EXT", "")\n'
+            'for p in (([os.path.join(_ext, "src")] if _ext else []) + [\n'
+            '    str(HERE),\n'
+            '    str(SRC_DIR),\n'
+            '    str(TOPIC_DIR / "experiments" / "phase4"),\n'
+            ']):\n'
+            '    if p and p not in sys.path:\n'
+            '        sys.path.insert(0, p)\n'
+            'from judge import verify\n'
+            'from v6_models import v6_fn\n'
+            'from helper import extract\n',
+        )
+
+    def test_auto_code_ast_and_unresolved_lint(self):
+        self._build_topic_tree()
+        script = '#!/bin/bash\npython3 topics/demo/experiments/phase6/run_entry.py --epochs 10\n'
+        res = code_trace.analyze_code_imports(script, self.td)
+        paths = set(res['paths'])
+        for exp in (
+            'topics/demo/experiments/phase6/run_entry.py',
+            'topics/demo/experiments/phase6/judge.py',
+            'topics/demo/src/v6_models.py',
+            'topics/demo/src/v5_models.py',
+            'topics/demo/experiments/phase4/helper.py',
+            'topics/demo/proposal/protocol-v6.md',
+        ):
+            self.assertIn(exp, paths)
+        self.assertEqual(res['unresolved'], [])
+
+        spec = {'name': 'demo-job', 'script': '# code=topics/demo/experiments/phase6\n' + script, 'header': {}}
+        self.assertEqual(code_trace.check_code_imports([spec], root=self.td), [])
+        with mock.patch.object(hub_api, 'post'):
+            send_code.ship_code([spec], root=self.td, say=lambda text: None)
+        self.assertLessEqual({'topics/demo/src/v6_models.py', 'topics/demo/proposal/protocol-v6.md'}, set(spec['header']['code']), 'they are sent as well')
+
+        fp = os.path.join(self.td, 'topics/demo/experiments/phase6/dyn_entry.py')
+        with open(fp, 'w', encoding='utf-8') as f:
+            f.write('import sys, os\nsys.path.insert(0, os.environ.get("DYN", ""))\nimport hidden_local\nfrom ..missing_pkg import x\n')
+        res2 = code_trace.analyze_code_imports('python3 topics/demo/experiments/phase6/dyn_entry.py\n', self.td)
+        h2 = [u['hint'] for u in res2['unresolved']]
+        self.assertTrue(any('hidden_local' in h and 'topics/demo/src/hidden_local.py' in h for h in h2), h2)
+        self.assertTrue(any('..missing_pkg' in h for h in h2), h2)
+
+
+class Link(str):
+    """The target of a symbolic link in tar()."""
+
+
+def tar(files):
+    """An archive like those with code: {name: bytes, or a Link}."""
+    out = io.BytesIO()
+    with tarfile.open(fileobj=out, mode='w:gz') as archive:
+        for name, content in files.items():
+            info = tarfile.TarInfo(name)
+            if isinstance(content, Link):
+                info.type, info.linkname = tarfile.SYMTYPE, content
+            else:
+                info.size = len(content or b'')
+            archive.addfile(info, io.BytesIO(b'' if isinstance(content, Link) else content or b''))
+    return out.getvalue()
+
+
+class ArchiveTests(RelayCase):
+    line = 'sm'
+
+    def test_pack_code_zeroes_gzip_mtime_and_dedupes_shards(self):
+        src = new_folder(self)
+        os.makedirs(os.path.join(src, 'proj'))
+        write(os.path.join(src, 'proj', 'main.py'), 'print(42)\n')
+        with mock.patch('time.time', return_value=1700000000.0):
+            sha1, b1 = code_files.pack_code(['proj'], src)
+        with mock.patch('time.time', return_value=1700099999.0):
+            sha2, b2 = code_files.pack_code(['proj'], src)
+        self.assertEqual(b1[4:8], b'\x00\x00\x00\x00')
+        self.assertEqual((sha1, b1), (sha2, b2))
+        posts = []
+        specs = [dict(name=f's{i}', script='#!/usr/bin/env bash\n# code=proj\nexit 0\n', header={}) for i in range(5)]
+        with mock.patch.object(hub_api, 'post', side_effect=lambda p, o, actor=None: posts.append(o['sha'])):
+            send_code.ship_code(specs, root=src)
+        self.assertEqual(posts, [sha1])
+        self.assertEqual({s['header']['code_sha'] for s in specs}, {sha1})
+
+    def test_code_does_not_leave_its_directory(self):
+        self.assertIsNone(code_files.norm_code_rel('sub/../../escape.py'))
+        self.assertEqual(code_files.norm_code_rel('./pkg\\mod.py'), 'pkg/mod.py')
+        for name, link in (('a/../../evil.py', None), ('a/link.py', '/etc/passwd')):
+            data = tar({name: link and Link(link)})
+            with self.assertRaisesRegex(ValueError, 'code snapshot unsafe path'):
+                self.hub.put_code(hashlib.sha256(data).hexdigest(), base64.b64encode(data).decode())
+
+    def test_links_in_the_workspace_of_a_node(self):
+        work, shared = Path(self.td, 'workspace'), Path(self.td, 'shared')
+        for path in (work, shared):
+            path.mkdir()
+        for name, target in (('shared_pkg', shared), ('dangling_dir', '/nonexistent/dir'), ('escape', '/etc')):
+            (work / name).symlink_to(target)
+        agent = new_agent(os.path.join(self.td, 'agent'), work=str(work), allowed_symlink_roots=[str(shared)])
+        apply = lambda files: agent._apply_tar_stream(tarfile.open(fileobj=io.BytesIO(tar(files))))
+        code = {'shared_pkg/run.py': b'x=1\n', 'dangling_dir/README.md': b'healed\n'}
+        self.assertIn('would replace dangling_dir', apply(code)[1])           # the link may be the user's
+        agent.cfg['code_sync'] = True                                         # the workspace belongs to x-sched
+        self.assertEqual(apply(code), (2, None))
+        self.assertEqual((shared / 'run.py').read_bytes(), b'x=1\n')
+        self.assertFalse((work / 'dangling_dir').is_symlink())
+        self.assertEqual((work / 'dangling_dir' / 'README.md').read_bytes(), b'healed\n')
+        self.assertIn('unsafe path', apply({'escape/pwn.py': b'1\n'})[1])
+
+    def test_missing_code_snapshot_gate_alerts_line_on_timeout_without_releasing(self):
+        sent_alerts = []
+        self.hub.cfg['code_dir'] = os.path.join(self.td, 'code')
+        self.hub.alert_line = lambda line, msg, where='hub', dedup='': sent_alerts.append((line, msg, dedup))
+
+        def _beat(ts):
+            for hv in self.hub.hosts.values():
+                hv['last'] = ts
+
+        buf = io.BytesIO()
+        with gzip.GzipFile(filename='', mode='wb', fileobj=buf, mtime=0) as gz:
+            with tarfile.open(fileobj=gz, mode='w') as tf:
+                ti = tarfile.TarInfo(name='pkg/run.py')
+                ti.size = 6
+                tf.addfile(ti, io.BytesIO(b'x = 1\n'))
+        raw = buf.getvalue()
+        real_sha = hashlib.sha256(raw).hexdigest()
+
+        t = self.submit('sm-missing-code', '#!/usr/bin/env bash\npython3 pkg/run.py\n',
+                      line='sm', gpu_gib=4.0, code_sha=real_sha)
+
+        _beat(self.now)
+        self.hub.round(self.now)
+        self.assertEqual(t.state, 'pending')
+        self.assertIn('code_gate_since', t.hdr)
+        self.assertEqual(sent_alerts, [])
+        self.assertEqual([a for a in self.hub.attempts if a.startswith('sm-missing-code~')], [])
+
+        _beat(self.now + 3605)
+        self.hub.round(self.now + 3605)
+        self.assertEqual(t.state, 'pending')
+        self.assertEqual(len(sent_alerts), 1)
+        self.assertEqual(sent_alerts[0][0], 'sm')
+        self.assertIn('keeping task held', sent_alerts[0][1])
+        self.assertEqual([a for a in self.hub.attempts if a.startswith('sm-missing-code~')], [])
+
+        _beat(self.now + 4000)
+        self.hub.round(self.now + 4000)
+        self.assertEqual(len(sent_alerts), 1)
+
+        self.hub.put_code(real_sha, base64.b64encode(raw).decode())
+        _beat(self.now + 4010)
+        self.hub.round(self.now + 4010)
+        self.assertNotIn('code_gate_since', t.hdr)
+        self.assertNotIn('code_gate_alerted', t.hdr)
+        self.assertEqual(len([a for a in self.hub.attempts if a.startswith('sm-missing-code~')]), 1)
+
+
+class PerfKitTests(HubCase):
+    def test_a_perf_kit_of_the_project_is_sent_with_the_job(self):
+        for path, text in (('tools/perf_kit/__init__.py', 'X = 1\n'), ('exp/train.py', 'from x_sched.perf_kit import X\n')):
+            write(os.path.join(self.td, path), text)
+        job = dict(name='t-pk', script='#!/usr/bin/env bash\npython3 exp/train.py\n', header={})
+        with mock.patch.object(hub_api, 'post', return_value={'ok': True}) as post:
+            send_code.ship_code([job], root=self.td)
+        self.assertIn('tools/perf_kit', job['header']['code'])
+        post.assert_called_once()
+
+
+class CleanUpTests(HubCase):
+    def test_gc_code_snapshots_preserves_active_deletes_old(self):
+        cdir = new_folder(self)
+        self.hub.cfg['code_dir'] = cdir
+        self.hub.cfg['code_gc_keep_s'] = 3600
+        old_active = os.path.join(cdir, 'sha_active.tgz')
+        old_orphan = os.path.join(cdir, 'sha_orphan.tgz')
+        fresh_orphan = os.path.join(cdir, 'sha_fresh.tgz')
+        for p in (old_active, old_orphan, fresh_orphan):
+            with open(p, 'wb') as f:
+                f.write(b'x' * 1024)
+        old_t = self.now - 7200
+        os.utime(old_active, (old_t, old_t))
+        os.utime(old_orphan, (old_t, old_t))
+        os.utime(fresh_orphan, (self.now - 100, self.now - 100))
+        submit(self.hub, 'live-code-job', self.now, gpu_gib=8, cpu=4, code_sha='sha_active')
+        removed = self.hub.gc_code_snapshots(self.now)
+        self.assertEqual(removed, 1)
+        self.assertTrue(os.path.exists(old_active))
+        self.assertFalse(os.path.exists(old_orphan))
+        self.assertTrue(os.path.exists(fresh_orphan))

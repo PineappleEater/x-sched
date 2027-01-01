@@ -120,7 +120,6 @@ x-sched sim --trace <anonymized-lab-trace.jsonl.gz> --until 48 \
 | Solver rounds | 12,775 | 12,528 | -247 (-1.9%) |
 | Solver time/round (ms) | 1.233 | 1.292 | +0.059 (+4.8%) |
 
-### C. Single-Round Solver Latency Benchmark (50 GPUs / 1,000 tasks / 40 running)
+### C. How Long a Round Takes
 
-- `scoring='legacy'`: **5.57 ms** median (budget `< 10 ms`)
-- `scoring='cost'`: **5.57 ms** median (budget `< 10 ms`)
+Both ways of scoring take equally long: see [Measured Solver Latency](architecture.md#measured-solver-latency).

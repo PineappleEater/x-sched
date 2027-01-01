@@ -566,7 +566,8 @@ class CodeSyncMixin:
 
     def _sync_git_commit(self, commit, c=None):
         """Unpack a commit from the local bare mirror (~/.xkernel/git-mirror/*.git) into self.work; return (found_in_mirror, err)."""
-        import tarfile, tempfile
+        import tarfile
+        import tempfile
         if not re.fullmatch(r'[0-9a-f]{7,40}', commit or ''):
             return False, 'invalid commit'
         mirror = self._find_git_mirror()
@@ -658,7 +659,8 @@ class CodeSyncMixin:
 
     def _snapshot_files(self, sha):
         """({path: (sha256, mode)}, error) of a packed snapshot. It stays in memory, because every start of a job compares it with the disk."""
-        import io, tarfile
+        import io
+        import tarfile
         known = self.__dict__.setdefault('_snapshots', {})
         if sha not in known:
             data, err = self._fetch_code(sha)
@@ -673,7 +675,8 @@ class CodeSyncMixin:
 
     def _sync_code(self, sha, c=None, place='', sent=()):
         """Fetch a packed snapshot and bring its files to `place`. Return an error or None."""
-        import io, tarfile
+        import io
+        import tarfile
         try:
             files, err = self._snapshot_files(sha)
             return err or self._apply(files, lambda: tarfile.open(fileobj=io.BytesIO(self._fetch_code(sha)[0]), mode='r:gz'), c, place, sent)[1]

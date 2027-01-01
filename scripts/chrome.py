@@ -26,7 +26,8 @@ PLACE = """async (selector) => {
     if (!node?.checkVisibility({ visibilityProperty: true })) return null;
     node.scrollIntoViewIfNeeded();
     const { x, y, width, height } = node.getBoundingClientRect();
-    if (last === (last = [x, y, width, height].join())) return [x + width / 2, y + height / 2];
+    const moves = document.getAnimations().some(({ playState, effect }) => playState === "running" && effect.getTiming().iterations < Infinity && effect.target.contains(node));
+    if (!moves && last === (last = [x, y, width, height].join())) return [x + width / 2, y + height / 2];
   }
 }"""
 KEYS = {"Enter": 13, "Escape": 27, "ArrowLeft": 37, "ArrowRight": 39}

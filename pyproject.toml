@@ -25,7 +25,7 @@ dependencies = []
 
 [project.optional-dependencies]
 stats = ["numpy>=1.24"]
-dev = ["pytest>=8", "build>=1"]
+dev = ["pytest>=8", "build>=1", "ruff>=0.9"]
 
 [project.scripts]
 x-sched = "x_sched.cli:main"
@@ -46,3 +46,19 @@ include = ["x_sched*"]
 testpaths = ["tests"]
 # Repository root (x_sched package without installation) and tests/ (shared test helpers) on sys.path.
 pythonpath = [".", "tests"]
+
+[tool.ruff]
+line-length = 170
+extend-exclude = ["x_sched/kernel/agent.py"]        # generated
+
+[tool.ruff.lint]
+select = ["F", "I"]        # names that do not exist or are not used, and the order of imports
+
+[tool.ruff.lint.isort]
+known-first-party = ["x_sched"]
+known-third-party = ["support"]
+combine-as-imports = true
+split-on-trailing-comma = false
+
+[tool.ruff.lint.per-file-ignores]
+"x_sched/perf_kit/*" = ["F401", "I"]        # another project uses the same files, byte for byte

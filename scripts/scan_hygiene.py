@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Repository hygiene & secret scanner (CI gate).
 
-Checks every text file for:
+Checks every text file that Git has or would add for:
   1. Private keys and long hardcoded API keys / tokens
   2. Absolute user home paths (/home/<user>/, /Users/<user>/)
   3. Non-loopback, non-RFC5737 IPv4 addresses and private tailnet/internal URLs
@@ -15,10 +15,11 @@ import argparse
 import ipaddress
 import json
 import re
+import subprocess
 from pathlib import Path
 
 SKIP_DIRS = {".git", ".pytest_cache", "__pycache__", "dist", "build", ".venv", "venv"}
-SKIP_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".woff", ".woff2", ".pyc", ".ico", ".sqlite", ".db"}
+SKIP_EXTS = {".db", ".gif", ".gz", ".ico", ".jpeg", ".jpg", ".otf", ".pdf", ".png", ".pyc", ".pyo", ".sqlite", ".tar", ".ttf", ".webp", ".whl", ".woff", ".woff2", ".zip"}
 
 BUILTIN_PATTERNS = [
     ("private_key", re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----")),
@@ -28,22 +29,30 @@ BUILTIN_PATTERNS = [
 ]
 
 
+def files_to_check(root: Path) -> list[Path]:
+    """What Git has or would add. Without Git, as in an unpacked release, everything except for caches and builds."""
+    try:
+        names = subprocess.run(["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"], cwd=root, check=True, capture_output=True).stdout
+    except (OSError, subprocess.CalledProcessError):
+        names = b""
+    if names:
+        found = {root / name for name in names.decode().split("\0") if name}
+    else:
+        found = {p for p in root.rglob("*") if not any(part in SKIP_DIRS or part.endswith(".egg-info") for part in p.relative_to(root).parts)}
+    return sorted(p for p in found if p.is_file() and p.suffix.lower() not in SKIP_EXTS)
+
+
 def scan(root: Path, denylist: Path | None = None):
     patterns = list(BUILTIN_PATTERNS)
-    if denylist and denylist.exists():
+    if denylist and not denylist.exists():
+        raise SystemExit(f"There is no {denylist}")
+    if denylist:
         for i, pat in enumerate(json.loads(denylist.read_text(encoding="utf-8"))):
             patterns.append((f"denylist[{i}]", re.compile(pat, re.IGNORECASE)))
 
     hits = []
-    files = 0
-    for path in sorted(root.rglob("*")):
-        if any(part in SKIP_DIRS or part.endswith(".egg-info") for part in path.parts):
-            continue
-        if not path.is_file() or path.suffix.lower() in SKIP_EXTS:
-            continue
-        if path.name == "scan_hygiene.py":
-            continue
-        files += 1
+    files = [path for path in files_to_check(root) if path.name != "scan_hygiene.py"]
+    for path in files:
         data = path.read_text(encoding="utf-8", errors="replace")
         rel = str(path.relative_to(root))
         for lineno, line in enumerate(data.splitlines(), 1):
@@ -60,7 +69,7 @@ def scan(root: Path, denylist: Path | None = None):
                             break
                     except ValueError:
                         pass
-    return files, hits
+    return len(files), hits
 
 
 def main():

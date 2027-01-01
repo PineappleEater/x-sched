@@ -1,12 +1,12 @@
-"""Property-based tests for x_sched.kernel.solver using stdlib random with fixed seeds."""
+"""Rules that the solver keeps for any cluster: hundreds of random ones, the same each time."""
 from __future__ import annotations
 
 import dataclasses
 import random
 import unittest
 
-from x_sched.kernel.schema import HostV, Req, RunV, SlotV, Snapshot, TaskV
 from x_sched.kernel import solver
+from x_sched.kernel.schema import HostV, Req, RunV, SlotV, Snapshot, TaskV
 
 NOW = 20000.0
 NUM_SNAPSHOTS = 300
@@ -571,7 +571,3 @@ class SolverPropertyTests(unittest.TestCase):
 
     def test_extra_empty_card_never_reduces_placed_count_cost(self):
         self._check_extra_empty_card_never_reduces_placed_count('cost')
-
-
-if __name__ == '__main__':
-    unittest.main()

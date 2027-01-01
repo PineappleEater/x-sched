@@ -1,13 +1,14 @@
-"""Exercise the real hub, command queue, standalone agent and CPU child process."""
+"""A job makes room for a more urgent one and goes on later from its checkpoint, with a real agent and a real process."""
 import json
 import os
-from pathlib import Path
 import shlex
 import sys
-import tempfile
 import time
 import unittest
+from pathlib import Path
 from unittest.mock import patch
+
+from support.home import new_folder
 
 from x_sched.kernel import elastic_yield
 from x_sched.kernel.agent import Agent
@@ -86,10 +87,9 @@ class CpuAgent(Agent):
 
 class HandoffTest(unittest.TestCase):
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        root = self.root = Path(tmp.name)
-        env = patch.dict(os.environ, dict(HOME=tmp.name, XK_STATE_DIR=tmp.name, PATH=os.environ['PATH'],
+        tmp = new_folder(self)
+        root = self.root = Path(tmp)
+        env = patch.dict(os.environ, dict(HOME=tmp, XK_STATE_DIR=tmp, PATH=os.environ['PATH'],
                                           CUDA_VISIBLE_DEVICES='', NVIDIA_VISIBLE_DEVICES='none'), clear=True)
         env.start()
         self.addCleanup(env.stop)
@@ -99,7 +99,7 @@ class HandoffTest(unittest.TestCase):
         self.restart()
         self.addCleanup(lambda: self.hub.db.con.close())
         cfg = root / 'agent.json'
-        cfg.write_text(json.dumps(dict(host='lab', root=str(root / 'agent'), work=tmp.name, key_file=str(key),
+        cfg.write_text(json.dumps(dict(host='lab', root=str(root / 'agent'), work=tmp, key_file=str(key),
                                        hub='unused', cpu=16, cpu_phys=16, gpus={'0': 24}, reap_strays=False,
                                        keep_no_bytecode=True, auto_update=False, gpu_source='statusfile:' + str(root / 'gpu'))))
         self.agent = CpuAgent(str(cfg))

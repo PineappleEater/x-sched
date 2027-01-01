@@ -15,8 +15,8 @@ from pathlib import Path
 
 from . import __version__
 from .agent.install import cmd_install_agent, cmd_install_skill
-from .cluster.cli import cmd_down, cmd_init, cmd_node, cmd_render, cmd_status, cmd_tunnel, cmd_up
 from .client import hub_api, job_command, job_report, job_spec, send_code, sweep, user_errors
+from .cluster.cli import cmd_down, cmd_init, cmd_node, cmd_render, cmd_status, cmd_tunnel, cmd_up
 from .kernel import job_env, provenance, schema, workdir
 
 _MAIN_HELP = f"""x-sched {__version__} — Zero-root GPU/CPU job pool for small research labs

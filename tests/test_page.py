@@ -4,7 +4,6 @@ import json
 import threading
 import time
 import unittest
-from datetime import datetime
 from pathlib import Path
 from unittest import mock
 
@@ -183,6 +182,8 @@ class PageTests(PageCase):
         self.wait("#queue .job-more", "node.innerText.includes('Claude Code')")
         self.page.click('#queue-categories [data-category="dependency"]')
         self.wait("#queue tbody tr", "node.innerText.includes('bio-ecg-summary')")
+        for category in ("running", "dependency"):                  # the page is drawn again while it still has the jobs of the last category
+            self.page.js(f"""import('/static/js/queue.js').then(({{ drawQueue }}) => {{ document.querySelector('[data-category="{category}"]').click(); drawQueue(); }})""")
 
     def test_the_drawer_of_a_machine_has_room_for_many_others(self):
         self.add(*(f"gpu-node-{i:02}" for i in range(16)))
@@ -237,8 +238,7 @@ class PageTests(PageCase):
     # ---------- the timeline ----------
 
     def window(self):
-        begin, end = (datetime.strptime("2000/" + text, "%Y/%m/%d %H:%M") for text in self.text("#timeline-tools .count").split(" \u2013 "))
-        return (begin if begin < end else begin.replace(year=1999)), end
+        return self.page.js("import('/static/js/timeline-window.js').then(({ windowNow }) => windowNow())")
 
     def test_the_timeline_names_a_job_only_under_the_pointer(self):
         self.show("timeline")
@@ -256,6 +256,7 @@ class PageTests(PageCase):
         self.page.wheel("#lanes-workstation .track", dy=-300, ctrl=True)
         self.assertLess(self.window()[1] - self.window()[0], (end - begin) / 2)
         before = self.window()
+        self.assertEqual(self.text("#timeline-tools .count"), " \u2013 ".join(time.strftime("%m/%d %H:%M", time.localtime(ts)) for ts in before))
         self.page.drag("#ruler", 200)
         self.assertTrue(before[0] < self.window()[0] < self.window()[1] < before[1])
         self.page.click('#timeline-tools [data-move="0"]')
@@ -475,7 +476,3 @@ class HostilePageTests(PageCase):
         self.page.write('[data-path*="lines"]', "2")
         self.look("the edits")
         self.assertIn(BAD, self.text("#edits"))
-
-
-if __name__ == "__main__":
-    unittest.main()

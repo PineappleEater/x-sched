@@ -1,23 +1,22 @@
 """Environment variables of a job: what `--env` passes on, who sees the values, and what the user is told about the others."""
-from __future__ import annotations
-
 import io
 import json
 import os
 import tempfile
+import threading
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
-from own_home import setUpModule  # noqa: F401
-from test_calib_pin import Base
-from test_remote_node import ClusterCase
+from support.agents import bare_agent, new_agent
+from support.cluster import ClusterCase
+from support.home import new_folder
+from support.hubs import HubCase
 
 from x_sched import cli, mcp_server
 from x_sched.client import hub_api, job_spec, send_code
 from x_sched.cluster import cluster_json, deploy
-from x_sched.kernel import agent as A
 from x_sched.kernel import colab, hub_http, job_env, schema
 
 
@@ -95,7 +94,7 @@ class VariablesTests(unittest.TestCase):
             self.assertEqual(colab.job_environment(40.0), {"XP_GPU_FRACTION": "0.0000"})
 
 
-class HubTests(Base):
+class HubTests(HubCase):
     def test_the_hub_keeps_them_and_shows_no_secret(self):
         res = self.hub.op_submit([dict(name="j", script="true\n", header={"gpu_gib": 0, "env_vars": {"LR": 0.5, "HF_TOKEN": "s3cret"}})], self.now)
         self.assertEqual(res["accepted"], ["j"], res)
@@ -115,17 +114,14 @@ class HubTests(Base):
 class AgentTests(unittest.TestCase):
     def test_the_job_has_them(self):
         with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"FROM_UP": "1", "LR": "9"}):
-            (Path(td) / "key").write_text("k")
-            (cfg := Path(td) / "agent.json").write_text(json.dumps(dict(host="h", hub="http://127.0.0.1:1", key_file=td + "/key", work=td, root=td + "/state", env={"LR": "8", "NODE": "x"})))
-            env = A.Agent(str(cfg)).job_environment(dict(name="j", gpu_gib=0, cpu=2, env_vars={"LR": "0.5", "OMP_NUM_THREADS": "1"}))
+            env = new_agent(td, env={"LR": "8", "NODE": "x"}).job_environment(dict(name="j", gpu_gib=0, cpu=2, env_vars={"LR": "0.5", "OMP_NUM_THREADS": "1"}))
         self.assertEqual([env[k] for k in ("LR", "NODE", "FROM_UP", "OMP_NUM_THREADS", "CUDA_VISIBLE_DEVICES")], ["0.5", "x", "1", "1", ""])
 
 
 class SubmitTests(unittest.TestCase):
     def setUp(self):
-        td = tempfile.TemporaryDirectory()
-        self.addCleanup(td.cleanup)
-        self.here = Path(td.name).resolve()
+        td = new_folder(self)
+        self.here = Path(td).resolve()
         self.addCleanup(os.chdir, os.getcwd())
         os.chdir(self.here)
         for patch in (mock.patch.dict(os.environ, {"DATA_DIR": "/d", "API_TOKEN": "s3cret", "HOME": str(self.here / "home"), "PWD": str(self.here)}),
@@ -243,5 +239,52 @@ class LiveTests(ClusterCase):
         self.assertIn("PATH", json.loads((self.state / "agent-env.json").read_text()))
 
 
-if __name__ == "__main__":
-    unittest.main()
+class SettingsTests(HubCase):
+    def test_the_threads_and_the_path_of_python(self):
+        agent = new_agent(self.td, cpu=16, cpu_burst=False, gpus={'0': 24})
+        agent.gs = {}
+        env = agent.job_environment(dict(attempt='t~1', task='t', name='t', slot='n1/0', gpu='0', gpu_gib=12, cpu=4))
+        self.assertEqual((env['OPENBLAS_NUM_THREADS'], env['OMP_WAIT_POLICY'], env['TOKENIZERS_PARALLELISM']), ('4', 'PASSIVE', 'false'))
+        self.assertIn(agent.work, env['PYTHONPATH'].split(':'))
+
+    def test_agent_clears_no_bytecode_and_sets_local_pycache(self):
+        ag = bare_agent(
+            root=self.td, work='/w/proj', host='gpu-node-a', cfg=dict(pool='pool:a', cpu=16, cpu_burst=False, local_tmp=self.td), hub=None, jobs={},
+            gpus={'0': dict(total_gib=24.0, tier='24g')}, gs={}, lock=threading.Lock(),
+        )
+        old_nb = os.environ.get('PYTHONDONTWRITEBYTECODE')
+        old_pc = os.environ.get('PYTHONPYCACHEPREFIX')
+        old_keep = os.environ.get('XK_KEEP_NO_BYTECODE')
+        try:
+            os.environ['PYTHONDONTWRITEBYTECODE'] = '1'
+            os.environ.pop('PYTHONPYCACHEPREFIX', None)
+            os.environ.pop('XK_KEEP_NO_BYTECODE', None)
+            env = ag.job_environment(dict(attempt='t~1', task='t', name='t', slot='gpu-node-a/0', gpu='0', gpu_gib=8, cpu=4))
+            self.assertNotIn('PYTHONDONTWRITEBYTECODE', env)
+            expected_pc = os.path.join(self.td, f'xk-pycache-{os.getuid()}')
+            self.assertEqual(env.get('PYTHONPYCACHEPREFIX'), expected_pc)
+            self.assertTrue(os.path.isdir(expected_pc))
+            self.assertEqual(os.stat(expected_pc).st_mode & 0o777, 0o700)
+
+            # Respect explicit opt-out via XK_KEEP_NO_BYTECODE=1
+            os.environ['XK_KEEP_NO_BYTECODE'] = '1'
+            env_keep = ag.job_environment(dict(attempt='t~2', task='t', name='t', slot='gpu-node-a/0', gpu='0', gpu_gib=8, cpu=4))
+            self.assertEqual(env_keep.get('PYTHONDONTWRITEBYTECODE'), '1')
+        finally:
+            for k, v in (('PYTHONDONTWRITEBYTECODE', old_nb), ('PYTHONPYCACHEPREFIX', old_pc), ('XK_KEEP_NO_BYTECODE', old_keep)):
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+
+class PathTests(unittest.TestCase):
+    def setUp(self):
+        self.td = new_folder(self)
+
+    def test_programs_of_the_user_are_found(self):
+        programs = os.path.join(self.td, '.local', 'bin')
+        os.makedirs(programs)
+        with mock.patch.dict(os.environ, {'HOME': self.td, 'PATH': '/usr/bin:/bin'}):
+            env = new_agent(self.td).job_environment({'attempt': 'j~1', 'task': 'j', 'name': 'j', 'cpu': 1, 'gpu_gib': 0})
+        self.assertIn(programs, env['PATH'].split(os.pathsep))

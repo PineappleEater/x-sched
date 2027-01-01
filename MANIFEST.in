@@ -5,3 +5,4 @@ recursive-include skills *.md
 recursive-include x_sched/perf_kit *.md
 recursive-include examples *.json *.py
 recursive-include docs *.md
+prune tests

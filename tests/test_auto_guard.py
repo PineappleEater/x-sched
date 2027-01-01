@@ -1,28 +1,29 @@
-"""CPU-only tests for the periodic guard and its shared manual tick."""
+"""The guard that looks after jobs now and then, and what a person starts with the same command."""
 import copy
 import io
 import json
 import os
-import tempfile
 import time
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
 
+from support.home import new_folder
+
 from x_sched import cli
 from x_sched.client import hub_api
 from x_sched.cluster import daemons, deploy
-from x_sched.gates import auto_guard, gpu_idle_guard as guard
+from x_sched.gates import auto_guard, gpu_idle_guard
+from x_sched.kernel.hub import Hub
 
 
 class AutoGuardTests(unittest.TestCase):
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        self.state = Path(tmp.name) / "state"
+        tmp = new_folder(self)
+        self.state = Path(tmp) / "state"
         self.state.mkdir()
-        env = mock.patch.dict(os.environ, HOME=tmp.name, XK_STATE_DIR=str(self.state),
+        env = mock.patch.dict(os.environ, HOME=tmp, XK_STATE_DIR=str(self.state),
                               XK_CLUSTER_CONFIG=str(self.state / "cluster.json"),
                               CUDA_VISIBLE_DEVICES="", XK_AUTO_GUARD="1", XK_GPU_IDLE_GUARD="1")
         env.start()
@@ -37,12 +38,12 @@ class AutoGuardTests(unittest.TestCase):
             for name in ("train-f0", "train-f1")
         }
         self.snap = dict(ts=self.now, tasks=self.tasks, attempts=self.attempts)
-        log = mock.patch.object(guard, "_log_op")
+        log = mock.patch.object(gpu_idle_guard, "_log_op")
         log.start()
         self.addCleanup(log.stop)
 
     def tick(self, **kwargs):
-        return guard.tick(self.snap, ws=self.state, now=self.now, post=mock.Mock(), dump=lambda *_: "",
+        return gpu_idle_guard.tick(self.snap, ws=self.state, now=self.now, post=mock.Mock(), dump=lambda *_: "",
                           hold_fn=self.hold, startup_stats={}, **kwargs)
 
     def test_holds_once_then_retries_recovery_with_steady_only_receipt(self):
@@ -58,7 +59,7 @@ class AutoGuardTests(unittest.TestCase):
         self.assertEqual(self.tick()["resumed"], ["train"])
         self.assertEqual(self.tick()["resumed"], [])
         self.hold.assert_called_with("train", "resume")
-        self.assertEqual(guard.load(self.state), {})
+        self.assertEqual(gpu_idle_guard.load(self.state), {})
 
     def test_never_holds_mixed_or_unrelated_queues(self):
         for change in (dict(gpu_gib=0), dict(line="other"), dict(family="other"), dict(state="running")):
@@ -93,12 +94,11 @@ class AutoGuardTests(unittest.TestCase):
     def test_writer_exclusion_and_dry_run(self):
         self.assertEqual(self.tick(dry=True)["held"], ["train"])
         self.assertFalse(list(self.state.iterdir()))
-        with guard._writer(self.state):
+        with gpu_idle_guard._writer(self.state):
             self.assertEqual(self.tick()["skipped"], "guard busy")
         self.hold.assert_not_called()
 
     def test_guard_cannot_overwrite_or_clear_a_concurrent_operator_hold(self):
-        from x_sched.kernel.hub import Hub
         target = mock.Mock(breaker=mock.Mock(fam_hold={"train": {"reason": "manual"}}))
         for op, expected in (("hold", None), ("resume", {"kind": "perf", "reason": "gpu_idle_guard: idle"})):
             result = Hub.op_family(target, "train", op, expected={"hold": expected})
@@ -108,12 +108,12 @@ class AutoGuardTests(unittest.TestCase):
     def test_manual_and_breaker_holds_are_preserved(self):
         for record in ({"reason": "manual"}, {"kind": "import"}, {"kind": "perf", "reason": "operator"}):
             with mock.patch.object(hub_api, "post", return_value={"holds": {"train": record}}) as post:
-                self.assertFalse(guard._hub_family("train", "hold"))
-                self.assertFalse(guard._hub_family("train", "resume"))
+                self.assertFalse(gpu_idle_guard._hub_family("train", "hold"))
+                self.assertFalse(gpu_idle_guard._hub_family("train", "resume"))
                 self.assertEqual([c.args[1]["action"] for c in post.call_args_list], ["list", "list"])
 
     def test_stale_empty_and_cpu_only_snapshots_skip_tick(self):
-        with mock.patch.object(hub_api, "client") as client, mock.patch.object(guard, "tick") as tick:
+        with mock.patch.object(hub_api, "client") as client, mock.patch.object(gpu_idle_guard, "tick") as tick:
             cpu = {k: dict(t, gpu_gib=0) for k, t in self.tasks.items()}
             client.return_value.call.side_effect = [{}, dict(self.snap, ts=self.now - 600),
                                                     dict(self.snap, tasks=cpu), self.snap]

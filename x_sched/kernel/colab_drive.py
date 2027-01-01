@@ -8,7 +8,7 @@ import subprocess
 import sys
 
 from .colab_bundle import safe_rel, sha256
-from .colab_sessions import _COLAB_CFG, _MODULE_NAME, now, read_json, STATE, write_json, WS
+from .colab_sessions import _COLAB_CFG, _MODULE_NAME, STATE, WS, now, read_json, write_json
 
 ENV_CACHE = 'phd-data/xk-envs'          # Drive env cache path: <ENV_CACHE>/<tag>/<tag>-<lock_sha[:16]>.tar.zst
 RCLONE = os.path.expanduser(os.environ.get('XK_RCLONE') or str(_COLAB_CFG['rclone']))

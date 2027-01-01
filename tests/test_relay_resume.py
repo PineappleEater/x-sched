@@ -1,23 +1,26 @@
+"""Copies between nodes that were interrupted go on where they stopped."""
 import gzip
 import hashlib
 import json
 import os
-from pathlib import Path
 import shlex
 import shutil
 import subprocess
-import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
-from test_portable import FakeSSH as FakeRunner
-from x_sched.kernel import relay as R, relay_drive
+from support.home import new_folder
+from support.relay import FakeSSH
+
+from x_sched.kernel import relay_drive
+from x_sched.kernel.relay import Relay
+
 
 class Base(unittest.TestCase):
     def setUp(self):
-        td = tempfile.TemporaryDirectory()
-        self.addCleanup(td.cleanup)
-        self.td = td.name
+        td = new_folder(self)
+        self.td = td
         self.dirs = {}
         for node in ('a', 'b'):
             work = Path(self.td) / node / 'work'
@@ -28,7 +31,7 @@ class Base(unittest.TestCase):
         direct = {'pool:a->pool:b': dict(client='dst', target='fixture@node-a', key='fixture-key')} if direct is None else direct
         rc = dict(inline=True, pool_dirs=self.dirs, direct=direct, **kwargs)
         cfg = dict(pools={p: dict(ssh=p[5:]) for p in self.dirs}, relay=rc)
-        return R.Relay(cfg, runner=FakeRunner(), xk_dir=self.td)
+        return Relay(cfg, runner=FakeSSH(), xk_dir=self.td)
 
     def sha(self, pool, rels):
         return self.rl.measure(pool, [('k', 'work', rels)])['k']['sha']
@@ -65,7 +68,7 @@ class LinkedProject(Base):
         self.assertEqual(sorted(p.name for p in target.iterdir()), ['p'])
 
 
-class CutOnceRunner(FakeRunner):
+class CutOnceRunner(FakeSSH):
     def __init__(self, cut_command):
         super().__init__()
         self.cut_command = cut_command

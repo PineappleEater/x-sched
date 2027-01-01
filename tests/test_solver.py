@@ -1,34 +1,13 @@
-"""Solver unit tests + single-round solve benchmark (50 cards / 1,000 tasks < 10 ms)."""
-import dataclasses, os, random, statistics, sys, time, unittest
+"""Which job starts on which GPU, and when."""
+import dataclasses
+import statistics
+import timeit
+import unittest
 
-from x_sched.kernel.schema import Req, SlotV, HostV, TaskV, RunV, Snapshot, Task  # noqa: E402
-from x_sched.kernel import solver, solver_plugins  # noqa: E402
+from support.snapshots import NOW, busy_cluster, cpu, gpu, host, run, snap, task
 
-NOW = 10000.0
-
-
-def host(name, pool, cpu=32, **kw):
-    return HostV(name, pool, cpu, **kw)
-
-
-def gpu(h, i, vram=20.0, tier='24g', **kw):
-    return SlotV(f'{h}/{i}', h, str(i), tier, vram, **kw)
-
-
-def cpu(h):
-    return SlotV(f'{h}/cpu', h, None, 'cpu')
-
-
-def task(i, vram=4.0, prio=5, line='sm', **kw):
-    return TaskV(i, line, prio, Req(vram, kw.pop('sm', 0.0), kw.pop('cpu', 1.0), 0.0), kw.pop('submit', 0.0), **kw)
-
-
-def run(i, t, slot, vram=4.0, prio=5, line='sm', started=NOW - 600, **kw):
-    return RunV(i, t, slot, slot.split('/')[0], line, prio, Req(vram, kw.pop('sm', 0.0), kw.pop('cpu', 1.0), 0.0), started, **kw)
-
-
-def snap(slots, hosts, tasks=(), running=(), **kw):
-    return Snapshot(tuple(slots), {h.name: h for h in hosts}, tuple(tasks), tuple(running), **kw)
+from x_sched.kernel import solver, solver_plugins
+from x_sched.kernel.schema import HostV, Req, RunV, SlotV, Snapshot, Task, TaskV
 
 
 def kinds(ds):
@@ -577,338 +556,7 @@ class SolverTests(unittest.TestCase):
         self.assertEqual(kinds(d_ok), [('run', 'rawpng-f1', 'gpu-node-a/0')])
 
 
-# Shared CI runners differ: one round took 10 to 25 ms there, and 6 on a laptop. The limit is for a solver that has become slow.
-ROUND_LIMIT_MS = 60.0 if os.environ.get('CI') else 10.0
-
-
-def bench_snapshot(seed=7):
-    """50 cards / 10 hosts, 40 occupied cards, 1,000 ready tasks (~2/9 CPU-only)."""
-    rng = random.Random(seed)
-    spec = [('hub-host', 'pool:hub-host', 1, 21, '24g', 16), ('cloud-4gpu', 'pool:4v', 4, 22, '24g', 60), ('vol', 'pool:vol', 8, 79.5, '80g', 96),
-            ('gpu-node-b', 'pool:qian', 6, 22, '24g', 99), ('gpu-cluster', 'pool:gpu-node-c', 8, 32, '32g', 226), ('gpu-node-c', 'pool:gpu-node-c', 2, 136, '141g', 231),
-            ('colab', 'pool:drive', 3, 22, 'l4', 8), ('vol-b', 'pool:vol', 8, 79.5, '80g', 96), ('cloud-4gpu-b', 'pool:4v', 4, 22, '24g', 60),
-            ('gpu-cluster-b', 'pool:gpu-node-c', 6, 32, '32g', 226)]
-    hosts, slots = {}, []
-    for h, p, k, v, t, c in spec:
-        hosts[h] = HostV(h, p, c)
-        slots += [SlotV(f'{h}/{i}', h, str(i), t, v) for i in range(k)]
-        slots.append(SlotV(f'{h}/cpu', h, None, 'cpu'))
-    assert sum(1 for x in slots if x.index is not None) == 50
-    lines, pools = ['vision', 'sm', 'bench', 'bio'], sorted({h.pool for h in hosts.values()})
-    running = [RunV(f'r{j}', f'rt{j}', s.id, s.host, rng.choice(lines), rng.randint(0, 9), Req(rng.choice([4, 8, 12, 20]), 0, 2, 0),
-                    NOW - rng.randint(0, 900), est_s=3600, resumable=rng.random() < .3, array=rng.random() < .2)
-               for j, s in enumerate([x for x in slots if x.index is not None][:40])]
-    tasks = [TaskV(f't{i}', rng.choice(lines), rng.randint(0, 9), Req(rng.choice([0, 0, 2, 4, 6, 8, 12, 20, 40]), 0, rng.choice([1, 2, 4]), 0),
-                   float(i), pools=None if rng.random() < .5 else frozenset(rng.sample(pools, 2)), est_s=rng.choice([60, 600, 3600]))
-             for i in range(1000)]
-    return Snapshot(tuple(slots), hosts, tuple(tasks), tuple(running), line_weights={l: 1 for l in lines})
-
-
-class SolverBench(unittest.TestCase):
-    def test_single_round_50_cards_1000_tasks_under_10ms(self):
-        s = bench_snapshot()
-        solver.solve(s, NOW)
-        # Take min of 5 x 60-run batch medians to filter host load jitter while still catching algorithmic regressions.
-        ts, meds = [], []
-        for _ in range(5):
-            b = []
-            for _ in range(60):
-                t0 = time.perf_counter()
-                d = solver.solve(s, NOW)
-                b.append(time.perf_counter() - t0)
-            meds.append(statistics.median(b))
-            ts += b
-        med = min(meds) * 1e3
-        print(f'\n[bench] solve 50 cards / 1000 tasks / 40 running: median {med:.2f} ms, p95 {sorted(ts)[int(len(ts) * 0.95)] * 1e3:.2f} ms, '
-              f'{len(d)} decisions ({sum(x.kind == "run" for x in d)} runs)')
-        self.assertLess(med, ROUND_LIMIT_MS)
-
-
-class SharedWindowAndEvalSpreadTests(unittest.TestCase):
-    def test_medium_large_eval_spreads_to_empty_card_even_above_baseline(self):
-        hs = [host('node-s', 'pool:s', cpu=128)]
-        sl = [gpu('node-s', i, vram=78.0, tier='80g') for i in range(4)]
-        runs = [
-            run('r0', 'j0', 'node-s/0', vram=12.0, kind='eval'),
-            run('r1', 'j1', 'node-s/1', vram=18.0, kind='eval'),
-            run('r2', 'j2', 'node-s/2', vram=12.0, kind='eval'),
-        ]
-        t_big = task('eval-big', vram=18.0, kind='eval')
-        d = solver.solve(
-            snap(sl, hs, [t_big], runs, slot_util={'node-s/2': 0.99}, params={'host_baseline': {'node-s': 2}}),
-            NOW,
-        )
-        self.assertEqual([x.slot for x in d], ['node-s/3'])
-        runs_full = runs + [run('r3', 'j3', 'node-s/3', vram=12.0, kind='eval')]
-        d_full = solver.solve(
-            snap(sl, hs, [t_big], runs_full, params={'host_baseline': {'node-s': 2}}),
-            NOW,
-        )
-        self.assertEqual(len(d_full), 1)
-
-    def test_shared_agent_util_60s_mean_and_ext_vram_10m_peak(self):
-        from x_sched.kernel import agent as A
-        ag = A.Agent.__new__(A.Agent)
-        ag.cfg = dict(
-            slot_mode='shared', idle_mem_gib=64.0, share_util_pct=50.0,
-            share_util_window_s=60.0, share_mem_window_s=600.0,
-            share_mem_clear_gib=0.5, share_mem_clear_s=30.0, gpu_margin_gib=2.0,
-        )
-        ag.gpus = {'0': dict(tier='80g', total_gib=80.0, limit_gib=79.5)}
-        ag.jobs = {}
-
-        # Sustained busy card with brief dip: mean (90+85+20)/3 = 65% > 50% -> absent.
-        ag.gs = {'0': dict(used=44.0, util=90.0, temp=60.0, ext=44.0)}
-        self.assertEqual(ag.cards(now=1000.0)['0']['state'], 'absent')
-        ag.gs = {'0': dict(used=44.0, util=85.0, temp=60.0, ext=44.0)}
-        self.assertEqual(ag.cards(now=1010.0)['0']['state'], 'absent')
-        ag.gs = {'0': dict(used=44.0, util=20.0, temp=55.0, ext=44.0)}
-        self.assertEqual(ag.cards(now=1020.0)['0']['state'], 'absent')
-
-        # Mostly idle card with brief 80% spike: mean 30% <= 50% -> up, but limit respects 10m 44G VRAM peak.
-        ag.gs = {'0': dict(used=30.0, util=10.0, temp=45.0, ext=30.0)}
-        ag.cards(now=1090.0)
-        ag.gs = {'0': dict(used=30.0, util=15.0, temp=45.0, ext=30.0)}
-        ag.cards(now=1100.0)
-        ag.gs = {'0': dict(used=30.0, util=80.0, temp=50.0, ext=30.0)}
-        ag.cards(now=1110.0)
-        ag.gs = {'0': dict(used=30.0, util=15.0, temp=45.0, ext=30.0)}
-        c = ag.cards(now=1120.0)['0']
-        self.assertEqual(c['state'], 'up')
-        self.assertAlmostEqual(c['util_avg'], 30.0, places=1)
-        self.assertAlmostEqual(c['external_peak_gib'], 44.0, places=1)
-        self.assertAlmostEqual(c['limit_gib'], 34.0, places=1)
-
-        # Neighbor spikes to 68G (>idle_mem_gib) then dips to 40G -> 10m peak still blocks as absent.
-        ag.gs = {'0': dict(used=68.0, util=20.0, temp=55.0, ext=68.0)}
-        self.assertEqual(ag.cards(now=1200.0)['0']['state'], 'absent')
-        ag.gs = {'0': dict(used=40.0, util=15.0, temp=48.0, ext=40.0)}
-        c2 = ag.cards(now=1320.0)['0']
-        self.assertEqual(c2['state'], 'absent')
-        self.assertAlmostEqual(c2['limit_gib'], 10.0, places=1)
-
-        # After 10m window expires, peak decays to 40G -> up with limit 38G.
-        ag.gs = {'0': dict(used=40.0, util=15.0, temp=45.0, ext=40.0)}
-        c3 = ag.cards(now=1810.0)['0']
-        self.assertEqual(c3['state'], 'up')
-        self.assertAlmostEqual(c3['external_peak_gib'], 40.0, places=1)
-        self.assertAlmostEqual(c3['limit_gib'], 38.0, places=1)
-
-        # Neighbor exit (<0.5G) holds for <30s then clears immediately at 30s.
-        ag.gs = {'0': dict(used=0.0, util=0.0, temp=40.0, ext=0.0)}
-        self.assertAlmostEqual(ag.cards(now=1820.0)['0']['limit_gib'], 38.0, places=1)
-        self.assertAlmostEqual(ag.cards(now=1835.0)['0']['limit_gib'], 38.0, places=1)
-        c6 = ag.cards(now=1850.0)['0']
-        self.assertEqual(c6['state'], 'up')
-        self.assertAlmostEqual(c6['external_peak_gib'], 0.0, places=1)
-        self.assertAlmostEqual(c6['limit_gib'], 78.0, places=1)
-
-        # Own job running at high util & VRAM must not taint external windows upon completion.
-        ag.jobs = {'a1': dict(gpu='0', vram_gib=20.0)}
-        ag.gs = {'0': dict(used=24.0, util=98.0, temp=70.0, ext=None, ext_known=0.0)}
-        self.assertEqual(ag.cards(now=1860.0)['0']['state'], 'up')
-        ag.jobs = {}
-        ag.gs = {'0': dict(used=0.0, util=0.0, temp=40.0, ext=None, ext_known=0.0)}
-        c7 = ag.cards(now=1865.0)['0']
-        self.assertEqual(c7['state'], 'up')
-        self.assertAlmostEqual(c7['limit_gib'], 78.0, places=1)
-
-
-class ElasticVramAndThreeTierPolicyTests(unittest.TestCase):
-    def test_all_card_elastic_vram_grant_and_cap_stepdown(self):
-        import json, os, tempfile, threading
-        from x_sched.kernel import agent as A
-
-        tmp = tempfile.mkdtemp()
-        ag = A.Agent.__new__(A.Agent)
-        ag.root = tmp
-        ag.work = tmp
-        ag.host = 'gpu-node-mixed'
-        ag.cfg = dict(pool='pool:a', cpu=16, cpu_burst=False, gpu_margin_gib=2.0, local_tmp=tmp)
-        ag.hub = None
-        ag.lock = threading.Lock()
-        ag.gpus = {
-            '0': dict(tier='24g', total_gib=24.0, limit_gib=23.5),
-            '1': dict(tier='80g', total_gib=80.0, limit_gib=79.5),
-        }
-        ag.gs = {
-            '0': dict(used=0.0, util=0.0, temp=40.0, ext=0.0),
-            '1': dict(used=0.0, util=0.0, temp=40.0, ext=0.0),
-        }
-        ag.jobs = {}
-
-        env24 = ag.job_environment(dict(attempt='j24~1', task='j24', name='j24', slot='gpu-node-mixed/0', gpu='0', gpu_gib=12.0, cpu=4))
-        self.assertEqual(env24['XP_ALLOC_GIB'], '12.0')
-        self.assertEqual(env24['XP_GPU_BURST_GIB'], '18.0')
-        self.assertAlmostEqual(float(env24['XP_GPU_FRACTION']), 18.0 / 24.0, places=3)
-
-        c80 = dict(attempt='j80~1', task='j80', name='j80', slot='gpu-node-mixed/1', gpu='1', gpu_gib=12.0, cpu=4)
-        env80 = ag.job_environment(c80)
-        self.assertEqual(env80['XP_ALLOC_GIB'], '12.0')
-        self.assertEqual(env80['XP_GPU_BURST_GIB'], '20.0')
-        self.assertAlmostEqual(float(env80['XP_GPU_FRACTION']), 20.0 / 80.0, places=3)
-
-        ag.jobs = {
-            'j24~1': dict(attempt='j24~1', name='j24', gpu='0', gpu_gib=12.0, vram_gib=11.0, vram_cap_gib=18.0),
-            'j24b~1': dict(attempt='j24b~1', name='j24b', gpu='0', gpu_gib=8.0, vram_gib=7.5, vram_cap_gib=8.0),
-        }
-        ag._refresh_vram_caps()
-        with open(os.path.join(tmp, 'memory', 'j24', '_cap.json')) as f:
-            cap_doc = json.load(f)
-        self.assertLess(cap_doc['cap_gib'], 18.0)
-        self.assertGreaterEqual(cap_doc['cap_gib'], 12.0)
-
-    def test_three_tier_mode_overrides_and_line_exclude_hosts(self):
-        hs = [host('gpu-node-a', 'pool:a', cpu=128), host('gpu-node-b', 'pool:b', cpu=96)]
-        sl = [gpu('gpu-node-a', 0, vram=78.0, tier='80g'), gpu('gpu-node-b', 0, vram=22.0, tier='24g')]
-        r0 = run('r0', 'j0', 'gpu-node-a/0', vram=16.0, kind='train-small')
-        t1 = task('t1', vram=16.0, kind='train-small', pools=('pool:a',))
-
-        s_conv = snap(sl[:1], hs[:1], [t1], [r0], slot_util={'gpu-node-a/0': 0.30},
-                      params=dict(host_mode_params={'gpu-node-a': dict(pack=0.88, stack_heavy=False, stack_probe_s=900.0, tier_over=6.0)}))
-        self.assertEqual(solver.solve(s_conv, NOW), [])
-
-        s_norm = snap(sl[:1], hs[:1], [t1], [r0], slot_util={'gpu-node-a/0': 0.30},
-                      params=dict(host_mode_params={'gpu-node-a': dict(pack=0.92, stack_heavy=True, stack_probe_s=600.0, tier_over=3.0)}))
-        self.assertEqual([d.slot for d in solver.solve(s_norm, NOW)], ['gpu-node-a/0'])
-
-        t_sm = task('t-sm', line='sm', vram=12.0, kind='train-small')
-        s_ex = snap(sl, hs, [t_sm], [], params=dict(line_exclude_hosts={'sm': ['gpu-node-a']}))
-        self.assertEqual([d.slot for d in solver.solve(s_ex, NOW)], ['gpu-node-b/0'])
-
-    def test_unmeasured_sm0_eval_least_sm_spread_no_triple_pileup(self):
-        from collections import Counter
-
-        hs = [host('gpu-node-a', 'pool:a', cpu=128)]
-        sl = [
-            gpu('gpu-node-a', 2, vram=73.4, tier='80g'),
-            gpu('gpu-node-a', 3, vram=78.0, tier='80g'),
-            gpu('gpu-node-a', 4, vram=78.0, tier='80g'),
-            gpu('gpu-node-a', 5, vram=78.0, tier='80g'),
-        ]
-        runs_a = [
-            run('r2', 'j2', 'gpu-node-a/2', vram=18.0, sm=0.0, kind='eval'),
-            run('r3', 'j3', 'gpu-node-a/3', vram=18.0, sm=0.0, kind='eval'),
-        ]
-        t_small_evals = [task(f'ev6-{i}', vram=6.0, sm=0.0, kind='eval') for i in range(2)]
-        d_a = solver.solve(snap(sl, hs, t_small_evals, runs_a, params=dict(host_baseline={'gpu-node-a': 2})), NOW)
-        self.assertEqual({x.slot for x in d_a}, {'gpu-node-a/4', 'gpu-node-a/5'})
-
-        d_mamba = solver.demand(Req(18.0, 0.0, 8.0, 24.0), 2100.0, {'sm': [0.99]})
-        self.assertEqual(d_mamba.sm, 1.0)
-        runs_b = [
-            run('mamba', 'mamba-t', 'gpu-node-a/3', vram=18.0, sm=d_mamba.sm, kind='eval'),
-            run('rfep', 'rfep-t', 'gpu-node-a/5', vram=18.0, sm=d_mamba.sm, kind='eval'),
-        ]
-        shards = [task(f'pf-s{i}', vram=20.0, sm=0.0, kind='eval') for i in range(6)]
-        d_b = solver.solve(snap(sl, hs, shards, runs_b, params=dict(host_baseline={'gpu-node-a': 2})), NOW)
-        per_card = Counter({'gpu-node-a/3': 1, 'gpu-node-a/5': 1})
-        for x in d_b:
-            per_card[x.slot] += 1
-        self.assertEqual(len(d_b), 6)
-        self.assertEqual(max(per_card.values()), 2)
-
-    def test_eval_sm_cap_and_saturated_card_no_pileup(self):
-        from collections import Counter
-
-        hs = [host('gpu-node-a', 'pool:a', cpu=128)]
-        sl = [
-            gpu('gpu-node-a', 0, vram=70.7, tier='80g'),
-            gpu('gpu-node-a', 2, vram=70.4, tier='80g'),
-            gpu('gpu-node-a', 3, vram=30.0, tier='80g'),
-            gpu('gpu-node-a', 5, vram=24.5, tier='80g'),
-        ]
-        params = dict(host_baseline={'gpu-node-a': 2})
-        jobs = [task(f's2-{i}', vram=20.0, sm=0.0, family=f'm{i}', kind='eval', submit=i) for i in range(10)]
-        jobs.append(task('s2-small', vram=4.0, sm=0.0, family='msmall', kind='eval', submit=10))
-        d1 = solver.solve(snap(sl, hs, jobs, params=params), NOW)
-        counts = Counter(x.slot for x in d1)
-        self.assertEqual(set(counts), {'gpu-node-a/0', 'gpu-node-a/2', 'gpu-node-a/3', 'gpu-node-a/5'})
-        self.assertLessEqual(max(counts.values()), 2)
-        self.assertLess(len(d1), len(jobs))
-
-        runs_full = [
-            run('r0a', 'j0a', 'gpu-node-a/0', vram=10.0, sm=0.0, family='m0', kind='eval', started=NOW - 300),
-            run('r0b', 'j0b', 'gpu-node-a/0', vram=10.0, sm=0.0, family='m1', kind='eval', started=NOW - 300),
-            run('r2a', 'j2a', 'gpu-node-a/2', vram=10.0, sm=0.0, family='m2', kind='eval', started=NOW - 300),
-            run('r2b', 'j2b', 'gpu-node-a/2', vram=10.0, sm=0.0, family='m3', kind='eval', started=NOW - 300),
-            run('r3a', 'j3a', 'gpu-node-a/3', vram=20.0, sm=0.0, family='m4', kind='eval', started=NOW - 300),
-            run('r5a', 'j5a', 'gpu-node-a/5', vram=20.0, sm=0.0, family='m5', kind='eval', started=NOW - 300),
-        ]
-        queued = [task(f'q-{i}', vram=20.0, sm=0.0, family=f'qm{i}', kind='eval', submit=i) for i in range(4)]
-        s2 = snap(sl, hs, queued, runs_full, slot_util={'gpu-node-a/0': 0.95, 'gpu-node-a/2': 0.95}, params=params)
-        self.assertEqual(solver.solve(s2, NOW), [])
-        ex = solver.explain(s2, 'q-0', NOW)['hosts'][0]['slots']
-        g0_note = next(n for n in ex if n.startswith('gpu-node-a/0:'))
-        self.assertNotIn('fits now', g0_note)
-        self.assertIn('effective SM load', g0_note)
-
-        s_sat = snap([sl[0]], hs, [queued[0]], [runs_full[0]], slot_util={'gpu-node-a/0': 0.95}, params=params)
-        self.assertEqual(solver.solve(s_sat, NOW), [])
-        ex_sat = solver.explain(s_sat, 'q-0', NOW)['hosts'][0]['slots'][0]
-        self.assertNotIn('fits now', ex_sat)
-        self.assertIn('saturated', ex_sat)
-
-        s3 = snap(sl, hs, queued, runs_full[:4], slot_util={'gpu-node-a/0': 0.95, 'gpu-node-a/2': 0.95}, params=params)
-        d3 = solver.solve(s3, NOW)
-        self.assertEqual({x.slot for x in d3}, {'gpu-node-a/3', 'gpu-node-a/5'})
-
-    def test_fill_empty_vram_feasibility_and_infeasible_cache_soundness(self):
-        hs = [host('gpu-node-a', 'pool:a', cpu=128)]
-        sl = [
-            gpu('gpu-node-a', 0, vram=70.0, tier='80g'),
-            gpu('gpu-node-a', 1, vram=70.0, tier='80g'),
-            gpu('gpu-node-a', 2, vram=70.0, tier='80g'),
-            gpu('gpu-node-a', 3, vram=35.0, tier='80g'),
-            gpu('gpu-node-a', 5, vram=25.0, tier='80g'),
-        ]
-        params = dict(host_baseline={'gpu-node-a': 2})
-        rs = [
-            run('r0', 'j0', 'gpu-node-a/0', vram=12.0, sm=0.0, family='tr0', kind='train-small', started=NOW - 300),
-            run('r2', 'j2', 'gpu-node-a/2', vram=12.0, sm=0.0, family='tr2', kind='train-small', started=NOW - 300),
-        ]
-        ts = [
-            task('ev20', vram=20.0, sm=0.0, family='ev20', kind='eval', prio=1, submit=0),
-            task('big-tr', vram=60.0, sm=0.0, family='big', kind='train-large', prio=9, submit=1),
-        ]
-        d1 = {x.task: x.slot for x in solver.solve(snap(sl, hs, ts, rs, slot_util={'gpu-node-a/0': 0.5, 'gpu-node-a/2': 0.5}, params=params), NOW)}
-        self.assertIn(d1['ev20'], ('gpu-node-a/3', 'gpu-node-a/5'))
-        self.assertEqual(d1['big-tr'], 'gpu-node-a/1')
-
-        rs2 = [
-            run('a0', 'ja0', 'gpu-node-a/0', vram=8.0, sm=0.0, family='l0', kind='eval', started=NOW - 300),
-            run('a1', 'ja1', 'gpu-node-a/0', vram=8.0, sm=0.0, family='l1', kind='eval', started=NOW - 300),
-            run('b0', 'jb0', 'gpu-node-a/2', vram=8.0, sm=0.0, family='l2', kind='eval', started=NOW - 300),
-            run('b1', 'jb1', 'gpu-node-a/2', vram=8.0, sm=0.0, family='l3', kind='eval', started=NOW - 300),
-        ]
-        d2 = solver.solve(snap([sl[0], sl[2], sl[3]], hs, [task('ev8', vram=8.0, family='ev8', kind='eval')], rs2,
-                               fam_sm={'ev8': 0.1, 'l0': 0.1, 'l1': 0.1, 'l2': 0.1, 'l3': 0.1},
-                               slot_util={'gpu-node-a/0': 0.3, 'gpu-node-a/2': 0.3}, params=params), NOW)
-        self.assertEqual([x.slot for x in d2], ['gpu-node-a/3'])
-
-        rs_one = rs2[:2]
-        t_pair = [
-            task('unmeas', vram=20.0, sm=0.0, family='u_new', kind='eval', submit=NOW),
-            task('plight', vram=20.0, sm=0.0, family='u_light', kind='eval', submit=NOW + 1),
-        ]
-        d3 = solver.solve(snap([sl[0]], hs, t_pair, rs_one, fam_sm={'u_light': 0.1}, params=params), NOW)
-        self.assertEqual([(x.task, x.slot) for x in d3], [('plight', 'gpu-node-a/0')])
-
-    def test_foreign_vram_occupied_card_deprioritized_below_clean_empty_card(self):
-        hs = [host('gpu-node-a', 'pool:a', cpu=96, ram=512)]
-        sl = [
-            gpu('gpu-node-a', 0, vram=44.3, tier='80g'),
-            gpu('gpu-node-a', 2, vram=78.0, tier='80g'),
-            gpu('gpu-node-a', 3, vram=78.0, tier='80g'),
-        ]
-        t_rgb = task('vision-rgb', vram=19.0, cpu=8.0, kind='train-small', family='vision-rgb')
-        d = solver.solve(snap(sl, hs, [t_rgb], [], slot_util={'gpu-node-a/0': 0.0, 'gpu-node-a/2': 0.02, 'gpu-node-a/3': 0.02}), NOW)
-        self.assertIn(d[0].slot, ('gpu-node-a/2', 'gpu-node-a/3'))
-        d_only = solver.solve(snap([sl[0]], hs, [t_rgb], [], slot_util={'gpu-node-a/0': 0.0}), NOW)
-        self.assertEqual([x.slot for x in d_only], ['gpu-node-a/0'])
-
-
-class FilterScorePipelineTests(unittest.TestCase):
+class PipelineTests(unittest.TestCase):
     def test_pipeline_filters_have_unique_names_and_protocol(self):
         all_filters = list(solver.HOST_FILTERS) + list(solver.SLOT_FILTERS)
         names = [f.name for f in all_filters]
@@ -1007,5 +655,114 @@ class FilterScorePipelineTests(unittest.TestCase):
         self.assertIn('gpu-node-a/1: blocked by custom policy', ex_filt)
 
 
-if __name__ == '__main__':
-    unittest.main()
+class QuotaTests(unittest.TestCase):
+    def test_independent_quota_groups_allow_h200_when_l40s_has_5_up(self):
+        """With separate quota_group=l40s (cap 6) and quota_group=h200 (cap 2), 5 up on l40s + 1 up on h200
+        must allow acquiring the 2nd h200 slot."""
+        hosts = {
+            'node-l40s': HostV(name='node-l40s', pool='pool:l40s', cpu=64.0, ram=256.0, paused=False, caps=frozenset()),
+            'node-h200': HostV(name='node-h200', pool='pool:h200', cpu=64.0, ram=256.0, paused=False, caps=frozenset()),
+        }
+        slots = [
+            SlotV(id=f'node-l40s/{i}', host='node-l40s', index=str(i), tier='40g', vram=40.0, state='up',
+                  acquire_cost=0.1, boot_s=30.0, quota_group='l40s', idle_since=None, release_idle_s=600.0)
+            for i in range(5)
+        ] + [
+            SlotV(id='node-h200/0', host='node-h200', index='0', tier='141g', vram=40.0, state='up',
+                  acquire_cost=0.1, boot_s=30.0, quota_group='h200', idle_since=None, release_idle_s=600.0),
+            SlotV(id='node-h200/1', host='node-h200', index='1', tier='141g', vram=130.0, state='acquirable',
+                  acquire_cost=0.1, boot_s=30.0, quota_group='h200', idle_since=None, release_idle_s=600.0),
+        ]
+        t = TaskV(
+            id='big-h200-job',
+            line='demo',
+            priority=90,
+            req=Req(vram=80.0, sm=0.5, cpu=4.0, ram=16.0),
+            submit_ts=100.0,
+            filler=False,
+            exclusive=False,
+            resumable=True,
+            fairness_group='',
+            pools=frozenset({'pool:h200'}),
+            prefer=None,
+            requires_cap=frozenset(),
+            artifacts_in=frozenset(),
+            est_s=1800.0,
+            privacy_tier='normal',
+            array=False,
+            todo=1,
+            leased=0,
+            workers=0,
+            max_workers=0,
+            family='big-h200-job',
+            kind='llm-serve',
+            hosts=None,
+        )
+        snap = Snapshot(
+            slots=tuple(slots),
+            hosts=hosts,
+            tasks=(t,),
+            running=(),
+            quotas={'l40s': 6, 'h200': 2},
+            line_weights={'demo': 1.0},
+            artifacts={},
+            replicas={},
+            staging=frozenset(),
+            bw={},
+            tier_speed={'141g': 1.0, '40g': 0.5},
+            params={},
+            thru={},
+        )
+        decs = solver.solve(snap, 200.0)
+        acq = [d for d in decs if d.kind == 'acquire' and d.slot == 'node-h200/1']
+        self.assertEqual(len(acq), 1, f'Expected acquire on node-h200/1, got {decs}')
+
+    def test_quota_group_fast_release_when_waiter_blocked(self):
+        now = 10_000.0
+        hosts = {
+            "cluster-a": HostV("cluster-a", "pool:cluster-a", 128.0, 256.0, False, frozenset(), frozenset({"pool:cluster-a"})),
+            "cluster-h200": HostV("cluster-h200", "pool:cluster-h200", 128.0, 512.0, False, frozenset(), frozenset({"pool:cluster-h200"})),
+        }
+        slots = [
+            SlotV("cluster-a/0", "cluster-a", 0, "4090d", 48.0, "up", 1.0, 20.0, "qgrp", now - 95.0, 600.0),
+            *[SlotV(f"cluster-a/{i}", "cluster-a", i, "4090d", 48.0, "up", 1.0, 20.0, "qgrp", None, 600.0) for i in range(1, 5)],
+            SlotV("cluster-h200/0", "cluster-h200", 0, "h200", 141.0, "acquirable", 1.0, 30.0, "qgrp", None, 600.0),
+            SlotV("cluster-h200/1", "cluster-h200", 1, "h200", 141.0, "up", 1.0, 30.0, "qgrp", None, 600.0),
+        ]
+        running = tuple(
+            [RunV(f"r{i}", f"j{i}", f"cluster-a/{i}", "cluster-a", "alpha", 50, Req(24.0, 0.8, 4.0, 8.0), now - 300, 1800.0, False, False, False, None)
+             for i in range(1, 5)]
+            + [RunV("rh", "jh", "cluster-h200/1", "cluster-h200", "alpha", 50, Req(90.0, 0.9, 8.0, 16.0), now - 300, 1800.0, False, False, False, None)]
+        )
+        waiter = TaskV(
+            "big-eval-s1", "alpha", 20,
+            Req(92.0, 0.9, 8.0, 32.0), now - 600,
+            pools=frozenset({"pool:cluster-h200"}), est_s=1800.0,
+            family="big-eval", kind="eval",
+        )
+        snap_wait = Snapshot(hosts=hosts, slots=tuple(slots), running=running, tasks=(waiter,), quotas={"qgrp": 6})
+        rels = [d for d in solver.solve(snap_wait, now) if d.kind == "release"]
+        self.assertEqual(len(rels), 1)
+        self.assertEqual(rels[0].slot, "cluster-a/0")
+        self.assertIn("quota qgrp waiter", rels[0].reason)
+
+        snap_calm = Snapshot(hosts=hosts, slots=tuple(slots), running=running, tasks=(), quotas={"qgrp": 6})
+        self.assertEqual([d for d in solver.solve(snap_calm, now) if d.kind == "release"], [])
+
+
+class SpeedTests(unittest.TestCase):
+    def test_a_round_of_a_busy_cluster(self):
+        """A round takes about 2.2 times as long as `count`. This hardly depends on the computer, or on what else it does, if both are measured in turns."""
+        def count():
+            seen = {}
+            for i in range(60_000):
+                seen[i % 997] = seen.get(i % 997, 0) + i
+
+        def median(work):
+            return statistics.median(timeit.repeat(work, number=1, repeat=15))
+
+        cluster = busy_cluster()
+        for scoring in ('legacy', 'cost'):
+            with self.subTest(scoring=scoring):
+                snapshot = dataclasses.replace(cluster, params={'scoring': scoring})
+                self.assertLess(min(median(lambda: solver.solve(snapshot, NOW)) / median(count) for _ in range(5)), 5)

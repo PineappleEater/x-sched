@@ -10,9 +10,7 @@
 
 <!-- Summarize the checks you ran locally. -->
 
-- [ ] `python -m compileall -q x_sched tests scripts`
-- [ ] `python -W ignore::ResourceWarning -m unittest discover -s tests -p "test_*.py"`
-- [ ] `python scripts/scan_hygiene.py .` (0 hits)
+- [ ] `python scripts/check.py`
 - [ ] `python scripts/release/check_release.py` (when packaging, version, or release files changed)
 - [ ] Optional `.[stats]` (`numpy`) test suite (if `perf_kit` or stats code changed)
 - [ ] Panel desktop/mobile, light/dark, and EN/ZH checks (if `x_sched/panel/` changed)

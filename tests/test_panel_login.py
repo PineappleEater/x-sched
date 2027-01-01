@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Only someone with the sign-in link can read or change anything through the panel."""
 from __future__ import annotations
 
@@ -118,7 +117,3 @@ class WithoutSignInTests(PanelLoginTests):
         self.assertIsNone(re.search("token", self.printed))
         self.assertEqual(self.request(port, "GET", "/api/live")[0], 200)
         self.assertNotIn("location.reload()", self.request(port, "GET", "/")[2].split("</script>")[0])
-
-
-if __name__ == "__main__":
-    unittest.main()

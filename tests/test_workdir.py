@@ -19,15 +19,18 @@ from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
-from own_home import setUpModule  # noqa: F401
-from test_nas_io_stall_guard import _make_hub
-from test_providers import _make_hub as make_cloud_hub
-from test_remote_node import ClusterCase
+from support.agents import new_agent
+from support.cluster import ClusterCase
+from support.home import (
+    new_folder,
+    setUpModule,  # noqa: F401
+)
+from support.hubs import new_cloud_hub, new_hub
+from support.wait import wait_until
 
 from x_sched import cli, mcp_server
 from x_sched.client import code_files, hub_api, job_command, job_report, job_spec, send_code
-from x_sched.kernel import agent as A
-from x_sched.kernel import hub_http, schema, workdir, xctl
+from x_sched.kernel import agent as A, hub_http, schema, workdir, xctl
 from x_sched.kernel.secret_names import SOURCE_EXT
 
 SHOW = "import os; print('{}', os.getcwd() == os.environ['XP_WORK'] == os.environ['PWD'], os.environ['XP_WORK'])\n"
@@ -118,14 +121,13 @@ class SubmitDirectoryTests(ClusterCase):
         self.assertIn("  Runs in: ~/b on this machine, or a copy on another node\n", said)
         self.assertEqual(self.log("here"), "sent new\n")
         # The directory of the submission is gone when the job starts: it uses the code that came along.
-        self.cli("run", "--cpu-only", "-n", "hold", "--", "sleep", "1")
+        go_on = self.hold("hold")
         self.cli(*run[:2], "-n", "copy", "--after", "hold", *run[2:])
         res = mcp_server._tool_run_job({"cmd": "python3 m.py", "code": ["."], "cpu_only": True, "name": "agent", "after": ["hold"], "workdir": str(self.b)})
         self.assertIn("a copy on another node", res["runs_in"])
-        while hub_api.get("/v1/task/hold")["task"]["state"] not in ("running", "done"):
-            time.sleep(0.05)
         self.b.rename(self.home / "moved")
         self.cd(self.home)
+        go_on()
         for name in ("copy", "agent"):
             self.assertEqual(self.log(name), "sent new\n")
         self.assertEqual(sorted(p.name for p in self.a.iterdir()), [".x-sched", "b", "show.py"])
@@ -139,13 +141,14 @@ class SubmitDirectoryTests(ClusterCase):
         self.assertIn("goes along because writer declares # outputs=", said)
         self.assertEqual(self.log("reader"), "result\n\n")
         # The command names no file. All of the project goes along nevertheless, for a node that does not have it.
-        self.cli("run", "--cpu-only", "-n", "hold", "--", "sleep", "1")
+        go_on = self.hold("hold")
         self.cli("run", "--cpu-only", "-n", "elsewhere", "--after", "writer,hold", "--", "python3 -c 'import show; print(open(\"out.txt\").read())'")
         (self.a / "b").unlink()
         self.b.rename(self.home / "moved")
         self.cd(self.home)
         (self.a / "b").mkdir()
         (self.a / "b" / "out.txt").write_text("result")
+        go_on()
         self.assertEqual(self.log("elsewhere"), f"B True {self.a / 'b'}\nresult\n")
 
     def test_ctl_submit_leaves_other_projects_and_later_edits_alone(self):
@@ -154,9 +157,10 @@ class SubmitDirectoryTests(ClusterCase):
 
         # The project the cluster was started in: an edit made while the job waits must survive, and is what runs.
         self.cd(self.a)
-        self.cli("run", "--cpu-only", "-n", "first", "--", "sleep", "1")
+        go_on = self.hold("first")
         self.submit("in-a", "--after", "first", "--cmd", "python3 show.py")
         (self.a / "show.py").write_text(SHOW.format("A2"))
+        go_on()
         self.assertEqual(self.log("in-a"), f"A2 True {self.a}\n")
         self.submit("in-a-tied", "--outputs", "out.txt", "--cmd", "python3 show.py > out.txt")
         self.finish("in-a-tied")
@@ -164,12 +168,13 @@ class SubmitDirectoryTests(ClusterCase):
 
         # The workspace is A. Another project gets a directory in it, and does not replace the show.py of A.
         self.cd(self.b)
-        self.cli("run", "--cpu-only", "-n", "second", "--", "sleep", "1")
+        go_on = self.hold("second")
         self.submit("tied", "--after", "second", "--outputs", "out.txt", "--cmd", "python3 show.py > out.txt")
         (self.a / "b").unlink()                                           # a node without ~/b, and with an older copy in its workspace
         self.b.rename(self.home / "moved")
         (self.a / "b").mkdir()
         (self.a / "b" / "show.py").write_text("print('mine')")
+        go_on()
         doc = self.finish("tied")
         self.assertEqual(doc["task"]["state"], "failed")
         self.assertIn(f"box: code snapshot would replace show.py in {self.a / 'b'}, which x-sched did not write", job_report.failure_notes(doc))
@@ -200,31 +205,21 @@ class SettleDirTests(unittest.TestCase):
     """What an agent decides, without a Hub."""
 
     def setUp(self):
-        td = tempfile.TemporaryDirectory()
-        self.addCleanup(td.cleanup)
-        self.root = Path(td.name).resolve()
+        td = new_folder(self)
+        self.root = Path(td).resolve()
         self.home, self.work, self.src = (self.root / d for d in ("home", "work", "src"))
-        for d in (self.home, self.work, self.src):
+        for d in (self.home, self.src):
             d.mkdir()
         env = mock.patch.dict(os.environ, HOME=str(self.home))
         env.start()
         self.addCleanup(env.stop)
-        self.agent = self.start()
-
-    def start(self, **cfg):
-        path = self.root / "agent.json"
-        (self.root / "key").write_text("k")
-        path.write_text(json.dumps({**dict(host="n1", hub="http://127.0.0.1:1", key_file=str(self.root / "key"),
-                                           root=str(self.root / "state"), work=str(self.work)), **cfg}))
-        return A.Agent(str(path))
+        self.agent = new_agent(self.root)
 
     def wait_until_ended(self, attempt: str) -> None:
-        for _ in range(1500):
+        def ended() -> bool:
             with self.agent.lock:                                         # or it could be between `waiting` and `jobs`
-                if (self.agent.jobs.get(attempt) or {"ended": attempt not in self.agent.waiting}).get("ended"):
-                    return
-            time.sleep(0.02)
-        self.fail(f"{attempt} did not end")
+                return bool((self.agent.jobs.get(attempt) or {"ended": attempt not in self.agent.waiting}).get("ended"))
+        wait_until(ended, every=0.02)
 
     def snapshot(self, _code: list | None = None, _place: str = "", **files: str) -> dict:
         """Pack files the way a client does, and put them where the agent has already downloaded them."""
@@ -291,7 +286,7 @@ class SettleDirTests(unittest.TestCase):
         self.assertEqual(self.agent._settle_dir(dict(cmd, dir_id=A.dir_id(str(self.src)))), (str(self.src), None))
         self.assertEqual(self.agent._settle_dir(dict(cmd, dir_id=A.dir_id(str(self.src)), in_workspace=True)), (str(self.work), None))
         self.assertEqual((self.src / "train").read_text(), "edited since")
-        self.agent = self.start(code_sync=True, work=str(self.src))       # even a workspace that belongs to x-sched
+        self.agent = new_agent(self.root, code_sync=True, work=str(self.src))       # even a workspace that belongs to x-sched
         self.assertEqual(self.agent._settle_dir(dict(cmd, dir_id=A.dir_id(str(self.src)))), (str(self.src), None))
         self.assertEqual((self.src / "train").read_text(), "edited since")
 
@@ -303,7 +298,7 @@ class SettleDirTests(unittest.TestCase):
             (self.work / "p" / name).parent.mkdir(parents=True, exist_ok=True)
             (self.work / "p" / name).write_text("written by a job on this node")
         old = {"a.py": "2", "results/run1/m.json": "older copy from the laptop"}
-        for agent in (self.agent, self.start(host="n2")):                 # also if another agent shares the workspace
+        for agent in (self.agent, new_agent(self.root, host="n2")):                 # also if another agent shares the workspace
             self.agent = agent
             later = dict(self.snapshot(["."], "p", **old), attempt="u~1")
             self.assertEqual(self.agent._settle_dir(later), (str(self.work / "p"), None), "it does not stop a job that has nothing to do with it")
@@ -357,7 +352,7 @@ class SettleDirTests(unittest.TestCase):
         self.assertEqual(self.agent._settle_dir(third), refused)
         self.assertEqual([(self.work / n).read_text() for n in ("train", "lib")], ["edited here", "1"])
         self.assertFalse((self.work / "fresh").exists(), "a refused snapshot changes nothing")
-        self.agent = self.start(code_sync=True)                           # the workspace belongs to x-sched
+        self.agent = new_agent(self.root, code_sync=True)                           # the workspace belongs to x-sched
         self.assertEqual(self.agent._settle_dir(third), (str(self.work), None))
         self.assertEqual((self.work / "train").read_text(), "3")
         self.assertEqual(mine.read_text(), "mine")
@@ -402,7 +397,7 @@ class SettleDirTests(unittest.TestCase):
 
     def test_a_job_may_change_the_files_it_came_with(self):
         self.assertEqual(self.agent._settle_dir(self.snapshot(**{"train.py": "0"})), (str(self.work), None))
-        other = self.start(host="n2", root=str(self.root / "state-2"))                              # another agent wrote the last version
+        other = new_agent(self.root, host="n2", root=str(self.root / "state-2"))                              # another agent wrote the last version
         cmd = self.snapshot(**{"state.json": "0", "train.py": "1"})
         shutil.copytree(self.agent.path("code"), other.path("code"), dirs_exist_ok=True)
         self.assertEqual(other._settle_dir(cmd), (str(self.work), None))
@@ -440,7 +435,7 @@ class SettleDirTests(unittest.TestCase):
 
     def test_agents_that_share_a_workspace_update_each_others_files(self):
         self.agent._settle_dir(self.snapshot(train="1"))
-        other = self.start(host="n2")
+        other = new_agent(self.root, host="n2")
         self.assertEqual(other._settle_dir(self.snapshot(train="2")), (str(self.work), None))
         self.assertEqual(self.agent._settle_dir(self.snapshot(train="3")), (str(self.work), None))
         self.assertEqual((self.work / "train").read_text(), "3")
@@ -482,17 +477,15 @@ class SettleDirTests(unittest.TestCase):
     def test_code_is_checked_again_after_waiting_for_inputs(self):
         first, second = (dict(self.snapshot(train=v), cmd="run", name=v, task=v, attempt=f"{v}~1", script="cat train", gpu_gib=0, cpu=1) for v in "12")
         self.agent.handle(dict(first, wait_stage=["big"]))
-        while "_dir" not in self.agent.waiting["1~1"]:
-            time.sleep(0.01)
+        wait_until(lambda: "_dir" in self.agent.waiting["1~1"], every=0.01)
         self.assertEqual(self.agent._settle_dir(second), (str(self.work), None))
         self.agent.stages["big"] = "ok"
-        for _ in range(300):
+        def output() -> str:
             with self.agent.lock:                                         # or it could be looking at a job that is just being started
                 self.agent.reap()
-            if (log := Path(self.agent.path("logs", "1.log"))).exists() and log.read_text():
-                break
-            time.sleep(0.02)
-        self.assertEqual(log.read_text(), "1")
+            log = Path(self.agent.path("logs", "1.log"))
+            return log.read_text() if log.exists() else ""
+        self.assertEqual(wait_until(output), "1")
 
     def test_every_item_of_an_array_runs_the_same_code(self):
         first, second = self.snapshot(train="1"), self.snapshot(train="2")
@@ -585,7 +578,7 @@ class SettleDirTests(unittest.TestCase):
             self.assertIn("would replace", self.agent._settle_dir(self.snapshot(["."], "p/a", **files))[1])
         self.assertEqual([(p.name, p.read_text()) for p in self.src.iterdir()], [("train", "1")])
         # A copy that was here before the link: what it had is not removed from the project.
-        self.agent = self.start(host="n3", work=str(self.root / "w3"))
+        self.agent = new_agent(self.root, host="n3", work=str(self.root / "w3"))
         self.agent._settle_dir(self.snapshot(["."], "p/a", train="1", new="1"))
         shutil.rmtree(self.root / "w3" / "p")
         self.assertTrue(A.link_dir(str(self.src), str(self.root / "w3" / "p" / "a")))
@@ -593,11 +586,11 @@ class SettleDirTests(unittest.TestCase):
         self.assertEqual(self.agent._settle_dir(self.snapshot(["."], "p/a", train="1"))[1], None)
         self.assertEqual(sorted(p.name for p in self.src.iterdir()), ["new", "train"])
         # `code_sync` gives the workspace to x-sched, but not a project that a link leads to.
-        self.agent = self.start(host="n3", work=str(self.root / "w3"), code_sync=True)
+        self.agent = new_agent(self.root, host="n3", work=str(self.root / "w3"), code_sync=True)
         self.assertEqual(self.agent._settle_dir(self.snapshot(["."], "p/a", train="2")), (str(self.root / "w3" / "p" / "a"), None))
         self.assertEqual([(d / "train").read_text() for d in (self.src, self.root / "w3" / "p" / "a")], ["1", "2"])
         # The workspace is below the project: a link would lead in circles.
-        self.agent = self.start(work=str(self.src / "ws"))
+        self.agent = new_agent(self.root, work=str(self.src / "ws"))
         inside = dict(here, place="p")
         self.assertEqual(self.agent._settle_dir(inside), (str(self.src / "ws" / "p"), None))
         self.assertFalse((self.src / "ws" / "p").is_symlink())
@@ -659,7 +652,7 @@ class SettleDirTests(unittest.TestCase):
         data = {"data/x.csv": "1", "data/y.csv": "1", "lib/net.so": "1"}
         first = dict(self.snapshot([".", "data", "lib/net.so"], "p", **{"a.py": "1", "old.py": "1"}, **data), extras=["data", "lib/net.so"])
         self.assertEqual(self.agent._settle_dir(first), (str(home), None))
-        for agent in (self.agent, self.start(host="n2")):                 # also if another agent shares the workspace
+        for agent in (self.agent, new_agent(self.root, host="n2")):                 # also if another agent shares the workspace
             self.agent = agent
             later = self.snapshot([".", "a.py"], "p", **{"a.py": "1"})
             self.assertEqual(self.agent._settle_dir(later), (str(home), None))
@@ -779,7 +772,7 @@ class SettleDirTests(unittest.TestCase):
 
     def test_items_run_the_code_of_their_array_whatever_happens_in_between(self):
         array, other = self.snapshot(["."], "p", train="1"), self.snapshot(["."], "p", train="2")
-        peer = self.start(host="n2")                                      # another node with the same workspace, on a network filesystem
+        peer = new_agent(self.root, host="n2")                                      # another node with the same workspace, on a network filesystem
         self.assertEqual(self.run_array(array, lambda job, i: peer._settle_dir(other)), "11")
         def pull(job, i):                                                 # the node's own clone catches up: the array stays where it began
             self.agent._settle_dir(other)
@@ -809,26 +802,26 @@ class SettleDirTests(unittest.TestCase):
 
 class SubmissionTests(unittest.TestCase):
     def test_only_agents_that_know_about_directories_get_such_jobs(self):
-        with tempfile.TemporaryDirectory() as td:
-            hub, now = _make_hub(td), 1_800_000_000.0
-            hub.op_submit([dict(name="j", script="#!/bin/bash\n# workdir=/data/p\ntrue\n")], now)
-            for host, caps, used in (("old", [], []), ("new", ["workdir"], ["new"])):        # 3.4.1 would run the job in its workspace
-                hub.op_poll(dict(host=host, hb=dict(seq=1, cpu=8, ram_gib=32, caps=caps, cards={}, running=[])), now)
-                hub.round(now + 1)
-                self.assertEqual([a.host for a in hub.attempts.values()], used)
-            hub.op_submit([dict(name="c", script="#!/bin/bash\n# code_dir=/data/p\n# machines=old\ntrue\n")], now + 1)      # it would overwrite files
+        td = new_folder(self)
+        hub, now = new_hub(td, pools_of_host={}), 1_800_000_000.0
+        hub.op_submit([dict(name="j", script="#!/bin/bash\n# workdir=/data/p\ntrue\n")], now)
+        for host, caps, used in (("old", [], []), ("new", ["workdir"], ["new"])):        # 3.4.1 would run the job in its workspace
+            hub.op_poll(dict(host=host, hb=dict(seq=1, cpu=8, ram_gib=32, caps=caps, cards={}, running=[])), now)
             hub.round(now + 1)
-            self.assertNotIn("c~1", hub.attempts)
-            hub.op_cancel("c", now + 1)
-            hub.on_event("new", dict(ev="exit", attempt="j~1", rc=None, reason="lost: workdir missing on host: /data/p"), now + 2)
-            self.assertEqual((list(hub.tasks["j"].hdr["excluded"]), hub.tasks["j"].tries), (["new"], 0))
+            self.assertEqual([a.host for a in hub.attempts.values()], used)
+        hub.op_submit([dict(name="c", script="#!/bin/bash\n# code_dir=/data/p\n# machines=old\ntrue\n")], now + 1)      # it would overwrite files
+        hub.round(now + 1)
+        self.assertNotIn("c~1", hub.attempts)
+        hub.op_cancel("c", now + 1)
+        hub.on_event("new", dict(ev="exit", attempt="j~1", rc=None, reason="lost: workdir missing on host: /data/p"), now + 2)
+        self.assertEqual((list(hub.tasks["j"].hdr["excluded"]), hub.tasks["j"].tries), (["new"], 0))
 
     def test_a_cloud_machine_is_started_only_for_jobs_that_bring_their_code(self):
         cloud = dict(providers=dict(vm=dict(type="shell", pool="pool:vm", acquire_cmd="true", release_cmd="true")),
                      virtual_slots=[dict(host="vm", index="0", tier="a100", vram_gib=80, pool="pool:vm")])
         for place, state in (("code_dir", "booting"), ("workdir", "acquirable")):
             with tempfile.TemporaryDirectory() as td:
-                hub, now = make_cloud_hub(td, cloud), 1_800_000_000.0
+                hub, now = new_cloud_hub(td, **cloud), 1_800_000_000.0
                 hub.op_submit([dict(name="j", script=f"#!/bin/bash\n# gpu_gib=8\n# {place}=/data/p\ntrue\n")], now)
                 hub.round(now + 1)
                 self.assertEqual(hub.slots["vm/0"].state, state, place)
@@ -852,97 +845,98 @@ class SubmissionTests(unittest.TestCase):
                 fields(**bad)
 
     def test_the_hub_finds_files_by_the_place_of_the_project(self):
-        with tempfile.TemporaryDirectory() as td:
-            hub, now = _make_hub(td), 1_800_000_000.0
-            head = "#!/bin/bash\n# code_dir=/x/p/a\n# place=p/a\n# code_sha=\n"
-            hub.op_submit([dict(name="make", script=head + "# outputs=out,logs/*.txt\ntrue\n"),
-                           dict(name="use", script=head + "# needs_files=in.npy\n# after=make\npython3 read.py $XP_WORK/ref.npy\n", header=dict(keep_files=["in.npy"]))], now)
-            make, use = hub.tasks["make"], hub.tasks["use"]
-            self.assertEqual(sorted(hub.task_outputs(make)), ["p/a/logs/*.txt", "p/a/out"])
-            self.assertEqual(hub.declared_parent_outputs(make), ["p/a/out", "p/a/logs/*.txt"])
-            self.assertEqual(hub.unbundled_needs_files(use), ["p/a/in.npy"])
-            self.assertEqual({rel for _, _, rels, parent in hub.work_inputs(use) if not parent for rel in rels}, {"p/a/in.npy", "p/a/ref.npy"})
-            hub.op_poll(dict(host="n", hb=dict(seq=1, cpu=8, ram_gib=32, caps=["workdir", "keeps_files"], cards={}, running=[])), now)
-            hub.round(now + 1)
-            sent, = hub.pending_cmds("n")
-            self.assertEqual((sent["place"], sent["code_dir"], sent["in_workspace"]), ("p/a", "/x/p/a", True))
-            make.state, use.after = "done", []
-            hub.round(now + 2)
-            sent = hub.pending_cmds("n")[-1]
-            self.assertEqual((sent["name"], sent["needs_files"], sent["keep_files"]), ("use", ["in.npy"], ["in.npy"]), "the agent looks in the directory of the job")
-            hub.on_event("n", dict(ev="exit", attempt=sent["attempt"], rc=None, reason="lost: needs_files missing on host: in.npy"), now + 3)
-            self.assertIn(("n", "p/a/in.npy"), hub.host_missing_files, "the other projects may have a file of that name")
-            hub.relay.enabled = True
-            self.assertEqual(hub.resolve_needs_files(use, now), ((), None, ""), "nobody knows where in.npy is: the nodes look, instead of an hour of waiting")
-            use.pools = ["pool:n"]
-            self.assertEqual(hub.resolve_needs_files(use, now), ((), None, ""), "the first node did not have it: the last one says so too, and the job ends")
-            use.status.clear_field("pools0")
-            self.assertIn("p/a/in.npy", hub.resolve_needs_files(use, now)[2], "a job for one node waits there")
-            hub.port_cool["work-static:unassigned:p/a/in.npy"] = now + 60
-            hub.op_retry("use", now + 4)
-            self.assertEqual((hub.host_missing_files, hub.port_cool), ({}, {}), "the file may be there by now")
-            hub.host_missing_files[("n", "p/a/in.npy")] = hub.host_missing_files[("n", "p/b/in.npy")] = now + 300
-            hub.op_submit([dict(name="more", script=head + "# needs_files=in.npy\npython3 read.py\n")], now + 5)
-            self.assertEqual(list(hub.host_missing_files), [("n", "p/b/in.npy")])
+        td = new_folder(self)
+        hub, now = new_hub(td, pools_of_host={}), 1_800_000_000.0
+        head = "#!/bin/bash\n# code_dir=/x/p/a\n# place=p/a\n# code_sha=\n"
+        hub.op_submit([dict(name="make", script=head + "# outputs=out,logs/*.txt\ntrue\n"),
+                       dict(name="use", script=head + "# needs_files=in.npy\n# after=make\npython3 read.py $XP_WORK/ref.npy\n", header=dict(keep_files=["in.npy"]))], now)
+        make, use = hub.tasks["make"], hub.tasks["use"]
+        self.assertEqual(sorted(hub.task_outputs(make)), ["p/a/logs/*.txt", "p/a/out"])
+        self.assertEqual(hub.declared_parent_outputs(make), ["p/a/out", "p/a/logs/*.txt"])
+        self.assertEqual(hub.unbundled_needs_files(use), ["p/a/in.npy"])
+        self.assertEqual({rel for _, _, rels, parent in hub.work_inputs(use) if not parent for rel in rels}, {"p/a/in.npy", "p/a/ref.npy"})
+        hub.op_poll(dict(host="n", hb=dict(seq=1, cpu=8, ram_gib=32, caps=["workdir", "keeps_files"], cards={}, running=[])), now)
+        hub.round(now + 1)
+        sent, = hub.pending_cmds("n")
+        self.assertEqual((sent["place"], sent["code_dir"], sent["in_workspace"]), ("p/a", "/x/p/a", True))
+        make.state, use.after = "done", []
+        hub.round(now + 2)
+        sent = hub.pending_cmds("n")[-1]
+        self.assertEqual((sent["name"], sent["needs_files"], sent["keep_files"]), ("use", ["in.npy"], ["in.npy"]), "the agent looks in the directory of the job")
+        hub.on_event("n", dict(ev="exit", attempt=sent["attempt"], rc=None, reason="lost: needs_files missing on host: in.npy"), now + 3)
+        self.assertIn(("n", "p/a/in.npy"), hub.host_missing_files, "the other projects may have a file of that name")
+        hub.relay.enabled = True
+        self.assertEqual(hub.resolve_needs_files(use, now), ((), None, ""), "nobody knows where in.npy is: the nodes look, instead of an hour of waiting")
+        use.pools = ["pool:n"]
+        self.assertEqual(hub.resolve_needs_files(use, now), ((), None, ""), "the first node did not have it: the last one says so too, and the job ends")
+        use.status.clear_field("pools0")
+        self.assertIn("p/a/in.npy", hub.resolve_needs_files(use, now)[2], "a job for one node waits there")
+        hub.port_cool["work-static:unassigned:p/a/in.npy"] = now + 60
+        hub.op_retry("use", now + 4)
+        self.assertEqual((hub.host_missing_files, hub.port_cool), ({}, {}), "the file may be there by now")
+        hub.host_missing_files[("n", "p/a/in.npy")] = hub.host_missing_files[("n", "p/b/in.npy")] = now + 300
+        hub.op_submit([dict(name="more", script=head + "# needs_files=in.npy\npython3 read.py\n")], now + 5)
+        self.assertEqual(list(hub.host_missing_files), [("n", "p/b/in.npy")])
 
     def test_the_hub_tells_a_node_that_a_job_has_run_there(self):
-        with tempfile.TemporaryDirectory() as td:
-            hub, now, ran = _make_hub(td), 1_800_000_000.0, []
-            def start(host, *events):
-                nonlocal now
-                now += 1000                                                               # past every hold after a failure
-                for h in ("n", "m"):
-                    hub.op_poll(dict(host=h, hb=dict(seq=int(now), cpu=8, ram_gib=32, caps=["workdir", "keeps_files"], cards={}, running=[])), now)
-                hub.tasks["j"].pools = [hub.pool_of.get(host, "pool:" + host)]
-                hub.round(now := now + 1)
-                sent = hub.pending_cmds(host)[-1]
-                ran.append(sent["rerun"])
-                for event in events:
-                    hub.on_event(host, dict(event, attempt=sent["attempt"], ts=now), now := now + 1)
-            submit = lambda: hub.op_submit([dict(name="j", script="# max_retries=9\ntrue\n")], now)
-            started, failed = dict(ev="started"), dict(ev="exit", rc=1)
-            submit()
-            start("n", dict(ev="exit", rc=None, reason="lost: node went away"))        # it never started there
-            start("n", started, failed)
-            start("n", started, failed)
-            start("m", started, dict(ev="exit", rc=0))
-            self.assertEqual(ran, [False, False, True, False])
-            self.assertEqual(hub.tasks["j"].state, "done")
-            submit()
-            start("n", started, failed)
-            self.assertFalse(ran[-1], "a new job with the name of an old one")
+        td = new_folder(self)
+        hub, now, ran = new_hub(td, pools_of_host={}), 1_800_000_000.0, []
+        def start(host, *events):
+            nonlocal now
+            now += 1000                                                               # past every hold after a failure
+            for h in ("n", "m"):
+                hub.op_poll(dict(host=h, hb=dict(seq=int(now), cpu=8, ram_gib=32, caps=["workdir", "keeps_files"], cards={}, running=[])), now)
+            hub.tasks["j"].pools = [hub.pool_of.get(host, "pool:" + host)]
+            hub.round(now := now + 1)
+            sent = hub.pending_cmds(host)[-1]
+            ran.append(sent["rerun"])
+            for event in events:
+                hub.on_event(host, dict(event, attempt=sent["attempt"], ts=now), now := now + 1)
+        submit = lambda: hub.op_submit([dict(name="j", script="# max_retries=9\ntrue\n")], now)
+        started, failed = dict(ev="started"), dict(ev="exit", rc=1)
+        submit()
+        start("n", dict(ev="exit", rc=None, reason="lost: node went away"))        # it never started there
+        start("n", started, failed)
+        start("n", started, failed)
+        start("m", started, dict(ev="exit", rc=0))
+        self.assertEqual(ran, [False, False, True, False])
+        self.assertEqual(hub.tasks["j"].state, "done")
+        submit()
+        start("n", started, failed)
+        self.assertFalse(ran[-1], "a new job with the name of an old one")
 
     def test_an_input_that_the_hub_can_bring_does_not_rule_a_node_out(self):
-        with tempfile.TemporaryDirectory() as td:
-            hub, now, aid = _make_hub(td), 1_800_000_000.0, "work-static:unassigned:p/a/in.npy"
-            hub.op_submit([dict(name="use", script="# code_dir=/x/p/a\n# place=p/a\n# needs_files=in.npy\npython3 read.py\n")], now)
-            hub.op_poll(dict(host="a", hb=dict(seq=1, cpu=8, ram_gib=32, caps=["workdir", "keeps_files"], cards={}, running=[])), now)
-            hub.relay.enabled, hub.tasks["use"].pools = True, ["pool:a"]
-            hub.host_missing_files[("a", "p/a/in.npy")] = now + 300       # it was not there when a job looked for it
-            hub.artifacts[aid] = schema.Artifact(aid, kind="work-static", rels=["p/a/in.npy"])
-            hub.replicas[aid] = {"pool:b": "$XP_WORK"}
-            with mock.patch.object(hub.relay, "reachable", return_value=True):
-                hub.round(now + 1)
-            self.assertEqual(hub_http.why(hub, "use")["pools"], ["pool:a"])
+        td = new_folder(self)
+        hub, now, aid = new_hub(td, pools_of_host={}), 1_800_000_000.0, "work-static:unassigned:p/a/in.npy"
+        hub.op_submit([dict(name="use", script="# code_dir=/x/p/a\n# place=p/a\n# needs_files=in.npy\npython3 read.py\n")], now)
+        hub.op_poll(dict(host="a", hb=dict(seq=1, cpu=8, ram_gib=32, caps=["workdir", "keeps_files"], cards={}, running=[])), now)
+        hub.relay.enabled, hub.tasks["use"].pools = True, ["pool:a"]
+        hub.host_missing_files[("a", "p/a/in.npy")] = now + 300       # it was not there when a job looked for it
+        hub.artifacts[aid] = schema.Artifact(aid, kind="work-static", rels=["p/a/in.npy"])
+        hub.replicas[aid] = {"pool:b": "$XP_WORK"}
+        with mock.patch.object(hub.relay, "reachable", return_value=True):
+            hub.round(now + 1)
+        self.assertEqual(hub_http.why(hub, "use")["pools"], ["pool:a"])
 
     def test_colab_gets_the_files_of_the_project(self):
-        with tempfile.TemporaryDirectory() as td:
-            hub = make_cloud_hub(td, dict(colab_work=td))
-            home = Path(td, "p", "a")
-            home.mkdir(parents=True)
-            for f in ("in.npy", "train.py", "p.npy"):
-                (home / f).write_text("x")
-            sha, data = code_files.pack_code(["."], str(home))
-            hub.put_code(sha, base64.b64encode(data).decode())
-            script = "#!/bin/bash\npython3 train.py $XP_WORK/in.npy $XP_WORK/train.py $XP_WORK/gone.npy\n"
-            hub.op_submit([dict(name="j", script=script, header=dict(code=["."], code_sha=sha, code_dir="/x", place="p/a", gpu_gib=4))], 1.0)
-            job = hub.tasks["j"]
-            self.assertEqual(hub.colab.work_dir(job), str(home))
-            self.assertEqual(hub.colab.needs(job), ["in.npy"], "train.py comes with the code, gone.npy is not there")
-            self.assertGreater(hub.colab.package_mib(job), -1)
+        td = new_folder(self)
+        hub = new_cloud_hub(td, colab_work=td)
+        home = Path(td, "p", "a")
+        home.mkdir(parents=True)
+        for f in ("in.npy", "train.py", "p.npy"):
+            (home / f).write_text("x")
+        sha, data = code_files.pack_code(["."], str(home))
+        hub.put_code(sha, base64.b64encode(data).decode())
+        script = "#!/bin/bash\npython3 train.py $XP_WORK/in.npy $XP_WORK/train.py $XP_WORK/gone.npy\n"
+        hub.op_submit([dict(name="j", script=script, header=dict(code=["."], code_sha=sha, code_dir="/x", place="p/a", gpu_gib=4))], 1.0)
+        job = hub.tasks["j"]
+        self.assertEqual(hub.colab.work_dir(job), str(home))
+        self.assertEqual(hub.colab.needs(job), ["in.npy"], "train.py comes with the code, gone.npy is not there")
+        self.assertGreater(hub.colab.package_mib(job), -1)
 
     def test_the_place_of_a_project(self):
-        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, HOME=td):
+        td = new_folder(self)
+        with mock.patch.dict(os.environ, HOME=td):
             home, work = td, os.path.join(td, "ws")
             os.makedirs(os.path.join(work, "exp"))
             os.symlink(work, os.path.join(td, "link"))
@@ -955,7 +949,8 @@ class SubmissionTests(unittest.TestCase):
             self.assertRegex(workdir.place(os.path.join(home, "x" * 200 + " y"), work), r"^x{64}-\w{6}$")
 
     def test_two_directories_do_not_get_the_same_place(self):
-        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, HOME=os.path.join(td, "home")):
+        td = new_folder(self)
+        with mock.patch.dict(os.environ, HOME=os.path.join(td, "home")):
             home = os.path.join(os.path.realpath(td), "home")
             work, record = os.path.join(home, "ws"), os.path.join(home, "places.json")
             def place(path):
@@ -1004,7 +999,8 @@ class SubmissionTests(unittest.TestCase):
             self.assertEqual([place("x"), workdir.place(data, work, record), place("x")], ["x", moved, "x"])
 
     def test_files_of_the_user_in_the_workspace_are_not_a_place_for_another_project(self):
-        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, HOME=td):
+        td = new_folder(self)
+        with mock.patch.dict(os.environ, HOME=td):
             home, work = os.path.realpath(td), os.path.join(os.path.realpath(td), "ws")
             for d in ("a", "b", "top/sub", "copied", "ws/a", "ws/b", "ws/copied", "ws/.x-sched"):
                 os.makedirs(os.path.join(home, d))
@@ -1027,76 +1023,76 @@ class SubmissionTests(unittest.TestCase):
                 self.assertRegex(workdir.place(os.path.join(home, name), work), name + r"-\w{6}$", "leads to another project")
 
     def test_the_link_to_a_project_replaces_those_to_its_parts(self):
-        with tempfile.TemporaryDirectory() as td:
-            top, work = Path(td, "top").resolve(), Path(td, "ws").resolve()
-            (top / "x" / "sub").mkdir(parents=True)
-            self.assertTrue(A.link_dir(str(top / "x" / "sub"), str(work / "top" / "x" / "sub")))
-            self.assertTrue(A.link_dir(str(top), str(work / "top")))
-            self.assertEqual((A.own_link(str(work / "top")), (work / "top" / "x" / "sub").resolve()), (str(top), top / "x" / "sub"))
-            for keep in ("file", "other"):                                # not if there is anything else
-                (work / keep).mkdir()
-                self.assertTrue(A.link_dir(str(top / "x"), str(work / keep / ("x" if keep == "file" else "y"))))
-                (work / "file" / "notes.txt").touch()
-                self.assertFalse(A.link_dir(str(top), str(work / keep)), keep)
-                self.assertEqual(len(A.links_in(str(work / keep))), 1 if keep == "other" else 0)
-                self.assertTrue(any(p.is_symlink() for p in (work / keep).iterdir()))
-            (work / "other" / "mine").symlink_to(top)
-            self.assertEqual(A.links_in(str(work / "other")), [], "a link of the user")
+        td = new_folder(self)
+        top, work = Path(td, "top").resolve(), Path(td, "ws").resolve()
+        (top / "x" / "sub").mkdir(parents=True)
+        self.assertTrue(A.link_dir(str(top / "x" / "sub"), str(work / "top" / "x" / "sub")))
+        self.assertTrue(A.link_dir(str(top), str(work / "top")))
+        self.assertEqual((A.own_link(str(work / "top")), (work / "top" / "x" / "sub").resolve()), (str(top), top / "x" / "sub"))
+        for keep in ("file", "other"):                                # not if there is anything else
+            (work / keep).mkdir()
+            self.assertTrue(A.link_dir(str(top / "x"), str(work / keep / ("x" if keep == "file" else "y"))))
+            (work / "file" / "notes.txt").touch()
+            self.assertFalse(A.link_dir(str(top), str(work / keep)), keep)
+            self.assertEqual(len(A.links_in(str(work / keep))), 1 if keep == "other" else 0)
+            self.assertTrue(any(p.is_symlink() for p in (work / keep).iterdir()))
+        (work / "other" / "mine").symlink_to(top)
+        self.assertEqual(A.links_in(str(work / "other")), [], "a link of the user")
 
     def test_leftovers_do_not_stop_the_link_to_a_project(self):
-        with tempfile.TemporaryDirectory() as td:
-            top, work = Path(td, "top").resolve(), Path(td, "ws").resolve()
-            (top / "a" / "old").mkdir(parents=True)
-            (top / "b").mkdir()
-            self.assertTrue(A.link_dir(str(top / "a" / "old"), str(work / "a" / "x" / "old")))
-            self.assertTrue(A.link_dir(str(top / "b"), str(work / "b")))
-            (work / "a" / "x" / ".DS_Store").touch()
-            (top / "a" / "old").rename(top / "a" / "new")
-            (top / "b").rmdir()
-            for name in "ab":
-                self.assertTrue(A.link_dir(str(top / "a"), str(work / name)))
-                self.assertEqual(A.own_link(str(work / name)), str(top / "a"))
+        td = new_folder(self)
+        top, work = Path(td, "top").resolve(), Path(td, "ws").resolve()
+        (top / "a" / "old").mkdir(parents=True)
+        (top / "b").mkdir()
+        self.assertTrue(A.link_dir(str(top / "a" / "old"), str(work / "a" / "x" / "old")))
+        self.assertTrue(A.link_dir(str(top / "b"), str(work / "b")))
+        (work / "a" / "x" / ".DS_Store").touch()
+        (top / "a" / "old").rename(top / "a" / "new")
+        (top / "b").rmdir()
+        for name in "ab":
+            self.assertTrue(A.link_dir(str(top / "a"), str(work / name)))
+            self.assertEqual(A.own_link(str(work / name)), str(top / "a"))
 
     def test_making_a_link_removes_nothing_else(self):
-        with tempfile.TemporaryDirectory() as td:
-            top, work = Path(td, "top").resolve(), Path(td, "top", "ws").resolve()
-            for d in ("top/a/out", "top/a/sub", "top/ws/empty", "top/ws/made/out", "top/ws/here"):
-                (Path(td) / d).mkdir(parents=True)
-            (top / "a" / ".DS_Store").touch()
-            (top / "a" / "mine").symlink_to("out")
-            a, sub = str(top / "a"), str(top / "a" / "sub")
-            self.assertTrue(A.link_dir(sub, str(work / "p" / "sub")))
-            before = sorted(str(p) for p in Path(td).rglob("*"))
-            for src, dst in ((a, work / "empty"), (a, work / "made"), (str(top), work), (str(top), work / "p"), (str(work / "here"), work / "here")):
-                self.assertEqual(A.link_dir(src, str(dst)), src == str(dst), dst)          # the workspace is inside `top`
-            self.assertEqual(sorted(str(p) for p in Path(td).rglob("*")), before)
+        td = new_folder(self)
+        top, work = Path(td, "top").resolve(), Path(td, "top", "ws").resolve()
+        for d in ("top/a/out", "top/a/sub", "top/ws/empty", "top/ws/made/out", "top/ws/here"):
+            (Path(td) / d).mkdir(parents=True)
+        (top / "a" / ".DS_Store").touch()
+        (top / "a" / "mine").symlink_to("out")
+        a, sub = str(top / "a"), str(top / "a" / "sub")
+        self.assertTrue(A.link_dir(sub, str(work / "p" / "sub")))
+        before = sorted(str(p) for p in Path(td).rglob("*"))
+        for src, dst in ((a, work / "empty"), (a, work / "made"), (str(top), work), (str(top), work / "p"), (str(work / "here"), work / "here")):
+            self.assertEqual(A.link_dir(src, str(dst)), src == str(dst), dst)          # the workspace is inside `top`
+        self.assertEqual(sorted(str(p) for p in Path(td).rglob("*")), before)
 
-            def meanwhile(path, *, real=A.links_in):                      # another process comes first
-                found = real(path)
-                with mock.patch.object(A, "links_in", real):
-                    A.link_dir(a, path)
-                return found
-            with mock.patch.object(A, "links_in", side_effect=meanwhile):
-                self.assertTrue(A.link_dir(a, str(work / "p")))
-            self.assertEqual(sorted(p.name for p in (top / "a").iterdir()), [".DS_Store", "mine", "out", "sub"])
+        def meanwhile(path, *, real=A.links_in):                      # another process comes first
+            found = real(path)
+            with mock.patch.object(A, "links_in", real):
+                A.link_dir(a, path)
+            return found
+        with mock.patch.object(A, "links_in", side_effect=meanwhile):
+            self.assertTrue(A.link_dir(a, str(work / "p")))
+        self.assertEqual(sorted(p.name for p in (top / "a").iterdir()), [".DS_Store", "mine", "out", "sub"])
 
-            def writes(path, *, real=A.links_in):                         # a job does
-                found = real(path)
-                (work / "q" / "result.txt").touch()
-                return found
-            self.assertTrue(A.link_dir(sub, str(work / "q" / "sub")))
-            with mock.patch.object(A, "links_in", side_effect=writes):
-                self.assertFalse(A.link_dir(a, str(work / "q")))
-            self.assertTrue((work / "q" / "result.txt").exists())
+        def writes(path, *, real=A.links_in):                         # a job does
+            found = real(path)
+            (work / "q" / "result.txt").touch()
+            return found
+        self.assertTrue(A.link_dir(sub, str(work / "q" / "sub")))
+        with mock.patch.object(A, "links_in", side_effect=writes):
+            self.assertFalse(A.link_dir(a, str(work / "q")))
+        self.assertTrue((work / "q" / "result.txt").exists())
 
-            busy = [work / "r" / "a", work / "r"]                         # another process is still removing the links there
-            busy[0].mkdir(parents=True)
-            with mock.patch.object(A.time, "sleep", side_effect=lambda s: s and [d.rmdir() for d in busy if d.exists()]):
-                self.assertTrue(A.link_dir(a, str(work / "r")))
+        busy = [work / "r" / "a", work / "r"]                         # another process is still removing the links there
+        busy[0].mkdir(parents=True)
+        with mock.patch.object(A.time, "sleep", side_effect=lambda s: s and [d.rmdir() for d in busy if d.exists()]):
+            self.assertTrue(A.link_dir(a, str(work / "r")))
 
-            (top / "other").mkdir()
-            self.assertFalse(A.link_dir(str(top / "other"), str(work / "p" / "x")), "this would be a link in the project")
-            self.assertFalse((top / "a" / "x").is_symlink())
+        (top / "other").mkdir()
+        self.assertFalse(A.link_dir(str(top / "other"), str(work / "p" / "x")), "this would be a link in the project")
+        self.assertFalse((top / "a" / "x").is_symlink())
 
     def test_scripts_with_workspace_headers_bring_their_code(self):
         for script, sends in (("# outputs=out\n", True), ("# code=a\n", True), ("# outputs=none\n", False)):
@@ -1125,10 +1121,9 @@ class RunArgumentTests(unittest.TestCase):
     """What becomes of the arguments of `x-sched run`. A dry run needs no cluster."""
 
     def setUp(self):
-        td = tempfile.TemporaryDirectory()
-        self.addCleanup(td.cleanup)
+        td = new_folder(self)
         self.addCleanup(os.chdir, os.getcwd())
-        root = Path(td.name).resolve()
+        root = Path(td).resolve()
         self.here, self.there = root / "here", root / "there"
         for d in (self.here, self.there):
             d.mkdir()
@@ -1206,7 +1201,3 @@ class RunArgumentTests(unittest.TestCase):
             self.assertEqual([j["script"].splitlines()[-1] for j in jobs], ["python3 t.py --config conf/a.yaml", "python3 t.py --config conf/b.yaml"], argv)
         jobs = self.tasks("--sweep", "../there/conf/*.yaml", "--", "job.sh")
         self.assertEqual([j["script"].splitlines()[0] for j in jobs], ["set -- --config conf/a.yaml", "set -- --config conf/b.yaml"])
-
-
-if __name__ == "__main__":
-    unittest.main()

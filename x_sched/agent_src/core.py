@@ -19,7 +19,7 @@ from .capabilities import CapabilityMixin
 from .code_sync import CodeSyncMixin
 from .failures import FailureMixin
 from .files import _read_json, _safe_log, _write_json
-from .gpus import _job_gpu_list, GpuMixin
+from .gpus import GpuMixin, _job_gpu_list
 from .hub_client import Client, UnverifiedHub
 from .job_env import JobEnvMixin
 from .processes import group_alive, group_mem_gib

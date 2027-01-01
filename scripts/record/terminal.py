@@ -8,6 +8,7 @@ import time
 from pathlib import Path
 
 import gif
+
 from x_sched.panel import server
 
 FONTS = Path(server.STATIC) / "fonts"

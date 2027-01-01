@@ -24,7 +24,9 @@ Decision rules (Engine.step):
     eliminated parents cascade-cancel; fan-in summary jobs with surviving same-group lineage skip eliminated parents.
 """
 from __future__ import annotations
-import math, re
+
+import math
+import re
 
 TERMINAL = ('done', 'failed', 'cancelled')
 LIVE = ('pending', 'running')

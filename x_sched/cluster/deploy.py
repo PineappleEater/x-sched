@@ -63,7 +63,7 @@ def connect(doc: dict, cluster_files: list[Path], state_dir: Path, hub_url: str,
         heard = hosts()
         expected = [*(h for h in started if h not in agents), *(h for h in agents if agents[h].get("ok"))]
         online = sorted(h for h in started if h in heard and not heard[h]["stale"] and heard[h]["last"] >= started[h])
-        pending = [h for h in expected if h not in online]
+        pending = sorted(h for h in expected if h not in online)
         why = {t["node"]: stuck.get(t["node"]) or f"the SSH tunnel is down: {connections.tunnel_error(state_dir, t['node'])}"
                for t in (connections.manage_tunnels(doc, action="check", ssh_bin=ssh_bin, only=pending) if pending else ()) if t["status"] == "down"}
         if refused := [h for h in why if "forwarding failed" in why[h] and h not in stuck and len(ports.get(h, ())) < 4]:

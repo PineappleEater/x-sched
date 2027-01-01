@@ -90,7 +90,7 @@ const COLUMNS = {
 const natural = new Intl.Collator("zh-CN", { numeric: true });
 
 function sorted(rows) {
-  const { column, down } = sorting[view.category] || {};
+  const { column, down } = sorting[state.snapshot.category] || {};
   if (!COLUMNS[column]) return rows;
   const { key } = COLUMNS[column];
   const compare = (a, b) => (typeof a === "number" && typeof b === "number" ? a - b : natural.compare(a, b));
@@ -148,7 +148,7 @@ function groupedRows(jobs, columns) {
 
 const header = (name) => {
   const { title, right } = COLUMNS[name];
-  const { column, down } = sorting[view.category] || {};
+  const { column, down } = sorting[state.snapshot.category] || {};
   const order = column !== name ? "none" : down ? "descending" : "ascending";
   return `<th class="${right ? "right" : ""}" aria-sort="${order}"><button type="button" data-sort="${name}">${title}<i>${{ none: "↕", ascending: "▲", descending: "▼" }[order]}</i></button></th>`;
 };
@@ -168,9 +168,10 @@ export function drawQueue() {
   const option = (value, label) => `<option value="${esc(value)}"${value === view.machine ? " selected" : ""}>${esc(label)}</option>`;
   setHtml(byId("queue-machine"), option("all", t("All machines")) + machineNames().map((name) => option(name, machineLabel(name))).join(""));
 
-  const [, columns] = CATEGORIES[view.category];
+  const { category } = state.snapshot;
+  const [, columns] = CATEGORIES[category];
   const jobs = sorted(found);
-  const rows = view.category === "dependency" ? groupedRows(jobs, columns) : jobs.map((job) => row(job, columns));
+  const rows = category === "dependency" ? groupedRows(jobs, columns) : jobs.map((job) => row(job, columns));
   const page = (to, label) => `<button type="button" class="btn" data-offset="${to}"${to < 0 || to >= total ? " disabled" : ""}>${label}</button>`;
   setHtml(
     byId("queue"),
@@ -210,8 +211,8 @@ section.addEventListener("click", ({ target }) => {
   else if (offset) choose({ offset: +offset });
   else if (open) toggle(open);
   else if (sort) {
-    const before = sorting[view.category];
-    sorting[view.category] = { column: sort, down: before?.column === sort && !before.down };
+    const before = sorting[state.snapshot.category];
+    sorting[state.snapshot.category] = { column: sort, down: before?.column === sort && !before.down };
     localStorage.dash_qsort = JSON.stringify(sorting);
     drawQueue();
   }

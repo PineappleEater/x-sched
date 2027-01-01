@@ -9,7 +9,7 @@ XK_KEY_FILE (default ~/.xkernel/keys/admin.key). Actor identity: XP_ACTOR env va
           [--halving group:metric:min|max:rungs:keep[:min_members[:timeout_x]]] (see x_sched/gates/halving.py)
   plan [validate|apply] FILE.json | status | list | show N | why N | receipt N | eta [FAMILY_PREFIX]
   cancel N | retry N [--cascade] | migrate N... --to POOLS [--replace] | set-priority N P | set-gpu N GIB | set-ram N GIB
-  family list|hold|resume|colab-reset [FAMILY] | gpu-access HOST IDX STATE [--evict now --confirmed] | max-cards HOST N
+  family list|hold|resume|colab-reset [FAMILY] | gpu-access HOST IDX STATE [--evict now --confirmed] | max-cards HOST N|none [--owner WHO --reason WHY --expires WHEN]
   backlog add ... | backlog list | advice
   stage register ID PATH [--pool P] [--privacy restricted --whitelist a,b] | stage copy ID --to POOL [--from POOL] | stage unregister ID [--pool P] | stage pull-run TASK
   portable status | rollout PREFIX...|all|none | revert PREFIX | env-register TAG PATH --pool P | env-build TAG --pool P | sync NAME | adopt PREFIX...
@@ -285,7 +285,7 @@ def cmd_migrate(a):
             hosts = (res.get('status') or {}).get('target_hosts') or (res.get('hdr') or {}).get('target_hosts')
             out[n] = dict(pools=res.get('pools'), hosts=hosts) if hosts else res.get('pools')
         except Exception as e:                 # noqa: BLE001  report per-job errors without aborting the batch
-            out[n] = f'error: {e}'
+            out[n] = f'error: {user_errors.explain(e) or e}'
     return show(out)
 
 
@@ -308,6 +308,8 @@ def cmd_max_cards(a):
     limit = None if a.n.lower() in ('none', 'null', '-', '') else int(a.n)
     payload = dict(max_cards={a.host: limit})
     meta = {key: getattr(a, key) for key in ('owner', 'reason', 'expires') if getattr(a, key) is not None}
+    if limit is not None and len(meta) < 3:
+        raise SystemExit('A limit needs --owner, --reason and --expires, so that it does not stay longer than necessary. The Rules page of the dashboard sets one without them.')
     if meta:
         payload['max_cards_meta'] = {a.host: meta}
     return show(hub_api.post('/v1/policy', payload))
@@ -377,10 +379,11 @@ def _parser():
     q.add_argument('--evict')
     q.add_argument('--confirmed', action='store_true')
     q.add_argument('--note', default='')
-    q = command('max-cards', cmd_max_cards, 'host', 'n')
-    q.add_argument('--owner', help='restriction owner')
-    q.add_argument('--reason', help='reason for limiting cards')
-    q.add_argument('--expires', help='future ISO 8601 expiry with timezone')
+    q = command('max-cards', cmd_max_cards, 'host', help='Limit how many GPUs of a node jobs may use')
+    q.add_argument('n', help='a number, or `none` to end the limit. A number needs the three options')
+    q.add_argument('--owner', help='who sets the limit')
+    q.add_argument('--reason', help='why')
+    q.add_argument('--expires', help='until when, for example 2026-01-15T12:00:00Z')
     backlog = top.add_parser('backlog').add_subparsers(dest='bcmd', required=True)
     job_spec.submit_args(command('add', cmd_submit, of=backlog))
     command('list', cmd_list, of=backlog).set_defaults(state='pending', line=None)

@@ -13,7 +13,6 @@ import signal
 import socket
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 import unittest
@@ -22,135 +21,15 @@ from contextlib import redirect_stderr, redirect_stdout, suppress
 from pathlib import Path
 from unittest import mock
 
-from test_config_rules import _make_hub
+from support.cluster import ClusterCase, free_port
+from support.home import new_folder
+from support.hubs import new_hub
+from support.wait import wait_until
 
 from x_sched import cli, mcp_server
 from x_sched.client import hub_api
-from x_sched.cluster import cluster_json, daemons, deploy, remote_agent, render, silent_nodes
+from x_sched.cluster import daemons, deploy, remote_agent, silent_nodes
 from x_sched.kernel import agent
-
-FAKE_SSH = """#!/bin/bash
-for arg in "$@"; do
-  if [ "$arg" = "-N" ]; then exec {python} {tunnel} "$@"; fi
-  if [ "$arg" = "gpu99" ]; then echo "ssh: Could not resolve hostname gpu99" >&2; exit 255; fi
-done
-case "${{@: -1}}" in *$'\n'*) echo "csh would say: Unmatched quote" >&2; exit 1;; esac
-cd {home} && HOME={home} exec bash -c "${{@: -1}}"
-"""
-
-
-# The file `dead` names a tunnel whose connection is gone although its process is still there.
-TUNNEL = """
-import os, socket, sys, threading
-near, far = sys.argv[sys.argv.index("-R") + 1].removeprefix("127.0.0.1:").split(":127.0.0.1:")
-def dead():
-    try:
-        return open(os.path.join(os.path.dirname(__file__), "dead")).read() == str(os.getpid())
-    except OSError:
-        return False
-def pump(a, b):
-    try:
-        while data := a.recv(65536):
-            if not dead():
-                b.sendall(data)
-        b.shutdown(socket.SHUT_WR)
-    except OSError:
-        pass
-try:
-    server = socket.create_server(("127.0.0.1", int(near)))
-except OSError:
-    sys.exit(f"Error: remote port forwarding failed for listen port {near}")
-while True:
-    a = server.accept()[0]
-    try:
-        b = socket.create_connection(("127.0.0.1", int(far)))
-    except OSError:
-        a.close()
-        continue
-    for pair in ((a, b), (b, a)):
-        threading.Thread(target=pump, args=pair, daemon=True).start()
-"""
-
-
-def free_port() -> int:
-    with socket.create_server(("127.0.0.1", 0)) as s:
-        return s.getsockname()[1]
-
-
-class ClusterCase(unittest.TestCase):
-    """A real Hub, dashboard and agent in a throwaway home directory, and `ssh gpu01` with a home of its own."""
-
-    def setUp(self):
-        saved = dict(os.environ)
-        self.addCleanup(lambda: (os.environ.clear(), os.environ.update(saved), cluster_json.reset_profile_cache()))
-        for name in [n for n in os.environ if n.startswith(("XK_", "XSCHED_", "XP_"))]:
-            del os.environ[name]
-        cluster_json.reset_profile_cache()
-        td = tempfile.TemporaryDirectory()
-        self.addCleanup(td.cleanup)
-        self.root = Path(td.name).resolve()
-        self.home, self.remote = self.root / "home", self.root / "remote"
-        for d in (self.home, self.remote / "workspace", self.root / "bin"):
-            d.mkdir(parents=True)
-        self.ssh = self.root / "bin" / "ssh"
-        (self.root / "bin" / "tunnel.py").write_text(TUNNEL)
-        self.set_ssh(FAKE_SSH.format(python=sys.executable, home=self.remote, tunnel=self.root / "bin" / "tunnel.py"))
-        os.environ.update(HOME=str(self.home), PATH=f"{self.root / 'bin'}{os.pathsep}{os.environ['PATH']}")
-        self.state = self.home / ".xkernel"
-
-    def set_ssh(self, script: str) -> None:
-        """Replace the `ssh` of the user. Linux does not let a program that runs be written to, and the Hub may be running it."""
-        new = self.ssh.with_suffix(".new")
-        new.write_text(script)
-        new.chmod(0o755)
-        new.replace(self.ssh)
-
-    def start(self, panel: bool = True) -> Path:
-        doc = render.scaffold_cluster_doc(host="box", work=str(self.root / "work"), port=free_port(), panel_port=free_port() if panel else 0,
-                                           state_dir=str(self.state))
-        doc["nodes"]["box"].update(gpu_source="mock:", mem_floor_gib=0.1, disk_floor_gib=0.1)
-        path = self.state / "cluster.json"
-        self.state.mkdir()
-        path.write_text(json.dumps(doc))
-        self.addCleanup(self.stop, path)
-        self.assertEqual(self.up(path)["nodes_online"], ["box"])
-        return path
-
-    def up(self, path: Path) -> dict:
-        self.assertNotIn(":18800", json.loads(path.read_text())["hub"]["listen"], "a real cluster may use the default port")
-        res = deploy.deploy_cluster(path, wait_s=15)
-        self.assertTrue(res["ok"], res)
-        return res
-
-    def edit(self, path: Path, change) -> dict:
-        doc = json.loads(path.read_text())
-        change(doc)
-        path.write_text(json.dumps(doc))
-        return self.up(path)
-
-    def stop(self, path: Path) -> None:
-        deploy.stop_cluster(path)
-        for pid_file in (self.remote / ".xkernel" / "pids").glob("*.pid"):      # `down` leaves remote agents running
-            os.kill(int(pid_file.read_text()), signal.SIGTERM)
-
-    def finish(self, name: str) -> dict:
-        for _ in range(300):
-            doc = hub_api.get(f"/v1/task/{name}")
-            if doc["task"]["state"] in ("done", "failed"):
-                return doc
-            time.sleep(0.1)
-        self.fail(f"{name} did not finish: {doc}")
-
-    def wait(self, what, limit: float = 25.0):
-        end = time.time() + limit
-        while not (res := what()):
-            self.assertLess(time.time(), end, (self.said(), silent_nodes.offline_nodes(self.state)))
-            time.sleep(0.1)
-        return res
-
-    def said(self) -> str:
-        log = self.state / "logs" / "reconnect.log"
-        return log.read_text() if log.is_file() else ""
 
 
 class RemoteNodeTests(ClusterCase):
@@ -190,12 +69,12 @@ class RemoteNodeTests(ClusterCase):
         self.addCleanup(os.chdir, os.getcwd())
         os.chdir(pipe)
         os.environ["PWD"] = str(pipe)
+        go_on = self.hold("wait")
         with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
-            cli.main(["run", "--cpu-only", "-n", "wait", "--", "sleep", "2"])
             cli.main(["run", "--cpu-only", "--node", "gpu01", "-n", "make", "--after", "wait", "make.sh"])
             cli.main(["run", "--cpu-only", "--node", "gpu01", "-n", "read", "--after", "make", "--", "cat out.txt"])
-        self.wait(lambda: hub_api.get("/v1/task/wait")["task"]["state"] in ("running", "done"))
         os.rename(pipe, self.home / "pipe2")                              # both nodes share this disk: hide it from gpu01
+        go_on()
         self.assertEqual(self.finish("read")["attempts"][-1]["cwd"], str(self.remote / "workspace" / "pipe"))
         self.assertEqual((self.remote / ".xkernel" / "agent-gpu01" / "logs" / "read.log").read_text().splitlines()[-1], "made")
 
@@ -207,14 +86,11 @@ class RemoteNodeTests(ClusterCase):
         os.chdir(self.home / "proj")
         self.addCleanup(os.chdir, "/")
         os.environ["PWD"] = str(self.home / "proj")
+        go_on = self.hold("hold")                                         # a directory must not disappear while a job starts there
         with redirect_stdout(io.StringIO()):
-            cli.main(["run", "--cpu-only", "-n", "hold", "--", "sleep", "3"])
             cli.main(["run", "--cpu-only", "-n", "moved", "--after", "hold", "--", sys.executable, "show.py"])
-        for _ in range(100):                                              # a directory must not disappear while a job starts there
-            if hub_api.get("/v1/task/hold")["task"]["state"] == "running":
-                break
-            time.sleep(0.1)
         (self.home / "proj").rename(self.home / "elsewhere")              # both nodes share this disk: hide it from gpu01
+        go_on()
         doc = self.finish("moved")
         hosts = [a["host"] for a in doc["attempts"]]
         self.assertIn(hosts, (["gpu01"], ["box", "gpu01"]), "a node without the directory is asked once")
@@ -259,11 +135,7 @@ class RemoteNodeTests(ClusterCase):
                       "  Note:   jobs that may only run there wait: stuck. Cancel them, or add the node again\n", out.getvalue())
         self.assertIn("Rejected next: UNKNOWN_POOL: no node or pool named gpu01", out.getvalue())
         self.assertEqual(list(hub_api.get("/v1/snapshot")["hosts"]), ["box"])
-        for _ in range(50):
-            if not (daemons.pid_alive(agent) or daemons.pid_alive(tunnel)):
-                break
-            time.sleep(0.1)
-        self.assertFalse(daemons.pid_alive(agent) or daemons.pid_alive(tunnel))
+        wait_until(lambda: not (daemons.pid_alive(agent) or daemons.pid_alive(tunnel)))
         self.assertFalse((self.remote / ".xkernel" / "pids" / "agent-gpu01.pid").exists())
 
         with redirect_stdout(out), redirect_stderr(out):                  # added again: x-sched follows the job that is still there
@@ -515,7 +387,7 @@ class ReconnectTests(ClusterCase):
         at = time.time()
         deploy.stop_cluster(path)
         self.assertLess(time.time() - at, 5)
-        self.assertFalse(running() or daemons.pid_alive(self.tunnel()))
+        self.wait(lambda: not running() and not daemons.pid_alive(self.tunnel()))     # one that the Hub began last sees that the Hub is gone, and ends
 
     def test_a_node_that_is_removed_while_the_hub_connects_it(self):
         self.pair()
@@ -543,25 +415,21 @@ class ReconnectTests(ClusterCase):
 
 class ReviveTests(unittest.TestCase):
     def test_one_process_for_all_nodes_that_are_due(self):
-        with tempfile.TemporaryDirectory() as td:
-            hub = _make_hub(td, extra_cfg=dict(revive={"a": "again {hosts}", "my b": "again {hosts}", "c": "other", "d": "other", "e": "again {hosts}"}, revive_after_s=10, revive_backoff_s=[5, 20]))
-            self.addCleanup(hub.db.con.close)
-            hub.since, started = 1000.0, []
-            hub.hosts["e"] = {"last": 1005.0}
-            busy = mock.Mock(poll=lambda: None)
-            with mock.patch.object(subprocess, "Popen", side_effect=lambda cmd, **kw: started.append(cmd) or busy):
-                hub.revive(1010.0)
-                self.assertEqual(started, [], "nothing is late yet")
-                hub.revive(1011.0)
-                self.assertEqual(started, ["again a 'my b'", "other", "other"])
-                hub.revive(1017.0)
-                self.assertEqual(started[3:], ["other", "other"], "the first one is still at work")
-                busy.poll = lambda: 1
-                hub.revive(1018.0)
-                self.assertEqual(started[5:], ["again a 'my b' e"])
-                hub.revive(1019.0)
-                self.assertEqual(len(started), 6, "a pause before the next try")
-
-
-if __name__ == "__main__":
-    unittest.main()
+        td = new_folder(self)
+        hub = new_hub(td, revive={"a": "again {hosts}", "my b": "again {hosts}", "c": "other", "d": "other", "e": "again {hosts}"}, revive_after_s=10, revive_backoff_s=[5, 20])
+        self.addCleanup(hub.db.con.close)
+        hub.since, started = 1000.0, []
+        hub.hosts["e"] = {"last": 1005.0}
+        busy = mock.Mock(poll=lambda: None)
+        with mock.patch.object(subprocess, "Popen", side_effect=lambda cmd, **kw: started.append(cmd) or busy):
+            hub.revive(1010.0)
+            self.assertEqual(started, [], "nothing is late yet")
+            hub.revive(1011.0)
+            self.assertEqual(started, ["again a 'my b'", "other", "other"])
+            hub.revive(1017.0)
+            self.assertEqual(started[3:], ["other", "other"], "the first one is still at work")
+            busy.poll = lambda: 1
+            hub.revive(1018.0)
+            self.assertEqual(started[5:], ["again a 'my b' e"])
+            hub.revive(1019.0)
+            self.assertEqual(len(started), 6, "a pause before the next try")

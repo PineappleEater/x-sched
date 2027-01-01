@@ -1,100 +1,26 @@
-"""End-to-end tests for single-host multi-GPU (gpus: N) gang scheduling across schema, solver, hub, agent, xctl, and simulator."""
+"""Jobs that need several GPUs of one node, from the command line to the agent."""
 from __future__ import annotations
 
 import argparse
-import ast
+import functools
 import json
 import os
-import tempfile
 import unittest
-from pathlib import Path
+
+from support.agents import new_agent
+from support.home import new_folder
+from support.hubs import add_host, new_hub
+from support.snapshots import gpu, host, run, task
 
 from x_sched.client import job_spec
-from x_sched.kernel import agent as A
-from x_sched.kernel import hub as H
 from x_sched.kernel import solver
-from x_sched.kernel.schema import (
-    Attempt,
-    Decision,
-    HostV,
-    Req,
-    RunV,
-    Slot,
-    SlotV,
-    Snapshot,
-    Task,
-    TaskV,
-    from_doc,
-    header,
-    task_from_header,
-    to_doc,
-)
+from x_sched.kernel.schema import Attempt, Req, Snapshot, Task, from_doc, header, task_from_header, to_doc
 from x_sched.sim.engine import SimConfig, simulate
-from x_sched.sim.trace import Trace, TraceHost, TraceSlot, TraceTask
+from x_sched.sim.trace import Trace, TraceHost, TraceSlot, TraceTask, trace_from_rows
 
 NOW = 20000.0
-
-
-def _host(name: str, pool: str | None = None, cpu: float = 64.0, ram: float = 256.0, caps=()):
-    p = pool or f'pool:{name}'
-    return HostV(name=name, pool=p, cpu=cpu, ram=ram, paused=False, caps=frozenset(caps), pools=frozenset({p}), cpu_phys=cpu)
-
-
-def _gpu(host: str, idx: int, vram: float = 80.0, tier: str = '80g', state: str = 'up',
-         acquire_cost: float = 0.0, boot_s: float = 0.0, quota_group: str = ''):
-    return SlotV(
-        id=f'{host}/{idx}',
-        host=host,
-        index=str(idx),
-        tier=tier,
-        vram=vram,
-        state=state,
-        acquire_cost=acquire_cost,
-        boot_s=boot_s,
-        quota_group=quota_group,
-    )
-
-
-def _task(tid: str, *, line: str = 'line-a', priority: int = 5, vram: float = 20.0, sm: float = 0.0,
-          cpu: float = 16.0, ram: float = 32.0, gpus: int = 1, submit_ts: float = NOW,
-          est_s: float = 3600.0, kind: str = 'train-large', exclusive: bool = False,
-          pools=None, resumable: bool = True, filler: bool = False):
-    return TaskV(
-        id=tid,
-        line=line,
-        priority=priority,
-        req=Req(vram, sm, cpu, ram, gpus),
-        submit_ts=submit_ts,
-        filler=filler,
-        exclusive=exclusive,
-        resumable=resumable,
-        pools=frozenset(pools) if pools is not None else None,
-        est_s=est_s,
-        family=tid,
-        kind=kind,
-    )
-
-
-def _run(rid: str, tid: str, slot: str, *, slots=(), host: str | None = None, line: str = 'line-a',
-         priority: int = 5, vram: float = 20.0, sm: float = 0.8, cpu: float = 8.0, ram: float = 16.0,
-         gpus: int | None = None, started_ts: float = NOW - 100.0, est_s: float = 3600.0,
-         exclusive: bool = False, kind: str = 'train-small'):
-    sids = tuple(slots) if slots else (slot,)
-    ng = gpus if gpus is not None else len(sids)
-    return RunV(
-        id=rid,
-        task=tid,
-        slot=sids[0],
-        host=host or sids[0].split('/', 1)[0],
-        line=line,
-        priority=priority,
-        D=Req(vram, sm, cpu, ram, ng),
-        started_ts=started_ts,
-        est_s=est_s,
-        exclusive=exclusive,
-        kind=kind,
-        slots=sids,
-    )
+job = functools.partial(task, line='line-a', vram=20.0, cpu=16.0, ram=32.0, submit=NOW, resumable=True, kind='train-large')
+busy = functools.partial(run, line='line-a', vram=20.0, sm=0.8, cpu=8.0, ram=16.0, started=NOW - 100, kind='train-small')
 
 
 class MultiGpuSchemaAndCliTests(unittest.TestCase):
@@ -159,22 +85,22 @@ class MultiGpuSchemaAndCliTests(unittest.TestCase):
         self.assertEqual(sp['header']['gpus'], 4)
         self.assertEqual(sp['header']['gpu_gib'], 24.0)
 
-        with tempfile.TemporaryDirectory() as td:
-            plan_path = os.path.join(td, 'plan.json')
-            plan = {
-                'version': 1,
-                'line': 'line-a',
-                'defaults': {'gpu_gib': 24.0, 'gpus': 4, 'cpu': 16, 'est_h': 2.0},
-                'jobs': [
-                    {'name': 'ddp-s0', 'cmd': 'echo run0'},
-                    {'name': 'single-s1', 'cmd': 'echo run1', 'gpus': 1},
-                ],
-            }
-            with open(plan_path, 'w') as fh:
-                json.dump(plan, fh)
-            specs = job_spec.plan_specs(plan_path)
-            self.assertEqual(specs[0]['header']['gpus'], 4)
-            self.assertEqual(specs[1]['header']['gpus'], 1)
+        td = new_folder(self)
+        plan_path = os.path.join(td, 'plan.json')
+        plan = {
+            'version': 1,
+            'line': 'line-a',
+            'defaults': {'gpu_gib': 24.0, 'gpus': 4, 'cpu': 16, 'est_h': 2.0},
+            'jobs': [
+                {'name': 'ddp-s0', 'cmd': 'echo run0'},
+                {'name': 'single-s1', 'cmd': 'echo run1', 'gpus': 1},
+            ],
+        }
+        with open(plan_path, 'w') as fh:
+            json.dump(plan, fh)
+        specs = job_spec.plan_specs(plan_path)
+        self.assertEqual(specs[0]['header']['gpus'], 4)
+        self.assertEqual(specs[1]['header']['gpus'], 1)
 
     def test_admit_validates_gpus(self):
         script = '#!/bin/bash\necho ok\n'
@@ -204,18 +130,18 @@ class MultiGpuSolverTests(unittest.TestCase):
     def test_gang_placement_2gpu_and_4gpu_on_heterogeneous_hosts(self):
         # gpu-node-a has 2 GPUs; gpu-node-b has 4 GPUs; gpu-node-c has 2 GPUs.
         hosts = {
-            'gpu-node-a': _host('gpu-node-a', cpu=64, ram=256),
-            'gpu-node-b': _host('gpu-node-b', cpu=128, ram=512),
-            'gpu-node-c': _host('gpu-node-c', cpu=64, ram=256),
+            'gpu-node-a': host('gpu-node-a', cpu=64, ram=256),
+            'gpu-node-b': host('gpu-node-b', cpu=128, ram=512),
+            'gpu-node-c': host('gpu-node-c', cpu=64, ram=256),
         }
         slots = (
-            _gpu('gpu-node-a', 0, 80.0), _gpu('gpu-node-a', 1, 80.0),
-            _gpu('gpu-node-b', 0, 80.0), _gpu('gpu-node-b', 1, 80.0),
-            _gpu('gpu-node-b', 2, 80.0), _gpu('gpu-node-b', 3, 80.0),
-            _gpu('gpu-node-c', 0, 80.0), _gpu('gpu-node-c', 1, 80.0),
+            gpu('gpu-node-a', 0, 80.0), gpu('gpu-node-a', 1, 80.0),
+            gpu('gpu-node-b', 0, 80.0), gpu('gpu-node-b', 1, 80.0),
+            gpu('gpu-node-b', 2, 80.0), gpu('gpu-node-b', 3, 80.0),
+            gpu('gpu-node-c', 0, 80.0), gpu('gpu-node-c', 1, 80.0),
         )
-        t4 = _task('train-4g', priority=1, vram=40.0, cpu=32.0, ram=128.0, gpus=4)
-        t2 = _task('train-2g', priority=2, vram=40.0, cpu=16.0, ram=64.0, gpus=2)
+        t4 = job('train-4g', prio=1, vram=40.0, cpu=32.0, ram=128.0, gpus=4)
+        t2 = job('train-2g', prio=2, vram=40.0, cpu=16.0, ram=64.0, gpus=2)
         s = Snapshot(slots=slots, hosts=hosts, tasks=(t4, t2), running=())
 
         decs = solver.solve(s, NOW)
@@ -236,14 +162,14 @@ class MultiGpuSolverTests(unittest.TestCase):
 
     def test_never_splits_across_hosts_when_only_2_plus_2_free(self):
         hosts = {
-            'gpu-node-a': _host('gpu-node-a'),
-            'gpu-node-b': _host('gpu-node-b'),
+            'gpu-node-a': host('gpu-node-a'),
+            'gpu-node-b': host('gpu-node-b'),
         }
         slots = (
-            _gpu('gpu-node-a', 0, 80.0), _gpu('gpu-node-a', 1, 80.0),
-            _gpu('gpu-node-b', 0, 80.0), _gpu('gpu-node-b', 1, 80.0),
+            gpu('gpu-node-a', 0, 80.0), gpu('gpu-node-a', 1, 80.0),
+            gpu('gpu-node-b', 0, 80.0), gpu('gpu-node-b', 1, 80.0),
         )
-        t4 = _task('train-4g', vram=24.0, cpu=16.0, gpus=4)
+        t4 = job('train-4g', vram=24.0, cpu=16.0, gpus=4)
         s = Snapshot(slots=slots, hosts=hosts, tasks=(t4,), running=())
         self.assertEqual([d for d in solver.solve(s, NOW) if d.kind == 'run'], [])
 
@@ -252,13 +178,13 @@ class MultiGpuSolverTests(unittest.TestCase):
             self.assertIn('2/4', row['reason'])
 
     def test_refusal_when_3_of_4_free_and_explain_reports_3_of_4(self):
-        hosts = {'gpu-node-a': _host('gpu-node-a', cpu=64, ram=256)}
-        slots = tuple(_gpu('gpu-node-a', i, 80.0) for i in range(4))
+        hosts = {'gpu-node-a': host('gpu-node-a', cpu=64, ram=256)}
+        slots = tuple(gpu('gpu-node-a', i, 80.0) for i in range(4))
         # One heavy running job occupies gpu-node-a/0 (recent start -> stack_gate blocks heavy stacking).
-        r0 = _run('r0', 'prev-job', 'gpu-node-a/0', vram=40.0, sm=0.9, cpu=8.0, ram=16.0, started_ts=NOW - 60.0, est_s=1800.0)
-        t4 = _task('train-4g', vram=40.0, cpu=16.0, ram=64.0, gpus=4)
+        r0 = busy('r0', 'prev-job', 'gpu-node-a/0', vram=40.0, sm=0.9, cpu=8.0, ram=16.0, started=NOW - 60.0, est_s=1800.0)
+        t4 = job('train-4g', vram=40.0, cpu=16.0, ram=64.0, gpus=4)
         # Also include a 1-GPU task with identical per-card demand to verify dominance pruning does not block it.
-        t1 = _task('train-1g', priority=6, vram=40.0, cpu=16.0, ram=64.0, gpus=1)
+        t1 = job('train-1g', prio=6, vram=40.0, cpu=16.0, ram=64.0, gpus=1)
         s = Snapshot(slots=slots, hosts=hosts, tasks=(t4, t1), running=(r0,))
 
         decs = solver.solve(s, NOW)
@@ -276,22 +202,22 @@ class MultiGpuSolverTests(unittest.TestCase):
 
     def test_prefers_clean_empty_gang_over_stacking_and_avoids_straggler(self):
         hosts = {
-            'gpu-node-a': _host('gpu-node-a', cpu=128, ram=512),
-            'gpu-node-b': _host('gpu-node-b', cpu=128, ram=512),
+            'gpu-node-a': host('gpu-node-a', cpu=128, ram=512),
+            'gpu-node-b': host('gpu-node-b', cpu=128, ram=512),
         }
         # gpu-node-a is faster (141g) but card 0 has a light job; gpu-node-b has 4 completely empty 80g cards.
         slots = (
-            _gpu('gpu-node-a', 0, 136.0, tier='141g'),
-            _gpu('gpu-node-a', 1, 136.0, tier='141g'),
-            _gpu('gpu-node-a', 2, 136.0, tier='141g'),
-            _gpu('gpu-node-a', 3, 136.0, tier='141g'),
-            _gpu('gpu-node-b', 0, 80.0, tier='80g'),
-            _gpu('gpu-node-b', 1, 80.0, tier='80g'),
-            _gpu('gpu-node-b', 2, 80.0, tier='80g'),
-            _gpu('gpu-node-b', 3, 80.0, tier='80g'),
+            gpu('gpu-node-a', 0, 136.0, tier='141g'),
+            gpu('gpu-node-a', 1, 136.0, tier='141g'),
+            gpu('gpu-node-a', 2, 136.0, tier='141g'),
+            gpu('gpu-node-a', 3, 136.0, tier='141g'),
+            gpu('gpu-node-b', 0, 80.0, tier='80g'),
+            gpu('gpu-node-b', 1, 80.0, tier='80g'),
+            gpu('gpu-node-b', 2, 80.0, tier='80g'),
+            gpu('gpu-node-b', 3, 80.0, tier='80g'),
         )
-        light_run = _run('r0', 'light-eval', 'gpu-node-a/0', vram=8.0, sm=0.1, cpu=4.0, ram=8.0, kind='eval')
-        t4 = _task('train-4g', vram=32.0, cpu=16.0, ram=64.0, gpus=4)
+        light_run = busy('r0', 'light-eval', 'gpu-node-a/0', vram=8.0, sm=0.1, cpu=4.0, ram=8.0, kind='eval')
+        t4 = job('train-4g', vram=32.0, cpu=16.0, ram=64.0, gpus=4)
         s = Snapshot(
             slots=slots,
             hosts=hosts,
@@ -305,8 +231,8 @@ class MultiGpuSolverTests(unittest.TestCase):
         self.assertEqual(runs[0].slots, ('gpu-node-b/0', 'gpu-node-b/1', 'gpu-node-b/2', 'gpu-node-b/3'))
 
         # On a single 6-GPU host where GPUs 0 and 1 have high foreign util, pick clean GPUs 2,3,4,5.
-        hosts6 = {'gpu-node-a': _host('gpu-node-a', cpu=128, ram=512)}
-        slots6 = tuple(_gpu('gpu-node-a', i, 80.0) for i in range(6))
+        hosts6 = {'gpu-node-a': host('gpu-node-a', cpu=128, ram=512)}
+        slots6 = tuple(gpu('gpu-node-a', i, 80.0) for i in range(6))
         s6 = Snapshot(
             slots=slots6,
             hosts=hosts6,
@@ -322,30 +248,30 @@ class MultiGpuSolverTests(unittest.TestCase):
         # gpu-node-b has 4 GPUs: all 4 busy (finishing much later).
         # gpu-node-c has 2 empty GPUs (cannot run 4-GPU task, so 1-GPU tasks can still run there).
         hosts = {
-            'gpu-node-a': _host('gpu-node-a', cpu=128, ram=512),
-            'gpu-node-b': _host('gpu-node-b', cpu=128, ram=512),
-            'gpu-node-c': _host('gpu-node-c', cpu=64, ram=256),
+            'gpu-node-a': host('gpu-node-a', cpu=128, ram=512),
+            'gpu-node-b': host('gpu-node-b', cpu=128, ram=512),
+            'gpu-node-c': host('gpu-node-c', cpu=64, ram=256),
         }
         slots = (
-            _gpu('gpu-node-a', 0, 80.0), _gpu('gpu-node-a', 1, 80.0),
-            _gpu('gpu-node-a', 2, 80.0), _gpu('gpu-node-a', 3, 80.0),
-            _gpu('gpu-node-b', 0, 80.0), _gpu('gpu-node-b', 1, 80.0),
-            _gpu('gpu-node-b', 2, 80.0), _gpu('gpu-node-b', 3, 80.0),
-            _gpu('gpu-node-c', 0, 80.0), _gpu('gpu-node-c', 1, 80.0),
+            gpu('gpu-node-a', 0, 80.0), gpu('gpu-node-a', 1, 80.0),
+            gpu('gpu-node-a', 2, 80.0), gpu('gpu-node-a', 3, 80.0),
+            gpu('gpu-node-b', 0, 80.0), gpu('gpu-node-b', 1, 80.0),
+            gpu('gpu-node-b', 2, 80.0), gpu('gpu-node-b', 3, 80.0),
+            gpu('gpu-node-c', 0, 80.0), gpu('gpu-node-c', 1, 80.0),
         )
         running = (
-            _run('ra2', 'old-a2', 'gpu-node-a/2', vram=40.0, sm=0.9, started_ts=NOW - 3300.0, est_s=3600.0),
-            _run('ra3', 'old-a3', 'gpu-node-a/3', vram=40.0, sm=0.9, started_ts=NOW - 3200.0, est_s=3600.0),
-            _run('rb0', 'old-b0', 'gpu-node-b/0', vram=40.0, sm=0.9, started_ts=NOW - 100.0, est_s=7200.0),
-            _run('rb1', 'old-b1', 'gpu-node-b/1', vram=40.0, sm=0.9, started_ts=NOW - 100.0, est_s=7200.0),
-            _run('rb2', 'old-b2', 'gpu-node-b/2', vram=40.0, sm=0.9, started_ts=NOW - 100.0, est_s=7200.0),
-            _run('rb3', 'old-b3', 'gpu-node-b/3', vram=40.0, sm=0.9, started_ts=NOW - 100.0, est_s=7200.0),
+            busy('ra2', 'old-a2', 'gpu-node-a/2', vram=40.0, sm=0.9, started=NOW - 3300.0, est_s=3600.0),
+            busy('ra3', 'old-a3', 'gpu-node-a/3', vram=40.0, sm=0.9, started=NOW - 3200.0, est_s=3600.0),
+            busy('rb0', 'old-b0', 'gpu-node-b/0', vram=40.0, sm=0.9, started=NOW - 100.0, est_s=7200.0),
+            busy('rb1', 'old-b1', 'gpu-node-b/1', vram=40.0, sm=0.9, started=NOW - 100.0, est_s=7200.0),
+            busy('rb2', 'old-b2', 'gpu-node-b/2', vram=40.0, sm=0.9, started=NOW - 100.0, est_s=7200.0),
+            busy('rb3', 'old-b3', 'gpu-node-b/3', vram=40.0, sm=0.9, started=NOW - 100.0, est_s=7200.0),
         )
         # Starving 4-GPU task waited 2000s >= reserve_after_s (1200s).
-        t4 = _task('starve-4g', line='line-a', priority=3, vram=40.0, cpu=16.0, ram=64.0, gpus=4, submit_ts=NOW - 2000.0)
+        t4 = job('starve-4g', line='line-a', prio=3, vram=40.0, cpu=16.0, ram=64.0, gpus=4, submit=NOW - 2000.0)
         # Multiple lower-priority 1-GPU jobs arrive and would otherwise steal gpu-node-a/0 and gpu-node-a/1.
         t1s = tuple(
-            _task(f'small-{i}', line='line-b', priority=5, vram=20.0, cpu=4.0, ram=16.0, gpus=1, submit_ts=NOW)
+            job(f'small-{i}', line='line-b', prio=5, vram=20.0, cpu=4.0, ram=16.0, gpus=1, submit=NOW)
             for i in range(4)
         )
         s = Snapshot(slots=slots, hosts=hosts, tasks=(t4,) + t1s, running=running)
@@ -362,17 +288,17 @@ class MultiGpuSolverTests(unittest.TestCase):
             self.assertTrue(d.slot.startswith('gpu-node-c/'), f'1-GPU job stole reserved host: {d}')
 
     def test_running_gang_accounts_all_slots_and_host_cpu_once(self):
-        hosts = {'gpu-node-a': _host('gpu-node-a', cpu=32.0, ram=128.0)}
-        slots = tuple(_gpu('gpu-node-a', i, 80.0) for i in range(4))
+        hosts = {'gpu-node-a': host('gpu-node-a', cpu=32.0, ram=128.0)}
+        slots = tuple(gpu('gpu-node-a', i, 80.0) for i in range(4))
         # A 2-GPU running job occupies slots 0 and 1, using 24 GiB per GPU, 16 CPU total, 64 GiB RAM total.
-        r_gang = _run(
+        r_gang = busy(
             'rg0', 'gang2', 'gpu-node-a/0',
             slots=('gpu-node-a/0', 'gpu-node-a/1'),
-            vram=24.0, sm=0.9, cpu=16.0, ram=64.0, gpus=2,
-            started_ts=NOW - 60.0,
+            vram=24.0, sm=0.9, cpu=16.0, ram=64.0,
+            started=NOW - 60.0,
         )
         # Another 2-GPU job needs 16 CPU and 64 GiB RAM -> fits exactly if host CPU/RAM was counted ONCE (not 2x)!
-        t2 = _task('gang2-b', vram=24.0, cpu=16.0, ram=64.0, gpus=2)
+        t2 = job('gang2-b', vram=24.0, cpu=16.0, ram=64.0, gpus=2)
         s = Snapshot(slots=slots, hosts=hosts, tasks=(t2,), running=(r_gang,))
 
         rnd = solver._Round(s, NOW)
@@ -390,14 +316,14 @@ class MultiGpuSolverTests(unittest.TestCase):
         self.assertEqual(runs[0].slots, ('gpu-node-a/2', 'gpu-node-a/3'))
 
     def test_acquirable_gang_emits_acquire_and_respects_quota(self):
-        hosts = {'gpu-node-a': _host('gpu-node-a', cpu=64, ram=256)}
+        hosts = {'gpu-node-a': host('gpu-node-a', cpu=64, ram=256)}
         slots = (
-            _gpu('gpu-node-a', 0, 80.0, state='up'),
-            _gpu('gpu-node-a', 1, 80.0, state='acquirable', boot_s=30.0, quota_group='qg'),
-            _gpu('gpu-node-a', 2, 80.0, state='acquirable', boot_s=30.0, quota_group='qg'),
-            _gpu('gpu-node-a', 3, 80.0, state='acquirable', boot_s=30.0, quota_group='qg'),
+            gpu('gpu-node-a', 0, 80.0, state='up'),
+            gpu('gpu-node-a', 1, 80.0, state='acquirable', boot_s=30.0, quota_group='qg'),
+            gpu('gpu-node-a', 2, 80.0, state='acquirable', boot_s=30.0, quota_group='qg'),
+            gpu('gpu-node-a', 3, 80.0, state='acquirable', boot_s=30.0, quota_group='qg'),
         )
-        t4 = _task('gang4', vram=40.0, cpu=16.0, ram=64.0, gpus=4)
+        t4 = job('gang4', vram=40.0, cpu=16.0, ram=64.0, gpus=4)
         # Quota only allows 2 acquirable -> total usable = 1 up + 2 acquirable = 3 < 4 -> refused!
         s_tight = Snapshot(slots=slots, hosts=hosts, tasks=(t4,), running=(), quotas={'qg': 2})
         self.assertEqual(solver.solve(s_tight, NOW), [])
@@ -411,12 +337,12 @@ class MultiGpuSolverTests(unittest.TestCase):
         self.assertEqual({d.slot for d in decs}, {'gpu-node-a/1', 'gpu-node-a/2', 'gpu-node-a/3'})
 
     def test_reclaim_on_multiple_gang_slots_emits_single_kill(self):
-        hosts = {'gpu-node-a': _host('gpu-node-a')}
+        hosts = {'gpu-node-a': host('gpu-node-a')}
         slots = (
-            _gpu('gpu-node-a', 0, 80.0, state='reclaim'),
-            _gpu('gpu-node-a', 1, 80.0, state='reclaim'),
+            gpu('gpu-node-a', 0, 80.0, state='reclaim'),
+            gpu('gpu-node-a', 1, 80.0, state='reclaim'),
         )
-        r_gang = _run('rg0', 'gang2', 'gpu-node-a/0', slots=('gpu-node-a/0', 'gpu-node-a/1'), gpus=2)
+        r_gang = busy('rg0', 'gang2', 'gpu-node-a/0', slots=('gpu-node-a/0', 'gpu-node-a/1'))
         s = Snapshot(slots=slots, hosts=hosts, tasks=(), running=(r_gang,))
         decs = solver.solve(s, NOW)
         kills = [d for d in decs if d.kind == 'kill']
@@ -425,124 +351,71 @@ class MultiGpuSolverTests(unittest.TestCase):
 
 
 class MultiGpuHubAgentRoundTripTests(unittest.TestCase):
-    def test_agent_remains_standalone_no_xsched_imports(self):
-        agent_path = Path(A.__file__)
-        tree = ast.parse(agent_path.read_text(encoding='utf-8'))
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                for alias in node.names:
-                    self.assertFalse(alias.name.startswith('x_sched'), f'agent.py imports {alias.name}')
-            elif isinstance(node, ast.ImportFrom):
-                mod = node.module or ''
-                self.assertEqual(node.level, 0, 'agent.py must not use relative imports')
-                self.assertFalse(mod.startswith('x_sched'), f'agent.py imports from {mod}')
-
     def test_hub_and_agent_round_trip_env_and_vram_booking(self):
-        with tempfile.TemporaryDirectory() as td:
-            key_path = os.path.join(td, 'admin.key')
-            with open(key_path, 'wb') as fh:
-                fh.write(b'test-secret-key')
-            cfg = {
-                'keys': {'admin': key_path, 'gpu-node-a': key_path},
-                'admins': ['admin'],
-                'db': os.path.join(td, 'hub.db'),
-                'pools_of_host': {'gpu-node-a': ['pool:node-a']},
-            }
-            hub = H.Hub(cfg, base=td)
-            now = NOW
-            hub.hosts['gpu-node-a'] = {
-                'pool': 'pool:node-a',
-                'cpu': 64.0,
-                'cpu_phys': 64.0,
-                'ram': 256.0,
-                'paused': False,
-                'caps': frozenset(),
-                'shared': [],
-                'last': now,
-                'hb': {},
-                'load1m': 0.5,
-            }
-            for i in range(4):
-                sid = f'gpu-node-a/{i}'
-                hub.slots[sid] = Slot(sid, 'gpu-node-a', str(i), '80g', 80.0, 'pool:node-a', 'up')
+        td = new_folder(self)
+        hub, now = new_hub(td, pools_of_host={'gpu-node-a': 'pool:node-a'}), NOW
+        add_host(hub, 'gpu-node-a', 'pool:node-a', now, dict.fromkeys('0123', 80.0), tier='80g', cpu=64.0, ram=256.0, load1m=0.5)
 
-            # Submit a 4-GPU task.
-            script = '#!/usr/bin/env bash\n# line=line-a\n# gpu_gib=24\n# gpus=4\n# cpu=16\n# host_mem_gib=64\necho train\n'
-            res = hub.op_submit([{'name': 'ddp-4g', 'script': script}], now)
-            self.assertEqual(res['accepted'], ['ddp-4g'])
-            self.assertEqual(res['rejected'], {})
+        # Submit a 4-GPU task.
+        script = '#!/usr/bin/env bash\n# line=line-a\n# gpu_gib=24\n# gpus=4\n# cpu=16\n# host_mem_gib=64\necho train\n'
+        res = hub.op_submit([{'name': 'ddp-4g', 'script': script}], now)
+        self.assertEqual(res['accepted'], ['ddp-4g'])
+        self.assertEqual(res['rejected'], {})
 
-            # Also verify hub.op_submit rejects gpus=8 when max single-host GPUs is 4.
-            bad_res = hub.op_submit([{'name': 'ddp-8g', 'script': script.replace('# gpus=4', '# gpus=8')}], now)
-            self.assertIn('ddp-8g', bad_res['rejected'])
+        # Also verify hub.op_submit rejects gpus=8 when max single-host GPUs is 4.
+        bad_res = hub.op_submit([{'name': 'ddp-8g', 'script': script.replace('# gpus=4', '# gpus=8')}], now)
+        self.assertIn('ddp-8g', bad_res['rejected'])
 
-            # Run a hub scheduling round.
-            hub.round(now)
-            cmds = hub.pending_cmds('gpu-node-a')
-            run_cmds = [c for c in cmds if c.get('cmd') == 'run']
-            self.assertEqual(len(run_cmds), 1)
-            cmd = run_cmds[0]
-            self.assertEqual(cmd['task'], 'ddp-4g')
-            self.assertEqual(cmd['gpu'], '0')
-            self.assertEqual(cmd['gpus'], ['0', '1', '2', '3'])
+        # Run a hub scheduling round.
+        hub.round(now)
+        cmds = hub.pending_cmds('gpu-node-a')
+        run_cmds = [c for c in cmds if c.get('cmd') == 'run']
+        self.assertEqual(len(run_cmds), 1)
+        cmd = run_cmds[0]
+        self.assertEqual(cmd['task'], 'ddp-4g')
+        self.assertEqual(cmd['gpu'], '0')
+        self.assertEqual(cmd['gpus'], ['0', '1', '2', '3'])
 
-            att = hub.attempts[cmd['attempt']]
-            self.assertEqual(att.slot, 'gpu-node-a/0')
-            self.assertEqual(att.slots, ['gpu-node-a/0', 'gpu-node-a/1', 'gpu-node-a/2', 'gpu-node-a/3'])
+        att = hub.attempts[cmd['attempt']]
+        self.assertEqual(att.slot, 'gpu-node-a/0')
+        self.assertEqual(att.slots, ['gpu-node-a/0', 'gpu-node-a/1', 'gpu-node-a/2', 'gpu-node-a/3'])
 
-            # Next build_snapshot exposes RunV.slots and marks all 4 slots busy (idle_since=None).
-            snap2 = hub.build_snapshot(now + 5.0)
-            self.assertEqual(len(snap2.running), 1)
-            self.assertEqual(snap2.running[0].slots, ('gpu-node-a/0', 'gpu-node-a/1', 'gpu-node-a/2', 'gpu-node-a/3'))
-            self.assertEqual(snap2.running[0].D.gpus, 4)
-            for i in range(4):
-                self.assertIsNone(hub.slots[f'gpu-node-a/{i}'].idle_since)
+        # Next build_snapshot exposes RunV.slots and marks all 4 slots busy (idle_since=None).
+        snap2 = hub.build_snapshot(now + 5.0)
+        self.assertEqual(len(snap2.running), 1)
+        self.assertEqual(snap2.running[0].slots, ('gpu-node-a/0', 'gpu-node-a/1', 'gpu-node-a/2', 'gpu-node-a/3'))
+        self.assertEqual(snap2.running[0].D.gpus, 4)
+        for i in range(4):
+            self.assertIsNone(hub.slots[f'gpu-node-a/{i}'].idle_since)
 
-            # Agent environment setup + VRAM grant across all 4 GPUs.
-            ag_dir = os.path.join(td, 'agent')
-            os.makedirs(ag_dir, exist_ok=True)
-            ag_cfg = {
-                'host': 'gpu-node-a',
-                'pool': 'pool:node-a',
-                'hub': 'http://127.0.0.1:1',
-                'key_file': key_path,
-                'root': os.path.join(ag_dir, 'root'),
-                'work': ag_dir,
-                'gpus': {
-                    str(i): {'tier': '80g', 'total_gib': 80.0, 'limit_gib': 76.0}
-                    for i in range(4)
-                },
-            }
-            ag_cfg_path = os.path.join(ag_dir, 'agent.json')
-            with open(ag_cfg_path, 'w') as fh:
-                json.dump(ag_cfg, fh)
-            ag = A.Agent(ag_cfg_path)
-            ag.gs = {
-                '0': {'used': 0.0, 'util': 0.0, 'ext': 0.0},
-                '1': {'used': 0.0, 'util': 0.0, 'ext': 0.0},
-                '2': {'used': 40.0, 'util': 10.0, 'ext': 40.0},  # Tighter card constrains per-GPU burst cap.
-                '3': {'used': 0.0, 'util': 0.0, 'ext': 0.0},
-            }
+        # Agent environment setup + VRAM grant across all 4 GPUs.
+        ag = new_agent(os.path.join(td, 'agent'), host='gpu-node-a', pool='pool:node-a', gpus={i: {'tier': '80g', 'total_gib': 80.0, 'limit_gib': 76.0} for i in '0123'})
+        ag.gs = {
+            '0': {'used': 0.0, 'util': 0.0, 'ext': 0.0},
+            '1': {'used': 0.0, 'util': 0.0, 'ext': 0.0},
+            '2': {'used': 40.0, 'util': 10.0, 'ext': 40.0},  # Tighter card constrains per-GPU burst cap.
+            '3': {'used': 0.0, 'util': 0.0, 'ext': 0.0},
+        }
 
-            env = ag.job_environment(cmd)
-            self.assertEqual(env['CUDA_VISIBLE_DEVICES'], '0,1,2,3')
-            self.assertEqual(env['XP_GPUS'], '4')
-            self.assertEqual(env['XP_GPU_INDICES'], '0,1,2,3')
-            self.assertEqual(env['MASTER_ADDR'], '127.0.0.1')
-            port = int(env['MASTER_PORT'])
-            self.assertGreater(port, 1024)
-            self.assertLessEqual(port, 65535)
+        env = ag.job_environment(cmd)
+        self.assertEqual(env['CUDA_VISIBLE_DEVICES'], '0,1,2,3')
+        self.assertEqual(env['XP_GPUS'], '4')
+        self.assertEqual(env['XP_GPU_INDICES'], '0,1,2,3')
+        self.assertEqual(env['MASTER_ADDR'], '127.0.0.1')
+        port = int(env['MASTER_PORT'])
+        self.assertGreater(port, 1024)
+        self.assertLessEqual(port, 65535)
 
-            # On card 2: lim = 80 - 40 - 2 = 38 GiB, gib = 24 GiB, avail_extra = (38 - 24) * 0.75 = 10.5, want_extra = 12 -> cap = 32.0 or 34.5.
-            # On clean cards: cap = 24 + 12 = 36.0. Min across 4 GPUs is card 2's cap = 34.5.
-            self.assertAlmostEqual(cmd['vram_cap_gib'], 34.5, places=2)
+        # On card 2: lim = 80 - 40 - 2 = 38 GiB, gib = 24 GiB, avail_extra = (38 - 24) * 0.75 = 10.5, want_extra = 12 -> cap = 32.0 or 34.5.
+        # On clean cards: cap = 24 + 12 = 36.0. Min across 4 GPUs is card 2's cap = 34.5.
+        self.assertAlmostEqual(cmd['vram_cap_gib'], 34.5, places=2)
 
-            # Configurable master_port override works.
-            cmd_cfg = dict(cmd, master_port=29511)
-            env_cfg = ag.job_environment(cmd_cfg)
-            self.assertEqual(env_cfg['MASTER_PORT'], '29511')
+        # Configurable master_port override works.
+        cmd_cfg = dict(cmd, master_port=29511)
+        env_cfg = ag.job_environment(cmd_cfg)
+        self.assertEqual(env_cfg['MASTER_PORT'], '29511')
 
-            hub.db.con.close()
+        hub.db.con.close()
 
 
 class MultiGpuSimulatorTests(unittest.TestCase):
@@ -599,7 +472,6 @@ class MultiGpuSimulatorTests(unittest.TestCase):
         self.assertAlmostEqual(res.metrics.gpu_busy_hours, 6000.0 / 3600.0, delta=1e-3)
 
         # Trace JSONL round-trip preserves req.gpus.
-        from x_sched.sim.trace import trace_from_rows
         rows = (
             [h.to_row() for h in trace.hosts.values()]
             + [sl.to_row() for sl in trace.slots]
@@ -609,7 +481,3 @@ class MultiGpuSimulatorTests(unittest.TestCase):
         by_id = {t.id: t for t in rt.tasks}
         self.assertEqual(by_id['gang-4g'].req.gpus, 4)
         self.assertEqual(by_id['single-0'].req.gpus, 1)
-
-
-if __name__ == '__main__':
-    unittest.main()

@@ -2,10 +2,11 @@
 import json
 import os
 import sqlite3
-import tempfile
 import time
 import unittest
 from unittest import mock
+
+from support.home import new_folder
 
 from x_sched.panel import views
 from x_sched.panel.adapter import Adapter, alert_rows, queue_rows
@@ -216,24 +217,24 @@ class HistoryTests(unittest.TestCase):
             "gpu": 87.1, "mem": 57.2, "own": 18.2, "other": 0.0, "own_cards": 1, "cpu": 27.1, "memory": 32.4, "running": 1, "idle": 0, "n": 1, "gib": 31.8, "reasons": {},
             "cores": 32, "cpu_own": 5.8, "job_reservations": {"0": 18.2}, "allowed_gpus": ["0"]}
         job = {"name": "old", "attempt": "old~1", "gpu": "0", "gib": 16.0, "gpu_gib": 16.0, "cpu": 6, "line": "nlp", "card": "sweep", "t0": minute - 60, "est_h": 3.5, "state": "done"}
-        with tempfile.TemporaryDirectory() as folder:
-            path = os.path.join(folder, "panel-history.sqlite")
-            with sqlite3.connect(path) as db:
-                db.executescript("""CREATE TABLE frame(host TEXT, t INTEGER, data TEXT, PRIMARY KEY(host, t)) WITHOUT ROWID;
+        folder = new_folder(self)
+        path = os.path.join(folder, "panel-history.sqlite")
+        with sqlite3.connect(path) as db:
+            db.executescript("""CREATE TABLE frame(host TEXT, t INTEGER, data TEXT, PRIMARY KEY(host, t)) WITHOUT ROWID;
                     CREATE TABLE kpi(t INTEGER PRIMARY KEY, data TEXT); CREATE TABLE job(id TEXT PRIMARY KEY, host TEXT, gpu TEXT, start REAL, end REAL, data TEXT);""")
-                db.execute("INSERT INTO frame VALUES ('a', ?, ?)", (minute, json.dumps(frame)))
-                db.execute("INSERT INTO kpi VALUES (?, ?)", (minute, json.dumps({"alerts": 1, "own_gib": 18.2, "pool_util": 87.1, "idle_cards": 0, "total_cards": 1, "running": 1, "queued": 2})))
-                db.execute("INSERT INTO job VALUES ('old~1', 'a', '0', ?, ?, ?)", (minute - 60, minute + 30, json.dumps(job)))
-            db.close()
-            st = State(None, History(path), Adapter({"lines": LINES}, {}))
-            self.addCleanup(st.hist.db.close)
-            st.set(snapshot(slots=1), {"a": {"gpus": [gpu("0", 0)], "cpu_cores": 32}})
-            self.assertEqual(views.kpi_history(st)["own_gib"], [18.2])
-            self.assertEqual(len(views.gpu_history(st)["a"]), 7)             # the minute that was kept, and the sample of now
-            values = views.trends(st, "gpu", minute - 7200, NOW, 60)["values"]["a"]
-            self.assertEqual([v for v in values if v is not None], [87.1])
-            lane = views.timeline(st, minute - 7200, NOW)["machines"][0]["lanes"][0]
-            self.assertEqual(([(j["name"], j["gib"], j["line"], j["running"]) for j in lane["jobs"]], max(v or 0 for v in lane["ours"])), ([("old", 16.0, "nlp", False)], 1))
+            db.execute("INSERT INTO frame VALUES ('a', ?, ?)", (minute, json.dumps(frame)))
+            db.execute("INSERT INTO kpi VALUES (?, ?)", (minute, json.dumps({"alerts": 1, "own_gib": 18.2, "pool_util": 87.1, "idle_cards": 0, "total_cards": 1, "running": 1, "queued": 2})))
+            db.execute("INSERT INTO job VALUES ('old~1', 'a', '0', ?, ?, ?)", (minute - 60, minute + 30, json.dumps(job)))
+        db.close()
+        st = State(None, History(path), Adapter({"lines": LINES}, {}))
+        self.addCleanup(st.hist.db.close)
+        st.set(snapshot(slots=1), {"a": {"gpus": [gpu("0", 0)], "cpu_cores": 32}})
+        self.assertEqual(views.kpi_history(st)["own_gib"], [18.2])
+        self.assertEqual(len(views.gpu_history(st)["a"]), 7)             # the minute that was kept, and the sample of now
+        values = views.trends(st, "gpu", minute - 7200, NOW, 60)["values"]["a"]
+        self.assertEqual([v for v in values if v is not None], [87.1])
+        lane = views.timeline(st, minute - 7200, NOW)["machines"][0]["lanes"][0]
+        self.assertEqual(([(j["name"], j["gib"], j["line"], j["running"]) for j in lane["jobs"]], max(v or 0 for v in lane["ours"])), ([("old", 16.0, "nlp", False)], 1))
 
     def test_idle_hours_count_only_while_a_machine_was_watched(self):
         begin = int(NOW // 60) * 60 - 86400
@@ -276,7 +277,3 @@ class HistoryTests(unittest.TestCase):
                          [([None, 1, 0, None], [None, 0, 0, None]), ([None, 0, 0, None], [None, 1, 0, None]), ([None, 0.25, None, None], [None, 0.5, None, None])])
         self.assertEqual([lanes[i].get("idle", [])[:4] for i in ("0", "1", None)], [[None, 0, 1, None], [None, 0, 0, None], []], "GPU 1 is lent, and nobody uses it")
         self.assertEqual((answer["step"], [lanes[i]["total"] for i in ("0", "4", None)]), (60, [80, None, 128]))
-
-
-if __name__ == "__main__":
-    unittest.main()

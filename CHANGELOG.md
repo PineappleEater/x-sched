@@ -62,6 +62,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `set_gpu_access` and `x-sched ctl gpu-access` refuse nodes, GPUs and states that do not exist. They answered with success, and the GPU that you meant to lend stayed in use. A new setting no longer keeps `evict` from an older one.
 - `x-sched ctl retry` works for a job that waits because a node was ruled out for it. The advice to run it was printed, and the command was refused. For a job whose code was sent with it, it now says that the same code runs again.
 - The log of a job shows where a new run begins. Only what the last run has written counts as the reason of a failure. An `out of memory` of an earlier run could be taken for it.
+- `x-sched ctl stage copy ID --to NODE` and `--to all` copy the data. They asked for a place that does not exist, or for none.
+- `x-sched ctl migrate` names the job that does not exist. It said `HTTP Error 400: Bad Request`. `x-sched ctl max-cards --help` says what a limit needs.
 - A new job no longer shows the node, the failures and the log of an older job with the same name.
 - **A second run into the same `# outputs=` no longer stops later `--code .` jobs.** If a job had written a newer result on a node than your copy, every later job of the project failed there. Now the result stays, and the log says so, unless the command names the file.
 - `x-sched why` names the items of an array that failed, with their exit codes, and so does the log. It said of every worker "it was stopped", also if all items were done.

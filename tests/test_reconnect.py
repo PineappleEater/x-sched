@@ -19,7 +19,8 @@ from contextlib import redirect_stderr, redirect_stdout, suppress
 from pathlib import Path
 from unittest import mock
 
-from test_config_rules import _make_hub
+from support.home import new_folder
+from support.hubs import new_hub
 
 from x_sched import cli
 from x_sched.cluster import cluster_json, connections, daemons, deploy, hardware, reconnect, remote_agent, render, silent_nodes
@@ -29,9 +30,8 @@ from x_sched.kernel.schema import Attempt, Req
 
 class TempCase(unittest.TestCase):
     def setUp(self):
-        td = tempfile.TemporaryDirectory()
-        self.addCleanup(td.cleanup)
-        self.state = Path(td.name).resolve() / "state"
+        td = new_folder(self)
+        self.state = Path(td).resolve() / "state"
         for d in ("pids", "logs"):
             (self.state / d).mkdir(parents=True)
 
@@ -173,7 +173,6 @@ esac
         self.assertEqual(run("Permission denied (publickey).", False), (255, "", ["own"]))
         self.assertEqual(run("Permission denied (publickey).", True), (0, "hello", ["own", "check", "shared"]))
         self.assertEqual(run("Permission denied (publickey).", True), (0, "hello", ["shared"]), "not again")
-
 
     def test_a_forwarding_that_the_shared_connection_did_not_accept(self):
         doc = dict(state_dir=str(self.state), hub=dict(listen="127.0.0.1:1"), nodes=dict(a=dict(ssh="me@a")))
@@ -347,14 +346,25 @@ class OpenSshTests(TempCase):
 
     def connect(self):
         with suppress(OSError):
-            return socket.create_connection(("127.0.0.1", self.port), 1)
+            return socket.create_connection(("127.0.0.1", self.port), 10)
+
+    def wait_until_closed(self) -> None:
+        """The server closes the port a moment after the tunnel has ended."""
+        def refused():
+            if near := self.connect():
+                near.close()
+            return not near
+        self.wait(refused)
 
     def check_that_it_works(self) -> None:
         with self.wait(self.connect) as near:
+            near.sendall(b"hello")
             self.hub.settimeout(20)
-            with self.hub.accept()[0] as far:
-                near.sendall(b"hello")
-                self.assertEqual(far.recv(5), b"hello")
+            heard = b""
+            while not heard:                                              # earlier connections, which are closed already, come first
+                with self.hub.accept()[0] as far:
+                    heard = far.recv(5)
+        self.assertEqual(heard, b"hello")
         self.assertEqual((self.tunnel("check"), self.tunnel("ensure")), ("up", "already_up"))
 
     def test_a_key_that_the_server_does_not_know(self):
@@ -446,7 +456,7 @@ class OpenSshTests(TempCase):
         self.assertEqual(self.tunnel("ensure", silent=frozenset("a")), "shared")
         self.check_that_it_works()
         self.tunnel("stop")
-        self.assertIsNone(self.connect())
+        self.wait_until_closed()
         self.assertEqual((self.tunnel("check"), self.tunnel("ensure")), ("down", "shared"))
         with socket.create_server(("127.0.0.1", 0)) as s:
             self.port = s.getsockname()[1]
@@ -457,7 +467,7 @@ class OpenSshTests(TempCase):
         path.write_text(json.dumps(dict(self.doc, hub=dict(self.doc["hub"], host="box"), nodes=dict(box={}, **self.doc["nodes"]))))
         with mock.patch.object(cluster_json, "reset_profile_cache"):
             deploy.remove_node_from_cluster("a", config_path=path, ssh_bin=str(self.bin), deploy=False)
-        self.assertIsNone(self.connect())
+        self.wait_until_closed()
         socket.create_connection(("127.0.0.1", self.notebook), 5).close()          # what the user forwards goes on
         self.assertEqual(self.tunnel("ensure"), "shared")
         subprocess.run([str(self.bin), "-O", "exit", "server"], capture_output=True, timeout=20)
@@ -552,7 +562,7 @@ class HubTests(TempCase):
         self.assertEqual(cfg["ssh_of"], dict(a="me@a"))
 
     def hub(self, **cfg):
-        hub = _make_hub(str(self.state), extra_cfg=cfg)
+        hub = new_hub(str(self.state), **cfg)
         self.addCleanup(hub.db.con.close)
         return hub
 
@@ -622,7 +632,3 @@ class HubTests(TempCase):
         hub_http.note_silence(attempts, hub.view["offline"])
         self.assertEqual([len(a["notes"]) for a in attempts], [2, 1, 1])
         self.assertTrue(attempts[0]["notes"][1].startswith("a has not reported since x-sched started. "))
-
-
-if __name__ == "__main__":
-    unittest.main()

@@ -1,26 +1,25 @@
-"""Plan JSON loading for `xctl plan`: defaults, fold expansion, retries, halving and validation."""
+"""Files with many jobs."""
 import json
 import os
-import tempfile
 import unittest
 
+from support.home import new_folder
+
 from x_sched.client import job_spec
-from x_sched.kernel import xctl
 
 
 class PlanSpecsTests(unittest.TestCase):
     def setUp(self):
-        self.td = tempfile.TemporaryDirectory()
-        self.addCleanup(self.td.cleanup)
+        self.td = new_folder(self)
 
     def write(self, plan, name='plan.json'):
-        p = os.path.join(self.td.name, name)
+        p = os.path.join(self.td, name)
         with open(p, 'w', encoding='utf-8') as fh:
             json.dump(plan, fh)
         return p
 
     def test_defaults_folds_retries_and_line_card(self):
-        with open(os.path.join(self.td.name, 'train.sh'), 'w', encoding='utf-8') as fh:
+        with open(os.path.join(self.td, 'train.sh'), 'w', encoding='utf-8') as fh:
             fh.write('#!/bin/bash\npython train.py\n')
         p = self.write({
             'version': 1, 'name': 'grid', 'line': 'line-a', 'card': 'card-7', 'retry': {'max_attempts': 3},
@@ -60,14 +59,3 @@ class PlanSpecsTests(unittest.TestCase):
                 job_spec.plan_specs(self.write(bad))
         with self.assertRaises(SystemExit):
             job_spec.plan_specs(self.write({'jobs': [{'name': 'g', 'cmd': 'true', 'gate': {'expr': 'acc > 0.5'}}]}))
-
-
-class CliSurfaceTests(unittest.TestCase):
-    def test_legacy_migration_subcommand_is_gone(self):
-        with self.assertRaises(SystemExit):
-            xctl.main(['import-v3', '--db', 'x', '--blobs', 'y'])
-        self.assertNotIn('import-v3', xctl.__doc__)
-
-
-if __name__ == '__main__':
-    unittest.main()

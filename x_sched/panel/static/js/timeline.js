@@ -24,12 +24,16 @@ let busyOnly = localStorage.dash_timeline_busy === "yes";
 
 /* ---------- loading ---------- */
 
+let question = 0;
+
 /** More than the window is loaded, so that it can be moved without waiting. */
 export async function refreshTimeline() {
+  const mine = ++question;
   const [from, to] = windowNow();
   const begin = Math.max(now() - KEPT, 2 * from - to);
   const query = new URLSearchParams({ begin: Math.floor(begin), end: Math.ceil(2 * to - from) });
   const answer = await getJson("/api/timeline?" + query, 20000);
+  if (mine !== question) return; // the visitor wants to see another time meanwhile
   const order = machineNames();
   answer.machines.sort((a, b) => order.indexOf(a.name) - order.indexOf(b.name));
   state.timeline = answer;

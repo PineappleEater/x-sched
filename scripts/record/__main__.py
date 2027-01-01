@@ -12,11 +12,11 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[2]
 sys.path += [str(REPO), str(REPO / "scripts")]
 
-import agent      # noqa: E402
-import chrome     # noqa: E402
+import agent  # noqa: E402
+import chrome  # noqa: E402
 import dashboard  # noqa: E402
-import lab        # noqa: E402
-import terminal   # noqa: E402
+import lab  # noqa: E402
+import terminal  # noqa: E402
 
 DEMOS, SCREENSHOTS = REPO / "docs" / "demos", REPO / "docs" / "screenshots"
 OF_THE_LAB = {

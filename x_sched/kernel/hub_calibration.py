@@ -10,7 +10,7 @@ import statistics
 import time
 
 from . import runstats, solver
-from .schema import ALIVE, calib_key, fam_key, GPU_CPU_MIN, Req, TERMINAL
+from .schema import ALIVE, GPU_CPU_MIN, TERMINAL, Req, calib_key, fam_key
 
 FAM_MIN_RUN_S = 600.0     # Min runtime for incomplete/failed attempts to enter family calibration (avoids 0-peak fast fails)
 FAM_MIN_DONE_S = 45.0     # Min runtime for successful short tasks with valid peaks to enter family calibration

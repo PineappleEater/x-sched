@@ -1,7 +1,6 @@
 """Machine profiles and sparse policy updates shared by the Hub, panel and demo."""
 import time
 
-
 MODE_RANK = {'gentle': 0, 'balanced': 1, 'greedy': 2}
 MODE_TABLE = {
     'gentle': dict(share_util_pct=20.0, gpu_margin_gib=4.0, pack=0.88, stack_heavy=False, stack_probe_s=900.0, tier_over=6.0),

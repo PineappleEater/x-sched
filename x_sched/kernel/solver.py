@@ -13,12 +13,31 @@ Each Filter exposes `.name` and `.check(rnd, task, ctx) -> str | None` (None = p
 `best_slot` skips on first failing filter; `explain` records the exact same first failing reason.
 """
 from __future__ import annotations
-import collections, heapq, math, re
-from .schema import Req, Decision, calib_key
+
+import collections
+import heapq
+import math
+import re
+
+from .schema import Decision, Req, calib_key
 from .solver_plugins import (
-    DRIVE, KINDS, HEAVY_KINDS, WHOLE_KINDS, stage_plan, EvalCtx, SolverProviderPlugin, ColabProviderPlugin,
-    DEFAULT_PROVIDER_PLUGINS, build_filter_pipeline, STATIC_HOST_FILTERS, DYNAMIC_HOST_FILTERS, HOST_FILTERS, SLOT_FILTERS,
-    legacy_score, cost_score, resolve_scoring,
+    DEFAULT_PROVIDER_PLUGINS,
+    DRIVE,
+    DYNAMIC_HOST_FILTERS,
+    HEAVY_KINDS,
+    HOST_FILTERS,
+    KINDS,
+    SLOT_FILTERS,
+    STATIC_HOST_FILTERS,
+    WHOLE_KINDS,
+    ColabProviderPlugin,
+    EvalCtx,
+    SolverProviderPlugin,
+    build_filter_pipeline,
+    cost_score,
+    legacy_score,
+    resolve_scoring,
+    stage_plan,
 )
 
 DEFAULTS = dict(
