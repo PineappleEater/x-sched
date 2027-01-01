@@ -1242,7 +1242,9 @@ def ship_code(specs, root=None, say=lambda text: print(text, file=sys.stderr)):
         say(f'Not sent with the code: {_listed(left_out)}.'
             + (' To send such a file anyway, name the file itself in --code.' if any(why.startswith(('data', 'below # outputs=', LIKE_SECRET, LIKE_RESULT, WRITTEN, IGNORED, UNSURE)) for why in reasons) else
                ' x-sched does not send secrets.' if 'secret' in reasons else '')
-            + (f' Put files over {CODE_MAX_FILE >> 20} MiB into the directory of the project on the node yourself.' if any(why.endswith('MiB') for why in reasons) else ''))
+            + (f' Put {lots} into the directory of the project on the node yourself, by default ~/workspace/{place}.' if (
+                lots := f'files over {CODE_MAX_FILE >> 20} MiB' if any(why.endswith('MiB') for why in reasons) else
+                'a lot of data' if any(f.endswith('/') for f in left_out) else '') else ''))
     for declared, files in found:                    # What a job reads in other ways cannot be seen from here: `_base_` configs, make, ...
         say(f'Also sent what the command uses: {files}.' if declared else
             f'Sent the code that the command uses: {files}. A node has other files only as earlier jobs brought them. To send the whole project, add --code .' if files else

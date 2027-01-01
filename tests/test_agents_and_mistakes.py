@@ -108,6 +108,14 @@ class HubAnswerTests(Base):
         self.assertNotIn("access", slots["a/cpu"])
         self.assertIn("lent to others (deadline)", out.getvalue())
 
+    def test_why_names_the_gpu_that_is_lent(self):
+        doc = dict(state="pending", hosts=[dict(host="a", reason="gang needs 2 GPUs, only 1/2 fit now", slots=["a/0: fits now", "a/1: lent to others (deadline)"])])
+        answers = {"/v1/why/j": doc, "/v1/task/j": dict(task={}, attempts=[]), "/v1/snapshot": {}}
+        out = io.StringIO()
+        with mock.patch.object(xctl, "get", side_effect=answers.get), redirect_stdout(out):
+            self.assertEqual(cli.main(["why", "j"]), 0)
+        self.assertIn("the job needs 2 GPUs at once, and 1 can take it now. About another one: lent to others (deadline)", out.getvalue())
+
 
 class FilesOfTheUserTests(unittest.TestCase):
     def setUp(self):

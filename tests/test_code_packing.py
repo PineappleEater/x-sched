@@ -166,6 +166,7 @@ class ShipCodeTests(PackingCase):
         subprocess.run(["git", "init", "-q", str(self.root)], check=True)
         said = self.ship("bash job.sh", code=["."])[1]
         self.assertIn("Not sent with the code: data/ (ignored by Git); results/ (ignored by Git); w.bin (ignored by Git). To send such a file anyway, name the file itself in --code.", said)
+        self.assertIn(f" Put a lot of data into the directory of the project on the node yourself, by default ~/workspace/{workdir.place(str(self.root))}.", said)
         self.assertNotIn("data/", self.ship("bash job.sh", code=[".", "data/d.bin"])[1], "it goes along")
         self.assertNotIn("results/", self.ship("bash job.sh", code=["."], outputs=["results"])[1], "the job writes it")
         self.write(**{"train.py": "data = open('/mnt/data/d.txt')\nimport cache\n", "job.sh": "python3 train.py --d sub/data/x\n"})
@@ -405,7 +406,7 @@ def read(): open(words); Path("steps.txt").read_text(); Path("steps.txt").write_
         with mock.patch.object(xctl, "CODE_MAX_FILE", 1000):
             names, said, _ = self.ship(cmd, needs_files=["data"])
         self.assertEqual(names, ["configs/a.yaml", "train.py"], "the Hub moves large inputs between nodes")
-        self.assertIn("Not sent with the code: data (over 0 MiB). Put files over 0 MiB into the directory of the project on the node yourself.", said)
+        self.assertIn("Not sent with the code: data (over 0 MiB). Put files over 0 MiB into the directory of the project on the node yourself, by default ~/workspace/", said)
         _, said, header = self.ship(cmd, needs_files=["gone.bin", "data/x.csv"])
         self.assertIn("Not sent with the code: gone.bin (not found here).", said)
         self.assertEqual(header["keep_files"], ["gone.bin"], "a node may have it")

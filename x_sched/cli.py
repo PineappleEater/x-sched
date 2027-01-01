@@ -1162,7 +1162,7 @@ def _cmd_why(argv: list[str]) -> int:
         host = str(r.get("host") or "?")
         fits = [s.split(":", 1)[0] for s in (r.get("slots") or []) if s.endswith("fits now")]
         if r.get("reason"):
-            print(f"  {_paint('✗', 'red')} {host:<{hw}s}  {_paint(_humanize_reason(str(r['reason'])), 'dim')}")
+            print(f"  {_paint('✗', 'red')} {host:<{hw}s}  {_paint(_node_note(r), 'dim')}")
         elif fits:
             any_fit = True
             more = f" (+{len(fits) - 1} more)" if len(fits) > 1 else ""
