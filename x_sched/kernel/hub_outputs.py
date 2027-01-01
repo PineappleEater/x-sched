@@ -7,11 +7,13 @@ import json
 import os
 import re
 import time
+import traceback
 
 from ..cluster import cluster_json
 from . import script_paths
 from .hub_inputs import DRIVE
 from .runstats import DETERMINISTIC_ERRS, err_kind
+from .schema import Artifact, header
 from .workdir import placed
 
 DETERMINISTIC_ACTIONS = {
@@ -39,7 +41,7 @@ class HubOutputsMixin:
 
     def output_paths_on(self, pool, rels):
         base = ''
-        if pool and getattr(self, 'relay', None):
+        if pool:
             try:
                 base = self.relay.base(pool, 'work') or ''
             except Exception:  # noqa: BLE001
@@ -57,7 +59,7 @@ class HubOutputsMixin:
         sy = hdr.get('sync') or {}
         art = self.artifacts.get('work:' + t.id)
         rels = list((art.rels if art else None) or self.task_outputs(t) or [])
-        done_host = getattr(self, 'done_host', {}).get(t.id)
+        done_host = self.done_host.get(t.id)
         pool = sy.get('pool') or (self.out_pool(done_host) if done_host else None) or self.task_home(t)
         wdir = sy.get('work_dir') or ''
         paths = list(sy.get('paths') or [])
@@ -74,9 +76,9 @@ class HubOutputsMixin:
 
     def home_pool(self, name):
         """The pool that `# home=` names by itself or by one of its nodes. None if it has no workspace."""
-        name, pools = str(name or '').strip(), getattr(getattr(self, 'relay', None), 'pools', None) or {}
+        name, pools = str(name or '').strip(), self.relay.pools
         alias = {**cluster_json.home_aliases(), **((self.cfg.get('relay') or {}).get('home_alias') or {})}      # Map shared data-only pools to a pool with a work dir
-        for pool in ('pool:' + name.removeprefix('pool:'), getattr(self, 'pool_of', {}).get(name)):
+        for pool in ('pool:' + name.removeprefix('pool:'), self.pool_of.get(name)):
             pool = alias.get(pool, pool)
             if pool and (not pools or (pools.get(pool) or {}).get('work')):
                 return pool
@@ -101,7 +103,6 @@ class HubOutputsMixin:
             decl = (t.hdr or {}).get('outputs')
             if decl is None:                  # Legacy tasks without stored hdr['outputs']: re-parse # outputs= from script header
                 try:
-                    from .schema import header
                     decl = header(t.script or '').get('outputs') or []
                 except ValueError:
                     decl = []
@@ -251,13 +252,10 @@ class HubOutputsMixin:
         if not self.relay.enabled or not self.relay.rc.get('drive_auto_archive_runs') or not art.rels:
             return False
         ln = re.sub(r'[^a-z0-9_-]+', '-', (t.line or 'other').lower()).strip('-') or 'other'
-        hard_ex = (
-            (hasattr(self, 'is_hard_excluded_artifact') and self.is_hard_excluded_artifact(art.id, art))
-            or (hasattr(self, 'is_hard_excluded_task') and self.is_hard_excluded_task(t))
-        )
+        hard_ex = self.is_hard_excluded_artifact(art.id, art) or self.is_hard_excluded_task(t)
         if hard_ex:
             return False
-        no_priv = bool(hasattr(self, 'no_privacy_rules') and self.no_privacy_rules())
+        no_priv = self.no_privacy_rules()
         excl = {str(x).lower() for x in (self.relay.rc.get('drive_exclude_restricted_lines') or ())}
         if not no_priv and art.privacy_tier == 'restricted' and ln in excl:
             return False
@@ -308,11 +306,8 @@ class HubOutputsMixin:
         if gated and not self.relay.reachable(home):
             self.fail_output_verification(t, now, home, 'home output pool is unreachable')
             return
-        hard_ex = (
-            (hasattr(self, 'is_hard_excluded_artifact') and self.is_hard_excluded_artifact(art.id, art))
-            or (hasattr(self, 'is_hard_excluded_task') and self.is_hard_excluded_task(t))
-        )
-        no_priv = bool(hasattr(self, 'no_privacy_rules') and self.no_privacy_rules()) and not hard_ex
+        hard_ex = self.is_hard_excluded_artifact(art.id, art) or self.is_hard_excluded_task(t)
+        no_priv = self.no_privacy_rules() and not hard_ex
         if not no_priv and (hard_ex or art.privacy_tier == 'restricted') and art.whitelist and home not in art.whitelist:
             if gated:
                 self.fail_output_verification(t, now, home, 'output privacy policy prohibits transfer to home')
@@ -388,13 +383,13 @@ class HubOutputsMixin:
 
     def sync_tick(self, now):
         """Retry cooled-down failed home syncs and periodically recover stale in-flight syncs."""
-        if now - getattr(self, '_sync_recover_ts', 0.0) >= 60:
+        if now - self._sync_recover_ts >= 60:
             self._sync_recover_ts = now
             try:
                 self.sync_recover(now)
             except Exception:  # noqa: BLE001 -- recovery errors must not stall dispatch
-                import traceback; traceback.print_exc()
-        v_tmo = float(self.relay.rc.get('verify_timeout_s', 1200.0)) if getattr(self, 'relay', None) else 1200.0
+                traceback.print_exc()
+        v_tmo = float(self.relay.rc.get('verify_timeout_s', 1200.0))
         for t in self.tasks.values():
             s = (t.hdr or {}).get('sync') or {}
             if t.state == 'verifying_outputs' and v_tmo > 0:
@@ -405,7 +400,7 @@ class HubOutputsMixin:
                         self.relay.busy(('copy', aid, s.get('pool')))
                         or self._measure_in_flight(aid, s.get('pool'))
                         or self._measure_in_flight('verify-work:' + t.id, s.get('pool'))
-                    ) if getattr(self, 'relay', None) else False
+                    )
                     if not in_flight or (now - since >= v_tmo * 2):
                         self.fail_output_verification(
                             t, now, s.get('pool') or self.task_home(t),
@@ -429,13 +424,12 @@ class HubOutputsMixin:
     def register_work(self, entries, now):
         """Batch-register work/work-static artifacts with precomputed sha/bytes/rels.
         Sealed entries are marked restricted and whitelisted to compute pools only (never pool:drive)."""
-        from .schema import Artifact
         wlc_cfg = self.cfg.get('restricted_compute_pools')
         if wlc_cfg:
             WLC = [p for p in wlc_cfg if p and p != 'pool:drive']
         else:
             pools = set((self.cfg.get('pools') or {}).keys())
-            pools.update(getattr(self, 'pool_of', {}).values())
+            pools.update(self.pool_of.values())
             pools.update((self.cfg.get('pools_of_host') or {}).values())
             pools.add(self.cfg.get('colab_relay_pool', 'pool:hub'))
             pools.discard('pool:drive')
@@ -469,7 +463,7 @@ class HubOutputsMixin:
         """Backfill outputs of historical done tasks that lack a replica on their home pool.
         prefix may be a string or list of prefixes; force=True bypasses throttling and the per-round cap."""
         if not force:
-            if now - getattr(self, 'backfill_ts', 0.0) < BACKFILL_EVERY_S:
+            if now - self.backfill_ts < BACKFILL_EVERY_S:
                 return 0
             self.backfill_ts = now
         n = 0

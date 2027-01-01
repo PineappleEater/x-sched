@@ -10,6 +10,7 @@ OUT_ARG = re.compile(r'--out[\w-]*(?:=|\s+)["\']?\$\{?XP_WORK\}?/(' + _REL + ')'
 WRITE = re.compile(r'>\s*["\']?([^\s<>]+)["\']?')   # Redirected outputs written by the script itself (not inputs)
 BLOB = re.compile(r'\.(pt|pth|ckpt|safetensors|bin|npy|npz|h5|parquet|tar|zst|zip|gz|pkl|joblib|onnx)$', re.I)
 SAFE = re.compile(r'^[\w.*/-]+$')
+OUTPUTS_NONE_TOKENS = frozenset({'none', 'null', 'nil', '-', 'n/a', 'na'})      # `# outputs=none`: the job writes nothing
 
 
 def body(text):
@@ -45,15 +46,12 @@ def written_paths(script):
     return out
 
 
-_OUTPUTS_NONE = frozenset({'none', 'null', 'nil', '-', 'n/a', 'na'})
-
-
 def outputs_of(script, declared=()):
     """Infer task outputs relative to $XP_WORK (`# outputs=` takes precedence; none/null/- returns []; else infer from --out* args)."""
     raw = [str(x).strip() for x in (declared or ()) if str(x).strip()]
-    if raw and all(x.lower() in _OUTPUTS_NONE for x in raw):
+    if raw and all(x.lower() in OUTPUTS_NONE_TOKENS for x in raw):
         return []
-    outs = [r for r in (norm(x) for x in raw if x.lower() not in _OUTPUTS_NONE) if r]
+    outs = [r for r in (norm(x) for x in raw if x.lower() not in OUTPUTS_NONE_TOKENS) if r]
     if outs:
         return sorted(dict.fromkeys(outs))
     return sorted(dict.fromkeys(r for r in (norm(x) for x in OUT_ARG.findall(body(script))) if r))

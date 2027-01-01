@@ -8,9 +8,11 @@ import json
 import os
 import re
 import time
+import traceback
 
 from . import relay as R, script_paths
 from .lifecycle import transition_task
+from .schema import Artifact
 
 LEGACY_RETIRED = 'data_local_only'
 HW_TOKENS = ('hw_timing_fairness', 'vram_physical_min', 'vllm_whole_card', 'debug_single_host', 'checkpoint_resume',
@@ -56,8 +58,8 @@ class HubPortableMixin:
         h = t.hdr or {}
         reason = str(h.get('pin_reason') or '')
         toks = [x.strip() for x in re.split(r'[,+:]', reason.split(':')[0]) if x.strip()]
-        hard_ex = bool(hasattr(self, 'is_hard_excluded_task') and self.is_hard_excluded_task(t))
-        no_priv = bool(hasattr(self, 'no_privacy_rules') and self.no_privacy_rules()) and not hard_ex
+        hard_ex = self.is_hard_excluded_task(t)
+        no_priv = self.no_privacy_rules() and not hard_ex
         if hard_ex:
             return 'hard-excluded artifact (privacy_hard_exclude)'
         if not no_priv and (t.privacy_tier != 'normal' or re.search(r'sealed|test', reason, re.I)):
@@ -146,12 +148,11 @@ class HubPortableMixin:
         try:
             self.backfill(now)                         # Sync outputs of historical done tasks back to home (throttled inside backfill)
         except Exception:  # noqa: BLE001 -- backfill errors must not stall dispatch
-            import traceback; traceback.print_exc()
+            traceback.print_exc()
         self.relay.pump()
 
     # -------------------------------------------------------------- Operations and read-only views
     def op_portable(self, body, now):
-        from .schema import Artifact
         if 'rollout' in body:
             r = body['rollout']
             self.port['rollout'] = 'all' if r == 'all' else [x for x in (r or []) if x]
@@ -240,7 +241,7 @@ class HubPortableMixin:
             for r in self.unbundled_needs_files(t):
                 pid = self.producer_of(t, r)
                 aids.add('work:' + pid if pid else f'work-static:{t.line}:{r}')
-        dh = getattr(self, 'dispatch_hold', {}).get(t.id)
+        dh = self.dispatch_hold.get(t.id)
         if dh and dh.get('missing'):
             aids |= set(dh['missing'])
         now_ = time.time()

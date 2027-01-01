@@ -20,7 +20,7 @@ class HubPolicyMixin:
         # Reload shared policy file when modified externally (e.g. from the web panel) before reading or writing back.
         try:
             m = os.stat(self.policy_path).st_mtime_ns if self.policy_path else None
-            if m is not None and m != getattr(self, '_policy_m', None):
+            if m is not None and m != self._policy_m:
                 self.policy, self._policy_m = json.load(open(self.policy_path)), m
         except (OSError, ValueError):
             pass
@@ -58,8 +58,6 @@ class HubPolicyMixin:
         return dict(out, policy_revision=self.policy.get('revision'))
 
     def effective_policy(self, now=None):
-        if not hasattr(self, '_limit_notices'):
-            self._limit_notices = set()
 
         def notice(event, scope, meta):
             key = (event, scope, policy_limits.timestamp(meta.get('since')), policy_limits.timestamp(meta.get('expires')))
@@ -177,13 +175,13 @@ class HubPolicyMixin:
             p['reserve_after_s'] = float(dlv['starve_wait_s']) if dlv['starve_wait_s'] > 0 else 1e12
         tnow = time.time() if now is None else now
         cool = {}
-        for k, ts in (getattr(self, 'port_cool', None) or {}).items():
+        for k, ts in self.port_cool.items():
             if isinstance(k, tuple) and len(k) == 2 and ts > tnow:
-                cool[k] = (round(ts - tnow), (getattr(self, 'port_err', None) or {}).get(k, ''))
+                cool[k] = (round(ts - tnow), self.port_err.get(k, ''))
         if cool:
             p['stage_cool'] = cool
         det = {}
-        for k, v in (getattr(self, 'port_det_fail', None) or {}).items():
+        for k, v in self.port_det_fail.items():
             if isinstance(k, tuple) and len(k) == 2 and isinstance(v, dict):
                 det[k] = (str(v.get('err_kind') or 'deterministic'), str(v.get('err') or '')[:140])
         if det:

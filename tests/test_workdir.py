@@ -936,9 +936,9 @@ class SubmissionTests(unittest.TestCase):
             script = "#!/bin/bash\npython3 train.py $XP_WORK/in.npy $XP_WORK/train.py $XP_WORK/gone.npy\n"
             hub.op_submit([dict(name="j", script=script, header=dict(code=["."], code_sha=sha, code_dir="/x", place="p/a", gpu_gib=4))], 1.0)
             job = hub.tasks["j"]
-            self.assertEqual(hub.colab.colab_work(job), str(home))
-            self.assertEqual(hub.colab.colab_needs(job), ["in.npy"], "train.py comes with the code, gone.npy is not there")
-            self.assertGreater(hub.colab.colab_pkg_mib(job), -1)
+            self.assertEqual(hub.colab.work_dir(job), str(home))
+            self.assertEqual(hub.colab.needs(job), ["in.npy"], "train.py comes with the code, gone.npy is not there")
+            self.assertGreater(hub.colab.package_mib(job), -1)
 
     def test_the_place_of_a_project(self):
         with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, HOME=td):

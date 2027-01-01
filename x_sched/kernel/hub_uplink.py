@@ -18,9 +18,7 @@ class HubUplinkMixin:
                  io_health=hb.get('io_health'), pause_reason=str(hb.get('pause_reason') or ''))
         self.pool_of.setdefault(host, h['pool'])
         ih = hb.get('io_health')
-        io_alerted = getattr(self, '_io_stall_alerted', None)
-        if io_alerted is None:
-            io_alerted = self._io_stall_alerted = {}
+        io_alerted = self._io_stall_alerted
         if isinstance(ih, dict) and ih.get('paused'):
             if now - float(io_alerted.get(host) or 0.0) >= 3600.0:
                 io_alerted[host] = now
@@ -44,9 +42,7 @@ class HubUplinkMixin:
             io_alerted.pop(host, None)
             self.log('NAS_IO_RECOVERED', host=host, mb_s=ih.get('mb_s'), path=ih.get('path'))
         dwe = hb.get('disk_write_err')
-        alerted = getattr(self, '_disk_err_alerted', None)
-        if alerted is None:
-            alerted = self._disk_err_alerted = {}
+        alerted = self._disk_err_alerted
         if isinstance(dwe, dict) and dwe:
             since = min(float(h.get('disk_err_since') or now), float(dwe.get('since') or dwe.get('ts') or now))
             h['disk_err_since'] = since
@@ -54,12 +50,11 @@ class HubUplinkMixin:
             if dur >= 300.0 and now - float(alerted.get(host) or 0.0) >= 3600.0:
                 alerted[host] = now
                 self.log('AGENT_DISK_WRITE_ERR', host=host, duration_s=round(dur), label=dwe.get('label'), errno=dwe.get('errno'), err=dwe.get('err'))
-                if hasattr(self, 'alert_line'):
-                    self.alert_line(
-                        'scheduler',
-                        f'[AGENT_DISK_WRITE_ERR · {host}] agent local state write ({dwe.get("label") or "state"}) failing for {dur / 60:.0f} min ({dwe.get("err")})',
-                        where=host, dedup=f'agent_disk_err:{host}',
-                    )
+                self.alert_line(
+                    'scheduler',
+                    f'[AGENT_DISK_WRITE_ERR · {host}] agent local state write ({dwe.get("label") or "state"}) failing for {dur / 60:.0f} min ({dwe.get("err")})',
+                    where=host, dedup=f'agent_disk_err:{host}',
+                )
         else:
             h.pop('disk_err_since', None)
             alerted.pop(host, None)

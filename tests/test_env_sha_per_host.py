@@ -34,7 +34,7 @@ class TestPerHostEnvLockSha(unittest.TestCase):
                 }, f)
 
             h = object.__new__(H.Hub)
-            h.cfg = {'envs_dir': envs_dir, 'import_machines': imp}
+            h.cfg, h._env_lock_sha_cache = {'envs_dir': envs_dir, 'import_machines': imp}, {}
             self.assertEqual(h.env_lock_sha('serve-cu129', host='node-a', expected_path='/opt/envs/serve-cu129'), sha_a)
             self.assertEqual(h.env_lock_sha('serve-cu129', host='node-b', expected_path='/nas/envs/serve-cu129'), sha_b)
             # Mismatched path falls back to lock.txt rather than trusting a stale entry

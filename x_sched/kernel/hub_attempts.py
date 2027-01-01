@@ -339,12 +339,12 @@ class HubAttemptsMixin:
             if t.state == 'running':
                 self.finish_task(t, 'failed', now, reason='elastic_checkpoint_unconfirmed')
             return
-        stage_fail = self.colab_stage_result(t, a, now)
-        self.colab_auto_failed(t, a, now)
+        stage_fail = self.colab.stage_result(t, a, now)
+        self.colab.auto_failed(t, a, now)
         if a.state == 'failed' and not stage_fail and not is_host_oom and not a.reason.startswith(('GPU_OOM', 'CO_LOCATION_OOM')):
-            self.family_breaker(t, a, now)
+            self.breaker.record_failure(t, a, now)
         elif a.state == 'done':
-            self.family_autoresume(t, a, now)
+            self.breaker.autoresume(t, a, now)
         if a.state == 'lost':
             self.log('lost', attempt=a.id, host=a.host)
             if t and t.state not in (*TERMINAL, 'verifying_outputs') and a.reason.startswith(STATIC_LOST_PREFIXES):
@@ -400,9 +400,8 @@ class HubAttemptsMixin:
                 msg = (f'[REPEAT_RC0_GUARD: {t.id}] task has already exited rc=0 {rc0_n} times; '
                        f'stopped further dispatches to prevent duplicate runs/overwrites (state={t.state}); '
                        f'check output verification and archival status.')
-                if hasattr(self, 'alert'):
-                    self.alert(msg, host)
-                if hasattr(self, 'alert_line') and t.line and t.line != 'scheduler':
+                self.alert(msg, host)
+                if t.line and t.line != 'scheduler':
                     self.alert_line(t.line, msg, where=host, dedup=f'repeat-rc0:{t.id}')
         if t.hdr.get('_verify_outputs'):
             transition_task(t, 'verifying_outputs', now=now, reason='verify_outputs', allow_same=True)
@@ -437,7 +436,7 @@ class HubAttemptsMixin:
 
     def pool_viable(self, t, pool):
         for h, p in self.pool_of.items():
-            if p != pool or (h == 'colab' and 'colab' not in (t.requires_cap or []) and t.id not in self.colab_auto) or not self.could_hold(t, h):
+            if p != pool or (h == 'colab' and 'colab' not in (t.requires_cap or []) and t.id not in self.colab.auto) or not self.could_hold(t, h):
                 continue
             near = set(self.pools_of.get(h, [p]))
             if all(a not in self.artifacts or near & set(self.replicas.get(a, {})) for a in t.artifacts_in):

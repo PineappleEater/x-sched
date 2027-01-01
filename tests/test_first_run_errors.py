@@ -378,11 +378,11 @@ class FailingJobTests(ClusterCase):
         self.assertIn(f"No module named 'x'. When the cause is fixed, run: x-sched ctl family resume {family}", hub_http.why(hub, "fold-s2")["blocked_reason"])
         self.assertIn("FAMILY_HOLD_ACTIVE", submit("fold-s4")["warnings"]["fold-s4"])
         for detail, said in {"rc=1: NameError: x": "exit code 1: NameError: x", "rc=137 (SIGKILL) [log: /s/f/a~1.txt]": "exit code 137 (SIGKILL)"}.items():
-            hold = dict(hub.fam_hold, **{family: dict(hub.fam_hold[family], detail=detail)})
+            hold = dict(hub.breaker.fam_hold, **{family: dict(hub.breaker.fam_hold[family], detail=detail)})
             with mock.patch.object(hub.breaker, "fam_hold", hold):
                 self.assertIn(f"the last one with {said}. When the cause", hub.breaker.explain(family))
         hub.op_retry("fold-s1", now)
-        self.assertNotIn(family, hub.fam_hold)
+        self.assertNotIn(family, hub.breaker.fam_hold)
 
         for name in ("fold-s1", "fold-s2", "fold-s3", "fold-s4"):
             hub.op_cancel(name, now)
@@ -395,7 +395,7 @@ class FailingJobTests(ClusterCase):
         self.assertIn("FAMILY_HOLD_ACTIVE", submit("fold-s7")["warnings"]["fold-s7"])
         hub.op_cancel("fold-s7", now)
         hub.op_retry("fold-s7", now)
-        self.assertIn(family, hub.fam_hold)
+        self.assertIn(family, hub.breaker.fam_hold)
 
 
 class ReasonTests(unittest.TestCase):

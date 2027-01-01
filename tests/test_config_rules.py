@@ -70,7 +70,7 @@ class HubPrivacyConfigTests(unittest.TestCase):
             self.assertFalse(hub_default.is_hard_excluded_text('clinical-raw/cohort1'))
             t = S.Task('t-clean', line='demo', script='#!/bin/bash\npython run.py --data clinical-raw\n',
                        req=S.Req(8, 0, 2, 0), hdr={'code_sha': 'abc123def456', 'code': ['src']})
-            self.assertEqual(hub_default.colab_auto_check(t, None, t.req, {}, 40.0, now=self.now), '')
+            self.assertEqual(hub_default.colab.auto_check(t, None, t.req, {}, 40.0, now=self.now), '')
         finally:
             hub_default.db.con.close()
 
@@ -83,7 +83,7 @@ class HubPrivacyConfigTests(unittest.TestCase):
             self.assertTrue(hub_cfg.is_hard_excluded_text('data/CLINICAL-RAW/sub01'))
             t_blocked = S.Task('t-clin', line='demo', script='#!/bin/bash\npython run.py --data clinical-raw\n',
                                req=S.Req(8, 0, 2, 0), hdr={'code_sha': 'abc123def456', 'code': ['src']})
-            why = hub_cfg.colab_auto_check(t_blocked, None, t_blocked.req, {}, 40.0, now=self.now)
+            why = hub_cfg.colab.auto_check(t_blocked, None, t_blocked.req, {}, 40.0, now=self.now)
             self.assertIn('privacy_hard_exclude', why)
 
             hub_cfg.artifacts['clinical-raw-ds'] = S.Artifact('clinical-raw-ds', bytes=100)
@@ -96,7 +96,7 @@ class HubPrivacyConfigTests(unittest.TestCase):
     def test_test_paths_are_ordinary_paths_on_colab_unless_script_path_guard_is_on(self):
         def why(hub, script):
             t = S.Task(script, line='demo', script='#!/bin/bash\n' + script, req=S.Req(8, 0, 2, 0), hdr={'code_sha': 'abc123def456', 'code': ['src']})
-            return hub.colab_auto_check(t, None, t.req, {}, 40.0, now=self.now)
+            return hub.colab.auto_check(t, None, t.req, {}, 40.0, now=self.now)
         ordinary = ('python src/test_model.py --out out/test_acc.json\n', 'python src/run.py --vocab src/tokenizer.json\n', '# outputs=out/tests\npython src/run.py\n')
         for guard in (False, True):
             hub = _make_hub(os.path.join(self.td, f'guard-{guard}'), extra_cfg={'script_path_guard': guard})
@@ -109,7 +109,7 @@ class HubPrivacyConfigTests(unittest.TestCase):
                 self.assertFalse(why(hub, 'python src/run.py --vocab src/tokens.txt --data src/tokens\n'), 'a vocabulary')
                 both = S.Task('both', line='demo', script='# outputs=src\npython src/run.py\n', req=S.Req(8, 0, 2, 0),
                               hdr={'code_sha': 'abc123def456', 'code': ['src'], 'needs_files': ['src/hf_token']})
-                self.assertIn('hf_token', hub.colab_auto_check(both, None, both.req, {}, 40.0, now=self.now), 'an input, although it lies below the results')
+                self.assertIn('hf_token', hub.colab.auto_check(both, None, both.req, {}, 40.0, now=self.now), 'an input, although it lies below the results')
             finally:
                 hub.db.con.close()
 
@@ -169,17 +169,17 @@ class HubPrivacyConfigTests(unittest.TestCase):
             extra_cfg={'colab': {'red_patterns': ['secret-cohort', r'embargo_\d+']}},
         )
         try:
-            self.assertEqual(hub.colab_red_patterns(), ('secret-cohort', r'embargo_\d+'))
+            self.assertEqual(hub.colab.red_patterns(), ('secret-cohort', r'embargo_\d+'))
             t_hit = S.Task('t-red', line='demo', script='#!/bin/bash\npython run.py --cohort embargo_42\n',
                            req=S.Req(8, 0, 2, 0), hdr={'code_sha': 'abc123def456', 'code': ['src']})
-            why = hub.colab_auto_check(t_hit, None, t_hit.req, {}, 40.0, now=self.now)
+            why = hub.colab.auto_check(t_hit, None, t_hit.req, {}, 40.0, now=self.now)
             self.assertIn('red_patterns', why)
-            self.assertTrue(colab_denied('data/secret-cohort/train.csv', red_patterns=hub.colab_red_patterns()))
-            self.assertFalse(colab_denied('data/public/train.csv', red_patterns=hub.colab_red_patterns()))
+            self.assertTrue(colab_denied('data/secret-cohort/train.csv', red_patterns=hub.colab.red_patterns()))
+            self.assertFalse(colab_denied('data/public/train.csv', red_patterns=hub.colab.red_patterns()))
 
             # Under no_privacy_rules, soft red_patterns are bypassed (unlike privacy_hard_exclude).
             hub.cfg['no_privacy_rules'] = True
-            self.assertEqual(hub.colab_auto_check(t_hit, None, t_hit.req, {}, 40.0, now=self.now), '')
+            self.assertEqual(hub.colab.auto_check(t_hit, None, t_hit.req, {}, 40.0, now=self.now), '')
         finally:
             hub.db.con.close()
 

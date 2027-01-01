@@ -1,16 +1,20 @@
 """The ways over a cloud drive (`pool:drive`): uploads and downloads with rclone, on the nodes or on the machine of the Hub."""
 from __future__ import annotations
 
+import configparser
 import hashlib
 import json
 import os
 import re
 import shlex
+import shutil
 import socket
 import time
+from datetime import datetime
+from urllib.parse import urlparse
 
 from . import resumable_transfer as _transfer
-from .relay_commands import _tar_c_parts, qpath
+from .relay_commands import pack_parts, qpath
 
 DRIVE_SEGMENT_BYTES = 32 * 2**20
 
@@ -173,7 +177,6 @@ class RelayDriveMixin:
 
     @staticmethod
     def _proxy_can_connect(proxy_url, host='www.googleapis.com', port=443, timeout=3.0):
-        from urllib.parse import urlparse
         try:
             u = urlparse(proxy_url if '://' in str(proxy_url) else 'http://' + str(proxy_url))
             if not u.hostname or not u.port:
@@ -215,8 +218,6 @@ class RelayDriveMixin:
 
     def _drive_token(self):
         """Read the current Drive access token and public client_id from hub rclone config, refreshing if <40m remain."""
-        import configparser
-        from datetime import datetime
         def read():
             c = configparser.RawConfigParser()
             c.read(self.drive['conf'])
@@ -397,9 +398,8 @@ class RelayDriveMixin:
         dec_stream = 'PATH="$HOME/.local/bin:$PATH" zstd -d -q -c' if path.endswith('.zst') else ('gzip -dc' if path.endswith(('.tar.gz', '.tgz')) else '')
         on = self.drive['dst'].get(dst) if self._remote_drive_healthy(dst) else None
         if not on and dst in self.local_pools:
-            import shutil as _shutil
             rbin, rconf = self.drive.get('rclone') or '', self.drive.get('conf') or ''
-            if rbin and rconf and os.path.isfile(rconf) and (os.path.isfile(rbin) or _shutil.which(rbin)):
+            if rbin and rconf and os.path.isfile(rconf) and (os.path.isfile(rbin) or shutil.which(rbin)):
                 loc_env = {}
                 if self.drive.get('proxy') and self._proxy_usable(self.drive['proxy']):
                     loc_env = {'HTTPS_PROXY': self.drive['proxy'], 'HTTP_PROXY': self.drive['proxy']}
@@ -493,7 +493,7 @@ class RelayDriveMixin:
         arc_rel = f'{drive_dir}/outputs.tar.{ext}'
         rem_arc = f"{self.drive['remote']}:{arc_rel}"
         rem_mani = f"{self.drive['remote']}:{drive_dir}/MANIFEST.json"
-        tar_setup, tar_c, tar_clean, uses_tar_list = _tar_c_parts(rels)
+        tar_setup, tar_c, tar_clean, uses_tar_list = pack_parts(rels)
         sec_excl = "--exclude='*.env' --exclude='*.env.*' --exclude='*secret*' --exclude='*token*' --exclude='*.key' --exclude='*.pem'"
         tar_c = tar_c.replace('tar --format=pax -chf - ', f'tar --format=pax -chf - {sec_excl} ', 1)
         rcl_local = f"{q(self.drive['rclone'])} --config {q(self.drive['conf'])}"

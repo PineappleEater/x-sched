@@ -2,7 +2,7 @@
 """Code snapshot guard regression tests:
 1. xctl.auto_code AST recursive import + sys.path.insert sibling dir + static protocol file packing,
    plus LINT_CODE_IMPORT_UNRESOLVED warnings.
-2. agent.missing_file_err_line (CODE_MISSING_FILE) + hub.family_breaker + gpu_idle_guard non-misattribution.
+2. agent.missing_file_err_line (CODE_MISSING_FILE) + hub.breaker + gpu_idle_guard non-misattribution.
 3. hub.py LINT_NEEDS_STAGE_ENV regex matching XK_STAGE_<ID>.
 """
 from __future__ import annotations
@@ -116,7 +116,7 @@ class CodeSnapshotAndStageEnvLintTests(unittest.TestCase):
             a = schema.Attempt(f'demo-f0~{i + 1}', 'demo-f0', 'node-a', 'node-a/0', 'running', self.now - 5 + i)
             hub.attempts[a.id] = a
             hub.end_attempt(a, 1, self.now + i, f'CODE_MISSING_FILE: {work_rel} | FileNotFoundError')
-        self.assertEqual(hub.fam_hold[t.family].get('kind'), 'code_missing')
+        self.assertEqual(hub.breaker.fam_hold[t.family].get('kind'), 'code_missing')
         self.assertIn(f'code snapshot missing {work_rel}', alerts[-1][1])
         self.assertIn('not a storage I/O issue', alerts[-1][1])
 

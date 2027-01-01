@@ -5,7 +5,9 @@ import math
 import os
 import re
 import shlex
+import time
 
+from .remote_exec import bounded_command
 from .script_paths import SAFE
 
 OUTPUT_MTIME_SLOP_S = 5
@@ -18,7 +20,6 @@ def manifest_script(items):
     """Build a remote manifest script for items: (key, base, rels[, allow_partial[, min_mtime[, strict_after[, every_file]]]]).
     rc=0 ok, 3=missing, 4=base missing, 6=failed the output freshness check. With strict_after, each path needs a file that is newer
     (every_file: all files have to be), and only those are counted."""
-    import time as _time
     out = ['set -u', 'export LC_ALL=C', SHA256]
     for row in items:
         key, base, rels = row[0], row[1], row[2]
@@ -45,7 +46,7 @@ def manifest_script(items):
                 f'if [ $# -gt 0 ]; then echo "ITEM {key} 6 - 0 0 $(echo $* | tr \' \' \'|\')"; exit 0; fi\n'
             )
         elif min_mtime > 0:
-            t_stamp = _time.strftime('%Y%m%d%H%M.%S', _time.gmtime(max(1, min_mtime - 1)))
+            t_stamp = time.strftime('%Y%m%d%H%M.%S', time.gmtime(max(1, min_mtime - 1)))
             stale_cond = '[ -z "$FRESH" ]' if allow_partial else '[ -n "$STALE" ]'
             narrow_l = 'L="$FRESH"' if allow_partial else ':'
             tr_pipe = "tr ' ' '|'"
@@ -101,14 +102,14 @@ def qrels(rels):
     return ' '.join(r if SAFE.match(r) else shlex.quote(r) for r in rels)
 
 
-def _needs_tar_list(rels):
+def needs_file_list(rels):
     """Use a temporary file list when rels would risk hitting Linux MAX_ARG_STRLEN (E2BIG)."""
     return len(rels) > 150 or sum(len(r) + 1 for r in rels) > 24000
 
 
-def _tar_c_parts(rels):
+def pack_parts(rels):
     """Return (setup_sh, tar_cmd, cleanup_sh, uses_list); use a temp manifest with `tar -T` for large lists."""
-    if not _needs_tar_list(rels):
+    if not needs_file_list(rels):
         return '', f'tar --format=pax -chf - --exclude=__pycache__ --exclude=*.pyc -- {qrels(rels)}', '', False
     eof = '__XK_TAR_' + os.urandom(6).hex() + '__'
     body = '\n'.join(str(r).replace('\n', '') for r in rels) + '\n'
@@ -123,7 +124,7 @@ def _tar_c_parts(rels):
     return setup, 'tar --format=pax -chf - --exclude=__pycache__ --exclude=*.pyc -T "$XK_FL"', 'rm -f "$XK_FL"', True
 
 
-def _untar_cmd(rels, keep=''):
+def unpack_cmd(rels, keep=''):
     """The command that unpacks `rels` below the current directory.
 
     macOS tar does not unpack through a symlink. One leads from the workspace to a project on the machine that submits its jobs, so
@@ -248,7 +249,6 @@ def remote_wrap_cmd(cmd: str, timeout: float, tag: str) -> str:
         'trap \'rm -f "$PF"\' EXIT\n'
         + cmd
     )
-    from .remote_exec import bounded_command
     return bounded_command(f'export XK_RTOK={shlex.quote(tag)}\n' + inner, t_sec,
                            tag=tag, kill_after=30)
 

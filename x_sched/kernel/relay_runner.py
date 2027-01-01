@@ -10,6 +10,7 @@ import time
 
 from ..cluster import connections
 from .relay_commands import CONN_ERR, remote_reap_script, remote_wrap_cmd
+from .remote_exec import bounded_command
 
 
 class Runner:
@@ -90,7 +91,6 @@ class Runner:
         """Best-effort remote process-group cleanup after local timeout/stall (scoped to current UID and tag, <=15s)."""
         if not alias or not tag:
             return
-        from .remote_exec import bounded_command
         cmd = ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5', *self._own(alias), alias, bounded_command('bash -s', 12)]
         try:
             p = self._spawn(cmd, subprocess.PIPE)

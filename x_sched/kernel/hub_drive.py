@@ -25,7 +25,7 @@ class DriveLeaseCoordinator:
         self.backoff: dict = {'until': 0.0, 'level': 0, 'last_hit': 0.0, 'hits': 0, 'reason': '', 'by': ''}
         self.host_backoff: dict[str, dict] = {}
 
-    def drive_write_max(self) -> int:
+    def write_max(self) -> int:
         rc = self.cfg.get('relay') or {}
         return max(1, int(self.cfg.get('drive_write_max', rc.get('drive_write_max', 2))))
 
@@ -72,7 +72,7 @@ class DriveLeaseCoordinator:
                 )
         return dict(
             ok=True,
-            max_slots=self.drive_write_max(),
+            max_slots=self.write_max(),
             used=len(holders),
             holders=holders,
             backoff_until=round(float(bo['until']), 1) if rem > 0 else 0.0,
@@ -87,7 +87,7 @@ class DriveLeaseCoordinator:
         now = time.time() if now is None else float(now)
         self.prune(now)
         bo_until = float(self.backoff['until'])
-        return (now >= bo_until, self.drive_write_max(), len(self.leases))
+        return (now >= bo_until, self.write_max(), len(self.leases))
 
     def relay_rate_limit(self, src: str, err: str, now: float | None = None, scope: str = 'global') -> dict:
         now = time.time() if now is None else float(now)
@@ -182,7 +182,7 @@ class DriveLeaseCoordinator:
                 snap = self.snapshot(now)
                 snap.update(granted=True, lease_id=lid, expires_ts=round(self.leases[lid]['expires_ts'], 1))
                 return snap
-            max_slots = self.drive_write_max()
+            max_slots = self.write_max()
             if len(self.leases) >= max_slots:
                 snap = self.snapshot(now)
                 snap.update(ok=False, granted=False, reason='slots_full', wait_s=15.0)

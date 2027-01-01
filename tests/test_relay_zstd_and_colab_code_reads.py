@@ -39,8 +39,8 @@ class RelayZstdAndColabCodeReadsTest(unittest.TestCase):
             prov._pkg = {}
             prov.fail = {}
             prov.expiry_plan = lambda policy=None, now=None: {'urgency': 1.0}
-            prov.colab_hard_block = lambda t, cp, now=None: ''
-            prov.colab_red_patterns = lambda: ()
+            prov.hard_block = lambda t, cp, now=None: ''
+            prov.red_patterns = lambda: ()
             rq = SimpleNamespace(vram=16.0, gpus=1)
             t = SimpleNamespace(
                 id='t-code-snap',
@@ -57,11 +57,11 @@ class RelayZstdAndColabCodeReadsTest(unittest.TestCase):
             )
             # Outside hdr['code'], missing file on hub-host still blocks colab_auto.
             t_outside = SimpleNamespace(**dict(t.__dict__, id='t-outside', hdr={'code': ['topics/demo/other'], 'code_sha': 'abc123'}))
-            blk = prov.colab_auto_check(t_outside, None, rq, {'enabled': True, 'auto': True}, 38.0)
+            blk = prov.auto_check(t_outside, None, rq, {'enabled': True, 'auto': True}, 38.0)
             self.assertIn('missing on hub-host', blk)
             # Covered by hdr['code'] with code_sha present, colab_auto allows it and colab_needs skips it.
-            self.assertEqual(prov.colab_auto_check(t, None, rq, {'enabled': True, 'auto': True}, 38.0), '')
-            self.assertEqual(prov.colab_needs(t, existing=False), [])
+            self.assertEqual(prov.auto_check(t, None, rq, {'enabled': True, 'auto': True}, 38.0), '')
+            self.assertEqual(prov.needs(t, existing=False), [])
 
 
 if __name__ == '__main__':

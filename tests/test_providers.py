@@ -290,7 +290,7 @@ class ColabProviderTests(unittest.TestCase):
                 },
             }
             plan = hub.colab.expiry_plan(hub.policy, now=NOW)
-            self.assertEqual(plan, hub.colab_expiry_plan(NOW))
+            self.assertEqual(plan, hub.colab.expiry_plan(now=NOW))
             self.assertTrue(plan['burn'])
             self.assertGreater(plan['urgency'], 0.7)
             self.assertEqual(plan['nearest_tranche'], 't1')
@@ -342,16 +342,16 @@ class ColabProviderTests(unittest.TestCase):
 
             # 3. Failure tracking + persistence + reset
             att = Attempt('job-1~1', 'job-1', 'cloud-colab', 'cloud-colab/0', '0', t.req, 'failed', NOW, rc=76, reason='stage err')
-            self.assertTrue(hub.colab.colab_stage_result(t, att, NOW))
-            self.assertTrue(hub.colab_blocked('fam-col', auto=False, now=NOW + 10))
-            self.assertIn('backing off', hub.colab_block_text('fam-col', now=NOW + 10))
-            self.assertTrue(os.path.exists(hub.colab_fail_path))
+            self.assertTrue(hub.colab.stage_result(t, att, NOW))
+            self.assertTrue(hub.colab.blocked('fam-col', auto=False, now=NOW + 10))
+            self.assertIn('backing off', hub.colab.block_text('fam-col', now=NOW + 10))
+            self.assertTrue(os.path.exists(hub.colab.fail_path))
 
-            # Eligible() delegates to colab_hard_block / colab_auto_check
+            # eligible() asks hard_block() or auto_check()
             self.assertTrue(hub.colab.eligible(t, {'policy': {}, 'now': NOW + 10, 'mode': 'hard'}))
             reset_res = hub.op_family('fam-col', 'colab-reset')
             self.assertTrue(reset_res['reset'])
-            self.assertFalse(hub.colab_blocked('fam-col', now=NOW + 10))
+            self.assertFalse(hub.colab.blocked('fam-col', now=NOW + 10))
 
 
 class HubSubsystemsTests(unittest.TestCase):
@@ -363,7 +363,7 @@ class HubSubsystemsTests(unittest.TestCase):
             log_fn=lambda ev, **kw: events.append((ev, kw)),
             mark_dirty=lambda: dirty.append(True),
         )
-        self.assertEqual(coord.drive_write_max(), 1)
+        self.assertEqual(coord.write_max(), 1)
         g1 = coord.op_lease({'action': 'acquire', 'lease_id': 'l1', 'host': 'node-a', 'ttl_s': 60}, NOW)
         self.assertTrue(g1['granted'])
         g2 = coord.op_lease({'action': 'acquire', 'lease_id': 'l2', 'host': 'node-b'}, NOW + 1)

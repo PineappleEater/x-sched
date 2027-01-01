@@ -38,7 +38,7 @@ from .hub_code import HubCodeMixin
 from .hub_drive import DriveLeaseCoordinator
 from .hub_http import note_silence, offline_now, run_hub_main
 from .hub_inputs import HubInputsMixin
-from .hub_metrics import HubMetricsMixin
+from .hub_metrics import HubMetricsMixin, new_shadow_counters
 from .hub_ops import HubOpsMixin
 from .hub_outputs import HubOutputsMixin
 from .hub_policy import HubPolicyMixin
@@ -49,7 +49,7 @@ from .hub_snapshot import HubSnapshotMixin
 from .hub_submit import HubSubmitMixin
 from .hub_uplink import HubUplinkMixin
 from .lifecycle import transition_task
-from .schema import ALIVE, Artifact, Attempt, DB, GPU_CPU_MIN, Slot, TERMINAL
+from .schema import ALIVE, Artifact, Attempt, DB, GPU_CPU_MIN, norm_pools, Slot, TERMINAL
 from .solver_plugins import task_kind
 
 QUOTA_COOLDOWN_S = 180.0  # Group-wide cooldown when an acquirable quota_group hits its account cap (rc=2)
@@ -83,7 +83,6 @@ class Hub(HubUplinkMixin, HubSubmitMixin, HubOpsMixin, HubAttemptsMixin, HubArra
         pools = {h: [v] if isinstance(v, str) else list(v) for h, v in cfg.get('pools_of_host', {}).items()}
         self.pool_of = {h: v[0] for h, v in pools.items()}            # Primary host-local pool
         self.pools_of = pools                                          # Primary pool plus shared pools (e.g. shared NFS pool)
-        from .schema import norm_pools
         for t in self.tasks.values():                                  # Normalize legacy pool names missing the pool: prefix on restart
             if t.pools and t.state not in TERMINAL:
                 fixed_p = norm_pools(t.pools, self.pool_of)
@@ -136,7 +135,16 @@ class Hub(HubUplinkMixin, HubSubmitMixin, HubOpsMixin, HubAttemptsMixin, HubArra
         except (OSError, ValueError):
             self.n1 = {}
         self.gp, self.gp_ts, self.n1_saved = {}, 0.0, 0.0     # Recomputed every 60s: {ref, best, waste, live}
-        self._shadow_state()                                  # Rolling solver shadow-mode counters
+        self._shadow = new_shadow_counters()                  # How often a second way to score decides otherwise
+        self._runstats_cache, self._runstats_warned = (float('-inf'), {}), {}      # (when it was read, runstats.json); what was logged about it
+        self._code_bytes, self._code_members = {}, {}         # Code snapshots: sha -> size, and the files in it
+        self._env_lock_sha_cache, self._rec_busy_cache = {}, {}
+        self._prod_idx, self._prod_n = None, 0                # Output path -> the job that writes it, and the number of jobs then
+        self._sync_recover_ts = self.backfill_ts = self.last_doom = 0.0
+        self._policy_m, self._limit_notices = None, set()     # Date of policy.json when it was read; limits that were announced
+        self.eff_state, self.switched_off = {}, {}            # State of each GPU as the solver saw it last; why a GPU is not used
+        self._io_stall_alerted, self._disk_err_alerted = {}, {}      # Node -> when its last alert was sent
+        self.mreps, self._machines_m = set(), None            # (dataset, pool) from `import_machines`, and the date of that file
         self.card_util = {}               # slot -> [(ts, util 0..1)] rolling slot utilization samples
         self.samples_ts, self.samples_pruned = time.time(), 0.0
         self.load_samples(time.time())    # Reload persisted throughput, calibration, and slot-util samples
@@ -145,9 +153,8 @@ class Hub(HubUplinkMixin, HubSubmitMixin, HubOpsMixin, HubAttemptsMixin, HubArra
         self.last_loop_ts = time.time()
         self.dispatch_hold = {}           # task -> {host, pool, slot, missing, detail, ts}: apply() hold reasons for why()
         self.portable_init(p)
-        if hasattr(self, 'relay') and self.relay is not None:
-            self.relay.drive_gate = self._relay_drive_gate
-            self.relay.on_drive_rate_limit = self._relay_drive_rate_limit
+        self.relay.drive_gate = self.drive.relay_gate
+        self.relay.on_drive_rate_limit = self.drive.relay_rate_limit
         self.policy_path = p(cfg['policy_path']) if cfg.get('policy_path') else None
         if self.policy_path:                       # production hub: default alert/audit sinks live next to hub.json
             hooks.configure(state_dir=os.path.abspath(base))
@@ -168,17 +175,6 @@ class Hub(HubUplinkMixin, HubSubmitMixin, HubOpsMixin, HubAttemptsMixin, HubArra
 
     def _mark_dirty(self):
         self.dirty = True
-
-    # Compatibility properties forwarding to composed subsystems (`breaker`, `colab`, `drive`)
-    fam_hold = property(lambda self: self.breaker.fam_hold, lambda self, v: setattr(self.breaker, 'fam_hold', v))
-    fam_fail = property(lambda self: self.breaker.fam_fail, lambda self, v: setattr(self.breaker, 'fam_fail', v))
-    fam_auto = property(lambda self: self.breaker.fam_auto, lambda self, v: setattr(self.breaker, 'fam_auto', v))
-    hold_path = property(lambda self: self.breaker.hold_path, lambda self, v: setattr(self.breaker, 'hold_path', v))
-    colab_fail = property(lambda self: self.colab.fail, lambda self, v: setattr(self.colab, 'fail', v))
-    colab_fail_path = property(lambda self: self.colab.fail_path, lambda self, v: setattr(self.colab, 'fail_path', v))
-    colab_auto = property(lambda self: self.colab.auto, lambda self, v: setattr(self.colab, 'auto', v))
-    colab_why = property(lambda self: self.colab.why, lambda self, v: setattr(self.colab, 'why', v))
-    _colab_static = property(lambda self: self.colab._static, lambda self, v: setattr(self.colab, '_static', v))
 
     # ------------------------------------------------------------ Threading model
     def call(self, fn, *args):
@@ -226,7 +222,7 @@ class Hub(HubUplinkMixin, HubSubmitMixin, HubOpsMixin, HubAttemptsMixin, HubArra
             if self.log_rows:
                 self.db.append_jsonl(self.log_rows, now, 'events')
                 self.log_rows = []
-            if now - getattr(self, 'last_doom', 0) > 120:
+            if now - self.last_doom > 120:
                 self.last_doom = now
                 try:
                     self.doom_tick(now)          # Fail ready tasks permanently blocked by static config errors
@@ -295,7 +291,7 @@ class Hub(HubUplinkMixin, HubSubmitMixin, HubOpsMixin, HubAttemptsMixin, HubArra
     # ------------------------------------------------------------ Import and submission
     def import_machines(self, path):
         """Import dataset labels from machines config ({machines: {host: {data: [labels]}}}) as pool-level replicas."""
-        for label, pool in getattr(self, 'mreps', set()):
+        for label, pool in self.mreps:
             (self.replicas.get(label) or {}).pop(pool, None)
         self.mreps = set()
         for host, m in json.load(open(path)).get('machines', {}).items():
@@ -310,7 +306,7 @@ class Hub(HubUplinkMixin, HubSubmitMixin, HubOpsMixin, HubAttemptsMixin, HubArra
     def machines_refresh(self):
         path = self.cfg.get('import_machines')
         try:
-            if path and os.stat(os.path.expanduser(path)).st_mtime_ns != getattr(self, '_machines_m', None):
+            if path and os.stat(os.path.expanduser(path)).st_mtime_ns != self._machines_m:
                 self.import_machines(os.path.expanduser(path))
                 self.log('machines_reloaded', labels=len({l for l, _ in self.mreps}))
         except (OSError, ValueError) as e:
@@ -336,32 +332,6 @@ class Hub(HubUplinkMixin, HubSubmitMixin, HubOpsMixin, HubAttemptsMixin, HubArra
         for (_h, pool), n in counts.items():
             by_pool[pool] = max(by_pool.get(pool, 0), n)
         return by_pool
-
-    def colab_red_patterns(self):
-        return self.colab.colab_red_patterns()
-
-    def colab_expiry_plan(self, now=None):
-        return self.colab.expiry_plan(policy=self.policy, now=now)
-
-    # ------------------------------------------------------------ Family circuit breaker (hub_breaker.py)
-    def family_breaker(self, t, a, now):
-        return self.breaker.record_failure(t, a, now)
-
-    def family_autoresume(self, t, a, now):
-        return self.breaker.autoresume(t, a, now)
-
-    def prune_stale_holds(self, now):
-        return self.breaker.prune_stale_holds(self.tasks, getattr(self, 'attempts', {}), now)
-
-    def save_hold(self):
-        return self.breaker.save_hold()
-
-    # ------------------------------------------------------------ Colab provider adapter (providers/colab.py)
-    def colab_auto_failed(self, t, a, now):
-        return self.colab.colab_auto_failed(t, a, now)
-
-    def colab_stage_result(self, t, a, now):
-        return self.colab.colab_stage_result(t, a, now)
 
     def alert(self, msg, where='colab'):
         """Operations-log entry via the pluggable audit hook (production only, i.e. when `policy_path` is configured;
@@ -437,40 +407,9 @@ class Hub(HubUplinkMixin, HubSubmitMixin, HubOpsMixin, HubAttemptsMixin, HubArra
             json.dump(self.hv.state, f, ensure_ascii=False, indent=1)
         os.replace(tmp, self.hv_path)
 
-    def colab_blocked(self, fam, auto=True, now=None):
-        return self.colab.colab_blocked(fam, auto=auto, now=now)
-
-    def colab_block_text(self, fam, now=None):
-        return self.colab.colab_block_text(fam, now=now)
-
-    def colab_pkg_mib(self, t):
-        return self.colab.colab_pkg_mib(t)
-
-    def colab_needs(self, t, existing=True):
-        return self.colab.colab_needs(t, existing=existing)
-
-    def colab_script(self, t):
-        return self.colab.colab_script(t)
-
     def env_lock_sha(self, tag, *, host='', expected_path=''):
         """Per-host verified environment lock hash, else the hash of envs/<tag>/lock.txt, or ''."""
-        return env_locks.lock_sha(getattr(self, 'cfg', None) or {}, tag, host=host, expected_path=expected_path,
-                                  cache=self.__dict__.setdefault('_env_lock_sha_cache', {}))
-
-    def colab_env_block(self, tag):
-        return self.colab.colab_env_block(tag)
-
-    def colab_hard_block(self, t, cp, now=None):
-        return self.colab.colab_hard_block(t, cp, now=now)
-
-    def save_colab_fail(self):
-        return self.colab.save_colab_fail()
-
-    def colab_auto_check(self, t, pools, rq, cp, slot_max, extra_in=(), now=None):
-        return self.colab.colab_auto_check(t, pools, rq, cp, slot_max, extra_in=extra_in, now=now)
-
-    def drive_manifest(self, t):
-        return self.colab.drive_manifest(t)
+        return env_locks.lock_sha(self.cfg, tag, host=host, expected_path=expected_path, cache=self._env_lock_sha_cache)
 
     def round(self, now):
         self.dirty, self.last_round = False, now
@@ -494,147 +433,164 @@ class Hub(HubUplinkMixin, HubSubmitMixin, HubOpsMixin, HubAttemptsMixin, HubArra
         self.publish(now, solve_ms, len(decisions))
 
     def apply(self, d, now):
+        """Carry out a decision of the solver."""
         s = self.slots.get(d.slot)
         if d.kind == 'run':
             t = self.tasks[d.task]
-            resume = t.hdr.get('_elastic_resume')
-            if resume and (s.host != resume['host'] or s.pool == COLAB_POOL or s.index is None
-                           or len(d.slots) > 1 or not elastic_yield.eligible(t)
-                           or not ((self.hosts.get(s.host) or {}).get('hb') or {}).get('elastic_yield')):
-                return
-            # Pre-dispatch safety guards: block terminal/verifying states, duplicate rc=0 runs, and over-cap api retries
-            if t.state != 'pending' and not (t.state == 'running' and t.items):
-                self.log('DISPATCH_BLOCKED_STATE', task=t.id, state=t.state, slot=s.id)
-                return
-            if not t.items and int(t.status.rc0_attempts or 0) >= 1:
-                rc0_n = int(t.status.rc0_attempts or 0)
-                self.dispatch_hold[t.id] = dict(
-                    host=s.host, pool=s.pool, slot=s.id, missing=[],
-                    detail=f'duplicate rc=0 blocked (rc0_attempts={rc0_n})', ts=round(now),
-                )
-                self.log('DUPLICATE_RC0_DISPATCH_BLOCKED', task=t.id, state=t.state, rc0_attempts=rc0_n, slot=s.id)
-                msg = (f'[DUPLICATE_RC0_DISPATCH_BLOCKED: {t.id}] task already has {rc0_n} rc=0 attempt(s); '
-                       f'blocked duplicate dispatch (state={t.state}). Check output verification/archival, or run: xctl retry {t.id}')
-                self.alert(msg, s.host)
-                if hasattr(self, 'alert_line') and t.line and t.line != 'scheduler':
-                    self.alert_line(t.line, msg, where=s.host, dedup=f'dup-rc0:{t.id}')
-                return
-            if task_kind(t) == 'api' and not t.items:
-                api_n = int(t.status.api_dispatches or 0)
-                max_d = max(1, int(t.max_retries) + 1)
-                if api_n >= max_d:
-                    self.log('API_DISPATCH_CAP_BLOCKED', task=t.id, api_dispatches=api_n, max_retries=t.max_retries, slot=s.id)
-                    self.finish_task(t, 'failed', now, reason='api_dispatch_cap_blocked')
-                    msg = (f'[API_DISPATCH_CAP_BLOCKED: {t.id}] kind=api task reached {api_n}/{max_d} dispatches '
-                           f'(max_retries={t.max_retries}); stopped to prevent duplicate API spend. '
-                           f'Verify usage, then run explicitly if needed: xctl retry {t.id}')
-                    self.alert(msg, s.host)
-                    if hasattr(self, 'alert_line') and t.line and t.line != 'scheduler':
-                        self.alert_line(t.line, msg, where=s.host, dedup=f'api-cap:{t.id}')
-                    return
-            if d.deps and self.relay.enabled and not self.deps_ready(d.deps, s.pool, s.host):
-                missing = [aid for aid in d.deps if not self.deps_ready([aid], s.pool, s.host)]
-                parts = []
-                for aid in missing[:3]:
-                    df = (getattr(self, 'port_det_fail', None) or {}).get((aid, s.pool))
-                    pe = (getattr(self, 'port_err', None) or {}).get((aid, s.pool))
-                    me = (getattr(self, 'port_measure_err', None) or {}).get(aid)
-                    if isinstance(df, dict):
-                        parts.append(f"{aid}: [{df.get('err_kind')}] {str(df.get('err') or '')[:100]}")
-                    elif pe:
-                        parts.append(f"{aid}: {str(pe)[:100]}")
-                    elif isinstance(me, dict):
-                        parts.append(f"{aid}: measure rc={me.get('rc')} {str(me.get('err') or '')[:80]}")
-                    elif (aid, s.pool) in self.staging:
-                        parts.append(f"{aid}: staging to {s.pool} in flight")
-                self.dispatch_hold[t.id] = dict(
-                    host=s.host, pool=s.pool, slot=s.id,
-                    missing=missing, detail='; '.join(parts), ts=round(now),
-                )
-                return                          # Inputs still transferring via relay; retry dispatch next round
-            self.dispatch_hold.pop(t.id, None)
-            if task_kind(t) == 'api' and not t.items:
-                t.status.api_dispatches = int(t.status.api_dispatches or 0) + 1
-            n = sum(1 for a in self.attempts if a.startswith(t.id + '~')) + 1
-            # Propagate calibrated Req into Attempt and agent dispatch (add up to 25% headroom without exceeding slot headroom)
-            rq = self.calib.get(t.id, t.req)
-            cpu_cal = t.id in self.calib and rq.cpu < t.req.cpu
-            sids = list(d.slots) if d.slots else [d.slot]
-            s = self.slots[sids[0]]
-            gpu_indices = [self.slots[x].index for x in sids if x in self.slots and self.slots[x].index is not None]
-            if gpu_indices:
-                slot_headroom = min(
-                    max(0.0, float(self.slots[sid].vram or 0.0) - sum(
-                        float(a0.D.vram or 0.0) for a0 in self.attempts.values()
-                        if sid in (getattr(a0, 'slots', None) or [a0.slot]) and a0.state in ALIVE
-                    ))
-                    for sid in sids if sid in self.slots
-                )
-            else:
-                slot_headroom = None
-            push_vram = _effective_push_vram(t.req.vram, rq.vram, slot_headroom)
-            a = Attempt(f'{t.id}~{n}', t.id, s.host, sids[0], s.index, rq, 'starting', now, array=bool(t.items), slots=sids)
-            while a.id in self.attempts:
-                n += 1
-                a.id = f'{t.id}~{n}'
-            self.attempts[a.id] = a
-            if not t.items:
-                transition_task(t, 'running', now=now, reason=f'dispatch:{a.id}')
-                self.db.put_task(t)
-            self.db.put_attempt(a)
-            env_t = self.env_tag(t)
-            cmd = dict(
-                cmd='run', attempt=a.id, task=t.id, name=t.id, script=t.script, array=bool(t.items),
-                item_proto=t.item_proto, gpu=s.index, gpus=gpu_indices, gpu_gib=push_vram, declared_gpu_gib=round(float(t.req.vram or 0.0), 3), cpu=rq.cpu, cpu_calibrated=cpu_cal, line=t.line,
-                resumable=t.resumable, filler=t.filler, priority=t.priority, exclusive=t.exclusive,
-                checkpoint_files=t.hdr.get('checkpoint_files', []), needs_files=list(t.hdr.get('needs_files', [])), est_s=t.est_s,
-                code_sha=t.hdr.get('code_sha') or '', code=t.hdr.get('code') or [],
-                git_commit=t.hdr.get('git_commit') or '', git_diff_sha=t.hdr.get('git_diff_sha') or '',
-                wait_stage=[] if self.relay.enabled else list(d.deps),
-                stage_paths=self.task_stage_paths(t, s.host, s.pool),
-                path_aliases=dict((t.hdr or {}).get('path_aliases') or {}),
-                env=env_t, env_sha=self.env_lock_sha(env_t, host=s.host, expected_path=self.env_path(t, s)), env_path=self.env_path(t, s),
-                drive_inputs=[], **workdir.run_fields(t.hdr, self.uses_workspace(t)),
-                rerun=any(x.task == t.id and x.host == s.host and x.started_ts and x.dispatched_ts >= t.submit_ts for x in self.attempts.values()),
-            )
-            if elastic_yield.eligible(t) and s.pool != COLAB_POOL and len(gpu_indices) == 1:
-                cmd['elastic_yield'] = True
-                if resume:
-                    cmd['resume_checkpoint'] = resume
-                self.db.commit()  # The agent may launch as soon as push wakes its poll.
-            cmd = self.providers.prepare_run(t, s, cmd)
-            self.push(s.host, cmd)
-            if len(sids) > 1:
-                self.log('dispatch', attempt=a.id, host=s.host, slot=s.id, slots=sids)
-            else:
-                self.log('dispatch', attempt=a.id, host=s.host, slot=s.id)
+            if self._may_start(t, d, s, now):
+                self._start(t, d, now)
         elif d.kind == 'stage':
             if self.relay.enabled:                 # Hub-host relay transfer (workers do not SSH directly)
                 self.relay_copy(d.artifact, d.src, d.dst, now, task=d.task)
             elif (d.artifact, d.dst) not in self.staging:
                 self.send_stage(d.artifact, d.dst, s.host, now, d.src)
         elif d.kind in ('drain', 'kill'):
-            a = self.attempts[d.attempt]
-            if d.kind == 'drain':
-                a.draining = True
-            else:
-                a.stopping = True
-            self.db.put_attempt(a)
-            self.push(a.host, dict(cmd=d.kind, attempt=a.id, reason=d.reason))
-            self.log(d.kind, attempt=a.id, reason=d.reason)
+            self._stop_attempt(self.attempts[d.attempt], d)
         elif d.kind in ('acquire', 'release'):
-            s.state, s.idle_since = ('booting', now) if d.kind == 'acquire' else ('acquirable', None)
-            self.db.put_slot(s)
-            self.log(d.kind, slot=s.id, reason=d.reason)
-            live = s.host in self.hosts and now - self.hosts[s.host]['last'] < self.cfg.get('stale_s', 60)
-            prov = self.providers.for_slot(s)
-            cmd = prov.command_for(s, d.kind) if isinstance(prov, ShellProvider) else self.shell_provider.command_for(s, d.kind)
-            if cmd:      # External booking/cloud provider command runs on hub-host where credentials live
-                threading.Thread(target=self.run_provider, args=(cmd, s.id, d.kind, s.quota_group), daemon=True).start()
-            elif prov is not None and not isinstance(prov, (ShellProvider, ColabProvider)):
-                threading.Thread(target=self._run_provider_action, args=(prov, s, d.kind), daemon=True).start()
-            elif live:
-                self.push(s.host, dict(cmd=d.kind, index=s.index))
+            self._book(s, d, now)
+
+    def _may_start(self, t, d, s, now):
+        """The last checks before a job starts: jobs that are already done or running, runs that cost money, and inputs that are still on their way."""
+        resume = t.hdr.get('_elastic_resume')
+        if resume and (s.host != resume['host'] or s.pool == COLAB_POOL or s.index is None
+                       or len(d.slots) > 1 or not elastic_yield.eligible(t)
+                       or not ((self.hosts.get(s.host) or {}).get('hb') or {}).get('elastic_yield')):
+            return False
+        # Pre-dispatch safety guards: block terminal/verifying states, duplicate rc=0 runs, and over-cap api retries
+        if t.state != 'pending' and not (t.state == 'running' and t.items):
+            self.log('DISPATCH_BLOCKED_STATE', task=t.id, state=t.state, slot=s.id)
+            return False
+        if not t.items and int(t.status.rc0_attempts or 0) >= 1:
+            rc0_n = int(t.status.rc0_attempts or 0)
+            self.dispatch_hold[t.id] = dict(
+                host=s.host, pool=s.pool, slot=s.id, missing=[],
+                detail=f'duplicate rc=0 blocked (rc0_attempts={rc0_n})', ts=round(now),
+            )
+            self.log('DUPLICATE_RC0_DISPATCH_BLOCKED', task=t.id, state=t.state, rc0_attempts=rc0_n, slot=s.id)
+            msg = (f'[DUPLICATE_RC0_DISPATCH_BLOCKED: {t.id}] task already has {rc0_n} rc=0 attempt(s); '
+                   f'blocked duplicate dispatch (state={t.state}). Check output verification/archival, or run: xctl retry {t.id}')
+            self.alert(msg, s.host)
+            if t.line and t.line != 'scheduler':
+                self.alert_line(t.line, msg, where=s.host, dedup=f'dup-rc0:{t.id}')
+            return False
+        if task_kind(t) == 'api' and not t.items:
+            api_n = int(t.status.api_dispatches or 0)
+            max_d = max(1, int(t.max_retries) + 1)
+            if api_n >= max_d:
+                self.log('API_DISPATCH_CAP_BLOCKED', task=t.id, api_dispatches=api_n, max_retries=t.max_retries, slot=s.id)
+                self.finish_task(t, 'failed', now, reason='api_dispatch_cap_blocked')
+                msg = (f'[API_DISPATCH_CAP_BLOCKED: {t.id}] kind=api task reached {api_n}/{max_d} dispatches '
+                       f'(max_retries={t.max_retries}); stopped to prevent duplicate API spend. '
+                       f'Verify usage, then run explicitly if needed: xctl retry {t.id}')
+                self.alert(msg, s.host)
+                if t.line and t.line != 'scheduler':
+                    self.alert_line(t.line, msg, where=s.host, dedup=f'api-cap:{t.id}')
+                return False
+        if d.deps and self.relay.enabled and not self.deps_ready(d.deps, s.pool, s.host):
+            missing = [aid for aid in d.deps if not self.deps_ready([aid], s.pool, s.host)]
+            parts = []
+            for aid in missing[:3]:
+                df = self.port_det_fail.get((aid, s.pool))
+                pe = self.port_err.get((aid, s.pool))
+                me = self.port_measure_err.get(aid)
+                if isinstance(df, dict):
+                    parts.append(f"{aid}: [{df.get('err_kind')}] {str(df.get('err') or '')[:100]}")
+                elif pe:
+                    parts.append(f"{aid}: {str(pe)[:100]}")
+                elif isinstance(me, dict):
+                    parts.append(f"{aid}: measure rc={me.get('rc')} {str(me.get('err') or '')[:80]}")
+                elif (aid, s.pool) in self.staging:
+                    parts.append(f"{aid}: staging to {s.pool} in flight")
+            self.dispatch_hold[t.id] = dict(
+                host=s.host, pool=s.pool, slot=s.id,
+                missing=missing, detail='; '.join(parts), ts=round(now),
+            )
+            return False                          # Inputs still transferring via relay; retry dispatch next round
+        return True
+
+    def _start(self, t, d, now):
+        """Send a job to the agent of the node."""
+        resume = t.hdr.get('_elastic_resume')
+        self.dispatch_hold.pop(t.id, None)
+        if task_kind(t) == 'api' and not t.items:
+            t.status.api_dispatches = int(t.status.api_dispatches or 0) + 1
+        n = sum(1 for a in self.attempts if a.startswith(t.id + '~')) + 1
+        # Propagate calibrated Req into Attempt and agent dispatch (add up to 25% headroom without exceeding slot headroom)
+        rq = self.calib.get(t.id, t.req)
+        cpu_cal = t.id in self.calib and rq.cpu < t.req.cpu
+        sids = list(d.slots) if d.slots else [d.slot]
+        s = self.slots[sids[0]]
+        gpu_indices = [self.slots[x].index for x in sids if x in self.slots and self.slots[x].index is not None]
+        if gpu_indices:
+            slot_headroom = min(
+                max(0.0, float(self.slots[sid].vram or 0.0) - sum(
+                    float(a0.D.vram or 0.0) for a0 in self.attempts.values()
+                    if sid in (getattr(a0, 'slots', None) or [a0.slot]) and a0.state in ALIVE
+                ))
+                for sid in sids if sid in self.slots
+            )
+        else:
+            slot_headroom = None
+        push_vram = _effective_push_vram(t.req.vram, rq.vram, slot_headroom)
+        a = Attempt(f'{t.id}~{n}', t.id, s.host, sids[0], s.index, rq, 'starting', now, array=bool(t.items), slots=sids)
+        while a.id in self.attempts:
+            n += 1
+            a.id = f'{t.id}~{n}'
+        self.attempts[a.id] = a
+        if not t.items:
+            transition_task(t, 'running', now=now, reason=f'dispatch:{a.id}')
+            self.db.put_task(t)
+        self.db.put_attempt(a)
+        env_t = self.env_tag(t)
+        cmd = dict(
+            cmd='run', attempt=a.id, task=t.id, name=t.id, script=t.script, array=bool(t.items),
+            item_proto=t.item_proto, gpu=s.index, gpus=gpu_indices, gpu_gib=push_vram, declared_gpu_gib=round(float(t.req.vram or 0.0), 3), cpu=rq.cpu, cpu_calibrated=cpu_cal, line=t.line,
+            resumable=t.resumable, filler=t.filler, priority=t.priority, exclusive=t.exclusive,
+            checkpoint_files=t.hdr.get('checkpoint_files', []), needs_files=list(t.hdr.get('needs_files', [])), est_s=t.est_s,
+            code_sha=t.hdr.get('code_sha') or '', code=t.hdr.get('code') or [],
+            git_commit=t.hdr.get('git_commit') or '', git_diff_sha=t.hdr.get('git_diff_sha') or '',
+            wait_stage=[] if self.relay.enabled else list(d.deps),
+            stage_paths=self.task_stage_paths(t, s.host, s.pool),
+            path_aliases=dict((t.hdr or {}).get('path_aliases') or {}),
+            env=env_t, env_sha=self.env_lock_sha(env_t, host=s.host, expected_path=self.env_path(t, s)), env_path=self.env_path(t, s),
+            drive_inputs=[], **workdir.run_fields(t.hdr, self.uses_workspace(t)),
+            rerun=any(x.task == t.id and x.host == s.host and x.started_ts and x.dispatched_ts >= t.submit_ts for x in self.attempts.values()),
+        )
+        if elastic_yield.eligible(t) and s.pool != COLAB_POOL and len(gpu_indices) == 1:
+            cmd['elastic_yield'] = True
+            if resume:
+                cmd['resume_checkpoint'] = resume
+            self.db.commit()  # The agent may launch as soon as push wakes its poll.
+        cmd = self.providers.prepare_run(t, s, cmd)
+        self.push(s.host, cmd)
+        if len(sids) > 1:
+            self.log('dispatch', attempt=a.id, host=s.host, slot=s.id, slots=sids)
+        else:
+            self.log('dispatch', attempt=a.id, host=s.host, slot=s.id)
+
+    def _stop_attempt(self, a, d):
+        if d.kind == 'drain':
+            a.draining = True
+        else:
+            a.stopping = True
+        self.db.put_attempt(a)
+        self.push(a.host, dict(cmd=d.kind, attempt=a.id, reason=d.reason))
+        self.log(d.kind, attempt=a.id, reason=d.reason)
+
+    def _book(self, s, d, now):
+        """Get or give back a machine that is only there when it is needed."""
+        s.state, s.idle_since = ('booting', now) if d.kind == 'acquire' else ('acquirable', None)
+        self.db.put_slot(s)
+        self.log(d.kind, slot=s.id, reason=d.reason)
+        live = s.host in self.hosts and now - self.hosts[s.host]['last'] < self.cfg.get('stale_s', 60)
+        prov = self.providers.for_slot(s)
+        cmd = prov.command_for(s, d.kind) if isinstance(prov, ShellProvider) else self.shell_provider.command_for(s, d.kind)
+        if cmd:      # External booking/cloud provider command runs on hub-host where credentials live
+            threading.Thread(target=self.run_provider, args=(cmd, s.id, d.kind, s.quota_group), daemon=True).start()
+        elif prov is not None and not isinstance(prov, (ShellProvider, ColabProvider)):
+            threading.Thread(target=self._run_provider_action, args=(prov, s, d.kind), daemon=True).start()
+        elif live:
+            self.push(s.host, dict(cmd=d.kind, index=s.index))
 
     def _finish_provider_result(self, sid, kind, qgroup, rc, out):
         if rc and kind == 'acquire':
@@ -764,15 +720,14 @@ class Hub(HubUplinkMixin, HubSubmitMixin, HubOpsMixin, HubAttemptsMixin, HubArra
                          **({'pause_reason': v['pause_reason']} if v.get('pause_reason') else {}),
                          **({'shared_io_pause': v['shared_io_pause']} if v.get('shared_io_pause') else {}))
                  for h, v in self.hosts.items()}
-        eff = getattr(self, 'eff_state', {})
-        slots = {s.id: dict(host=s.host, index=s.index, tier=s.tier, vram=s.vram, state=eff.get(s.id, s.state), idle_since=s.idle_since, quota_group=s.quota_group,
-                            reserved_for=solver.LAST_STARVE.get(s.id), **getattr(self, 'switched_off', {}).get(s.id, {}))
+        slots = {s.id: dict(host=s.host, index=s.index, tier=s.tier, vram=s.vram, state=self.eff_state.get(s.id, s.state), idle_since=s.idle_since, quota_group=s.quota_group,
+                            reserved_for=solver.LAST_STARVE.get(s.id), **self.switched_off.get(s.id, {}))
                  for s in self.slots.values()}
         offline = offline_now(self, hosts, now)
         note_silence(atts.values(), offline)
         self.view = dict(ts=now, solve_ms=round(solve_ms, 3), decisions=n_dec, tasks=tasks, attempts=atts, hosts=hosts, offline=offline,
                          slots=slots, staging=[list(k) for k in self.staging], relay=self.relay_view(),
-                         drive_leases=self.drive_lease_snapshot(now), agent_sha=self.agent_sha, policy_revision=self.policy.get('revision'),
+                         drive_leases=self.drive.snapshot(now), agent_sha=self.agent_sha, policy_revision=self.policy.get('revision'),
                          replicas={k: sorted(v) for k, v in self.replicas.items()}, quotas=dict(self.cfg.get('quotas', {})),
                          throughput=[dict(family=f, tier=tr, by_n={str(n): r for n, r in sorted(st.items())}) for (f, tr), st in sorted(self.thru_stats(now).items())])
         try:
@@ -780,22 +735,6 @@ class Hub(HubUplinkMixin, HubSubmitMixin, HubOpsMixin, HubAttemptsMixin, HubArra
         except Exception:  # noqa: BLE001 — ETA calculation errors must not stall snapshot publishing
             traceback.print_exc()
         self.goodput_publish(now, atts)
-
-    # ------------------------------------------------------------ Global cloud-storage write lease & backoff (hub_drive.py)
-    def drive_write_max(self) -> int:
-        return self.drive.drive_write_max()
-
-    def drive_lease_snapshot(self, now: float | None = None) -> dict:
-        return self.drive.snapshot(now)
-
-    def _relay_drive_gate(self, now: float | None = None) -> tuple[bool, int, int]:
-        return self.drive.relay_gate(now)
-
-    def _relay_drive_rate_limit(self, src: str, err: str, now: float | None = None, scope: str = 'global') -> dict:
-        return self.drive.relay_rate_limit(src, err, now=now, scope=scope)
-
-    def op_drive_lease(self, data: dict, now: float) -> dict:
-        return self.drive.op_lease(data, now)
 
     def revive(self, now):
         """Connect silent nodes again, with longer and longer pauses (5s..300s), but not those with all GPUs off.

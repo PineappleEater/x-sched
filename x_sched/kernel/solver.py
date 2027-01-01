@@ -105,6 +105,8 @@ DEFAULTS = dict(
     prefer_mismatch_frac=0.25,     # Fractional time penalty when off preferred pool
     shared_host_frac=0.30,         # Fractional time penalty for non-prime shared hosts
 )
+
+
 def _heavy(kind, v, hsm):
     """Classify heavy compute jobs: train-*/llm-serve are always heavy; eval/api/cpu only if SM >= heavy_sm; undeclared defaults to heavy if unmeasured."""
     if kind in HEAVY_KINDS:

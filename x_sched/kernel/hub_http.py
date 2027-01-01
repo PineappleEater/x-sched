@@ -55,11 +55,11 @@ def make_handler(hub):
             if method == 'GET' and self.path.split('?', 1)[0] == '/v1/health':
                 peer_ip = (self.client_address[0] if self.client_address else '')
                 if peer_ip in ('127.0.0.1', '::1'):
-                    age = round(max(0.0, time.time() - float(getattr(hub, 'last_loop_ts', 0.0))), 2)
+                    age = round(max(0.0, time.time() - float(hub.last_loop_ts)), 2)
                     max_age = max(30.0, 5.0 * float(hub.cfg.get('round_s', 2.0)))
                     ok = age <= max_age
                     running_by_host = {}
-                    for a in list(getattr(hub, 'attempts', {}).values()):
+                    for a in list(hub.attempts.values()):
                         if getattr(a, 'state', None) in ALIVE:
                             h = getattr(a, 'host', '') or ''
                             running_by_host[h] = running_by_host.get(h, 0) + 1
@@ -72,7 +72,7 @@ def make_handler(hub):
             if method == 'GET' and self.path.split('?', 1)[0].rstrip('/') == '/v1/drive/leases':
                 peer_ip = (self.client_address[0] if self.client_address else '')
                 if peer_ip in ('127.0.0.1', '::1'):
-                    return self.reply(200, hub.call(hub.drive_lease_snapshot, time.time()))
+                    return self.reply(200, hub.call(hub.drive.snapshot, time.time()))
             if not who:
                 return self.reply(401, dict(error='authentication failed'))
             u = urlparse(self.path)
@@ -136,11 +136,11 @@ def make_handler(hub):
                 if method == 'GET' and parts == ['v1', 'metrics']:
                     return self.reply(200, hub.call(hub.metrics_snapshot, now))
                 if method == 'GET' and parts == ['v1', 'drive', 'leases']:
-                    return self.reply(200, hub.call(hub.drive_lease_snapshot, now))
+                    return self.reply(200, hub.call(hub.drive.snapshot, now))
                 if method == 'POST' and parts == ['v1', 'drive', 'lease']:
                     if not data.get('host'):
                         data['host'] = who
-                    return self.reply(200, hub.call(hub.op_drive_lease, data, now))
+                    return self.reply(200, hub.call(hub.drive.op_lease, data, now))
                 if method == 'GET' and parts[:2] == ['v1', 'task'] and len(parts) >= 3:
                     if (name := '/'.join(parts[2:])) not in hub.tasks:
                         return self.reply(404, dict(error='no such task: ' + name))
@@ -173,8 +173,7 @@ def show(hub, name):
     t = hub.tasks[name]                              # an earlier job of this name may have left attempts behind
     out = dict(task=task_doc(t), items=hub.items.get(name), attempts=[to_doc(a) for a in hub.attempts.values() if a.task == name and a.dispatched_ts >= t.submit_ts])
     note_silence(out['attempts'], hub.view.get('offline') or {})
-    if hasattr(hub, 'output_locations'):
-        out['output_locations'] = hub.output_locations(t)
+    out['output_locations'] = hub.output_locations(t)
     return out
 
 
@@ -248,7 +247,7 @@ def why(hub, name, unpin=False):
     if t is None:
         return dict(task=name, error='unknown task (or archived)')
     out = dict(task=name, state=t['state'])
-    cw = hub.colab_why.get(name)
+    cw = hub.colab.why.get(name)
     if cw is not None:
         out['colab_auto'] = 'eligible for auto-Colab (pool:drive is a candidate pool)' if not cw else 'auto-Colab disabled: ' + cw
     if t.get('pin_no_reason'):
@@ -341,7 +340,7 @@ def why(hub, name, unpin=False):
                          reason=(pw if (not ht.pools or h.pool in ht.pools) else f'pool {h.pool} not in allowed {sorted(ht.pools)}'))
                     for hname, h in sorted(hub.snap.hosts.items())
                 ]
-        dh = (getattr(hub, 'dispatch_hold', None) or {}).get(name)
+        dh = hub.dispatch_hold.get(name)
         if dh:
             out['dispatch_blocked'] = dict(dh)
             miss_s = ', '.join((dh.get('missing') or ())[:4])

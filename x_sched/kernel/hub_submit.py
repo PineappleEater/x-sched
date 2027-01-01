@@ -1,12 +1,13 @@
 """Submitting jobs: what is refused, what only gets a warning, and when a job may run on other nodes than the ones that it names."""
 from __future__ import annotations
 
+import difflib
 import re
 
 from ..gates import pin_policy as PIN, profiles as policy_profiles
 from ..providers.colab import COLAB_POOL, script_unaliased_abs_paths
 from . import elastic_yield, solver
-from .hub_breaker import _family_hold_submit_warning
+from .hub_breaker import held_family_warning
 from .schema import declares, fam_key, header, task_from_header, TERMINAL
 
 PIN_UNPIN_S = 1800.0      # Auto-soften legacy --machines pins without pin_reason after 30 min ready wait
@@ -37,56 +38,16 @@ class HubSubmitMixin:
                 continue
             raw = sp['script'].encode('utf-8', 'surrogateescape') if isinstance(sp.get('script'), str) else b''
             try:
-                h = header(sp.get('script') or '')
-                if not declares(sp.get('script') or '', 'max_retries'):
-                    h['max_retries'] = self.cfg.get('max_retries', 0)
-                h.update({k: v for k, v in (sp.get('header') or {}).items() if v is not None})
-                for k in ('kind', 'perf_receipt', 'receipt_gpu_busy'):             # Fold top-level spec metadata into task header
-                    if sp.get(k) not in (None, '') and not h.get(k):
-                        h[k] = sp[k] if k == 'receipt_gpu_busy' else str(sp[k]).strip()
-                t = task_from_header(name, sp.get('script') or '', h, now, self.pool_of)
-                if elastic_yield.opted_in(t.script, h):
-                    t.hdr['elastic_yield'] = True
-                if t.hdr.get('perf_receipt') and not t.hdr.get('receipt_gpu_busy'):
-                    rb = self._receipt_gpu_busy(t.hdr['perf_receipt'])
-                    if rb is not None:
-                        t.hdr['receipt_gpu_busy'] = rb
-                t.hdr['_measured_vram'] = True
-                expected = str(h.get('expect_files', 0))
-                if not re.fullmatch(r'[0-9]+', expected):
-                    raise ValueError('expect_files must be a nonnegative integer')
-                t.hdr['expect_files'] = int(expected)
-                if h.get('outputs') and h['outputs'] != ['none'] and not h.get('outputs_verify_exempt'):
-                    if self.relay.enabled:
-                        t.hdr['_verify_outputs'] = True
-                    else:
-                        self.log('output_verification_unavailable', task=name, action='configure a reachable relay pool')
-                elif int(expected) and not h.get('outputs_verify_exempt'):
-                    raise ValueError('expect_files requires # outputs=...')
+                t, h = self._task_from_spec(sp, now)
             except (ValueError, TypeError) as e:
                 rejected[name] = [str(e)]
                 continue
             self._inject_default_env(t, h)
             self._auto_path_needs(t, h)
-            has_static_pools = bool(self.cfg.get('pools_of_host') or self.cfg.get('pools'))
-            wanted = [*(t.pools or ()), *self.unknown_home(h.get('home'))]
-            if has_static_pools and wanted:
-                known_p = self.known_pools()
-                here_p = sorted(known_p - (set() if COLAB_POOL in (self.cfg.get('pools') or {}) else {COLAB_POOL}))
-                bad_p = [p for p in wanted if p not in known_p]
-                if bad_p:
-                    import difflib
-                    hints = []
-                    for bp in bad_p:
-                        cl = difflib.get_close_matches(bp, here_p, n=1, cutoff=0.5)
-                        if cl:
-                            hints.append(f'{bp} -> did you mean {cl[0]}?')
-                    hint_s = f' ({"; ".join(hints)})' if hints else ''
-                    why_p = [f"UNKNOWN_POOL: no node or pool named {', '.join(bad_p)}{hint_s}; nodes: {', '.join(sorted({*self.hosts, *self.pool_of})) or 'none yet'}; "
-                             f"pools: {', '.join(here_p)}"]
-                    rejected[name] = why_p
-                    self.log('rejected', task=name, why=why_p)
-                    continue
+            if why_p := self._unknown_pools(t, h):
+                rejected[name] = why_p
+                self.log('rejected', task=name, why=why_p)
+                continue
             bad = self.pin_gate(t, h)
             if bad:
                 rejected[name] = bad
@@ -130,61 +91,7 @@ class HubSubmitMixin:
                 self.items[t.id] = [dict(state='todo', worker=None, tries=0, rc=None) for _ in range(t.items)]
                 self.db.put_items(t.id, self.items[t.id])
             self.log('submit', task=t.id, line=t.line, items=t.items)
-            tw = list(pin_warns.get(t.id) or ())
-            if no_gpu := solver.no_gpu_warning(t, self.slots.values(), self.hosts, now, self.cfg.get('stale_s', 60)):
-                tw.append(no_gpu)
-            ps_info = (t.hdr or {}).get('pin_softened')
-            if ps_info:
-                tw.append(
-                    f"PIN_SOFTENED: hard pin pools={ps_info.get('orig')} softened to soft prefer "
-                    f"(reason: {ps_info.get('why')}); task may run across pools; use a protected pin_reason if a hard pin is required"
-                )
-            sc = t.script or ''
-            aliased_aids = set((t.hdr or {}).get('path_aliases', {}).values())
-            unaliased_needs = [a for a in t.artifacts_in if a not in aliased_aids and not a.startswith(('env:', 'code:', 'work:', 'work-static:'))]
-            if (unaliased_needs
-                    and not re.search(r'\b(?:XK_STAGE_[A-Za-z0-9_]*|XK_STAGE_PATHS|XP_DATA)\b', sc)
-                    and (not re.search(r'\.py\b', sc) or re.search(r'(/storage/|/data/|/mnt/)', sc))):
-                tw.append(
-                    f"LINT_NEEDS_STAGE_ENV: declared # needs={','.join(unaliased_needs)} without referencing XK_STAGE_<ID>/XK_STAGE_PATHS/XP_DATA"
-                )
-            if t.after and not t.artifacts_in and t.pools is None and not (hasattr(self, 'portable_on') and self.portable_on(t)):
-                for pid in t.after:
-                    par = ok_by_id.get(pid) or self.tasks.get(pid)
-                    if par is None or self.is_pure_gate_after(t, [par]):
-                        continue
-                    p_outs = (par.hdr or {}).get('outputs') or ()
-                    if p_outs and par.pools:
-                        tw.append(
-                            f"LINT_AFTER_POOL_OR_NEEDS: upstream {pid} pinned to {sorted(par.pools)} with outputs={list(p_outs)[:2]} "
-                            f"while downstream has no # needs= / pools / portable"
-                        )
-                        break
-            outs_decl = (t.hdr or {}).get('outputs') or ()
-            if outs_decl:
-                base_id = re.sub(r'-r\d+$', '', t.id)
-                uses_xp_job = bool(re.search(r'\$\{?XP_JOB\}?(?![A-Za-z0-9_])', sc))
-                uses_xp_base = bool(re.search(r'\$\{?XP_JOB_BASE\}?(?![A-Za-z0-9_])', sc))
-                if base_id != t.id:
-                    stale_refs = [p for p in outs_decl if base_id in p and t.id not in p]
-                    if stale_refs and uses_xp_job and not uses_xp_base:
-                        tw.append(
-                            f"LINT_OUTPUTS_JOB_MISMATCH: resubmitted task {t.id} uses $XP_JOB while # outputs={stale_refs[:2]} still points to {base_id} "
-                            f"(update # outputs= to {t.id} or use $XP_JOB_BASE)"
-                        )
-                m_sh = re.match(r'^(.+)-(s|fold|seed)(\d+)$', base_id)
-                if m_sh:
-                    pfx, tag, idx = m_sh.group(1), m_sh.group(2), m_sh.group(3)
-                    sib_pat = re.compile(re.escape(pfx) + r'-' + tag + r'(\d+)(?![0-9])')
-                    bad_sib = [p for p in outs_decl if base_id not in p and any(m.group(1) != idx for m in sib_pat.finditer(p))]
-                    if bad_sib:
-                        tw.append(
-                            f"LINT_OUTPUTS_JOB_MISMATCH: task {t.id} # outputs={bad_sib[:2]} references a different shard id"
-                        )
-            _fh_warn = _family_hold_submit_warning(t.family, self.fam_hold)
-            if _fh_warn:
-                tw.append(_fh_warn)
-            if tw:
+            if tw := self._submit_warnings(t, pin_warns.get(t.id) or (), ok_by_id, now):
                 warnings[t.id] = ' | '.join(tw)
         self.dirty = True
         if ok:
@@ -193,6 +100,114 @@ class HubSubmitMixin:
         if warnings:
             res['warnings'] = warnings
         return res
+
+    def _task_from_spec(self, sp, now):
+        """The job that a spec describes, and its header. Raises ValueError with what is wrong with it."""
+        name = sp['name']
+        h = header(sp.get('script') or '')
+        if not declares(sp.get('script') or '', 'max_retries'):
+            h['max_retries'] = self.cfg.get('max_retries', 0)
+        h.update({k: v for k, v in (sp.get('header') or {}).items() if v is not None})
+        for k in ('kind', 'perf_receipt', 'receipt_gpu_busy'):             # Fold top-level spec metadata into task header
+            if sp.get(k) not in (None, '') and not h.get(k):
+                h[k] = sp[k] if k == 'receipt_gpu_busy' else str(sp[k]).strip()
+        t = task_from_header(name, sp.get('script') or '', h, now, self.pool_of)
+        if elastic_yield.opted_in(t.script, h):
+            t.hdr['elastic_yield'] = True
+        if t.hdr.get('perf_receipt') and not t.hdr.get('receipt_gpu_busy'):
+            rb = self._receipt_gpu_busy(t.hdr['perf_receipt'])
+            if rb is not None:
+                t.hdr['receipt_gpu_busy'] = rb
+        t.hdr['_measured_vram'] = True
+        expected = str(h.get('expect_files', 0))
+        if not re.fullmatch(r'[0-9]+', expected):
+            raise ValueError('expect_files must be a nonnegative integer')
+        t.hdr['expect_files'] = int(expected)
+        if h.get('outputs') and h['outputs'] != ['none'] and not h.get('outputs_verify_exempt'):
+            if self.relay.enabled:
+                t.hdr['_verify_outputs'] = True
+            else:
+                self.log('output_verification_unavailable', task=name, action='configure a reachable relay pool')
+        elif int(expected) and not h.get('outputs_verify_exempt'):
+            raise ValueError('expect_files requires # outputs=...')
+        return t, h
+
+    def _unknown_pools(self, t, h):
+        """Why a job is refused whose pools or home the Hub does not know."""
+        wanted = [*(t.pools or ()), *self.unknown_home(h.get('home'))]
+        if not wanted or not (self.cfg.get('pools_of_host') or self.cfg.get('pools')):
+            return []
+        known_p = self.known_pools()
+        here_p = sorted(known_p - (set() if COLAB_POOL in (self.cfg.get('pools') or {}) else {COLAB_POOL}))
+        bad_p = [p for p in wanted if p not in known_p]
+        if not bad_p:
+            return []
+        hints = []
+        for bp in bad_p:
+            cl = difflib.get_close_matches(bp, here_p, n=1, cutoff=0.5)
+            if cl:
+                hints.append(f'{bp} -> did you mean {cl[0]}?')
+        hint_s = f' ({"; ".join(hints)})' if hints else ''
+        return [f"UNKNOWN_POOL: no node or pool named {', '.join(bad_p)}{hint_s}; nodes: {', '.join(sorted({*self.hosts, *self.pool_of})) or 'none yet'}; "
+                f"pools: {', '.join(here_p)}"]
+
+    def _submit_warnings(self, t, pin_warnings, ok_by_id, now):
+        """What is probably not meant, in a job that was accepted."""
+        tw = list(pin_warnings)
+        if no_gpu := solver.no_gpu_warning(t, self.slots.values(), self.hosts, now, self.cfg.get('stale_s', 60)):
+            tw.append(no_gpu)
+        ps_info = (t.hdr or {}).get('pin_softened')
+        if ps_info:
+            tw.append(
+                f"PIN_SOFTENED: hard pin pools={ps_info.get('orig')} softened to soft prefer "
+                f"(reason: {ps_info.get('why')}); task may run across pools; use a protected pin_reason if a hard pin is required"
+            )
+        sc = t.script or ''
+        aliased_aids = set((t.hdr or {}).get('path_aliases', {}).values())
+        unaliased_needs = [a for a in t.artifacts_in if a not in aliased_aids and not a.startswith(('env:', 'code:', 'work:', 'work-static:'))]
+        if (unaliased_needs
+                and not re.search(r'\b(?:XK_STAGE_[A-Za-z0-9_]*|XK_STAGE_PATHS|XP_DATA)\b', sc)
+                and (not re.search(r'\.py\b', sc) or re.search(r'(/storage/|/data/|/mnt/)', sc))):
+            tw.append(
+                f"LINT_NEEDS_STAGE_ENV: declared # needs={','.join(unaliased_needs)} without referencing XK_STAGE_<ID>/XK_STAGE_PATHS/XP_DATA"
+            )
+        if t.after and not t.artifacts_in and t.pools is None:
+            for pid in t.after:
+                par = ok_by_id.get(pid) or self.tasks.get(pid)
+                if par is None or self.is_pure_gate_after(t, [par]):
+                    continue
+                p_outs = (par.hdr or {}).get('outputs') or ()
+                if p_outs and par.pools:
+                    tw.append(
+                        f"LINT_AFTER_POOL_OR_NEEDS: upstream {pid} pinned to {sorted(par.pools)} with outputs={list(p_outs)[:2]} "
+                        f"while downstream has no # needs= / pools / portable"
+                    )
+                    break
+        outs_decl = (t.hdr or {}).get('outputs') or ()
+        if outs_decl:
+            base_id = re.sub(r'-r\d+$', '', t.id)
+            uses_xp_job = bool(re.search(r'\$\{?XP_JOB\}?(?![A-Za-z0-9_])', sc))
+            uses_xp_base = bool(re.search(r'\$\{?XP_JOB_BASE\}?(?![A-Za-z0-9_])', sc))
+            if base_id != t.id:
+                stale_refs = [p for p in outs_decl if base_id in p and t.id not in p]
+                if stale_refs and uses_xp_job and not uses_xp_base:
+                    tw.append(
+                        f"LINT_OUTPUTS_JOB_MISMATCH: resubmitted task {t.id} uses $XP_JOB while # outputs={stale_refs[:2]} still points to {base_id} "
+                        f"(update # outputs= to {t.id} or use $XP_JOB_BASE)"
+                    )
+            m_sh = re.match(r'^(.+)-(s|fold|seed)(\d+)$', base_id)
+            if m_sh:
+                pfx, tag, idx = m_sh.group(1), m_sh.group(2), m_sh.group(3)
+                sib_pat = re.compile(re.escape(pfx) + r'-' + tag + r'(\d+)(?![0-9])')
+                bad_sib = [p for p in outs_decl if base_id not in p and any(m.group(1) != idx for m in sib_pat.finditer(p))]
+                if bad_sib:
+                    tw.append(
+                        f"LINT_OUTPUTS_JOB_MISMATCH: task {t.id} # outputs={bad_sib[:2]} references a different shard id"
+                    )
+        _fh_warn = held_family_warning(t.family, self.breaker.fam_hold)
+        if _fh_warn:
+            tw.append(_fh_warn)
+        return tw
 
     def pin_gate_mode(self):
         """Return active pin_policy gate mode ('off' | 'warn' | 'enforce') from env / hub.json policy_profile."""
@@ -238,7 +253,7 @@ class HubSubmitMixin:
         tag = str(dmap.get(t.line) or '').strip()
         if not tag:
             return
-        reps = self.env_reps(tag) if hasattr(self, 'env_reps') else (self.replicas.get('env:' + tag) or self.replicas.get(tag) or {})
+        reps = self.env_reps(tag)
         if not reps:
             return
         t.hdr['env'] = tag
@@ -328,7 +343,7 @@ class HubSubmitMixin:
             return
         if any(x not in self.artifacts or not self.replicas.get(x) for x in t.artifacts_in):
             return
-        if not self.relay.enabled and hasattr(self, 'unbundled_needs_files'):
+        if not self.relay.enabled:
             unb = self.unbundled_needs_files(t)
             if unb and any(f'work-static:{t.line}:{r}' not in self.replicas and not self.producer_of(t, r) for r in unb):
                 return

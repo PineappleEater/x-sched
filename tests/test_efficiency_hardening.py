@@ -44,14 +44,14 @@ class EfficiencyHardeningTests(Base):
             dst_d = os.path.join(td, 'dst')
             os.makedirs(os.path.join(src_d, 'many'), exist_ok=True)
             rels = []
-            # 220 files with long paths (~26 KB total) -> triggers _needs_tar_list + bash -s + tar -T
+            # 220 files with long paths (~26 KB total) -> triggers needs_file_list + bash -s + tar -T
             for i in range(220):
                 name = f'many/unit_{i:04d}_' + ('a' * 95) + '.txt'
                 p = os.path.join(src_d, name)
                 with open(p, 'w') as f:
                     f.write(f'payload-{i}\n')
                 rels.append(name)
-            self.assertTrue(relay_commands._needs_tar_list(rels))
+            self.assertTrue(relay_commands.needs_file_list(rels))
             cfg = dict(
                 pools={'pool:a': {'ssh': ''}, 'pool:b': {'ssh': ''}},
                 relay=dict(
@@ -162,7 +162,7 @@ class EfficiencyHardeningTests(Base):
         self.hub.pool_of['colab'] = 'pool:drive'
         cp = {'enabled': True, 'auto': True, 'require_local_smoke': True}
         t = submit(self.hub, 'freshfam-f0', self.now, gpu_gib=8, cpu=4)
-        why1 = self.hub.colab_auto_check(t, None, t.req, cp, 22.0, (), self.now)
+        why1 = self.hub.colab.auto_check(t, None, t.req, cp, 22.0, (), self.now)
         self.assertIn('require_local_smoke', why1)
         # Once one member finishes locally, smoke gate clears
         a_ok = run_att(self.hub, t, 'a/0', self.now - 120, receipt=dict(vram_peak_gib=5.0, cpu_cores_avg=1.0))
@@ -172,8 +172,8 @@ class EfficiencyHardeningTests(Base):
         t2 = submit(self.hub, 'freshfam-f1', self.now, gpu_gib=8, cpu=4)
         a_col = run_att(self.hub, t2, 'colab/0', self.now - 30)
         a_col.state, a_col.rc, a_col.reason = 'failed', 42, 'rc=42'
-        self.assertTrue(self.hub.colab_stage_result(t2, a_col, self.now))
-        self.assertTrue(self.hub.colab_blocked(t2.family, auto=False, now=self.now))
+        self.assertTrue(self.hub.colab.stage_result(t2, a_col, self.now))
+        self.assertTrue(self.hub.colab.blocked(t2.family, auto=False, now=self.now))
 
     def test_gc_code_snapshots_preserves_active_deletes_old(self):
         cdir = tempfile.mkdtemp(prefix='xk_codegc_')
@@ -483,12 +483,12 @@ class Round3NorthStar(Base):
     def test_perf_family_hold_not_blindly_autoresumed(self):
         r = self.hub.op_family('slow-fam', 'hold', reason='gpu_idle_guard: idle', kind='perf')
         self.assertTrue(r['held'])
-        self.assertEqual(self.hub.fam_hold['slow-fam']['kind'], 'perf')
+        self.assertEqual(self.hub.breaker.fam_hold['slow-fam']['kind'], 'perf')
         t = submit(self.hub, 'slow-fam-f0', self.now, gpu_gib=8)
         t.family = 'slow-fam'
         a = schema.Attempt('slow-fam-f0~1', t.id, 'a', 'a/0', '0', 'done', self.now, self.now, self.now + 60, rc=0)
-        self.hub.family_autoresume(t, a, self.now + 60)
-        self.assertIn('slow-fam', self.hub.fam_hold, 'kind=perf hold must not auto-release on an arbitrary rc=0')
+        self.hub.breaker.autoresume(t, a, self.now + 60)
+        self.assertIn('slow-fam', self.hub.breaker.fam_hold, 'kind=perf hold must not auto-release on an arbitrary rc=0')
 
     def test_runtime_env_guards_tf32_and_colab_telemetry(self):
         import threading

@@ -53,13 +53,38 @@ def sync_gate(parents, now, limit_s=SYNC_WAIT_MAX_S):
 
 class HubSnapshotMixin:
     def build_snapshot(self, now):
-        stale = self.cfg.get('stale_s', 60)
+        """What the solver decides on: everything as it is at this moment."""
         self.policy_refresh()
         self.machines_refresh()
-        self.prune_stale_holds(now)
+        self.breaker.prune_stale_holds(self.tasks, self.attempts, now)
         active_policy = self.effective_policy(now)
         stats = self._runstats(now)
-        access = self.policy.get('gpu_access', {})
+        hosts = self._snapshot_hosts(now)
+        running = [a for a in self.attempts.values() if a.state in ALIVE]
+        # Self-heal non-array tasks that have a live worker attempt so solver never double-dispatches
+        live_single_tasks = {a.task for a in running if not a.array}
+        for _tid in live_single_tasks:
+            _tk = self.tasks.get(_tid)
+            if _tk is not None and _tk.state == 'pending':
+                _tk.state = 'running'
+                self.db.put_task(_tk)
+                self.log('TASK_STATE_HEALED_RUNNING', task=_tid)
+        slots = self._snapshot_slots(hosts, running, active_policy, now)
+        measured = self.family_vram(running, now), self.family_ram(running, now), self.family_cpu(running, now)
+        runs = self._snapshot_runs(running, measured, stats, now)
+        self.auto_unpin(now)
+        ready = self._snapshot_tasks(hosts, running, measured, stats, now)
+        arts, reps = self._snapshot_artifacts(ready)
+        return Snapshot(tuple(slots), hosts, tuple(ready), tuple(runs), self._quotas(),
+                        dict(self.policy.get('line_weights', {})), arts, reps,
+                        frozenset(self.staging), self._bandwidths(), dict(self.cfg.get('tier_speed', {})),
+                        self.solver_params(now, active_policy), self.thru_stats(now),
+                        fam_sm=self.family_sm(running), slot_util=self.slot_util(now), desc=self.descendants(),
+                        paired_slowdown=self._paired_slowdown(stats))
+
+    def _snapshot_hosts(self, now):
+        """The nodes. A node is paused when it is silent, low on memory, or shares storage with one that reports it as slow."""
+        stale = self.cfg.get('stale_s', 60)
         stalled_shared = {}
         for src_h, hh in self.hosts.items():
             if now - hh['last'] > stale:
@@ -98,15 +123,10 @@ class HubSnapshotMixin:
         for s in self.slots.values():
             if s.virtual and s.host not in hosts:
                 hosts[s.host] = HostV(s.host, s.pool, float(self.cfg.get('virtual_cpu', 8)), 0.0, False, frozenset({'keeps_files'}))
-        running = [a for a in self.attempts.values() if a.state in ALIVE]
-        # Self-heal non-array tasks that have a live worker attempt so solver never double-dispatches
-        live_single_tasks = {a.task for a in running if not a.array}
-        for _tid in live_single_tasks:
-            _tk = self.tasks.get(_tid)
-            if _tk is not None and _tk.state == 'pending':
-                _tk.state = 'running'
-                self.db.put_task(_tk)
-                self.log('TASK_STATE_HEALED_RUNNING', task=_tid)
+        return hosts
+
+    def _snapshot_slots(self, hosts, running, active_policy, now):
+        """The GPUs, and one slot for each node without one. The state is what the policy makes of it."""
         self.eff_state, self.switched_off = {}, {}         # Effective slot state seen by solver (reflects policy gpu_access); exported in publish()
         busy = collections.Counter(sid for a in running for sid in (a.slots or [a.slot]))
         # Do not immediately refill the yielded GPU while its external user is still there.
@@ -118,6 +138,7 @@ class HubSnapshotMixin:
                 card = (hb.get('cards') or {}).get(resume['gpu']) or {}
                 if card.get('observed_external_gib') != 0:
                     yielding.add(f"{resume['host']}/{resume['gpu']}")
+        access = self.policy.get('gpu_access', {})
         slots = []
         for s in sorted(self.slots.values(), key=lambda s: s.id):
             if s.host not in hosts:
@@ -151,8 +172,12 @@ class HubSnapshotMixin:
             self.eff_state[s.id] = state
             slots.append(SlotV(s.id, s.host, s.index, s.tier, vr, state, s.acquire_cost, s.boot_s, s.quota_group, s.idle_since, s.release_idle_s,
                                bool(ov.get('resumable_only'))))
+        return slots
+
+    def _snapshot_runs(self, running, measured, stats, now):
+        """The running attempts, with what they really use as far as it is known."""
+        fam_vram, fam_ram, fam_cpu = measured
         runs = []
-        fam_vram, fam_ram, fam_cpu = self.family_vram(running, now), self.family_ram(running, now), self.family_cpu(running, now)
         self.calib, self.booked, self.ram_over = {}, {}, {}
         for a in running:
             t = self.tasks.get(a.task)
@@ -191,154 +216,25 @@ class HubSnapshotMixin:
             self.cpu_lend.pop(aid, None)
         for aid in [x for x in self.cpu_lend_back if x not in alive]:
             self.cpu_lend_back.pop(aid, None)
+        return runs
+
+    def _snapshot_tasks(self, hosts, running, measured, stats, now):
+        """The jobs that could start now, with what they need and the pools that they may run in."""
+        fam_vram, fam_ram, fam_cpu = measured
         workers = collections.Counter(a.task for a in running if not (a.draining or a.stopping))
-        self.auto_unpin(now)
         ready = []
         cp = self.policy.get('colab') or {}
         cmax = max((s.vram for s in self.slots.values() if s.pool == COLAB_POOL and s.index is not None), default=0.0)
         any_drive_probed = any(('drive' in h.caps or 'no_drive' in h.caps) for h in hosts.values() if not h.paused and h.pool != COLAB_POOL)
         c_auto, c_why = set(), {}
         for t in self.tasks.values():
-            # Only pending tasks (or running TaskArrays) enter the solver; post-run states like verifying_outputs are never re-dispatched
-            if t.state != 'pending' and not (t.state == 'running' and t.items):
-                self.port_wait.pop(t.id, None)
+            parents = self._parents_done(t, now)
+            if parents is None:
                 continue
-            if t.family in self.fam_hold:
-                continue                                   # Family held by circuit breaker; wait for xctl family resume
-            parents = [self.tasks.get(p) for p in t.after]
-            if any(p is not None and p.hdr.get('halving_elim') for p in parents):     # Parent eliminated by successive halving
-                cut, parents = self.hv.parent_gate(t, parents, self.tasks)
-                if cut:
-                    self.hv_cancel(t, cut, now)
-                    self.log('HALVING_ELIM', task=t.id, group=t.hdr['halving_elim'].get('group'),
-                             cascade_of=t.hdr['halving_elim'].get('cascade_of'), reason=cut)
-                    continue
-            if lost := [p.id for p in parents if p is not None and p.state in ('failed', 'cancelled')]:
-                t.tries = t.max_retries + 1
-                self.finish_task(t, 'failed', now, reason=f'after:{lost[0]}')
+            found = self._pools_for(t, parents, now)
+            if found is None:
                 continue
-            if t.state == 'pending' and t.status.excluded and not self.node_left(t):
-                self.finish_task(t, 'failed', now, reason='no_viable_pool')
-                continue
-            output_wait = [p.id for p in parents if p is not None and p.state in ('verifying_outputs', 'outputs_missing')]
-            if output_wait and t.hdr.get('sync_wait') != output_wait[:5]:
-                t.hdr['sync_wait'] = output_wait[:5]
-                self.log('SYNC_GATE_WAIT', task=t.id, parents=output_wait[:5])
-            if not all(p is None or p.state == 'done' for p in parents):
-                continue
-            pend = sync_gate(parents, now)            # Wait while upstream outputs are still being measured/registered
-            if pend:
-                if t.hdr.get('sync_wait') != pend[:5]:
-                    t.hdr['sync_wait'] = pend[:5]
-                    self.log('SYNC_GATE_WAIT', task=t.id, parents=pend[:5])
-                continue
-            if t.hdr.pop('sync_wait', None) is not None:
-                self.log('SYNC_GATE_PASS', task=t.id)
-            pools = frozenset(t.pools) if t.pools is not None else None
-            _nf = workdir.placed(t.hdr, t.hdr.get('needs_files') or [])
-            if _nf and self.host_missing_files:
-                _nf = [f for f in _nf if not (self.relay.enabled and self.replicas.get(f'work-static:{t.line}:{f}'))]      # the relay brings these
-                _bad_p = {self.pool_of.get(h, 'pool:' + h) for (h, f), exp in list(self.host_missing_files.items()) if exp > now and f in _nf}
-                if _bad_p:
-                    _all_p = frozenset(self.pool_of.values())
-                    pools = (pools if pools is not None else _all_p) - _bad_p
-            port = self.is_portable(t)
-            dep_local_active = t.hdr.get('dep_local') == '1'
-            gate_relaxed = False
-            if dep_local_active and not port and self.is_pure_gate_after(t, parents):
-                gate_relaxed = True
-                if not t.hdr.get('gate_dep_relaxed'):
-                    t.hdr['gate_dep_relaxed'] = list(t.after)
-                    self.log('DEP_LOCAL_GATE_RELAXED', task=t.id, parents=list(t.after))
-            if dep_local_active and not port and not gate_relaxed:          # Portable tasks treat dep_local as soft preference below
-                phosts = {self.done_host.get(p) for p in t.after}
-                local = {(self.pools_of.get(h) or [self.pool_of.get(h, 'pool:' + h)])[0] for h in phosts if h}
-                # Expand parent locality across shared-FS sibling pools (relay.shared_fs) so explicit multi-pool
-                # shared-FS pins are never shrunk to only the parent's single host pool.
-                for grp in ((self.cfg.get('relay') or {}).get('shared_fs') or ()):
-                    gpools = set(grp.get('pools') or ()) if isinstance(grp, dict) else set()
-                    if gpools and (local & gpools):
-                        local |= gpools
-                if COLAB_POOL in local:              # Colab parent outputs land on hub-host XP_WORK
-                    local.add(COLAB_RELAY_POOL)
-                if local:
-                    # Explicit hard pool pins take precedence over parent locality so a pinned task is not diverted off its data pool.
-                    if pools is None:
-                        pools = frozenset(local)
-                    elif local & pools:
-                        pools = frozenset(local & pools)
-            prefer, extra_in = frozenset(t.prefer), ()
-            if t.hdr.get('dep_prefer') == '1' or ((port or gate_relaxed) and dep_local_active):   # Treat parent pool as soft preference
-                prefer = prefer | {(self.pools_of.get(h) or [self.pool_of.get(h, 'pool:' + h)])[0] for h in
-                                   (self.done_host.get(p) for p in t.after) if h}
-            csha_chk = str((t.hdr or {}).get('code_sha') or '').strip()
-            if self.relay.enabled and csha_chk and self.code_bytes(csha_chk) <= 0 and not (t.hdr or {}).get('git_commit'):
-                known_cp = self.code_pools().get(csha_chk, set())
-                if not known_cp:
-                    self.port_wait[t.id] = self.code_gate_hold(t, csha_chk, now)
-                    continue
-                self.code_gate_clear(t)
-                pools = (pools if pools is not None else frozenset(self.pool_of.values())) & frozenset(known_cp)
-            elif (t.hdr or {}).get('code_gate_since'):
-                self.code_gate_clear(t)
-            if port:                                      # Portable task: resolve checkpoints/artifacts/envs as relayable inputs
-                ids, restrict, block = self.resolve_inputs(t, now)
-                if block and block.startswith('needs_files') and self.nf_gate_expired(t, now, block):
-                    ids, restrict, block = self.resolve_inputs(t, now)
-                if block:
-                    self.port_wait[t.id] = block
-                    continue
-                self.nf_gate_clear(t)
-                self.port_wait.pop(t.id, None)
-                extra_in = tuple(x for x in ids if x not in t.artifacts_in)
-                allp = frozenset(self.pool_of.values())
-                if extra_in:                              # Restrict to relay-reachable pools or pools holding all inputs
-                    have = frozenset.intersection(*[frozenset(self.replicas.get(x) or {}) for x in extra_in])
-                    reach = frozenset(p for p in allp if self.relay.reachable(p)) | have
-                    # Colab can receive work inputs via hub-host and rebuild envs on VM (final check in colab_auto_check/colab_hard_block)
-                    if COLAB_POOL in allp:
-                        reach = reach | {COLAB_POOL}
-                    pools = (pools if pools is not None else allp) & reach
-                if restrict is not None:
-                    pools = (pools if pools is not None else allp) & frozenset(restrict)
-            elif self.relay.enabled:
-                nf_ids, _, nf_block = self.resolve_needs_files(t, now)
-                if nf_block and not self.nf_gate_expired(t, now, nf_block):
-                    self.port_wait[t.id] = nf_block
-                    continue
-                if nf_block:
-                    nf_ids = ()
-                else:
-                    self.nf_gate_clear(t)
-                self.port_wait.pop(t.id, None)
-                if nf_ids:
-                    extra_in = tuple(x for x in nf_ids if x not in t.artifacts_in)
-                    if extra_in:
-                        allp = frozenset(self.pool_of.values())
-                        have = frozenset.intersection(*[frozenset(self.replicas.get(x) or {}) for x in extra_in])
-                        reach = frozenset(p for p in allp if self.relay.reachable(p)) | have
-                        if COLAB_POOL in allp:
-                            reach = reach | {COLAB_POOL}
-                        pools = (pools if pools is not None else allp) & reach
-            if not port and t.after:                      # Inherit parent declared # outputs= for artifact locality
-                inh_ids, inh_pools, inh_pref = self.inherit_after_outputs(t, parents, now)
-                if inh_pref:
-                    prefer = prefer | inh_pref
-                if inh_ids:
-                    merged_extra = tuple(x for x in list(extra_in) + list(inh_ids) if x not in t.artifacts_in)
-                    extra_in = tuple(dict.fromkeys(merged_extra))
-                    if extra_in and self.relay.enabled:
-                        allp = frozenset(self.pool_of.values())
-                        have = frozenset.intersection(*[frozenset(self.replicas.get(x) or {}) for x in extra_in])
-                        reach = frozenset(p for p in allp if self.relay.reachable(p)) | have
-                        if COLAB_POOL in allp:
-                            reach = reach | {COLAB_POOL}
-                        pools = (pools if pools is not None else allp) & reach
-                if inh_pools:
-                    if pools is None:
-                        pools = inh_pools
-                    elif pools & inh_pools:
-                        pools = frozenset(pools & inh_pools)
+            pools, prefer, extra_in = found
             rows = self.items.get(t.id)
             todo = sum(r['state'] == 'todo' for r in rows) if rows else 1
             leased = sum(r['state'] == 'leased' for r in rows) if rows else 0
@@ -353,12 +249,12 @@ class HubSnapshotMixin:
                 caps = caps | {'loopback_127_0_0_1'}
             if any_drive_probed and (script_needs_drive(t.script) or COLAB_POOL in (t.artifacts_in or ())):
                 caps = caps | {'drive'}
-            c_why[t.id] = why_c = self.colab_auto_check(t, pools, rq, cp, cmax, extra_in, now)     # Precompute auto-Colab eligibility outside solver loop
+            c_why[t.id] = why_c = self.colab.auto_check(t, pools, rq, cp, cmax, extra_in, now)     # Precompute auto-Colab eligibility outside solver loop
             if not why_c:
                 c_auto.add(t.id)
                 caps = caps | {'colab', COLAB_AUTO}
             elif 'colab' in caps:
-                hb = self.colab_hard_block(t, cp, now)     # Enforce hard Colab checks for explicit colab tasks too
+                hb = self.colab.hard_block(t, cp, now)     # Enforce hard Colab checks for explicit colab tasks too
                 if hb:
                     c_why[t.id] = 'explicit colab blocked: ' + hb
                     caps = caps - {'colab'}
@@ -378,8 +274,153 @@ class HubSnapshotMixin:
                                pools, prefer, caps,
                                tuple(t.artifacts_in) + extra_in, est_s, t.privacy_tier, bool(rows), todo, leased, workers[t.id], t.max_workers,
                                family=fam_key(t), kind=task_kind(t), hosts=thosts, avoid_slots=av_slots))
-        self.colab_auto, self.colab_why = frozenset(c_auto), c_why
-        self._colab_static = {k: v for k, v in self._colab_static.items() if k in c_why}
+        self.colab.auto, self.colab.why = frozenset(c_auto), c_why
+        self.colab._static = {k: v for k, v in self.colab._static.items() if k in c_why}
+        return ready
+
+    def _parents_done(self, t, now):
+        """The jobs that a job waits for (`--after`), when all of them are done. None while it has to wait, or when it can never start."""
+        # Only pending tasks (or running TaskArrays) enter the solver; post-run states like verifying_outputs are never re-dispatched
+        if t.state != 'pending' and not (t.state == 'running' and t.items):
+            self.port_wait.pop(t.id, None)
+            return None
+        if t.family in self.breaker.fam_hold:
+            return None                              # Family held by circuit breaker; wait for xctl family resume
+        parents = [self.tasks.get(p) for p in t.after]
+        if any(p is not None and p.hdr.get('halving_elim') for p in parents):     # Parent eliminated by successive halving
+            cut, parents = self.hv.parent_gate(t, parents, self.tasks)
+            if cut:
+                self.hv_cancel(t, cut, now)
+                self.log('HALVING_ELIM', task=t.id, group=t.hdr['halving_elim'].get('group'),
+                         cascade_of=t.hdr['halving_elim'].get('cascade_of'), reason=cut)
+                return None
+        if lost := [p.id for p in parents if p is not None and p.state in ('failed', 'cancelled')]:
+            t.tries = t.max_retries + 1
+            self.finish_task(t, 'failed', now, reason=f'after:{lost[0]}')
+            return None
+        if t.state == 'pending' and t.status.excluded and not self.node_left(t):
+            self.finish_task(t, 'failed', now, reason='no_viable_pool')
+            return None
+        output_wait = [p.id for p in parents if p is not None and p.state in ('verifying_outputs', 'outputs_missing')]
+        if output_wait and t.hdr.get('sync_wait') != output_wait[:5]:
+            t.hdr['sync_wait'] = output_wait[:5]
+            self.log('SYNC_GATE_WAIT', task=t.id, parents=output_wait[:5])
+        if not all(p is None or p.state == 'done' for p in parents):
+            return None
+        pend = sync_gate(parents, now)            # Wait while upstream outputs are still being measured/registered
+        if pend:
+            if t.hdr.get('sync_wait') != pend[:5]:
+                t.hdr['sync_wait'] = pend[:5]
+                self.log('SYNC_GATE_WAIT', task=t.id, parents=pend[:5])
+            return None
+        if t.hdr.pop('sync_wait', None) is not None:
+            self.log('SYNC_GATE_PASS', task=t.id)
+        return parents
+
+    def _pools_for(self, t, parents, now):
+        """(pools, preferred pools, inputs besides `# needs=`) of a job, or None while an input is missing. Pools None means all of them."""
+        pools = frozenset(t.pools) if t.pools is not None else None
+        files = workdir.placed(t.hdr, t.hdr.get('needs_files') or [])
+        if files and self.host_missing_files:
+            files = [f for f in files if not (self.relay.enabled and self.replicas.get(f'work-static:{t.line}:{f}'))]      # the relay brings these
+            lack = {self.pool_of.get(h, 'pool:' + h) for (h, f), exp in list(self.host_missing_files.items()) if exp > now and f in files}
+            if lack:
+                pools = (pools if pools is not None else frozenset(self.pool_of.values())) - lack
+        port = self.is_portable(t)
+        dep_local_active = t.hdr.get('dep_local') == '1'
+        gate_relaxed = False
+        if dep_local_active and not port and self.is_pure_gate_after(t, parents):
+            gate_relaxed = True
+            if not t.hdr.get('gate_dep_relaxed'):
+                t.hdr['gate_dep_relaxed'] = list(t.after)
+                self.log('DEP_LOCAL_GATE_RELAXED', task=t.id, parents=list(t.after))
+        if dep_local_active and not port and not gate_relaxed:          # Portable tasks treat dep_local as soft preference below
+            phosts = {self.done_host.get(p) for p in t.after}
+            local = {(self.pools_of.get(h) or [self.pool_of.get(h, 'pool:' + h)])[0] for h in phosts if h}
+            # Expand parent locality across shared-FS sibling pools (relay.shared_fs) so explicit multi-pool
+            # shared-FS pins are never shrunk to only the parent's single host pool.
+            for grp in ((self.cfg.get('relay') or {}).get('shared_fs') or ()):
+                gpools = set(grp.get('pools') or ()) if isinstance(grp, dict) else set()
+                if gpools and (local & gpools):
+                    local |= gpools
+            if COLAB_POOL in local:              # Colab parent outputs land on hub-host XP_WORK
+                local.add(COLAB_RELAY_POOL)
+            if local:
+                # Explicit hard pool pins take precedence over parent locality so a pinned task is not diverted off its data pool.
+                if pools is None:
+                    pools = frozenset(local)
+                elif local & pools:
+                    pools = frozenset(local & pools)
+        prefer, extra_in = frozenset(t.prefer), ()
+        if t.hdr.get('dep_prefer') == '1' or ((port or gate_relaxed) and dep_local_active):   # Treat parent pool as soft preference
+            prefer = prefer | {(self.pools_of.get(h) or [self.pool_of.get(h, 'pool:' + h)])[0] for h in
+                               (self.done_host.get(p) for p in t.after) if h}
+        csha_chk = str((t.hdr or {}).get('code_sha') or '').strip()
+        if self.relay.enabled and csha_chk and self.code_bytes(csha_chk) <= 0 and not (t.hdr or {}).get('git_commit'):
+            known_cp = self.code_pools().get(csha_chk, set())
+            if not known_cp:
+                self.port_wait[t.id] = self.code_gate_hold(t, csha_chk, now)
+                return None
+            self.code_gate_clear(t)
+            pools = (pools if pools is not None else frozenset(self.pool_of.values())) & frozenset(known_cp)
+        elif (t.hdr or {}).get('code_gate_since'):
+            self.code_gate_clear(t)
+        if port:                                      # Portable task: resolve checkpoints/artifacts/envs as relayable inputs
+            ids, restrict, block = self.resolve_inputs(t, now)
+            if block and block.startswith('needs_files') and self.nf_gate_expired(t, now, block):
+                ids, restrict, block = self.resolve_inputs(t, now)
+            if block:
+                self.port_wait[t.id] = block
+                return None
+            self.nf_gate_clear(t)
+            self.port_wait.pop(t.id, None)
+            extra_in = tuple(x for x in ids if x not in t.artifacts_in)
+            if extra_in:
+                pools = self._with_inputs(extra_in, pools)
+            if restrict is not None:
+                pools = (pools if pools is not None else frozenset(self.pool_of.values())) & frozenset(restrict)
+        elif self.relay.enabled:
+            nf_ids, _, nf_block = self.resolve_needs_files(t, now)
+            if nf_block and not self.nf_gate_expired(t, now, nf_block):
+                self.port_wait[t.id] = nf_block
+                return None
+            if nf_block:
+                nf_ids = ()
+            else:
+                self.nf_gate_clear(t)
+            self.port_wait.pop(t.id, None)
+            if nf_ids:
+                extra_in = tuple(x for x in nf_ids if x not in t.artifacts_in)
+                if extra_in:
+                    pools = self._with_inputs(extra_in, pools)
+        if not port and t.after:                      # Inherit parent declared # outputs= for artifact locality
+            inh_ids, inh_pools, inh_pref = self.inherit_after_outputs(t, parents, now)
+            if inh_pref:
+                prefer = prefer | inh_pref
+            if inh_ids:
+                merged_extra = tuple(x for x in list(extra_in) + list(inh_ids) if x not in t.artifacts_in)
+                extra_in = tuple(dict.fromkeys(merged_extra))
+                if extra_in and self.relay.enabled:
+                    pools = self._with_inputs(extra_in, pools)
+            if inh_pools:
+                if pools is None:
+                    pools = inh_pools
+                elif pools & inh_pools:
+                    pools = frozenset(pools & inh_pools)
+        return pools, prefer, extra_in
+
+    def _with_inputs(self, inputs, pools):
+        """Of `pools`, those that have all inputs, and those that the relay can copy them to."""
+        allp = frozenset(self.pool_of.values())
+        have = frozenset.intersection(*[frozenset(self.replicas.get(x) or {}) for x in inputs])
+        reach = frozenset(p for p in allp if self.relay.reachable(p)) | have
+        # Colab gets its inputs from the machine of the Hub, and builds environments itself. ColabProvider has the last word.
+        if COLAB_POOL in allp:
+            reach = reach | {COLAB_POOL}
+        return (pools if pools is not None else allp) & reach
+
+    def _snapshot_artifacts(self, ready):
+        """Size and privacy of all artifacts, and the pools that have them, including the code of the jobs that could start."""
         # 4th tuple element indicates whether the artifact can be staged via relay
         arts = {k: (a.bytes, a.privacy_tier, frozenset(a.whitelist) if a.whitelist else None, self.stageable(k, a)) for k, a in self.artifacts.items()}
         reps = {k: frozenset(v) for k, v in self.replicas.items()}
@@ -390,11 +431,18 @@ class HubSnapshotMixin:
                     sha = x[5:]
                     arts[x] = (self.code_bytes(sha), 'normal', None, False)
                     reps[x] = frozenset({self.cfg.get('colab_relay_pool', COLAB_RELAY_POOL)} | cpools.get(sha, set()))
+        return arts, reps
+
+    def _bandwidths(self):
         # Prefer measured relay bandwidth (and direct/shared bypasses); fall back to static hub.json['bw']
         bw = self.relay.bw_table() if self.relay.enabled else {}
         for k, v in (self.cfg.get('bw') or {}).items():
             if not self.relay.enabled or (k not in self.relay.bw and f'{k}@direct' not in bw and f'{k}@shared' not in bw):
                 bw[k] = v
+        return bw
+
+    def _quotas(self):
+        """How many GPUs each `quota_group` may have at the same time. The policy goes before hub.json."""
         quotas = dict(self.cfg.get('quotas', {}))
         bk = self.policy.get('booking') or {}
         group_cards = bk.get('group_cards') if isinstance(bk.get('group_cards'), dict) else {}
@@ -410,17 +458,17 @@ class HubSnapshotMixin:
                 mc = mcfg.get('max_cards')
                 if isinstance(mc, int) and not isinstance(mc, bool) and mc >= 0:
                     quotas[mname] = mc
+        return quotas
+
+    @staticmethod
+    def _paired_slowdown(stats):
+        """How much jobs slow each other down on one GPU: for two families, or else for their kinds."""
         ps_merged = {tier: dict(fmap) for tier, fmap in (stats.get('paired_slowdown') or {}).items()}
         for tier, fbmap in (stats.get('paired_slowdown_fallback') or {}).items():
             dst = ps_merged.setdefault(tier, {})
             for k, v in (fbmap or {}).items():
                 dst.setdefault(k, v)
-        return Snapshot(tuple(slots), hosts, tuple(ready), tuple(runs), quotas,
-                        dict(self.policy.get('line_weights', {})), arts, reps,
-                        frozenset(self.staging), bw, dict(self.cfg.get('tier_speed', {})),
-                        self.solver_params(now, active_policy), self.thru_stats(now),
-                        fam_sm=self.family_sm(running), slot_util=self.slot_util(now), desc=self.descendants(),
-                        paired_slowdown=ps_merged)
+        return ps_merged
 
     def descendants(self):
         """Count active transitive downstream tasks (via after) per task for critical-path priority."""

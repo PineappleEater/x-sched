@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import dataclasses
+import difflib
 import os
 import subprocess
 import sys
@@ -11,7 +12,7 @@ from ..providers.colab import COLAB_POOL, COLAB_RELAY_POOL
 from .hub_attempts import SENT_CODE
 from .hub_http import task_doc
 from .lifecycle import transition_task
-from .schema import ALIVE, Artifact, TERMINAL, to_doc
+from .schema import ALIVE, Artifact, norm_pool_token, TERMINAL, to_doc
 
 
 class HubOpsMixin:
@@ -128,7 +129,7 @@ class HubOpsMixin:
     def op_family(self, family, action, reason=None, kind=None, *, expected=None):
         # The guard reads ownership before writing. Compare again inside the Hub's
         # serialized operation so a concurrent operator or breaker always wins.
-        if expected is not None and self.fam_hold.get(family) != expected.get('hold'):
+        if expected is not None and self.breaker.fam_hold.get(family) != expected.get('hold'):
             return dict(family=family, conflict=True, held=False, resumed=False)
         if action == 'resume':
             return self.breaker.resume(family)
@@ -136,11 +137,10 @@ class HubOpsMixin:
             return self.colab.reset_family(family)
         if action == 'hold':
             return self.breaker.hold(family, reason=reason, kind=kind)
-        return dict(holds=self.fam_hold)
+        return dict(holds=self.breaker.fam_hold)
 
     def _resolve_migrate_targets(self, raw_vals):
         """Resolve migrate targets distinguishing host names (host:<name> or known host) from pool names (pool:<id>)."""
-        from .schema import norm_pool_token
         seq = raw_vals.split(',') if isinstance(raw_vals, str) else list(raw_vals or ())
         tokens = []
         for item in seq:
@@ -293,7 +293,6 @@ class HubOpsMixin:
                 if has_cluster and not r.get('allow_unknown_pool'):
                     known = self.known_pools()
                     if eff_pool not in known:
-                        import difflib
                         close = difflib.get_close_matches(str(eff_pool), sorted(known), n=1, cutoff=0.5)
                         hint = f" (did you mean {close[0]}?)" if close else ''
                         raise ValueError(f"unknown pool '{r['pool']}'{hint}; known pools: {sorted(known)}")

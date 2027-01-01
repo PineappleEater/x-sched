@@ -43,12 +43,8 @@ class HubCodeMixin:
                     os.unlink(fp)
                     removed += 1
                     freed += st.st_size
-                    c = self.__dict__.get('_code_bytes')
-                    if isinstance(c, dict):
-                        c.pop(sha, None)
-                    cm = self.__dict__.get('_code_members')
-                    if isinstance(cm, dict):
-                        cm.pop(sha, None)
+                    self._code_bytes.pop(sha, None)
+                    self._code_members.pop(sha, None)
             except OSError:
                 continue
         if removed:
@@ -91,13 +87,13 @@ class HubCodeMixin:
             with open(p + '.tmp', 'wb') as f:
                 f.write(data)
             os.replace(p + '.tmp', p)
-        self.__dict__.setdefault('_code_bytes', {})[sha] = len(data)
-        self.__dict__.setdefault('_code_members', {})[sha] = members
+        self._code_bytes[sha] = len(data)
+        self._code_members[sha] = members
         return dict(sha=sha, bytes=len(data))
 
     def code_bytes(self, sha):
         """Return cached size in bytes of code snapshot <sha>.tgz, or 0 if absent."""
-        c = self.__dict__.setdefault('_code_bytes', {})
+        c = self._code_bytes
         if sha not in c:
             try:
                 c[sha] = os.path.getsize(self.code_path(sha))
@@ -106,7 +102,7 @@ class HubCodeMixin:
         return c[sha]
 
     def code_members(self, sha) -> frozenset[str]:
-        cm = self.__dict__.setdefault('_code_members', {})
+        cm = self._code_members
         if sha not in cm:
             try:
                 with open(self.code_path(sha), 'rb') as f:

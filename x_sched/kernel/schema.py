@@ -6,6 +6,7 @@ from typing import NamedTuple
 
 from . import workdir
 from .lifecycle import LEGACY_HDR_STATUS_KEYS, TaskHdr, TaskStatus, split_spec_and_status
+from .script_paths import OUTPUTS_NONE_TOKENS
 
 
 # ---------------------------------------------------------------- Snapshots & decisions (immutable, read-only for solver)
@@ -411,9 +412,6 @@ def norm_pools(items, pools_of_host=None) -> list[str]:
             if p and p not in out:
                 out.append(p)
     return sorted(out)
-
-
-OUTPUTS_NONE_TOKENS = frozenset({'none', 'null', 'nil', '-', 'n/a', 'na'})
 
 
 def clean_outputs_list(raw):

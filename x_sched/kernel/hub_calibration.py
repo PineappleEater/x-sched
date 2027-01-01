@@ -96,7 +96,7 @@ class HubCalibrationMixin:
                         par=par, waves=waves, after=sorted(deps)[:5], eta_lo=round(now + lo), eta_hi=round(now + max(hi, lo)))
 
     def _runstats(self, now):
-        checked, stats = getattr(self, '_runstats_cache', (float('-inf'), {}))
+        checked, stats = self._runstats_cache
         if now - checked >= 60:
             try:
                 path = self.cfg.get('runstats_path', runstats.OUT_DEFAULT)
@@ -156,10 +156,9 @@ class HubCalibrationMixin:
             if metric == 'vram_gib' and not use_vram:
                 continue
             if declared > 0 and measured > 0 and max(declared, measured) > 2 * min(declared, measured):
-                seen = self.__dict__.setdefault('_runstats_warned', {})
                 key = (t.id, metric)
-                if seen.get(key) != (declared, measured):
-                    seen[key] = declared, measured
+                if self._runstats_warned.get(key) != (declared, measured):
+                    self._runstats_warned[key] = declared, measured
                     self.log('MEASURED_ESTIMATE_OVERRIDE', task=t.id, family=fam_key(t), metric=metric,
                              declared=declared, measured=measured,
                              hint='verify workload vs family history; set # measured_estimates_exempt=<reason> to keep declared values')
@@ -170,7 +169,7 @@ class HubCalibrationMixin:
         rp = str(rec_path or '').strip()
         if not rp:
             return None
-        cache = self.__dict__.setdefault('_rec_busy_cache', {})
+        cache = self._rec_busy_cache
         now = time.time()
         root = str(self.cfg.get('workspace') or os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
         full = rp if os.path.isabs(rp) else os.path.join(root, rp)

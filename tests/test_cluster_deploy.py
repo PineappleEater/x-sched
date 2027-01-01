@@ -308,7 +308,7 @@ class ClusterConfigAndDeployTests(unittest.TestCase):
             "class DummyHub(hub_outputs.HubOutputsMixin):\n"
             "    def __init__(self):\n"
             "        self.cfg = {'relay': {'home_alias': {'pool:shared': 'pool:main'}}}\n"
-            "        self.relay = types.SimpleNamespace(pools={'pool:main': {'work': '/tmp'}})\n"
+            "        self.relay, self.pool_of = types.SimpleNamespace(pools={'pool:main': {'work': '/tmp'}}), {}\n"
             "    def line_home(self, line): return 'pool:fallback'\n"
             "t = types.SimpleNamespace(id='j1', line='ml', hdr={'home': 'pool:shared'})\n"
             "assert DummyHub().task_home(t) == 'pool:main'\n"

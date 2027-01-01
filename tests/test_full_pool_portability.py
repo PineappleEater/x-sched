@@ -365,7 +365,7 @@ class ColabExpiryAndNoPrivacyTests(unittest.TestCase):
                 ],
             }
         }
-        plan = self.hub.colab_expiry_plan(self.now)
+        plan = self.hub.colab.expiry_plan(now=self.now)
         self.assertGreaterEqual(plan['urgency'], 0.85)
         self.assertEqual(plan['score_mult'], 0.005)
         self.assertTrue(plan['burn'])
@@ -395,7 +395,7 @@ class ColabExpiryAndNoPrivacyTests(unittest.TestCase):
 
         # Far-out tranche only -> gentle pacing, NOT emergency A100 burn
         self.hub.policy['colab']['tranches'] = [{'id': 'b2', 'remaining_cu': 200.0, 'expires_at': exp_far}]
-        plan_far = self.hub.colab_expiry_plan(self.now)
+        plan_far = self.hub.colab.expiry_plan(now=self.now)
         self.assertLess(plan_far['urgency'], 0.35)
         self.assertFalse(plan_far['burn'])
         self.assertFalse(plan_far['open_a100'])
@@ -477,10 +477,10 @@ class ColabExpiryAndNoPrivacyTests(unittest.TestCase):
         tv = next(x for x in snap.tasks if x.id == 'open-all-job')
         self.assertIsNone(solver.effective_pools(snap, tv))
 
-        # 4. colab_auto_check passes & colab_script rewrites hardcoded path -> $XP_DATA/sealed_ds
-        self.assertEqual(self.hub.colab_why.get('open-all-job'), '')
-        self.assertIn('open-all-job', self.hub.colab_auto)
-        cscript = self.hub.colab_script(t)
+        # 4. auto_check passes & script_for rewrites hardcoded path -> $XP_DATA/sealed_ds
+        self.assertEqual(self.hub.colab.why.get('open-all-job'), '')
+        self.assertIn('open-all-job', self.hub.colab.auto)
+        cscript = self.hub.colab.script_for(t)
         self.assertIn('--data="$XP_DATA/sealed_ds/cohort.csv"', cscript)
 
         # 5. colab.safe_rel allows test/private/mimic when no_privacy_rules=True, still blocks .ssh/id_ed25519
@@ -540,8 +540,8 @@ class ColabExpiryAndNoPrivacyTests(unittest.TestCase):
         snap = self.hub.build_snapshot(self.now)
         tv = next(x for x in snap.tasks if x.id == 'pii-raw-job')
         self.assertEqual(solver.effective_pools(snap, tv), frozenset({'pool:a'}))
-        self.assertNotIn('pii-raw-job', self.hub.colab_auto)
-        self.assertTrue(self.hub.colab_hard_block(t, self.hub.policy['colab'], self.now))
+        self.assertNotIn('pii-raw-job', self.hub.colab.auto)
+        self.assertTrue(self.hub.colab.hard_block(t, self.hub.policy['colab'], self.now))
         self.hub.relay.enabled = True
         self.hub.relay.rc['drive_auto_archive_runs'] = True
         fake_art = schema.Artifact('work:pii-raw-job', 'abc', 123, 'restricted', 'work', ['pool:a'], rels=['out.json'])

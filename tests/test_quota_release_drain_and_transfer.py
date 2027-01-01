@@ -103,9 +103,9 @@ class QuotaReleaseDrainTransferTests(unittest.TestCase):
             ], now)
             self.assertIn("LINT_AFTER_POOL_OR_NEEDS", (res.get("warnings") or {}).get("down-s1", ""))
 
-            hub.fam_hold["down"] = {"since": now, "reason": "IMPORT_ERR: missing", "n": 2, "line": "alpha", "kind": "import"}
+            hub.breaker.fam_hold["down"] = {"since": now, "reason": "IMPORT_ERR: missing", "n": 2, "line": "alpha", "kind": "import"}
             hub.op_cancel("down-s1", now + 1)
-            self.assertNotIn("down", hub.fam_hold)
+            self.assertNotIn("down", hub.breaker.fam_hold)
 
     def test_d_state_scan_and_resumable_transfer_and_drive_fallback(self):
         with tempfile.TemporaryDirectory() as td:

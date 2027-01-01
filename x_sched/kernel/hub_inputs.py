@@ -7,6 +7,7 @@ from __future__ import annotations
 import os
 
 from . import script_paths
+from .schema import Artifact
 from .workdir import placed
 
 ABSENT = (3, 4)                 # results of `relay.manifest_script`: a file or the whole workspace is not there
@@ -33,7 +34,7 @@ class HubInputsMixin:
             p = self.tasks.get(pid)
             if p and script_paths.under(rel, self.task_outputs(p)):
                 return pid
-        idx = getattr(self, '_prod_idx', None)
+        idx = self._prod_idx
         if idx is None or self._prod_n != len(self.tasks):
             idx = {}
             for x in self.tasks.values():
@@ -69,8 +70,8 @@ class HubInputsMixin:
             return []
         outs = self.task_outputs(t)
         csha = str(h.get('code_sha') or '').strip()
-        has_blob = bool(csha and hasattr(self, 'code_bytes') and self.code_bytes(csha) > 0)
-        members = self.code_members(csha) if has_blob and hasattr(self, 'code_members') else frozenset()
+        has_blob = bool(csha and self.code_bytes(csha) > 0)
+        members = self.code_members(csha) if has_blob else frozenset()
         code_dirs = [c.rstrip('/') for c in (h.get('code') or []) if c]
         out = []
         for raw in raw_list:
@@ -215,10 +216,7 @@ class HubInputsMixin:
             self.log('code_snapshot_gate_timeout', task=t.id, line=t.line, code_sha=csha[:16], waited_s=waited)
             msg = (f"{t.id} code snapshot {csha[:12]} missing on hub and all pools for >{max(1, waited // 60)}m; keeping task held "
                    f"(resubmit to re-upload the snapshot or cancel the task)")
-            if hasattr(self, 'alert_line'):
-                self.alert_line(t.line, msg, where=ctrl, dedup=f'code-gate-{t.id}')
-            else:
-                self.alert(f'[{t.line}] {msg}', ctrl)
+            self.alert_line(t.line, msg, where=ctrl, dedup=f'code-gate-{t.id}')
         return f'code snapshot {csha[:12]} not ready on hub (waited {waited // 60}m)'
 
     def code_gate_clear(self, t):
@@ -338,7 +336,6 @@ class HubInputsMixin:
         return next((reps[p] for p in [s.pool] + list(self.pools_of.get(s.host, [])) if p in reps), '')
 
     def ensure_env_artifact(self, tag, reps):
-        from .schema import Artifact
         aid = 'env:' + tag
         a = self.artifacts.get(aid)
         if a is None:
@@ -351,7 +348,7 @@ class HubInputsMixin:
 
     def request_measure(self, aid, pool, rels, kind, now, task=None, allow_partial=False, min_mtime=0,
                         strict_after=0, verify_mtime=True):
-        if now < self.port_cool.get(aid, 0) or not self.relay.reachable(pool) or (hasattr(self, 'pool_standby_off') and self.pool_standby_off(pool, now)):
+        if now < self.port_cool.get(aid, 0) or not self.relay.reachable(pool) or self.pool_standby_off(pool, now):
             return False
         item = dict(aid=aid, rels=list(rels), root='work', kind=kind, task=task, allow_partial=bool(allow_partial))
         if min_mtime and int(min_mtime) > 0:
@@ -366,8 +363,8 @@ class HubInputsMixin:
         """Return whether the solver may plan staging for artifact `aid`."""
         if not self.relay.enabled:
             return True                       # Without relay enabled, fall back to allow_stage agent-side pulls
-        hard_ex = bool(hasattr(self, 'is_hard_excluded_artifact') and self.is_hard_excluded_artifact(aid, a))
-        no_priv = bool(hasattr(self, 'no_privacy_rules') and self.no_privacy_rules()) and not hard_ex
+        hard_ex = self.is_hard_excluded_artifact(aid, a)
+        no_priv = self.no_privacy_rules() and not hard_ex
         if hard_ex or (not no_priv and a.privacy_tier == 'restricted'):        # Restricted/hard-excluded artifacts stay within whitelist pools, never on Drive
             wl = set(a.whitelist or [])
             return bool(wl) and not (wl <= DRIVE)

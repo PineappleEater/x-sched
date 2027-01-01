@@ -27,6 +27,7 @@ import unicodedata
 
 from ..cluster import cluster_json
 from . import relay_commands, relay_drive, relay_runner, resumable_transfer as _transfer
+from .remote_exec import bounded_command
 
 SMALL_BYTES = 64 * 2**20
 URGENT_PURPOSES = ('stage', 'manual')
@@ -586,10 +587,10 @@ class Relay(relay_drive.RelayDriveMixin):
                     enc = f"{relay_commands.delta_tar_cmd('enc', pys)} | {enc}"
                     dec = f"{dec} | {relay_commands.delta_tar_cmd('dec', pyd)}"
                     cz = cz + '+tdelta'
-        tar_setup, tar_c, tar_clean, uses_tar_list = relay_commands._tar_c_parts(rels)
+        tar_setup, tar_c, tar_clean, uses_tar_list = relay_commands.pack_parts(rels)
         # Use --skip-old-files instead of --keep-old-files so partial retries skip existing files without exiting 2;
         # post-transfer SHA verification catches any content discrepancy.
-        untar = relay_commands._untar_cmd(rels, ' $K' if add_only else '')
+        untar = relay_commands.unpack_cmd(rels, ' $K' if add_only else '')
         probe = ('K=$(tar --skip-old-files -cf /dev/null /dev/null 2>/dev/null && echo --skip-old-files || echo -k); '
                  if add_only else '')                     # GNU tar uses --skip-old-files; bsdtar uses -k
         resumed = None
@@ -718,7 +719,6 @@ class Relay(relay_drive.RelayDriveMixin):
             ssh = 'ssh' + (' -n' if mode == 'pull' else '') + f' -i {relay_commands.qpath(cfg["key"])}' + \
                   ''.join(f' -o {q(o)}' for o in opts) + ' ' + ' '.join(q(a) for a in shlex.split(cfg['target']))
             far_tmo = max(5, int(math.ceil(float(self.timeout_s or 600))) + 5)
-            from .remote_exec import bounded_command
 
             def far_wrap(command):
                 return bounded_command(command, far_tmo, kill_after=30)

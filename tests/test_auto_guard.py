@@ -99,7 +99,7 @@ class AutoGuardTests(unittest.TestCase):
 
     def test_guard_cannot_overwrite_or_clear_a_concurrent_operator_hold(self):
         from x_sched.kernel.hub import Hub
-        target = mock.Mock(fam_hold={"train": {"reason": "manual"}})
+        target = mock.Mock(breaker=mock.Mock(fam_hold={"train": {"reason": "manual"}}))
         for op, expected in (("hold", None), ("resume", {"kind": "perf", "reason": "gpu_idle_guard: idle"})):
             result = Hub.op_family(target, "train", op, expected={"hold": expected})
             self.assertTrue(result["conflict"])

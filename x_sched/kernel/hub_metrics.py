@@ -27,6 +27,19 @@ def _dispatched_runs(decisions):
     }
 
 
+def new_shadow_counters() -> dict:
+    return dict(
+        rounds=0,
+        diff_rounds=0,
+        error_rounds=0,
+        active_ms_sum=0.0,
+        shadow_ms_sum=0.0,
+        recent_diffs=collections.deque(maxlen=SHADOW_DIFF_CAP),
+        active_scoring='',
+        shadow_scoring='',
+    )
+
+
 class HubMetricsMixin:
     def load_samples(self, now):
         """Reload recent 14-day throughput, card-util, and family calibration samples on restart."""
@@ -136,29 +149,13 @@ class HubMetricsMixin:
         return out + self.portable_advice()
 
     # ------------------------------------------------------------ Solver shadow-mode comparison & /v1/metrics
-    def _shadow_state(self) -> dict:
-        st = getattr(self, '_shadow', None)
-        if st is None:
-            st = dict(
-                rounds=0,
-                diff_rounds=0,
-                error_rounds=0,
-                active_ms_sum=0.0,
-                shadow_ms_sum=0.0,
-                recent_diffs=collections.deque(maxlen=SHADOW_DIFF_CAP),
-                active_scoring='',
-                shadow_scoring='',
-            )
-            self._shadow = st
-        return st
-
     def run_solver_shadow(self, snap, now: float, active_decisions, active_ms: float) -> None:
         """Run an alternate scoring mode in shadow without mutating live state or applying shadow decisions."""
         shadow_mode = str(self.cfg.get('solver_shadow') or '').strip()
         active_mode = str((snap.params or {}).get('scoring') or solver.DEFAULTS['scoring']).strip()
         if not shadow_mode or shadow_mode == active_mode:
             return
-        st = self._shadow_state()
+        st = self._shadow
         st['active_scoring'] = active_mode
         st['shadow_scoring'] = shadow_mode
         saved_starve = dict(solver.LAST_STARVE)
@@ -203,7 +200,7 @@ class HubMetricsMixin:
 
     def shadow_stats(self) -> dict:
         """Return rolling solver shadow-mode counters and up to 50 recent dispatch diffs."""
-        st = self._shadow_state()
+        st = self._shadow
         shadow_cfg = str(self.cfg.get('solver_shadow') or '').strip()
         active_cfg = st['active_scoring'] or str((self.cfg.get('solver') or {}).get('scoring') or solver.DEFAULTS['scoring'])
         rounds = int(st['rounds'])

@@ -58,7 +58,7 @@ class BuildStats(unittest.TestCase):
     def test_measured_estimates_and_override_events(self):
         stats = RS.build_stats(self.tasks, self.atts, [], self.tiers, {}, [], [], NOW)
         h = H.Hub.__new__(H.Hub)
-        h.log = mock.Mock()
+        h.log, h._runstats_warned = mock.Mock(), {}
         t = schema.Task(id="vision-a-s8", line="vision", script="", family="vision-a",
                         est_s=1200, req=schema.Req(8), hdr={"_measured_vram": True})
         entry = stats["families"][schema.fam_key(t)]

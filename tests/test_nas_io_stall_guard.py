@@ -227,7 +227,7 @@ class NasIoStallGuardTests(unittest.TestCase):
             f.write(lock_bytes)
         want = hashlib.sha256(lock_bytes).hexdigest()
         h = H.Hub.__new__(H.Hub)
-        h.cfg = {'envs_dir': envs_dir}
+        h.cfg, h._env_lock_sha_cache = {'envs_dir': envs_dir}, {}
         self.assertEqual(h.env_lock_sha('demo-env'), want)
         self.assertEqual(h.env_lock_sha('missing-env'), '')
         self.assertEqual(h.env_lock_sha(''), '')

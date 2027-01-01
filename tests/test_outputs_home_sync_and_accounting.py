@@ -84,7 +84,7 @@ class OutputsHomeSyncAccountingTests(unittest.TestCase):
             a = run_att(self.hub, t, 'b/0', self.now - 100 + i)
             self.hub.end_attempt(a, 143, self.now + i, 'HOST_OOM_PREVENTED')
             self.assertEqual((a.receipt or {}).get('failure_class'), 'infra')
-        self.assertNotIn(t.family, self.hub.fam_hold)
+        self.assertNotIn(t.family, self.hub.breaker.fam_hold)
 
         self.assertNotEqual(schema.calib_key('exp-p3r3-d2'), schema.calib_key('exp-p3r2-d2'))
         t_old = submit(self.hub, 'exp-v-s0', self.now, gpu_gib=14.0, code_sha='aaa')

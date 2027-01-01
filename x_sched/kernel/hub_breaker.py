@@ -16,7 +16,7 @@ from typing import Callable
 from .schema import TERMINAL
 
 
-def _family_hold_submit_warning(family, fam_hold):
+def held_family_warning(family, fam_hold):
     """Return a clear submit warning when a newly submitted task inherits an active family_hold."""
     if not family or not isinstance(fam_hold, dict):
         return ''
