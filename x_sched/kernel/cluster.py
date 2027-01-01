@@ -342,11 +342,16 @@ def colab_settings(profile: dict | None = None) -> dict[str, object]:
 
 def script_path_guard(profile: dict | None = None) -> bool:
     """Whether path names such as `test`, `private` or `keys` mark data that jobs must not read or send elsewhere."""
+    return profile_switch("script_path_guard", profile)
+
+
+def profile_switch(key: str, profile: dict | None = None) -> bool:
+    """A rule that the policy profile turns on or off, unless `defaults` or `hub_extra` in cluster.json do."""
     prof = load_cluster_profile() if profile is None else profile
     extra = prof.get("hub_extra") if isinstance(prof.get("hub_extra"), dict) else {}
-    own = extra.get("script_path_guard", (prof.get("defaults") or {}).get("script_path_guard"))
+    own = extra.get(key, (prof.get("defaults") or {}).get(key))
     name = policy_profiles.resolve_policy(cluster_profile=prof, hub_cfg=extra, env={})["policy_profile"]
-    return bool(policy_profiles.PROFILES[name]["script_path_guard"] if own is None else own)
+    return bool(policy_profiles.PROFILES[name][key] if own is None else own)
 
 
 def ssh_gate_group(alias: str, profile: dict | None = None) -> str:
@@ -454,6 +459,10 @@ def scaffold_cluster_doc(
     }
 
 
+class ClusterConfigError(ValueError):
+    """cluster.json has a mistake that its author can correct."""
+
+
 class ClusterConfigMissing(FileNotFoundError):
     """No cluster.json to work from: an expected situation on a fresh machine."""
 
@@ -467,7 +476,32 @@ def _load_doc_and_source(doc_or_path: dict | str | os.PathLike[str] | None) -> t
             f"cluster config not found: {doc_or_path}. Check the path, or run `x-sched up` to create the default cluster.")
     if p is None:
         raise ClusterConfigMissing("no cluster.json found. Run `x-sched up` first, or pass the path to cluster.json.")
-    return json.loads(p.read_text(encoding="utf-8")), p
+    try:
+        doc = json.loads(p.read_text(encoding="utf-8"))
+    except ValueError as e:
+        raise ClusterConfigError(f"{p} is not valid JSON: {e}") from None
+    if not isinstance(doc, dict):
+        raise ClusterConfigError(f"{p} has to begin with {{ and end with }}")
+    return doc, p
+
+
+def _check_node(h: str, node: dict) -> None:
+    """People write these settings by hand. "50GB" would end in a traceback here, or stop the agent."""
+    wrong = lambda key, want, value: ClusterConfigError(f"In cluster.json, {key} has to be {want}, not {json.dumps(value)}")
+    if not isinstance(node, dict):
+        raise wrong(f"node {h}", f'like {{"ssh": "{h}"}}', node)
+    floors, gpus = node.get("disk_floors_gib") or {}, node.get("gpus")
+    if not isinstance(floors, dict):
+        raise wrong(f"disk_floors_gib of node {h}", 'like {"/data": 50}', floors)
+    numbers = {k: node.get(k) for k in ("cpu", "ram_gib", "mem_floor_gib", "disk_floor_gib", "tunnel_port", "gpu_total_gib")}
+    numbers.update({f'disk_floors_gib "{path}"': v for path, v in floors.items()})
+    for i, g in gpus.items() if isinstance(gpus, dict) else ():
+        numbers.update({f'{k} of GPU {i}': g.get(k) for k in ("total_gib", "limit_gib")} if isinstance(g, dict) else {f"GPU {i}": g})
+    for key, value in numbers.items():
+        try:
+            float(value or 0)
+        except (TypeError, ValueError):
+            raise wrong(f"{key} of node {h}", "a number", value) from None
 
 
 _LINE_PALETTE = (("#3987e5", "#2a78d6"), ("#d95926", "#eb6834"), ("#199e70", "#1baf7a"), ("#c98500", "#eda100"),
@@ -546,6 +580,7 @@ def render_cluster(doc_or_path: dict | str | os.PathLike[str], dry_run: bool = F
     agent_cfgs: dict[str, dict] = {}
 
     for h, ncfg in raw_nodes.items():
+        _check_node(h, ncfg or {})
         ncfg = dict(ncfg or {})
         ssh_target = str(ncfg.get("ssh") or "").strip()
         is_local = (ssh_target == "")
@@ -592,7 +627,8 @@ def render_cluster(doc_or_path: dict | str | os.PathLike[str], dry_run: bool = F
             "cpu": int(ncfg.get("cpu") or (os.cpu_count() or 8)),
             "ram_gib": ram_gib,
             "mem_floor_gib": float(ncfg.get("mem_floor_gib", default_mem_floor)),
-            "disk_floor_gib": float(ncfg.get("disk_floor_gib", 5.0 if is_local else 20.0)),
+            "disk_path": work_dir,
+            "disk_min_gb": float(ncfg.get("disk_floor_gib", 1.0)),
             "auto_update": bool(ncfg.get("auto_update", defaults.get("auto_update", True))),
         }
         if ncfg.get("shared_pools"):
@@ -604,7 +640,7 @@ def render_cluster(doc_or_path: dict | str | os.PathLike[str], dry_run: bool = F
         if ncfg.get("capabilities"):
             acfg["capabilities"] = list(ncfg["capabilities"])
         if ncfg.get("disk_floors_gib"):
-            acfg["disk_floors_gib"] = dict(ncfg["disk_floors_gib"])
+            acfg["extra_disk_floors"] = {path: float(v or 0) for path, v in ncfg["disk_floors_gib"].items()}
         # GPU inventory probed by `x-sched node add` / first-run `up` must reach the agent, otherwise it registers zero GPU slots.
         if isinstance(ncfg.get("gpus"), dict) and ncfg["gpus"]:
             acfg["gpus"] = {str(i): (dict(v) if isinstance(v, dict) else {"limit_gib": float(v)}) for i, v in ncfg["gpus"].items()}
@@ -686,6 +722,7 @@ def render_cluster(doc_or_path: dict | str | os.PathLike[str], dry_run: bool = F
         "perf_gate_mode": gate_mode,
         "pin_gate_mode": pin_mode,
         "script_path_guard": script_path_guard(doc),
+        "strict_outputs": profile_switch("strict_outputs", doc),
         "admins": ["admin", "panel"],
         "keys": {who: str(keys_dir / f"{who}.key") for who in key_principals},
         "pools_of_host": pools_of_host,
@@ -966,6 +1003,7 @@ def _spawn_daemon(cmd: list[str], log_file: Path, pid_file: Path, env: dict | No
 _OWN = ("-o", "ControlMaster=no", "-o", "ControlPath=none")
 _USE_SHARED: set[str] = set()                        # servers that want more than a key
 _DENIED = re.compile(r"permission denied|host key verification failed|identification has changed|authentication fail", re.I)
+_SILENT = "SSH ended without a reason"               # like the one on a jump host with `ssh -q` or `LogLevel QUIET`, whatever went wrong there
 
 
 def _ssh(ssh_bin: str, ssh_host: str, command: str, timeout: float, stdin: str = "", options: tuple[str, ...] = ()) -> subprocess.CompletedProcess:
@@ -1303,7 +1341,7 @@ def _bootstrap_remote_agent(
             "host": host,
             "ssh": ssh_target,
             "ok": False,
-            "error": (said := ((cp.stderr.strip() or cp.stdout.strip()).splitlines() or [f"exit code {cp.returncode}"])[-1][-300:]),
+            "error": (said := ((cp.stderr.strip() or cp.stdout.strip()).splitlines() or [_SILENT if cp.returncode == 255 else f"exit code {cp.returncode}"])[-1][-300:]),
             "login": login_result(said) if cp.returncode == 255 else "ok",
         }
     for line in reversed(cp.stdout.strip().splitlines()):
@@ -1348,12 +1386,12 @@ def login(ssh_host: str, ssh_bin: str = "ssh") -> str:
         return "SSH did not answer in 20 seconds"
     except OSError as e:
         return str(e)
-    return ((r.stderr.strip() or "SSH could not connect").splitlines()[-1].strip()[-240:]) if r.returncode == 255 else ""
+    return ((r.stderr.strip() or _SILENT).splitlines()[-1].strip()[-240:]) if r.returncode == 255 else ""
 
 
 def login_result(error: str) -> str:
-    """'ok', 'refused' if the server turned us away, or 'failed' if it could not be reached."""
-    return "refused" if _DENIED.search(error) else "failed" if error else "ok"
+    """'ok', 'refused' if the server turned us away or may have done so, or 'failed' if it could not be reached."""
+    return "refused" if error == _SILENT or _DENIED.search(error) else "failed" if error else "ok"
 
 
 def offline_nodes(state_dir: Path, heard: dict[str, float] | None = None) -> dict[str, dict]:
@@ -1944,7 +1982,7 @@ def add_node_to_cluster(
         raise ValueError("ssh_host is required")
     hw: dict = {"ok": True, "gpus": [], "cpus": None, "ram_gib": None, "work": "~/workspace"}
     existing = find_cluster_config(config_path)
-    known = json.loads(existing.read_text(encoding="utf-8")) if existing else {}
+    known = _load_doc_and_source(existing)[0] if existing else {}
     hub_port = _parse_host_port(str((known.get("hub") or {}).get("listen") or ""), 18800)[1] if known else free_port(18800)
     nodes = dict(known.get("nodes") or {})
     same = ssh_host if ssh_host in nodes else next((n for n, c in nodes.items() if c.get("ssh") == ssh_host), "")
@@ -1993,7 +2031,7 @@ def add_node_to_cluster(
         }
 
     cluster_file, created = ensure_default_cluster(config_path)
-    doc = json.loads(cluster_file.read_text(encoding="utf-8"))
+    doc, _ = _load_doc_and_source(cluster_file)
     nodes = dict(doc.get("nodes") or {})
     nodes[target] = node_entry
     doc["nodes"] = nodes

@@ -471,10 +471,11 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
             self._inject_default_env(t, h)
             self._auto_path_needs(t, h)
             has_static_pools = bool(self.cfg.get('pools_of_host') or self.cfg.get('pools'))
-            if has_static_pools and t.pools:
+            wanted = [*(t.pools or ()), *self.unknown_home(h.get('home'))]
+            if has_static_pools and wanted:
                 known_p = self.known_pools()
                 here_p = sorted(known_p - (set() if COLAB_POOL in (self.cfg.get('pools') or {}) else {COLAB_POOL}))
-                bad_p = [p for p in t.pools if p not in known_p]
+                bad_p = [p for p in wanted if p not in known_p]
                 if bad_p:
                     import difflib
                     hints = []

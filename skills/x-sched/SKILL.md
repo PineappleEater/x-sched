@@ -62,7 +62,7 @@ x-sched logs <job-name> -n 100
 x-sched cancel <job-name>
 ```
 
-**Where a job runs**: in the current directory and environment (`-C DIR`, or `workdir` in `run_job`, names another directory), on a node that has the directory. Files are not copied. Check the `Runs in:` line or the `runs_in` field of the result. If a job fails with `has no directory`, copy the project to a node, or repeat the command with `--code .` (`code: ["."]` in `run_job`) to send the project with the job. On other nodes it then runs in its own directory of the workspace (`~/workspace/...`), and what it writes stays there: `why_job` shows the directory as `latest_attempt.directory`. If the job's `notes` (in `why_job` and `job_logs`) say that files on the node differ from your copy, the job is running another version of the code: tell the user.
+**Where a job runs**: in the current directory and environment (`-C DIR`, or `workdir` in `run_job`, names another directory), on a node that has the directory. Files are not copied. Check the `Runs in:` line or the `runs_in` field of the result. If a job fails with `has no directory`, copy the project to a node, or repeat the command with `--code .` (`code: ["."]` in `run_job`) to send the project with the job. On other nodes it then runs in its own directory of the workspace (`~/workspace/...`), and what it writes stays there: `why_job` shows the directory as `latest_attempt.directory`. For a copy on another machine, submit a script with `# outputs=DIRECTORY` and `# home=NODE`, and give each job a directory of its own. If the job's `notes` (in `why_job` and `job_logs`) say that files on the node differ from your copy, the job is running another version of the code: tell the user.
 
 ---
 

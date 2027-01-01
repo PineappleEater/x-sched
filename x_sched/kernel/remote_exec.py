@@ -3,6 +3,7 @@
 
 import argparse
 import ast
+import base64
 import re
 import shlex
 from pathlib import Path
@@ -20,7 +21,11 @@ def bounded_command(command, timeout, *, memory_kib=4 * 1024 * 1024, nice=10,
         'elif [ -z "$MAC" ]; then printf "%s\\n" "scheduler: GNU timeout is required" >&2; exit 125; fi; '
         f'exec nice -n {nice} "$@" bash -c {shlex.quote(command)} {shlex.quote(tag)}'
     )
-    return 'bash -c ' + shlex.quote(inner)
+    if '\n' not in inner:
+        return 'bash -c ' + shlex.quote(inner)
+    # The login shell of the other machine may be csh, which accepts no line breaks in quotes. `base64 -d` is `-D` in older versions of macOS.
+    code = base64.b64encode(inner.encode()).decode()
+    return f"""bash -c 'eval "$(printf %s "$0" | (base64 -d 2>/dev/null || base64 -D))"' {code}"""
 
 
 def ssh_argv(host, command, timeout, *, options=(), **limits):

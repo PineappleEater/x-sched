@@ -38,12 +38,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `x-sched up` restarts the parts whose version, configuration or key changed: Hub, dashboard, agents and tunnels. Before, a change in `cluster.json` had no effect until `down` and `up`. Running jobs continue. Array items in progress on a restarted agent start again.
 - Local agents run from `~/.xkernel/agent.py`. Self-update no longer rewrites the installed package.
 - The dashboard's Scheduler Core page is hidden unless `core_page` is set in the dashboard config. The endpoints it needs are not part of x-sched.
+- **`# outputs=` can name a directory that has files of earlier jobs.** Such a job failed. Now each path needs at least one new file, and `# expect_files=` is the least number of new files. `strict_outputs: true`, the default with `policy_profile: strict-lab`, keeps the old rules.
 - **Words in a path no longer decide what a job may do.** By default, jobs were rejected if their script named a path with `test`, `private` or `keys` in it, such as `data/test`. Outputs with such names stayed on their node and could end as `outputs_missing`. This is now off, except with `policy_profile: strict-lab`. `defaults.script_path_guard: true` turns it on after the next `x-sched up`. It is separate from `no_privacy_rules`.
 - Jobs on Colab get all of their code, and the log names files that are held back because their names look like credentials, such as `hf_tokens` or `passwords.txt`. `tokenizer.json`, `tests/` and paths with `mimic` were left out without a word. To keep your own names off Colab, use `colab.red_patterns` or `privacy_hard_exclude`.
 
 ### Fixed
 
-- **Common mistakes give a short message with the next step instead of a traceback**: the Hub is not running, does not answer, or uses another key, another program has its port, `XK_HUB` is wrong, or a job or node name does not exist. With `--json` the message is JSON too. `XSCHED_DEBUG=1` brings the traceback back.
+- **Common mistakes give a short message with the next step instead of a traceback**: the Hub is not running, does not answer, or uses another key, another program has its port, `XK_HUB` is wrong, a job or node name does not exist, or `cluster.json` has a comma too many or `"50GB"` for a number. With `--json` the message is JSON too. `XSCHED_DEBUG=1` brings the traceback back.
 - **`x-sched run --node` holds.** After 30 minutes in the queue such a job could move to any node.
 - **A job that keeps failing in the same way ends as failed.** After two import errors or three quick failures it stayed pending without a reason, `run --wait` never returned, and a new job of the same name did not start either. `x-sched why` and `run --wait` now say which jobs are on hold and how to go on, and `x-sched ctl retry` lifts the hold.
 - `x-sched why` names the failed job that kept a later one from starting.
@@ -69,6 +70,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A node can be connected while a terminal uses a port that your SSH configuration forwards (`LocalForward`, for example for a notebook). The tunnel ended at once.
 - Servers whose login shell is `csh` or `tcsh` can be added. `x-sched node add` ended with `Unmatched '''.`
 - `x-sched node add` for a node that is already in the cluster, also for this machine, updates its hardware and keeps its other settings. It reset them. The argument can be the name of the node or its SSH host. It no longer fails because another node cannot be reached.
+- **`disk_floor_gib` and `disk_floors_gib` work.** They had no effect. A node now starts no jobs while the disk of its workspace has less than 1 GiB free, unless you set another limit. `x-sched why` shows both numbers.
+- `# home=` takes the name of a node, and a name that does not exist is rejected. The outputs stayed where the job ran, without a word. If another version of a file is already there, `x-sched why` names it and says how to go on.
+- `# outputs=` works on macOS 14 and earlier, which have no `sha256sum`.
+- When a server refuses the login while x-sched fetches results, the next try is some minutes later. There were three in a row, and many servers lock out an address after a few.
+- A GPU for which `nvidia-smi` prints `[N/A]`, for example with MIG, no longer stops all GPUs of the machine, and neither does a GPU that has failed.
 - One GPU whose memory size `nvidia-smi` does not know no longer hides the other GPUs of a machine.
 - For a cluster outside `~/.xkernel`, `init`, `up` and `node add` print commands that find it. Those that they printed led to a second cluster.
 - `x-sched why` and `run --wait` say why a node takes no jobs: it has not reported for a while, its memory is low, others use its GPUs, or `nvidia-smi` does not work.

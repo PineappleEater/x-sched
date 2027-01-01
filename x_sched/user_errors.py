@@ -51,7 +51,7 @@ def _no_answer(url: str, exc: BaseException) -> str:
 
 def explain(exc: BaseException) -> str | None:
     """Return a short message with a next step for an expected failure, or None."""
-    if isinstance(exc, (xctl.NotInitialized, cluster_mod.ClusterConfigMissing)):
+    if isinstance(exc, (xctl.NotInitialized, cluster_mod.ClusterConfigMissing, cluster_mod.ClusterConfigError)):
         return str(exc)
     target = getattr(exc, "hub_target", None)
     if target is None:

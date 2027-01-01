@@ -20,8 +20,8 @@ Search order for `load_cluster_profile()`:
 | `cluster_name` | `str` | Display name for the cluster. |
 | `state_dir` | `str` | Local directory for compiled configs, keys, SQLite DB, logs, and PID files (default `"~/.xkernel"`). |
 | `hub` | `dict` | Hub settings: `host`, `ssh`, `listen` (default `"127.0.0.1:18800"`), `panel_port` (default `8791`), `panel_login` (default `true`; `false` serves the dashboard without sign-in to anyone who can reach the port), `work`, optional `stats_remote`, `colab_relay_pool`. |
-| `defaults` | `dict` | Cluster-wide defaults: `slot_mode` (`"shared"`), `auto_update` (`true`), `policy_profile` (`"default"`), optional `perf_gate_mode`, `pin_gate_mode`, `script_path_guard`, `gates`. |
-| `nodes` | `dict[str, dict]` | Per-host definitions (key = host name). Fields: `ssh` (`""` for local), `pool`, `shared_pools`, `work` (default `"~/workspace"`), `data`, `slot_mode` (`"owned"` \| `"shared"` \| `"reserve"`), `tunnel` (`bool`), `tunnel_port` (the port of the Hub as seen from the node, if another program there uses `hub.listen`; x-sched chooses it), `baseline_cards`, `prime`, `cpu`, `ram_gib`, `mem_floor_gib`, `disk_floor_gib`, `disk_floors_gib`, `quota_group`, `extra_path`, `capabilities`, `gpu_source`, `label`, `mode`, `allowed_gpus`, `retired`, `gpus` (per-GPU `total_gib` / `limit_gib`, the most that x-sched may use of it / `tier` / `name`, filled in by `x-sched node add`; GPUs that you remove from it are not used), `gpu_total_gib`, `tier`, `env` (extra job environment), `code_sync`, `agent_extra` (any other `agent.json` key). |
+| `defaults` | `dict` | Cluster-wide defaults: `slot_mode` (`"shared"`), `auto_update` (`true`), `policy_profile` (`"default"`), optional `perf_gate_mode`, `pin_gate_mode`, `script_path_guard`, `strict_outputs`, `gates`. |
+| `nodes` | `dict[str, dict]` | Per-host definitions (key = host name). Fields: `ssh` (`""` for local), `pool`, `shared_pools`, `work` (default `"~/workspace"`), `data`, `slot_mode` (`"owned"` \| `"shared"` \| `"reserve"`), `tunnel` (`bool`), `tunnel_port` (the port of the Hub as seen from the node, if another program there uses `hub.listen`; x-sched chooses it), `baseline_cards`, `prime`, `cpu`, `ram_gib`, `mem_floor_gib`, `disk_floor_gib` (the node starts no jobs while the disk of `work` has less free space, default `1`), `disk_floors_gib` (the same for other disks, e.g. `{"/data": 50}`), `quota_group`, `extra_path`, `capabilities`, `gpu_source`, `label`, `mode`, `allowed_gpus`, `retired`, `gpus` (per-GPU `total_gib` / `limit_gib`, the most that x-sched may use of it / `tier` / `name`, filled in by `x-sched node add`; GPUs that you remove from it are not used), `gpu_total_gib`, `tier`, `env` (extra job environment), `code_sync`, `agent_extra` (any other `agent.json` key). |
 | `code_exclude` | `list[str]` | Regular expressions for paths that are never sent with a job, for example `["(^\|/)private/"]` ([details](concepts.md#10-where-a-job-runs)). |
 | `lines` | `dict[str, float]` | Project line fair-share weights (for example `{"vision": 1.0, "llm": 1.5}`). |
 | `line_rules`, `line_exact`, `line_prefixes` | `list` / `dict` | Automatic line-name normalization rules applied to incoming jobs. |
@@ -42,13 +42,17 @@ Search order for `load_cluster_profile()`:
 
 Submission governance is controlled by `policy_profile` (`x_sched/gates/profiles.py`):
 
-| Profile | `perf_gate_mode` | `pin_gate_mode` | `script_path_guard` | Behavior |
-|---|---|---|---|---|
-| `default` (alias `open`) | `off` | `off` | `false` | Permissive default: hard pins work without `pin_reason`, and `# kind=` / `# perf_receipt=` are optional (still stamped and honored when present). |
-| `warn` | `warn` | `warn` | `false` | Logs/returns warnings on missing kinds, receipts, or pin reasons without rejecting submissions. Retired pin tokens (`data_local_only`) remain rejected. |
-| `strict-lab` | `enforce` | `enforce` | `true` | Enforces all `perf_gate` rules (kind, packing, receipts at `>= 15 GPU-h`, static anti-pattern checks) and `pin_policy` reason enums, and rejects scripts that name test or private paths. |
+| Profile | `perf_gate_mode` | `pin_gate_mode` | `script_path_guard` | `strict_outputs` | Behavior |
+|---|---|---|---|---|---|
+| `default` (alias `open`) | `off` | `off` | `false` | `false` | Permissive default: hard pins work without `pin_reason`, and `# kind=` / `# perf_receipt=` are optional (still stamped and honored when present). |
+| `warn` | `warn` | `warn` | `false` | `false` | Logs/returns warnings on missing kinds, receipts, or pin reasons without rejecting submissions. Retired pin tokens (`data_local_only`) remain rejected. |
+| `strict-lab` | `enforce` | `enforce` | `true` | `true` | Enforces all `perf_gate` rules (kind, packing, receipts at `>= 15 GPU-h`, static anti-pattern checks) and `pin_policy` reason enums, and rejects scripts that name test or private paths. |
 
-`script_path_guard` rejects a submission whose script text names a path with a `test`, `tests`, `private`, `keys` or `.env*` segment (`test` names count only when the path looks like data), which keeps held-out test data from being read by accident. Outputs with such names stay on the node that wrote them, and jobs that name `test` paths do not go to Colab. `cluster.json -> defaults.script_path_guard` overrides the profile. Run `x-sched up` after changing it. The environment variables below do not affect it.
+`script_path_guard` rejects a submission whose script text names a path with a `test`, `tests`, `private`, `keys` or `.env*` segment (`test` names count only when the path looks like data), which keeps held-out test data from being read by accident. Outputs with such names stay on the node that wrote them, and jobs that name `test` paths do not go to Colab.
+
+`strict_outputs` checks `# outputs=` more strictly. All files there have to be written by the job, so each job needs a directory of its own, and `# expect_files=` is the exact number of files.
+
+`script_path_guard` and `strict_outputs` in `cluster.json -> defaults` override the profile. Run `x-sched up` after changing them. The environment variables below do not affect them.
 
 Resolution precedence (highest to lowest):
 1. Explicit CLI/API argument
@@ -81,6 +85,7 @@ Custom gates implement `name: str` and `check(specs: list[dict], ctx: dict) -> G
 | `policy_profile` | `str` | `"default"` | Active submission profile (`"default"` \| `"warn"` \| `"strict-lab"`). |
 | `perf_gate_mode`, `pin_gate_mode` | `str` | from profile | Independent overrides (`"off"` \| `"warn"` \| `"enforce"`). |
 | `script_path_guard` | `bool` | `false` | Treat test, private and key paths as off limits (see Section 2). A missing key means off. |
+| `strict_outputs` | `bool` | `false` | All files in `# outputs=` have to be written by the job (see Section 2). |
 | `gates` | `list[str]` | `[]` | Custom submission gate module specs. |
 | `pools_of_host`, `pools` | `dict` | `{}` | Host -> primary pool mapping and pool definitions (`ssh`, `work`, `data`). |
 | `line_home`, `host_aliases`, `policy_twins` | `dict` | `{}` | Home storage pools, display/policy hostname aliases, and twin-host policy maps. |
@@ -135,8 +140,8 @@ Custom gates implement `name: str` and `check(specs: list[dict], ctx: dict) -> G
 | `telemetry_statusfile` | `str` | `""` | Optional read-only GPU telemetry JSON (reports util/VRAM without altering `acquirable` state). |
 | `cpu`, `ram_gib` | `int`, `float` | auto | Declared host CPU cores and RAM capacity. |
 | `mem_floor_gib` | `float` | auto | Available host RAM floor below which `memory_protect()` intervenes (sacrificing CPU jobs before GPU jobs). |
-| `disk_path`, `disk_min_gb` | `str`, `float` | `"/"`, `20` | Primary disk floor; pauses new dispatches when free space drops below threshold. |
-| `extra_disk_floors` | `dict[str, float]` | `{}` | Additional mount floors, e.g. `{"/home": 30}` when `disk_path` is `"/data"`. |
+| `disk_path`, `disk_min_gb` | `str`, `float` | `""`, `0` | The node starts no jobs while this disk has less free space (GiB). `x-sched up` enters the workspace and `disk_floor_gib` of `cluster.json`, which is `1` by default. |
+| `extra_disk_floors` | `dict[str, float]` | `{}` | The same for other disks, e.g. `{"/home": 30}`. Set by `disk_floors_gib` in `cluster.json`. |
 | `protected_processes` | `list[str]` | `[]` | Command/process patterns excluded from orphan/D-state zombie process cleanup on the node (for example lab daemons, editors, or long-running local servers). |
 | `auto_update` | `bool` | `true` | Automatically fetch updated `agent.py` from Hub when `agent_sha` changes and `os.execv` without killing running jobs. |
 | `master_addr`, `master_port` | `str`, `int` | `"127.0.0.1"`, ephemeral | Optional DDP `MASTER_ADDR` / `MASTER_PORT` overrides for multi-GPU gang launches. |

@@ -778,6 +778,14 @@ def _probe_gpus_via_libcuda(gpu_ids, *, timeout_s=12):
         return None
 
 
+def _reading(text):
+    """A number from nvidia-smi. 0 for what a GPU does not have, such as the utilization with MIG. None if the GPU does not answer."""
+    try:
+        return float(text)
+    except ValueError:
+        return 0.0 if text.strip('[]').lower() in ('n/a', 'not supported') else None
+
+
 class TelemetryMixin:
     """Sampling, GPU/CPU telemetry, progress rates, and resource receipts."""
 
@@ -823,9 +831,13 @@ class TelemetryMixin:
             out = sample.stdout
             r, uuids = {}, {}
             for line in out.strip().splitlines():
-                i, m, u, t, uid = [x.strip() for x in line.split(',')][:5]
-                r[i] = dict(used=float(m) / 1024, util=float(u), temp=float(t), ext=None)
-                uuids[uid] = i
+                f = [x.strip() for x in line.split(',')]
+                if len(f) < 5 or not f[0].isdigit() or None in (row := [_reading(x) for x in f[1:4]]):
+                    continue                             # a warning, or a GPU that has failed: the others still work
+                r[f[0]] = dict(used=row[0] / 1024, util=row[1], temp=row[2], ext=None)
+                uuids[f[4]] = f[0]
+            if not r and self.gpus:
+                return None
             if self.cfg.get('device_pids_foreign'):
                 # Inside containers with host PIDs, process ownership cannot be matched directly;
                 # treat compute PIDs first seen before our earliest job on that GPU as external (ext_known) as a lower bound.
@@ -910,11 +922,17 @@ class TelemetryMixin:
                     for _, i, _, mib, pg in parsed_apps:
                         g = r[i]
                         if pg in own:
-                            g['own'][pg] = g['own'].get(pg, 0.0) + float(mib) / 1024
                             g['own_procs'][pg] = g['own_procs'].get(pg, 0) + 1
                             g['card_own_procs'] += 1
+                        if g['ext'] is None or not mib.replace('.', '').isdigit():
+                            g['ext'], g['own'] = None, {}            # WSL does not say how much each process uses
+                        elif pg in own:
+                            g['own'][pg] = g['own'].get(pg, 0.0) + float(mib) / 1024
                         else:
                             g['ext'] += float(mib) / 1024
+                    for g in r.values():
+                        if g['ext'] is None:
+                            del g['own']                 # as if nvidia-smi had not listed any processes
             return r
         except (OSError, ValueError, KeyError, subprocess.TimeoutExpired):
             return None
@@ -1658,7 +1676,7 @@ class TelemetryMixin:
                 for d in [self.cfg.get('disk_path')] + list(self.cfg.get('disk_paths') or []):
                     if d:
                         try:
-                            u = shutil.disk_usage(d)
+                            u = shutil.disk_usage(os.path.expanduser(d))
                             disks.append(dict(path=d, total_gb=u.total / 2**30, free_gb=u.free / 2**30))
                         except OSError:
                             pass
@@ -1892,18 +1910,19 @@ class ProtectMixin:
     def pause_reason(self):
         if os.path.exists(self.path('PAUSE')) or any(os.path.exists(os.path.expanduser(p)) for p in self.cfg.get('pause_files', [])):
             return 'pause_file'
-        if self.cfg.get('disk_path'):
+        first = {self.cfg['disk_path']: self.cfg.get('disk_min_gb', 0)} if self.cfg.get('disk_path') else {}
+        for path, least in {**first, **(self.cfg.get('extra_disk_floors') or {})}.items():
+            full = os.path.expanduser(path)
+            if not os.path.exists(full) and os.path.normpath(full) == getattr(self, 'work', ''):
+                continue                                 # the workspace is made again when a job needs it
             try:
-                if shutil.disk_usage(self.cfg['disk_path']).free / 2**30 < self.cfg.get('disk_min_gb', 0):
-                    return 'disk_low'
-            except OSError:
-                return 'disk_err'
-        for dp, dmin in (self.cfg.get('extra_disk_floors') or {}).items():
-            try:
-                if shutil.disk_usage(dp).free / 2**30 < float(dmin):
-                    return f'disk_low:{dp}'
-            except OSError:
-                return f'disk_err:{dp}'
+                free, least = shutil.disk_usage(full).free / 2**30, float(least)
+            except OSError as e:
+                return f'disk_err:{path} cannot be read: {e.strerror}'
+            except (TypeError, ValueError):
+                return f'disk_err:the limit for {path} is not a number: {least!r}'
+            if free < least:
+                return f'disk_low:{path} has {free:.1f} GiB free, and {least:g} GiB have to stay free'
         if self.cfg.get('mem_min_avail_gb') and (getattr(self, 'memrow', None) or {}).get('avail_gib', 1e9) < self.cfg['mem_min_avail_gb']:
             return 'mem_low'
         if self.cfg.get('hot_c') and self.gs:

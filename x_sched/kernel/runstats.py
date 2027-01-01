@@ -85,7 +85,7 @@ def lost_category(reason: str) -> str:
 def err_kind(err: str) -> str:
     """Classify transfer errors into deterministic (non-retryable) vs. transient/network categories."""
     e = (err or "").lower()
-    if "add-only" in e or "differing files" in e:
+    if "add-only" in e or "differing files" in e or "already has another version" in e:
         return "dst_conflict"
     if "argument list too long" in e or "e2big" in e:
         return "arg_too_long"

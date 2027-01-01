@@ -663,7 +663,7 @@ def _wait_for_jobs(names: list[str], as_json: bool) -> dict:
                 results[name] = {"ok": st == "done", "name": name, "state": st, "rc": last.get("rc")}
                 if last.get("notes"):
                     results[name]["notes"] = start_notes(last)
-                if st == "failed" and (notes := failure_notes(doc)):
+                if st in ("failed", "outputs_missing") and (notes := failure_notes(doc)):
                     results[name]["why"] = notes
                     if not as_json:
                         print("\n".join(f"  {line}" for line in notes), file=sys.stderr)
@@ -806,6 +806,8 @@ def failure_notes(doc: dict) -> list[str]:
                      "do not send them: add them to .gitignore, or to code_exclude in cluster.json if the command names them. "
                      "If x-sched may overwrite that workspace, set code_sync: true for the node.")
     task = doc.get("task") or {}
+    if task.get("state") == "outputs_missing":
+        lines.append(f"# outputs=: {((task.get('status') or {}).get('sync') or {}).get('detail') or 'they were not found'}")
     if (task.get("status") or {}).get("last_transition_reason") == "family_hold" and len(doc.get("attempts") or []) <= int(task.get("max_retries") or 0):
         lines.append("It was not tried again, because this and similar jobs kept failing in the same way.")
     if parent := lost_parent(task):
@@ -1021,13 +1023,12 @@ def _cmd_why(argv: list[str]) -> int:
         if st == "verifying_outputs":
             err = str(a.get("reason") or "").partition("): ")[2].strip()
             print("  checking the files it declares in # outputs=" + (f". The last check failed, the next one starts within 6 minutes: {err}" if err else ""))
-        if st == "outputs_missing":
-            print(f"  {a.get('reason') or 'its declared outputs were not found'}")
         if st in ("failed", "outputs_missing"):
             full = _xctl.get(f"/v1/task/{args.name}")
-            for line in failure_notes(full):
+            notes = failure_notes(full)
+            for line in notes:
                 print(f"  {line}")
-            if not lost_parent(full["task"]):
+            if not lost_parent(full["task"]) and "portable sync" not in "".join(notes):
                 logs = "" if a and _never_ran(a) else f"x-sched logs {args.name}   then   "
                 print(f"  {_paint('next:', 'dim')} {logs}x-sched ctl retry {args.name}")
         return 0

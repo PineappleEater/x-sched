@@ -223,8 +223,9 @@ def _paused(hub, host, now, stale_s):
     mem, said = (h.get('hb') or {}).get('mem') or {}, str(h.get('pause_reason') or '')
     if now - h['last'] > stale_s:
         return offline_note(hub, host, now)
-    if said.startswith('disk_low'):
-        return f"paused: {said.partition(':')[2] or 'its disk'} is nearly full"
+    kind, _, disk = said.partition(':')
+    if kind in ('disk_low', 'disk_err'):                 # agents up to 3.4.1 give only the path, or nothing
+        return f"paused: {disk if ' ' in disk else (disk or 'its disk') + (' is nearly full' if kind == 'disk_low' else ' cannot be read')}"
     if said == 'pause_file':
         return 'paused by a PAUSE file'
     if said:

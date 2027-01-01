@@ -5,7 +5,9 @@
 """
 from __future__ import annotations
 
+import base64
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -85,11 +87,21 @@ def _write_proc(
 
 
 class RemoteTimeoutAndZombieScanTests(unittest.TestCase):
+    def test_login_shells(self) -> None:
+        """The login shell of a node may be csh, which accepts no line breaks in quotes."""
+        for shell in filter(None, map(shutil.which, ("sh", "bash", "zsh", "csh", "tcsh", "fish"))):
+            for cmd, stdin, said in (("bash -s", "echo \"it's $((1 + 1))\"\nexit 3\n", (3, "it's 2\n")),
+                                     ("cat; printf '%s\\n' \"$XK_RTOK\" '$HOME!'", "in\n", (0, "in\nxkr-1\n$HOME!\n"))):
+                r = subprocess.run([shell, "-c", R.remote_wrap_cmd(cmd, 20, "xkr-1")], input=stdin, capture_output=True, text=True, timeout=30)
+                self.assertEqual((r.returncode, r.stdout), said, (shell, r.stderr))
+
     @unittest.skipUnless(sys.platform.startswith("linux"), "remote wrapper requires Linux ulimit -v")
     def test_remote_wrap_cmd_and_runner_timeout_reaps_detached_child(self) -> None:
         wrapped = R.remote_wrap_cmd("bash -s", 120, "xkr-abc123")
-        self.assertIn("timeout --kill-after=30 125", wrapped)
-        self.assertIn("xkr-abc123", wrapped)
+        self.assertNotIn("\n", wrapped)
+        decoded = base64.b64decode(wrapped.split()[-1]).decode()
+        self.assertIn("timeout --kill-after=30 125", decoded)
+        self.assertIn("xkr-abc123", decoded)
 
         with tempfile.TemporaryDirectory() as td:
             bindir = os.path.join(td, "bin")

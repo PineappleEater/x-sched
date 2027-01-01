@@ -199,18 +199,19 @@ class ProtectMixin:
     def pause_reason(self):
         if os.path.exists(self.path('PAUSE')) or any(os.path.exists(os.path.expanduser(p)) for p in self.cfg.get('pause_files', [])):
             return 'pause_file'
-        if self.cfg.get('disk_path'):
+        first = {self.cfg['disk_path']: self.cfg.get('disk_min_gb', 0)} if self.cfg.get('disk_path') else {}
+        for path, least in {**first, **(self.cfg.get('extra_disk_floors') or {})}.items():
+            full = os.path.expanduser(path)
+            if not os.path.exists(full) and os.path.normpath(full) == getattr(self, 'work', ''):
+                continue                                 # the workspace is made again when a job needs it
             try:
-                if shutil.disk_usage(self.cfg['disk_path']).free / 2**30 < self.cfg.get('disk_min_gb', 0):
-                    return 'disk_low'
-            except OSError:
-                return 'disk_err'
-        for dp, dmin in (self.cfg.get('extra_disk_floors') or {}).items():
-            try:
-                if shutil.disk_usage(dp).free / 2**30 < float(dmin):
-                    return f'disk_low:{dp}'
-            except OSError:
-                return f'disk_err:{dp}'
+                free, least = shutil.disk_usage(full).free / 2**30, float(least)
+            except OSError as e:
+                return f'disk_err:{path} cannot be read: {e.strerror}'
+            except (TypeError, ValueError):
+                return f'disk_err:the limit for {path} is not a number: {least!r}'
+            if free < least:
+                return f'disk_low:{path} has {free:.1f} GiB free, and {least:g} GiB have to stay free'
         if self.cfg.get('mem_min_avail_gb') and (getattr(self, 'memrow', None) or {}).get('avail_gib', 1e9) < self.cfg['mem_min_avail_gb']:
             return 'mem_low'
         if self.cfg.get('hot_c') and self.gs:
