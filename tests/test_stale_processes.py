@@ -169,9 +169,11 @@ class HangingTests(MachineCase):
     def test_programs_of_the_user(self):
         """Their command line cannot be read while they hang, so only the name counts."""
         once = dict(d_zombie_min_samples=1, d_zombie_min_span_s=0)
-        self.on(7003, comm='Backupd', state='D', wchan=NFS)
-        for protected, found in (([], {7003}), (['backupd'], set()), (['other'], {7003})):
+        self.on(7003, 'python3 backupd.py', comm='python3', state='D', wchan=NFS)
+        self.on(7004, comm='Backupd', state='D', wchan=NFS)
+        for protected, found in (([], {7003, 7004}), (['backupd'], {7003}), (['other'], {7003, 7004})):
             self.assertEqual(set(self.scan(self.agent(**once, protected_processes=protected))), found)
+        self.assertEqual(set(self.scan(self.agent(**once, protected_processes=['python3', 'backupd']), {7003: ('train', 'vision')})), {7003}, 'what a job does is always of interest')
 
     def test_nothing_is_read_that_would_hang_too(self):
         """Linux lets a reader of the command line wait for a thread that hangs."""

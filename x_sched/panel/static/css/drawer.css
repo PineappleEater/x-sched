@@ -288,7 +288,13 @@
   color: var(--text-2);
   font-size: 12px;
 }
+.facts dt {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .facts dd {
+  flex: none;
   margin: 0;
   color: var(--text);
   text-align: right;
@@ -303,8 +309,8 @@
   width: 45%;
   max-width: 0;
 }
-.speed + p {
-  margin-top: 12px;
+.speed + p,
+.facts + p {
   color: var(--text-3);
   font-size: 12px;
 }

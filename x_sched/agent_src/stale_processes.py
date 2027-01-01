@@ -174,7 +174,8 @@ class _StaleScan:
         # as root, as in a container, other people's processes have the same uid
         if processes.uid == 0 and not processes.descends_from_agent_or_job(pid):
             return None
-        if any(word in stat.name.lower() for word in self.protected):        # its command line must not be read
+        job, project = processes.job_of(pid)
+        if not job and any(word in stat.name.lower() for word in self.protected):        # its command line must not be read
             return None
         wchan = processes.wchan(pid)
         if wchan.startswith('_ZN'):        # a C++ name: one thread waits for another
@@ -186,7 +187,6 @@ class _StaleScan:
             first_seen, scans = self.uptime_s, 1
         duration_s = max(0.0, self.uptime_s - first_seen)
         self.hanging_seen[pid] = (stat.start_ticks, first_seen, scans)
-        job, project = processes.job_of(pid)
         slow_daemon = not job and (stat.name.lower() in self._NON_JOB_DAEMON_COMMS or wchan in self._TRANSIENT_D_WCHANS)
         needed_s = max(self.min_span_s, self.daemon_min_span_s) if slow_daemon else self.min_span_s
         if scans < self.min_samples or duration_s < needed_s:

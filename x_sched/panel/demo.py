@@ -46,6 +46,9 @@ POLICY = {
 # What other people run on GPUs while these are lent: (machine, GPU) -> GiB, utilization, user
 OTHERS = {("gpu-node-a", "6"): (46.9, 78, "partner"), ("gpu-node-a", "7"): (59.8, 86, "chen")}
 
+# What an agent has found besides its jobs
+OLD_PROCESSES = {"gpu-node-a": [dict(pid=31742, comm="python3", cmd="python3 probe.py --watch", kind="orphan_py", state="R", age_s=190000, cpu_pct=64.0, wchan="0", job="", line="")]}
+
 # When the demo opens: machine, GPU, started and ends (in minutes), name, line, GiB, CPU cores, utilization, card
 RUNNING = [
     Job("workstation", "0", -15, 16, "nlp-eval-val-v4", "nlp", 18.2, 6, 86, "agent-sft"),
@@ -186,7 +189,8 @@ class DemoHub:
         return dict(
             ts=now, tasks=tasks, slots=slots, alerts=[dict(alert, host="gpu-node-a") for alert in alerts],
             throughput=[dict(family="vis-vit-large", tier="80g", by_n={"1": 0.58, "2": 0.41, "3": 0.28}), dict(family="bio-ecg-packed", tier="80g", by_n={"1": 0.48})],
-            hosts={**{name: dict(pool=node["pool"], last=now, stale=False) for name, node in NODES.items()}, "cloud-pool": dict(pool="pool:drive", last=now, caps=["colab"])},
+            hosts={**{name: dict(pool=node["pool"], last=now, stale=False, d_zombies=OLD_PROCESSES.get(name, [])) for name, node in NODES.items()},
+                   "cloud-pool": dict(pool="pool:drive", last=now, caps=["colab"])},
             attempts={f"{j.name}~{j.start:.0f}": dict(task=j.name, host=j.machine, slot=f"{j.machine}/{j.gpu or 'cpu'}", state="running", started_ts=j.start,
                                                       booked=dict(vram=j.gib, cpu=j.cpu), receipt=self.receipt(j),
                                                       goodput=dict(eff=0.97, mfu=round(j.util / 190, 2), n=1) if j.util > 50 else {}) for j in jobs},
