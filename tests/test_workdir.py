@@ -121,13 +121,13 @@ class SubmitDirectoryTests(ClusterCase):
         self.assertIn("  Runs in: ~/b on this machine, or a copy on another node\n", said)
         self.assertEqual(self.log("here"), "sent new\n")
         # The directory of the submission is gone when the job starts: it uses the code that came along.
-        self.cli("run", "--cpu-only", "-n", "hold", "--", "sleep", "1")
+        go_on = self.hold("hold")
         self.cli(*run[:2], "-n", "copy", "--after", "hold", *run[2:])
         res = mcp_server._tool_run_job({"cmd": "python3 m.py", "code": ["."], "cpu_only": True, "name": "agent", "after": ["hold"], "workdir": str(self.b)})
         self.assertIn("a copy on another node", res["runs_in"])
-        wait_until(lambda: hub_api.get("/v1/task/hold")["task"]["state"] in ("running", "done"))
         self.b.rename(self.home / "moved")
         self.cd(self.home)
+        go_on()
         for name in ("copy", "agent"):
             self.assertEqual(self.log(name), "sent new\n")
         self.assertEqual(sorted(p.name for p in self.a.iterdir()), [".x-sched", "b", "show.py"])
@@ -141,13 +141,14 @@ class SubmitDirectoryTests(ClusterCase):
         self.assertIn("goes along because writer declares # outputs=", said)
         self.assertEqual(self.log("reader"), "result\n\n")
         # The command names no file. All of the project goes along nevertheless, for a node that does not have it.
-        self.cli("run", "--cpu-only", "-n", "hold", "--", "sleep", "1")
+        go_on = self.hold("hold")
         self.cli("run", "--cpu-only", "-n", "elsewhere", "--after", "writer,hold", "--", "python3 -c 'import show; print(open(\"out.txt\").read())'")
         (self.a / "b").unlink()
         self.b.rename(self.home / "moved")
         self.cd(self.home)
         (self.a / "b").mkdir()
         (self.a / "b" / "out.txt").write_text("result")
+        go_on()
         self.assertEqual(self.log("elsewhere"), f"B True {self.a / 'b'}\nresult\n")
 
     def test_ctl_submit_leaves_other_projects_and_later_edits_alone(self):
@@ -156,9 +157,10 @@ class SubmitDirectoryTests(ClusterCase):
 
         # The project the cluster was started in: an edit made while the job waits must survive, and is what runs.
         self.cd(self.a)
-        self.cli("run", "--cpu-only", "-n", "first", "--", "sleep", "1")
+        go_on = self.hold("first")
         self.submit("in-a", "--after", "first", "--cmd", "python3 show.py")
         (self.a / "show.py").write_text(SHOW.format("A2"))
+        go_on()
         self.assertEqual(self.log("in-a"), f"A2 True {self.a}\n")
         self.submit("in-a-tied", "--outputs", "out.txt", "--cmd", "python3 show.py > out.txt")
         self.finish("in-a-tied")
@@ -166,12 +168,13 @@ class SubmitDirectoryTests(ClusterCase):
 
         # The workspace is A. Another project gets a directory in it, and does not replace the show.py of A.
         self.cd(self.b)
-        self.cli("run", "--cpu-only", "-n", "second", "--", "sleep", "1")
+        go_on = self.hold("second")
         self.submit("tied", "--after", "second", "--outputs", "out.txt", "--cmd", "python3 show.py > out.txt")
         (self.a / "b").unlink()                                           # a node without ~/b, and with an older copy in its workspace
         self.b.rename(self.home / "moved")
         (self.a / "b").mkdir()
         (self.a / "b" / "show.py").write_text("print('mine')")
+        go_on()
         doc = self.finish("tied")
         self.assertEqual(doc["task"]["state"], "failed")
         self.assertIn(f"box: code snapshot would replace show.py in {self.a / 'b'}, which x-sched did not write", job_report.failure_notes(doc))

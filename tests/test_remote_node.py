@@ -69,12 +69,12 @@ class RemoteNodeTests(ClusterCase):
         self.addCleanup(os.chdir, os.getcwd())
         os.chdir(pipe)
         os.environ["PWD"] = str(pipe)
+        go_on = self.hold("wait")
         with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
-            cli.main(["run", "--cpu-only", "-n", "wait", "--", "sleep", "2"])
             cli.main(["run", "--cpu-only", "--node", "gpu01", "-n", "make", "--after", "wait", "make.sh"])
             cli.main(["run", "--cpu-only", "--node", "gpu01", "-n", "read", "--after", "make", "--", "cat out.txt"])
-        self.wait(lambda: hub_api.get("/v1/task/wait")["task"]["state"] in ("running", "done"))
         os.rename(pipe, self.home / "pipe2")                              # both nodes share this disk: hide it from gpu01
+        go_on()
         self.assertEqual(self.finish("read")["attempts"][-1]["cwd"], str(self.remote / "workspace" / "pipe"))
         self.assertEqual((self.remote / ".xkernel" / "agent-gpu01" / "logs" / "read.log").read_text().splitlines()[-1], "made")
 
@@ -86,11 +86,11 @@ class RemoteNodeTests(ClusterCase):
         os.chdir(self.home / "proj")
         self.addCleanup(os.chdir, "/")
         os.environ["PWD"] = str(self.home / "proj")
+        go_on = self.hold("hold")                                         # a directory must not disappear while a job starts there
         with redirect_stdout(io.StringIO()):
-            cli.main(["run", "--cpu-only", "-n", "hold", "--", "sleep", "3"])
             cli.main(["run", "--cpu-only", "-n", "moved", "--after", "hold", "--", sys.executable, "show.py"])
-        wait_until(lambda: hub_api.get("/v1/task/hold")["task"]["state"] == "running")      # a directory must not disappear while a job starts there
         (self.home / "proj").rename(self.home / "elsewhere")              # both nodes share this disk: hide it from gpu01
+        go_on()
         doc = self.finish("moved")
         hosts = [a["host"] for a in doc["attempts"]]
         self.assertIn(hosts, (["gpu01"], ["box", "gpu01"]), "a node without the directory is asked once")
@@ -387,7 +387,7 @@ class ReconnectTests(ClusterCase):
         at = time.time()
         deploy.stop_cluster(path)
         self.assertLess(time.time() - at, 5)
-        self.assertFalse(running() or daemons.pid_alive(self.tunnel()))
+        self.wait(lambda: not running() and not daemons.pid_alive(self.tunnel()))     # one that the Hub began last sees that the Hub is gone, and ends
 
     def test_a_node_that_is_removed_while_the_hub_connects_it(self):
         self.pair()

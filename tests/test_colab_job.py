@@ -66,13 +66,15 @@ class ColabJobTests(unittest.TestCase):
         (self.state / 'sessions.json').write_text(json.dumps({'0': dict(session='s0', gpu='L4', stage='up', started=time.time(), last_busy=0)}))
         self.env = {**os.environ, 'PYTHONPATH': f"{self.dir / 'bridge'}{os.pathsep}{ROOT}", 'PRETEND_VM': str(self.vm), 'XK_COLAB_DIR': str(self.state),
                     'XK_STATE_DIR': str(self.dir / 'state'), 'XK_CLUSTER_CONFIG': 'none', 'HOME': str(self.dir), 'XP_WORK': str(self.work),
-                    'CUDA_VISIBLE_DEVICES': '0', 'XK_ATTEMPT': 'job~1', 'XK_TASK': 'job', 'XP_GPU_GIB': '8', 'XK_EST_S': '60', 'PYTHONDONTWRITEBYTECODE': '1'}
+                    'CUDA_VISIBLE_DEVICES': '0', 'XK_TASK': 'job', 'XP_GPU_GIB': '8', 'XK_EST_S': '60', 'PYTHONDONTWRITEBYTECODE': '1'}
+        self.attempts = 0
 
     def start(self, script, **env):
+        self.attempts += 1
         path = self.dir / 'job.sh'
         path.write_text(textwrap.dedent(script))
         return subprocess.Popen([sys.executable, '-u', '-c', 'import sys; from x_sched.kernel import colab; sys.exit(colab.run(sys.argv[1], poll_s=.2))', str(path)],
-                                cwd=self.work, env={**self.env, **env}, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                                cwd=self.work, env={**self.env, 'XK_ATTEMPT': f'job~{self.attempts}', **env}, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
 
     def finish(self, p):
         out, _ = p.communicate(timeout=60)

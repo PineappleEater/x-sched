@@ -1,6 +1,5 @@
 """Which job starts on which GPU, and when."""
 import dataclasses
-import os
 import statistics
 import timeit
 import unittest
@@ -753,11 +752,17 @@ class QuotaTests(unittest.TestCase):
 
 class SpeedTests(unittest.TestCase):
     def test_a_round_of_a_busy_cluster(self):
-        """The best of a few medians counts: whatever else the computer does only makes them longer. Shared CI runners are slower, too: a round took
-        10 to 25 ms there, and 6 on a laptop. The limit is for a solver that has become slow."""
-        cluster, limit = busy_cluster(), 60.0 if os.environ.get('CI') else 10.0
+        """A round takes about 2.2 times as long as `count`. This hardly depends on the computer, or on what else it does, if both are measured in turns."""
+        def count():
+            seen = {}
+            for i in range(60_000):
+                seen[i % 997] = seen.get(i % 997, 0) + i
+
+        def median(work):
+            return statistics.median(timeit.repeat(work, number=1, repeat=15))
+
+        cluster = busy_cluster()
         for scoring in ('legacy', 'cost'):
             with self.subTest(scoring=scoring):
                 snapshot = dataclasses.replace(cluster, params={'scoring': scoring})
-                round_ms = min(statistics.median(timeit.repeat(lambda: solver.solve(snapshot, NOW), number=1, repeat=50)) for _ in range(5)) * 1000
-                self.assertLess(round_ms, limit)
+                self.assertLess(min(median(lambda: solver.solve(snapshot, NOW)) / median(count) for _ in range(5)), 5)

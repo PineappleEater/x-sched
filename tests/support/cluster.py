@@ -137,6 +137,13 @@ class ClusterCase(unittest.TestCase):
         for pid_file in (self.remote / ".xkernel" / "pids").glob("*.pid"):      # `down` leaves remote agents running
             os.kill(int(pid_file.read_text()), signal.SIGTERM)
 
+    def hold(self, name: str):
+        """Start a job that ends when the returned function is called. Jobs that come `--after` it wait as long as the test needs."""
+        end = self.root / f"{name}.end"
+        run_cli(["run", "--cpu-only", "-n", name, "--", f"until [ -e {end} ]; do sleep 0.1; done"])
+        wait_until(lambda: hub_api.get(f"/v1/task/{name}")["task"]["state"] == "running")
+        return end.touch
+
     def finish(self, name: str) -> dict:
         ask = lambda: hub_api.get(f"/v1/task/{name}")
         wait_until(lambda: ask()["task"]["state"] in ("done", "failed"), every=0.1, instead=ask)

@@ -42,6 +42,7 @@ class AddressTests(HubCase):
         super().setUp()
         self.hub.keys["a"] = b"key-of-a"
         submit(self.hub, "job", self.now)
+        self.hub.breaker.hold("job", reason="it must not start during the test")
         url = serve(self, self.hub)
         self.admin, self.node, self.stranger = Client(url, "admin", b"test-key"), Client(url, "a", b"key-of-a"), Client(url, "a", b"another key")
 

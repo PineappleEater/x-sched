@@ -4,6 +4,7 @@ It serves the page in `static/` and answers its requests from what the Hub has s
 cluster. `x-sched panel` runs it by hand, and `x-sched demo` with an invented cluster.
 """
 import argparse
+import contextlib
 import gzip
 import hashlib
 import ipaddress
@@ -358,21 +359,13 @@ def make_server(argv=None):
 
 
 def main(argv=None):
-    srv = make_server(argv)
-
-    def _stop(_signum, _frame):
-        threading.Thread(target=srv.shutdown, daemon=True).start()
-
     try:
-        signal.signal(signal.SIGTERM, _stop)
-    except (ValueError, OSError):
-        pass
-    try:
-        srv.serve_forever()
+        with make_server(argv) as srv:
+            with contextlib.suppress(ValueError, OSError):
+                signal.signal(signal.SIGTERM, lambda *_: threading.Thread(target=srv.shutdown, daemon=True).start())
+            srv.serve_forever()
     except KeyboardInterrupt:
         pass
-    finally:
-        srv.server_close()
     return 0
 
 
