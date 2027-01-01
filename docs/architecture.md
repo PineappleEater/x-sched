@@ -153,7 +153,8 @@ Nodes need neither the repository nor any package. They get one file, `x_sched/k
 | `runner.py` | Starts jobs in process groups of their own and the workers of arrays, and cleans up after them |
 | `failures.py` | Why a job failed: out of GPU memory, a missing module or file, or the last line of its log |
 | `gpus.py` | What `nvidia-smi` says, which of it belongs to jobs, and what is left to offer |
-| `telemetry.py` | Samples of memory, CPU, GPU and progress, and what a job has used in the end |
+| `job_usage.py` | What each job uses, measured every 5 seconds: memory, CPU, GPU and progress. All of it is added up in the receipt of the job |
+| `telemetry.py` | What the whole node uses, measured every second and sent to the Hub for the dashboard |
 | `processes.py` | Reads `/proc`: which process belongs to which job |
 | `protect.py` | When to start no more jobs, and which job to stop before the node runs out of memory (CPU jobs first) |
 | `storage.py` | Measures shared storage, and pauses the node while it is very slow |

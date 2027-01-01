@@ -97,154 +97,182 @@ def _reading(text):
         return 0.0 if text.strip('[]').lower() in ('n/a', 'not supported') else None
 
 
+def _compute_apps(exe, uuids, timeout_s):
+    """The processes that nvidia-smi lists on the GPUs in `uuids`, as (uuid, index, pid, MiB), all strings. None if it does not list them."""
+    apps = subprocess.run([exe, '--query-compute-apps=gpu_uuid,pid,used_memory', '--format=csv,noheader,nounits'],
+                          capture_output=True, text=True, timeout=timeout_s)
+    if apps.returncode != 0:
+        return None
+    found = []
+    for line in apps.stdout.splitlines():
+        f = [x.strip() for x in line.split(',')]
+        if len(f) >= 3 and f[1].isdigit() and f[0] in uuids:
+            found.append((f[0], uuids[f[0]], f[1], f[2]))
+    return found
+
+
+def _parse_gpu_lines(out):
+    """The GPUs in what nvidia-smi printed: ({index: reading}, {uuid: index}). A line that cannot be read is left out."""
+    readings, uuids = {}, {}
+    for line in out.strip().splitlines():
+        f = [x.strip() for x in line.split(',')]
+        if len(f) < 5 or not f[0].isdigit() or None in (row := [_reading(x) for x in f[1:4]]):
+            continue                             # a warning, or a GPU that has failed: the others still work
+        readings[f[0]] = dict(used=row[0] / 1024, util=row[1], temp=row[2], ext=None)
+        uuids[f[4]] = f[0]
+    return readings, uuids
+
+
+def _add_process_vram(readings, processes, own_pids):
+    """Split the VRAM of each GPU by its processes, given as (index, MiB, pid of their job group): 'own' per job, 'ext' for all others."""
+    for i, mib, group in processes:
+        g = readings[i]
+        if group in own_pids:
+            g['own_procs'][group] = g['own_procs'].get(group, 0) + 1
+            g['card_own_procs'] += 1
+        if g['ext'] is None or not mib.replace('.', '').isdigit():
+            g['ext'], g['own'] = None, {}            # WSL does not say how much each process uses
+        elif group in own_pids:
+            g['own'][group] = g['own'].get(group, 0.0) + float(mib) / 1024
+        else:
+            g['ext'] += float(mib) / 1024
+    for g in readings.values():
+        if g['ext'] is None:
+            del g['own']                 # as if nvidia-smi had not listed any processes
+
+
 class GpuMixin:
     def gpu_state(self):
         """Return {index: {used, util, temp, ext}}, or None if unreadable (blocks new GPU jobs). ext is external VRAM (None if unknown)."""
         src = self.cfg.get('gpu_source', '')
         try:
             if src.startswith('statusfile:'):
-                st = json.load(open(src.split(':', 1)[1]))
-                if not st.get('ok', True) or time.time() - st.get('ts', 0) > 180:
-                    return None
-                rows = st.get('gpus') or {next(iter(self.gpus), '0'): st}
-                return {str(k): dict(used=v['mem_used_mib'] / 1024, util=float(v['util_pct']), temp=float(v.get('temp_c', 0)),
-                                     ext=v.get('external_mib', 0) / 1024 if 'external_mib' in v else None) for k, v in rows.items()}
+                return self._gpus_from_statusfile(src.split(':', 1)[1])
             if not src.startswith('nvidia-smi:'):
                 return {}
             exe = _nvidia_smi_exe(src)
             if not exe:
                 return {} if not self.gpus else None
-            sample = subprocess.run([exe, '--query-gpu=index,memory.used,utilization.gpu,temperature.gpu,uuid', '--format=csv,noheader,nounits'],
-                                    capture_output=True, text=True, timeout=25)
-            if sample.returncode != 0:
-                if _is_nvml_mismatch_output(sample.stdout, sample.stderr):
-                    first_line = ((sample.stderr or sample.stdout or '').strip().splitlines() or ['NVML version mismatch'])[0]
-                    self.nvml_mismatch = first_line[:200]
-                    if self.cfg.get('allow_nvml_mismatch_fallback'):
-                        obs_ts, raw = self._libcuda_gpu_rows()
-                        if raw:
-                            return {
-                                gid: dict(
-                                    used=round(float(row['used_mib']) / 1024.0, 4),
-                                    free=round(float(row['free_mib']) / 1024.0, 4),
-                                    total=round(float(row['total_mib']) / 1024.0, 4),
-                                    util=0.0, temp=0.0, ext=None, obs_ts=obs_ts,
-                                    nvml_fallback='libcuda',
-                                )
-                                for gid, row in raw.items()
-                            }
-                else:
-                    self.nvml_mismatch = None
-                return None
-            self.nvml_mismatch = None
-            out = sample.stdout
-            r, uuids = {}, {}
-            for line in out.strip().splitlines():
-                f = [x.strip() for x in line.split(',')]
-                if len(f) < 5 or not f[0].isdigit() or None in (row := [_reading(x) for x in f[1:4]]):
-                    continue                             # a warning, or a GPU that has failed: the others still work
-                r[f[0]] = dict(used=row[0] / 1024, util=row[1], temp=row[2], ext=None)
-                uuids[f[4]] = f[0]
-            if not r and self.gpus:
-                return None
-            if self.cfg.get('device_pids_foreign'):
-                # Inside containers with host PIDs, process ownership cannot be matched directly;
-                # treat compute PIDs first seen before our earliest job on that GPU as external (ext_known) as a lower bound.
-                for g in r.values():
-                    g['pids_foreign'] = True
-                apps = subprocess.run([exe, '--query-compute-apps=gpu_uuid,pid,used_memory', '--format=csv,noheader,nounits'],
-                                      capture_output=True, text=True, timeout=10)
-                if apps.returncode == 0:
-                    now, seen, live = time.time(), self._pid_seen(), set()
-                    first = {}
-                    with self.lock:
-                        for j in self.jobs.values():
-                            for gi in _job_gpu_list(j):
-                                first[gi] = min(first.get(gi, now), j.get('t0') or now)
-                    for g in r.values():
-                        g['ext_known'] = 0.0
-                        g['card_own_procs'] = 0
-                    for line in apps.stdout.splitlines():
-                        f = [x.strip() for x in line.split(',')]
-                        if len(f) < 3 or not f[1].isdigit():
-                            continue
-                        i = uuids.get(f[0])
-                        if i is None:
-                            continue
-                        key = f[0] + ':' + f[1]
-                        live.add(key)
-                        t = seen.setdefault(key, now)
-                        if t < first.get(i, now) - 5:
-                            r[i]['ext_known'] += float(f[2]) / 1024 if f[2].replace('.', '').isdigit() else 0.0
-                        elif i in first:
-                            r[i]['card_own_procs'] += 1
-                    self._pid_seen_save({k: v for k, v in seen.items() if k in live})
-                return r
-            apps = subprocess.run([exe, '--query-compute-apps=gpu_uuid,pid,used_memory', '--format=csv,noheader,nounits'],
-                                  capture_output=True, text=True, timeout=60)
-            if apps.returncode == 0:
-                own = {j['pid'] for j in self.jobs.values()}
-                for g in r.values():
-                    g['ext'], g['own'], g['own_procs'], g['card_own_procs'] = 0.0, {}, {}, 0
-                has_proc = os.path.isdir('/proc/1')
-                parsed_apps, n_local = [], 0
-                for line in apps.stdout.splitlines():
-                    f = [x.strip() for x in line.split(',')]
-                    if len(f) < 3:
-                        continue
-                    gu, pid, mib = f[:3]
-                    g = r.get(uuids.get(gu))
-                    if g is None or not pid.isdigit():
-                        continue
-                    try:
-                        pg = self._resolve_job_pid(int(pid), own)
-                    except OSError:
-                        pg = None
-                    if pg in own or (has_proc and os.path.exists(f'/proc/{pid}')):
-                        n_local += 1
-                    parsed_apps.append((gu, uuids.get(gu), pid, mib, pg))
-                has_gpu_job = any(bool(_job_gpu_list(j)) for j in self.jobs.values())
-                if has_proc and parsed_apps and n_local == 0 and has_gpu_job:
-                    now, seen, live = time.time(), self._pid_seen(), set()
-                    first = {}
-                    with self.lock:
-                        for j in self.jobs.values():
-                            for gi in _job_gpu_list(j):
-                                first[gi] = min(first.get(gi, now), j.get('t0') or now)
-                    for g in r.values():
-                        g['pids_foreign'] = True
-                        g['ext'] = None
-                        g.pop('own', None)
-                        g.pop('own_procs', None)
-                        g['ext_known'] = 0.0
-                        g['card_own_procs'] = 0
-                    for gu, i, pid, mib, _ in parsed_apps:
-                        key = gu + ':' + pid
-                        live.add(key)
-                        t = seen.setdefault(key, now)
-                        if t < first.get(i, now) - 5:
-                            r[i]['ext_known'] += float(mib) / 1024 if mib.replace('.', '').isdigit() else 0.0
-                        elif i in first:
-                            r[i]['card_own_procs'] += 1
-                    self._pid_seen_save({k: v for k, v in seen.items() if k in live})
-                else:
-                    for _, i, _, mib, pg in parsed_apps:
-                        g = r[i]
-                        if pg in own:
-                            g['own_procs'][pg] = g['own_procs'].get(pg, 0) + 1
-                            g['card_own_procs'] += 1
-                        if g['ext'] is None or not mib.replace('.', '').isdigit():
-                            g['ext'], g['own'] = None, {}            # WSL does not say how much each process uses
-                        elif pg in own:
-                            g['own'][pg] = g['own'].get(pg, 0.0) + float(mib) / 1024
-                        else:
-                            g['ext'] += float(mib) / 1024
-                    for g in r.values():
-                        if g['ext'] is None:
-                            del g['own']                 # as if nvidia-smi had not listed any processes
-            return r
+            return self._gpus_from_nvidia_smi(exe)
         except (OSError, ValueError, KeyError, subprocess.TimeoutExpired):
             return None
+
+    def _gpus_from_statusfile(self, path):
+        """`gpu_state` of a node where another program writes the readings to a file. None if they are old, marked as not ok, or not readings."""
+        st = json.load(open(path))
+        try:
+            if not st.get('ok', True) or time.time() - st.get('ts', 0) > 180:
+                return None
+            rows = st.get('gpus') or {next(iter(self.gpus), '0'): st}
+            return {str(k): dict(used=v['mem_used_mib'] / 1024, util=float(v['util_pct']), temp=float(v.get('temp_c', 0)),
+                                 ext=v.get('external_mib', 0) / 1024 if 'external_mib' in v else None) for k, v in rows.items()}
+        except (AttributeError, TypeError):      # other JSON than expected
+            return None
+
+    def _gpus_from_nvidia_smi(self, exe):
+        """`gpu_state` as nvidia-smi tells it."""
+        sample = subprocess.run([exe, '--query-gpu=index,memory.used,utilization.gpu,temperature.gpu,uuid', '--format=csv,noheader,nounits'],
+                                capture_output=True, text=True, timeout=25)
+        if sample.returncode != 0:
+            return self._gpus_after_failed_query(sample)
+        self.nvml_mismatch = None
+        readings, uuids = _parse_gpu_lines(sample.stdout)
+        if not readings and self.gpus:
+            return None
+        if self.cfg.get('device_pids_foreign'):
+            # Inside containers with host PIDs, process ownership cannot be matched directly;
+            # treat compute PIDs first seen before our earliest job on that GPU as external (ext_known) as a lower bound.
+            for g in readings.values():
+                g['pids_foreign'] = True
+            processes = _compute_apps(exe, uuids, 10)
+            if processes is not None:
+                self._count_external_by_first_seen(readings, processes)
+        else:
+            processes = _compute_apps(exe, uuids, 60)
+            if processes is not None:
+                self._split_vram_by_owner(readings, processes)
+        return readings
+
+    def _gpus_after_failed_query(self, sample):
+        """None, except with an NVML version mismatch on a node that allows asking libcuda instead: then the memory that libcuda reports."""
+        if not _is_nvml_mismatch_output(sample.stdout, sample.stderr):
+            self.nvml_mismatch = None
+            return None
+        first_line = ((sample.stderr or sample.stdout or '').strip().splitlines() or ['NVML version mismatch'])[0]
+        self.nvml_mismatch = first_line[:200]
+        if self.cfg.get('allow_nvml_mismatch_fallback'):
+            obs_ts, raw = self._libcuda_gpu_rows()
+            if raw:
+                return {
+                    gid: dict(
+                        used=round(float(row['used_mib']) / 1024.0, 4),
+                        free=round(float(row['free_mib']) / 1024.0, 4),
+                        total=round(float(row['total_mib']) / 1024.0, 4),
+                        util=0.0, temp=0.0, ext=None, obs_ts=obs_ts,
+                        nvml_fallback='libcuda',
+                    )
+                    for gid, row in raw.items()
+                }
+        return None
+
+    def _remote_gpu_readings(self):
+        """GPU readings from telemetry_statusfile, which do not change what the node offers. None if they are old, marked as not ok, or not readings."""
+        st = _read_json(self.cfg['telemetry_statusfile'], {}) or {}
+        try:
+            if not st.get('ok', True) or time.time() - float(st.get('ts') or 0) > 300:
+                return None
+            return {str(k): dict(used=float(v.get('mem_used_mib', 0)) / 1024, util=float(v.get('util_pct', 0)),
+                                 temp=float(v.get('temp_c', 0)), ext=0.0) for k, v in (st.get('gpus') or {}).items() if isinstance(v, dict)}
+        except (AttributeError, TypeError, ValueError):      # other JSON than expected
+            return None
+
+    def _split_vram_by_owner(self, readings, processes):
+        """Add to each GPU which VRAM is used by which of our jobs and which by others, as far as the PIDs tell."""
+        own_pids = {j['pid'] for j in self.jobs.values()}
+        for g in readings.values():
+            g['ext'], g['own'], g['own_procs'], g['card_own_procs'] = 0.0, {}, {}, 0
+        has_proc = os.path.isdir('/proc/1')
+        matched, n_local = [], 0
+        for _, i, pid, mib in processes:
+            try:
+                group = self._resolve_job_pid(int(pid), own_pids)
+            except OSError:
+                group = None
+            if group in own_pids or (has_proc and os.path.exists(f'/proc/{pid}')):
+                n_local += 1
+            matched.append((i, mib, group))
+        if has_proc and processes and n_local == 0 and any(_job_gpu_list(j) for j in self.jobs.values()):
+            # None of the PIDs exists here, although a job uses a GPU: they are PIDs of the host, as with `device_pids_foreign`.
+            for g in readings.values():
+                g['pids_foreign'] = True
+                g['ext'] = None
+                g.pop('own', None)
+                g.pop('own_procs', None)
+            self._count_external_by_first_seen(readings, processes)
+        else:
+            _add_process_vram(readings, matched, own_pids)
+
+    def _count_external_by_first_seen(self, readings, processes):
+        """For PIDs that cannot be matched with jobs: 'ext_known' is the VRAM of processes that were there before our first job on that
+        GPU, 'card_own_procs' the number of the others on a GPU with a job of ours."""
+        now, seen, live = time.time(), self._pid_seen(), set()
+        first_start = {}
+        with self.lock:
+            for j in self.jobs.values():
+                for gi in _job_gpu_list(j):
+                    first_start[gi] = min(first_start.get(gi, now), j.get('t0') or now)
+        for g in readings.values():
+            g['ext_known'] = 0.0
+            g['card_own_procs'] = 0
+        for uuid, i, pid, mib in processes:
+            key = uuid + ':' + pid
+            live.add(key)
+            t = seen.setdefault(key, now)
+            if t < first_start.get(i, now) - 5:
+                readings[i]['ext_known'] += float(mib) / 1024 if mib.replace('.', '').isdigit() else 0.0
+            elif i in first_start:
+                readings[i]['card_own_procs'] += 1
+        self._pid_seen_save({k: v for k, v in seen.items() if k in live})
 
     def _pid_seen(self):
         if getattr(self, '_seen', None) is None:       # persisted so restarts still know which PIDs predated our jobs
@@ -256,6 +284,23 @@ class GpuMixin:
         self._seen = seen
         if changed:
             self._persist_json(self.path('memory', 'gpu_pids_seen.json'), seen, label='pid_seen')
+
+    def _record_shared_use(self, now):
+        """On a shared node, feed the sliding windows by which `cards` judges what others use of each GPU."""
+        mine = {gi for j in self.jobs.values() for gi in _job_gpu_list(j)}
+        util_hist = getattr(self, '_util_hist', None)
+        for idx, st in self.gs.items():
+            k = str(idx)
+            if k in mine:
+                if util_hist is not None:
+                    util_hist.pop(k, None)
+                ext = st['ext'] if st.get('ext') is not None else st.get('ext_known')
+            else:
+                if 'util' in st:
+                    self._share_util_mean(k, st['util'], now)
+                ext = st['ext'] if st.get('ext') is not None else st.get('used')
+            if ext is not None:
+                self._share_ext_peak(k, ext, now)
 
     def _share_util_mean(self, idx, cur_util, now=None):
         """Evaluate shared-mode GPU utilization over a sliding window (default 60s) to ignore brief spikes and transient dips."""
@@ -395,6 +440,7 @@ class GpuMixin:
         return now, raw
 
     def _gpu_basic(self):
+        """What the dashboard shows of each GPU, read every second: ([{i, used, total, util, temp, name}], {uuid: index}). In MiB."""
         src = self.cfg.get('gpu_source', '')
         if not src and self.cfg.get('telemetry_statusfile'):
             st = _read_json(self.cfg['telemetry_statusfile'], {}) or {}
@@ -429,18 +475,17 @@ class GpuMixin:
                                  util=None, temp=None, name=str(row.get('name') or 'GPU'))
                             for gid, row in raw.items()], {}
             return [], {}
-        out = proc.stdout
-        rows, uu = [], {}
-        for line in out.strip().splitlines():
+        rows, uuids = [], {}
+        for line in proc.stdout.strip().splitlines():
             f = [x.strip() for x in line.split(',')]
             if len(f) < 7 or not f[1].replace('.', '').isdigit():
                 continue
             rows.append(dict(i=f[0], used=float(f[1]), total=float(f[2]), util=float(f[3]) if f[3].replace('.', '').isdigit() else None,
                              temp=float(f[4]) if f[4].replace('.', '').isdigit() else None, name=f[5]))
-            uu[f[6]] = f[0]
-        return rows, uu
+            uuids[f[6]] = f[0]
+        return rows, uuids
 
-    def _gproc(self, uu):
+    def _gproc(self, uuids):
         """Per-GPU own vs external VRAM. In container mode (device_pids_foreign) host PIDs cannot be matched, so hub falls back to job accounting."""
         exe = _nvidia_smi_exe(self.cfg.get('gpu_source', ''))
         if not exe or self.cfg.get('device_pids_foreign'):
@@ -448,7 +493,7 @@ class GpuMixin:
         out = subprocess.run([exe, '--query-compute-apps=gpu_uuid,pid,used_memory', '--format=csv,noheader,nounits'],
                              capture_output=True, text=True, timeout=30).stdout
         me, mine_pg = os.getuid(), {j.get('pid') for j in self.jobs.values() if j.get('pid')}
-        res = {i: dict(own_mib=0.0, other_mib=0.0, own_n=0, other_n=0, exact=True, other_procs=[], jobs_mib={}) for i in uu.values()}
+        res = {i: dict(own_mib=0.0, other_mib=0.0, own_n=0, other_n=0, exact=True, other_procs=[], jobs_mib={}) for i in uuids.values()}
         import pwd
         for line in out.strip().splitlines():
             try:
@@ -456,7 +501,7 @@ class GpuMixin:
                 pid, mib = int(pid), float(mib)
             except ValueError:
                 continue
-            g = res.get(uu.get(gu))
+            g = res.get(uuids.get(gu))
             if g is None:
                 continue
             try:

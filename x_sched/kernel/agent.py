@@ -24,6 +24,7 @@ import time
 import unicodedata
 import urllib.request
 import uuid
+from collections import Counter
 from datetime import datetime
 from datetime import timedelta
 from datetime import timezone
@@ -1466,154 +1467,182 @@ def _reading(text):
         return 0.0 if text.strip('[]').lower() in ('n/a', 'not supported') else None
 
 
+def _compute_apps(exe, uuids, timeout_s):
+    """The processes that nvidia-smi lists on the GPUs in `uuids`, as (uuid, index, pid, MiB), all strings. None if it does not list them."""
+    apps = subprocess.run([exe, '--query-compute-apps=gpu_uuid,pid,used_memory', '--format=csv,noheader,nounits'],
+                          capture_output=True, text=True, timeout=timeout_s)
+    if apps.returncode != 0:
+        return None
+    found = []
+    for line in apps.stdout.splitlines():
+        f = [x.strip() for x in line.split(',')]
+        if len(f) >= 3 and f[1].isdigit() and f[0] in uuids:
+            found.append((f[0], uuids[f[0]], f[1], f[2]))
+    return found
+
+
+def _parse_gpu_lines(out):
+    """The GPUs in what nvidia-smi printed: ({index: reading}, {uuid: index}). A line that cannot be read is left out."""
+    readings, uuids = {}, {}
+    for line in out.strip().splitlines():
+        f = [x.strip() for x in line.split(',')]
+        if len(f) < 5 or not f[0].isdigit() or None in (row := [_reading(x) for x in f[1:4]]):
+            continue                             # a warning, or a GPU that has failed: the others still work
+        readings[f[0]] = dict(used=row[0] / 1024, util=row[1], temp=row[2], ext=None)
+        uuids[f[4]] = f[0]
+    return readings, uuids
+
+
+def _add_process_vram(readings, processes, own_pids):
+    """Split the VRAM of each GPU by its processes, given as (index, MiB, pid of their job group): 'own' per job, 'ext' for all others."""
+    for i, mib, group in processes:
+        g = readings[i]
+        if group in own_pids:
+            g['own_procs'][group] = g['own_procs'].get(group, 0) + 1
+            g['card_own_procs'] += 1
+        if g['ext'] is None or not mib.replace('.', '').isdigit():
+            g['ext'], g['own'] = None, {}            # WSL does not say how much each process uses
+        elif group in own_pids:
+            g['own'][group] = g['own'].get(group, 0.0) + float(mib) / 1024
+        else:
+            g['ext'] += float(mib) / 1024
+    for g in readings.values():
+        if g['ext'] is None:
+            del g['own']                 # as if nvidia-smi had not listed any processes
+
+
 class GpuMixin:
     def gpu_state(self):
         """Return {index: {used, util, temp, ext}}, or None if unreadable (blocks new GPU jobs). ext is external VRAM (None if unknown)."""
         src = self.cfg.get('gpu_source', '')
         try:
             if src.startswith('statusfile:'):
-                st = json.load(open(src.split(':', 1)[1]))
-                if not st.get('ok', True) or time.time() - st.get('ts', 0) > 180:
-                    return None
-                rows = st.get('gpus') or {next(iter(self.gpus), '0'): st}
-                return {str(k): dict(used=v['mem_used_mib'] / 1024, util=float(v['util_pct']), temp=float(v.get('temp_c', 0)),
-                                     ext=v.get('external_mib', 0) / 1024 if 'external_mib' in v else None) for k, v in rows.items()}
+                return self._gpus_from_statusfile(src.split(':', 1)[1])
             if not src.startswith('nvidia-smi:'):
                 return {}
             exe = _nvidia_smi_exe(src)
             if not exe:
                 return {} if not self.gpus else None
-            sample = subprocess.run([exe, '--query-gpu=index,memory.used,utilization.gpu,temperature.gpu,uuid', '--format=csv,noheader,nounits'],
-                                    capture_output=True, text=True, timeout=25)
-            if sample.returncode != 0:
-                if _is_nvml_mismatch_output(sample.stdout, sample.stderr):
-                    first_line = ((sample.stderr or sample.stdout or '').strip().splitlines() or ['NVML version mismatch'])[0]
-                    self.nvml_mismatch = first_line[:200]
-                    if self.cfg.get('allow_nvml_mismatch_fallback'):
-                        obs_ts, raw = self._libcuda_gpu_rows()
-                        if raw:
-                            return {
-                                gid: dict(
-                                    used=round(float(row['used_mib']) / 1024.0, 4),
-                                    free=round(float(row['free_mib']) / 1024.0, 4),
-                                    total=round(float(row['total_mib']) / 1024.0, 4),
-                                    util=0.0, temp=0.0, ext=None, obs_ts=obs_ts,
-                                    nvml_fallback='libcuda',
-                                )
-                                for gid, row in raw.items()
-                            }
-                else:
-                    self.nvml_mismatch = None
-                return None
-            self.nvml_mismatch = None
-            out = sample.stdout
-            r, uuids = {}, {}
-            for line in out.strip().splitlines():
-                f = [x.strip() for x in line.split(',')]
-                if len(f) < 5 or not f[0].isdigit() or None in (row := [_reading(x) for x in f[1:4]]):
-                    continue                             # a warning, or a GPU that has failed: the others still work
-                r[f[0]] = dict(used=row[0] / 1024, util=row[1], temp=row[2], ext=None)
-                uuids[f[4]] = f[0]
-            if not r and self.gpus:
-                return None
-            if self.cfg.get('device_pids_foreign'):
-                # Inside containers with host PIDs, process ownership cannot be matched directly;
-                # treat compute PIDs first seen before our earliest job on that GPU as external (ext_known) as a lower bound.
-                for g in r.values():
-                    g['pids_foreign'] = True
-                apps = subprocess.run([exe, '--query-compute-apps=gpu_uuid,pid,used_memory', '--format=csv,noheader,nounits'],
-                                      capture_output=True, text=True, timeout=10)
-                if apps.returncode == 0:
-                    now, seen, live = time.time(), self._pid_seen(), set()
-                    first = {}
-                    with self.lock:
-                        for j in self.jobs.values():
-                            for gi in _job_gpu_list(j):
-                                first[gi] = min(first.get(gi, now), j.get('t0') or now)
-                    for g in r.values():
-                        g['ext_known'] = 0.0
-                        g['card_own_procs'] = 0
-                    for line in apps.stdout.splitlines():
-                        f = [x.strip() for x in line.split(',')]
-                        if len(f) < 3 or not f[1].isdigit():
-                            continue
-                        i = uuids.get(f[0])
-                        if i is None:
-                            continue
-                        key = f[0] + ':' + f[1]
-                        live.add(key)
-                        t = seen.setdefault(key, now)
-                        if t < first.get(i, now) - 5:
-                            r[i]['ext_known'] += float(f[2]) / 1024 if f[2].replace('.', '').isdigit() else 0.0
-                        elif i in first:
-                            r[i]['card_own_procs'] += 1
-                    self._pid_seen_save({k: v for k, v in seen.items() if k in live})
-                return r
-            apps = subprocess.run([exe, '--query-compute-apps=gpu_uuid,pid,used_memory', '--format=csv,noheader,nounits'],
-                                  capture_output=True, text=True, timeout=60)
-            if apps.returncode == 0:
-                own = {j['pid'] for j in self.jobs.values()}
-                for g in r.values():
-                    g['ext'], g['own'], g['own_procs'], g['card_own_procs'] = 0.0, {}, {}, 0
-                has_proc = os.path.isdir('/proc/1')
-                parsed_apps, n_local = [], 0
-                for line in apps.stdout.splitlines():
-                    f = [x.strip() for x in line.split(',')]
-                    if len(f) < 3:
-                        continue
-                    gu, pid, mib = f[:3]
-                    g = r.get(uuids.get(gu))
-                    if g is None or not pid.isdigit():
-                        continue
-                    try:
-                        pg = self._resolve_job_pid(int(pid), own)
-                    except OSError:
-                        pg = None
-                    if pg in own or (has_proc and os.path.exists(f'/proc/{pid}')):
-                        n_local += 1
-                    parsed_apps.append((gu, uuids.get(gu), pid, mib, pg))
-                has_gpu_job = any(bool(_job_gpu_list(j)) for j in self.jobs.values())
-                if has_proc and parsed_apps and n_local == 0 and has_gpu_job:
-                    now, seen, live = time.time(), self._pid_seen(), set()
-                    first = {}
-                    with self.lock:
-                        for j in self.jobs.values():
-                            for gi in _job_gpu_list(j):
-                                first[gi] = min(first.get(gi, now), j.get('t0') or now)
-                    for g in r.values():
-                        g['pids_foreign'] = True
-                        g['ext'] = None
-                        g.pop('own', None)
-                        g.pop('own_procs', None)
-                        g['ext_known'] = 0.0
-                        g['card_own_procs'] = 0
-                    for gu, i, pid, mib, _ in parsed_apps:
-                        key = gu + ':' + pid
-                        live.add(key)
-                        t = seen.setdefault(key, now)
-                        if t < first.get(i, now) - 5:
-                            r[i]['ext_known'] += float(mib) / 1024 if mib.replace('.', '').isdigit() else 0.0
-                        elif i in first:
-                            r[i]['card_own_procs'] += 1
-                    self._pid_seen_save({k: v for k, v in seen.items() if k in live})
-                else:
-                    for _, i, _, mib, pg in parsed_apps:
-                        g = r[i]
-                        if pg in own:
-                            g['own_procs'][pg] = g['own_procs'].get(pg, 0) + 1
-                            g['card_own_procs'] += 1
-                        if g['ext'] is None or not mib.replace('.', '').isdigit():
-                            g['ext'], g['own'] = None, {}            # WSL does not say how much each process uses
-                        elif pg in own:
-                            g['own'][pg] = g['own'].get(pg, 0.0) + float(mib) / 1024
-                        else:
-                            g['ext'] += float(mib) / 1024
-                    for g in r.values():
-                        if g['ext'] is None:
-                            del g['own']                 # as if nvidia-smi had not listed any processes
-            return r
+            return self._gpus_from_nvidia_smi(exe)
         except (OSError, ValueError, KeyError, subprocess.TimeoutExpired):
             return None
+
+    def _gpus_from_statusfile(self, path):
+        """`gpu_state` of a node where another program writes the readings to a file. None if they are old, marked as not ok, or not readings."""
+        st = json.load(open(path))
+        try:
+            if not st.get('ok', True) or time.time() - st.get('ts', 0) > 180:
+                return None
+            rows = st.get('gpus') or {next(iter(self.gpus), '0'): st}
+            return {str(k): dict(used=v['mem_used_mib'] / 1024, util=float(v['util_pct']), temp=float(v.get('temp_c', 0)),
+                                 ext=v.get('external_mib', 0) / 1024 if 'external_mib' in v else None) for k, v in rows.items()}
+        except (AttributeError, TypeError):      # other JSON than expected
+            return None
+
+    def _gpus_from_nvidia_smi(self, exe):
+        """`gpu_state` as nvidia-smi tells it."""
+        sample = subprocess.run([exe, '--query-gpu=index,memory.used,utilization.gpu,temperature.gpu,uuid', '--format=csv,noheader,nounits'],
+                                capture_output=True, text=True, timeout=25)
+        if sample.returncode != 0:
+            return self._gpus_after_failed_query(sample)
+        self.nvml_mismatch = None
+        readings, uuids = _parse_gpu_lines(sample.stdout)
+        if not readings and self.gpus:
+            return None
+        if self.cfg.get('device_pids_foreign'):
+            # Inside containers with host PIDs, process ownership cannot be matched directly;
+            # treat compute PIDs first seen before our earliest job on that GPU as external (ext_known) as a lower bound.
+            for g in readings.values():
+                g['pids_foreign'] = True
+            processes = _compute_apps(exe, uuids, 10)
+            if processes is not None:
+                self._count_external_by_first_seen(readings, processes)
+        else:
+            processes = _compute_apps(exe, uuids, 60)
+            if processes is not None:
+                self._split_vram_by_owner(readings, processes)
+        return readings
+
+    def _gpus_after_failed_query(self, sample):
+        """None, except with an NVML version mismatch on a node that allows asking libcuda instead: then the memory that libcuda reports."""
+        if not _is_nvml_mismatch_output(sample.stdout, sample.stderr):
+            self.nvml_mismatch = None
+            return None
+        first_line = ((sample.stderr or sample.stdout or '').strip().splitlines() or ['NVML version mismatch'])[0]
+        self.nvml_mismatch = first_line[:200]
+        if self.cfg.get('allow_nvml_mismatch_fallback'):
+            obs_ts, raw = self._libcuda_gpu_rows()
+            if raw:
+                return {
+                    gid: dict(
+                        used=round(float(row['used_mib']) / 1024.0, 4),
+                        free=round(float(row['free_mib']) / 1024.0, 4),
+                        total=round(float(row['total_mib']) / 1024.0, 4),
+                        util=0.0, temp=0.0, ext=None, obs_ts=obs_ts,
+                        nvml_fallback='libcuda',
+                    )
+                    for gid, row in raw.items()
+                }
+        return None
+
+    def _remote_gpu_readings(self):
+        """GPU readings from telemetry_statusfile, which do not change what the node offers. None if they are old, marked as not ok, or not readings."""
+        st = _read_json(self.cfg['telemetry_statusfile'], {}) or {}
+        try:
+            if not st.get('ok', True) or time.time() - float(st.get('ts') or 0) > 300:
+                return None
+            return {str(k): dict(used=float(v.get('mem_used_mib', 0)) / 1024, util=float(v.get('util_pct', 0)),
+                                 temp=float(v.get('temp_c', 0)), ext=0.0) for k, v in (st.get('gpus') or {}).items() if isinstance(v, dict)}
+        except (AttributeError, TypeError, ValueError):      # other JSON than expected
+            return None
+
+    def _split_vram_by_owner(self, readings, processes):
+        """Add to each GPU which VRAM is used by which of our jobs and which by others, as far as the PIDs tell."""
+        own_pids = {j['pid'] for j in self.jobs.values()}
+        for g in readings.values():
+            g['ext'], g['own'], g['own_procs'], g['card_own_procs'] = 0.0, {}, {}, 0
+        has_proc = os.path.isdir('/proc/1')
+        matched, n_local = [], 0
+        for _, i, pid, mib in processes:
+            try:
+                group = self._resolve_job_pid(int(pid), own_pids)
+            except OSError:
+                group = None
+            if group in own_pids or (has_proc and os.path.exists(f'/proc/{pid}')):
+                n_local += 1
+            matched.append((i, mib, group))
+        if has_proc and processes and n_local == 0 and any(_job_gpu_list(j) for j in self.jobs.values()):
+            # None of the PIDs exists here, although a job uses a GPU: they are PIDs of the host, as with `device_pids_foreign`.
+            for g in readings.values():
+                g['pids_foreign'] = True
+                g['ext'] = None
+                g.pop('own', None)
+                g.pop('own_procs', None)
+            self._count_external_by_first_seen(readings, processes)
+        else:
+            _add_process_vram(readings, matched, own_pids)
+
+    def _count_external_by_first_seen(self, readings, processes):
+        """For PIDs that cannot be matched with jobs: 'ext_known' is the VRAM of processes that were there before our first job on that
+        GPU, 'card_own_procs' the number of the others on a GPU with a job of ours."""
+        now, seen, live = time.time(), self._pid_seen(), set()
+        first_start = {}
+        with self.lock:
+            for j in self.jobs.values():
+                for gi in _job_gpu_list(j):
+                    first_start[gi] = min(first_start.get(gi, now), j.get('t0') or now)
+        for g in readings.values():
+            g['ext_known'] = 0.0
+            g['card_own_procs'] = 0
+        for uuid, i, pid, mib in processes:
+            key = uuid + ':' + pid
+            live.add(key)
+            t = seen.setdefault(key, now)
+            if t < first_start.get(i, now) - 5:
+                readings[i]['ext_known'] += float(mib) / 1024 if mib.replace('.', '').isdigit() else 0.0
+            elif i in first_start:
+                readings[i]['card_own_procs'] += 1
+        self._pid_seen_save({k: v for k, v in seen.items() if k in live})
 
     def _pid_seen(self):
         if getattr(self, '_seen', None) is None:       # persisted so restarts still know which PIDs predated our jobs
@@ -1625,6 +1654,23 @@ class GpuMixin:
         self._seen = seen
         if changed:
             self._persist_json(self.path('memory', 'gpu_pids_seen.json'), seen, label='pid_seen')
+
+    def _record_shared_use(self, now):
+        """On a shared node, feed the sliding windows by which `cards` judges what others use of each GPU."""
+        mine = {gi for j in self.jobs.values() for gi in _job_gpu_list(j)}
+        util_hist = getattr(self, '_util_hist', None)
+        for idx, st in self.gs.items():
+            k = str(idx)
+            if k in mine:
+                if util_hist is not None:
+                    util_hist.pop(k, None)
+                ext = st['ext'] if st.get('ext') is not None else st.get('ext_known')
+            else:
+                if 'util' in st:
+                    self._share_util_mean(k, st['util'], now)
+                ext = st['ext'] if st.get('ext') is not None else st.get('used')
+            if ext is not None:
+                self._share_ext_peak(k, ext, now)
 
     def _share_util_mean(self, idx, cur_util, now=None):
         """Evaluate shared-mode GPU utilization over a sliding window (default 60s) to ignore brief spikes and transient dips."""
@@ -1764,6 +1810,7 @@ class GpuMixin:
         return now, raw
 
     def _gpu_basic(self):
+        """What the dashboard shows of each GPU, read every second: ([{i, used, total, util, temp, name}], {uuid: index}). In MiB."""
         src = self.cfg.get('gpu_source', '')
         if not src and self.cfg.get('telemetry_statusfile'):
             st = _read_json(self.cfg['telemetry_statusfile'], {}) or {}
@@ -1798,18 +1845,17 @@ class GpuMixin:
                                  util=None, temp=None, name=str(row.get('name') or 'GPU'))
                             for gid, row in raw.items()], {}
             return [], {}
-        out = proc.stdout
-        rows, uu = [], {}
-        for line in out.strip().splitlines():
+        rows, uuids = [], {}
+        for line in proc.stdout.strip().splitlines():
             f = [x.strip() for x in line.split(',')]
             if len(f) < 7 or not f[1].replace('.', '').isdigit():
                 continue
             rows.append(dict(i=f[0], used=float(f[1]), total=float(f[2]), util=float(f[3]) if f[3].replace('.', '').isdigit() else None,
                              temp=float(f[4]) if f[4].replace('.', '').isdigit() else None, name=f[5]))
-            uu[f[6]] = f[0]
-        return rows, uu
+            uuids[f[6]] = f[0]
+        return rows, uuids
 
-    def _gproc(self, uu):
+    def _gproc(self, uuids):
         """Per-GPU own vs external VRAM. In container mode (device_pids_foreign) host PIDs cannot be matched, so hub falls back to job accounting."""
         exe = _nvidia_smi_exe(self.cfg.get('gpu_source', ''))
         if not exe or self.cfg.get('device_pids_foreign'):
@@ -1817,7 +1863,7 @@ class GpuMixin:
         out = subprocess.run([exe, '--query-compute-apps=gpu_uuid,pid,used_memory', '--format=csv,noheader,nounits'],
                              capture_output=True, text=True, timeout=30).stdout
         me, mine_pg = os.getuid(), {j.get('pid') for j in self.jobs.values() if j.get('pid')}
-        res = {i: dict(own_mib=0.0, other_mib=0.0, own_n=0, other_n=0, exact=True, other_procs=[], jobs_mib={}) for i in uu.values()}
+        res = {i: dict(own_mib=0.0, other_mib=0.0, own_n=0, other_n=0, exact=True, other_procs=[], jobs_mib={}) for i in uuids.values()}
         import pwd
         for line in out.strip().splitlines():
             try:
@@ -1825,7 +1871,7 @@ class GpuMixin:
                 pid, mib = int(pid), float(mib)
             except ValueError:
                 continue
-            g = res.get(uu.get(gu))
+            g = res.get(uuids.get(gu))
             if g is None:
                 continue
             try:
@@ -2501,31 +2547,9 @@ class JobEnvMixin:
                       'The job uses the default PATH of this node.')
 
 
-# -------------------- telemetry.py: Regular samples of jobs and of the node: memory, CPU, GPU, progress and checkpoints, and what a job has used in the end.
+# -------------------- job_usage.py: What each job uses: measured every few seconds, and added up in its receipt.
 
 CPU_RCPT_V = 2      # CPU receipt algorithm version; discard older cpu_* accumulators on adoption (see tick_cores)
-
-
-def effective_available_gib():
-    """Return (available, total) GiB: min of MemAvailable and cgroup headroom (limit - (current - inactive_file)); uses vm_stat on macOS."""
-    if os.path.exists('/proc/meminfo'):
-        mi = {l.split(':')[0]: int(l.split()[1]) for l in open('/proc/meminfo')}
-        avail, total = mi.get('MemAvailable', 0) * 1024, mi.get('MemTotal', 0) * 1024
-        try:
-            mx = open('/sys/fs/cgroup/memory.max').read().strip()
-            if mx.isdigit():
-                cur = int(open('/sys/fs/cgroup/memory.current').read().strip() or 0)
-                inactive = next((int(l.split()[1]) for l in open('/sys/fs/cgroup/memory.stat') if l.startswith('inactive_file ')), 0)
-                avail, total = min(avail, max(0, int(mx) - (cur - inactive))), min(total, int(mx))
-        except (OSError, ValueError):
-            pass
-        return avail / 2**30, total / 2**30
-    total = int(subprocess.run(['sysctl', '-n', 'hw.memsize'], capture_output=True, text=True).stdout.strip())
-    vm = subprocess.run(['vm_stat'], capture_output=True, text=True).stdout
-    page = int(vm.split('page size of')[1].split()[0]) if 'page size of' in vm else 4096
-    pages = {l.split(':')[0].strip(): int(l.split(':')[1].strip().rstrip('.')) for l in vm.splitlines()[1:] if ':' in l}
-    free = sum(pages.get(k, 0) for k in ('Pages free', 'Pages inactive', 'Pages speculative', 'Pages purgeable'))
-    return free * page / 2**30, total / 2**30
 
 
 def tick_cores(prev_t, cur_t, debt, dt_s, hz, cap):
@@ -2543,7 +2567,114 @@ def tick_cores(prev_t, cur_t, debt, dt_s, hz, cap):
     return per, new_debt
 
 
-class TelemetryMixin:
+def _seconds_since_write(path, now):
+    """Age of a file in whole seconds, or None if there is none."""
+    try:
+        return round(now - os.stat(path).st_mtime)
+    except OSError:
+        return None
+
+
+def _add_to_average(r, value, now, count, total, first, last):
+    """Add a value to one of the averages of receipt r, which is kept under these four keys."""
+    r[count] = r.get(count, 0) + 1
+    r[total] = r.get(total, 0.0) + value
+    r.setdefault(first, now)
+    r[last] = now
+
+
+def _keep_recent(r, key, value):
+    """Append a value to the list r[key], which keeps the last 60."""
+    tail = r.setdefault(key, [])
+    tail.append(round(value, 3))
+    if len(tail) > 60:
+        del tail[:-60]
+
+
+class JobUsageMixin:
+    def sample(self, now):
+        """Read the GPUs into self.gs and measure every job once: its memory, CPU, GPU and progress, added to its receipt in j['rcpt']."""
+        cfg = self.cfg
+        # Use short warmup and final windows so short GPU jobs still produce valid utilization and CPU receipts.
+        warm, minw, mins = cfg.get('receipt_warmup_s', 30), cfg.get('receipt_min_window_s', 120), cfg.get('receipt_min_samples', 3)
+        self.gs = self.gpu_state()
+        if self.gs and cfg.get('slot_mode') == 'shared':
+            self._record_shared_use(now)
+        if self.gs and self.jobs:
+            self._refresh_vram_caps()
+        if not self.gs and cfg.get('telemetry_statusfile'):
+            remote = self._remote_gpu_readings()
+            if remote is not None:
+                self.gs = remote
+        pre = getattr(self, '_mem_pre', None)       # pre-scanned outside self.lock by monitor() to avoid blocking heartbeats
+        self._mem_pre = None
+        self.mem = pre if pre is not None else group_mem_gib([j['pid'] for j in self.jobs.values() if j.get('pid')])
+        prev_ts = getattr(self, '_own_ts', None)
+        self._record_d_state(max(0.0, now - prev_ts) if (prev_ts and now > prev_ts) else 0.0)
+        self._measure_job_cores(now)
+        self.own_mem_gib = round(sum(self.mem.values()), 2)
+        jobs_on_gpu = Counter(gi for j in self.jobs.values() for gi in _job_gpu_list(j))
+        for j in self.jobs.values():
+            r = self._sample_job(j, now, warm)
+            gids = _job_gpu_list(j)
+            g = (self.gs or {}).get(gids[0]) if gids else None
+            j['busy'] = None
+            if not g:
+                continue
+            card_jobs = max(jobs_on_gpu[gi] for gi in gids)     # the job and those that share one of its GPUs
+            alone = self._sample_job_vram(j, g, now, card_jobs)
+            if now - j['t0'] >= warm and isinstance(g.get('util'), (int, float)):
+                self._record_utilization(j, min(max(g['util'], 0.0), 100.0) / 100, now, card_jobs, alone)
+            self._sample_job_processes(j, g, now)
+            r['min'] = (mins, minw)
+
+    def _record_d_state(self, dt_s):
+        """Add dt_s to the jobs that have processes in uninterruptible sleep (D state), and end the streak of the others."""
+        cur_d = dict(GROUP_D_STATE)
+        for j in self.jobs.values():
+            ds = cur_d.get(j.get('pid'))
+            if ds:
+                j['d_state_s'] = round(float(j.get('d_state_s') or 0.0) + dt_s, 1)
+                j['d_state_streak_s'] = round(float(j.get('d_state_streak_s') or 0.0) + dt_s, 1)
+                if ds.get('wchan'):
+                    j['d_state_wchan'] = ds['wchan']
+                j['d_state_pids'] = list(ds.get('pids') or ())
+            else:
+                j['d_state_streak_s'] = 0.0
+                j['d_state_pids'] = []
+
+    def _measure_job_cores(self, now):
+        """Set j['cpu_cores'] and self.own_cpu_cores from the CPU ticks since the last sample."""
+        prev_t, prev_ts = getattr(self, '_own_ticks', None), getattr(self, '_own_ts', None)
+        cur_t = dict(GROUP_TICKS)
+        if prev_t is not None and prev_ts and now > prev_ts:
+            hz = os.sysconf('SC_CLK_TCK') if hasattr(os, 'sysconf') else 100
+            cap = (getattr(self, 'cpu_view', (None, None)) or (None, None))[1] or os.cpu_count() or 64
+            per, self._tick_debt = tick_cores(prev_t, cur_t, getattr(self, '_tick_debt', {}), now - prev_ts, hz, cap)
+            self.own_cpu_cores = round(sum(per.values()), 2)
+            for j in self.jobs.values():
+                if j.get('pid') in per:
+                    j['cpu_cores'] = round(per[j['pid']], 2)
+        self._own_ticks, self._own_ts = cur_t, now
+
+    def _sample_job(self, j, now, warm):
+        """Measure what every job has, with or without a GPU: host memory, CPU, checkpoint and progress. Returns its receipt."""
+        r = j.setdefault('rcpt', {})
+        r.setdefault('cpu_v', CPU_RCPT_V)
+        pss = self.mem.get(j.get('pid'), 0.0)
+        j['pss_gib'] = round(pss, 3)
+        r['pss_peak'] = round(max(r.get('pss_peak', 0), pss), 3)
+        j['ckpt_ts'] = self.checkpoint_ts(j, now) if j.get('resumable') or j.get('checkpoint_files') else None
+        j['progress_age_s'] = _seconds_since_write(self.path('progress', j['name'] + '.json'), now)
+        j['log_age_s'] = _seconds_since_write(self.path('logs', j['name'] + '.log'), now)
+        self.sample_rate(j, now)
+        if j.get('gpu') is not None and not r.get('first_gpu_busy_ts'):
+            self._sample_startup_activity(j, now)
+        # Sample CPU cores before the GPU check so CPU-only jobs also report cpu_cores_avg.
+        if now - j['t0'] >= warm and j.get('cpu_cores') is not None:
+            _add_to_average(r, j['cpu_cores'], now, 'cpu_n', 'cpu_sum', 'cpu_first', 'cpu_last')
+        return r
+
     def checkpoint_ts(self, j, now):
         """Read checkpoint timestamp from <root>/checkpoints/<name>.json or the latest stable mtime of declared checkpoint_files."""
         rec = _read_json(self.path('checkpoints', j['name'] + '.json'), {}) or {}
@@ -2564,213 +2695,6 @@ class TelemetryMixin:
             except OSError:
                 continue
         return best
-
-    def preempt_cost(self, j, now):
-        if j.get('array'):
-            return now - j.get('item_t0', now)
-        base = j.get('ckpt_ts') if j.get('resumable') and j.get('ckpt_ts') else j['t0']
-        return now - base
-
-    def sample(self, now):
-        cfg = self.cfg
-        # Use short warmup and final windows so short GPU jobs still produce valid utilization and CPU receipts.
-        warm, minw, mins = cfg.get('receipt_warmup_s', 30), cfg.get('receipt_min_window_s', 120), cfg.get('receipt_min_samples', 3)
-        self.gs = self.gpu_state()
-        if self.gs and self.cfg.get('slot_mode') == 'shared':
-            _mine_gpus = {gi for j in self.jobs.values() for gi in _job_gpu_list(j)}
-            _uh = getattr(self, '_util_hist', None)
-            for _idx, _st in self.gs.items():
-                if not isinstance(_st, dict):
-                    continue
-                _k = str(_idx)
-                if _k in _mine_gpus:
-                    if _uh is not None:
-                        _uh.pop(_k, None)
-                    _ext_obs = _st['ext'] if _st.get('ext') is not None else _st.get('ext_known')
-                else:
-                    if 'util' in _st:
-                        self._share_util_mean(_k, _st['util'], now)
-                    _ext_obs = _st['ext'] if _st.get('ext') is not None else _st.get('used')
-                if _ext_obs is not None:
-                    self._share_ext_peak(_k, _ext_obs, now)
-        if self.gs and self.jobs:
-            self._refresh_vram_caps()
-        if not self.gs and self.cfg.get('telemetry_statusfile'):
-            # Remote exec_wrapper hosts can report GPU readings via a read-only telemetry_statusfile without affecting slot availability.
-            st = _read_json(self.cfg['telemetry_statusfile'], {}) or {}
-            if st.get('ok', True) and time.time() - float(st.get('ts') or 0) <= 300:
-                rows = st.get('gpus') or {}
-                self.gs = {str(k): dict(used=float(v.get('mem_used_mib', 0)) / 1024, util=float(v.get('util_pct', 0)),
-                                        temp=float(v.get('temp_c', 0)), ext=0.0) for k, v in rows.items() if isinstance(v, dict)}
-        pre = getattr(self, '_mem_pre', None)       # pre-scanned outside self.lock by monitor() to avoid blocking heartbeats
-        self._mem_pre = None
-        self.mem = pre if pre is not None else group_mem_gib([j['pid'] for j in self.jobs.values() if j.get('pid')])
-        prev_t, prev_ts = getattr(self, '_own_ticks', None), getattr(self, '_own_ts', None)
-        cur_t = dict(GROUP_TICKS)
-        cur_d = dict(GROUP_D_STATE)
-        dt_d = max(0.0, now - prev_ts) if (prev_ts and now > prev_ts) else 0.0
-        for j in self.jobs.values():
-            ds = cur_d.get(j.get('pid'))
-            if ds:
-                j['d_state_s'] = round(float(j.get('d_state_s') or 0.0) + dt_d, 1)
-                j['d_state_streak_s'] = round(float(j.get('d_state_streak_s') or 0.0) + dt_d, 1)
-                if ds.get('wchan'):
-                    j['d_state_wchan'] = ds['wchan']
-                j['d_state_pids'] = list(ds.get('pids') or ())
-            else:
-                j['d_state_streak_s'] = 0.0
-                j['d_state_pids'] = []
-        if prev_t is not None and prev_ts and now > prev_ts:
-            hz = os.sysconf('SC_CLK_TCK') if hasattr(os, 'sysconf') else 100
-            cap = (getattr(self, 'cpu_view', (None, None)) or (None, None))[1] or os.cpu_count() or 64
-            per, self._tick_debt = tick_cores(prev_t, cur_t, getattr(self, '_tick_debt', {}), now - prev_ts, hz, cap)
-            self.own_cpu_cores = round(sum(per.values()), 2)
-            for j in self.jobs.values():
-                if j.get('pid') in per:
-                    j['cpu_cores'] = round(per[j['pid']], 2)
-        self._own_ticks, self._own_ts = cur_t, now
-        self.own_mem_gib = round(sum(self.mem.values()), 2)
-        on_card = {}
-        for j in self.jobs.values():
-            for gi in _job_gpu_list(j):
-                on_card.setdefault(gi, []).append(j)
-        for j in self.jobs.values():
-            r = j.setdefault('rcpt', {})
-            r.setdefault('cpu_v', CPU_RCPT_V)
-            pss = self.mem.get(j.get('pid'), 0.0)
-            j['pss_gib'] = round(pss, 3)
-            r['pss_peak'] = round(max(r.get('pss_peak', 0), pss), 3)
-            j['ckpt_ts'] = self.checkpoint_ts(j, now) if j.get('resumable') or j.get('checkpoint_files') else None
-            try:
-                j['progress_age_s'] = round(now - os.stat(self.path('progress', j['name'] + '.json')).st_mtime)
-            except OSError:
-                j['progress_age_s'] = None
-            try:
-                j['log_age_s'] = round(now - os.stat(self.path('logs', j['name'] + '.log')).st_mtime)
-            except OSError:
-                j['log_age_s'] = None
-            self.sample_rate(j, now)
-            if j.get('gpu') is not None and not r.get('first_gpu_busy_ts'):
-                self._sample_startup_activity(j, now)
-            # Sample CPU cores before the GPU check so CPU-only jobs also report cpu_cores_avg.
-            if now - j['t0'] >= warm and j.get('cpu_cores') is not None:
-                r['cpu_n'] = r.get('cpu_n', 0) + 1
-                r['cpu_sum'] = r.get('cpu_sum', 0.0) + j['cpu_cores']
-                r.setdefault('cpu_first', now)
-                r['cpu_last'] = now
-            j_gids = _job_gpu_list(j)
-            g = (self.gs or {}).get(j_gids[0]) if j_gids else None
-            j['busy'] = None
-            if not g:
-                continue
-            peak = (_read_json(self.path('peaks', j['name'] + '.peak.json'), {}) or {}).get('gib')
-            pids_foreign = bool(self.cfg.get('device_pids_foreign') or g.get('pids_foreign'))
-            if pids_foreign:
-                r['pids_foreign'] = True
-            own = (g.get('own') or {}).get(j['pid'])
-            known_ext = g['ext'] if g.get('ext') is not None else (g.get('ext_known') or 0.0)   # container mode: subtract only confirmed external VRAM
-            ext_unknown_shared = (not pids_foreign) and g.get('ext') is None and self.cfg.get('slot_mode') == 'shared'
-            alone = all(len(on_card.get(gi, [])) == 1 for gi in j_gids) and known_ext < 0.5 and not ext_unknown_shared
-            t_cur, t_peak = (None, None)
-            if own is None:
-                # Prefer per-process PyTorch memory snapshots from XP_MEMORY_DIR so shared-card external tenants never pollute VRAM.
-                t_cur, t_peak = self.torch_mem(j['name'], now)
-                if t_peak is not None:
-                    peak = max(peak or 0.0, t_peak)
-                if pids_foreign and t_cur is not None and alone and (g['used'] - known_ext - t_cur) >= 2.0:
-                    alone = False
-            if own is not None:
-                cur = own
-            elif t_cur is not None:
-                cur = t_cur
-            elif (not pids_foreign) and ('own' in g):
-                cur = None
-            elif alone and not ext_unknown_shared:
-                cur = max(0.0, g['used'] - known_ext)
-            else:
-                cur = None
-            if cur is None and (known_ext >= 0.5 or ext_unknown_shared) and not r.get('vram_peak'):
-                r['vram_unattributed'] = True
-            elif cur is not None:
-                r.pop('vram_unattributed', None)
-            vals = [v for v in (peak, cur) if isinstance(v, (int, float))]
-            if vals:
-                j['vram_gib'] = round(max(vals), 3)
-                r['vram_peak'] = round(max(r.get('vram_peak', 0), *vals), 3)
-                if r.get('cuda_active_ts') is None and r['vram_peak'] >= 1.5:
-                    r['cuda_active_ts'] = now
-            # Always record card-level utilization (upper bound even when co-located) while preserving exclusive gpu_busy_ratio semantics.
-            card_jobs = max((len(on_card.get(gi, [])) for gi in j_gids), default=0)
-            if now - j['t0'] >= warm and isinstance(g.get('util'), (int, float)):
-                cu = min(max(g['util'], 0.0), 100.0) / 100
-                if r.get('cuda_active_ts') is None and cu >= 0.05:
-                    r['cuda_active_ts'] = now
-                r['card_n'] = r.get('card_n', 0) + 1
-                r['card_util_sum'] = r.get('card_util_sum', 0.0) + cu
-                r.setdefault('card_first', now)
-                r['card_last'] = now
-                r['card_jobs'] = card_jobs
-                ct = r.setdefault('card_tail', [])
-                ct.append(round(cu, 3))
-                if len(ct) > 60:
-                    del ct[:-60]
-                if alone:
-                    j['busy'] = cu
-                    if cu >= 0.05:
-                        r.setdefault('first_gpu_busy_ts', now)
-                    if cu == 0 and r.get('first_gpu_busy_ts') and now - r.get('last', 0) <= max(30, 3 * (r.get('sample_gap_s') or 0)):
-                        r.setdefault('gpu_zero_since', now)
-                    else:
-                        r.pop('gpu_zero_since', None)
-                    if r.get('last'):
-                        r['sample_gap_s'] = now - r['last']
-                    r['n'] = r.get('n', 0) + 1
-                    r['busy_sum'] = r.get('busy_sum', 0.0) + cu
-                    r.setdefault('first', now)
-                    r['last'] = now
-                    bt = r.setdefault('busy_tail', [])
-                    bt.append(round(cu, 3))
-                    if len(bt) > 60:
-                        del bt[:-60]
-                    if r.get('cuda_active_ts') is not None:
-                        r['ss_n'] = r.get('ss_n', 0) + 1
-                        r['ss_busy_sum'] = r.get('ss_busy_sum', 0.0) + cu
-                        r.setdefault('ss_first', now)
-                        r['ss_last'] = now
-                else:
-                    r.pop('gpu_zero_since', None)
-                    if cu >= 0.05 and (r.get('cuda_active_ts') is not None or (j.get('cuda_procs') or 0) > 0):
-                        r.setdefault('first_gpu_busy_ts', now)
-            own_p = (g.get('own_procs') or {}).get(j['pid'])
-            if own_p is None:
-                own_p = self._torch_cuda_procs(j['name'], now)
-            j['cuda_procs'] = own_p
-            j['card_own_procs'] = g.get('card_own_procs')
-            if isinstance(own_p, int) and own_p > 0:
-                r['cuda_procs_peak'] = max(r.get('cuda_procs_peak', 0), own_p)
-            r['min'] = (mins, minw)
-
-    def _sample_startup_activity(self, j, now):
-        # Read only a short tail of this user's job log and send a boolean, never the text.
-        log_age = j.get('log_age_s')
-        if log_age is None or log_age > 90:
-            j.pop('startup_activity', None)
-            return
-        log_ts = now - log_age
-        if abs(log_ts - j.get('startup_log_ts', -1)) < 2:
-            return
-        j['startup_log_ts'] = log_ts
-        try:
-            with open(self.path('logs', j['name'] + '.log'), 'rb') as fh:
-                fh.seek(max(0, os.fstat(fh.fileno()).st_size - 2048))
-                lines = fh.read(2048).splitlines()[-3:]
-        except OSError:
-            return
-        j['startup_activity'] = any(
-            re.search(rb'loading (?:model|weight|checkpoint|safetensor)|(?:extract|unpack|decompress|decod)(?:ing|ed).*?(?:[0-9]|shard)', line, re.I)
-            for line in lines
-        )
-
 
     def sample_rate(self, j, now):
         """Compute recent 10-minute progress rate (units/s) from the job's progress file (done/ts)."""
@@ -2797,6 +2721,136 @@ class TelemetryMixin:
         elif h and h[-1][0] <= now - 900:
             j['rate'] = 0.0                        # no progress for 15 minutes
         j['prog_total'] = pr.get('total')
+
+    def _sample_startup_activity(self, j, now):
+        # Read only a short tail of this user's job log and send a boolean, never the text.
+        log_age = j.get('log_age_s')
+        if log_age is None or log_age > 90:
+            j.pop('startup_activity', None)
+            return
+        log_ts = now - log_age
+        if abs(log_ts - j.get('startup_log_ts', -1)) < 2:
+            return
+        j['startup_log_ts'] = log_ts
+        try:
+            with open(self.path('logs', j['name'] + '.log'), 'rb') as fh:
+                fh.seek(max(0, os.fstat(fh.fileno()).st_size - 2048))
+                lines = fh.read(2048).splitlines()[-3:]
+        except OSError:
+            return
+        j['startup_activity'] = any(
+            re.search(rb'loading (?:model|weight|checkpoint|safetensor)|(?:extract|unpack|decompress|decod)(?:ing|ed).*?(?:[0-9]|shard)', line, re.I)
+            for line in lines
+        )
+
+    def _sample_job_vram(self, j, g, now, card_jobs):
+        """Record the VRAM that job j holds on its GPU g. Returns whether the utilization of the GPU is that of this job alone."""
+        r = j['rcpt']
+        peak = (_read_json(self.path('peaks', j['name'] + '.peak.json'), {}) or {}).get('gib')
+        pids_foreign = bool(self.cfg.get('device_pids_foreign') or g.get('pids_foreign'))
+        if pids_foreign:
+            r['pids_foreign'] = True
+        cur = own = (g.get('own') or {}).get(j['pid'])
+        known_ext = g['ext'] if g.get('ext') is not None else (g.get('ext_known') or 0.0)   # container mode: subtract only confirmed external VRAM
+        ext_unknown_shared = (not pids_foreign) and g.get('ext') is None and self.cfg.get('slot_mode') == 'shared'
+        alone = card_jobs == 1 and known_ext < 0.5 and not ext_unknown_shared
+        if own is None:
+            # Prefer per-process PyTorch memory snapshots from XP_MEMORY_DIR so shared-card external tenants never pollute VRAM.
+            t_cur, t_peak = self.torch_mem(j['name'], now)
+            if t_peak is not None:
+                peak = max(peak or 0.0, t_peak)
+            if pids_foreign and t_cur is not None and alone and (g['used'] - known_ext - t_cur) >= 2.0:
+                alone = False
+            if t_cur is not None:
+                cur = t_cur
+            elif alone and (pids_foreign or 'own' not in g):       # nothing says whose the memory is, and there is nobody else
+                cur = max(0.0, g['used'] - known_ext)
+        if cur is None and (known_ext >= 0.5 or ext_unknown_shared) and not r.get('vram_peak'):
+            r['vram_unattributed'] = True
+        elif cur is not None:
+            r.pop('vram_unattributed', None)
+        vals = [v for v in (peak, cur) if isinstance(v, (int, float))]
+        if vals:
+            j['vram_gib'] = round(max(vals), 3)
+            r['vram_peak'] = round(max(r.get('vram_peak', 0), *vals), 3)
+            if r.get('cuda_active_ts') is None and r['vram_peak'] >= 1.5:
+                r['cuda_active_ts'] = now
+        return alone
+
+    def torch_mem(self, name, now, ctx_gib=0.5, fresh_s=60):
+        """Return (current, peak) GiB summed from recent PyTorch reserved-memory snapshots (plus CUDA context overhead); (None, None) if absent."""
+        d = self.path('memory', name)
+        cur = pk = 0.0
+        n = 0
+        try:
+            files = [f for f in os.listdir(d) if f.endswith('.json')]
+        except OSError:
+            return None, None
+        for f in files:
+            v = _read_json(os.path.join(d, f), {}) or {}
+            if not isinstance(v.get('current_gib'), (int, float)) or now - float(v.get('ts') or 0) > fresh_s:
+                continue
+            cur += v['current_gib'] + ctx_gib
+            pk += float(v.get('peak_gib') or v['current_gib']) + ctx_gib
+            n += 1
+        return (round(cur, 3), round(pk, 3)) if n else (None, None)
+
+    def _record_utilization(self, j, busy, now, card_jobs, alone):
+        """Add a utilization of 0 to 1 to the receipt: always as that of the GPU, and as that of the job if it is alone on it."""
+        r = j['rcpt']
+        # Always record card-level utilization (upper bound even when co-located) while preserving exclusive gpu_busy_ratio semantics.
+        if r.get('cuda_active_ts') is None and busy >= 0.05:
+            r['cuda_active_ts'] = now
+        _add_to_average(r, busy, now, 'card_n', 'card_util_sum', 'card_first', 'card_last')
+        r['card_jobs'] = card_jobs
+        _keep_recent(r, 'card_tail', busy)
+        if busy >= 0.05:
+            r.setdefault('first_gpu_busy_ts', now)
+        if not alone:
+            r.pop('gpu_zero_since', None)
+            return
+        j['busy'] = busy
+        if busy == 0 and r.get('first_gpu_busy_ts') and now - r.get('last', 0) <= max(30, 3 * (r.get('sample_gap_s') or 0)):
+            r.setdefault('gpu_zero_since', now)
+        else:
+            r.pop('gpu_zero_since', None)
+        if r.get('last'):
+            r['sample_gap_s'] = now - r['last']
+        _add_to_average(r, busy, now, 'n', 'busy_sum', 'first', 'last')
+        _keep_recent(r, 'busy_tail', busy)
+        if r.get('cuda_active_ts') is not None:
+            _add_to_average(r, busy, now, 'ss_n', 'ss_busy_sum', 'ss_first', 'ss_last')
+
+    def _sample_job_processes(self, j, g, now):
+        """Record how many processes of job j use the GPU."""
+        r = j['rcpt']
+        own_p = (g.get('own_procs') or {}).get(j['pid'])
+        if own_p is None:
+            own_p = self._torch_cuda_procs(j['name'], now)
+        j['cuda_procs'] = own_p
+        j['card_own_procs'] = g.get('card_own_procs')
+        if isinstance(own_p, int) and own_p > 0:
+            r['cuda_procs_peak'] = max(r.get('cuda_procs_peak', 0), own_p)
+
+    def _torch_cuda_procs(self, name, now, fresh_s=60):
+        """Count active PyTorch CUDA processes reported in memory/<job>/<pid>.json within fresh_s; None if unavailable."""
+        d = self.path('memory', name)
+        try:
+            files = [f for f in os.listdir(d) if f.endswith('.json')]
+        except OSError:
+            return None
+        n = 0
+        for f in files:
+            v = _read_json(os.path.join(d, f), {}) or {}
+            if isinstance(v.get('current_gib'), (int, float)) and now - float(v.get('ts') or 0) <= fresh_s:
+                n += 1
+        return n if n else None
+
+    def preempt_cost(self, j, now):
+        if j.get('array'):
+            return now - j.get('item_t0', now)
+        base = j.get('ckpt_ts') if j.get('resumable') and j.get('ckpt_ts') else j['t0']
+        return now - base
 
     def receipt(self, j, final=False):
         """Host-side resource receipt: exclusive-GPU utilization average (gpu_busy_ratio) plus peak VRAM, host PSS, and CPU cores."""
@@ -2871,39 +2925,155 @@ class TelemetryMixin:
             out['card_own_procs'] = j['card_own_procs']
         return out
 
-    def _torch_cuda_procs(self, name, now, fresh_s=60):
-        """Count active PyTorch CUDA processes reported in memory/<job>/<pid>.json within fresh_s; None if unavailable."""
-        d = self.path('memory', name)
-        try:
-            files = [f for f in os.listdir(d) if f.endswith('.json')]
-        except OSError:
-            return None
-        n = 0
-        for f in files:
-            v = _read_json(os.path.join(d, f), {}) or {}
-            if isinstance(v.get('current_gib'), (int, float)) and now - float(v.get('ts') or 0) <= fresh_s:
-                n += 1
-        return n if n else None
 
-    def torch_mem(self, name, now, ctx_gib=0.5, fresh_s=60):
-        """Return (current, peak) GiB summed from recent PyTorch reserved-memory snapshots (plus CUDA context overhead); (None, None) if absent."""
-        d = self.path('memory', name)
-        cur = pk = 0.0
-        n = 0
+# -------------------- telemetry.py: What the whole node uses: measured every second, and sent to the Hub for the dashboard.
+
+def effective_available_gib():
+    """Return (available, total) GiB: min of MemAvailable and cgroup headroom (limit - (current - inactive_file)); uses vm_stat on macOS."""
+    if os.path.exists('/proc/meminfo'):
+        mi = {l.split(':')[0]: int(l.split()[1]) for l in open('/proc/meminfo')}
+        avail, total = mi.get('MemAvailable', 0) * 1024, mi.get('MemTotal', 0) * 1024
         try:
-            files = [f for f in os.listdir(d) if f.endswith('.json')]
-        except OSError:
-            return None, None
-        for f in files:
-            v = _read_json(os.path.join(d, f), {}) or {}
-            if not isinstance(v.get('current_gib'), (int, float)) or now - float(v.get('ts') or 0) > fresh_s:
+            mx = open('/sys/fs/cgroup/memory.max').read().strip()
+            if mx.isdigit():
+                cur = int(open('/sys/fs/cgroup/memory.current').read().strip() or 0)
+                inactive = next((int(l.split()[1]) for l in open('/sys/fs/cgroup/memory.stat') if l.startswith('inactive_file ')), 0)
+                avail, total = min(avail, max(0, int(mx) - (cur - inactive))), min(total, int(mx))
+        except (OSError, ValueError):
+            pass
+        return avail / 2**30, total / 2**30
+    total = int(subprocess.run(['sysctl', '-n', 'hw.memsize'], capture_output=True, text=True).stdout.strip())
+    vm = subprocess.run(['vm_stat'], capture_output=True, text=True).stdout
+    page = int(vm.split('page size of')[1].split()[0]) if 'page size of' in vm else 4096
+    pages = {l.split(':')[0].strip(): int(l.split(':')[1].strip().rstrip('.')) for l in vm.splitlines()[1:] if ':' in l}
+    free = sum(pages.get(k, 0) for k in ('Pages free', 'Pages inactive', 'Pages speculative', 'Pages purgeable'))
+    return free * page / 2**30, total / 2**30
+
+
+def _log_telemetry_error(error, fails):
+    """Print the 1st, the 10th and every 300th of the failures in a row."""
+    if fails in (1, 10) or fails % 300 == 0:
+        print(json.dumps(dict(event='telemetry_error', error=repr(error)[:200], fails=fails)), flush=True)
+
+
+class GpuProcessWatch:
+    """Asks in a thread of its own which processes use the GPUs: that can take seconds, and the sample loop runs every second."""
+
+    def __init__(self, query, every_s, min_gap_s):
+        self.query, self.every_s, self.min_gap_s = query, every_s, min_gap_s
+        self.uuids, self.processes, self.ts = {}, {}, 0.0       # {uuid: index} to ask about, and the last answer and its time
+        self.wake = threading.Event()
+        self.last_used, self.last_job_ids, self.last_wake = {}, None, 0.0
+
+    def run(self):
+        while True:
+            self.wake.clear()
+            t1 = time.time()
+            try:
+                if self.uuids:
+                    self.processes, self.ts = self.query(dict(self.uuids)), t1
+            except Exception:  # noqa: BLE001
+                pass
+            elapsed = time.time() - t1
+            if self.wake.is_set():
+                time.sleep(max(0.0, self.min_gap_s - elapsed))
+            else:
+                self.wake.wait(max(1.0, self.every_s - elapsed))
+
+    def latest(self, now, gpus, job_ids):
+        """(processes, time of that answer). Asks for a new one at once if the jobs have changed, or the VRAM of a GPU by 256 MiB."""
+        used = {str(g['i']): float(g.get('used') or 0) for g in gpus}
+        vram_jumped = any(abs(used.get(k, 0.0) - self.last_used.get(k, 0.0)) >= 256.0 for k in set(used) | set(self.last_used))
+        jobs_changed = self.last_job_ids is not None and job_ids != self.last_job_ids
+        if (self.ts == 0.0 or vram_jumped or jobs_changed) and now - self.last_wake >= self.min_gap_s and self.uuids:
+            self.last_wake = now
+            self.wake.set()
+        self.last_used, self.last_job_ids = used, job_ids
+        return self.processes, self.ts
+
+
+class TelemetrySender:
+    """Posts the newest report to the Hub from a thread of its own; a report that a newer one has replaced is never sent."""
+
+    def __init__(self, client, period_s):
+        self.client, self.period_s = client, period_s
+        self.body = None
+        self.wake = threading.Event()
+
+    def offer(self, body):
+        self.body = body
+        self.wake.set()
+
+    def run(self):
+        fails = 0
+        while True:
+            self.wake.wait(5)
+            self.wake.clear()
+            body = self.body
+            if body is None:
                 continue
-            cur += v['current_gib'] + ctx_gib
-            pk += float(v.get('peak_gib') or v['current_gib']) + ctx_gib
-            n += 1
-        return (round(cur, 3), round(pk, 3)) if n else (None, None)
+            try:
+                self.client.call('POST', '/v1/telemetry', body, timeout=10)
+                fails = 0
+            except Exception as e:  # noqa: BLE001 — telemetry errors must not affect scheduling or jobs
+                fails += 1
+                _log_telemetry_error(e, fails)
+                time.sleep(min(30.0, self.period_s * fails) if fails >= 5 else 0)
 
-    # ------------------------------------------------------------ Telemetry
+
+def _configured_size(override, report):
+    """What a node with `host_override` reports instead. The nodes of the live demo use it: they share one computer and pretend to be servers."""
+    out, cores, jobs = {}, report['cpu_cores'], report['cpu_grant_by_job']
+    if override.get('nproc'):
+        cores = int(override['nproc'])
+        out.update(cpu_cores=cores, nproc=cores)
+    if override.get('emulate_cpu'):
+        used = min(float(cores), sum(float(v or 0) for v in jobs.values()))
+        out.update(cpu_own_cores=round(used, 1), cpu_busy_pct=round(min(96.0, 100.0 * (used + cores * 0.08) / max(1.0, float(cores))), 1))
+    if override.get('mem_total_gb'):
+        out['mem_total_gb'] = total = float(override['mem_total_gb'])
+        if override.get('emulate_mem'):
+            used = min(total * 0.82, round(total * 0.14 + len(jobs) * 14.0, 1))
+            out.update(mem_own_gb=round(min(used, len(jobs) * 14.0), 1), mem_avail_gb=round(max(0.0, total - used), 1))
+        else:
+            out['mem_avail_gb'] = max(0.0, total - max(0.0, report['mem_total_gb'] - report['mem_avail_gb']))
+    return out
+
+
+class TelemetryMixin:
+    def telemetry_loop(self):
+        """Measure the node every tele_s seconds and send that to the Hub, with what was measured shortly before. Never returns."""
+        period, gp_every = float(self.cfg.get('tele_s', 1)), float(self.cfg.get('gproc_s', 10))
+        gp_min_gap = float(self.cfg.get('gproc_min_gap_s', 1.5))
+        watch = GpuProcessWatch(self._gproc, gp_every, gp_min_gap)
+        threading.Thread(target=watch.run, daemon=True).start()
+        # Decouple sampling from HTTP posting so transient link stalls do not drop samples; include a 30s recent ring buffer for backfill.
+        sender = TelemetrySender(self.client, period)
+        threading.Thread(target=sender.run, daemon=True).start()
+        before, recent, fails = (None, None), [], 0
+        while True:
+            t0 = time.time()
+            try:
+                gpus, uuids = self._gpu_basic()
+                if uuids:
+                    watch.uuids = uuids
+                with self.lock:
+                    job_ids = frozenset(self.jobs.keys())
+                gp, gp_ts = watch.latest(t0, gpus, job_ids)
+                counters = self._cpu_sample(), self._proc_stat_sample()
+                busy = self._host_cpu_use(before, counters)
+                before = counters
+                body = self._telemetry_report(t0, gpus, gp, gp_ts, busy, counters[0][2])
+                recent.append(dict(ts=t0, cpu=body['cpu_busy_pct'], g=[[g['i'], g['used'], g['util']] for g in gpus]))
+                del recent[:-30]
+                body['recent'] = list(recent)
+                sender.offer(body)
+                fails = 0
+            except Exception as e:  # noqa: BLE001 — telemetry errors must not affect scheduling or jobs
+                fails += 1
+                _log_telemetry_error(e, fails)
+            time.sleep(max(0.2, period - (time.time() - t0)) if fails < 5 else min(60, period * fails))
+
     def _cpu_sample(self):
         """Return (busy_s, total_s, cores); uses cgroup CPU quota when configured."""
         quota = None
@@ -2920,6 +3090,16 @@ class TelemetryMixin:
         v = list(map(int, open('/proc/stat').readline().split()[1:]))
         hz = os.sysconf('SC_CLK_TCK')
         return (sum(v) - v[3] - v[4]) / hz, sum(v) / hz, float(os.cpu_count() or 1)
+
+    def _proc_stat_sample(self):
+        """Read host-wide /proc/stat CPU priority breakdown, or None when unavailable."""
+        try:
+            if not os.path.exists('/proc/stat'):
+                return None
+            with open('/proc/stat') as f:
+                return self._parse_proc_stat_line(f.readline())
+        except OSError:
+            return None
 
     @staticmethod
     def _parse_proc_stat_line(line):
@@ -2943,145 +3123,55 @@ class TelemetryMixin:
         reclaimable = max(0, nice + idle)
         return non_nice, reclaimable, total
 
-    def _proc_stat_sample(self):
-        """Read host-wide /proc/stat CPU priority breakdown, or None when unavailable."""
+    def _host_cpu_use(self, before, now):
+        """Percentage of CPU busy between two pairs of counters, None for the first. Also updates what the agent knows about the load of the host."""
+        (prev, prev_ps), (cur, cur_ps) = before, now
+        busy = None
+        if prev and cur[1] > prev[1]:
+            busy = round(100 * min(1.0, max(0.0, (cur[0] - prev[0]) / (cur[1] - prev[1]))), 1)
+            self.cpu_view = (busy, cur[2])
+        if prev_ps and cur_ps and cur_ps[2] > prev_ps[2]:
+            dt = float(cur_ps[2] - prev_ps[2])
+            nn_pct = round(100.0 * min(1.0, max(0.0, (cur_ps[0] - prev_ps[0]) / dt)), 1)
+            rec_pct = round(100.0 * min(1.0, max(0.0, (cur_ps[1] - prev_ps[1]) / dt)), 1)
+            self.cpu_nice_view = (nn_pct, rec_pct)
         try:
-            if not os.path.exists('/proc/stat'):
-                return None
-            with open('/proc/stat') as f:
-                return self._parse_proc_stat_line(f.readline())
+            self.host_load1m = round(os.getloadavg()[0], 2)
         except OSError:
-            return None
+            self.host_load1m = None
+        return busy
 
-    def telemetry_loop(self):
-        period, gp_every = float(self.cfg.get('tele_s', 1)), float(self.cfg.get('gproc_s', 10))
-        gp_min_gap = float(self.cfg.get('gproc_min_gap_s', 1.5))
-        prev, prev_ps, fails = None, None, 0
-        gpx = dict(uu={}, gp={}, ts=0.0)
-        gp_ev = threading.Event()
-        last_used, last_jids, last_gp_trig = {}, None, 0.0
+    def _telemetry_report(self, t0, gpus, gproc, gproc_ts, busy, cores):
+        """The body of POST /v1/telemetry, without 'recent'."""
+        avail, total = effective_available_gib()
+        disks = self._disk_space()
+        with self.lock:
+            names = [j['name'] for j in self.jobs.values()]
+            cpu_by_job = {j['name']: j['cpu_cores'] for j in self.jobs.values() if j.get('cpu_cores') is not None}
+            granted = {j['name']: j.get('cpu_granted') or j.get('cpu') for j in self.jobs.values()}
+        progress = {}
+        for n in names:
+            pr = _read_json(self.path('progress', n + '.json'))
+            if isinstance(pr, dict):
+                progress[n] = pr
+        report = dict(host=self.host, ts=t0, gpus=gpus, gproc=gproc, gproc_ts=gproc_ts, cpu_busy_pct=busy, cpu_cores=int(cores),
+                      nproc=os.cpu_count() or 1, load1=self.host_load1m, mem_total_gb=total, mem_avail_gb=avail, disks=disks,
+                      progress=progress, own_whole=bool(self.cfg.get('own_whole')),
+                      cpu_own_cores=getattr(self, 'own_cpu_cores', None), mem_own_gb=getattr(self, 'own_mem_gib', None),
+                      cpu_by_job=cpu_by_job, cpu_grant_by_job=granted)
+        return {**report, **_configured_size(self.cfg.get('host_override') or {}, report)}
 
-        def gproc_loop():       # per-process GPU attribution can take several seconds; run off the 1s sample loop
-            while True:
-                gp_ev.clear()
-                t1 = time.time()
+    def _disk_space(self):
+        """Total and free space of disk_path and disk_paths; a path that cannot be read is left out."""
+        disks = []
+        for d in [self.cfg.get('disk_path')] + list(self.cfg.get('disk_paths') or []):
+            if d:
                 try:
-                    if gpx['uu']:
-                        gpx['gp'], gpx['ts'] = self._gproc(dict(gpx['uu'])), t1
-                except Exception:  # noqa: BLE001
-                    pass
-                elapsed = time.time() - t1
-                if gp_ev.is_set():
-                    time.sleep(max(0.0, gp_min_gap - elapsed))
-                else:
-                    gp_ev.wait(max(1.0, gp_every - elapsed))
-        threading.Thread(target=gproc_loop, daemon=True).start()
-        # Decouple sampling from HTTP posting so transient link stalls do not drop samples; include a 30s recent ring buffer for backfill.
-        recent, box, ev = [], dict(body=None), threading.Event()
-
-        def sender():
-            sfails = 0
-            while True:
-                ev.wait(5)
-                ev.clear()
-                body = box['body']
-                if body is None:
-                    continue
-                try:
-                    self.client.call('POST', '/v1/telemetry', body, timeout=10)
-                    sfails = 0
-                except Exception as e:  # noqa: BLE001 — telemetry errors must not affect scheduling or jobs
-                    sfails += 1
-                    if sfails in (1, 10) or sfails % 300 == 0:
-                        print(json.dumps(dict(event='telemetry_error', error=repr(e)[:200], fails=sfails)), flush=True)
-                    time.sleep(min(30.0, period * sfails) if sfails >= 5 else 0)
-        threading.Thread(target=sender, daemon=True).start()
-        while True:
-            t0 = time.time()
-            try:
-                gpus, uu = self._gpu_basic()
-                if uu:
-                    gpx['uu'] = uu
-                cur_used = {str(g['i']): float(g.get('used') or 0) for g in gpus}
-                with self.lock:
-                    cur_jids = frozenset(self.jobs.keys())
-                # Wake _gproc immediately when VRAM shifts >=256 MiB, active jobs change, or on startup.
-                vram_jumped = any(abs(cur_used.get(k, 0.0) - last_used.get(k, 0.0)) >= 256.0
-                                  for k in set(cur_used) | set(last_used))
-                jobs_changed = (last_jids is not None and cur_jids != last_jids)
-                if (gpx['ts'] == 0.0 or vram_jumped or jobs_changed) and (t0 - last_gp_trig >= gp_min_gap) and gpx['uu']:
-                    last_gp_trig = t0
-                    gp_ev.set()
-                last_used, last_jids = cur_used, cur_jids
-                gp, gp_ts = gpx['gp'], gpx['ts']
-                cur = self._cpu_sample()
-                busy = None
-                if prev and cur[1] > prev[1]:
-                    busy = round(100 * min(1.0, max(0.0, (cur[0] - prev[0]) / (cur[1] - prev[1]))), 1)
-                    self.cpu_view = (busy, cur[2])
-                cur_ps = self._proc_stat_sample()
-                if prev_ps and cur_ps and cur_ps[2] > prev_ps[2]:
-                    dt = float(cur_ps[2] - prev_ps[2])
-                    nn_pct = round(100.0 * min(1.0, max(0.0, (cur_ps[0] - prev_ps[0]) / dt)), 1)
-                    rec_pct = round(100.0 * min(1.0, max(0.0, (cur_ps[1] - prev_ps[1]) / dt)), 1)
-                    self.cpu_nice_view = (nn_pct, rec_pct)
-                try:
-                    self.host_load1m = round(os.getloadavg()[0], 2)
+                    u = shutil.disk_usage(os.path.expanduser(d))
+                    disks.append(dict(path=d, total_gb=u.total / 2**30, free_gb=u.free / 2**30))
                 except OSError:
-                    self.host_load1m = None
-                prev, prev_ps = cur, cur_ps
-                avail, total = effective_available_gib()
-                ho = self.cfg.get('host_override') or {}    # virtual/emulated hosts: report configured size, keep real usage
-                if ho.get('mem_total_gb'):
-                    used = max(0.0, total - avail)
-                    total = float(ho['mem_total_gb'])
-                    avail = max(0.0, total - used)
-                disks = []
-                for d in [self.cfg.get('disk_path')] + list(self.cfg.get('disk_paths') or []):
-                    if d:
-                        try:
-                            u = shutil.disk_usage(os.path.expanduser(d))
-                            disks.append(dict(path=d, total_gb=u.total / 2**30, free_gb=u.free / 2**30))
-                        except OSError:
-                            pass
-                with self.lock:
-                    names = [j['name'] for j in self.jobs.values()]
-                    cbj = {j['name']: j.get('cpu_cores') for j in self.jobs.values() if j.get('cpu_cores') is not None}
-                    cgj = {j['name']: j.get('cpu_granted') or j.get('cpu') for j in self.jobs.values()}
-                nproc_eff = int(ho.get('nproc') or cur[2])
-                own_cpu = getattr(self, 'own_cpu_cores', None)
-                own_mem = getattr(self, 'own_mem_gib', None)
-                if ho.get('emulate_cpu'):
-                    # Emulated nodes share one local machine; derive host CPU usage from active jobs' granted cores.
-                    est_own = min(float(nproc_eff), sum(float(v or 0) for v in cgj.values()))
-                    own_cpu = round(est_own, 1)
-                    busy = round(min(96.0, 100.0 * (est_own + nproc_eff * 0.08) / max(1.0, float(nproc_eff))), 1)
-                if ho.get('mem_total_gb') and ho.get('emulate_mem'):
-                    total = float(ho['mem_total_gb'])
-                    est_mem = min(total * 0.82, round(total * 0.14 + len(names) * 14.0, 1))
-                    own_mem = round(min(est_mem, len(names) * 14.0), 1)
-                    avail = round(max(0.0, total - est_mem), 1)
-                prog = {}
-                for n in names:
-                    pr = _read_json(self.path('progress', n + '.json'))
-                    if isinstance(pr, dict):
-                        prog[n] = pr
-                body = dict(host=self.host, ts=t0, gpus=gpus, gproc=gp, gproc_ts=gp_ts, cpu_busy_pct=busy, cpu_cores=nproc_eff,
-                            nproc=int(ho.get('nproc') or os.cpu_count() or 1), load1=os.getloadavg()[0], mem_total_gb=total, mem_avail_gb=avail, disks=disks,
-                            progress=prog, own_whole=bool(self.cfg.get('own_whole')),
-                            cpu_own_cores=own_cpu, mem_own_gb=own_mem,
-                            cpu_by_job=cbj, cpu_grant_by_job=cgj)
-                recent.append(dict(ts=t0, cpu=busy, g=[[g['i'], g['used'], g['util']] for g in gpus]))
-                del recent[:-30]
-                body['recent'] = list(recent)
-                box['body'] = body
-                ev.set()
-                fails = 0
-            except Exception as e:  # noqa: BLE001 — telemetry errors must not affect scheduling or jobs
-                fails += 1
-                if fails in (1, 10) or fails % 300 == 0:
-                    print(json.dumps(dict(event='telemetry_error', error=repr(e)[:200], fails=fails)), flush=True)
-            time.sleep(max(0.2, period - (time.time() - t0)) if fails < 5 else min(60, period * fails))
+                    pass
+        return disks
 
 
 # -------------------- protect.py: When to start no more jobs, and which job to stop before the node runs out of memory.
@@ -4498,7 +4588,7 @@ def _settle_root(root):
     return path
 
 
-class Agent(GpuMixin, TelemetryMixin, StorageMixin, StaleProcessMixin, CapabilityMixin, ProtectMixin, CodeSyncMixin, JobEnvMixin, FailureMixin, RunnerMixin):
+class Agent(GpuMixin, JobUsageMixin, TelemetryMixin, StorageMixin, StaleProcessMixin, CapabilityMixin, ProtectMixin, CodeSyncMixin, JobEnvMixin, FailureMixin, RunnerMixin):
     def __init__(self, cfg_path: str):
         self.cfg_path = os.path.abspath(cfg_path)
         cfg = self.cfg = json.load(open(cfg_path))

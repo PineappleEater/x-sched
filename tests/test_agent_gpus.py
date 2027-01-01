@@ -1,4 +1,5 @@
 """What a node says about its GPUs."""
+import json
 import os
 import subprocess
 import time
@@ -57,6 +58,34 @@ class GpuTests(unittest.TestCase):
         cards = self.sample(gpus, "GPU-a, 7, [N/A]\nGPU-a, 9, 100\n", {"t~1": job})
         self.assertEqual((cards["0"][0], cards["0"][2]), ("up", 0.5))
         self.assertEqual((self.state["0"]["own_procs"], "own" in self.state["0"], self.state["1"]["own"]), ({7: 1}, False, {}))
+
+
+class StatusFileTests(unittest.TestCase):
+    """GPUs whose readings another program writes to a file."""
+
+    def setUp(self):
+        self.file = Path(new_folder(self)) / "gpus.json"
+
+    def read(self, doc, **cfg):
+        self.file.write_text(json.dumps(doc))
+        a = make_agent(**(cfg or dict(gpu_source=f"statusfile:{self.file}")))
+        a.sample(time.time())
+        return a
+
+    def test_readings(self):
+        gpu = {"mem_used_mib": 2048, "util_pct": 35}
+        a = self.read({"ts": time.time(), "gpus": {"0": dict(gpu, external_mib=512), "1": gpu}})
+        self.assertEqual(a.gs, {"0": dict(used=2.0, util=35.0, temp=0.0, ext=0.5), "1": dict(used=2.0, util=35.0, temp=0.0, ext=None)})
+        self.assertIsNone(self.read({"ts": time.time() - 200, "gpus": {"0": gpu}}).gs, "too old")
+        self.assertIsNone(self.read({"ts": time.time(), "ok": False, "gpus": {"0": gpu}}).gs)
+
+    def test_something_else_in_the_file(self):
+        """The node goes on without the readings. An exception would also keep it from watching the memory."""
+        no_readings = ([1], {"0": 5}, {"0": {"mem_used_mib": "x", "util_pct": 1}})
+        for doc in ([1], "x", 5, {"ts": "now"}, *({"ts": time.time(), "gpus": gpus} for gpus in no_readings)):
+            with self.subTest(doc):
+                self.assertIsNone(self.read(doc).gs)
+                self.assertEqual(self.read(doc, telemetry_statusfile=str(self.file)).gs, {})
 
 
 class GpuReportTests(unittest.TestCase):

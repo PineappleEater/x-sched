@@ -138,7 +138,7 @@ Custom gates implement `name: str` and `check(specs: list[dict], ctx: dict) -> G
 | `code_sync` | `bool` | `false` | `true` if the workspace belongs to x-sched alone: the code of a job is always unpacked there and may replace any file. |
 | `pool`, `shared_pools` | `str`, `list[str]` | required, `[]` | Primary local storage pool and directly readable shared pools. |
 | `slot_mode` | `str` | `"owned"` | `"owned"`, `"shared"`, or `"reserve"`. |
-| `gpu_source` | `str` | `"nvidia-smi:"` | Telemetry source (`"nvidia-smi:"`, `"statusfile:/path"`, or `""` for virtual/CPU-only hosts). |
+| `gpu_source` | `str` | `"nvidia-smi:"` | Where the readings of the GPUs come from: `"nvidia-smi:"`, `""` on a node without GPUs, or `"statusfile:/path"` if another program writes them, at least every 3 minutes: `{"ts": 1767225600, "gpus": {"0": {"mem_used_mib": 1024, "util_pct": 35, "external_mib": 0}}}`. `external_mib` is what others than the jobs of x-sched use. |
 | `telemetry_statusfile` | `str` | `""` | Optional read-only GPU telemetry JSON (reports util/VRAM without altering `acquirable` state). |
 | `cpu`, `ram_gib` | `int`, `float` | auto | Declared host CPU cores and RAM capacity. |
 | `mem_floor_gib` | `float` | auto | Available host RAM floor below which `memory_protect()` intervenes (sacrificing CPU jobs before GPU jobs). |

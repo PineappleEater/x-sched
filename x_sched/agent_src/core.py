@@ -22,12 +22,13 @@ from .files import _read_json, _safe_log, _write_json
 from .gpus import GpuMixin, _job_gpu_list
 from .hub_client import Client, UnverifiedHub
 from .job_env import JobEnvMixin
+from .job_usage import CPU_RCPT_V, JobUsageMixin
 from .processes import group_alive, group_mem_gib
 from .protect import ProtectMixin
 from .runner import RunnerMixin
 from .stale_processes import StaleProcessMixin
 from .storage import StorageMixin
-from .telemetry import CPU_RCPT_V, TelemetryMixin
+from .telemetry import TelemetryMixin
 
 
 def _settle_root(root):
@@ -41,7 +42,7 @@ def _settle_root(root):
     return path
 
 
-class Agent(GpuMixin, TelemetryMixin, StorageMixin, StaleProcessMixin, CapabilityMixin, ProtectMixin, CodeSyncMixin, JobEnvMixin, FailureMixin, RunnerMixin):
+class Agent(GpuMixin, JobUsageMixin, TelemetryMixin, StorageMixin, StaleProcessMixin, CapabilityMixin, ProtectMixin, CodeSyncMixin, JobEnvMixin, FailureMixin, RunnerMixin):
     def __init__(self, cfg_path: str):
         self.cfg_path = os.path.abspath(cfg_path)
         cfg = self.cfg = json.load(open(cfg_path))
