@@ -9,10 +9,11 @@ import unittest
 
 from support.agents import new_agent
 from support.home import new_folder
-from support.hubs import add_host, new_hub
+from support.hubs import add_host, new_hub, round_
 from support.snapshots import gpu, host, run, task
 
 from x_sched.client import job_spec
+from x_sched.gates.perf_gate import prior_card_gpu_h
 from x_sched.kernel import solver
 from x_sched.kernel.schema import Attempt, Req, Snapshot, Task, from_doc, header, task_from_header, to_doc
 from x_sched.sim.engine import SimConfig, simulate
@@ -351,6 +352,15 @@ class MultiGpuSolverTests(unittest.TestCase):
 
 
 class MultiGpuHubAgentRoundTripTests(unittest.TestCase):
+    def test_the_queue_says_how_many_gpus_a_job_needs(self):
+        """The performance gate adds up the GPU hours of the jobs that have not ended."""
+        hub = new_hub(new_folder(self))
+        self.addCleanup(hub.db.con.close)
+        hub.op_submit([dict(name=name, script=f'# gpu_gib=8\n# gpus={gpus}\n# est_h=2\n# card=C1\ntrue\n') for name, gpus in (('four', 4), ('one', 1))], NOW)
+        round_(hub, NOW)
+        tasks = hub.view['tasks']
+        self.assertEqual(([tasks[name].get('gpus') for name in ('four', 'one')], prior_card_gpu_h(tasks, {'C1'})), ([4, None], 10.0))
+
     def test_hub_and_agent_round_trip_env_and_vram_booking(self):
         td = new_folder(self)
         hub, now = new_hub(td, pools_of_host={'gpu-node-a': 'pool:node-a'}), NOW

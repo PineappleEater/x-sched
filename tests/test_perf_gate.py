@@ -70,7 +70,7 @@ class DirectiveTests(GateCase):
         self.assertEqual({key: job['header'][key] for key in ('kind', 'packed', 'perf_receipt', 'receipt_gpu_busy')}, dict(kind='train-small', packed=8, perf_receipt='r.md', receipt_gpu_busy=0.9))
 
     def test_how_long_it_takes(self):
-        for fields, hours, gpu_h in (({}, 0, 1), (dict(est_h=2), 2, 2), (dict(est_s=1800), 0.5, 0.5), (dict(est_s=1800, est_h=2), 0.5, 0.5), (dict(est_h=2, items=3), 2, 6), (dict(est_h=2, gpu_gib=0), 2, 0), (dict(est_h='soon'), 0, None)):
+        for fields, hours, gpu_h in (({}, 0, 1), (dict(est_h=2), 2, 2), (dict(est_s=1800), 0.5, 0.5), (dict(est_s=1800, est_h=2), 0.5, 0.5), (dict(est_h=2, items=3), 2, 6), (dict(est_h=2, gpus=4), 2, 8), (dict(est_h=2, gpus=4, items=3), 2, 24), (dict(est_h=2, gpu_gib=0), 2, 0), (dict(est_h='soon'), 0, None)):
             with self.subTest(fields):
                 job, = jobs_of([dict(header={'gpu_gib': 8, **fields})], lambda text: {}, '.')
                 self.assertEqual((job.hours, None if gpu_h is None else job_gpu_h(job.h)), (hours, gpu_h))

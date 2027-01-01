@@ -663,6 +663,8 @@ class Hub(HubUplinkMixin, HubSubmitMixin, HubOpsMixin, HubAttemptsMixin, HubArra
                                items=t.items, done=c['done'], failed=c['failed'], todo=c['todo'], leased=c['leased'],
                                after=t.after, submit_ts=t.submit_ts, finished_ts=t.finished_ts, tries=t.tries,
                                card=(t.hdr or {}).get('card', ''), est_s=t.est_s, family=t.family, ram_gib=t.req.ram)
+            if t.req.gpus > 1:
+                tasks[t.id]['gpus'] = t.req.gpus
             if (t.hdr or {}).get('sync_wait'):             # Waiting for upstream output measurement/registration
                 tasks[t.id]['sync_wait'] = list(t.hdr['sync_wait'])
             if (t.hdr or {}).get('doomed'):
