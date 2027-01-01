@@ -23,11 +23,10 @@ import tempfile
 import zipfile
 from pathlib import Path
 
-SKIP_DIRS = {".git", ".pytest_cache", "__pycache__", "dist", "build", ".venv", "venv"}
-BINARY_EXTS = {
-    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".woff", ".woff2", ".pyc", ".pyo",
-    ".ico", ".sqlite", ".db", ".gz", ".tar", ".zip", ".whl", ".pdf", ".ttf", ".otf",
-}
+# scripts/ is not a package: load the scanner straight from its file.
+_spec = importlib.util.spec_from_file_location("scan_hygiene", Path(__file__).resolve().parents[1] / "scan_hygiene.py")
+scan_hygiene = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(scan_hygiene)
 
 TRANSLATIONS = re.compile(r".+\.zh\.md|x_sched/panel/static/i18n/\w+\.json")   # the only files with Chinese
 
@@ -173,14 +172,7 @@ def check_agent_bundle(root: Path) -> dict:
 
 
 def check_hygiene(root: Path, denylist: Path | None) -> dict:
-    scanner_path = root / "scripts" / "scan_hygiene.py"
-    if not scanner_path.is_file():
-        return {"ok": False, "errors": [f"Missing hygiene scanner: {scanner_path}"], "files": 0, "hits": []}
-    spec = importlib.util.spec_from_file_location("scan_hygiene", scanner_path)
-    assert spec and spec.loader
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    files, hits = mod.scan(root, denylist)
+    files, hits = scan_hygiene.scan(root, denylist)
     errors = [f"Hygiene scan found {len(hits)} violation(s)"] if hits else []
     return {"ok": not hits, "errors": errors, "files": files, "hits": hits}
 
@@ -189,11 +181,7 @@ def check_cjk(root: Path) -> dict:
     violations: list[dict] = []
     scanned = 0
 
-    for path in sorted(root.rglob("*")):
-        if any(part in SKIP_DIRS or part.endswith(".egg-info") for part in path.parts):
-            continue
-        if not path.is_file() or path.suffix.lower() in BINARY_EXTS:
-            continue
+    for path in scan_hygiene.files_to_check(root):
         rel = path.relative_to(root).as_posix()
         scanned += 1
         if TRANSLATIONS.fullmatch(rel):
