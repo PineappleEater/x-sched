@@ -1,6 +1,7 @@
 """A job runs in the directory it was submitted from, and x-sched does not overwrite files it did not write."""
 from __future__ import annotations
 
+import argparse
 import base64
 import contextlib
 import hashlib
@@ -663,6 +664,43 @@ class SettleDirTests(unittest.TestCase):
         self.assertEqual(there(), ["a.py", "data/y.csv", "lib/net.so"], "here, the project has one of them no more")
         self.assertIn("Removed data/x.csv from", last["_notes"][0])
 
+    def test_code_that_git_ignores_no_longer(self):
+        home, there = self.work / "p", lambda: sorted(str(p.relative_to(home)) for p in home.rglob("*") if p.is_file())
+        gen = {"gen/a.py": "1", "gen/b.py": "1", "gen/t.csv": "1"}
+        self.agent._settle_dir(dict(self.snapshot([".", "gen"], "p", main="1", **gen), extras=["gen"]))
+        self.agent._settle_dir(self.snapshot(["."], "p", main="1"))
+        self.assertEqual(there(), ["gen/a.py", "gen/b.py", "gen/t.csv", "main"], "the project may still have all of it")
+        self.agent._settle_dir(dict(self.snapshot([".", "gen/t.csv"], "p", main="1", **{"gen/t.csv": "1"}), extras=["gen"]))
+        self.assertEqual(there(), ["gen/a.py", "gen/b.py", "gen/t.csv", "main"])
+        self.agent._settle_dir(self.snapshot(["."], "p", main="1", **{"gen/a.py": "1"}))
+        self.assertEqual(there(), ["gen/a.py", "main"], "now `--code .` brings gen, and that is all it has")
+        self.agent._settle_dir(self.snapshot(["."], "p", main="1"))
+        self.assertEqual(there(), ["main"], "and now it has no gen")
+        for cmd in (dict(self.snapshot([".", "local.py"], "p", main="1", **{"local.py": "1"}), extras=["local.py"]), self.snapshot(["."], "p", main="1", **{"local.py": "1"}), self.snapshot(["."], "p", main="1")):
+            self.assertEqual(self.agent._settle_dir(cmd), (str(home), None))
+        self.assertEqual(there(), ["main"], "the same for a single file")
+
+    def test_what_a_version_would_not_bring_stays(self):
+        home, there = self.work / "p", lambda: sorted(str(p.relative_to(home)) for p in home.rglob("*") if p.is_file())
+        self.agent._settle_dir(dict(self.snapshot([".", "models/best.pt"], "p", main="1", **{"models/best.pt": "1", "models/legacy.py": "1", "models/legacy.yaml": "1"}), extras=["models/best.pt"]))
+        self.agent._settle_dir(self.snapshot(["."], "p", main="1", **{"models/net.py": "1"}))
+        self.assertEqual(there(), ["main", "models/best.pt", "models/net.py"], "the weights, but not the old code next to them")
+        self.agent._settle_dir(self.snapshot([".", "models"], "p", main="1", **{"raw/x.csv": "1", "raw/old.csv": "1"}))
+        self.assertEqual(there(), ["main", "models/best.pt", "raw/old.csv", "raw/x.csv"], "a directory in --code leaves data files behind")
+        self.agent._settle_dir(dict(self.snapshot(["."], "p", main="1"), extras=["raw"]))
+        self.assertEqual(there(), ["main", "models/best.pt", "raw/old.csv", "raw/x.csv"], "since this version, Git ignores it")
+        self.agent._settle_dir(dict(self.snapshot([".", "raw"], "p", main="1", **{"raw/x.csv": "1"}), extras=["raw"]))
+        self.assertEqual(there(), ["main", "models/best.pt", "raw/x.csv"], "this job names it, and has all of it")
+
+    def test_what_stays_does_not_hide_the_new_code(self):
+        home, there = self.work / "p", lambda: sorted(str(p.relative_to(home)) for p in home.rglob("*") if p.is_file())
+        self.agent._settle_dir(dict(self.snapshot([".", "net"], "p", main="1", **{"net/__init__.py": "1", "net/w.pt": "1", "net/vocab.txt": "1"}), extras=["net"]))
+        self.agent._settle_dir(self.snapshot(["."], "p", main="1", **{"net.py": "1"}))
+        self.assertEqual(there(), ["main", "net.py", "net/vocab.txt", "net/w.pt"], "Python would import net/__init__.py")
+        if (self.root / "HOME").exists():                                 # one file for both names
+            self.agent._settle_dir(self.snapshot([".", "Net/W.pt"], "p", main="1", **{"Net/W.pt": "2"}))
+            self.assertEqual((home / "net" / "w.pt").read_text(), "2")
+
     def test_a_copy_of_results_that_was_sent_stays(self):
         home, there = self.work / "p", lambda: sorted(str(p.relative_to(home)) for p in home.rglob("*") if p.is_file())
         sent = {"a.py": "1", "res/run1/conf.yaml": "1", "res/run1/net.py": "1", "res2/conf.yaml": "1"}
@@ -1092,6 +1130,21 @@ class RunArgumentTests(unittest.TestCase):
         with redirect_stdout(out):
             self.assertEqual(cli.main(["run", "--dry-run", "--json", *argv]), 0)
         return json.loads(out.getvalue())["tasks"]
+
+    def test_options_for_several_values(self):
+        options = (("--code", "code"), ("--after", "after"), ("--node", "machines"), ("--pool", "pools"))
+        for option, field in options:
+            for argv in ((option, "pool:a, pool:b"), (option, "pool:a", option, "pool:b")):
+                self.assertEqual(self.tasks(*argv, "--", "true")[0]["header"][field], ["pool:a", "pool:b"], argv)
+            ap = argparse.ArgumentParser()
+            xctl.submit_args(ap)
+            option = {"--node": "--machines", "--pool": "--pools"}.get(option, option)
+            self.assertEqual(xctl.spec_from_args(ap.parse_args(["--name", "j", "--cmd", "true", option, "pool:a", option, "pool:b"]))["header"][field], ["pool:a", "pool:b"], option)
+        for argv in (("--node", "a", "--pool", "b"), ("--pool", "b", "--node", "a")):
+            err = io.StringIO()
+            with redirect_stderr(err), self.assertRaises(SystemExit):
+                self.tasks(*argv, "--", "true")
+            self.assertRegex(err.getvalue(), "argument --(pool|node/--host): not allowed with argument --")
 
     def test_a_script_is_read_where_it_runs(self):
         (self.here / "job.sh").write_text("# gpu_gib=0\necho here\n")

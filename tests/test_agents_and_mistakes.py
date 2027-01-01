@@ -33,17 +33,35 @@ class ArgumentTests(unittest.TestCase):
             self.assertIn(said, res["error"])
         like = dict(string="x", array=["x", 1], boolean=False, integer=1, number="12G")
         for tool in mcp_server.TOOLS:
-            mcp_server._check_arguments(tool["name"], {name: like[about["type"]] for name, about in tool["inputSchema"]["properties"].items()})
+            args = {name: like[about["type"]] for name, about in tool["inputSchema"]["properties"].items()}
+            self.assertEqual(mcp_server._arguments(tool["name"], args), args)
 
-    def test_an_argument_of_another_type_is_an_error(self):
-        for tool, name, value, said in (("run_job", "env", {"LR": "1", "B": 2}, 'env takes a list of strings, such as ["LR=VALUE", "B=VALUE"]'), ("run_job", "env", "HF_TOKEN", 'such as ["HF_TOKEN"]'),
-                                        ("run_job", "env", [{"name": "LR"}], "env takes a list of strings"), ("run_job", "after", "e4", 'after takes a list of strings, such as ["e4"]'),
-                                        ("cancel_job", "names", "w1", 'names takes a list of strings, such as ["w1"]'), ("run_job", "cpu_only", "false", 'cpu_only takes true or false, not "false"')):
+    def test_an_argument_of_another_type(self):
+        for name, value, expected in (("env", {"LR": 0.1, "ON": True, "HF_TOKEN": None, "S": "a b"}, ["LR=0.1", "ON=true", "HF_TOKEN", "S=a b"]), ("env", "HF_TOKEN", ["HF_TOKEN"]), ("env", "LR=1", ["LR=1"]),
+                                      ("after", "e4", ["e4"]), ("after", "e4, e5", ["e4", "e5"]), ("code", ".", ["."]), ("code", ["a", 1], ["a", 1]), ("cpu_only", "False", False), ("cpu_only", "true", True), ("cpu_only", 1, True),
+                                      ("exclusive", 0, False), ("gpus", "2", "2"), ("name", 7, 7), *((name, empty, None) for name in ("env", "after", "cpu_only", "gpus", "name") for empty in ("", None, {}))):
+            self.assertEqual(mcp_server._arguments("run_job", {name: value}), {} if expected is None else {name: expected}, (name, value))
+        for tool, name, value, said in (("run_job", "env", "A=1 B=2", 'env takes a list of strings, such as ["LR=0.1", "WANDB_API_KEY"]'), ("run_job", "env", [{"name": "LR"}], "env takes a list of strings"),
+                                        ("run_job", "after", {"a": 1}, "after takes a list of strings"), ("run_job", "cpu_only", "maybe", 'cpu_only takes true or false, not "maybe"'),
+                                        ("run_job", "cmd", ["python3", "a.py"], 'cmd takes one text, not ["python3", "a.py"]'), ("run_job", "gpus", [2], "gpus takes one number, not [2]"),
+                                        ("cancel_job", "names", [], "non-empty"), ("run_job", "pool", "p", "node and pool both say where the job runs")):
             with mock.patch.object(mcp_server, "_hub_client_or_hint", side_effect=AssertionError("nothing may happen")):
-                res = call(tool, **{name: value})
+                res = call(tool, **{name: value}, **({"node": "n", "cmd": "true"} if name == "pool" else {}))
             self.assertEqual((res["ok"], res["isError"]), (False, True))
             self.assertIn(said, res["error"])
-        mcp_server._check_arguments("run_job", {"env": None, "cpu_only": None})
+
+    def test_bytes_that_are_not_text(self):
+        ask = lambda i, method, **params: json.dumps({"jsonrpc": "2.0", "id": i, "method": method, "params": params})
+        out = io.BytesIO()
+        said = json.dumps({"ok": False, "error": "no job a\udcff"}, ensure_ascii=False)
+        with mock.patch.object(mcp_server, "_hub_client_or_hint", side_effect=ValueError("no job a\udcff")):
+            mcp_server.serve_stdio(io.BytesIO((ask(1, "tools/call", name="why_job", arguments={"name": "a\udcff"}) + "\n" + ask(2, "ping") + "\n").encode()), out)
+        first, second = map(json.loads, out.getvalue().splitlines())
+        self.assertEqual((json.loads(first["result"]["content"][0]["text"]), second["id"]), (json.loads(said), 2), "the next question is answered as well")
+        client = xctl.Client("http://hub.example", "me", b"k")
+        with mock.patch.object(client.opener, "open", side_effect=OSError("no such job")) as asked, self.assertRaisesRegex(OSError, "no such job"):
+            client.call("GET", "/v1/why/a\udcff\u00e9")
+        self.assertEqual(asked.call_args[0][0].full_url, "http://hub.example/v1/why/a%FF%C3%A9")
 
     def test_cancel_tells_ended_jobs_apart(self):
         state = {"runs": "cancelled", "over": "done"}
@@ -83,6 +101,9 @@ class HeaderTests(unittest.TestCase):
                     res = mcp_server._tool_run_job({**args, "workdir": str(here)})
                     self.assertIn("Did you mean `# outputs=`?", res["warnings"][0])
                     self.assertEqual((res["gpu_gib"], sent[-1]["header"]["gpu_gib"]), (6.0, 6.0), "an agent's `bash job.sh` follows the headers of the script too")
+                (here / "a.py").write_text("print(1)\n")
+                with self.assertRaisesRegex(ValueError, "script_path takes a shell script. For a.py, pass cmd, such as: python a.py"):
+                    mcp_server._tool_run_job({"script_path": "a.py", "workdir": str(here)})
                 (here / "job.sh").write_text("# gpu_gib=8G\n")
                 with self.assertRaisesRegex(ValueError, "job.sh: header field gpu_gib='8G' is not a number"):
                     mcp_server._tool_run_job({"cmd": "bash job.sh", "workdir": str(here)})
@@ -96,9 +117,13 @@ class HeaderTests(unittest.TestCase):
             (here / "job.sh").write_text("# gpu_gib=6\necho $1\n")
             said = ["x-sched reads headers only from .sh scripts, so `# outputs=results`, `# home=box` in train.py have no effect. "
                     "Write them into a .sh script that runs train.py, and submit that"]
-            for cmd in (["./train.py"], ["python", "-u", "train.py", "--data", "other.py"], ["python train.py | tee log.txt"], ["torchrun", "--nproc_per_node=2", "train.py"]):
+            (here / "sub").mkdir()
+            (here / "sub" / "deep.py").write_text("# gpu_gib=3\n")
+            for cmd in (["./train.py"], ["python", "-u", "train.py", "--data", "other.py"], ["python train.py | tee log.txt"], ["torchrun", "--nproc_per_node=2", "train.py"], ["python3 train.py>log"],
+                        ["A=1 python train.py;echo"], ["python3.11", str(here / "train.py")], ["cp other.py x.py && uv run train.py"]):
                 self.assertEqual(cli.unread_headers(cmd, td), said, cmd)
-            for cmd in (["python", "other.py"], ["python", "-m", "train"], ["python", "none.py"], ["bash", "job.sh"], ["true"], ["echo 'open"]):
+            self.assertIn("so `# gpu_gib=3` in deep.py has no effect. Write it into a .sh script that runs deep.py", cli.unread_headers(["cd sub && python deep.py"], td)[0])
+            for cmd in (["python", "other.py"], ["python", "-m", "train"], ["python", "none.py"], ["bash", "job.sh"], ["true"], ["echo 'open"], ["cp", "train.py", "x.py"], ["cat train.py | wc -l"], ["git", "add", "train.py"]):
                 self.assertEqual(cli.unread_headers(cmd, td), [], cmd)
             for cmd in (["bash", "job.sh", "3"], ["bash job.sh 3 | tee log.txt"], ["./job.sh 3"]):
                 path, lines = cli.called_script(cmd, td)
@@ -111,7 +136,7 @@ class HeaderTests(unittest.TestCase):
                 self.assertEqual(cli._cmd_run(["-C", td, "--", "bash job.sh 3 | cat"]), 0)
                 self.assertEqual(sent[-1]["header"]["gpu_gib"], 6.0)
                 self.assertEqual(cli._cmd_run(["-C", td, "--", "python", "train.py"]), 0)
-                self.assertIn(said[0], mcp_server._tool_run_job({"cmd": "python train.py", "workdir": td})["warnings"])
+                self.assertIn(said[0], mcp_server._tool_run_job({"cmd": "cd . && python train.py", "workdir": td})["warnings"])
             self.assertIn(f"Warning: {said[0]}\n", err.getvalue())
 
 
@@ -131,7 +156,7 @@ class ArrayTests(unittest.TestCase):
         good, bad = worker("a", "done"), worker("b", "lost", "lost: agent no longer reports it")
         for state, items, attempts, shown, hidden in (
                 ("done", [dict(state="done", rc=0)] * 2, [good, worker("c", "done")], ["items: 2 of 2 items done"], ["before", "stopped"]),
-                ("running", [dict(state="done", rc=0), dict(state="leased")], [bad, good], ["items: 1 of 2 items done; 1 running", "before: b: the node does not know this job"], ["stopped"]),
+                ("running", [dict(state="done", rc=0), dict(state="leased")], [good, bad], ["items: 1 of 2 items done; 1 running", "before: b: the node does not know this job"], ["stopped"]),
                 ("failed", [dict(state="done", rc=0), dict(state="failed", rc=3)], [good, worker("c", "done")],
                  ["1 of 2 items done; item 1 failed with exit code 3", "x-sched ctl retry j for the failed items"], ["before", "stopped", "items: 1"])):
             answers = {"/v1/why/j": dict(state=state), "/v1/task/j": dict(task=dict(id="j", state=state, hdr={}), items=items, attempts=attempts), "/v1/snapshot": {}, "/v1/telemetry": {}}
@@ -142,6 +167,10 @@ class ArrayTests(unittest.TestCase):
                 self.assertIn(text, out.getvalue())
             for text in hidden:
                 self.assertNotIn(text, out.getvalue())
+            client = mock.Mock(call=lambda _method, path: answers[path])
+            with mock.patch.object(mcp_server, "_hub_client_or_hint", return_value=(client, "")):
+                found = mcp_server._tool_why_job({"name": "j"})
+            self.assertEqual((found["items"], [p for p in found["problems"] if "items" in p]), (said := cli.item_progress(dict(items=items)), [said] if state == "failed" else []))
 
 
 class HubAnswerTests(Base):

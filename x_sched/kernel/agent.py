@@ -253,7 +253,7 @@ class Client:
         self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
     def call(self, method, path, obj=None, timeout=30.0, raw=False):
-        me, path = (self.hub, self.key), urllib.parse.quote(path, safe="/?&=%~:,+@!$'()*;")       # jobs may have names in any language
+        me, path = (self.hub, self.key), urllib.parse.quote(path, safe="/?&=%~:,+@!$'()*;", errors='surrogateescape')      # names in any language
         if method == 'POST' and me not in self.proven:   # a Hub up to 3.4.1 would act on this request before its reply gives it away
             self.call('GET', '/v1/attempts?since=inf', timeout=timeout)
         body = json.dumps(obj).encode() if obj is not None else b''
@@ -2694,6 +2694,9 @@ RESULT_LIKE = re.compile(r'\.(csv|tsv|txt|log|out|jsonl|md|html|png|jpe?g|svg|pd
                          r'(^|[/_.-])(results?|metrics?|scores?|summary|history|logs?|predictions?)([_.-][^/]*)?\.json$', re.I)
 # Below `# outputs=`, all files count as results except for source code. Notebooks and JavaScript are often part of a report.
 SOURCE = re.compile(r'\.(py[ix]?|sh|c|cc|cpp|cu|h|hpp|go|rs|java|jl|r)$', re.I)
+# `--code .` leaves these behind, and so does a directory in `--code`. They only come along if a job names the file itself.
+DATA = re.compile(r'\.(pt|pth|ckpt|safetensors|bin|gguf|onnx|npy|npz|h5|hdf5|parquet|arrow|feather|tfrecord|lmdb|mdb|mat|nii|dcm|edf|tiff?|'
+                  r'tar|tgz|zst|zip|gz|7z|mp4|mov|avi|mkv|mp3|wav|flac|db|sqlite|sqlite3|pkl|pickle|joblib)$', re.I)
 
 
 def _some(names, n=3):
@@ -2764,8 +2767,9 @@ class CodeSyncMixin:
             return home, None
         if err := self.sync_job_code(c):
             return home, f'code snapshot {err}'
-        for kind in ('outputs', 'extras'):
-            self._put_on_record(kind, str(c.get('place') or ''), c.get(kind) or ())
+        place, files = str(c.get('place') or ''), self._snapshot_files(packed)[0] if packed else {}
+        self._put_on_record('outputs', place, self._on_record('outputs', place).union(c.get('outputs') or ()))
+        self._put_on_record('extras', place, self._ignored(place, files, c))
         return home, None
 
     def _find_workdir(self, c):
@@ -2891,17 +2895,23 @@ class CodeSyncMixin:
         return out
 
     def _on_record(self, kind, place):
-        """Paths that jobs have named when they brought the project in `place`, relative to it: `outputs` are those of `# outputs=`, `extras`
-        what `--code .` leaves behind, such as data, and came along because the job needs it. Agents may share the workspace."""
+        """What is known from the jobs that brought the project in `place`, relative to it: `outputs` are their `# outputs=`, `extras` what Git
+        ignored then. Agents may share the workspace."""
         d = os.path.join(self.work, '.x-sched')
         return {p for name in (os.listdir(d) if os.path.isdir(d) else ()) if name.startswith(kind + '-') and name.endswith('.json')
                 for p in (_read_json(os.path.join(d, name), {}) or {}).get(place) or ()}
 
     def _put_on_record(self, kind, place, paths):
-        if set(paths) - self._on_record(kind, place):
-            record = self._workspace_notes(f'{kind}-{self.host}.json')
-            known = _read_json(record, {}) or {}
-            self._persist_json(record, {**known, place: sorted({*(known.get(place) or ()), *paths})}, label=f'{kind}_record')
+        name = f'{kind}-{self.host}.json'
+        known = _read_json(os.path.join(self.work, '.x-sched', name), {}) or {}
+        if sorted(paths) != (known.get(place) or []):
+            self._persist_json(self._workspace_notes(name), {**known, place: sorted(paths)}, label=f'{kind}_record')
+
+    def _ignored(self, place, files, c):
+        """What Git ignores in the project in `place`, as far as this job and earlier ones know. Not what came with this one in another way:
+        then Git does not ignore it any more."""
+        now = {os.path.normpath(p) for p in c.get('extras') or ()}
+        return now | self._on_record('extras', place) - {d for rel in files if not _below(rel, now) for d in (rel, *_parents(rel))}
 
     def _is_sent_copy(self, path):
         """True if x-sched put the project at `path` for jobs that brought their code."""
@@ -3161,22 +3171,24 @@ class CodeSyncMixin:
         That is, below the paths that were sent, and elsewhere modules that Python might import instead of one in `files`. A file that
         is only spelled in another way now, such as `Data.py` for `data.py`, goes as well if the filesystem has one file for both.
 
-        What no version has by itself stays, another job may be using it: inputs that were only here when the job was submitted
-        (`keep_files`), what came along because a job named it, unless this one names it too, and results below `# outputs=`."""
+        What a version would not bring anyway is not known to be gone. The only copy may be here, or another job may be using it. So these
+        stay: data, what Git ignores, unless this job names it, inputs that were only here when the job was submitted (`keep_files`), and
+        results below `# outputs=`."""
         prefix, work, folded = place and place + '/', os.path.realpath(self.work), {_fold(name): name for name in files}
         keep, named = ({os.path.normpath(p) for p in paths} for paths in (c.get('keep_files') or (), sent))
-        extras, outputs = self._on_record('extras', place), {*self._on_record('outputs', place), *(c.get('outputs') or ())}
+        outputs, ignored = {*self._on_record('outputs', place), *(c.get('outputs') or ())}, self._ignored(place, [name.removeprefix(prefix) for name in files], c)
         home = os.path.join(os.path.realpath(os.path.join(self.work, prefix)), '')
         modules = {name[:-3] for name in files if name.endswith('.py')}
         packages = {d for name in files if name.endswith('.py') for d in _parents(name)}
         gone, changed = set(), []
         for name, shas in before.items():
             rel, path = name.removeprefix(prefix), os.path.join(work, name)
-            if (name in files or _below(rel, keep) or _below(rel, extras) and not _below(rel, named)
-                    or _below(rel, outputs) and not SOURCE.search(rel)):
+            if name in files or _below(rel, keep):
                 continue
             respelled = same_dir(path, os.path.join(work, folded[_fold(name)])) if _fold(name) in folded else False
-            if not (respelled or '.' in named or _below(rel, named) or modules.intersection(_parents(name)) or name.endswith('.py') and name[:-3] in packages):
+            hides = name.endswith('.py') and (name[:-3] in packages or not modules.isdisjoint(_parents(name)))
+            stays = DATA.search(rel) or _below(rel, ignored) and not _below(rel, named) or _below(rel, outputs) and not SOURCE.search(rel)
+            if not (respelled or hides or not stays and ('.' in named or _below(rel, named))):
                 continue
             if self._link_in_the_way(work, name):        # behind it is the user's own copy
                 continue

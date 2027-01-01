@@ -30,12 +30,13 @@ class VariablesTests(unittest.TestCase):
 
     def test_values_that_look_secret_are_not_shown(self):
         names = ("WANDB_API_KEY", "HF_TOKEN", "DB_PASSWORD", "AWS_SECRET_ACCESS_KEY", "GOOGLE_APPLICATION_CREDENTIALS", "pass", "TOKEN", "MY_PASSPHRASE",
-                 "PGPASSWORD", "OPENAI_APIKEY", "MYSQL_PWD", "GITHUB_PAT", "HF_TOKENS", "API_KEY2", "authtoken", "OAUTH")
+                 "PGPASSWORD", "OPENAI_APIKEY", "MYSQL_PWD", "GITHUB_PAT", "HF_TOKENS", "API_KEY2", "authtoken", "OAUTH", "SSHPASS", "PASSCODE")
         self.assertEqual(set(job_env.shown(dict.fromkeys(names, "v")).values()), {"(hidden)"})
         plain = dict.fromkeys(("LR", "TOKENIZERS_PARALLELISM", "MONKEY", "KEYBOARD", "DATA_DIR", "COMPASS", "PATTERN", "N_TOKENS_MAX"), "v")
         self.assertEqual({k for k, v in job_env.shown(plain).items() if v != "v"}, {"N_TOKENS_MAX"}, "in doubt, hidden")
         self.assertEqual(job_env.shown({"MAX_NEW_TOKENS": "512", "PASSWORD": "512"}), {"MAX_NEW_TOKENS": "512", "PASSWORD": "(hidden)"})
-        for url, seen in (("postgres://me:p@ss/w@h:5432/db", "postgres://(hidden)@h:5432/db"), ("http://h/x", "http://h/x"), ("me@h:/x", "me@h:/x")):
+        for url, seen in (("postgres://me:p@ss/w@h:5432/db", "postgres://(hidden)@h:5432/db"), ("https://ghp_abc@github.com/o/r", "https://(hidden)@github.com/o/r"),
+                          *((same, same) for same in ("http://h:80/x", "me@h:/x", "git+https://github.com/o/r@v1", "https://h/?to=me@h.org", '{"url": "https://h", "to": "me@h.org"}'))):
             self.assertEqual(job_env.shown({"DATABASE_URL": url}), {"DATABASE_URL": seen})
 
     def notes(self, shell="", other="", passed=(), agent=None, remote=True, here=True, **env):
@@ -174,10 +175,15 @@ class SubmitTests(unittest.TestCase):
         (state := self.here / "home" / ".xkernel").mkdir(parents=True)
         (state / "cluster.json").write_text(json.dumps({"nodes": {"box": {}, "gpu01": {"ssh": "gpu01"}}}))
         job_env.remember(state / "agent-env.json", {"DATA_DIR": "/d"})
-        (self.here / "job.sh").write_text("# machines=box\npython train.py\n")
         with mock.patch.dict(os.environ, {"XK_CLUSTER_CONFIG": str(state / "cluster.json")}):
-            for args, told in ((("--", "python", "train.py"), True), (("--node", "gpu01", "--", "python", "train.py"), True), (("--node", "box", "--", "python", "train.py"), False), (("./job.sh",), False)):
-                self.assertEqual("does not get: DATA_DIR" in self.run_cli("--dry-run", "--cpu-only", *args)[2], told, args)
+            for args, told in (((), True), (("--node", "gpu01"), True), (("--node", "box"), False), (("--pool", "pool:local"), None), (("--pool", "pool:gpu01"), True)):
+                if told is None:
+                    self.assertIn("does not get: DATA_DIR", self.run_cli("--dry-run", "--cpu-only", *args, "--", "python", "train.py")[2], "without a Hub, its pools are not known")
+                    (state / "hub.json").write_text(json.dumps({"pools_of_host": {"box": ["pool:local"], "gpu01": "pool:gpu01"}}))
+                self.assertEqual("does not get: DATA_DIR" in self.run_cli("--dry-run", "--cpu-only", *args, "--", "python", "train.py")[2], bool(told), args)
+            for header, told in (("machines=box", False), ("pools=pool:local", False), ("pools=pool:gpu01", True), ("pools=pool:gpu01,pool:local", True)):
+                (self.here / "job.sh").write_text(f"# {header}\npython train.py\n")
+                self.assertEqual("does not get: DATA_DIR" in self.run_cli("--dry-run", "--cpu-only", "./job.sh")[2], told, header)
 
     def test_a_preview_shows_no_secret(self):
         rc, out, err = self.run_cli("--dry-run", "--json", "-e", "API_TOKEN", "--cpu-only", "--", "python", "train.py")

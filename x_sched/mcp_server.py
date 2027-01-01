@@ -14,6 +14,7 @@ from __future__ import annotations
 import difflib
 import json
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -23,8 +24,8 @@ from pathlib import Path
 from typing import Any, BinaryIO
 
 from . import __version__, user_errors
-from .cli import (_auto_job_name, _never_ran, _parse_gib, called_script, copied_to, env_warnings, failure_notes, header_warnings, job_log,
-                  latest_attempts, locate, remote_quote, start_notes, unread_headers)
+from .cli import (_auto_job_name, _never_ran, _parse_gib, called_script, copied_to, env_warnings, failure_notes, header_warnings, item_progress,
+                  job_log, latest_attempts, locate, remote_quote, start_notes, unread_headers)
 from .kernel import cluster as cluster_mod
 from .kernel import job_env
 from .kernel import provenance as prov_mod
@@ -79,8 +80,8 @@ TOOLS: list[dict[str, Any]] = [
                 "cpu_only": {"type": "boolean", "description": "Run as a pure CPU job (gpu_gib=0)."},
                 "cpu": {"type": "integer", "description": "CPU cores requested (default 4 for GPU, 1 for CPU-only)."},
                 "ram_gib": {"type": "number", "description": "Optional host RAM request in GiB."},
-                "node": {"type": "string", "description": "Optional target node name."},
-                "pool": {"type": "string", "description": "Optional target pool (e.g. pool:gpu01)."},
+                "node": {"type": "string", "description": "Run only on this node, or on one of several: a,b."},
+                "pool": {"type": "string", "description": "Run only in this pool, such as pool:gpu01. Not together with node."},
                 "after": {
                     "type": "array",
                     "items": {"type": "string"},
@@ -285,6 +286,8 @@ def _tool_run_job(args: dict[str, Any]) -> dict[str, Any]:
             p = Path(workdir_mod.absolute(str(args.get("workdir") or "") or _project_dir())) / p
         if not p.is_file():
             raise ValueError(f"Script file not found: {script_path}")
+        if p.suffix == ".py":
+            raise ValueError(f"script_path takes a shell script. For {p.name}, pass cmd, such as: python {script_path}")
         called, script_text = str(p), p.read_text(encoding="utf-8")
         parsed_hdr = schema_mod.header(script_text)
         tokens = [str(p)]
@@ -332,10 +335,12 @@ def _tool_run_job(args: dict[str, Any]) -> dict[str, Any]:
         hdr["after"] = [str(x).strip() for x in args["after"] if str(x).strip()]
     if args.get("retries") is not None:
         hdr["max_retries"] = max(0, int(args["retries"]))
+    if args.get("pool") and args.get("node"):
+        raise ValueError("node and pool both say where the job runs. Give one of them")
     if args.get("pool"):
         hdr["pools"] = [str(args["pool"]).strip()]
     elif args.get("node"):
-        hdr["machines"] = [str(args["node"]).strip()]
+        hdr["machines"] = [x.strip() for x in str(args["node"]).split(",") if x.strip()]
     if args.get("code"):
         hdr["code"] = [str(x).strip() for x in args["code"] if str(x).strip()]
     wanted = str(args.get("workdir") or "")
@@ -368,9 +373,8 @@ def _tool_run_job(args: dict[str, Any]) -> dict[str, Any]:
 
     cli, _ = _hub_client_or_hint()
     task = {"name": job_name, "script": script_text, "header": hdr}
-    warnings = header_warnings(called) + unread_headers(tokens, wanted or project)
-    warnings += env_warnings(script_text, workdir_mod.absolute(wanted or str(parsed_hdr.get("workdir") or "") or project), passed, location.get("dir_files"),
-                             hdr.get("machines") or parsed_hdr.get("machines"))
+    warnings = header_warnings(called) + unread_headers([cmd or str(p)], wanted or project)
+    warnings += env_warnings(script_text, workdir_mod.absolute(wanted or str(parsed_hdr.get("workdir") or "") or project), passed, location.get("dir_files"), {**parsed_hdr, **hdr})
     if not location.get("workdir"):
         xctl_mod.ship_code([task], wanted or project, say=warnings.append)
     res = cli.call("POST", "/v1/submit", {"tasks": [task], "actor": actor})
@@ -487,6 +491,7 @@ def _tool_why_job(args: dict[str, Any]) -> dict[str, Any]:
         "state": (task_doc.get("task") or {}).get("state"),
         "why": why_doc,
         "problems": failure_notes(task_doc),
+        **({"items": items} if (items := item_progress(task_doc)) else {}),
         **({"results": copied} if (copied := copied_to(task_doc)) else {}),
         "latest_attempt": {
             "id": latest.get("id"),
@@ -563,20 +568,36 @@ _TOOL_DISPATCH = {
 }
 
 
-def _check_arguments(tool: str, args: dict[str, Any]) -> None:
-    """Clients do not check arguments. One that is ignored, such as `gpu_mem`, or read in another way than it was meant gives a job that is not
-    the one that was asked for."""
-    known = next(t for t in TOOLS if t["name"] == tool)["inputSchema"]["properties"]
+def _arguments(tool: str, args: dict[str, Any]) -> dict[str, Any]:
+    """The arguments of a call as the tool expects them. Raises ValueError.
+
+    Clients do not check them, and agents often send `"true"`, one text instead of a list, or `""` for what they leave out. That is fine as
+    long as it has one meaning. What is ignored, such as `gpu_mem`, or misread gives a job that is not the one that was asked for."""
+    known, out = next(t for t in TOOLS if t["name"] == tool)["inputSchema"]["properties"], {}
     for name, value in args.items():
         if name not in known:
             like = difflib.get_close_matches(name, known, 1, 0.5)
             raise ValueError(f"{tool} has no argument {name}." + (f" Did you mean {like[0]}?" if like else "") + f" It takes: {', '.join(known) or 'none'}")
         want = known[name].get("type")
-        if want == "array" and value is not None and not (isinstance(value, list) and all(isinstance(x, (str, int, float)) for x in value)):
-            like = [f"{k}=VALUE" for k in value] if isinstance(value, dict) else [value] if isinstance(value, str) else ["..."]
-            raise ValueError(f"{name} takes a list of strings, such as {json.dumps(like[:3], ensure_ascii=False)}")
-        if want == "boolean" and not isinstance(value, (bool, type(None))):
-            raise ValueError(f"{name} takes true or false, not {json.dumps(value, ensure_ascii=False)}")
+        if value is None or value == "" or value == {}:
+            continue
+        if want == "array":
+            if name == "env" and isinstance(value, dict):
+                value = [k if v is None else f"{k}={v if isinstance(v, str) else json.dumps(v)}" for k, v in value.items()]
+            elif isinstance(value, str) and name != "env":
+                value = [x.strip() for x in value.split(",") if x.strip()]
+            elif isinstance(value, str) and re.fullmatch(r"\w+(=[^\s,;]*)?", value):                          # not `A=1 B=2`
+                value = [value]
+            if not isinstance(value, list) or not all(isinstance(x, (str, int, float)) for x in value):
+                raise ValueError(f"{name} takes a list of strings" + (', such as ["LR=0.1", "WANDB_API_KEY"]' if name == "env" else ""))
+        elif want == "boolean" and not isinstance(value, bool):
+            if str(value).lower() not in ("true", "false", "1", "0"):
+                raise ValueError(f"{name} takes true or false, not {json.dumps(value, ensure_ascii=False)}")
+            value = str(value).lower() in ("true", "1")
+        elif isinstance(value, (list, dict)):
+            raise ValueError(f"{name} takes one {'text' if want == 'string' else 'number'}, not {json.dumps(value, ensure_ascii=False)[:80]}")
+        out[name] = value
+    return out
 
 
 def handle_request(msg: dict[str, Any]) -> dict[str, Any] | None:
@@ -613,8 +634,7 @@ def handle_request(msg: dict[str, Any]) -> dict[str, Any] | None:
         if fn is None:
             return err(-32602, f"Unknown tool: {tname!r}")
         try:
-            _check_arguments(str(tname), targs)
-            res = fn(targs)
+            res = fn(_arguments(str(tname), targs))
             is_err = isinstance(res, dict) and res.get("ok") is False
             return ok({
                 "content": [{"type": "text", "text": json.dumps(res, ensure_ascii=False, indent=2)}],
@@ -657,7 +677,7 @@ def _read_message(stream: BinaryIO) -> tuple[dict[str, Any] | None, bool]:
 
 
 def _write_message(stream: BinaryIO, payload: dict[str, Any], framed: bool) -> None:
-    raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    raw = json.dumps(payload, ensure_ascii=False).encode("utf-8", "backslashreplace")
     if framed:
         stream.write(f"Content-Length: {len(raw)}\r\n\r\n".encode("ascii") + raw)
     else:

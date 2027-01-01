@@ -19,7 +19,9 @@ _LOCAL = re.compile(r'HOME|USER|LOGNAME|PATH|PWD|OLDPWD|SHELL|SHLVL|TERM\w*|COLO
 # Programs read these without a word in the scripts of the user.
 _KNOWN = re.compile(r'PYTHONPATH|CUDA_VISIBLE_DEVICES|(WANDB|HF|HUGGINGFACE|TRANSFORMERS|DATASETS|TORCH|PYTORCH|CUDA|NCCL|OMP|MKL|TOKENIZERS|JAX|XLA|TF|KERAS|'
                     r'ACCELERATE|DEEPSPEED|MLFLOW|COMET|NEPTUNE|CLEARML|VLLM|RAY)_\w+')
-_SECRET = re.compile(r'((^|_)(KEY|PASS|PWD|O?AUTH|PAT)|(API|ACCESS|SECRET|PRIVATE)KEY|TOKEN|SECRET|PASSWORD|PASSWD|PASSPHRASE|CREDENTIAL|COOKIE)S?(_|\d*$)', re.I)
+_SECRET = re.compile(r'((^|_)(KEY|PASS|PWD|O?AUTH|PAT)|(API|ACCESS|SECRET|PRIVATE)KEY|TOKEN|SECRET|PASSWORD|PASSWD|PASSPHRASE|PASSCODE|SSHPASS|CREDENTIAL|COOKIE)S?(_|\d*$)', re.I)
+# The login in an address: `postgres://me:pass@host`, also if the password has an `@` or `/`, but not the `@` in `https://host/repo@v1`.
+_LOGIN = re.compile(r'''(?<=://)([^/\s:"']+:\S+|[^/?#\s"']+)(?=@)''')
 
 
 def parse(items, env=None) -> dict[str, str]:
@@ -52,10 +54,10 @@ def check(values) -> dict[str, str]:
 
 
 def shown(values: dict) -> dict[str, str]:
-    """The variables of a job as others may see them: without secrets, and without the login in an address such as `postgres://me:pass@host`."""
+    """The variables of a job as others may see them: without secrets, and without the login in an address."""
     def secret(name, value):
         return _SECRET.search(name) and not (name.upper().endswith('TOKENS') and value.isdigit())      # MAX_TOKENS=512
-    return {k: '(hidden)' if secret(k, v) else re.sub(r'(?<=://)\S+(?=@)', '(hidden)', v) for k, v in values.items()}
+    return {k: '(hidden)' if secret(k, v) else _LOGIN.sub('(hidden)', v) for k, v in values.items()}
 
 
 def _digest(value: str) -> str:

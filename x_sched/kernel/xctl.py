@@ -19,7 +19,7 @@ import argparse, base64, contextlib, functools, gzip, hashlib, io, json, os, re,
 import http.client
 
 from . import workdir
-from .agent import Client, dir_id, tree_sha256
+from .agent import DATA, Client, dir_id, tree_sha256
 from .machine_policy import access_text
 from .secret_names import BACKUP, SOURCE_EXT, is_secret, looks_secret
 
@@ -176,8 +176,6 @@ CODE_MAX_TOTAL = 64 * 2**20
 _CODE_CACHE = re.compile(r'(^|/)(\.git|\.hg|\.svn|\.x-sched|__pycache__|\.?venv|\.tox|\.(mypy|pytest|ruff)_cache|\.ipynb_checkpoints|node_modules)(/|$)|'
                          r'\.py[co]$|(^|/)\.DS_Store$')
 LIKE_SECRET, LIKE_RESULT, WRITTEN, IGNORED, UNSURE = 'looks like a secret', 'probably a result', 'the code writes it', 'ignored by Git', 'Git cannot say if it is ignored'
-_CODE_DATA = re.compile(r'\.(pt|pth|ckpt|safetensors|bin|gguf|onnx|npy|npz|h5|hdf5|parquet|arrow|feather|tfrecord|lmdb|mdb|mat|nii|dcm|edf|tiff?|'
-                        r'tar|tgz|zst|zip|gz|7z|mp4|mov|avi|mkv|mp3|wav|flac|db|sqlite|sqlite3|pkl|pickle|joblib)$', re.I)
 
 
 def _not_code(rel):
@@ -191,7 +189,7 @@ def _not_code(rel):
                 return 'excluded'
         except (re.error, TypeError) as e:
             raise SystemExit(f'code_exclude in cluster.json has {rx!r}, which is not a regular expression: {e}') from None
-    return 'secret' if is_secret(rel) else LIKE_SECRET if looks_secret(rel) else 'data' if _CODE_DATA.search(rel) else ''
+    return 'secret' if is_secret(rel) else LIKE_SECRET if looks_secret(rel) else 'data' if DATA.search(rel) else ''
 
 
 def _norm_code_rel(rel: str) -> str | None:
@@ -794,7 +792,7 @@ _RUNS_FILES = re.compile(r'(python[\d.]*|(ba|z|da|k)?sh|source|\.|torchrun|accel
 def _named_files(script, root_abs, cwd=''):
     """The files that a shell script names, relative to the root: `scripts`, `settings` and `data`, and the directories that it adds to
     PYTHONPATH as `imports`. `outside`: scripts and settings that are not below the root, `absent`: scripts that do not exist, both as
-    the script names them.
+    the script names them. `runs`: the paths of the scripts that it starts, not of those that it copies, for example.
 
     `cwd` is where the script starts, by default at the root."""
     cwd = cwd or root_abs
@@ -829,12 +827,13 @@ def _named_files(script, root_abs, cwd=''):
     runs, brought = [], set(re.findall(r'>\s*["\']?([\w./+-]+)', script or ''))
     for part in re.split(r'[;&|\n(){}]+', re.sub(r'(?m)(^|\s)#.*$', '', text)):
         words = re.sub(r'^(\s*(then|do|else|if|while|until|!|\w+=\S*)(?=\s))*', '', part).split()
-        files = [w for w in words if re.fullmatch(r'[\w.+-][\w./+-]*\.(py|sh)', w)]
+        files = [w for w in words if re.fullmatch(r'[\w.+/-][\w./+-]*\.(py|sh)', w)]
         if files and _RUNS_FILES.fullmatch(os.path.basename(words[0])):
             runs += [w for w in files if w not in brought]
         brought.update(files)                                # curl, cp or git may bring one that is not here
+    found['runs'] = [path for w in runs if (path := next(filter(os.path.isfile, (os.path.join(base, w) for base in bases)), ''))]
     if all(map(os.path.isdir, bases)):                       # else the script goes to a directory that is not here or not known
-        found['absent'] = [w for w in runs if not any(os.path.lexists(os.path.join(base, w)) for base in bases)]
+        found['absent'] = [w for w in runs if not os.path.isabs(w) and not any(os.path.lexists(os.path.join(base, w)) for base in bases)]
     for mod in re.findall(r'\s-m\s+([A-Za-z_][\w.]*)', text):
         found['scripts'] += _resolve_mod_in_dirs(mod, ('__main__',), bases + imports, root_abs)
     return {**{kind: list(dict.fromkeys(files)) for kind, files in found.items()}, 'imports': imports}
@@ -1130,17 +1129,24 @@ def _ignored_but_named(root, script, files, cache):
     return [f for f in cache['ignored'] if names(f)]
 
 
+def _top_ignored(root, files):
+    """The paths that Git ignores and that hold those of the `files` that it ignores: `data` for `data/raw/x.csv`, or the file itself."""
+    way = {f: ['/'.join(f.split('/')[:i + 1]) for i in range(f.count('/') + 1)] for f in files}
+    ignored = _ignored_by_git(root, {p for ps in way.values() for p in ps})
+    return {next(p for p in ps if p in ignored) for f, ps in way.items() if f in ignored}
+
+
 def _extras(root, names, cache):
-    """Which files of a snapshot `--code .` leaves behind, such as data that the command names. A directory stands for its files if that is
-    true for all of them. Nodes keep them when another job of the project does not bring them."""
+    """What Git ignores in a project, also of the `names` that go along. `--code .` does not send it, so nodes keep what they have of it when a
+    job does not bring it."""
     if 'listed' not in cache:
-        cache['listed'] = frozenset()
+        cache['listed'] = cache['left'] = frozenset()
         with contextlib.suppress(GitFails):
             cache['listed'] = frozenset(_git(root, 'ls-files', '-co', '--exclude-standard') or ())
-    extra = {f for f in names if _not_code(f)}.union(_ignored_by_git(root, names - cache['listed']))
-    tops = {f: ['/'.join(f.split('/')[:i]) for i in range(1, f.count('/') + 1)] for f in names}
-    shared = {d for f in names - extra for d in tops[f]}
-    return sorted({next((d for d in tops[f] if d not in shared), f) for f in extra})
+        if cache['listed']:                                                    # else `--code .` sends everything, see `_project_files`
+            there = sorted((f for f in cache['ignored'] if not _CODE_CACHE.search(f)), key=lambda f: (not f.endswith('/'), f.count('/')))
+            cache['left'] = _top_ignored(root, [f.rstrip('/') for f in there[:100]])        # every job carries this list
+    return sorted(cache['left'] | _top_ignored(root, names - cache['listed'])) if cache['listed'] else []
 
 
 def _is_small(path):
@@ -1421,12 +1427,21 @@ def custom_gates_check(specs, extra=None, dry=False):
     return results
 
 
+class Several(argparse.Action):
+    """An option for several values, with commas between them. The option can also be repeated, and none of them is lost."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        before = getattr(namespace, self.dest)
+        setattr(namespace, self.dest, f'{before},{values}' if before else values)
+
+
 def submit_args(p):
     p.add_argument('--name', required=True)
     p.add_argument('--script')
     p.add_argument('--cmd')
-    for k in ('--card', '--line', '--needs', '--machines', '--after', '--why', '--pin-reason', '--probe', '--util-waiver',
-              '--item-proto', '--fairness-group', '--privacy', '--pools', '--requires-cap', '--outputs', '--code', '--needs-files', '--workdir',
+    for k in ('--needs', '--machines', '--after', '--pools', '--requires-cap', '--outputs', '--code', '--needs-files'):
+        p.add_argument(k, action=Several)
+    for k in ('--card', '--line', '--why', '--pin-reason', '--probe', '--util-waiver', '--item-proto', '--fairness-group', '--privacy', '--workdir',
               '--halving', '--issuer', '--agent', '--session', '--watch-eta', '--on-timeout') + tuple('--' + g.replace('_', '-') for g in GATE_FLAGS):
         p.add_argument(k)
     p.add_argument('--priority', type=int, help='Priority (smaller number = higher priority: 1=urgent, 3/5=normal, 9=low)')

@@ -236,12 +236,13 @@ class WhatTheUserSeesTests(unittest.TestCase):
 
     def test_run_job_takes_retries(self):
         sent, client = [], mock.Mock()
-        client.call = lambda method, path, doc: sent.append(doc["tasks"][0]["header"].get("max_retries")) or dict(accepted=["x"])
+        client.call = lambda method, path, doc: sent.append(doc["tasks"][0]["header"]) or dict(accepted=["x"])
         with mock.patch.object(mcp_server, "_hub_client_or_hint", return_value=(client, "")), \
                 mock.patch.object(mcp_server, "locate", return_value=(dict(workdir=["/p"]), "/p")):
-            for args in ({}, dict(retries=2), dict(retries=0)):
+            for args in ({}, dict(retries=2), dict(retries=0), dict(node="a, b")):
                 self.assertTrue(mcp_server._tool_run_job(dict(args, cmd="true", workdir="/p"))["ok"])
-        self.assertEqual(sent, [None, 2, 0])
+        self.assertEqual([h.get("max_retries") for h in sent], [None, 2, 0, None])
+        self.assertEqual(sent[-1]["machines"], ["a", "b"])
 
     def test_reasons_in_plain_words(self):
         for raw, said in {
@@ -305,8 +306,17 @@ class WhatTheUserSeesTests(unittest.TestCase):
         return out.getvalue()
 
     def test_why_lists_the_runs_before(self):
-        self.assertIn("before, 2 times: n2: exit code 1: boom\n", self.why("done", self.RUNS))
+        said = self.why("done", self.RUNS)
+        self.assertIn("before, 2 times: n2: exit code 1: boom\n", said)
+        self.assertEqual(said.count("before"), 1, "neither the last run nor one that never started")
         self.assertNotIn("before", self.why("failed", self.RUNS[:2]))
+        other = [dict(self.RUNS[1], id="x~5", host="n3", reason="rc=1: bang"), dict(self.RUNS[1], id="x~6", reason="rc=1: late")]
+        for state in ("failed", "outputs_missing"):
+            said = self.why(state, [*self.RUNS[:3], *other])
+            self.assertIn("before, 2 times: n2: exit code 1: boom\n", said)
+            self.assertEqual([said.count(text) for text in ("before", "boom", "bang", "late")], [1] * 4, "below, each node has one line")
+        self.assertIn("before: n3: exit code 1: bang\n", self.why("outputs_missing", [dict(other[0], state="cancelled"), self.RUNS[3]]))
+        self.assertIn("before: n2: exit code 1: boom\n", self.why("starting", [self.RUNS[1], self.RUNS[0]]), "the next one has not started yet")
         said = self.why("pending", self.RUNS[:2], auto_excluded={"n2": "x"}, hosts=[dict(host="n3", reason="has not reported")])
         self.assertIn("before: n2: exit code 1: boom\n", said)
         self.assertTrue(said.endswith("next: when you have fixed n2: x-sched ctl retry x\n"), said)

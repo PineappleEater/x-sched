@@ -27,6 +27,7 @@ Advanced / ops commands:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import itertools
 import json
 import os
@@ -408,6 +409,8 @@ def called_script(tokens: list[str], directory: str = "") -> tuple[str, list[str
 
 
 def _run_parser() -> argparse.ArgumentParser:
+    from .kernel.xctl import Several
+
     ap = argparse.ArgumentParser(
         prog="x-sched run",
         description="Submit a command or shell script to the cluster (zero boilerplate)",
@@ -421,9 +424,9 @@ def _run_parser() -> argparse.ArgumentParser:
     ap.add_argument("--dry-run", action="store_true", help="Preview jobs locally without submitting or waiting")
     ap.add_argument("-C", "--workdir", default="", metavar="DIR",
                     help="Directory to run in (default: the current one). The job goes to a node that has it, unless you use --code")
-    ap.add_argument("--code", default="", metavar="PATHS",
-                    help="Send these files or directories with the job, and what the command uses, for nodes without a copy. Use . for the whole "
-                         "project, except for what Git ignores")
+    ap.add_argument("--code", action=Several, default="", metavar="PATHS",
+                    help="Send these files or directories with the job (a,b or --code a --code b), and what the command uses, for nodes without a "
+                         "copy. Use . for the whole project, except for what Git ignores")
     ap.add_argument("-e", "--env", action="append", default=[], metavar="NAME[=VALUE]",
                     help="Give the job this variable of your shell, or one with this value. Repeat it for more. Of the others "
                          "here, it gets only the active virtual or conda environment")
@@ -434,9 +437,10 @@ def _run_parser() -> argparse.ArgumentParser:
     ap.add_argument("-c", "--cpu", type=int, default=None, help="CPU cores (default: 4 for GPU, 1 for CPU-only)")
     ap.add_argument("-m", "--ram", "--mem", dest="ram", default=None, help="Host RAM request, e.g. 16G")
     ap.add_argument("-p", "--priority", type=int, default=5, help="Job priority (lower runs first; default: 5)")
-    ap.add_argument("--node", "--host", dest="node", default="", help="Optional target node name")
-    ap.add_argument("--pool", default="", help="Optional target storage/compute pool")
-    ap.add_argument("--after", default="", help="Comma-separated job names that must finish first")
+    where = ap.add_mutually_exclusive_group()
+    where.add_argument("--node", "--host", dest="node", action=Several, default="", help="Run only on this node, or on one of a,b")
+    where.add_argument("--pool", action=Several, default="", help="Run only in this storage/compute pool, or in one of a,b")
+    ap.add_argument("--after", action=Several, default="", help="Comma-separated job names that must finish first")
     ap.add_argument("--retries", type=int, default=None, metavar="N",
                     help="If the job fails, run it again from the start, up to N times (default: 0, or what # max_retries= in the script says)")
     ap.add_argument("--line", default="default", help="Project line / fair-share group (default: default)")
@@ -514,7 +518,7 @@ def _cmd_run(argv: list[str]) -> int:
     if args.pool:
         hdr["pools"] = [x.strip() for x in args.pool.split(",") if x.strip()]
     elif args.node:
-        hdr["machines"] = [args.node.strip()]
+        hdr["machines"] = [x.strip() for x in args.node.split(",") if x.strip()]
     if args.code:
         hdr["code"] = [x.strip() for x in args.code.split(",") if x.strip()]
 
@@ -529,8 +533,7 @@ def _cmd_run(argv: list[str]) -> int:
     except ValueError as exc:
         ap.error(str(exc))
     notes = header_warnings(script_file if is_script else called) + unread_headers(tokens, args.workdir)
-    notes += env_warnings(script_text, workdir.absolute(args.workdir or str(parsed_hdr.get("workdir") or "")), passed, location.get("dir_files"),
-                          hdr.get("machines") or parsed_hdr.get("machines"))
+    notes += env_warnings(script_text, workdir.absolute(args.workdir or str(parsed_hdr.get("workdir") or "")), passed, location.get("dir_files"), {**parsed_hdr, **hdr})
 
     from .kernel import provenance as _prov
     explicit_issuer = args.issuer.strip() or (_prov.format_session_key(args.agent, args.session) if (args.agent or args.session) else "")
@@ -641,34 +644,35 @@ def header_warnings(path: str) -> list[str]:
 
 def unread_headers(tokens: list[str], directory: str = "") -> list[str]:
     """A note if the command runs a Python script that begins with headers. Only those of shell scripts are read."""
-    from .kernel import schema, workdir
+    from .kernel import schema, workdir, xctl
 
-    name = next((t for t in _words(tokens) if t.endswith(".py")), "")
-    path = os.path.join(workdir.absolute(directory), name)
-    if not name or not os.path.isfile(path):
+    command = tokens[0] if len(tokens) == 1 else shlex.join(tokens)
+    path = next((p for p in xctl._named_files(command, workdir.absolute(directory))["runs"] if p.endswith(".py")), "")
+    if not path:
         return []
-    begin = list(itertools.takewhile(lambda line: not line.strip() or line.lstrip().startswith("#"), Path(path).read_text(encoding="utf-8", errors="replace").splitlines()))
-    found = [f"`{' '.join(line.split())}`" for line in schema.header_lines("\n".join(begin))]
-    return [f"x-sched reads headers only from .sh scripts, so {', '.join(found[:3])} in {os.path.basename(name)} {'has' if len(found) == 1 else 'have'} no effect. "
-            f"Write {'it' if len(found) == 1 else 'them'} into a .sh script that runs {os.path.basename(name)}, and submit that"] if found else []
+    begin = itertools.takewhile(lambda line: not line.strip() or line.lstrip().startswith("#"), Path(path).read_text(encoding="utf-8", errors="replace").splitlines())
+    found, name = [f"`{' '.join(line.split())}`" for line in schema.header_lines("\n".join(begin))], os.path.basename(path)
+    return [f"x-sched reads headers only from .sh scripts, so {', '.join(found[:3])} in {name} {'has' if len(found) == 1 else 'have'} no effect. "
+            f"Write {'it' if len(found) == 1 else 'them'} into a .sh script that runs {name}, and submit that"] if found else []
 
 
-def env_warnings(script: str, directory: str, passed: dict, files=None, machines=()) -> list[str]:
+def env_warnings(script: str, directory: str, passed: dict, files=None, header=()) -> list[str]:
     """Which variables of this shell a job would use and does not get. `files`: what its command uses, relative to `directory`.
-    `machines`: the only nodes that it may run on, if it names any."""
-    from .kernel import job_env, xctl
+    `header`: may limit the job to certain `machines` or `pools`."""
+    from .kernel import job_env, schema, xctl
 
     if files is None:
         files = xctl.dir_files(script, directory).get("dir_files") or {}
     shell, other = [script], []
     for name in files:
         (shell if name.endswith(".sh") else other).append(Path(directory, name).read_text(encoding="utf-8", errors="replace"))
-    state = Path(os.environ.get("XK_STATE_DIR", "~/.xkernel")).expanduser()
-    try:
-        nodes = json.loads(cluster_mod.find_cluster_config().read_text(encoding="utf-8")).get("nodes") or {}
-    except (OSError, ValueError, AttributeError):
-        nodes = {}
-    remote = {bool((n or {}).get("ssh")) for name, n in nodes.items() if not machines or name in machines}
+    state, known, header = Path(os.environ.get("XK_STATE_DIR", "~/.xkernel")).expanduser(), {"nodes": {}, "pools_of_host": {}}, dict(header or ())
+    for path, key in ((cluster_mod.find_cluster_config(), "nodes"), (state / "hub.json", "pools_of_host")):
+        with contextlib.suppress(OSError, ValueError, AttributeError):
+            known[key] = json.loads(path.read_text(encoding="utf-8")).get(key) or {}
+    nodes, pools = known.values()
+    machines, only = header.get("machines"), pools and schema.norm_pools(header.get("pools"), pools)
+    remote = {bool((n or {}).get("ssh")) for name, n in nodes.items() if (not machines or name in machines) and (not only or set(only).intersection(schema.norm_pools([name], pools)))}
     return job_env.notes("\n".join(shell), "\n".join(other), passed, state / "agent-env.json", True in remote, False in remote)
 
 
@@ -878,14 +882,16 @@ def lost_parent(task: dict) -> str:
     return reason.removeprefix("after:") if task.get("state") == "failed" and reason.startswith("after:") else ""
 
 
+def _failed_on(doc: dict) -> dict[str, dict]:
+    """The last run of a job that failed on each node."""
+    return {str(a.get("host") or "?"): a for a in doc.get("attempts") or [] if a.get("reason") and a.get("state") in ("lost", "failed")}
+
+
 def failure_notes(doc: dict) -> list[str]:
     """Say what went wrong with a job, one line per node, from its /v1/task document."""
-    reasons = dict(((doc.get("task") or {}).get("status") or {}).get("excluded") or {})
-    for a in doc.get("attempts") or []:
-        if a.get("reason") and a.get("state") in ("lost", "failed"):
-            reasons[str(a.get("host") or "?")] = str(a["reason"])
+    reasons = {**(((doc.get("task") or {}).get("status") or {}).get("excluded") or {}), **{host: str(a["reason"]) for host, a in _failed_on(doc).items()}}
     lines, retry = [f"{host}: {_humanize_reason(r)}" for host, r in sorted(reasons.items())], f"x-sched ctl retry {(doc.get('task') or {}).get('id') or 'JOB'}"
-    lines += [items] if (items := item_progress(doc)) else []
+    lines += [item_progress(doc)] if any(row["state"] == "failed" for row in doc.get("items") or ()) else []
     if reasons and all("workdir missing on host" in r for r in reasons.values()):
         lines.append(f"No node that can run this job has the project. Copy it to one, then: {retry}. Or send it with the job: "
                      "repeat your x-sched run command with --code .")
@@ -1151,9 +1157,10 @@ def _cmd_why(argv: list[str]) -> int:
     atts = full.get("attempts") or []
     if (items := item_progress(full)) and st != "failed":                # else it is among the reasons below
         print(f"  {_paint('items:', 'dim')} {items}")
-    # Most workers of an array have ended because there was nothing left to do.
-    runs = [a for a in atts if a.get("started_ts") and not (items and a.get("state") not in ("failed", "lost"))]
-    for said, n in Counter(map(_ended, runs if items or st == "pending" else runs[:-1])).items():
+    below = list(_failed_on(full).values()) if st in ("failed", "outputs_missing") else []
+    below += atts[-1:] if st != "pending" and not items else []
+    runs = [a for a in atts if a.get("started_ts") and a not in below and (not items or a.get("state") in ("failed", "lost"))]         # the other workers of an array had nothing left to do
+    for said, n in Counter(map(_ended, runs)).items():
         print(f"  {_paint('before' + (f', {n} times' if n > 1 else '') + ':', 'dim')} {said}")
     if st in ("running", "starting") and atts:
         a = atts[-1]
