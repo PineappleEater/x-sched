@@ -36,6 +36,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from ..gates import profiles as policy_profiles
+from . import job_env
 from .machine_policy import gpu_state
 
 HERE = Path(__file__).resolve().parent
@@ -1140,13 +1141,19 @@ def _tunnel_error(state_dir: Path, node: str) -> str:
     return said[0][-240:] if said else f"see {log}"
 
 
-def _replace_json(path: Path, doc: dict) -> None:
+def replace_file(path: Path, text: str) -> None:
     """Nobody reads half a file, a file that only the user can read stays that way, and a link stays a link."""
     path = path.resolve()
+    path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
-    tmp.write_text(json.dumps(doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as f:
+        f.write(text)
     os.chmod(tmp, path.stat().st_mode & 0o777 if path.exists() else 0o600)
     os.replace(tmp, path)
+
+
+def _replace_json(path: Path, doc: dict) -> None:
+    replace_file(path, json.dumps(doc, ensure_ascii=False, indent=2) + "\n")
 
 
 _USED_PY = r"""
@@ -1555,9 +1562,10 @@ def _deploy(doc: dict, src_path: Path | None, local_only: bool, start_panel: boo
     child_env["XK_CLUSTER_CONFIG"] = str(state_dir / "cluster.json")
     child_env["XK_HUB"] = hub_url
     child_env["XK_KEY_FILE"] = str(admin_key)
-    # Child daemons are started with `python -m x_sched...`: make the package importable from a plain checkout too.
+    # Hub and dashboard are started with `python -m x_sched...`: make the package importable from a plain checkout too. The agent is a single
+    # file and does without. Its jobs inherit its variables, and would import the packages that are installed next to x-sched, not their own.
     pkg_root = str(HERE.parent.parent)
-    child_env["PYTHONPATH"] = os.pathsep.join([pkg_root] + [x for x in child_env.get("PYTHONPATH", "").split(os.pathsep) if x and x != pkg_root])
+    module_env = {**child_env, "PYTHONPATH": os.pathsep.join([pkg_root] + [x for x in child_env.get("PYTHONPATH", "").split(os.pathsep) if x and x != pkg_root])}
 
     # 1. Start Hub idempotently
     hub_status = "already_running"
@@ -1586,7 +1594,7 @@ def _deploy(doc: dict, src_path: Path | None, local_only: bool, start_panel: boo
         if ours and not _stop_and_wait(hub_pid):
             return {**rendered, "ok": False, "error": f"The running Hub (PID {hub_pid}) did not stop. Stop it, then run `x-sched up` again."}
         snap = None
-        hub_pid = _spawn_daemon(hub_cmd, logs_dir / "hub.log", pids_dir / "hub.pid", env=child_env, digest=hub_digest)
+        hub_pid = _spawn_daemon(hub_cmd, logs_dir / "hub.log", pids_dir / "hub.pid", env=module_env, digest=hub_digest)
         hub_status = "restarted" if ours else "started"
         deadline = time.time() + 8.0
         while time.time() < deadline:
@@ -1644,7 +1652,7 @@ def _deploy(doc: dict, src_path: Path | None, local_only: bool, start_panel: boo
                 f"port {panel_port} is already used by another program. Set hub.panel_port in {state_dir / 'cluster.json'} "
                 "to a free port and run `x-sched up` again")}
         else:
-            p_pid = _spawn_daemon(panel_cmd, logs_dir / "panel.log", pids_dir / "panel.pid", env=child_env, digest=panel_digest)
+            p_pid = _spawn_daemon(panel_cmd, logs_dir / "panel.log", pids_dir / "panel.pid", env=module_env, digest=panel_digest)
             panel_info = {"status": "restarted" if ours else "started", "url": panel_url, "pid": p_pid}
 
     # 3. Start the agents on this machine
@@ -1672,6 +1680,7 @@ def _deploy(doc: dict, src_path: Path | None, local_only: bool, start_panel: boo
         started[h] = 0
         if status != "already_running":
             started[h], cur_pid = time.time(), _spawn_daemon(cmd, logs_dir / f"agent-{h}.log", pid_file, env=child_env, digest=digest)
+            job_env.remember(state_dir / "agent-env.json", child_env)
         agents[h] = {"host": h, "mode": "local", "ok": True, "status": status, "pid": cur_pid}
 
     # 4. Connect the other nodes, and wait until the Hub hears from all of them
@@ -2135,4 +2144,5 @@ def remove_node_from_cluster(
             notes.append(f"jobs that may only run there wait: {listed(jobs)}. Cancel them, or add the node again")
     res = deploy_cluster(src_path, ssh_bin=ssh_bin) if deploy and hub_runs else {"ok": True}
     return {"ok": True, "removed": name, "cluster_config": str(src_path), "hosts": rendered["hosts"],
+            "kept_there": [str((node or {}).get("state_dir") or "~/.xkernel"), str((node or {}).get("work") or "~/workspace")],
             "warnings": notes + ([str(res["error"])] if res.get("error") else [])}

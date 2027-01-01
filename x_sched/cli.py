@@ -27,6 +27,8 @@ Advanced / ops commands:
 from __future__ import annotations
 
 import argparse
+import contextlib
+import itertools
 import json
 import os
 import re
@@ -376,6 +378,14 @@ def _cmd_down(argv: list[str]) -> int:
     return 0 if res["ok"] else 1
 
 
+def _words(tokens: list[str]) -> list[str]:
+    """The words of a command. It may be one text, as in `x-sched run -- "bash job.sh | tee log.txt"`."""
+    try:
+        return shlex.split(tokens[0]) or tokens if len(tokens) == 1 else tokens
+    except ValueError:
+        return tokens[0].split()
+
+
 def _script_in(tokens: list[str]) -> str:
     """The script that a command like `./job.sh 3` or `bash -x job.sh 3` runs, or ''."""
     words = iter(tokens if tokens[0].endswith(".sh") else tokens[1:] if re.search(r"(^|/)(ba|z|da)?sh$", tokens[0]) else [])
@@ -389,7 +399,18 @@ def _script_in(tokens: list[str]) -> str:
     return ""
 
 
+def called_script(tokens: list[str], directory: str = "") -> tuple[str, list[str]]:
+    """The script that a command runs, and the lines in it that set a header. `bash job.sh 3` and `./job.sh 3` follow them too."""
+    from .kernel import schema, workdir
+
+    name = _script_in(_words(tokens)) if tokens else ""
+    path = os.path.join(workdir.absolute(directory), name) if name else ""
+    return (path, schema.header_lines(Path(path).read_text(encoding="utf-8", errors="replace"))) if os.path.isfile(path) else ("", [])
+
+
 def _run_parser() -> argparse.ArgumentParser:
+    from .kernel.xctl import Several
+
     ap = argparse.ArgumentParser(
         prog="x-sched run",
         description="Submit a command or shell script to the cluster (zero boilerplate)",
@@ -403,8 +424,12 @@ def _run_parser() -> argparse.ArgumentParser:
     ap.add_argument("--dry-run", action="store_true", help="Preview jobs locally without submitting or waiting")
     ap.add_argument("-C", "--workdir", default="", metavar="DIR",
                     help="Directory to run in (default: the current one). The job goes to a node that has it, unless you use --code")
-    ap.add_argument("--code", default="", metavar="PATHS",
-                    help="Send these files or directories with the job, and what the command uses, for nodes without a copy. Use . for the whole project")
+    ap.add_argument("--code", action=Several, default="", metavar="PATHS",
+                    help="Send these files or directories with the job (a,b or --code a --code b), and what the command uses, for nodes without a "
+                         "copy. Use . for the whole project, except for what Git ignores")
+    ap.add_argument("-e", "--env", action="append", default=[], metavar="NAME[=VALUE]",
+                    help="Give the job this variable of your shell, or one with this value. Repeat it for more. Of the others "
+                         "here, it gets only the active virtual or conda environment")
     ap.add_argument("-g", "--gpu", "--gpu-gib", dest="gpu", default=None,
                     help="VRAM per GPU, e.g. 12G, 24, 0 for CPU-only (default: 4G for GPU jobs)")
     ap.add_argument("--gpus", type=int, default=None, help="Number of GPUs on a single host (gang scheduling)")
@@ -412,9 +437,10 @@ def _run_parser() -> argparse.ArgumentParser:
     ap.add_argument("-c", "--cpu", type=int, default=None, help="CPU cores (default: 4 for GPU, 1 for CPU-only)")
     ap.add_argument("-m", "--ram", "--mem", dest="ram", default=None, help="Host RAM request, e.g. 16G")
     ap.add_argument("-p", "--priority", type=int, default=5, help="Job priority (lower runs first; default: 5)")
-    ap.add_argument("--node", "--host", dest="node", default="", help="Optional target node name")
-    ap.add_argument("--pool", default="", help="Optional target storage/compute pool")
-    ap.add_argument("--after", default="", help="Comma-separated job names that must finish first")
+    where = ap.add_mutually_exclusive_group()
+    where.add_argument("--node", "--host", dest="node", action=Several, default="", help="Run only on this node, or on one of a,b")
+    where.add_argument("--pool", action=Several, default="", help="Run only in this storage/compute pool, or in one of a,b")
+    ap.add_argument("--after", action=Several, default="", help="Comma-separated job names that must finish first")
     ap.add_argument("--retries", type=int, default=None, metavar="N",
                     help="If the job fails, run it again from the start, up to N times (default: 0, or what # max_retries= in the script says)")
     ap.add_argument("--line", default="default", help="Project line / fair-share group (default: default)")
@@ -440,17 +466,15 @@ def _cmd_run(argv: list[str]) -> int:
     if not tokens or not tokens[0].strip():
         ap.error("expected a command or script, e.g.: x-sched run -- python train.py")
 
+    from .kernel import job_env, workdir
     from .kernel import schema as _schema
-    from .kernel import workdir
     from .kernel import xctl as _xctl
 
     script_file = os.path.join(workdir.absolute(args.workdir), tokens[0]) if len(tokens) == 1 and tokens[0].endswith(".sh") else ""
     is_script = os.path.isfile(script_file)
     if script_file and not is_script and os.path.isdir(os.path.dirname(script_file)) and os.path.isfile(tokens[0]):
         ap.error(f"{args.workdir} has no {tokens[0]}. With -C, the paths in a command start in that directory.")
-    declared: list[str] = []                         # `bash job.sh 3` and `./job.sh 3` follow the headers of the script too
-    if not is_script and (called := _script_in(tokens)) and os.path.isfile(called := os.path.join(workdir.absolute(args.workdir), called)):
-        declared = _schema.header_lines(Path(called).read_text(encoding="utf-8", errors="replace"))
+    called, declared = ("", []) if is_script else called_script(tokens, args.workdir)
     preamble = "" if is_script else "\n".join(["#!/usr/bin/env bash", *declared, "set -euo pipefail", ""])
     if is_script:
         script_text = Path(script_file).read_text(encoding="utf-8")
@@ -494,7 +518,7 @@ def _cmd_run(argv: list[str]) -> int:
     if args.pool:
         hdr["pools"] = [x.strip() for x in args.pool.split(",") if x.strip()]
     elif args.node:
-        hdr["machines"] = [args.node.strip()]
+        hdr["machines"] = [x.strip() for x in args.node.split(",") if x.strip()]
     if args.code:
         hdr["code"] = [x.strip() for x in args.code.split(",") if x.strip()]
 
@@ -503,6 +527,13 @@ def _cmd_run(argv: list[str]) -> int:
     except ValueError as exc:
         ap.error(str(exc))
     hdr.update(location)
+    try:
+        if passed := job_env.parse(args.env):
+            hdr["env_vars"] = passed
+    except ValueError as exc:
+        ap.error(str(exc))
+    notes = header_warnings(script_file if is_script else called) + unread_headers(tokens, args.workdir)
+    notes += env_warnings(script_text, workdir.absolute(args.workdir or str(parsed_hdr.get("workdir") or "")), passed, location.get("dir_files"), {**parsed_hdr, **hdr})
 
     from .kernel import provenance as _prov
     explicit_issuer = args.issuer.strip() or (_prov.format_session_key(args.agent, args.session) if (args.agent or args.session) else "")
@@ -523,22 +554,28 @@ def _cmd_run(argv: list[str]) -> int:
         tasks = [{"name": job_name, "script": script_text, "header": hdr}]
     prov_actor = _xctl.stamp_provenance(tasks, explicit_issuer=explicit_issuer or None)
     if args.dry_run:
+        for task in tasks if passed else ():
+            task["header"] = {**task["header"], "env_vars": job_env.shown(passed)}
         if args.json:
             if args.sweep:
                 for task in tasks:
                     task["config"] = configs[task["name"]]
-            print(json.dumps({"ok": True, "dry_run": True, "count": len(tasks), "tasks": tasks}, ensure_ascii=False, indent=2))
+            print(json.dumps({"ok": True, "dry_run": True, "count": len(tasks), "tasks": tasks, **({"warnings": notes} if notes else {})}, ensure_ascii=False, indent=2))
         else:
             print(f"Dry run: {len(tasks)} {'task' if len(tasks) == 1 else 'tasks'}, no jobs submitted")
             print(f"  Runs in: {where}")
             for task in tasks:
                 command = task["script"].removeprefix(preamble)
                 print(f"[{task['name']}] {command.rstrip()}")
+            for note in notes:
+                print(f"Warning: {note}", file=sys.stderr)
         return 0
 
     if not location.get("workdir"):
         _xctl.ship_code(tasks, args.workdir or None)
     res = _xctl.post("/v1/submit", {"tasks": tasks}, actor=prov_actor)
+    if notes and res.get("accepted"):
+        res["warnings"] = {"": " | ".join(notes), **(res.get("warnings") or {})}
     if args.sweep:
         return _sweep_result(configs, res, args, where)
     rejected = res.get("rejected") or {}
@@ -595,6 +632,71 @@ def locate(header: dict, script: str, directory: str = "", project: str = "", as
         fields["code"] = ["."]
         where += f". The project goes along because {f'{parent} declares # outputs=' if parent else f'of # {tied[0]}='}"
     return fields, where + env
+
+
+def header_warnings(path: str) -> list[str]:
+    """Which comments in the script of a job look like headers and are none. `path` is '' for a command without a script."""
+    from .kernel import schema
+
+    found = schema.misspelled(Path(path).read_text(encoding="utf-8", errors="replace")) if path else {}
+    return [f"`# {said}=` in {os.path.basename(path)} is not a header of x-sched, so it has no effect. Did you mean `# {meant}=`?" for said, meant in found.items()]
+
+
+_FILE_TOOLS = frozenset("cat chmod cp diff echo git grep head less ln ls mv printf rm rsync scp sed tail tar touch wc zip".split())
+
+
+def _python_script(command: str, directory: str) -> str:
+    """The path of the first Python script that a command runs, not one that it only copies or prints. '' if there is none."""
+    lex, part = shlex.shlex(command.replace("\n", " ; "), posix=True, punctuation_chars=True), []
+    lex.whitespace_split, lex.commenters = True, ""
+    try:
+        words = [*lex, ";"]
+    except ValueError:                                                   # a quote that does not end
+        return ""
+    for word in words:
+        if word.strip("();<>|&"):
+            part += [word] if part or not re.match(r"\w+=", word) else []
+            continue
+        if part[:1] == ["cd"]:
+            directory = os.path.join(directory, *part[1:2])
+        elif part and os.path.basename(part[0]) not in _FILE_TOOLS:
+            if path := next((p for p in (os.path.join(directory, w) for w in part if w.endswith(".py")) if os.path.isfile(p)), ""):
+                return path
+        part = []
+    return ""
+
+
+def unread_headers(tokens: list[str], directory: str = "") -> list[str]:
+    """A note if the command runs a Python script that begins with headers. Only those of shell scripts are read."""
+    from .kernel import schema, workdir
+
+    path = _python_script(tokens[0] if len(tokens) == 1 else shlex.join(tokens), workdir.absolute(directory))
+    if not path:
+        return []
+    begin = itertools.takewhile(lambda line: not line.strip() or line.lstrip().startswith("#"), Path(path).read_text(encoding="utf-8", errors="replace").splitlines())
+    found, name = [f"`{' '.join(line.split())}`" for line in schema.header_lines("\n".join(begin))], os.path.basename(path)
+    return [f"x-sched reads headers only from .sh scripts, so {', '.join(found[:3])} in {name} {'has' if len(found) == 1 else 'have'} no effect. "
+            f"Write {'it' if len(found) == 1 else 'them'} into a .sh script that runs {name}, and submit that"] if found else []
+
+
+def env_warnings(script: str, directory: str, passed: dict, files=None, header=()) -> list[str]:
+    """Which variables of this shell a job would use and does not get. `files`: what its command uses, relative to `directory`.
+    `header`: may limit the job to certain `machines` or `pools`."""
+    from .kernel import job_env, schema, xctl
+
+    if files is None:
+        files = xctl.dir_files(script, directory).get("dir_files") or {}
+    shell, other = [script], []
+    for name in files:
+        (shell if name.endswith(".sh") else other).append(Path(directory, name).read_text(encoding="utf-8", errors="replace"))
+    state, known, header = Path(os.environ.get("XK_STATE_DIR", "~/.xkernel")).expanduser(), {"nodes": {}, "pools_of_host": {}}, dict(header or ())
+    for path, key in ((cluster_mod.find_cluster_config(), "nodes"), (state / "hub.json", "pools_of_host")):
+        with contextlib.suppress(OSError, ValueError, AttributeError):
+            known[key] = json.loads(path.read_text(encoding="utf-8")).get(key) or {}
+    nodes, pools = known.values()
+    machines, only = header.get("machines"), pools and schema.norm_pools(header.get("pools"), pools)
+    remote = {bool((n or {}).get("ssh")) for name, n in nodes.items() if (not machines or name in machines) and (not only or set(only).intersection(schema.norm_pools([name], pools)))}
+    return job_env.notes("\n".join(shell), "\n".join(other), passed, state / "agent-env.json", True in remote, False in remote)
 
 
 def _submit_warnings(res: dict, as_json: bool) -> list[str]:
@@ -658,11 +760,11 @@ def _wait_for_jobs(names: list[str], as_json: bool) -> dict:
                 if a.get("state") in ("failed", "lost", "preempted") and a["id"] not in told:
                     told.add(a["id"])
                     print(f"[{name}] {_ended(a)}. It runs again", file=sys.stderr, flush=True)
-            if st != pending[name] and not as_json:
-                slot = last.get("slot")
-                where = f" on {slot}" if slot else ""
-                print(f"[{name}] {st}{where}", flush=True)
-            pending[name] = st
+            now = "starting" if st == "running" and not last.get("started_ts") else st           # a node without its directory hands it back
+            now += f" on {last['slot']}" if last.get("slot") and st != "pending" else ""
+            if now != pending[name] and not as_json:
+                print(f"[{name}] {now}", flush=True)
+            pending[name] = now
             for line in () if as_json else start_notes(last):
                 if (seen := (last.get("id"), re.sub(r"\d+", "#", line))) not in told:
                     told.add(seen)
@@ -803,20 +905,23 @@ def lost_parent(task: dict) -> str:
     return reason.removeprefix("after:") if task.get("state") == "failed" and reason.startswith("after:") else ""
 
 
+def _failed_on(doc: dict) -> dict[str, dict]:
+    """The last run of a job that failed on each node."""
+    return {str(a.get("host") or "?"): a for a in doc.get("attempts") or [] if a.get("reason") and a.get("state") in ("lost", "failed")}
+
+
 def failure_notes(doc: dict) -> list[str]:
     """Say what went wrong with a job, one line per node, from its /v1/task document."""
-    reasons = dict(((doc.get("task") or {}).get("status") or {}).get("excluded") or {})
-    for a in doc.get("attempts") or []:
-        if a.get("reason") and a.get("state") in ("lost", "failed"):
-            reasons[str(a.get("host") or "?")] = str(a["reason"])
+    reasons = {**(((doc.get("task") or {}).get("status") or {}).get("excluded") or {}), **{host: str(a["reason"]) for host, a in _failed_on(doc).items()}}
     lines, retry = [f"{host}: {_humanize_reason(r)}" for host, r in sorted(reasons.items())], f"x-sched ctl retry {(doc.get('task') or {}).get('id') or 'JOB'}"
+    lines += [item_progress(doc)] if any(row["state"] == "failed" for row in doc.get("items") or ()) else []
     if reasons and all("workdir missing on host" in r for r in reasons.values()):
         lines.append(f"No node that can run this job has the project. Copy it to one, then: {retry}. Or send it with the job: "
                      "repeat your x-sched run command with --code .")
     if any("code snapshot would replace" in r for r in reasons.values()):
-        lines.append(f"Somebody put these files there or has edited them since. Move them away, then: {retry}. If jobs write them, "
-                     "do not send them: add them to .gitignore, or to code_exclude in cluster.json if the command names them. "
-                     "If x-sched may overwrite that workspace, set code_sync: true for the node.")
+        lines.append(f"A job or somebody else wrote these files. Move them away, then: {retry}. If jobs write them, "
+                     "do not send them: let Git ignore them, or name what to send in --code instead of the whole project, or add them to "
+                     "code_exclude in cluster.json. If x-sched may overwrite that workspace, set code_sync: true for the node.")
     task = doc.get("task") or {}
     if task.get("state") == "outputs_missing":
         lines.append(f"# outputs=: {((task.get('status') or {}).get('sync') or {}).get('detail') or 'they were not found'}")
@@ -828,9 +933,34 @@ def failure_notes(doc: dict) -> list[str]:
     return lines
 
 
+def item_progress(doc: dict) -> str:
+    """How far an array is and which of its items have failed, from its /v1/task document. '' for any other job."""
+    rows, failed = doc.get("items") or [], {}
+    for i, row in enumerate(rows):
+        if row["state"] == "failed":
+            rc = row.get("rc")
+            failed.setdefault("because its worker stopped" if rc in (None, -1) else f"with exit code {rc}", []).append(str(i))
+    count = Counter(row["state"] for row in rows)
+    said = [f"{count['done']} of {len(rows)} items done"] + [f"{count[st]} {word}" for st, word in (("leased", "running"), ("todo", "waiting"), ("cancelled", "cancelled")) if count[st]]
+    said += [f"item{'s' if len(which) > 1 else ''} {', '.join(which[:10])}{f' and {len(which) - 10} more' if len(which) > 10 else ''} failed {how}" for how, which in failed.items()]
+    return "; ".join(said) if rows else ""
+
+
 def _ended(attempt: dict) -> str:
     """How a run of a job ended that was not its last one."""
     return f"{attempt.get('host')}: {_humanize_reason(str(attempt.get('reason') or '')) or 'it was stopped'}"
+
+
+def copied_to(doc: dict) -> str:
+    """Where the copy of a job's results is that `# home=` asks for, or ''."""
+    from .kernel import workdir
+
+    task = doc.get("task") or {}
+    sync = (task.get("status") or {}).get("sync") or {}
+    if sync.get("state") != "synced" or not sync.get("paths"):
+        return ""
+    more = f" and {len(sync['paths']) - 3} more" if len(sync["paths"]) > 3 else ""
+    return f"copied to {', '.join(workdir.tilde(p) for p in sync['paths'][:3])}{more} on {(task.get('hdr') or {}).get('home') or sync.get('pool')}"
 
 
 def start_notes(attempt: dict) -> list[str]:
@@ -909,7 +1039,10 @@ def _cmd_cancel(argv: list[str]) -> int:
             state = (res or {}).get("state", "cancelled")
             print(f"Cancelled {name}" if state == "cancelled" else f"{name} had already ended ({state})")
     if args.json:
-        payload = {"ok": not failed, "cancelled": results, "failed": failed}
+        ended = [r for r in results if (r["result"] or {}).get("state", "cancelled") != "cancelled"]
+        payload = {"ok": not failed, "cancelled": [r for r in results if r not in ended], "failed": failed}
+        if ended:
+            payload["had_already_ended"] = ended
         if failed:
             payload["error"] = "; ".join(f["error"] for f in failed)
         print(json.dumps(payload, ensure_ascii=False, indent=2))
@@ -1025,9 +1158,12 @@ def _cmd_why(argv: list[str]) -> int:
     args = ap.parse_args(argv)
     from .kernel import xctl as _xctl
     from .user_errors import no_job
-    if args.json:
-        return _xctl.main(["why", args.name] + (["--unpin"] if args.unpin else []))
+    if args.json and not args.unpin:
+        return _xctl.main(["why", args.name])
     doc = _xctl.get(f"/v1/why/{args.name}" + ("?unpin=1" if args.unpin else ""))
+    if args.json:
+        print(json.dumps(doc, ensure_ascii=False, indent=1))
+        return 0
     if doc.get("error"):
         print(no_job(args.name), file=sys.stderr)
         return 1
@@ -1038,10 +1174,16 @@ def _cmd_why(argv: list[str]) -> int:
     if t.get("line"):
         need.append(f"line {t['line']}")
     print(f"{_paint(args.name, 'bold')}  {_paint(st, _STATE_COLOR.get(st, ''), 'bold')}  {_paint(' · '.join(need), 'dim')}")
+    if passed := (full["task"].get("hdr") or {}).get("env_vars"):
+        print(f"  {_paint('env:', 'dim')} {' '.join(f'{k}={v}' for k, v in passed.items())}")
 
     atts = full.get("attempts") or []
-    runs = [a for a in atts if a.get("started_ts")]
-    for said, n in Counter(map(_ended, runs if st == "pending" else runs[:-1])).items():
+    if (items := item_progress(full)) and st != "failed":                # else it is among the reasons below
+        print(f"  {_paint('items:', 'dim')} {items}")
+    below = list(_failed_on(full).values()) if st in ("failed", "outputs_missing") else []
+    below += atts[-1:] if st != "pending" and not items else []
+    runs = [a for a in atts if a.get("started_ts") and a not in below and (not items or a.get("state") in ("failed", "lost"))]         # the other workers of an array had nothing left to do
+    for said, n in Counter(map(_ended, runs)).items():
         print(f"  {_paint('before' + (f', {n} times' if n > 1 else '') + ':', 'dim')} {said}")
     if st in ("running", "starting") and atts:
         a = atts[-1]
@@ -1069,6 +1211,8 @@ def _cmd_why(argv: list[str]) -> int:
         if st == "verifying_outputs":
             err = str(a.get("reason") or "").partition("): ")[2].strip()
             print("  checking the files it declares in # outputs=" + (f". The last check failed, the next one starts within 6 minutes: {err}" if err else ""))
+        if copied := copied_to(full):
+            print(f"  {_paint('results:', 'dim')} {copied}")
         if st in ("failed", "outputs_missing"):
             notes = failure_notes(full)
             for line in notes:
@@ -1076,7 +1220,8 @@ def _cmd_why(argv: list[str]) -> int:
             if not lost_parent(full["task"]) and "portable sync" not in "".join(notes):
                 logs = "" if a and _never_ran(a) else f"x-sched logs {args.name}   then   "
                 as_sent = (full["task"].get("hdr") or {}).get("code_sha")
-                print(f"  {_paint('next:', 'dim')} {logs}x-sched ctl retry {args.name}" + (", or after a change to the code, submit it again" if as_sent else ""))
+                print(f"  {_paint('next:', 'dim')} {logs}x-sched ctl retry {args.name}" + (" for the failed items" if items else "")
+                      + (", or after a change to the code, submit it again" if as_sent else ""))
         return 0
 
     if doc.get("waiting_for"):
@@ -1090,7 +1235,7 @@ def _cmd_why(argv: list[str]) -> int:
         host = str(r.get("host") or "?")
         fits = [s.split(":", 1)[0] for s in (r.get("slots") or []) if s.endswith("fits now")]
         if r.get("reason"):
-            print(f"  {_paint('✗', 'red')} {host:<{hw}s}  {_paint(_humanize_reason(str(r['reason'])), 'dim')}")
+            print(f"  {_paint('✗', 'red')} {host:<{hw}s}  {_paint(_node_note(r), 'dim')}")
         elif fits:
             any_fit = True
             more = f" (+{len(fits) - 1} more)" if len(fits) > 1 else ""
@@ -1200,6 +1345,7 @@ def _cmd_node(argv: list[str]) -> int:
             print(f"Removed node {res['removed']} (remaining: {', '.join(res.get('hosts') or [])})")
             for w in res["warnings"]:
                 print(f"  Note:   {w}")
+            print("  Files:  x-sched deletes none there. {} has logs and code, {} the projects and their results".format(*res["kept_there"]))
         return 0 if res.get("ok") else 1
     return 0
 
@@ -1266,10 +1412,7 @@ def _merge_json_mcp_config(cfg_path: Path, entry: dict, *, dry_run: bool = False
     servers["x-sched"] = entry
     existing["mcpServers"] = servers
     if not dry_run:
-        cfg_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = cfg_path.with_suffix(cfg_path.suffix + ".tmp")
-        tmp.write_text(json.dumps(existing, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        os.replace(tmp, cfg_path)
+        cluster_mod.replace_file(cfg_path, json.dumps(existing, ensure_ascii=False, indent=2) + "\n")
     return {"path": str(cfg_path), "ok": True, "action": action}
 
 
@@ -1286,11 +1429,8 @@ def _merge_codex_toml_mcp(cfg_path: Path, python_exe: str, *, dry_run: bool = Fa
         'XSCHED_AGENT = "codex"\n'
     )
     if not dry_run:
-        cfg_path.parent.mkdir(parents=True, exist_ok=True)
         sep = "" if (not text or text.endswith("\n")) else "\n"
-        tmp = cfg_path.with_suffix(cfg_path.suffix + ".tmp")
-        tmp.write_text(text + sep + block.lstrip("\n"), encoding="utf-8")
-        os.replace(tmp, cfg_path)
+        cluster_mod.replace_file(cfg_path, text + sep + block.lstrip("\n"))
     return {"path": str(cfg_path), "ok": True, "action": "added"}
 
 
@@ -1314,10 +1454,7 @@ def _merge_opencode_json_mcp(cfg_path: Path, python_exe: str, *, dry_run: bool =
     }
     existing["mcp"] = mcp_map
     if not dry_run:
-        cfg_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = cfg_path.with_suffix(cfg_path.suffix + ".tmp")
-        tmp.write_text(json.dumps(existing, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        os.replace(tmp, cfg_path)
+        cluster_mod.replace_file(cfg_path, json.dumps(existing, ensure_ascii=False, indent=2) + "\n")
     return {"path": str(cfg_path), "ok": True, "action": action}
 
 

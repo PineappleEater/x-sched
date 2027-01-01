@@ -94,6 +94,9 @@ class PortableHub:
                 base = ''
         clean = [r for r in (rels or ()) if r]
         paths = [os.path.join(base, r) for r in clean] if base else list(clean)
+        if base and not ((getattr(self.relay, 'pools', None) or {}).get(pool) or {}).get('ssh'):      # on this machine, a link may lead to the project
+            inside = os.path.join(os.path.realpath(base), '')
+            paths = [p if (real := os.path.realpath(p)).startswith(inside) else real for p in paths]
         return base, paths
 
     def output_locations(self, t):

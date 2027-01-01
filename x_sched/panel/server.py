@@ -962,7 +962,7 @@ def make_handler(st, wr, dash_cfg, origins=(), personal_cfg=None, login=None):
             self.end_headers()
 
         def js(self, obj, code=200, *, cache='no-store', extra_headers=None):
-            self.send(code, json.dumps(obj, ensure_ascii=False, separators=(',', ':'), default=str).encode(),
+            self.send(code, json.dumps(obj, ensure_ascii=False, separators=(',', ':'), default=str).encode('utf-8', 'backslashreplace'),
                       cache=cache, extra_headers=extra_headers)
 
         def do_GET(self):

@@ -226,6 +226,7 @@ class RunnerMixin:
         cpu = c['cpu_granted'] = self.cpu_grant(c)
         env = dict(os.environ, **cfg.get('env', {}))
         env.update(cfg.get('env_by_line', {}).get(c.get('line', ''), {}))
+        env.update(c.get('env_vars') or {})              # from `x-sched run --env`
         gpus_map = getattr(self, 'gpus', None) or {}
         gids = _job_gpu_list(c)
         gid0 = gids[0] if gids else ''
@@ -461,6 +462,7 @@ class RunnerMixin:
             env['XK_NEEDS_FILES'] = json.dumps(sorted(set(c.get('needs_files') or []) | set(c.get('code') or [])))
             env['XK_DRIVE_INPUTS'] = ','.join(c.get('drive_inputs') or [])
             env['XK_EST_S'] = str(c.get('est_s') or '')
+            env['XK_JOB_ENV'] = json.dumps(c.get('env_vars') or {})
             shim = self.path('scripts', aid + '.wrap.sh')
             with open(shim, 'w') as f:
                 f.write('exec ' + ' '.join(shlex.quote(str(x)) for x in self.cfg['exec_wrapper']) + ' ' + shlex.quote(sp) + '\n')
@@ -551,6 +553,13 @@ class RunnerMixin:
         env protocol (legacy): invoke script once per item with XK_ITEM=<item>."""
         log = open(self.path('logs', j['name'] + '.log'), 'ab')
         rc = 0
+
+        def ended(i, rc_i, t0):
+            if rc_i:
+                how = f'ended with exit code {rc_i}{self._signal_label(rc_i)}' if rc_i != -1 else 'did not finish, because its worker stopped'
+                log.write(f'[x-sched] Item {i} {how}.\n'.encode())
+                log.flush()
+            self.report_item(j, i, rc_i, time.time() - t0)
         try:
             if j['proto'] == 'stdin':
                 r_fd, w_fd = os.pipe()
@@ -570,13 +579,13 @@ class RunnerMixin:
                         p.stdin.write(f'{i}\n')
                         p.stdin.flush()
                     except (BrokenPipeError, OSError):
-                        self.report_item(j, i, -1, 0)
+                        ended(i, -1, t0)
                         break
                     line = acks.readline().split()
                     if not line:
-                        self.report_item(j, i, -1, time.time() - t0)
+                        ended(i, -1, t0)
                         break
-                    self.report_item(j, i, int(line[1]) if len(line) > 1 else 0, time.time() - t0)
+                    ended(i, int(line[1]) if len(line) > 1 else 0, t0)
                 try:
                     p.stdin.close()
                 except OSError:
@@ -596,7 +605,7 @@ class RunnerMixin:
                     self.procs[j['attempt']], j['pid'] = p, p.pid
                     self._record_job_start_ticks(j, p.pid)
                     rc_i = p.wait()
-                    self.report_item(j, i, rc_i, time.time() - t0)
+                    ended(i, rc_i if rc_i >= 0 else 128 - rc_i, t0)      # as a shell would count a signal
                     if j.get('term_at'):
                         break
         finally:

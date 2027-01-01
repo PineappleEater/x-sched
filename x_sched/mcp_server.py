@@ -11,8 +11,10 @@ Launch via:
 """
 from __future__ import annotations
 
+import difflib
 import json
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -22,8 +24,10 @@ from pathlib import Path
 from typing import Any, BinaryIO
 
 from . import __version__, user_errors
-from .cli import _auto_job_name, _never_ran, _parse_gib, failure_notes, job_log, latest_attempts, locate, remote_quote, start_notes
+from .cli import (_auto_job_name, _never_ran, _parse_gib, called_script, copied_to, env_warnings, failure_notes, header_warnings, item_progress,
+                  job_log, latest_attempts, locate, remote_quote, start_notes, unread_headers)
 from .kernel import cluster as cluster_mod
+from .kernel import job_env
 from .kernel import provenance as prov_mod
 from .kernel import schema as schema_mod
 from .kernel import workdir as workdir_mod
@@ -64,14 +68,20 @@ TOOLS: list[dict[str, Any]] = [
                     "items": {"type": "string"},
                     "description": "Files or directories to send with the job, and what the command uses, for nodes without a copy. [\".\"] sends the whole project.",
                 },
+                "env": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Environment variables for the job: NAME=VALUE, or only NAME for the value that this session has, which keeps a secret out of "
+                                   "the conversation. Of the others, the job gets only the active virtual or conda environment.",
+                },
                 "name": {"type": "string", "description": "Optional job name (auto-generated if omitted)."},
                 "gpu_gib": {"type": "number", "description": "VRAM per GPU in GiB (0 for CPU-only; default 4.0 for GPU jobs)."},
                 "gpus": {"type": "integer", "description": "Number of GPUs on a single host for gang scheduling (default 1)."},
                 "cpu_only": {"type": "boolean", "description": "Run as a pure CPU job (gpu_gib=0)."},
                 "cpu": {"type": "integer", "description": "CPU cores requested (default 4 for GPU, 1 for CPU-only)."},
                 "ram_gib": {"type": "number", "description": "Optional host RAM request in GiB."},
-                "node": {"type": "string", "description": "Optional target node name."},
-                "pool": {"type": "string", "description": "Optional target pool (e.g. pool:gpu01)."},
+                "node": {"type": "string", "description": "Run only on this node, or on one of several: a,b."},
+                "pool": {"type": "string", "description": "Run only in this pool, such as pool:gpu01. Not together with node."},
                 "after": {
                     "type": "array",
                     "items": {"type": "string"},
@@ -228,6 +238,8 @@ def _tool_cluster_status(_args: dict[str, Any]) -> dict[str, Any]:
                 "vram_gib": s.get("vram"),
                 "booked_vram_gib": booked_vram,
                 "state": s.get("state"),
+                **({"access": s.get("access") or "on"} if s.get("index") is not None else {}),
+                **({"note": s["note"]} if s.get("note") else {}),
                 "running_jobs": [a.get("task") for a in on],
             })
         nodes_out[host] = {
@@ -274,16 +286,22 @@ def _tool_run_job(args: dict[str, Any]) -> dict[str, Any]:
             p = Path(workdir_mod.absolute(str(args.get("workdir") or "") or _project_dir())) / p
         if not p.is_file():
             raise ValueError(f"Script file not found: {script_path}")
-        script_text = p.read_text(encoding="utf-8")
+        if p.suffix == ".py":
+            raise ValueError(f"script_path takes a shell script. For {p.name}, pass cmd, such as: python {script_path}")
+        called, script_text = str(p), p.read_text(encoding="utf-8")
         parsed_hdr = schema_mod.header(script_text)
         tokens = [str(p)]
     else:
-        script_text = f"#!/usr/bin/env bash\nset -euo pipefail\n{cmd}\n"
-        parsed_hdr = schema_mod.header(script_text)
         try:
             tokens = shlex.split(cmd)
         except ValueError:
             tokens = cmd.split()
+        called, declared = called_script(tokens, str(args.get("workdir") or "") or _project_dir())
+        script_text = "\n".join(["#!/usr/bin/env bash", *declared, "set -euo pipefail", cmd, ""])
+        try:
+            parsed_hdr = schema_mod.header(script_text)
+        except ValueError as exc:
+            raise ValueError(f"{called}: {exc}" if called else str(exc)) from None
 
     job_name = str(args.get("name") or "").strip() or _auto_job_name(tokens)
     cpu_only = bool(args.get("cpu_only"))
@@ -293,7 +311,7 @@ def _tool_run_job(args: dict[str, Any]) -> dict[str, Any]:
     elif args.get("gpu_gib") is not None:
         gpu_gib = _parse_gib(args["gpu_gib"])
         gpus = int(args["gpus"]) if args.get("gpus") is not None else (1 if gpu_gib > 0 else 0)
-    elif script_path and schema_mod.declares(script_text, "gpu_gib"):
+    elif schema_mod.declares(script_text, "gpu_gib"):
         gpu_gib = float(parsed_hdr["gpu_gib"])
         gpus = int(args["gpus"]) if args.get("gpus") is not None else int(parsed_hdr.get("gpus") or 1) if gpu_gib > 0 else 0
     else:
@@ -317,16 +335,20 @@ def _tool_run_job(args: dict[str, Any]) -> dict[str, Any]:
         hdr["after"] = [str(x).strip() for x in args["after"] if str(x).strip()]
     if args.get("retries") is not None:
         hdr["max_retries"] = max(0, int(args["retries"]))
+    if args.get("pool") and args.get("node"):
+        raise ValueError("node and pool both say where the job runs. Give one of them")
     if args.get("pool"):
         hdr["pools"] = [str(args["pool"]).strip()]
     elif args.get("node"):
-        hdr["machines"] = [str(args["node"]).strip()]
+        hdr["machines"] = [x.strip() for x in str(args["node"]).split(",") if x.strip()]
     if args.get("code"):
         hdr["code"] = [str(x).strip() for x in args["code"] if str(x).strip()]
     wanted = str(args.get("workdir") or "")
     project = "" if wanted or parsed_hdr.get("workdir") else _project_dir()
     location, where = locate({**parsed_hdr, **hdr}, script_text, wanted, project)
     hdr.update(location)
+    if passed := job_env.parse(args.get("env")):
+        hdr["env_vars"] = passed
 
     explicit_issuer = str(args.get("issuer") or "").strip() or None
     agent_arg = str(args.get("agent") or "").strip() or None
@@ -351,7 +373,8 @@ def _tool_run_job(args: dict[str, Any]) -> dict[str, Any]:
 
     cli, _ = _hub_client_or_hint()
     task = {"name": job_name, "script": script_text, "header": hdr}
-    warnings: list[str] = []
+    warnings = header_warnings(called) + unread_headers([cmd or str(p)], wanted or project)
+    warnings += env_warnings(script_text, workdir_mod.absolute(wanted or str(parsed_hdr.get("workdir") or "") or project), passed, location.get("dir_files"), {**parsed_hdr, **hdr})
     if not location.get("workdir"):
         xctl_mod.ship_code([task], wanted or project, say=warnings.append)
     res = cli.call("POST", "/v1/submit", {"tasks": [task], "actor": actor})
@@ -468,6 +491,8 @@ def _tool_why_job(args: dict[str, Any]) -> dict[str, Any]:
         "state": (task_doc.get("task") or {}).get("state"),
         "why": why_doc,
         "problems": failure_notes(task_doc),
+        **({"items": items} if (items := item_progress(task_doc)) else {}),
+        **({"results": copied} if (copied := copied_to(task_doc)) else {}),
         "latest_attempt": {
             "id": latest.get("id"),
             "host": latest.get("host"),
@@ -488,13 +513,14 @@ def _tool_cancel_job(args: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("`names` must be a non-empty list of job names.")
     why = str(args.get("why") or "")
     cli, _ = _hub_client_or_hint()
-    out, failed = [], []
+    out, ended, failed = [], [], []
     for n in names:
         try:
-            out.append({"name": n, "result": cli.call("POST", "/v1/cancel", {"task": n, "why": why, "actor": "mcp"})})
+            res = cli.call("POST", "/v1/cancel", {"task": n, "why": why, "actor": "mcp"})
+            (out if res.get("state") == "cancelled" else ended).append({"name": n, "result": res})
         except urllib.error.HTTPError as exc:                # one wrong name must not keep the others running
             failed.append({"name": n, "error": user_errors.explain(exc) or str(exc)})
-    return {"ok": not failed, "cancelled": out, **({"failed": failed} if failed else {})}
+    return {"ok": not failed, "cancelled": out, **({"had_already_ended": ended} if ended else {}), **({"failed": failed} if failed else {})}
 
 
 def _tool_add_node(args: dict[str, Any]) -> dict[str, Any]:
@@ -542,6 +568,38 @@ _TOOL_DISPATCH = {
 }
 
 
+def _arguments(tool: str, args: dict[str, Any]) -> dict[str, Any]:
+    """The arguments of a call as the tool expects them. Raises ValueError.
+
+    Clients do not check them, and agents often send `"true"`, one text instead of a list, or `""` for what they leave out. That is fine as
+    long as it has one meaning. What is ignored, such as `gpu_mem`, or misread gives a job that is not the one that was asked for."""
+    known, out = next(t for t in TOOLS if t["name"] == tool)["inputSchema"]["properties"], {}
+    for name, value in args.items():
+        if name not in known:
+            like = difflib.get_close_matches(name, known, 1, 0.5)
+            raise ValueError(f"{tool} has no argument {name}." + (f" Did you mean {like[0]}?" if like else "") + f" It takes: {', '.join(known) or 'none'}")
+        want = known[name].get("type")
+        if value is None or value == "" or value == {}:
+            continue
+        if want == "array":
+            if name == "env" and isinstance(value, dict):
+                value = [k if v is None else f"{k}={v if isinstance(v, str) else json.dumps(v)}" for k, v in value.items()]
+            elif isinstance(value, str) and name != "env":
+                value = [x.strip() for x in value.split(",") if x.strip()]
+            elif isinstance(value, str) and re.fullmatch(r"\w+(=[^\s,;]*)?", value):                          # not `A=1 B=2`
+                value = [value]
+            if not isinstance(value, list) or not all(isinstance(x, (str, int, float)) for x in value):
+                raise ValueError(f"{name} takes a list of strings" + (', such as ["LR=0.1", "WANDB_API_KEY"]' if name == "env" else ""))
+        elif want == "boolean" and not isinstance(value, bool):
+            if str(value).lower() not in ("true", "false", "1", "0"):
+                raise ValueError(f"{name} takes true or false, not {json.dumps(value, ensure_ascii=False)}")
+            value = str(value).lower() in ("true", "1")
+        elif isinstance(value, (list, dict)):
+            raise ValueError(f"{name} takes one {'text' if want == 'string' else 'number'}, not {json.dumps(value, ensure_ascii=False)[:80]}")
+        out[name] = value
+    return out
+
+
 def handle_request(msg: dict[str, Any]) -> dict[str, Any] | None:
     """Process one JSON-RPC 2.0 MCP message and return a response dict (or None for notifications)."""
     method = msg.get("method")
@@ -576,7 +634,7 @@ def handle_request(msg: dict[str, Any]) -> dict[str, Any] | None:
         if fn is None:
             return err(-32602, f"Unknown tool: {tname!r}")
         try:
-            res = fn(targs)
+            res = fn(_arguments(str(tname), targs))
             is_err = isinstance(res, dict) and res.get("ok") is False
             return ok({
                 "content": [{"type": "text", "text": json.dumps(res, ensure_ascii=False, indent=2)}],
@@ -619,7 +677,7 @@ def _read_message(stream: BinaryIO) -> tuple[dict[str, Any] | None, bool]:
 
 
 def _write_message(stream: BinaryIO, payload: dict[str, Any], framed: bool) -> None:
-    raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    raw = json.dumps(payload, ensure_ascii=False).encode("utf-8", "backslashreplace")
     if framed:
         stream.write(f"Content-Length: {len(raw)}\r\n\r\n".encode("ascii") + raw)
     else:

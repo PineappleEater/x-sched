@@ -236,12 +236,13 @@ class WhatTheUserSeesTests(unittest.TestCase):
 
     def test_run_job_takes_retries(self):
         sent, client = [], mock.Mock()
-        client.call = lambda method, path, doc: sent.append(doc["tasks"][0]["header"].get("max_retries")) or dict(accepted=["x"])
+        client.call = lambda method, path, doc: sent.append(doc["tasks"][0]["header"]) or dict(accepted=["x"])
         with mock.patch.object(mcp_server, "_hub_client_or_hint", return_value=(client, "")), \
                 mock.patch.object(mcp_server, "locate", return_value=(dict(workdir=["/p"]), "/p")):
-            for args in ({}, dict(retries=2), dict(retries=0)):
+            for args in ({}, dict(retries=2), dict(retries=0), dict(node="a, b")):
                 self.assertTrue(mcp_server._tool_run_job(dict(args, cmd="true", workdir="/p"))["ok"])
-        self.assertEqual(sent, [None, 2, 0])
+        self.assertEqual([h.get("max_retries") for h in sent], [None, 2, 0, None])
+        self.assertEqual(sent[-1]["machines"], ["a", "b"])
 
     def test_reasons_in_plain_words(self):
         for raw, said in {
@@ -280,6 +281,15 @@ class WhatTheUserSeesTests(unittest.TestCase):
             self.assertEqual(result, dict(ok=True, name="x", state="done", rc=0, runs=3))
             self.assertEqual(err.getvalue(), "" if as_json else "[x] n2: exit code 1: boom. It runs again\n" * 2)
 
+    def test_wait_shows_where_a_job_really_runs(self):
+        a, b = (dict(id=f"j~{i}", host=h, slot=f"{h}/cpu", state="starting", dispatched_ts=1.0) for i, h in enumerate("ab"))
+        docs = [dict(task=dict(state=st), attempts=atts) for st, atts in (("running", [a]), ("pending", [dict(a, state="lost")]), ("running", [a, b]), (
+            "running", [a, dict(b, state="running", started_ts=2.0)]), ("done", [a, dict(b, state="done", started_ts=2.0, rc=0)]))]
+        out = io.StringIO()
+        with mock.patch.object(xctl, "get", side_effect=docs), mock.patch.object(time, "sleep"), redirect_stdout(out), redirect_stderr(io.StringIO()):
+            cli._wait_for_jobs(["j"], False)
+        self.assertEqual(out.getvalue().splitlines(), ["[j] starting on a/cpu", "[j] pending", "[j] starting on b/cpu", "[j] running on b/cpu", "[j] done on b/cpu"])
+
     def test_the_last_failure_is_not_followed_by_another_run(self):
         docs = iter([dict(task=dict(id="x", state="failed"), attempts=self.RUNS[:3])])
         err = io.StringIO()
@@ -296,8 +306,17 @@ class WhatTheUserSeesTests(unittest.TestCase):
         return out.getvalue()
 
     def test_why_lists_the_runs_before(self):
-        self.assertIn("before, 2 times: n2: exit code 1: boom\n", self.why("done", self.RUNS))
+        said = self.why("done", self.RUNS)
+        self.assertIn("before, 2 times: n2: exit code 1: boom\n", said)
+        self.assertEqual(said.count("before"), 1, "neither the last run nor one that never started")
         self.assertNotIn("before", self.why("failed", self.RUNS[:2]))
+        other = [dict(self.RUNS[1], id="x~5", host="n3", reason="rc=1: bang"), dict(self.RUNS[1], id="x~6", reason="rc=1: late")]
+        for state in ("failed", "outputs_missing"):
+            said = self.why(state, [*self.RUNS[:3], *other])
+            self.assertIn("before, 2 times: n2: exit code 1: boom\n", said)
+            self.assertEqual([said.count(text) for text in ("before", "boom", "bang", "late")], [1] * 4, "below, each node has one line")
+        self.assertIn("before: n3: exit code 1: bang\n", self.why("outputs_missing", [dict(other[0], state="cancelled"), self.RUNS[3]]))
+        self.assertIn("before: n2: exit code 1: boom\n", self.why("starting", [self.RUNS[1], self.RUNS[0]]), "the next one has not started yet")
         said = self.why("pending", self.RUNS[:2], auto_excluded={"n2": "x"}, hosts=[dict(host="n3", reason="has not reported")])
         self.assertIn("before: n2: exit code 1: boom\n", said)
         self.assertTrue(said.endswith("next: when you have fixed n2: x-sched ctl retry x\n"), said)

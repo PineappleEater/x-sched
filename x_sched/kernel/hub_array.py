@@ -107,10 +107,10 @@ class HubArrayMixin:
             t.status.set_field('pools0', t.pools)
         if t.status.excluded is None:
             t.status.excluded = {}
-        t.status.excluded[host] = reason[:200]
+        t.status.excluded[host] = reason[:600]           # cut short, a reason can say the opposite
         t.pools = left
         self.db.put_task(t)
-        self.log('exclude_host', task=t.id, host=host, pool=bad, reason=reason[:200], left=left)
+        self.log('exclude_host', task=t.id, host=host, pool=bad, reason=reason[:600], left=left)
         if not any(self.pool_viable(t, p) for p in left):
             self.log('no_viable_pool', task=t.id, excluded=t.status.excluded)
             self.finish_task(t, 'failed', now, reason='no_viable_pool')

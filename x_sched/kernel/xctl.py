@@ -19,7 +19,8 @@ import argparse, base64, contextlib, functools, gzip, hashlib, io, json, os, re,
 import http.client
 
 from . import workdir
-from .agent import Client, dir_id, tree_sha256
+from .agent import DATA, Client, dir_id, tree_sha256
+from .machine_policy import access_text
 from .secret_names import BACKUP, SOURCE_EXT, is_secret, looks_secret
 
 
@@ -175,8 +176,6 @@ CODE_MAX_TOTAL = 64 * 2**20
 _CODE_CACHE = re.compile(r'(^|/)(\.git|\.hg|\.svn|\.x-sched|__pycache__|\.?venv|\.tox|\.(mypy|pytest|ruff)_cache|\.ipynb_checkpoints|node_modules)(/|$)|'
                          r'\.py[co]$|(^|/)\.DS_Store$')
 LIKE_SECRET, LIKE_RESULT, WRITTEN, IGNORED, UNSURE = 'looks like a secret', 'probably a result', 'the code writes it', 'ignored by Git', 'Git cannot say if it is ignored'
-_CODE_DATA = re.compile(r'\.(pt|pth|ckpt|safetensors|bin|gguf|onnx|npy|npz|h5|hdf5|parquet|arrow|feather|tfrecord|lmdb|mdb|mat|nii|dcm|edf|tiff?|'
-                        r'tar|tgz|zst|zip|gz|7z|mp4|mov|avi|mkv|mp3|wav|flac|db|sqlite|sqlite3|pkl|pickle|joblib)$', re.I)
 
 
 def _not_code(rel):
@@ -190,7 +189,7 @@ def _not_code(rel):
                 return 'excluded'
         except (re.error, TypeError) as e:
             raise SystemExit(f'code_exclude in cluster.json has {rx!r}, which is not a regular expression: {e}') from None
-    return 'secret' if is_secret(rel) else LIKE_SECRET if looks_secret(rel) else 'data' if _CODE_DATA.search(rel) else ''
+    return 'secret' if is_secret(rel) else LIKE_SECRET if looks_secret(rel) else 'data' if DATA.search(rel) else ''
 
 
 def _norm_code_rel(rel: str) -> str | None:
@@ -1103,6 +1102,52 @@ def sweep_input(fields, path):
     return dict(dir_files=dict(list(files.items())[:64]), dir_needs=[rel, *(fields.get('dir_needs') or [])])
 
 
+def _ignored_but_named(root, script, files, cache):
+    """What Git ignores in a project although the command or its code names it, such as `data/`. Other nodes do not have it."""
+    if 'ignored' not in cache:
+        cache['ignored'] = []
+        with contextlib.suppress(GitFails):
+            cache['ignored'] = [f for f in _git(root, 'ls-files', '-oi', '--exclude-standard', '--directory') or () if not f.endswith('.pyc')]
+    if not cache['ignored']:
+        return []
+    if (key := ('text', *files)) not in cache:
+        code, other = '', ''
+        for f in files:
+            with open(os.path.join(root, f), encoding='utf-8', errors='replace') as fh:
+                code, other = (code + fh.read(), other) if f.endswith('.py') else (code, other + '\n' + fh.read())
+        cache[key] = code, other, set(re.findall(r'[\w.-]+', code + '\n' + other))
+    code, other, words = cache[key]
+    other, words = script + other, words.union(re.findall(r'[\w.-]+', script))
+
+    def names(f):
+        last = os.path.basename(f.rstrip('/'))
+        if last not in words and re.fullmatch(r'[\w.-]+', last):               # searching all the code for each of a thousand object files would take long
+            return False
+        path = r'(?<![\w./-])(?:\./|\$\w+/|\$?\{\w+\}/)?' + re.escape(f.rstrip('/'))
+        return re.search(path + r'(?=[/\'"])', code) or re.search(path + r'(?=[/\'"\s]|$)', other)               # in Python, `data` alone is a variable
+    return [f for f in cache['ignored'] if names(f)]
+
+
+def _top_ignored(root, files):
+    """The paths that Git ignores and that hold those of the `files` that it ignores: `data` for `data/raw/x.csv`, or the file itself."""
+    way = {f: ['/'.join(f.split('/')[:i + 1]) for i in range(f.count('/') + 1)] for f in files}
+    ignored = _ignored_by_git(root, {p for ps in way.values() for p in ps})
+    return {next(p for p in ps if p in ignored) for f, ps in way.items() if f in ignored}
+
+
+def _extras(root, names, cache):
+    """What Git ignores in a project, also of the `names` that go along. `--code .` does not send it, so nodes keep what they have of it when a
+    job does not bring it."""
+    if 'listed' not in cache:
+        cache['listed'] = cache['left'] = frozenset()
+        with contextlib.suppress(GitFails):
+            cache['listed'] = frozenset(_git(root, 'ls-files', '-co', '--exclude-standard') or ())
+        if cache['listed']:                                                    # else `--code .` sends everything, see `_project_files`
+            there = sorted((f for f in cache['ignored'] if not _CODE_CACHE.search(f)), key=lambda f: (not f.endswith('/'), f.count('/')))
+            cache['left'] = _top_ignored(root, [f.rstrip('/') for f in there[:100]])        # every job carries this list
+    return sorted(cache['left'] | _top_ignored(root, names - cache['listed'])) if cache['listed'] else []
+
+
 def _is_small(path):
     """Whether an input exists here and can travel with the code of a job. The Hub moves larger ones between nodes."""
     size, files = 0, [path] if os.path.isfile(path) else [os.path.join(path, f) for f in _files_below(path)]
@@ -1170,7 +1215,7 @@ def ship_code(specs, root=None, say=lambda text: print(text, file=sys.stderr)):
         if has_perf_kit and 'tools/perf_kit' not in paths and _uses_perf_kit(script, paths, root):
             paths.append('tools/perf_kit')
         dirs = sorted({os.path.dirname(f) for f in used['paths'] if '/' in f and f.lower().endswith(SOURCE_EXT)})
-        plan.append((sp, h, paths, used['maybe'], dict(chosen=code, inputs=small, skip=mine + others, used=dirs)))
+        plan.append((sp, h, paths, used, dict(chosen=code, inputs=small, skip=mine + others, used=dirs)))
         left_out.update({f: 'below # outputs=' for f in old - used['maybe'] if f not in paths})
         left_out.update({f: 'outside of this directory' for f in used['outside']})
         left_out.update({f: 'not found here' for f in used['absent']})
@@ -1179,11 +1224,13 @@ def ship_code(specs, root=None, say=lambda text: print(text, file=sys.stderr)):
         left_out.update({f: why for f, why in used['refused'].items() if f not in paths and why not in ('cache', 'excluded')})
         left_out.update({f: f'over {CODE_MAX_FILE >> 20} MiB' if os.path.exists(os.path.join(root, f)) else 'not found here' for f in inputs
                          if f not in small and not any(_below(f, out) for out in others)})
+        left_out.update({f: IGNORED for f in _ignored_but_named(root, script, used['paths'], cache)
+                         if not any(_below(f, p) or _below(p, f) for p in [*code, *small, *mine, *others, *left_out])})
         if prefix and work and (inputs or any(results.get(job) for job in (name, *(h.get('after') or ())))):
             link_dir(root, os.path.join(os.path.expanduser(work), place))      # where the Hub looks for files of the project on this machine
     sent, packed, found = set(), {}, {}
     here = dir_id(root)
-    for sp, h, paths, maybe, how in plan:
+    for sp, h, paths, used, how in plan:
         hdr_out = sp.setdefault('header', {})
         hdr_out.update(code_dir=root, dir_id=here, place=place)
         if absent := [p for p in h.get('needs_files') or [] if not os.path.exists(os.path.join(root, p))]:      # a node may have the only copy
@@ -1196,32 +1243,37 @@ def ship_code(specs, root=None, say=lambda text: print(text, file=sys.stderr)):
         pkey = json.dumps([sorted(paths), how])
         if pkey not in packed:
             left = {}
-            packed[pkey] = pack_code(paths, root, left, **how)
+            sha, data = pack_code(paths, root, left, **how)
+            names = set(tarfile.open(fileobj=io.BytesIO(data)).getnames()) if sha else set()
+            packed[pkey] = sha, data, names, _extras(root, names, cache)
             left_out.update(left)
-        sha, data = packed[pkey]
+        sha, data, names, extras = packed[pkey]
         if not sha:
             say(f'Nothing was sent: {workdir.tilde(root)} has no files that go along with a job.')
             continue
-        names = set(tarfile.open(fileobj=io.BytesIO(data)).getnames())
+        if extras:
+            hdr_out['extras'] = extras
         for f in names:
             left_out.pop(f, None)
         code = [os.path.normpath(p) for p in h.get('code') or ()]
         brought = [p for p in paths if (p in names or any(f.startswith(p.rstrip('/') + '/') for f in names)) and not (code and _path_covered_by(p, code))]
         if brought or not code:
-            sure = [p for p in brought if p not in maybe]
+            sure = [p for p in brought if p not in used['maybe']]
             others = f"{len(brought) - len(sure)} other file{'s' * (len(brought) - len(sure) > 1)} that it may use" if len(sure) < len(brought) else ''
             found[bool(code), ', and '.join(filter(None, [', '.join(sure[:3]) + (f' and {len(sure) - 3} more' if len(sure) > 3 else ''), others]))] = None
         if sha not in sent:
             post('/v1/code', dict(sha=sha, data=base64.b64encode(data).decode()))
             sent.add(sha)
         hdr_out['code_sha'] = sha
-        hdr_out['code'] = paths
+        hdr_out['code'] = paths + [f for f in used['data'] if f in names and f not in paths]       # the command names these itself
     if left_out:
         reasons = set(left_out.values())
         say(f'Not sent with the code: {_listed(left_out)}.'
             + (' To send such a file anyway, name the file itself in --code.' if any(why.startswith(('data', 'below # outputs=', LIKE_SECRET, LIKE_RESULT, WRITTEN, IGNORED, UNSURE)) for why in reasons) else
                ' x-sched does not send secrets.' if 'secret' in reasons else '')
-            + (f' Put files over {CODE_MAX_FILE >> 20} MiB into the directory of the project on the node yourself.' if any(why.endswith('MiB') for why in reasons) else ''))
+            + (f' Put {lots} into the directory of the project on the node yourself, by default ~/workspace/{place}.' if (
+                lots := f'files over {CODE_MAX_FILE >> 20} MiB' if any(why.endswith('MiB') for why in reasons) else
+                'a lot of data' if any(f.endswith('/') for f in left_out) else '') else ''))
     for declared, files in found:                    # What a job reads in other ways cannot be seen from here: `_base_` configs, make, ...
         say(f'Also sent what the command uses: {files}.' if declared else
             f'Sent the code that the command uses: {files}. A node has other files only as earlier jobs brought them. To send the whole project, add --code .' if files else
@@ -1374,12 +1426,21 @@ def custom_gates_check(specs, extra=None, dry=False):
     return results
 
 
+class Several(argparse.Action):
+    """An option for several values, with commas between them. The option can also be repeated, and none of them is lost."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        before = getattr(namespace, self.dest)
+        setattr(namespace, self.dest, f'{before},{values}' if before else values)
+
+
 def submit_args(p):
     p.add_argument('--name', required=True)
     p.add_argument('--script')
     p.add_argument('--cmd')
-    for k in ('--card', '--line', '--needs', '--machines', '--after', '--why', '--pin-reason', '--probe', '--util-waiver',
-              '--item-proto', '--fairness-group', '--privacy', '--pools', '--requires-cap', '--outputs', '--code', '--needs-files', '--workdir',
+    for k in ('--needs', '--machines', '--after', '--pools', '--requires-cap', '--outputs', '--code', '--needs-files'):
+        p.add_argument(k, action=Several)
+    for k in ('--card', '--line', '--why', '--pin-reason', '--probe', '--util-waiver', '--item-proto', '--fairness-group', '--privacy', '--workdir',
               '--halving', '--issuer', '--agent', '--session', '--watch-eta', '--on-timeout') + tuple('--' + g.replace('_', '-') for g in GATE_FLAGS):
         p.add_argument(k)
     p.add_argument('--priority', type=int, help='Priority (smaller number = higher priority: 1=urgent, 3/5=normal, 9=low)')
@@ -1659,7 +1720,7 @@ def cmd_status(a):
                 jobs = [x['task'] + ('(drain)' if x['draining'] else '') + (f"[RAMx{x['ram_over']:.1f}]" if x.get('ram_over') else '') for x in on]
                 bk = sum((x.get('booked') or {}).get('vram', 0) for x in on)
                 bk = f" booked {bk:5.1f}G" if on and s['index'] is not None else ''
-                print(f"  {sid:16s} {s['tier']:5s} {s['vram']:6.1f}G {s['state']:10s}{bk} {', '.join(jobs) or ('idle ' + fmt_age(s['idle_since']))}")
+                print(f"  {sid:16s} {s['tier']:5s} {s['vram']:6.1f}G {s['state']:10s}{bk} {', '.join(jobs) or access_text(s) or ('idle ' + fmt_age(s['idle_since']))}")
     for h, why in sorted((v.get('offline') or {}).items()):
         print(f'{h:12s} {why}')
     c = {}

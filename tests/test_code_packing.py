@@ -160,6 +160,57 @@ class ShipCodeTests(PackingCase):
         with mock.patch.dict(os.environ, HOME=str(self.root)):
             self.assertEqual(xctl.dir_files("python3 ../tools/train.py", str(self.root / "configs")), {}, "the home directory is not a project")
 
+    def test_lists_what_git_ignores_and_the_code_names(self):
+        self.write(**{".gitignore": "data/\n*.bin\n.venv/\ncache/\nresults/\n", "data/d.bin": "", "w.bin": "", ".venv/x": "", "cache/c": "", "results/r.csv": "",
+                      "train.py": 'data = 1\nprint(data, cache)\nopen("data/d.bin", "rb")\nopen(f"{root}/results/r.csv")\n', "job.sh": "python3 train.py --weights w.bin\n"})
+        subprocess.run(["git", "init", "-q", str(self.root)], check=True)
+        said = self.ship("bash job.sh", code=["."])[1]
+        self.assertIn("Not sent with the code: data/ (ignored by Git); results/ (ignored by Git); w.bin (ignored by Git). To send such a file anyway, name the file itself in --code.", said)
+        self.assertIn(f" Put a lot of data into the directory of the project on the node yourself, by default ~/workspace/{workdir.place(str(self.root))}.", said)
+        self.assertNotIn("data/", self.ship("bash job.sh", code=[".", "data/d.bin"])[1], "it goes along")
+        self.assertNotIn("results/", self.ship("bash job.sh", code=["."], outputs=["results"])[1], "the job writes it")
+        self.write(**{"train.py": "data = open('/mnt/data/d.txt')\nimport cache\n", "job.sh": "python3 train.py --d sub/data/x\n"})
+        self.assertNotIn("ignored by Git", self.ship("bash job.sh", code=["."])[1])
+        self.write(**{"conf/a.yaml": "root: data\n"})
+        self.assertIn("data/ (ignored by Git)", self.ship("python3 train.py --config conf/a.yaml")[1])
+
+    def test_thousands_of_ignored_files_do_not_slow_it_down(self):
+        self.write(**{".gitignore": "*.o\n", "src/keep.c": "", "train.py": "".join(f"import m{i}\n" for i in range(20)) + 'open("src/f00007.o")\n',
+                      **{f"m{i}.py": "".join(f"def f{j}(x):\n    return x + {j}  # {'padding ' * 6}\n" for j in range(300)) for i in range(20)}, **{f"src/f{i:05}.o": "" for i in range(2000)}})
+        subprocess.run(["git", "init", "-q", str(self.root)], check=True)
+        files, began, cache = sorted(p.name for p in self.root.glob("*.py")), time.process_time(), {}
+        for script in ("python3 train.py", "python3 train.py --also=src/f00009.o"):
+            found = xctl._ignored_but_named(str(self.root), script, files, cache)
+        self.assertEqual(found, ["src/f00007.o", "src/f00009.o"])
+        self.assertLess(time.process_time() - began, 3, "each of the files was searched for in all of the code, which took a minute")
+
+    def test_nodes_are_told_what_git_ignores(self):
+        self.write(**{".gitignore": "data/\nlocal/\n*.log\n*.pt\n.venv/\n", "train.py": "", "w.npy": "", "sub/a.py": "", "sub/c.log": "", "models/m.pt": "", "models/net.py": "", "only/x.pt": "",
+                      "data/raw/x.csv": "1", "data/y.csv": "2", "local/net.py": "", ".venv/bin/x": ""})
+        subprocess.run(["git", "init", "-q", str(self.root / "local")], check=True)
+        self.write(**{"local/.gitignore": "*.py\n"})
+        self.assertNotIn("extras", self.ship("python3 train.py", code=[".", "data", "w.npy"])[2], "without Git, `--code .` sends all but data files, also those that a repository inside ignores")
+        shutil.rmtree(self.root / "local" / ".git")
+        subprocess.run(["git", "init", "-q", str(self.root)], check=True)
+        ignored = ["data", "local", "models/m.pt", "sub/c.log"]
+        for code, extras in ((["."], ignored), ([".", "data/raw/x.csv", "w.npy"], ignored), (["sub", "train.py", "only/x.pt"], sorted([*ignored, "only/x.pt"]))):
+            header = self.ship("python3 train.py", code=code)[2]
+            found = [f for f in header["extras"] if f != "only/x.pt" or f in code]                  # some versions of Git only list its directory
+            self.assertEqual((found, workdir.task_fields(header)["extras"], workdir.run_fields(header)["extras"]), (extras, header["extras"], header["extras"]), code)
+        subprocess.run(["git", "-C", str(self.root), "add", "-f", "data/y.csv"], check=True)
+        self.assertEqual([f for f in self.ship("python3 train.py", code=["."])[2]["extras"] if f != "only/x.pt"], ["data/raw", *ignored[1:]], "one that Git has anyway is not ignored")
+        self.write(**{f"logs/{i:03}.log": "" for i in range(150)}, **{"logs/a.py": "", "z/deep/data/x": ""})
+        extras = self.ship("python3 train.py", code=[".", "logs/149.log"])[2]["extras"]
+        self.assertIn("logs/149.log", extras, "it goes along, so it always counts")
+        self.assertEqual([d for d in ("data/raw", "local", "z/deep/data") if d in extras], ["data/raw", "local", "z/deep/data"], "directories come first")
+        self.assertTrue(90 < len(extras) <= 100, "the list goes with every job")
+
+    def test_data_that_the_command_names(self):
+        self.write(**{"plot.py": "", "results/run1/m.json": "{}", "other.json": "{}"})
+        names, _, header = self.ship("python3 plot.py results/run1/m.json", code=["."])
+        self.assertEqual(sorted(names), ["other.json", "plot.py", "results/run1/m.json"])
+        self.assertEqual(sorted(header["code"]), [".", "plot.py", "results/run1/m.json"], "so that a node does not take it for an old result")
+
     def test_finds_the_files_that_code_reads(self):
         self.write(**{
             "train.py": """
@@ -386,7 +437,7 @@ def read(): open(words); Path("steps.txt").read_text(); Path("steps.txt").write_
         with mock.patch.object(xctl, "CODE_MAX_FILE", 1000):
             names, said, _ = self.ship(cmd, needs_files=["data"])
         self.assertEqual(names, ["configs/a.yaml", "train.py"], "the Hub moves large inputs between nodes")
-        self.assertIn("Not sent with the code: data (over 0 MiB). Put files over 0 MiB into the directory of the project on the node yourself.", said)
+        self.assertIn("Not sent with the code: data (over 0 MiB). Put files over 0 MiB into the directory of the project on the node yourself, by default ~/workspace/", said)
         _, said, header = self.ship(cmd, needs_files=["gone.bin", "data/x.csv"])
         self.assertIn("Not sent with the code: gone.bin (not found here).", said)
         self.assertEqual(header["keep_files"], ["gone.bin"], "a node may have it")

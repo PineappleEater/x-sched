@@ -15,6 +15,7 @@ import os
 import re
 import unicodedata
 
+from . import job_env
 from .agent import links_in
 
 # The Hub finds the files in these headers by their place in the workspace of a node, so a job that uses one has to have a place there.
@@ -153,14 +154,17 @@ def task_fields(h: dict) -> dict:
         raise ValueError(f"workdir cannot be combined with # {tied[0]}=, whose paths are relative to the workspace of a node")
     if bad := [str(o) for o in h.get('outputs') or () if str(o).strip() and norm(o) is None]:     # the Hub could not look for it
         raise ValueError(f"# outputs= takes files or directories below the directory of the job, relative to it and without special characters: {bad[0]!r}")
+    if h.get('env_vars'):
+        out['env_vars'] = job_env.check(h['env_vars'])
     if h.get('code_dir'):
         out['code_dir'] = str(h['code_dir'])
     if h.get('place'):
         out['place'] = str(h['place'])
         if not re.fullmatch(r'[\w.-]+(/[\w.-]+)*', out['place']) or {'.', '..'} & set(out['place'].split('/')):
             raise ValueError(f"place must be a plain path relative to the workspace: {out['place']!r}")
-    if h.get('keep_files'):
-        out['keep_files'] = [str(p) for p in h['keep_files']]
+    for key in ('keep_files', 'extras'):
+        if h.get(key):
+            out[key] = [str(p) for p in h[key]]
     if out and h.get('dir_id'):
         out['dir_id'] = str(h['dir_id'])
     if 'workdir' in out and h.get('dir_files'):
@@ -174,7 +178,7 @@ def task_fields(h: dict) -> dict:
 
 def run_fields(hdr: dict, in_workspace: bool = False) -> dict:
     """The part of the agent's `run` command that says where to run. `in_workspace`: the Hub looks up files of this job there."""
-    out = {k: hdr[k] for k in ('workdir', 'venv', 'code_dir', 'place', 'keep_files', 'dir_id', 'dir_files', 'dir_needs') if hdr.get(k)}
+    out = {k: hdr[k] for k in ('workdir', 'venv', 'env_vars', 'code_dir', 'place', 'keep_files', 'extras', 'dir_id', 'dir_files', 'dir_needs') if hdr.get(k)}
     if in_workspace and 'code_dir' in out:
-        out['in_workspace'] = True
+        out.update(in_workspace=True, outputs=[o for o in placed(None, hdr.get('outputs') or ()) if o != 'none'])
     return out
