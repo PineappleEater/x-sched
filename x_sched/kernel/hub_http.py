@@ -13,9 +13,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
 
+from ..cluster import silent_nodes
 from . import job_env, machine_policy, solver
 from .agent import sign_reply
-from .cluster import offline_nodes, refused_logins, what_next
 from .schema import to_doc
 
 ALIVE = ('starting', 'running')
@@ -206,16 +206,16 @@ def offline_note(hub, host, now):
     quiet = now - hub.hosts[host]['last'] if host in hub.hosts else None
     since = ('since x-sched started' if quiet is None else f'for {quiet:.0f} s' if quiet < 120 else f'for {quiet / 60:.0f} min' if quiet < 7200 else
              f'for {quiet / 3600:.0f} h')
-    tried = offline_nodes(Path(hub.base), {h: v['last'] for h, v in hub.hosts.items()})
+    tried = silent_nodes.offline_nodes(Path(hub.base), {h: v['last'] for h, v in hub.hosts.items()})
     ssh = hub.cfg.get('ssh_of', {}).get(host, host)
     why = (tried.get(host) or next((v for v in tried.values() if v['ssh'] == ssh and v['denied']), {})).get('why')
     return (f"has not reported {since}{f': {why}' if why else ''}. "
-            + what_next(ssh, refused_logins(tried, ssh), host in hub.cfg.get('revive', {}), hub.host_all_off(host)))
+            + silent_nodes.what_next(ssh, silent_nodes.refused_logins(tried, ssh), host in hub.cfg.get('revive', {}), hub.host_all_off(host)))
 
 
 def offline_now(hub, hosts, now):
     """{node: what to tell the user} for the nodes that do not report. Just after a start of the Hub, those are only the ones that could not be connected."""
-    tried = offline_nodes(Path(hub.base))
+    tried = silent_nodes.offline_nodes(Path(hub.base))
     silent = lambda h: hosts[h]['stale'] if h in hosts else now - hub.since > 30 or tried.get(h, {}).get('at', 0) >= hub.since
     return {h: offline_note(hub, h, now) for h in hub.cfg.get('revive', {}) if silent(h)}
 

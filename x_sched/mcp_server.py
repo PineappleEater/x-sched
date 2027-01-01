@@ -25,7 +25,7 @@ from typing import Any, BinaryIO
 
 from . import __version__
 from .client import hub_api, job_command, job_report, send_code, user_errors
-from .kernel import cluster as cluster_mod
+from .cluster import deploy
 from .kernel import job_env
 from .kernel import provenance as prov_mod
 from .kernel import schema as schema_mod
@@ -525,7 +525,7 @@ def _tool_add_node(args: dict[str, Any]) -> dict[str, Any]:
     ssh_host = str(args.get("ssh_host") or "").strip()
     if not ssh_host:
         raise ValueError("`ssh_host` is required.")
-    return cluster_mod.add_node_to_cluster(
+    return deploy.add_node_to_cluster(
         ssh_host,
         name=args.get("name"),
         work=args.get("work"),

@@ -39,11 +39,11 @@ DENIED_CRED_ONLY = re.compile(r'(^|/)(\.ssh|\.git|\.secrets)(/|$)|(^|/)\.env(\.|
 REMOTE = '/content/xk'
 # Drive staging channel: large files are uploaded once content-addressed by sha256
 # under CACHE so VMs pull directly from Google Drive and verify sha256.
-from . import cluster as _cluster_mod  # noqa: E402
+from ..cluster import cluster_json
 from . import hooks  # noqa: E402
 from .secret_names import is_secret, looks_secret  # noqa: E402
-_COLAB_CFG = _cluster_mod.colab_settings()
-_PATH_GUARD = _cluster_mod.script_path_guard()
+_COLAB_CFG = cluster_json.colab_settings()
+_PATH_GUARD = cluster_json.script_path_guard()
 DENIED = re.compile(r'(^|/)(private|keys|\.ssh|\.config|\.git' + ('|tests?' if _PATH_GUARD else '') + r')(/|$)|(^|/)\.env|credential|id_ed25519', re.I)
 
 RCLONE = os.path.expanduser(os.environ.get('XK_RCLONE') or str(_COLAB_CFG['rclone']))
@@ -597,7 +597,7 @@ def prewarm_cmd(script):
     """Prewarm large inputs for a job script to Drive before acquiring a Colab session."""
     from . import schema
     text = Path(script).read_text()
-    work = os.environ.get('XP_WORK') or os.path.expanduser(_cluster_mod.hub_work_default())
+    work = os.environ.get('XP_WORK') or os.path.expanduser(cluster_json.hub_work_default())
     files = [(r, p) for r, p in collect_inputs(work, schema.header(text)['needs_files']) if p.stat().st_size >= BIG]
     items = prewarm_files(files)
     di = drive_inputs(text)

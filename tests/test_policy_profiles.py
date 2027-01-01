@@ -18,9 +18,10 @@ from own_home import setUpModule  # noqa: F401
 
 from x_sched import cli as xcli
 from x_sched.client import checks
+from x_sched.cluster import cluster_json, deploy, render
 from x_sched.gates import perf_gate, profiles, registry
 from x_sched.gates.registry import Gate, GateRegistry, GateResult
-from x_sched.kernel import cluster, hub as hub_mod, xctl
+from x_sched.kernel import hub as hub_mod, xctl
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -51,13 +52,13 @@ class PolicyProfileResolutionTests(unittest.TestCase):
         for k in ("XK_CLUSTER_CONFIG", "XK_STATE_DIR", "XK_POLICY_PROFILE", "XK_PERF_GATE_MODE", "XK_PIN_GATE_MODE", "XK_GATES"):
             os.environ.pop(k, None)
         os.environ["XK_CLUSTER_CONFIG"] = "none"
-        cluster.reset_profile_cache()
+        cluster_json.reset_profile_cache()
         registry.reset()
 
     def tearDown(self):
         os.environ.clear()
         os.environ.update(self._saved_env)
-        cluster.reset_profile_cache()
+        cluster_json.reset_profile_cache()
         registry.reset()
 
     def test_named_profiles_and_alias(self):
@@ -79,10 +80,10 @@ class PolicyProfileResolutionTests(unittest.TestCase):
     def check_switch(self, key):
         def rendered(defaults, **extra):
             with tempfile.TemporaryDirectory() as td:
-                doc = cluster.scaffold_cluster_doc(host="devbox", state_dir=td)
+                doc = render.scaffold_cluster_doc(host="devbox", state_dir=td)
                 doc["defaults"].update(defaults)
                 doc["hub_extra"] = extra
-                cluster.render_cluster(doc)
+                render.render_cluster(doc)
                 return json.loads((Path(td) / "hub.json").read_text(encoding="utf-8"))[key]
 
         self.assertFalse(rendered({"policy_profile": "default"}))
@@ -94,9 +95,9 @@ class PolicyProfileResolutionTests(unittest.TestCase):
         self.assertFalse(rendered({"policy_profile": "strict-lab"}, **{key: False}))
 
     def test_bare_cluster_defaults_are_permissive_and_consistent(self):
-        self.assertEqual(cluster.policy_settings()["policy_profile"], "default")
-        self.assertEqual(cluster.perf_gate_mode(), "off")
-        self.assertEqual(cluster.pin_gate_mode(), "off")
+        self.assertEqual(cluster_json.policy_settings()["policy_profile"], "default")
+        self.assertEqual(cluster_json.perf_gate_mode(), "off")
+        self.assertEqual(cluster_json.pin_gate_mode(), "off")
 
     def test_precedence_env_over_hub_over_cluster(self):
         cprof = {"defaults": {"policy_profile": "default"}}
@@ -130,8 +131,8 @@ class PolicyProfileResolutionTests(unittest.TestCase):
         cex = json.loads((ROOT / "examples" / "cluster.example.json").read_text(encoding="utf-8"))
         self.assertEqual(cex["defaults"]["policy_profile"], "default")
         self.assertIn("strict-lab", cex["defaults"].get("_policy_profile_note", ""))
-        self.assertEqual(cluster.perf_gate_mode(profile=cex), "off")
-        self.assertEqual(cluster.pin_gate_mode(profile=cex), "off")
+        self.assertEqual(cluster_json.perf_gate_mode(profile=cex), "off")
+        self.assertEqual(cluster_json.pin_gate_mode(profile=cex), "off")
 
 
 class OutOfBoxAndProfileSwitchTests(unittest.TestCase):
@@ -139,7 +140,7 @@ class OutOfBoxAndProfileSwitchTests(unittest.TestCase):
         self._saved_env = dict(os.environ)
         for k in ("XK_CLUSTER_CONFIG", "XK_STATE_DIR", "XK_POLICY_PROFILE", "XK_PERF_GATE_MODE", "XK_PIN_GATE_MODE", "XK_GATES", "XK_HUB", "XK_KEY_FILE"):
             os.environ.pop(k, None)
-        cluster.reset_profile_cache()
+        cluster_json.reset_profile_cache()
         registry.reset()
         self._old_grace = perf_gate.GRACE_DIGEST
         perf_gate.GRACE_DIGEST = False
@@ -148,7 +149,7 @@ class OutOfBoxAndProfileSwitchTests(unittest.TestCase):
         perf_gate.GRACE_DIGEST = self._old_grace
         os.environ.clear()
         os.environ.update(self._saved_env)
-        cluster.reset_profile_cache()
+        cluster_json.reset_profile_cache()
         registry.reset()
 
     def test_init_defaults_and_backward_compatible_gate_mode_override(self):
@@ -227,13 +228,13 @@ class OutOfBoxAndProfileSwitchTests(unittest.TestCase):
             cpath.write_text(json.dumps(cdoc, indent=2), encoding="utf-8")
 
             try:
-                up = cluster.deploy_cluster(cpath, start_panel=False, wait_s=6.0)
+                up = deploy.deploy_cluster(cpath, start_panel=False, wait_s=6.0)
                 self.assertTrue(up["ok"], msg=json.dumps(up))
                 os.environ["XK_HUB"] = up["hub"]["url"]
                 os.environ["XK_KEY_FILE"] = str(sdir / "keys" / "admin.key")
                 os.environ["XK_CLUSTER_CONFIG"] = str(cpath)
                 os.environ["XK_CODE_ROOT"] = str(wdir)
-                cluster.reset_profile_cache()
+                cluster_json.reset_profile_cache()
 
                 # 1. Exact out-of-the-box newcomer command: 0 perf_gate rejections and 0 warnings
                 out_buf, err_buf = io.StringIO(), io.StringIO()
@@ -282,20 +283,20 @@ class OutOfBoxAndProfileSwitchTests(unittest.TestCase):
                 self.assertEqual(specs[0]["kind"], "eval")
                 self.assertAlmostEqual(specs[0]["header"]["receipt_gpu_busy"], 0.88, places=3)
             finally:
-                cluster.stop_cluster(cpath)
+                deploy.stop_cluster(cpath)
 
     def test_strict_lab_enforces_kind_receipt_and_pin_reason(self):
         with tempfile.TemporaryDirectory() as td:
             td_p = Path(td)
             cpath = td_p / "cluster.json"
-            doc = cluster.scaffold_cluster_doc(state_dir=str(td_p / "state"), policy_profile="strict-lab")
+            doc = render.scaffold_cluster_doc(state_dir=str(td_p / "state"), policy_profile="strict-lab")
             cpath.write_text(json.dumps(doc), encoding="utf-8")
             os.environ["XK_CLUSTER_CONFIG"] = str(cpath)
             os.environ["XK_CODE_ROOT"] = td
-            cluster.reset_profile_cache()
+            cluster_json.reset_profile_cache()
 
-            self.assertEqual(cluster.perf_gate_mode(), "enforce")
-            self.assertEqual(cluster.pin_gate_mode(), "enforce")
+            self.assertEqual(cluster_json.perf_gate_mode(), "enforce")
+            self.assertEqual(cluster_json.pin_gate_mode(), "enforce")
 
             # Missing # kind= rejected
             with self.assertRaises(SystemExit) as cm_kind:
@@ -342,7 +343,7 @@ class OutOfBoxAndProfileSwitchTests(unittest.TestCase):
             os.environ["XK_CLUSTER_CONFIG"] = "none"
             os.environ["XK_CODE_ROOT"] = td
             os.environ["XK_POLICY_PROFILE"] = "warn"
-            cluster.reset_profile_cache()
+            cluster_json.reset_profile_cache()
 
             # perf_gate warns without rejecting
             err_perf = io.StringIO()
@@ -410,13 +411,13 @@ class CustomGatePluginRegistryTests(unittest.TestCase):
         for k in ("XK_CLUSTER_CONFIG", "XK_POLICY_PROFILE", "XK_PERF_GATE_MODE", "XK_PIN_GATE_MODE", "XK_GATES"):
             os.environ.pop(k, None)
         os.environ["XK_CLUSTER_CONFIG"] = "none"
-        cluster.reset_profile_cache()
+        cluster_json.reset_profile_cache()
         registry.reset()
 
     def tearDown(self):
         os.environ.clear()
         os.environ.update(self._saved_env)
-        cluster.reset_profile_cache()
+        cluster_json.reset_profile_cache()
         registry.reset()
 
     def test_builtin_gates_registered_and_conform_to_protocol(self):

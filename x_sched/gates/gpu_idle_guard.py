@@ -26,7 +26,8 @@ import sys
 import time
 
 from ..client import hub_api
-from ..kernel import cluster, hooks, remote_exec, runstats
+from ..cluster import cluster_json
+from ..kernel import hooks, remote_exec, runstats
 from .perf_gate import fam_root
 
 WS = os.path.expanduser(os.environ.get('XK_STATE_DIR') or os.environ.get('PHD_WS') or '~/.xkernel')
@@ -66,7 +67,7 @@ IO_STALL_CONSECUTIVE = 2
 
 def _load_ssh_aliases():
     try:
-        return cluster.ssh_aliases()
+        return cluster_json.ssh_aliases()
     except Exception:  # noqa: BLE001  the commands that need cluster.json say what is wrong with it
         return {}
 

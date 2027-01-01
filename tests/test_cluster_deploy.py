@@ -17,7 +17,8 @@ from own_home import setUpModule  # noqa: F401
 
 from x_sched import cli as xcli
 from x_sched.client import checks
-from x_sched.kernel import cluster, xctl
+from x_sched.cluster import cluster_json, connections, deploy, render
+from x_sched.kernel import xctl
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -31,17 +32,17 @@ def _free_port() -> int:
 class ClusterConfigAndDeployTests(unittest.TestCase):
     def setUp(self):
         self._saved_env = dict(os.environ)
-        cluster.reset_profile_cache()
+        cluster_json.reset_profile_cache()
 
     def tearDown(self):
         os.environ.clear()
         os.environ.update(self._saved_env)
-        cluster.reset_profile_cache()
+        cluster_json.reset_profile_cache()
 
     def test_render_cluster_idempotency_preserves_keys_and_live_policy(self):
         with tempfile.TemporaryDirectory() as td:
             sdir = Path(td) / "xk"
-            doc = cluster.scaffold_cluster_doc(
+            doc = render.scaffold_cluster_doc(
                 host="box-a",
                 nodes=["gpu-b"],
                 work=str(Path(td) / "work"),
@@ -51,7 +52,7 @@ class ClusterConfigAndDeployTests(unittest.TestCase):
             cpath = Path(td) / "cluster.json"
             cpath.write_text(json.dumps(doc), encoding="utf-8")
 
-            r1 = cluster.render_cluster(cpath)
+            r1 = render.render_cluster(cpath)
             self.assertTrue(r1["ok"])
             admin_key = (sdir / "keys" / "admin.key")
             self.assertEqual(stat.S_IMODE(admin_key.stat().st_mode), 0o600)
@@ -73,7 +74,7 @@ class ClusterConfigAndDeployTests(unittest.TestCase):
                 "tunnel": True,
             }
             cpath.write_text(json.dumps(doc), encoding="utf-8")
-            r2 = cluster.render_cluster(cpath)
+            r2 = render.render_cluster(cpath)
             self.assertIn("gpu-c", r2["hosts"])
             self.assertEqual(admin_key.read_text(encoding="utf-8"), orig_secret)
 
@@ -90,14 +91,14 @@ class ClusterConfigAndDeployTests(unittest.TestCase):
         # so the agent registered zero GPU slots and GPU jobs could never be placed.
         with tempfile.TemporaryDirectory() as td:
             sdir = Path(td) / "xk"
-            doc = cluster.scaffold_cluster_doc(host="box-a", nodes=["gpu-b"], work=str(Path(td) / "work"), state_dir=str(sdir))
+            doc = render.scaffold_cluster_doc(host="box-a", nodes=["gpu-b"], work=str(Path(td) / "work"), state_dir=str(sdir))
             doc["nodes"]["gpu-b"]["gpus"] = {
                 "0": {"total_gib": 80.0, "limit_gib": 78.0, "tier": "80g"},
                 "1": {"total_gib": 80.0, "limit_gib": 78.0, "tier": "80g"},
             }
             doc["nodes"]["gpu-b"]["env"] = {"HF_HOME": "/data/hf"}
             doc["nodes"]["box-a"]["gpu_total_gib"] = 32.0
-            cluster.render_cluster(doc)
+            render.render_cluster(doc)
             ag_b = json.loads((sdir / "agent-gpu-b.json").read_text(encoding="utf-8"))
             self.assertEqual(sorted(ag_b["gpus"]), ["0", "1"])
             self.assertEqual(ag_b["gpus"]["1"]["limit_gib"], 78.0)
@@ -110,7 +111,7 @@ class ClusterConfigAndDeployTests(unittest.TestCase):
     def test_a_new_cluster_does_not_take_the_current_directory_for_its_workspace(self):
         with tempfile.TemporaryDirectory() as td:
             os.environ.update(HOME=td, XK_STATE_DIR=str(Path(td) / "xk"))
-            path, created = cluster.ensure_default_cluster(probe_local=False)
+            path, created = deploy.ensure_default_cluster(probe_local=False)
             doc = json.loads(path.read_text(encoding="utf-8"))
             self.assertTrue(created)
             self.assertEqual({doc["hub"]["work"], *(n["work"] for n in doc["nodes"].values())}, {str(Path(td).resolve() / "workspace")})
@@ -144,7 +145,7 @@ class ClusterConfigAndDeployTests(unittest.TestCase):
             sdir = td_p / "state"
             wdir = td_p / "work"
             port = _free_port()
-            doc = cluster.scaffold_cluster_doc(
+            doc = render.scaffold_cluster_doc(
                 host="local-node",
                 work=str(wdir),
                 port=port,
@@ -159,7 +160,7 @@ class ClusterConfigAndDeployTests(unittest.TestCase):
             cpath.write_text(json.dumps(doc), encoding="utf-8")
 
             try:
-                up = cluster.deploy_cluster(cpath, start_panel=False, wait_s=6.0)
+                up = deploy.deploy_cluster(cpath, start_panel=False, wait_s=6.0)
                 self.assertTrue(up["ok"], msg=json.dumps(up))
                 self.assertIn("local-node", up["nodes_online"])
 
@@ -186,7 +187,7 @@ class ClusterConfigAndDeployTests(unittest.TestCase):
                 self.assertTrue(marker.is_file(), "submitted smoke job did not produce output file")
                 self.assertEqual(marker.read_text(encoding="utf-8").strip(), "E2E_OK")
             finally:
-                down = cluster.stop_cluster(cpath)
+                down = deploy.stop_cluster(cpath)
                 self.assertTrue(down["ok"])
 
     def test_remote_ssh_bootstrap_and_tunnel_lifecycle_mocked(self):
@@ -209,7 +210,7 @@ class ClusterConfigAndDeployTests(unittest.TestCase):
             fake_ssh.chmod(0o755)
 
             port = _free_port()
-            doc = cluster.scaffold_cluster_doc(
+            doc = render.scaffold_cluster_doc(
                 host="ctrl",
                 nodes=["remote-gpu"],
                 work=str(td_p / "ctrl_work"),
@@ -227,7 +228,7 @@ class ClusterConfigAndDeployTests(unittest.TestCase):
             cpath.write_text(json.dumps(doc), encoding="utf-8")
 
             try:
-                up = cluster.deploy_cluster(cpath, start_panel=False, ssh_bin=str(fake_ssh), wait_s=6.0)
+                up = deploy.deploy_cluster(cpath, start_panel=False, ssh_bin=str(fake_ssh), wait_s=6.0)
                 self.assertTrue(up["ok"], msg=json.dumps(up))
                 self.assertIn("ctrl", up["nodes_online"])
                 self.assertIn("remote-gpu", up["nodes_online"])
@@ -237,11 +238,11 @@ class ClusterConfigAndDeployTests(unittest.TestCase):
                 self.assertTrue((remote_home / ".xkernel" / "agent.py").is_file())
                 self.assertEqual(stat.S_IMODE(rkey.stat().st_mode), 0o600)
 
-                t_chk = cluster.manage_tunnels(cpath, action="check", ssh_bin=str(fake_ssh))
+                t_chk = connections.manage_tunnels(cpath, action="check", ssh_bin=str(fake_ssh))
                 self.assertEqual(len(t_chk), 1)
                 self.assertEqual(t_chk[0]["status"], "up")
             finally:
-                cluster.stop_cluster(cpath, ssh_bin=str(fake_ssh))
+                deploy.stop_cluster(cpath, ssh_bin=str(fake_ssh))
                 # Stop the mocked remote agent spawned under remote_home
                 rpid_f = remote_home / ".xkernel" / "pids" / "agent-remote-gpu.pid"
                 if rpid_f.is_file():
@@ -277,7 +278,7 @@ class ClusterConfigAndDeployTests(unittest.TestCase):
 
             os.environ["HOME"] = str(home)
             os.environ["PATH"] = ""
-            cfg = cluster.colab_settings(profile={})
+            cfg = cluster_json.colab_settings(profile={})
             self.assertEqual(cfg["rclone"], "~/.local/bin/rclone")
             self.assertEqual(cfg["rclone_conf"], "~/.config/rclone/own-client.conf")
 
@@ -289,20 +290,21 @@ class ClusterConfigAndDeployTests(unittest.TestCase):
                     "rclone_conf": "~/orch/rclone-token.conf",
                 },
             }
-            cfg2 = cluster.colab_settings(profile=explicit)
+            cfg2 = cluster_json.colab_settings(profile=explicit)
             self.assertEqual(cfg2["rclone"], "~/.local/bin/rclone")
             self.assertEqual(cfg2["rclone_conf"], "~/orch/rclone-token.conf")
-            self.assertEqual(cluster.hub_work_default(profile=explicit), "/opt/lab-work")
-            self.assertEqual(cluster.home_aliases(profile=explicit), {"pool:shared-nas": "pool:node-a"})
+            self.assertEqual(cluster_json.hub_work_default(profile=explicit), "/opt/lab-work")
+            self.assertEqual(cluster_json.home_aliases(profile=explicit), {"pool:shared-nas": "pool:node-a"})
 
     def test_modules_use_generic_defaults_without_cluster_profile(self):
         import subprocess
         probe = (
             "import types\n"
+            "from x_sched.cluster import cluster_json\n"
             "from x_sched.kernel import colab, portable, runstats, xctl\n"
             "assert isinstance(colab.RCLONE, str) and colab.RCLONE\n"
             "assert isinstance(colab.TOKEN_CONF, str) and colab.TOKEN_CONF\n"
-            "assert runstats._default_stats_remote() == ''\n"
+            "assert cluster_json.stats_remote() == ''\n"
             "class DummyHub(portable.PortableHub):\n"
             "    def __init__(self):\n"
             "        self.cfg = {'relay': {'home_alias': {'pool:shared': 'pool:main'}}}\n"

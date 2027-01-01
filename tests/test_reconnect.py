@@ -22,7 +22,8 @@ from unittest import mock
 from test_config_rules import _make_hub
 
 from x_sched import cli
-from x_sched.kernel import cluster, hub_http, reconnect
+from x_sched.cluster import cluster_json, connections, daemons, deploy, hardware, reconnect, remote_agent, render, silent_nodes
+from x_sched.kernel import hub_http
 from x_sched.kernel.schema import Attempt, Req
 
 
@@ -55,14 +56,14 @@ class AttemptTests(TempCase):
         for script, said in (("echo Warning >&2; echo 'me@a: Permission denied (publickey).' >&2; exit 255", "me@a: Permission denied (publickey)."),
                              ("exit 255", "SSH ended without a reason"),
                              ("echo 'true: command not found' >&2; exit 127", "")):           # it is in: what comes next says more
-            self.assertEqual(cluster.login("a", self.ssh(script)), said)
-        self.assertEqual(cluster.login_result("SSH ended without a reason"), "refused", "maybe by a jump host, and that may lock the user out")
-        self.assertIn("No such file", cluster.login("a", "/nowhere/ssh"))
+            self.assertEqual(silent_nodes.login("a", self.ssh(script)), said)
+        self.assertEqual(silent_nodes.login_result("SSH ended without a reason"), "refused", "maybe by a jump host, and that may lock the user out")
+        self.assertIn("No such file", silent_nodes.login("a", "/nowhere/ssh"))
 
     def run_for(self, nodes: list[str], hosts: dict | None, link: dict) -> tuple[dict, list]:
         tried, hub = [], ("ok", dict(hosts=hosts)) if hosts is not None else ("down", None)
-        with mock.patch.object(cluster, "probe_hub", return_value=hub), \
-                mock.patch.object(cluster, "connect", side_effect=lambda *a, **kw: tried.append((a[4], kw["silent"])) or dict(self.LINK, logins=dict.fromkeys(a[4], "ok")) | link):
+        with mock.patch.object(daemons, "probe_hub", return_value=hub), \
+                mock.patch.object(deploy, "connect", side_effect=lambda *a, **kw: tried.append((a[4], kw["silent"])) or dict(self.LINK, logins=dict.fromkeys(a[4], "ok")) | link):
             return reconnect.reconnect(self.state, nodes), tried
 
     def test_only_silent_nodes_are_tried(self):
@@ -80,7 +81,7 @@ class AttemptTests(TempCase):
             agents=[no("a", "Permission denied (publickey)."), ok("b"), ok("c"), no("d", "PermissionError: [Errno 13] Permission denied: '/data'"), ok("e")]))[0]
         self.assertEqual(found, dict(a="Permission denied (publickey).", b="its agent was started, but the Hub has not heard from it yet",
                                      c="the SSH tunnel is down: no route", d="PermissionError: [Errno 13] Permission denied: '/data'", e=""))
-        known = cluster.offline_nodes(self.state)
+        known = silent_nodes.offline_nodes(self.state)
         self.assertEqual({h: (v["why"] + "." * (h == "a"), v["denied"], v["ssh"]) for h, v in known.items()},
                          {h: (why, int(h == "a"), f"me@{h}") for h, why in found.items() if why}, "d let us in")
 
@@ -88,27 +89,27 @@ class AttemptTests(TempCase):
         def after(login: str, *nodes: str) -> int:
             why = dict(ok="", failed="No route to host", refused="Permission denied (publickey).")[login]
             self.run_for([*nodes], {}, dict(agents=[dict(host=h, ok=not why, error=why) for h in nodes], logins=dict.fromkeys(nodes, login)))
-            return cluster.refused_logins(cluster.offline_nodes(self.state), "me@a")
+            return silent_nodes.refused_logins(silent_nodes.offline_nodes(self.state), "me@a")
         self.assertEqual([after("refused", "a", "a2"), after("refused", "a", "a2")], [1, 2])
         self.assertEqual(after("failed", "a", "a2"), 2, "this says nothing about the login")
         self.assertEqual(after("ok", "a"), 0)
-        self.assertEqual(list(cluster.offline_nodes(self.state)), ["a2"], "it would be let in now, but nobody has tried")
+        self.assertEqual(list(silent_nodes.offline_nodes(self.state)), ["a2"], "it would be let in now, but nobody has tried")
         self.assertEqual(after("refused", "a"), 1)
         self.run_for(["a"], {}, dict(agents=[dict(host="a", ok=False, error="disk full")]))
-        self.assertEqual({h: v["denied"] for h, v in cluster.offline_nodes(self.state).items()}, dict(a=0, a2=0), "it let us in")
+        self.assertEqual({h: v["denied"] for h, v in silent_nodes.offline_nodes(self.state).items()}, dict(a=0, a2=0), "it let us in")
         self.assertEqual([after("refused", "a"), after("refused", "a2"), after("refused", "a")], [1, 2, 3])
         self.assertEqual(self.run_for(["a", "a2"], {}, {}), ({}, []), "until the user runs `x-sched up`")
         later = time.time() + 1
         self.assertEqual(self.run_for(["a", "a2"], dict(a=dict(last=later, stale=True)), {})[0], dict(a="", a2=""), "somebody has connected it since")
-        self.assertEqual(cluster.offline_nodes(self.state), {})
+        self.assertEqual(silent_nodes.offline_nodes(self.state), {})
 
     def test_a_server_gets_another_name(self):
         """What was noted for nodes that are not in `cluster.json` any more says nothing about the others."""
-        cluster.note_offline(self.state, self.doc, dict.fromkeys("ab", "Permission denied (publickey)."), dict(a=3, b=2))
-        cluster.note_offline(self.state, dict(nodes=dict(b=dict(ssh="me@b"), new=dict(ssh="me@a"))), dict(new=""), {})
-        self.assertEqual({h: v["denied"] for h, v in cluster.offline_nodes(self.state).items()}, dict(b=2))
-        cluster.note_offline(self.state, {}, {}, {})
-        self.assertEqual(cluster.offline_nodes(self.state), {})
+        silent_nodes.note_offline(self.state, self.doc, dict.fromkeys("ab", "Permission denied (publickey)."), dict(a=3, b=2))
+        silent_nodes.note_offline(self.state, dict(nodes=dict(b=dict(ssh="me@b"), new=dict(ssh="me@a"))), dict(new=""), {})
+        self.assertEqual({h: v["denied"] for h, v in silent_nodes.offline_nodes(self.state).items()}, dict(b=2))
+        silent_nodes.note_offline(self.state, {}, {}, {})
+        self.assertEqual(silent_nodes.offline_nodes(self.state), {})
 
     def test_one_login_for_each_server(self):
         """Nobody starts a tunnel or an agent before the login works. If the Hub hears from a node and its tunnel is there, it needs no extra login:
@@ -121,10 +122,10 @@ class AttemptTests(TempCase):
         tunnels = lambda doc, action, only, **kw: begun.append((action, list(only))) or [dict(node=h, status="down" if h == "f" else "up") for h in only]
         res = dict(c=dict(ok=True, status="already_running"), g=dict(ok=False, error=no, login="refused"), h=dict(ok=False, error="disk full", login="ok"))
         boot = lambda host, **kw: dict(host=host, **res.get(host, dict(ok=True, status="started")))
-        with mock.patch.object(cluster, "login", side_effect=lambda ssh, ssh_bin: asked.append(ssh) or said.get(ssh, "")), \
-                mock.patch.object(cluster, "manage_tunnels", side_effect=tunnels), mock.patch.object(cluster, "_bootstrap_remote_agent", side_effect=boot), \
-                mock.patch.object(cluster, "probe_hub", return_value=("ok", dict(hosts=hosts))):
-            link = cluster.connect(doc, [], self.state, "http://127.0.0.1:1", ["a", "a2", *"bcdefghik", "k2"], wait_s=0)
+        with mock.patch.object(silent_nodes, "login", side_effect=lambda ssh, ssh_bin: asked.append(ssh) or said.get(ssh, "")), \
+                mock.patch.object(connections, "manage_tunnels", side_effect=tunnels), mock.patch.object(remote_agent, "bootstrap_remote_agent", side_effect=boot), \
+                mock.patch.object(daemons, "probe_hub", return_value=("ok", dict(hosts=hosts))):
+            link = deploy.connect(doc, [], self.state, "http://127.0.0.1:1", ["a", "a2", *"bcdefghik", "k2"], wait_s=0)
         self.assertEqual(sorted(asked), ["me@a", "me@b", "me@d", "me@e", "me@f", "me@k"])
         self.assertEqual(begun[:3], [("check", ["a", "a2", *"bcdefghik", "k2"]), ("ensure", list("cdeghi")), ("check", ["d", "e", "i"])])
         self.assertEqual([(a["host"], a.get("error")) for a in link["agents"]],
@@ -144,8 +145,8 @@ class SshTests(TempCase):
             (self.state / "pids" / "tunnel-a.pid").write_text(f"{p.pid}\n")
             time.sleep(0.2)
             doc = dict(state_dir=str(self.state), nodes=dict(a=dict(ssh="server")))
-            self.assertEqual(cluster.manage_tunnels(doc, "check", ssh_bin="/nowhere/ssh")[0]["status"], "up" if ours else "down")
-            cluster.manage_tunnels(doc, "stop", ssh_bin="/nowhere/ssh")
+            self.assertEqual(connections.manage_tunnels(doc, "check", ssh_bin="/nowhere/ssh")[0]["status"], "up" if ours else "down")
+            connections.manage_tunnels(doc, "stop", ssh_bin="/nowhere/ssh")
             time.sleep(0.3)
             self.assertEqual(p.poll() is None, not ours, argv)
 
@@ -154,7 +155,7 @@ class SshTests(TempCase):
         calls = self.state / "calls"
         def run(own: str, is_shared: bool, code: int = 255) -> tuple[int, str, list[str]]:
             calls.write_text("")
-            self.addCleanup(cluster._USE_SHARED.clear)
+            self.addCleanup(connections.USE_SHARED.clear)
             ssh = self.state / "ssh"
             ssh.write_text(f"""#!/bin/bash
 case "$*" in
@@ -165,7 +166,7 @@ case "$*" in
 esac
 """)
             ssh.chmod(0o755)
-            r = cluster._ssh(str(ssh), "host", "true", timeout=20, stdin="hello")
+            r = connections.ssh(str(ssh), "host", "true", timeout=20, stdin="hello")
             return r.returncode, r.stdout, calls.read_text().split()
         self.assertEqual(run("No route to host", True), (255, "", ["own"]))
         self.assertEqual(run("rm: /data: Permission denied", True, code=1), (1, "", ["own"]), "it let us in")
@@ -176,35 +177,35 @@ esac
 
     def test_a_forwarding_that_the_shared_connection_did_not_accept(self):
         doc = dict(state_dir=str(self.state), hub=dict(listen="127.0.0.1:1"), nodes=dict(a=dict(ssh="me@a")))
-        self.addCleanup(cluster._USE_SHARED.clear)
-        cluster._USE_SHARED.add("me@a")
-        with mock.patch.object(cluster, "_shared", side_effect=lambda ssh, what, *args: "no answer" if what == "forward" else ""):
-            self.assertEqual([cluster.manage_tunnels(doc, what)[0]["status"] for what in ("ensure", "check", "ensure")], ["failed", "down", "failed"])
-        self.assertEqual(cluster._tunnel_error(self.state, "a"), "no answer")
+        self.addCleanup(connections.USE_SHARED.clear)
+        connections.USE_SHARED.add("me@a")
+        with mock.patch.object(connections, "ask_shared", side_effect=lambda ssh, what, *args: "no answer" if what == "forward" else ""):
+            self.assertEqual([connections.manage_tunnels(doc, what)[0]["status"] for what in ("ensure", "check", "ensure")], ["failed", "down", "failed"])
+        self.assertEqual(connections.tunnel_error(self.state, "a"), "no answer")
 
     def test_login_shells(self):
         """csh does not accept line breaks in quotes."""
         script = "import sys\nprint(sys.argv[1:], sys.stdin.read())\n"
         for shell in filter(None, map(shutil.which, ("sh", "bash", "zsh", "csh", "tcsh", "fish"))):
-            r = subprocess.run([shell, "-c", cluster._python(sys.executable, script, "a b", "~/x", "$HOME", "it's")], input="hello", capture_output=True, text=True, timeout=20)
+            r = subprocess.run([shell, "-c", connections.python_command(sys.executable, script, "a b", "~/x", "$HOME", "it's")], input="hello", capture_output=True, text=True, timeout=20)
             self.assertEqual(r.stdout, "['a b', '~/x', '$HOME', \"it's\"] hello\n", (shell, r.stderr))
 
 
 class PortTests(TempCase):
     def test_looking_for_a_port(self):
-        look = lambda mine, start: tuple(map(int, subprocess.run([sys.executable, "-c", cluster._PORT_PY, str(mine), str(start)],
+        look = lambda mine, start: tuple(map(int, subprocess.run([sys.executable, "-c", connections._PORT_PY, str(mine), str(start)],
                                                                  capture_output=True, text=True, timeout=20).stdout.split()))
         with socket.create_server(("127.0.0.1", 0)) as s:
             port = s.getsockname()[1]
             taken, free = look(port, port)
             self.assertEqual((taken, free > port), (1, True))
-            self.assertGreater(cluster.probe_host_hardware(port=port)["free_port"], port)
+            self.assertGreater(hardware.probe_host_hardware(port=port)["free_port"], port)
         self.assertEqual(look(port, port), (0, port))
         with socket.socket() as s:                                        # taken, although nobody answers there: for a connection to elsewhere
             s.bind(("127.0.0.1", 0))
             port = s.getsockname()[1]
             self.assertEqual(look(port, port)[0], 1)
-            self.assertGreater(cluster.probe_host_hardware(port=port)["free_port"], port)
+            self.assertGreater(hardware.probe_host_hardware(port=port)["free_port"], port)
 
     def test_moving_a_tunnel(self):
         doc = dict(hub=dict(listen="127.0.0.1:18800"), nodes=dict(a=dict(ssh="me@a", tunnel_port=20000)))
@@ -214,7 +215,7 @@ class PortTests(TempCase):
         copy.write_text(json.dumps(doc))
         agent.write_text(json.dumps(dict(host="a", hub="http://127.0.0.1:20000")))
         start = lambda: int((self.state / "asked").read_text().split()[-1])
-        move = lambda ssh, tries=0: cluster._move_tunnel(doc, [mine, copy], self.state, "a", ssh, tries)
+        move = lambda ssh, tries=0: connections.move_tunnel(doc, [mine, copy], self.state, "a", ssh, tries)
 
         self.assertEqual(move(self.ssh("echo 0 20001")), "free")
         self.assertEqual(move(self.ssh("echo 'ssh: no route' >&2; exit 255")), "ssh: no route")
@@ -246,12 +247,12 @@ class PortTests(TempCase):
             if h == "b":
                 doc["nodes"][h]["tunnel_port"] += 1
             return dict(b="moved", c="free", d="free", e="Permission denied")[h]
-        with mock.patch.object(cluster, "manage_tunnels", side_effect=tunnels), mock.patch.object(cluster, "_move_tunnel", side_effect=move), \
-                mock.patch.object(cluster, "login", return_value=""), \
-                mock.patch.object(cluster, "_bootstrap_remote_agent", side_effect=lambda host, **kw: dict(host=host, ok=True, status="started")), \
-                mock.patch.object(cluster, "_tunnel_error", return_value="Error: remote port forwarding failed for listen port 1"), \
-                mock.patch.object(cluster, "probe_hub", side_effect=lambda *a, **kw: ("ok", dict(hosts={h: dict(stale=False, last=time.time() + 9) for h in up}))):
-            res = cluster.connect(doc, [], self.state, "http://127.0.0.1:1", list("abcde"), wait_s=5)
+        with mock.patch.object(connections, "manage_tunnels", side_effect=tunnels), mock.patch.object(connections, "move_tunnel", side_effect=move), \
+                mock.patch.object(silent_nodes, "login", return_value=""), \
+                mock.patch.object(remote_agent, "bootstrap_remote_agent", side_effect=lambda host, **kw: dict(host=host, ok=True, status="started")), \
+                mock.patch.object(connections, "tunnel_error", return_value="Error: remote port forwarding failed for listen port 1"), \
+                mock.patch.object(daemons, "probe_hub", side_effect=lambda *a, **kw: ("ok", dict(hosts={h: dict(stale=False, last=time.time() + 9) for h in up}))):
+            res = deploy.connect(doc, [], self.state, "http://127.0.0.1:1", list("abcde"), wait_s=5)
         self.assertEqual(res["nodes_online"], ["a", "b", "c"])
         self.assertEqual(res["pending_why"], dict(d="its SSH server does not let x-sched forward a port. Ask for AllowTcpForwarding in its sshd_config, "
                                                     "and if PermitListen is set there, for 127.0.0.1:100",
@@ -270,11 +271,11 @@ class PortTests(TempCase):
             settings.update(changes)
             doc = dict(host="a", state_dir=str(root), work=str(self.state), key_text=key, agent_cfg_text=json.dumps(settings),
                        agent_b64=base64.b64encode(b"import time; time.sleep(60)").decode())
-            r = subprocess.run([sys.executable, "-c", cluster._REMOTE_BOOTSTRAP_PY], input=json.dumps(doc), capture_output=True, text=True, timeout=30)
+            r = subprocess.run([sys.executable, "-c", remote_agent._REMOTE_BOOTSTRAP_PY], input=json.dumps(doc), capture_output=True, text=True, timeout=30)
             self.assertEqual(r.returncode, 0, r.stderr)
             pids.append(int((root / "pids" / "agent-a.pid").read_text()))
             return json.loads(r.stdout)["status"]
-        self.addCleanup(lambda: [os.kill(p, signal.SIGKILL) for p in set(pids) if cluster._pid_alive(p)])
+        self.addCleanup(lambda: [os.kill(p, signal.SIGKILL) for p in set(pids) if daemons.pid_alive(p)])
         def agent(array: bool = True, lock: bool = True) -> None:
             (home / "agent.lock").write_text(f"{pids[-1]}\n" if lock else "")       # an agent of an earlier version writes nothing there
             (home / "running" / "j.json").write_text(json.dumps(dict(attempt="j~1", array=array)))
@@ -296,7 +297,7 @@ class PortTests(TempCase):
                                          ("ssh: connect to host a port 22: Connection refused", 255, "", "failed"),
                                          ("", 255, "SSH ended without a reason", "refused"), ("", 1, "exit code 1", "ok")):
             ssh = self.ssh(f"cat > /dev/null; printf '%s\\n' {shlex.join(['line 1', said] if said else [''])} >&2; exit {code}")
-            res = cluster._bootstrap_remote_agent("a", "me@a", "~/.xkernel", "~/workspace", self.state / "a.key", self.state / "a.json", ssh_bin=ssh)
+            res = remote_agent.bootstrap_remote_agent("a", "me@a", "~/.xkernel", "~/workspace", self.state / "a.key", self.state / "a.json", ssh_bin=ssh)
             self.assertEqual((res["ok"], res["error"], res["login"]), (False, error or said, login))
 
 
@@ -309,7 +310,7 @@ class OpenSshTests(TempCase):
 
     def setUp(self):
         super().setUp()
-        self.addCleanup(cluster._USE_SHARED.clear)
+        self.addCleanup(connections.USE_SHARED.clear)
         for name in ("host", "me"):
             subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(self.state / name)], check=True, timeout=20)
         with socket.create_server(("127.0.0.1", 0)) as s:
@@ -326,7 +327,7 @@ class OpenSshTests(TempCase):
         self.bin.write_text(f"#!/bin/sh\nif [ -e {self.more} ]; then case \"$*\" in *ControlPath=none*) echo 'me@server: Permission denied (keyboard-interactive).' >&2; exit 255;; esac; fi\n"
                             f"exec {shutil.which('ssh')} -F {self.config} \"$@\"\n")
         self.bin.chmod(0o755)
-        self.wait(lambda: not cluster.login("server", str(self.bin)))
+        self.wait(lambda: not silent_nodes.login("server", str(self.bin)))
         self.hub, other = socket.create_server(("127.0.0.1", 0)), socket.create_server(("127.0.0.1", 0))
         self.addCleanup(self.hub.close)
         self.addCleanup(other.close)
@@ -342,7 +343,7 @@ class OpenSshTests(TempCase):
         return res
 
     def tunnel(self, action: str, **kw) -> str:
-        return cluster.manage_tunnels(self.doc, action, ssh_bin=str(self.bin), **kw)[0]["status"]
+        return connections.manage_tunnels(self.doc, action, ssh_bin=str(self.bin), **kw)[0]["status"]
 
     def connect(self):
         with suppress(OSError):
@@ -358,15 +359,15 @@ class OpenSshTests(TempCase):
 
     def test_a_key_that_the_server_does_not_know(self):
         (self.state / "me.pub").rename(self.state / "gone.pub")
-        why = cluster.login("server", str(self.bin))
+        why = silent_nodes.login("server", str(self.bin))
         self.assertIn("Permission denied (publickey", why)
-        self.assertEqual(cluster.login_result(why), "refused")
+        self.assertEqual(silent_nodes.login_result(why), "refused")
 
     def test_a_port_that_another_program_has(self):
         """By default OpenSSH listens on IPv4 and on IPv6 and is content if it gets one of them. The agent on the server uses IPv4."""
         self.tunnel("ensure")
         self.wait(lambda: self.tunnel("check") == "down")
-        self.assertIn("forwarding failed", cluster._tunnel_error(self.state, "a"))
+        self.assertIn("forwarding failed", connections.tunnel_error(self.state, "a"))
         self.other.close()
         self.tunnel("ensure")
         self.check_that_it_works()
@@ -378,11 +379,11 @@ class OpenSshTests(TempCase):
         self.addCleanup(other.close)
         mine, theirs = taken.getsockname()[1], other.getsockname()[1]
         self.config.write_text(self.config.read_text() + f"LocalForward {mine} 127.0.0.1:1\nRemoteForward 127.0.0.1:{theirs} 127.0.0.1:1\nExitOnForwardFailure yes\nRequestTTY force\n")
-        r = cluster._ssh(str(self.bin), "server", "cat", timeout=20, stdin="hello")
+        r = connections.ssh(str(self.bin), "server", "cat", timeout=20, stdin="hello")
         self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "hello", ""))
         self.tunnel("ensure")
         self.wait(lambda: self.tunnel("check") == "down")                 # its own port is taken as well
-        self.assertIn("forwarding failed", cluster._tunnel_error(self.state, "a"))
+        self.assertIn("forwarding failed", connections.tunnel_error(self.state, "a"))
         self.other.close()
         self.tunnel("ensure")
         self.check_that_it_works()
@@ -396,7 +397,7 @@ class OpenSshTests(TempCase):
         self.config.write_text(self.config.read_text().replace("Host server", "Host server serv"))
         self.doc["nodes"]["a"]["ssh"] = "serv"
         self.assertEqual((self.tunnel("check"), self.tunnel("ensure")), ("down", "started"))
-        self.assertFalse(cluster._pid_alive(pid))
+        self.assertFalse(daemons.pid_alive(pid))
         self.check_that_it_works()
 
     def share(self) -> int:
@@ -417,7 +418,7 @@ class OpenSshTests(TempCase):
         os.kill(pid, signal.SIGSTOP)
         try:
             at = time.time()
-            self.assertEqual(cluster.login("server", str(self.bin)), "")
+            self.assertEqual(silent_nodes.login("server", str(self.bin)), "")
             self.assertLess(time.time() - at, 7)
         finally:
             os.kill(pid, signal.SIGCONT)
@@ -430,18 +431,18 @@ class OpenSshTests(TempCase):
     def test_a_server_that_wants_more_than_a_key(self):
         """Here, the connection that the user has opened is the only way in."""
         self.more.touch()
-        self.assertEqual(cluster.login("server", str(self.bin)), "me@server: Permission denied (keyboard-interactive).")
+        self.assertEqual(silent_nodes.login("server", str(self.bin)), "me@server: Permission denied (keyboard-interactive).")
         self.more.unlink()
         self.share()
         self.more.touch()
-        self.assertEqual(cluster.login("server", str(self.bin)), "")
+        self.assertEqual(silent_nodes.login("server", str(self.bin)), "")
         self.assertEqual((self.tunnel("ensure"), self.tunnel("check")), ("failed", "down"))
-        self.assertIn("forwarding failed", cluster._tunnel_error(self.state, "a"))
+        self.assertIn("forwarding failed", connections.tunnel_error(self.state, "a"))
         self.other.close()
         self.assertEqual(self.tunnel("ensure"), "shared")
         self.check_that_it_works()
-        cluster._USE_SHARED.clear()                                       # the next `x-sched up`
-        self.assertEqual((self.tunnel("check"), list(cluster._USE_SHARED)), ("up", ["server"]), "no login that is going to be refused")
+        connections.USE_SHARED.clear()                                       # the next `x-sched up`
+        self.assertEqual((self.tunnel("check"), list(connections.USE_SHARED)), ("up", ["server"]), "no login that is going to be refused")
         self.assertEqual(self.tunnel("ensure", silent=frozenset("a")), "shared")
         self.check_that_it_works()
         self.tunnel("stop")
@@ -454,8 +455,8 @@ class OpenSshTests(TempCase):
         self.check_that_it_works()
         path = self.state / "cluster.json"
         path.write_text(json.dumps(dict(self.doc, hub=dict(self.doc["hub"], host="box"), nodes=dict(box={}, **self.doc["nodes"]))))
-        with mock.patch.object(cluster, "reset_profile_cache"):
-            cluster.remove_node_from_cluster("a", config_path=path, ssh_bin=str(self.bin), deploy=False)
+        with mock.patch.object(cluster_json, "reset_profile_cache"):
+            deploy.remove_node_from_cluster("a", config_path=path, ssh_bin=str(self.bin), deploy=False)
         self.assertIsNone(self.connect())
         socket.create_connection(("127.0.0.1", self.notebook), 5).close()          # what the user forwards goes on
         self.assertEqual(self.tunnel("ensure"), "shared")
@@ -471,16 +472,16 @@ class LockTests(TempCase):
         other = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)", str(self.state)])
         self.addCleanup(lambda: (other.kill(), other.wait()))
         (self.state / "pids" / "reconnect.pid").write_text(f"{other.pid}\n")
-        with ThreadPoolExecutor(2) as pool, mock.patch.object(cluster, "_deploy", side_effect=lambda doc, *a: doc), \
-                mock.patch.object(cluster, "manage_tunnels", return_value=[]):
-            with cluster.only_one(self.state):
+        with ThreadPoolExecutor(2) as pool, mock.patch.object(deploy, "_deploy", side_effect=lambda doc, *a: doc), \
+                mock.patch.object(connections, "manage_tunnels", return_value=[]):
+            with daemons.only_one(self.state):
                 at = time.time()
-                with self.assertRaises(TimeoutError), cluster.only_one(self.state, wait_s=0.3):
+                with self.assertRaises(TimeoutError), daemons.only_one(self.state, wait_s=0.3):
                     pass
                 self.assertLess(time.time() - at, 5)
                 self.assertIsNone(other.poll())
                 (self.state / "pids" / "reconnect.pid").unlink()          # the Hub has begun this moment
-                up, down = pool.submit(cluster.deploy_cluster, path), pool.submit(cluster.stop_cluster, path)
+                up, down = pool.submit(deploy.deploy_cluster, path), pool.submit(deploy.stop_cluster, path)
                 time.sleep(0.5)
                 self.assertFalse(up.done() or down.done())
                 path.write_text(path.read_text().replace('"nodes": {}', '"nodes": {"new": {}}'))
@@ -489,13 +490,13 @@ class LockTests(TempCase):
     def test_another_one_takes_too_long(self):
         path = self.state / "cluster.json"
         path.write_text(json.dumps(dict(state_dir=str(self.state), hub=dict(listen="127.0.0.1:1"), nodes=dict(a=dict(ssh="me@a")))))
-        with mock.patch.object(cluster, "only_one", side_effect=lambda *a, real=cluster.only_one: real(*a, wait_s=0.3)), cluster.only_one(self.state):
+        with mock.patch.object(daemons, "only_one", side_effect=lambda *a, real=daemons.only_one: real(*a, wait_s=0.3)), daemons.only_one(self.state):
             for argv in (["up", str(path)], ["down", str(path)], ["node", "rm", "a", "--config", str(path)]):
                 with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as err:
                     self.assertEqual(cli.main(argv), 1)
                 self.assertRegex(err.getvalue(), "^Waiting for another `x-sched up` to finish\n[^\n]*: another `x-sched up` is still running. Try again when it has finished\n$")
         self.assertEqual(list(json.loads(path.read_text())["nodes"]), ["a"])
-        self.assertEqual(cluster.stop_cluster(dict(state_dir=str(self.state / "new"), nodes={}))["ok"], True, "it has never been started")
+        self.assertEqual(deploy.stop_cluster(dict(state_dir=str(self.state / "new"), nodes={}))["ok"], True, "it has never been started")
 
 
 class WordsTests(TempCase):
@@ -503,7 +504,7 @@ class WordsTests(TempCase):
 
     def test_up(self):
         res = dict(ok=False, cluster_config=str(self.state / "cluster.json"), nodes_online=["box"], nodes_pending=["a", "b"], offline=dict(a="no route. x-sched keeps trying to connect"))
-        with mock.patch.object(cluster, "deploy_cluster", return_value=res), redirect_stdout(io.StringIO()) as out:
+        with mock.patch.object(deploy, "deploy_cluster", return_value=res), redirect_stdout(io.StringIO()) as out:
             self.assertEqual(cli.main(["up", str(self.state / "cluster.json")]), 1)
         self.assertIn("  Online:    box\n  Pending:   b (started, but not heard from yet; look again with `x-sched status`)\n"
                       "  Offline:   a: no route. x-sched keeps trying to connect\n", out.getvalue())
@@ -512,9 +513,9 @@ class WordsTests(TempCase):
         """Another `up` may take a while, and it may change a port."""
         path = self.state / "cluster.json"
         path.write_text(json.dumps(dict(state_dir=str(self.state), hub=dict(host="box", listen="127.0.0.1:1"), nodes=dict(box={}, a={}, b={}))))
-        with ThreadPoolExecutor(1) as pool, mock.patch.object(cluster, "reset_profile_cache"):
-            with cluster.only_one(self.state):
-                removed = pool.submit(cluster.remove_node_from_cluster, "a", config_path=path)
+        with ThreadPoolExecutor(1) as pool, mock.patch.object(cluster_json, "reset_profile_cache"):
+            with daemons.only_one(self.state):
+                removed = pool.submit(deploy.remove_node_from_cluster, "a", config_path=path)
                 time.sleep(0.3)
                 path.write_text(path.read_text().replace('"b": {}', '"b": {"tunnel_port": 5}'))
             self.assertTrue(removed.result(20)["ok"])
@@ -528,13 +529,13 @@ class WordsTests(TempCase):
         snap = dict(attempts={str(i): dict(task=f"job-{i % 7}", host="a", state="running") for i in range(9)},
                     tasks={"job-0": task(items=3), "job-1": task(items=3, todo=1), "job-2": task("running"), "next": task(), "other": task(pins=("pool:a", "pool:local")), "any": task(pins=None)})
         config = path.read_text()
-        with mock.patch.object(cluster, "_is_ours", side_effect=lambda pid, *m: m[0] == str(self.state)), mock.patch.object(cluster, "probe_hub", return_value=("ok", snap)), \
-                mock.patch.object(cluster, "_stop_remote_agent", return_value=""), mock.patch.object(cluster, "deploy_cluster", return_value=dict(ok=True)), \
-                mock.patch.object(cluster, "reset_profile_cache"):
-            notes = cluster.remove_node_from_cluster("a", config_path=path)["warnings"]
+        with mock.patch.object(daemons, "is_ours", side_effect=lambda pid, *m: m[0] == str(self.state)), mock.patch.object(daemons, "probe_hub", return_value=("ok", snap)), \
+                mock.patch.object(remote_agent, "stop_remote_agent", return_value=""), mock.patch.object(deploy, "deploy_cluster", return_value=dict(ok=True)), \
+                mock.patch.object(cluster_json, "reset_profile_cache"):
+            notes = deploy.remove_node_from_cluster("a", config_path=path)["warnings"]
             snap["tasks"].update({"job-1": task(items=3), "elsewhere": task(items=3, todo=1, pins=None)})
             path.write_text(config)
-            other = cluster.remove_node_from_cluster("a", config_path=path)["warnings"]
+            other = deploy.remove_node_from_cluster("a", config_path=path)["warnings"]
         running = "jobs still run there: job-0, job-1, job-2, job-3, job-4 and 2 more. They go on, but x-sched follows them "
         wait = "jobs that may only run there wait: next. Cancel them, or add the node again"
         self.assertEqual(notes, [running + "and starts the other items of an array only if you add the node again", wait])
@@ -544,10 +545,10 @@ class WordsTests(TempCase):
 class HubTests(TempCase):
     def test_what_the_hub_runs(self):
         doc = dict(state_dir=str(self.state), hub=dict(host="box", listen="127.0.0.1:1"), nodes=dict(box={}, a=dict(ssh="me@a")))
-        with mock.patch.object(cluster, "reset_profile_cache"):
-            cluster.render_cluster(doc, ssh_bin="/opt/my ssh")
+        with mock.patch.object(cluster_json, "reset_profile_cache"):
+            render.render_cluster(doc, ssh_bin="/opt/my ssh")
         cfg = json.loads((self.state / "hub.json").read_text())
-        self.assertEqual(cfg["revive"], dict(a=f"{sys.executable} -m x_sched.kernel.reconnect --ssh-bin '/opt/my ssh' {self.state} {{hosts}}"))
+        self.assertEqual(cfg["revive"], dict(a=f"{sys.executable} -m x_sched.cluster.reconnect --ssh-bin '/opt/my ssh' {self.state} {{hosts}}"))
         self.assertEqual(cfg["ssh_of"], dict(a="me@a"))
 
     def hub(self, **cfg):
@@ -575,10 +576,10 @@ class HubTests(TempCase):
         now, doc = time.time(), dict(nodes=dict(a=dict(ssh="host-a"), b=dict(ssh="host-b")))
         hub.hosts["a"] = dict(last=now - 90)
         note = lambda h: hub_http.offline_note(hub, h, now)
-        cluster.note_offline(self.state, doc, dict(a="No route to host", b="Permission denied (publickey)."), dict(b=2))
+        silent_nodes.note_offline(self.state, doc, dict(a="No route to host", b="Permission denied (publickey)."), dict(b=2))
         self.assertEqual(note("a"), "has not reported for 90 s: No route to host. x-sched keeps trying to connect")
         self.assertEqual(note("b"), "has not reported since x-sched started: Permission denied (publickey). x-sched keeps trying to connect")
-        cluster.note_offline(self.state, doc, dict(b="Permission denied (publickey)."), dict(b=3))
+        silent_nodes.note_offline(self.state, doc, dict(b="Permission denied (publickey)."), dict(b=3))
         for h in ("b", "b2"):                                             # two nodes on one server
             self.assertEqual(note(h), "has not reported since x-sched started: Permission denied (publickey). x-sched has stopped trying. "
                                       "When `ssh host-b` works without a password, run `x-sched up`")
@@ -609,7 +610,7 @@ class HubTests(TempCase):
         hub.since = now - 20
         hub.round(now)
         self.assertEqual(hub.view["offline"], {}, "the Hub has just been started")
-        cluster.note_offline(self.state, dict(nodes=dict(b=dict(ssh="host-b"))), dict(b="No route to host"), {})
+        silent_nodes.note_offline(self.state, dict(nodes=dict(b=dict(ssh="host-b"))), dict(b="No route to host"), {})
         hub.round(now)
         self.assertEqual(list(hub.view["offline"]), ["b"], "`x-sched up` could not connect it")
         hub.since = now - 40

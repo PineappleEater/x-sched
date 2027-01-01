@@ -22,7 +22,8 @@ from test_remote_node import ClusterCase
 
 from x_sched import cli, mcp_server
 from x_sched.client import hub_api, job_report, send_code, user_errors
-from x_sched.kernel import agent, cluster, hub_http, solver, xctl
+from x_sched.cluster import cluster_json, render
+from x_sched.kernel import agent, hub_http, solver, xctl
 from x_sched.kernel import hub as hub_mod
 from x_sched.kernel.schema import Attempt, Req, Slot, Task
 
@@ -51,8 +52,8 @@ class _Cluster(unittest.TestCase):
         patcher = mock.patch.dict(os.environ, env, clear=True)
         patcher.start()
         self.addCleanup(patcher.stop)
-        cluster.reset_profile_cache()
-        self.addCleanup(cluster.reset_profile_cache)
+        cluster_json.reset_profile_cache()
+        self.addCleanup(cluster_json.reset_profile_cache)
 
     def init(self, **defaults):
         self.port = _free_port()
@@ -62,7 +63,7 @@ class _Cluster(unittest.TestCase):
             doc = json.loads(path.read_text(encoding="utf-8"))
             doc["defaults"].update(defaults)
             path.write_text(json.dumps(doc), encoding="utf-8")
-            cluster.render_cluster(path)
+            render.render_cluster(path)
 
     def start_hub(self):
         hub = hub_mod.Hub(json.loads((self.state / "hub.json").read_text(encoding="utf-8")))
@@ -328,7 +329,7 @@ class FailingJobTests(ClusterCase):
         (project / "train.py").write_text("import nothing_here\n")
         train = ["run", "--cpu-only", "-n", "train", "--", sys.executable, "train.py"]
         ended = subprocess.run([sys.executable, "-m", "x_sched", *train[:2], "--wait", *train[2:]], capture_output=True, text=True,
-                               env=dict(os.environ, PYTHONPATH=str(cluster.HERE.parent.parent)), timeout=60)      # used to wait forever
+                               env=dict(os.environ, PYTHONPATH=str(Path(cli.__file__).resolve().parents[1])), timeout=60)      # used to wait forever
         self.assertEqual(ended.returncode, 1)
         self.assertIn("No module named 'nothing_here'", ended.stderr)
 

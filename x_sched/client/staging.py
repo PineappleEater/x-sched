@@ -10,7 +10,8 @@ import socket
 import subprocess
 import sys
 
-from ..kernel import agent, cluster, relay
+from ..cluster import cluster_json
+from ..kernel import agent, relay
 from ..perf_kit import pagecache_warm
 from . import hub_api
 
@@ -149,7 +150,7 @@ def pull_run(a):
         arc = (((snap.get('artifacts') or {}).get('work:' + a.task) or {}).get('replicas', {}).get('pool:drive') or '').partition('@')[0]
     if not arc:
         raise SystemExit(f'{a.task} has no archived replica in the remote store (hdr.drive_archive is empty)')
-    cs = cluster.colab_settings()
+    cs = cluster_json.colab_settings()
     conf = a.rclone_conf or os.environ.get('XK_RCLONE_CONF') or next(
         (os.path.expanduser(p) for p in cs['rclone_conf_candidates'] if os.path.isfile(os.path.expanduser(p))),
         '',

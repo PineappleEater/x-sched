@@ -21,6 +21,12 @@ def gpu_state(setting):
     return GPU_STATES.get(str((setting or {}).get('state') or 'use').strip().lower(), 'off')
 
 
+def gpus_all_off(policy: dict, name: str, gpus=()) -> bool:
+    """Whether the user has switched off or lent all GPUs of a machine. It may have more `gpus` than the policy names."""
+    cards = (policy.get("gpu_access") or {}).get(name) or {}
+    return bool(cards) and all(gpu_state(cards.get(i)) != "use" for i in {*cards, *map(str, gpus)})
+
+
 def access_text(slot):
     """Say that a GPU is lent or switched off, from what the Hub publishes about it. '' if it is in use."""
     said = {'lent': 'lent to others', 'off': 'switched off'}.get((slot or {}).get('access'), '')

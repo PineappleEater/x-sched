@@ -15,8 +15,9 @@ from test_calib_pin import Base, round_
 
 from x_sched import cli, mcp_server
 from x_sched.client import hub_api, job_command, job_report, job_spec
+from x_sched.cluster import cluster_json, deploy
 from x_sched.gates import audit, perf_gate
-from x_sched.kernel import agent, cluster, hub_http, schema, xctl
+from x_sched.kernel import agent, hub_http, schema, xctl
 
 
 def call(tool: str, **args) -> dict:
@@ -244,7 +245,7 @@ class FilesOfTheUserTests(unittest.TestCase):
         self.assertEqual((doc["token"], "x-sched" in doc["mcpServers"]), ("s3cret", True))
         self.assertIn("[mcp_servers.x_sched]", private[1].read_text())
         private[1].chmod(0o644)
-        cluster.replace_file(private[1], "a\n")
+        cluster_json.replace_file(private[1], "a\n")
         self.assertEqual((private[1].read_text(), private[1].stat().st_mode & 0o777), ("a\n", 0o644))
         self.assertEqual([p.name for p in self.home.rglob("*.tmp")], [])
 
@@ -262,7 +263,7 @@ class FilesOfTheUserTests(unittest.TestCase):
 
     def test_removing_a_node_says_what_stays(self):
         said = dict(ok=True, removed="gpu01", hosts=["box"], warnings=[], kept_there=["~/.xkernel", "~/work"])
-        with mock.patch.object(cluster, "remove_node_from_cluster", return_value=said):
+        with mock.patch.object(deploy, "remove_node_from_cluster", return_value=said):
             self.assertEqual(cli.main(["node", "rm", "gpu01"]), 0)
         import sys
         self.assertIn("x-sched deletes none there. ~/.xkernel has logs and code, ~/work the projects and their results", sys.stdout.getvalue())

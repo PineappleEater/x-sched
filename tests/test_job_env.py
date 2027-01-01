@@ -16,8 +16,9 @@ from test_remote_node import ClusterCase
 
 from x_sched import cli, mcp_server
 from x_sched.client import hub_api, job_spec, send_code
+from x_sched.cluster import cluster_json, deploy
 from x_sched.kernel import agent as A
-from x_sched.kernel import cluster, colab, hub_http, job_env, schema
+from x_sched.kernel import colab, hub_http, job_env, schema
 
 
 class VariablesTests(unittest.TestCase):
@@ -132,7 +133,7 @@ class SubmitTests(unittest.TestCase):
             patch.start()
             self.addCleanup(patch.stop)
         os.environ.pop("XK_STATE_DIR", None)
-        cluster.reset_profile_cache()
+        cluster_json.reset_profile_cache()
         (self.here / "conf.py").write_text('import os\nD = os.environ["DATA_DIR"]\n')
         (self.here / "train.py").write_text("import conf\n")
         self.sent = []
@@ -217,7 +218,7 @@ class LiveTests(ClusterCase):
         self.addCleanup(os.chdir, os.getcwd())
         os.chdir(self.home)                                               # where Python does not find x-sched by chance
         self.start(panel=False)
-        cluster.add_node_to_cluster("gpu01")
+        deploy.add_node_to_cluster("gpu01")
         proj = self.home / "proj"
         proj.mkdir()
         (proj / "t.py").write_text('import os\nopen("said", "w").write(f"{os.environ[\'LR\']} {os.environ[\'MY_TOKEN\']}")\n')

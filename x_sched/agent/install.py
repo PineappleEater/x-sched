@@ -6,12 +6,12 @@ import shutil
 import sys
 from pathlib import Path
 
-from .kernel import cluster as cluster_mod
+from ..cluster import cluster_json
 
 
 def _install_skills_into(targets: list[Path]) -> list[str]:
-    pkg_skills = Path(__file__).resolve().parent / "agent" / "skills"
-    repo_skills = Path(__file__).resolve().parent.parent / "skills"
+    pkg_skills = Path(__file__).resolve().parent / "skills"
+    repo_skills = Path(__file__).resolve().parents[2] / "skills"
     src_root = pkg_skills if pkg_skills.is_dir() else repo_skills
     if not src_root.is_dir():
         raise SystemExit("bundled skills directory not found")
@@ -46,7 +46,7 @@ def _merge_json_mcp_config(cfg_path: Path, entry: dict, *, dry_run: bool = False
     servers["x-sched"] = entry
     existing["mcpServers"] = servers
     if not dry_run:
-        cluster_mod.replace_file(cfg_path, json.dumps(existing, ensure_ascii=False, indent=2) + "\n")
+        cluster_json.replace_file(cfg_path, json.dumps(existing, ensure_ascii=False, indent=2) + "\n")
     return {"path": str(cfg_path), "ok": True, "action": action}
 
 
@@ -64,7 +64,7 @@ def _merge_codex_toml_mcp(cfg_path: Path, python_exe: str, *, dry_run: bool = Fa
     )
     if not dry_run:
         sep = "" if (not text or text.endswith("\n")) else "\n"
-        cluster_mod.replace_file(cfg_path, text + sep + block.lstrip("\n"))
+        cluster_json.replace_file(cfg_path, text + sep + block.lstrip("\n"))
     return {"path": str(cfg_path), "ok": True, "action": "added"}
 
 
@@ -88,7 +88,7 @@ def _merge_opencode_json_mcp(cfg_path: Path, python_exe: str, *, dry_run: bool =
     }
     existing["mcp"] = mcp_map
     if not dry_run:
-        cluster_mod.replace_file(cfg_path, json.dumps(existing, ensure_ascii=False, indent=2) + "\n")
+        cluster_json.replace_file(cfg_path, json.dumps(existing, ensure_ascii=False, indent=2) + "\n")
     return {"path": str(cfg_path), "ok": True, "action": action}
 
 
