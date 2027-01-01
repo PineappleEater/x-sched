@@ -182,6 +182,8 @@ class PageTests(PageCase):
         self.wait("#queue .job-more", "node.innerText.includes('Claude Code')")
         self.page.click('#queue-categories [data-category="dependency"]')
         self.wait("#queue tbody tr", "node.innerText.includes('bio-ecg-summary')")
+        for category in ("running", "dependency"):                  # the page is drawn again while it still has the jobs of the last category
+            self.page.js(f"""import('/static/js/queue.js').then(({{ drawQueue }}) => {{ document.querySelector('[data-category="{category}"]').click(); drawQueue(); }})""")
 
     def test_the_drawer_of_a_machine_has_room_for_many_others(self):
         self.add(*(f"gpu-node-{i:02}" for i in range(16)))

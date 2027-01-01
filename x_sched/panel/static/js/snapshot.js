@@ -11,8 +11,14 @@ export const view = {
   offset: 0,
 };
 
+let question = 0;
+
+/** The answer keeps the category of its jobs: as long as there is no answer yet, the visitor has already chosen another one. */
 export async function refreshSnapshot() {
-  state.snapshot = await getJson("/api/snapshot?" + new URLSearchParams(view), 8000);
+  const mine = ++question;
+  const { category } = view;
+  const answer = await getJson("/api/snapshot?" + new URLSearchParams(view), 8000);
+  if (mine === question) state.snapshot = { ...answer, category };
 }
 
 let events = null;
