@@ -21,6 +21,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlencode, urlparse
 
 from .. import __version__
+from ..client import hub_api
+from ..cluster import cluster_json
 from . import auth as _auth, personal as _personal
 from .adapter import Adapter
 from .history import KEEP_S, History
@@ -283,14 +285,14 @@ def in_script(data):
 def _options(argv):
     ap = argparse.ArgumentParser(prog='x-sched demo' if '--demo' in (argv or ()) else 'x-sched panel', description='x-sched Web Panel (Hub-direct UI + synthetic --demo mode)')
     ap.add_argument('--demo', action='store_true', help='Run with a synthetic 4-node lab cluster (zero hardware/SSH required)')
-    ap.add_argument('--hub', default=os.environ.get('XK_HUB', 'http://127.0.0.1:18800'))
+    ap.add_argument('--hub', default=hub_api.resolve_client_config()[0])
     ap.add_argument('--id', default=os.environ.get('XK_ID', 'panel'))
-    ap.add_argument('--key-file', default=os.environ.get('XK_KEY_FILE', '~/.xkernel/keys/panel.key'))
+    ap.add_argument('--key-file', default=os.environ.get('XK_KEY_FILE') or os.path.join(cluster_json.state_dir(), 'keys', 'panel.key'))
     ap.add_argument('--bind', default='127.0.0.1')
     ap.add_argument('--no-login', action='store_true',
                     help='Serve without sign-in. Anyone who can reach the port can then lend GPUs and change policy')
     ap.add_argument('--port', type=int, default=8787)
-    ap.add_argument('--db', default=os.path.expanduser('~/.xkernel/panel-history.sqlite'))
+    ap.add_argument('--db', default=os.path.join(cluster_json.state_dir(), 'panel-history.sqlite'))
     ap.add_argument('--dash-config', default=os.environ.get('CS_DASH_CONFIG', ''),
                     help='Optional JSON defining machine labels, ordering, and line colors')
     ap.add_argument('--host-alias', action='append', default=[], metavar='HUB=PANEL')
@@ -314,7 +316,7 @@ def _demo_state():
 def _cluster_state(a, key):
     if a.db != ':memory:':
         os.makedirs(os.path.dirname(os.path.abspath(a.db)), exist_ok=True)
-    path, dash = a.dash_config or os.path.expanduser('~/.xkernel/dashboard.config.json'), {}
+    path, dash = a.dash_config or os.path.join(cluster_json.state_dir(), 'dashboard.config.json'), {}
     if a.dash_config or os.path.isfile(path):
         with open(path, encoding='utf-8') as f:
             dash = json.load(f)

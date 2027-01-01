@@ -38,7 +38,7 @@ def _no_answer(url: str, exc: BaseException) -> str:
     cause = exc.reason if isinstance(exc, urllib.error.URLError) else exc
     if not url.startswith(("http://", "https://")) or isinstance(cause, (ValueError, http.client.InvalidURL)):
         return f"{url} is not the address of a Hub. Check the XK_HUB setting. An address looks like http://127.0.0.1:18800."
-    log = os.path.join(hub_api.state_dir(), "logs", "hub.log")
+    log = os.path.join(cluster_json.state_dir(), "logs", "hub.log")
     if isinstance(cause, TimeoutError):
         return f"The Hub at {url} did not answer in time. Try again. " + (
             f"If this goes on, look at {log}." if _own(url) else "If this goes on, check the connection to that machine.")

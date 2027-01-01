@@ -98,7 +98,7 @@ def deploy_cluster(
     doc, src_path = cluster_json.load_doc_and_source(doc_or_path)
     if dry_run:
         return {**render.render_cluster(doc if src_path is None else src_path, dry_run=True), "stage": "dry_run_complete"}
-    state_dir = Path(doc.get("state_dir") or "~/.xkernel").expanduser().resolve()
+    state_dir = cluster_json.state_dir_of(doc)
     if not state_dir.is_dir():
         state_dir.mkdir(mode=0o700, parents=True)
     try:
@@ -195,7 +195,7 @@ def _deploy(doc: dict, src_path: Path | None, local_only: bool, start_panel: boo
 def stop_cluster(doc_or_path: dict | str | os.PathLike[str], ssh_bin: str = "ssh") -> dict:
     """Stop local Panel, local Agents, SSH reverse tunnels, and Hub cleanly (never kills detached user jobs)."""
     doc, _ = cluster_json.load_doc_and_source(doc_or_path)
-    state_dir = Path(doc.get("state_dir") or "~/.xkernel").expanduser().resolve()
+    state_dir = cluster_json.state_dir_of(doc)
     pids_dir = state_dir / "pids"
     res: dict = {"ok": True, "state_dir": str(state_dir), "stopped": [], "tunnels": []}
     if not pids_dir.is_dir():
@@ -240,8 +240,7 @@ def ensure_default_cluster(
         cand = Path(config_path).expanduser()
         cluster_file = (cand / "cluster.json") if (cand.is_dir() or cand.suffix != ".json") else cand
     else:
-        state_dir = Path(os.environ.get("XK_STATE_DIR", "~/.xkernel")).expanduser()
-        cluster_file = state_dir / "cluster.json"
+        cluster_file = Path(cluster_json.state_dir(), "cluster.json")
     if cluster_file.is_file():
         return cluster_file.resolve(), False
 

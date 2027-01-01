@@ -3,8 +3,8 @@
 Where `load_cluster_profile()` looks:
   1. Explicit `path` argument
   2. `$XK_CLUSTER_CONFIG` (set to `"none"` to force empty defaults in tests)
-  3. `$XK_STATE_DIR/cluster.json` or `~/.xkernel/cluster.json`
-  4. `<workspace>/experiments/plans/cluster.json` or `<workspace>/cluster.json`
+  3. `$XK_STATE_DIR/cluster.json`
+  4. `~/.xkernel/cluster.json`
   5. `{}` (clean generic defaults)
 """
 from __future__ import annotations
@@ -31,25 +31,17 @@ def _candidate_paths(explicit: str | os.PathLike[str] | None = None) -> list[Pat
     if env_cfg is not None:
         s = env_cfg.strip()
         return [] if s.lower() in ("", "none") else [Path(s).expanduser()]
-    cands: list[Path] = []
-    state_dir = os.environ.get("XK_STATE_DIR")
-    if state_dir:
-        cands.append(Path(state_dir).expanduser() / "cluster.json")
-    # Workspace-local profile takes precedence over ~/.xkernel when running from a repo checkout
-    ws_env = os.environ.get("PHD_WS") or os.environ.get("XK_WORKSPACE")
-    if ws_env:
-        ws = Path(ws_env).expanduser()
-        cands.append(ws / "experiments" / "plans" / "cluster.json")
-        cands.append(ws / "cluster.json")
-    repo_root = Path(__file__).resolve().parents[2]
-    cands.append(repo_root / "experiments" / "plans" / "cluster.json")
-    cands.append(Path("~/.xkernel/cluster.json").expanduser())
-    return cands
+    return [Path(folder).expanduser() / "cluster.json" for folder in dict.fromkeys((os.environ.get("XK_STATE_DIR") or "~/.xkernel", "~/.xkernel"))]
 
 
 def state_dir() -> str:
-    """Where x-sched keeps what belongs to this cluster."""
-    return os.path.expanduser(os.environ.get("XK_STATE_DIR") or "~/.xkernel")
+    """Where x-sched keeps what belongs to this cluster: `$XK_STATE_DIR`, or what its cluster.json says."""
+    return os.path.expanduser(str(os.environ.get("XK_STATE_DIR") or load_cluster_profile().get("state_dir") or "~/.xkernel"))
+
+
+def state_dir_of(doc: dict) -> Path:
+    """The same for the cluster that `doc` describes."""
+    return Path(doc.get("state_dir") or "~/.xkernel").expanduser().resolve()
 
 
 def find_cluster_config(explicit: str | os.PathLike[str] | None = None) -> Path | None:
@@ -63,9 +55,9 @@ def find_cluster_config(explicit: str | os.PathLike[str] | None = None) -> Path 
 
 
 def config_arg(cluster_file: Path) -> str:
-    """What a command that we suggest needs to work on this cluster: nothing, if x-sched finds it by itself."""
-    found = find_cluster_config()
-    return "" if found and found.resolve() == cluster_file.resolve() else f" --config {shlex.quote(str(cluster_file))}"
+    """What a command that we suggest needs to work on this cluster: nothing, if x-sched finds it by itself. `up` leaves a copy in the state directory."""
+    found, file = find_cluster_config(), cluster_file.resolve()
+    return "" if found and (found.resolve() == file or Path(state_dir()).resolve() == file.parent) else f" --config {shlex.quote(str(cluster_file))}"
 
 
 def load_cluster_profile(path: str | os.PathLike[str] | None = None) -> dict:
@@ -233,6 +225,16 @@ def colab_settings(profile: dict | None = None) -> dict[str, object]:
         # Workspace-relative helper scripts (e.g. a torch startup hook) bundled with every Colab job.
         "helpers": tuple(str(x) for x in (c.get("helpers") or ())),
     }
+
+
+def code_dir(hub_cfg: dict) -> str:
+    """Where the Hub keeps the code of jobs."""
+    return os.path.expanduser(str(hub_cfg.get("code_dir") or os.path.join(state_dir(), "code")))
+
+
+def envs_dir(hub_cfg: dict) -> str:
+    """Where the recipes of environments are: `build_env.sh`, and for each tag a directory with its `lock.txt`."""
+    return os.path.expanduser(str(hub_cfg.get("envs_dir") or os.path.join(state_dir(), "envs")))
 
 
 def script_path_guard(profile: dict | None = None) -> bool:

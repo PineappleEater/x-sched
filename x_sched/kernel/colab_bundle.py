@@ -12,7 +12,7 @@ import time
 from pathlib import Path, PurePosixPath
 
 from ..cluster import cluster_json
-from .colab_sessions import WS, whole_policy
+from .colab_sessions import whole_policy
 from .secret_names import is_secret, looks_secret
 
 PART = 2 * 1024**2                      # Per-chunk CLI upload size (retried 3x per chunk for slow uplinks)
@@ -100,19 +100,15 @@ def build_bundle(work, script, needs, outputs, env, tmp, max_bytes, files=None):
 
 def code_snapshot(sha, dst):
     """Extract a hub code snapshot <sha>.tgz into dst and return [(rel_path, local_path)], or None if absent/invalid."""
-    for c in (Path(os.path.expanduser('~/.xkernel/code')) / f'{sha}.tgz', WS / '_xk_colab' / 'code' / f'{sha}.tgz'):
-        if not c.is_file() or sha256(c) != sha:
-            continue
-        out = []
-        with tarfile.open(c) as tf:
-            packed = [m for m in tf.getmembers() if m.isfile() and '__pycache__' not in m.name]
-            ms = [m for m in packed if safe_rel(m.name, chosen=True)]
-            tf.extractall(dst, members=ms, filter='data')
-        say_left_out([m.name for m in packed if m not in ms])
-        for m in ms:
-            out.append((m.name, Path(dst) / m.name))
-        return out
-    return None
+    archive = Path(cluster_json.code_dir(cluster_json.load_cluster_profile().get('hub_extra') or {}), f'{sha}.tgz')
+    if not archive.is_file() or sha256(archive) != sha:
+        return None
+    with tarfile.open(archive) as tf:
+        packed = [m for m in tf.getmembers() if m.isfile() and '__pycache__' not in m.name]
+        ms = [m for m in packed if safe_rel(m.name, chosen=True)]
+        tf.extractall(dst, members=ms, filter='data')
+    say_left_out([m.name for m in packed if m not in ms])
+    return [(m.name, Path(dst) / m.name) for m in ms]
 
 
 def _refresh_extracted_mtimes(extract_base, members, *, floor_ts):

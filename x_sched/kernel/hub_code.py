@@ -8,18 +8,20 @@ import io
 import os
 import tarfile
 
+from ..cluster import cluster_json
+
 CODE_GC_KEEP_S = 3 * 86400.0
 
 
 class HubCodeMixin:
     def code_path(self, sha):
-        return os.path.join(os.path.expanduser(self.cfg.get('code_dir', '~/.xkernel/code')), sha + '.tgz')
+        return os.path.join(cluster_json.code_dir(self.cfg), sha + '.tgz')
 
     def gc_code_snapshots(self, now):
         keep_s = float(self.cfg.get('code_gc_keep_s', CODE_GC_KEEP_S))
         if keep_s <= 0:
             return 0
-        cdir = os.path.expanduser(self.cfg.get('code_dir', '~/.xkernel/code'))
+        cdir = cluster_json.code_dir(self.cfg)
         if not os.path.isdir(cdir):
             return 0
         active = set()

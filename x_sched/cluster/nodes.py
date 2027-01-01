@@ -156,7 +156,7 @@ def remove_node(
     nodes = dict(doc.get("nodes") or {})
     if name not in nodes:
         return {"ok": False, "error": f"node '{name}' not found in {src_path} (known: {sorted(nodes)})"}
-    state_dir = Path(doc.get("state_dir") or "~/.xkernel").expanduser().resolve()
+    state_dir = cluster_json.state_dir_of(doc)
     tpid_f, node, notes = state_dir / "pids" / f"tunnel-{name}.pid", nodes.pop(name), []
     render.render_cluster({**doc, "nodes": nodes}, dry_run=True)  # a mistake in policy.json shows before anything has changed
     hub_runs, snap = daemons.is_ours(daemons.read_pid(state_dir / "pids" / "hub.pid"), str(state_dir)), {}

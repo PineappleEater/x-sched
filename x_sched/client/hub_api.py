@@ -4,11 +4,8 @@ import http.client
 import json
 import os
 
+from ..cluster import cluster_json
 from ..kernel.agent import Client
-
-
-def state_dir():
-    return os.path.expanduser(os.environ.get('XK_STATE_DIR', '~/.xkernel'))
 
 
 @functools.lru_cache(maxsize=8)
@@ -21,8 +18,8 @@ def read_settings(path, _mtime_ns):
 
 
 def client_file():
-    """Settings that `x-sched up` saves for clients in ~/.xkernel/xctl.json."""
-    path = os.path.join(state_dir(), 'xctl.json')
+    """What `x-sched up` has saved for the commands on this computer, in xctl.json."""
+    path = os.path.join(cluster_json.state_dir(), 'xctl.json')
     try:
         return read_settings(path, os.stat(path).st_mtime_ns)
     except (OSError, ValueError):
@@ -30,30 +27,14 @@ def client_file():
 
 
 def resolve_client_config(env=os.environ):
-    """Resolve (hub_url, principal_id, key_file) from env vars, ~/.xkernel/xctl.json, or cluster.json.
-    Eliminates the need to `source ~/.xkernel/env.sh` in every new shell while keeping explicit env vars highest priority."""
-    state, d = state_dir(), client_file()
-    cfg_hub, cfg_id, cfg_key = (str(d.get(k) or '').strip() for k in ('hub', 'id', 'key_file'))
-    if not cfg_hub or not cfg_key:
-        cluster_json = os.environ.get('XK_CLUSTER_CONFIG') or os.path.join(state, 'cluster.json')
-        if cluster_json and os.path.isfile(os.path.expanduser(cluster_json)):
-            try:
-                with open(os.path.expanduser(cluster_json), encoding='utf-8') as fh:
-                    cd = json.load(fh) or {}
-                c_state = os.path.expanduser(str(cd.get('state_dir') or state))
-                listen = str((cd.get('hub') or {}).get('listen') or '127.0.0.1:18800').strip()
-                host, _, port = listen.rpartition(':')
-                if not cfg_hub and port.isdigit():
-                    h = '127.0.0.1' if host in ('', '0.0.0.0', 'localhost', '127.0.0.1') else host
-                    cfg_hub = f'http://{h}:{port}'
-                if not cfg_key:
-                    cfg_key = os.path.join(c_state, 'keys', 'admin.key')
-            except (OSError, ValueError):
-                pass
-    hub_url = env.get('XK_HUB') or cfg_hub or 'http://127.0.0.1:18800'
-    who = env.get('XK_ID') or cfg_id or 'admin'
-    key_file = os.path.expanduser(env.get('XK_KEY_FILE') or cfg_key or os.path.join(state, 'keys', 'admin.key'))
-    return hub_url, who, key_file
+    """The address of the Hub, who asks it, and the file with the key. `$XK_HUB`, `$XK_ID` and `$XK_KEY_FILE` go before what `x-sched up` has saved,
+    and that before cluster.json, so that no shell has to source env.sh."""
+    saved = client_file()
+    said = lambda key: str(saved.get(key) or '').strip()
+    host, port = cluster_json.parse_host_port(str((cluster_json.load_cluster_profile().get('hub') or {}).get('listen') or ''))
+    hub_url = env.get('XK_HUB') or said('hub') or f"http://{'127.0.0.1' if host in ('0.0.0.0', 'localhost') else host}:{port}"
+    key_file = env.get('XK_KEY_FILE') or said('key_file') or os.path.join(cluster_json.state_dir(), 'keys', 'admin.key')
+    return hub_url, env.get('XK_ID') or said('id') or 'admin', os.path.expanduser(key_file)
 
 
 class NotInitialized(SystemExit):

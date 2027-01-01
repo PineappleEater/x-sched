@@ -197,7 +197,7 @@ def env_warnings(script: str, directory: str, passed: dict, files=None, header=(
     shell, other = [script], []
     for name in files:
         (shell if name.endswith(".sh") else other).append(Path(directory, name).read_text(encoding="utf-8", errors="replace"))
-    state, known, header = Path(os.environ.get("XK_STATE_DIR", "~/.xkernel")).expanduser(), {"nodes": {}, "pools_of_host": {}}, dict(header or ())
+    state, known, header = Path(cluster_json.state_dir()), {"nodes": {}, "pools_of_host": {}}, dict(header or ())
     for path, key in ((cluster_json.find_cluster_config(), "nodes"), (state / "hub.json", "pools_of_host")):
         with contextlib.suppress(OSError, ValueError, AttributeError):
             known[key] = json.loads(path.read_text(encoding="utf-8")).get(key) or {}

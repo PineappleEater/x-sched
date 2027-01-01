@@ -65,7 +65,7 @@ def manage_tunnels(
     the process is still there but its connection is dead. A tunnel through the connection that the user's terminals share has no process,
     and its PID file says so."""
     doc, _ = cluster_json.load_doc_and_source(doc_or_path)
-    state_dir = Path(doc.get("state_dir") or "~/.xkernel").expanduser().resolve()
+    state_dir = cluster_json.state_dir_of(doc)
     _, hub_port = cluster_json.parse_host_port(str((doc.get("hub") or {}).get("listen") or "127.0.0.1:18800"), 18800)
 
     results: list[dict] = []

@@ -116,9 +116,8 @@ class HubOutputsMixin:
 
     def colab_outputs(self, tid):
         """Read outputs manifest collected by colab.py (~/.xkernel/colab/outputs/<task>.json) when `# outputs=` is omitted."""
-        d = os.path.expanduser(self.cfg.get('colab_state', '~/.xkernel/colab'))
         try:
-            with open(os.path.join(d, 'outputs', tid + '.json')) as f:
+            with open(os.path.join(cluster_json.state_dir(), 'colab', 'outputs', tid + '.json')) as f:
                 outs = json.load(f).get('outputs') or []
         except (OSError, ValueError):
             return []

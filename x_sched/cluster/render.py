@@ -142,7 +142,7 @@ def _read(doc: dict) -> _Cluster:
         pool = str(said.get("pool") or ("local" if name == control_host and not ssh else name)).strip()
         slot_mode = said.get("slot_mode") or defaults.get("slot_mode") or ("shared" if ssh else "owned")
         nodes[name] = _Node(name, said, ssh, _pool_id(pool), str(said.get("work") or ("~/workspace" if ssh else hub_work)), str(slot_mode))
-    return _Cluster(doc, Path(doc.get("state_dir") or "~/.xkernel").expanduser().resolve(), control_host, bind_host, hub_port,
+    return _Cluster(doc, cluster_json.state_dir_of(doc), control_host, bind_host, hub_port,
                     8791 if panel_port is None else int(float(panel_port)), hub_work, nodes)
 
 
@@ -397,7 +397,8 @@ def render_cluster(doc_or_path: dict | str | os.PathLike[str], dry_run: bool = F
 
 # What x-sched keeps in its state directory. Anything else there means that the directory has another use as well.
 _STATE_DIRS = ("keys", "logs", "pids", "archive", "code")
-_STATE_NAMES = (*_STATE_DIRS, "*.json", "*.jsonl", "*.db*", "*.sqlite*", "*.lock", "env.sh", "agent.py*", "agent-*", "agents", "colab", "git-mirror")
+_STATE_NAMES = (*_STATE_DIRS, "*.json", "*.jsonl", "*.db*", "*.sqlite*", "*.lock", "env.sh", "hooks.py", "agent.py*", "agent-*", "agents", "colab", "efficiency",
+                "envs", "git-mirror", "guard", "_xpool")           # the last one is from 3.4
 
 
 def make_private(state_dir: Path) -> str:

@@ -24,6 +24,7 @@ from urllib.parse import quote
 
 from ..client import checks, code_trace, hub_api, job_spec, send_code, staging, user_errors
 from ..client.hub_api import get, post  # noqa: F401  the documentation of 3.4 names them here
+from ..cluster import cluster_json
 from ..gates.directives import GATE_KEYS
 from ..gates.vram_plan import recommend_vram_gib
 from . import env_locks
@@ -315,7 +316,7 @@ def cmd_max_cards(a):
 def _lock_sha(tag):
     """The hash of envs/<tag>/lock.txt, if the settings of the Hub are on this computer."""
     try:
-        with open(os.path.join(hub_api.state_dir(), 'hub.json'), encoding='utf-8') as fh:
+        with open(os.path.join(cluster_json.state_dir(), 'hub.json'), encoding='utf-8') as fh:
             return env_locks.lock_sha(json.load(fh), tag)
     except (OSError, ValueError):
         return ''
