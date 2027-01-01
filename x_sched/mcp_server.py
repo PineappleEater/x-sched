@@ -21,7 +21,7 @@ import sys
 import time
 import urllib.error
 from pathlib import Path
-from typing import Any, BinaryIO
+from typing import Any, BinaryIO, NamedTuple
 
 from . import __version__
 from .client import hub_api, job_command, job_report, send_code, user_errors
@@ -269,7 +269,18 @@ def _project_dir() -> str:
     return path
 
 
-def _tool_run_job(args: dict[str, Any]) -> dict[str, Any]:
+class _Script(NamedTuple):
+    """The script of a job that run_job makes from `cmd` or `script_path`."""
+
+    tokens: list[str]       # the words that the job is named after
+    command: str            # what it runs: `cmd`, or the path of the script
+    path: str               # the shell script whose headers count, or ''
+    text: str
+    header: dict            # what the headers in `text` say
+
+
+def _read_script(args: dict[str, Any]) -> _Script:
+    """Check `cmd` and `script_path` and read what they name. Raises ValueError."""
     cmd = str(args.get("cmd") or "").strip()
     script_path = str(args.get("script_path") or "").strip()
     if bool(cmd) == bool(script_path):
@@ -283,93 +294,82 @@ def _tool_run_job(args: dict[str, Any]) -> dict[str, Any]:
             raise ValueError(f"Script file not found: {script_path}")
         if p.suffix == ".py":
             raise ValueError(f"script_path takes a shell script. For {p.name}, pass cmd, such as: python {script_path}")
-        called, script_text = str(p), p.read_text(encoding="utf-8")
-        parsed_hdr = schema_mod.header(script_text)
-        tokens = [str(p)]
-    else:
-        try:
-            tokens = shlex.split(cmd)
-        except ValueError:
-            tokens = cmd.split()
-        called, declared = job_command.called_script(tokens, str(args.get("workdir") or "") or _project_dir())
-        script_text = "\n".join(["#!/usr/bin/env bash", *declared, "set -euo pipefail", cmd, ""])
-        try:
-            parsed_hdr = schema_mod.header(script_text)
-        except ValueError as exc:
-            raise ValueError(f"{called}: {exc}" if called else str(exc)) from None
+        text = p.read_text(encoding="utf-8")
+        return _Script([str(p)], str(p), str(p), text, schema_mod.header(text))
 
-    job_name = str(args.get("name") or "").strip() or job_command.auto_job_name(tokens)
-    cpu_only = bool(args.get("cpu_only"))
-    if cpu_only:
-        gpu_gib = 0.0
-        gpus = 0
-    elif args.get("gpu_gib") is not None:
-        gpu_gib = job_command.parse_gib(args["gpu_gib"])
-        gpus = int(args["gpus"]) if args.get("gpus") is not None else (1 if gpu_gib > 0 else 0)
-    elif schema_mod.declares(script_text, "gpu_gib"):
-        gpu_gib = float(parsed_hdr["gpu_gib"])
-        gpus = int(args["gpus"]) if args.get("gpus") is not None else int(parsed_hdr.get("gpus") or 1) if gpu_gib > 0 else 0
-    else:
-        gpu_gib = 4.0
-        gpus = int(args["gpus"]) if args.get("gpus") is not None else 1
+    try:
+        tokens = shlex.split(cmd)
+    except ValueError:
+        tokens = cmd.split()
+    called, declared = job_command.called_script(tokens, str(args.get("workdir") or "") or _project_dir())
+    text = f"{job_command.preamble(declared)}{cmd}\n"
+    try:
+        header = schema_mod.header(text)
+    except ValueError as exc:
+        raise ValueError(f"{called}: {exc}" if called else str(exc)) from None
+    return _Script(tokens, cmd, called, text, header)
 
-    cpu = schema_mod.submission_cpu(args.get("cpu"), gpu_gib, parsed_hdr)
-    hdr: dict[str, Any] = {
-        "line": str(args.get("line") or "default"),
-        "priority": int(args.get("priority") if args.get("priority") is not None else 5),
-        "gpu_gib": gpu_gib,
-        "cpu": cpu,
-    }
-    if gpus > 1:
-        hdr["gpus"] = gpus
-    if args.get("ram_gib") is not None:
-        hdr["host_mem_gib"] = float(args["ram_gib"])
-    if args.get("exclusive"):
-        hdr["exclusive_gpu"] = "1"
-    if args.get("after"):
-        hdr["after"] = [str(x).strip() for x in args["after"] if str(x).strip()]
-    if args.get("retries") is not None:
-        hdr["max_retries"] = max(0, int(args["retries"]))
-    if args.get("pool") and args.get("node"):
-        raise ValueError("node and pool both say where the job runs. Give one of them")
-    if args.get("pool"):
-        hdr["pools"] = [str(args["pool"]).strip()]
-    elif args.get("node"):
-        hdr["machines"] = [x.strip() for x in str(args["node"]).split(",") if x.strip()]
-    if args.get("code"):
-        hdr["code"] = [str(x).strip() for x in args["code"] if str(x).strip()]
-    wanted = str(args.get("workdir") or "")
-    project = "" if wanted or parsed_hdr.get("workdir") else _project_dir()
-    location, where = job_command.locate({**parsed_hdr, **hdr}, script_text, wanted, project)
-    hdr.update(location)
-    if passed := job_env.parse(args.get("env")):
-        hdr["env_vars"] = passed
 
+def _job_header(args: dict[str, Any], script: _Script) -> tuple[dict[str, Any], int]:
+    """The header fields that the arguments ask for, and the number of GPUs."""
+    declares_gpu = schema_mod.declares(script.text, "gpu_gib")
+    gpu_gib, gpus = job_command.gpu_request(bool(args.get("cpu_only")), args.get("gpu_gib"), args.get("gpus"), script.header if declares_gpu else None)
+    header = job_command.job_header(
+        gpu_gib=gpu_gib, gpus=gpus, cpu=schema_mod.submission_cpu(args.get("cpu"), gpu_gib, script.header),
+        line=str(args.get("line") or "default"),
+        priority=int(args.get("priority") if args.get("priority") is not None else 5),
+        ram_gib=float(args["ram_gib"]) if args.get("ram_gib") is not None else None,
+        exclusive=bool(args.get("exclusive")),
+        after=[str(x).strip() for x in args["after"] if str(x).strip()] if args.get("after") else None,
+        retries=int(args["retries"]) if args.get("retries") is not None else None,
+        pools=[str(args["pool"]).strip()] if args.get("pool") else None,
+        machines=job_command.comma_list(str(args["node"])) if args.get("node") else None,
+        code=[str(x).strip() for x in args["code"] if str(x).strip()] if args.get("code") else None,
+    )
+    return header, gpus
+
+
+def _record_submitter(args: dict[str, Any], script_header: dict, header: dict[str, Any]) -> str:
+    """Write into `header` which agent and session send the job. Return the name under which it is sent."""
     explicit_issuer = str(args.get("issuer") or "").strip() or None
     agent_arg = str(args.get("agent") or "").strip() or None
     session_arg = str(args.get("session_id") or "").strip() or None
     prov = prov_mod.detect_provenance(
-        explicit_issuer=explicit_issuer or parsed_hdr.get("issuer") or parsed_hdr.get("issuer_session"),
+        explicit_issuer=explicit_issuer or script_header.get("issuer_session"),
         agent=agent_arg,
         session_id=session_arg,
-        line=str(hdr.get("line") or ""),
+        line=header["line"],
     )
     if prov.get("issuer_session"):
-        hdr["issuer_session"] = prov["issuer_session"]
+        header["issuer_session"] = prov["issuer_session"]
     if prov.get("issuer_label"):
-        hdr["issuer_label"] = prov["issuer_label"]
+        header["issuer_label"] = prov["issuer_label"]
     via = prov.get("submitted_via") or ""
-    hdr["submitted_via"] = via if via.startswith("card") else "mcp"
-    actor = (
-        f"{hdr['issuer_label']} ({prov_mod.short_session(hdr['issuer_session'])})"
-        if (hdr.get("issuer_label") and hdr.get("issuer_session"))
-        else (hdr.get("issuer_label") or "mcp")
+    header["submitted_via"] = via if via.startswith("card") else "mcp"
+    return (
+        f"{header['issuer_label']} ({prov_mod.short_session(header['issuer_session'])})"
+        if (header.get("issuer_label") and header.get("issuer_session"))
+        else (header.get("issuer_label") or "mcp")
     )
 
+
+def _tool_run_job(args: dict[str, Any]) -> dict[str, Any]:
+    script = _read_script(args)
+    job_name = str(args.get("name") or "").strip() or job_command.auto_job_name(script.tokens)
+    header, gpus = _job_header(args, script)
+    wanted = str(args.get("workdir") or "")
+    project = "" if wanted or script.header.get("workdir") else _project_dir()
+    location, where = job_command.locate({**script.header, **header}, script.text, wanted, project)
+    header.update(location)
+    if passed := job_env.parse(args.get("env")):
+        header["env_vars"] = passed
+    actor = _record_submitter(args, script.header, header)
+
     cli, _ = _hub_client_or_hint()
-    task = {"name": job_name, "script": script_text, "header": hdr}
-    warnings = job_command.header_warnings(called) + job_command.unread_headers([cmd or str(p)], wanted or project)
-    warnings += job_command.env_warnings(script_text, workdir_mod.absolute(wanted or str(parsed_hdr.get("workdir") or "") or project), passed, location.get("dir_files"), {**parsed_hdr, **hdr})
+    task = {"name": job_name, "script": script.text, "header": header}
+    warnings = job_command.header_warnings(script.path) + job_command.unread_headers([script.command], wanted or project)
+    env_dir = workdir_mod.absolute(wanted or str(script.header.get("workdir") or "") or project)
+    warnings += job_command.env_warnings(script.text, env_dir, passed, location.get("dir_files"), {**script.header, **header})
     if not location.get("workdir"):
         send_code.ship_code([task], wanted or project, say=warnings.append)
     res = cli.call("POST", "/v1/submit", {"tasks": [task], "actor": actor})
@@ -382,12 +382,12 @@ def _tool_run_job(args: dict[str, Any]) -> dict[str, Any]:
         "ok": True,
         "name": job_name,
         "runs_in": where,
-        "gpu_gib": gpu_gib,
+        "gpu_gib": header["gpu_gib"],
         "gpus": gpus,
-        "cpu": cpu,
-        "issuer_session": hdr.get("issuer_session", ""),
-        "issuer_label": hdr.get("issuer_label", ""),
-        "submitted_via": hdr.get("submitted_via", "mcp"),
+        "cpu": header["cpu"],
+        "issuer_session": header.get("issuer_session", ""),
+        "issuer_label": header.get("issuer_label", ""),
+        "submitted_via": header.get("submitted_via", "mcp"),
         "accepted": res.get("accepted") or [job_name],
         **({"warnings": warnings} if warnings else {}),
     }
@@ -395,51 +395,27 @@ def _tool_run_job(args: dict[str, Any]) -> dict[str, Any]:
 
 def _tool_list_jobs(args: dict[str, Any]) -> dict[str, Any]:
     cli, _ = _hub_client_or_hint()
-    snap = cli.call("GET", "/v1/snapshot")
-    state_f = str(args.get("state") or "").strip()
-    line_f = str(args.get("line") or "").strip()
-    include_all = bool(args.get("include_all"))
-    limit = min(200, max(1, int(args.get("limit") or 30)))
-
-    latest_att = job_report.latest_attempts(snap)
-
-    rows = []
-    for name, t in (snap.get("tasks") or {}).items():
-        if state_f and t.get("state") != state_f:
-            continue
-        if line_f and t.get("line") != line_f:
-            continue
-        rows.append((name, t, latest_att.get(name) or {}))
-
-    order = {"running": 0, "starting": 1, "pending": 2, "failed": 3, "done": 4, "cancelled": 5}
-    rows.sort(key=lambda r: (order.get(str(r[1].get("state") or ""), 9), -(r[1].get("submit_ts") or 0)))
-
-    if not include_all and not state_f:
-        active = [r for r in rows if r[1].get("state") in ("running", "starting", "pending")]
-        finished = [r for r in rows if r[1].get("state") not in ("running", "starting", "pending")][:10]
-        rows = active + finished
-
-    total = len(rows)
-    rows = rows[:limit]
+    rows, left_out = job_report.listed(cli.call("GET", "/v1/snapshot"), state=str(args.get("state") or "").strip(), line=str(args.get("line") or "").strip(),
+                                       everything=bool(args.get("include_all")))
     jobs = []
-    for n, t, a in rows:
-        rcpt = a.get("receipt") or {}
+    for name, task, attempt in rows[:min(200, max(1, int(args.get("limit") or 30)))]:
+        receipt = attempt.get("receipt") or {}
         jobs.append({
-            "name": n,
-            "state": t.get("state"),
-            "priority": t.get("priority"),
-            "line": t.get("line"),
-            "gpu_gib": t.get("gpu_gib"),
-            "host": a.get("host"),
-            "slot": a.get("slot"),
-            "rc": a.get("rc"),
-            "issuer_session": t.get("issuer_session") or "",
-            "issuer_label": t.get("issuer_label") or "",
-            "submitted_via": t.get("submitted_via") or "",
-            "vram_peak_gib": rcpt.get("vram_peak_gib"),
-            "gpu_busy_ratio": rcpt.get("gpu_busy_ratio"),
+            "name": name,
+            "state": task.get("state"),
+            "priority": task.get("priority"),
+            "line": task.get("line"),
+            "gpu_gib": task.get("gpu_gib"),
+            "host": attempt.get("host"),
+            "slot": attempt.get("slot"),
+            "rc": attempt.get("rc"),
+            "issuer_session": task.get("issuer_session") or "",
+            "issuer_label": task.get("issuer_label") or "",
+            "submitted_via": task.get("submitted_via") or "",
+            "vram_peak_gib": receipt.get("vram_peak_gib"),
+            "gpu_busy_ratio": receipt.get("gpu_busy_ratio"),
         })
-    return {"total": total, "shown": len(jobs), "jobs": jobs}
+    return {"total": len(rows), "shown": len(jobs), "jobs": jobs, **({"older_jobs_left_out": left_out} if left_out else {})}
 
 
 def _tool_job_logs(args: dict[str, Any]) -> dict[str, Any]:
@@ -463,10 +439,7 @@ def _tool_job_logs(args: dict[str, Any]) -> dict[str, Any]:
         text = Path(log_path).read_text(encoding="utf-8", errors="replace")
         return {**found, "lines": text.splitlines()[-lines_n:]}
 
-    r = subprocess.run(
-        ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", ssh_alias, f"tail -n {lines_n} {job_report.remote_quote(log_path)}"],
-        capture_output=True, text=True, timeout=15,
-    )
+    r = subprocess.run(job_report.tail(ssh_alias, log_path, lines_n), capture_output=True, text=True, timeout=15)
     if r.returncode != 0:
         return {**found, "lines": [], "error": (r.stderr or f"ssh rc={r.returncode}").strip()}
     return {**found, "lines": r.stdout.splitlines()}
@@ -580,7 +553,7 @@ def _arguments(tool: str, args: dict[str, Any]) -> dict[str, Any]:
             if name == "env" and isinstance(value, dict):
                 value = [k if v is None else f"{k}={v if isinstance(v, str) else json.dumps(v)}" for k, v in value.items()]
             elif isinstance(value, str) and name != "env":
-                value = [x.strip() for x in value.split(",") if x.strip()]
+                value = job_command.comma_list(value)
             elif isinstance(value, str) and re.fullmatch(r"\w+(=[^\s,;]*)?", value):                          # not `A=1 B=2`
                 value = [value]
             if not isinstance(value, list) or not all(isinstance(x, (str, int, float)) for x in value):

@@ -12,7 +12,7 @@ from support.cluster import TUNNEL, ClusterCase, free_port
 from support.wait import wait_until
 
 from x_sched import cli
-from x_sched.client import hub_api
+from x_sched.client import hub_api, run
 from x_sched.cluster import connections, daemons, deploy, hardware
 
 # One card here, two on the remote machine. The file `used` says how many MiB other programs use, and `broken` what nvidia-smi complains about.
@@ -261,9 +261,9 @@ class FirstSetupTests(ClusterCase):
         self.assertNotIn("--slot-mode owned", self.cli("why", "large")[1], "it would not fit next to the other programs either")
         self.assertRegex(said, "box +the job may only run in pool:gpu01\n")
         out, err = io.StringIO(), io.StringIO()
-        with redirect_stdout(out), redirect_stderr(err), mock.patch.object(cli.time, "sleep", side_effect=[*[None] * 6, KeyboardInterrupt]), \
+        with redirect_stdout(out), redirect_stderr(err), mock.patch("time.sleep", side_effect=[*[None] * 6, KeyboardInterrupt]), \
                 self.assertRaises(KeyboardInterrupt):
-            cli._wait_for_jobs(["shared"], False)
+            run.wait_for_jobs(["shared"], False)
         self.assertEqual(err.getvalue().count("[shared] waits: "), 1)
         self.assertIn("gpu01: others use 3.0 of its 24 GiB", err.getvalue())
         self.assertNotIn("box", err.getvalue(), "the user has chosen gpu01")

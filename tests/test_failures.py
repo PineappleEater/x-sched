@@ -14,7 +14,7 @@ from support.hubs import HubCase, run_att, submit
 from support.relay import RelayCase, write
 
 from x_sched import cli, mcp_server
-from x_sched.client import hub_api, job_command, job_report
+from x_sched.client import hub_api, job_command, job_report, run
 from x_sched.kernel import hub_attempts, hub_why, schema
 from x_sched.kernel.schema import Attempt, Req, Slot
 
@@ -268,9 +268,9 @@ class WhatTheUserSeesTests(unittest.TestCase):
         for as_json in (False, True):
             docs = iter([dict(task=dict(state=s), attempts=self.RUNS[:n]) for s, n in (("running", 1), ("running", 2), ("running", 2), ("pending", 3), ("done", 4))])
             out, err = io.StringIO(), io.StringIO()
-            with mock.patch.object(hub_api, "get", side_effect=lambda path: {} if "/why/" in path else next(docs)), mock.patch.object(cli.time, "sleep"), \
+            with mock.patch.object(hub_api, "get", side_effect=lambda path: {} if "/why/" in path else next(docs)), mock.patch("time.sleep"), \
                     redirect_stdout(out), redirect_stderr(err):
-                result = cli._wait_for_jobs(["x"], as_json)["x"]
+                result = run.wait_for_jobs(["x"], as_json)["x"]
             self.assertEqual(result, dict(ok=True, name="x", state="done", rc=0, runs=3))
             self.assertEqual(err.getvalue(), "" if as_json else "[x] n2: exit code 1: boom. It runs again\n" * 2)
 
@@ -280,14 +280,14 @@ class WhatTheUserSeesTests(unittest.TestCase):
             "running", [a, dict(b, state="running", started_ts=2.0)]), ("done", [a, dict(b, state="done", started_ts=2.0, rc=0)]))]
         out = io.StringIO()
         with mock.patch.object(hub_api, "get", side_effect=docs), mock.patch.object(time, "sleep"), redirect_stdout(out), redirect_stderr(io.StringIO()):
-            cli._wait_for_jobs(["j"], False)
+            run.wait_for_jobs(["j"], False)
         self.assertEqual(out.getvalue().splitlines(), ["[j] starting on a/cpu", "[j] pending", "[j] starting on b/cpu", "[j] running on b/cpu", "[j] done on b/cpu"])
 
     def test_the_last_failure_is_not_followed_by_another_run(self):
         docs = iter([dict(task=dict(id="x", state="failed"), attempts=self.RUNS[:3])])
         err = io.StringIO()
         with mock.patch.object(hub_api, "get", side_effect=lambda path: next(docs)), redirect_stdout(io.StringIO()), redirect_stderr(err):
-            cli._wait_for_jobs(["x"], False)
+            run.wait_for_jobs(["x"], False)
         self.assertEqual(err.getvalue().count("It runs again"), 1)
 
     def why(self, state, attempts, hdr=None, **doc):

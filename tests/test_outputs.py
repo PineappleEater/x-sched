@@ -17,7 +17,7 @@ from support.hubs import HubCase, submit
 from support.relay import RelayCase, by_date, write
 
 from x_sched import cli, mcp_server
-from x_sched.client import hub_api, job_report
+from x_sched.client import hub_api, job_report, run
 from x_sched.kernel import agent as A, hub_why, relay as R, relay_commands, relay_runner, script_paths, solver, workdir
 from x_sched.kernel.runstats import err_kind
 from x_sched.kernel.schema import Artifact, Attempt, Decision, Req
@@ -252,7 +252,7 @@ class JobTests(RelayCase):
         ask = lambda path: self.hub.view if path == "/v1/snapshot" else (hub_why.show if "/task/" in path else hub_why.why)(self.hub, "one")
         out = io.StringIO()
         with mock.patch.object(hub_api, "get", side_effect=ask), redirect_stdout(out), redirect_stderr(out):
-            self.assertEqual(cli._wait_for_jobs(["one"], False)["one"]["why"], [self.said(task)])
+            self.assertEqual(run.wait_for_jobs(["one"], False)["one"]["why"], [self.said(task)])
             self.assertEqual(out.getvalue().count(self.said(task)), 1)
             self.assertEqual(cli.main(["why", "one"]), 0)
         self.assertEqual(out.getvalue().count(self.said(task)), 2)

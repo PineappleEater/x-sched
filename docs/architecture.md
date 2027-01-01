@@ -6,11 +6,12 @@ x-sched consists of a Hub, which decides where jobs run, an agent on every node,
 
 **What you use**
 
-- `x_sched/cli.py`: the `x-sched` command.
+- `x_sched/cli.py`: the `x-sched` command. It hands each subcommand to the module that has it.
 - `x_sched/kernel/xctl.py`: the `xctl` command (`x-sched ctl`) with all low-level operations.
 - `x_sched/mcp_server.py`: the tools for coding agents (`x-sched mcp`). `x_sched/agent/` has the texts for them, and `install.py`, which is `x-sched install-agent`.
-- `x_sched/client/`: what these three share. It runs on your computer.
+- `x_sched/client/`: what you do with jobs, and what these three share. It runs on your computer.
   - `hub_api.py`: where the Hub is, and requests to it.
+  - `run.py`: `x-sched run`. `jobs.py`: `x-sched ps`, `logs`, `cancel` and `why`.
   - `job_command.py` and `job_spec.py`: from a command, from options or from a plan file to a job. `sweep.py`: one job per settings file.
   - `code_files.py`, `code_trace.py` and `send_code.py`: which files are the code of a project, which of them a command uses, and how they get to the Hub.
   - `checks.py`: the checks before a job is sent.

@@ -134,7 +134,7 @@ class RunSweep(unittest.TestCase):
         self.get.side_effect = [{"task": {"state": "running"}},
                                 {"task": {"state": "failed"}, "attempts": [{"rc": 7}]},
                                 {"task": {"state": "done"}}]
-        with patch.object(cli.time, "sleep"):
+        with patch("time.sleep"):
             result = self.run_json("--wait", "--sweep", *self.paths[:2], "--", "train", code=1)
         self.assertEqual([t["state"] for t in result["tasks"]], ["done", "failed"])
         self.assertEqual(result["tasks"][1]["rc"], 7)
