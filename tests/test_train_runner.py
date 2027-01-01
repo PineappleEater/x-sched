@@ -194,6 +194,38 @@ class TestPinBumpArena(unittest.TestCase):
             arena.h2d(t, "cpu")
             self.assertEqual(arena.stats()["dynamic_pin_allocs"], 0)
 
+    def test_max_bytes_auto_sync_and_wrap_prevents_unbounded_growth(self):
+        fake = _make_fake_torch()
+        syncs = {"n": 0}
+
+        class _FakeEvent:
+            def record(self):
+                return None
+
+            def synchronize(self):
+                syncs["n"] += 1
+
+        t = fake.make(b"\x04" * 512, dtype=fake.float32, shape=(128,))
+        huge = fake.make(b"\x05" * 3072, dtype=fake.float32, shape=(768,))
+        with mock.patch.dict(sys.modules, {"torch": fake}):
+            arena = tr.PinBumpArena(slots=2, initial_bytes=1024, max_bytes=2048)
+            arena.h2d(t, "cpu")
+            arena.reset_step()
+            arena.begin_profile()
+            # Simulate a post-train eval loop forgetting reset_step() for 40 iterations.
+            for _ in range(40):
+                arena._events[arena.current_slot] = _FakeEvent()
+                out = arena.h2d(t, "cpu")
+                self.assertEqual(bytes(out.buf), bytes(t.buf))
+            st = arena.stats()
+            self.assertLessEqual(st["arena_bytes"], 2048 * 2)
+            self.assertGreater(st["auto_wraps"], 0)
+            self.assertGreater(syncs["n"], 0)
+            # Single tensor larger than max_bytes still succeeds without doubling past nbytes.
+            out_huge = arena.h2d(huge, "cpu")
+            self.assertEqual(bytes(out_huge.buf), bytes(huge.buf))
+            self.assertEqual(int(arena._buffers[arena.current_slot].numel()), 3072)
+
     def test_cpu_warmup_reallocates_pinned_when_cuda_becomes_active(self):
         fake = _make_fake_torch()
         t = fake.make(b"\x04" * 128, dtype=fake.float32, shape=(32,))

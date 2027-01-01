@@ -188,8 +188,17 @@ _TRAIN_RUNNER_EXPORTS = (
     "run_perf_probe",
 )
 
+_PAGECACHE_WARM_EXPORTS = (
+    "apply_idle_ionice_if_rotational",
+    "host_mem_available_bytes",
+    "is_rotational_device",
+    "warm_mmap_pagecache",
+)
+
 if _find_spec(".train_runner", __name__) is not None:
     __all__.extend(("train_runner", *_TRAIN_RUNNER_EXPORTS))
+if _find_spec(".pagecache_warm", __name__) is not None:
+    __all__.extend(("pagecache_warm", *_PAGECACHE_WARM_EXPORTS))
 
 
 def __getattr__(name: str):
@@ -202,9 +211,20 @@ def __getattr__(name: str):
         val = getattr(mod, name)
         globals()[name] = val
         return val
+    if name == "pagecache_warm":
+        mod = _import_module(".pagecache_warm", __name__)
+        globals()[name] = mod
+        return mod
+    if name in _PAGECACHE_WARM_EXPORTS:
+        mod = _import_module(".pagecache_warm", __name__)
+        val = getattr(mod, name)
+        globals()[name] = val
+        return val
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def __dir__() -> list[str]:
-    extra = ("train_runner", *_TRAIN_RUNNER_EXPORTS) if _find_spec(".train_runner", __name__) is not None else ()
+    extra = list(_TRAIN_RUNNER_EXPORTS) + ["train_runner"] if _find_spec(".train_runner", __name__) is not None else []
+    if _find_spec(".pagecache_warm", __name__) is not None:
+        extra.extend(("pagecache_warm", *_PAGECACHE_WARM_EXPORTS))
     return sorted(set(globals()) | set(extra))
