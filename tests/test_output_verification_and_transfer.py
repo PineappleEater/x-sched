@@ -117,13 +117,13 @@ class OutputVerificationTransferTests(unittest.TestCase):
         self.assertNotIn('rdx    0x0', summary)
         self.assertTrue(self.hub.relay._note_remote_drive_err('pool:a', raw_crash))
 
-        res_bo = self.hub.op_drive_lease(
+        res_bo = self.hub.drive.op_lease(
             {'action': 'backoff', 'scope': 'host', 'host': 'node-a', 'reason': '429 automated queries', 'wait_s': 900},
             self.now,
         )
         self.assertIn('node-a', res_bo['host_backoffs'])
-        self.assertFalse(self.hub.op_drive_lease({'action': 'acquire', 'host': 'node-a', 'holder': 'u1', 'line': 'ml'}, self.now + 5)['granted'])
-        self.assertTrue(self.hub.op_drive_lease({'action': 'acquire', 'host': 'node-b', 'holder': 'u1', 'line': 'ml'}, self.now + 5)['granted'])
+        self.assertFalse(self.hub.drive.op_lease({'action': 'acquire', 'host': 'node-a', 'holder': 'u1', 'line': 'ml'}, self.now + 5)['granted'])
+        self.assertTrue(self.hub.drive.op_lease({'action': 'acquire', 'host': 'node-b', 'holder': 'u1', 'line': 'ml'}, self.now + 5)['granted'])
 
     def test_failure_log_retained_why_artifacts_and_perf_receipt_profiles(self):
         ag = A.Agent.__new__(A.Agent)

@@ -26,7 +26,7 @@ A **family** groups repeated runs of the same workload (such as folds, seeds, or
 - Derived automatically from task names by stripping trailing `-(f|s|p|v|r|seed|fold|rep)<digits>` suffixes and replacing standalone numeric segments with `N` (`x_sched/kernel/schema.py:family()`).
 - Calibration keys (`calib_key`) further normalize numeric indices while preserving revision tokens (`v2`, `r3`, `p3r3`) and `:packK` suffixes so packed jobs do not reuse single-run resource estimates.
 - Used for:
-  - Per-family P95 VRAM, host RAM, and CPU calibration (`hub_metrics.py`).
+  - Per-family P95 VRAM, host RAM, and CPU calibration (`hub_calibration.py`).
   - Per-tier paired co-location slowdown tables (`Snapshot.paired_slowdown`).
   - Family circuit breakers (`x_sched/kernel/hub_breaker.py`), which put queued siblings on hold after repeated identical failures or GPU waste.
 
@@ -85,7 +85,7 @@ A profile decides what x-sched asks for when a job is submitted. `default` accep
 
 ## 9. Task Lifecycle State Machine
 
-Every Task state mutation in the Hub (`hub.py`, `hub_array.py`, `portable.py`) goes through `transition_task()` in `x_sched/kernel/lifecycle.py`, which validates `VALID_TRANSITIONS`, updates `finished_ts`, and records audit metadata (`last_transition_ts`, `last_transition_from`, `last_transition_reason`, `transitions`) in `Task.status`.
+Every Task state mutation in the Hub (`hub.py` and `hub_*.py`) goes through `transition_task()` in `x_sched/kernel/lifecycle.py`, which validates `VALID_TRANSITIONS`, updates `finished_ts`, and records audit metadata (`last_transition_ts`, `last_transition_from`, `last_transition_reason`, `transitions`) in `Task.status`.
 
 ```mermaid
 stateDiagram-v2

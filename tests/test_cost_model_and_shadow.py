@@ -12,10 +12,9 @@ import time
 import unittest
 from unittest import mock
 
-from x_sched.kernel import hub as H
+from x_sched.kernel import hub as H, hub_http
 from x_sched.kernel import solver
 from x_sched.kernel.agent import sign
-from x_sched.kernel.hub_http import _ReusableHTTPServer, make_handler
 from x_sched.kernel.schema import Attempt, HostV, Req, RunV, Slot, SlotV, Snapshot, TaskV
 from tests.test_solver import ROUND_LIMIT_MS, bench_snapshot
 
@@ -358,7 +357,7 @@ class HubShadowModeTests(unittest.TestCase):
             self.assertEqual(len(st['recent_diffs']), 1)
 
             # Serve HTTP `/v1/metrics` and verify it returns shadow stats cleanly.
-            srv = _ReusableHTTPServer(('127.0.0.1', 0), make_handler(hub))
+            srv = hub_http._ReusableHTTPServer(('127.0.0.1', 0), hub_http.make_handler(hub))
             port = srv.server_address[1]
             http_th = threading.Thread(target=srv.serve_forever, daemon=True)
             http_th.start()

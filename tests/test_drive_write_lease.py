@@ -51,29 +51,29 @@ class DriveWriteLeaseTests(unittest.TestCase):
         self._td.cleanup()
 
     def test_hub_drive_lease_capacity_ttl_release_and_backoff(self):
-        r1 = self.hub.op_drive_lease({"action": "acquire", "lease_id": "l1", "holder": "team-a:1", "line": "team-a", "host": "node-a", "what": "ds1", "ttl_s": 120}, self.now)
+        r1 = self.hub.drive.op_lease({"action": "acquire", "lease_id": "l1", "holder": "team-a:1", "line": "team-a", "host": "node-a", "what": "ds1", "ttl_s": 120}, self.now)
         self.assertTrue(r1["granted"])
-        r2 = self.hub.op_drive_lease({"action": "acquire", "lease_id": "l2", "holder": "team-b:2", "line": "team-b", "host": "node-b", "what": "ds2", "ttl_s": 120}, self.now + 1)
+        r2 = self.hub.drive.op_lease({"action": "acquire", "lease_id": "l2", "holder": "team-b:2", "line": "team-b", "host": "node-b", "what": "ds2", "ttl_s": 120}, self.now + 1)
         self.assertTrue(r2["granted"])
-        r3 = self.hub.op_drive_lease({"action": "acquire", "lease_id": "l3", "holder": "team-c:3", "line": "team-c", "host": "node-c", "what": "ds3"}, self.now + 2)
+        r3 = self.hub.drive.op_lease({"action": "acquire", "lease_id": "l3", "holder": "team-c:3", "line": "team-c", "host": "node-c", "what": "ds3"}, self.now + 2)
         self.assertFalse(r3["granted"])
         self.assertEqual(r3["reason"], "slots_full")
 
-        self.assertTrue(self.hub.op_drive_lease({"action": "renew", "lease_id": "l1", "ttl_s": 200}, self.now + 100)["granted"])
-        r3_after = self.hub.op_drive_lease({"action": "acquire", "lease_id": "l3", "holder": "team-c:3", "line": "team-c", "host": "node-c", "what": "ds3"}, self.now + 130)
+        self.assertTrue(self.hub.drive.op_lease({"action": "renew", "lease_id": "l1", "ttl_s": 200}, self.now + 100)["granted"])
+        r3_after = self.hub.drive.op_lease({"action": "acquire", "lease_id": "l3", "holder": "team-c:3", "line": "team-c", "host": "node-c", "what": "ds3"}, self.now + 130)
         self.assertTrue(r3_after["granted"])
         self.assertEqual([h["id"] for h in r3_after["holders"]], ["l1", "l3"])
 
-        self.assertTrue(self.hub.op_drive_lease({"action": "release", "lease_id": "l1"}, self.now + 135)["released"])
-        self.assertTrue(self.hub.op_drive_lease({"action": "release", "lease_id": "l3"}, self.now + 135)["released"])
-        self.assertEqual(self.hub.drive_lease_snapshot(self.now + 136)["used"], 0)
+        self.assertTrue(self.hub.drive.op_lease({"action": "release", "lease_id": "l1"}, self.now + 135)["released"])
+        self.assertTrue(self.hub.drive.op_lease({"action": "release", "lease_id": "l3"}, self.now + 135)["released"])
+        self.assertEqual(self.hub.drive.snapshot(self.now + 136)["used"], 0)
 
-        bo = self.hub.op_drive_lease({"action": "backoff", "by": "team-a:node-a", "reason": "403 userRateLimitExceeded", "wait_s": 180}, self.now + 140)
+        bo = self.hub.drive.op_lease({"action": "backoff", "by": "team-a:node-a", "reason": "403 userRateLimitExceeded", "wait_s": 180}, self.now + 140)
         self.assertGreater(bo["backoff_remaining_s"], 170)
-        blocked = self.hub.op_drive_lease({"action": "acquire", "lease_id": "l4", "holder": "team-a:4", "line": "team-a", "host": "node-a"}, self.now + 200)
+        blocked = self.hub.drive.op_lease({"action": "acquire", "lease_id": "l4", "holder": "team-a:4", "line": "team-a", "host": "node-a"}, self.now + 200)
         self.assertFalse(blocked["granted"])
         self.assertEqual(blocked["reason"], "rate_limit_backoff")
-        ok_after = self.hub.op_drive_lease({"action": "acquire", "lease_id": "l4", "holder": "team-a:4", "line": "team-a", "host": "node-a"}, self.now + 330)
+        ok_after = self.hub.drive.op_lease({"action": "acquire", "lease_id": "l4", "holder": "team-a:4", "line": "team-a", "host": "node-a"}, self.now + 330)
         self.assertTrue(ok_after["granted"])
 
     def test_http_drive_lease_endpoints_loopback_and_node_auth(self):

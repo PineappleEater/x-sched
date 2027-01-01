@@ -1,6 +1,6 @@
 """Explicit Task lifecycle state machine and runtime TaskStatus separation.
 
-Every Task state mutation in the Hub (`hub.py`, `hub_array.py`, `portable.py`) MUST go
+Every Task state mutation in the Hub (`hub.py` and `hub_*.py`) MUST go
 through `transition_task()`, which enforces `VALID_TRANSITIONS` and maintains the
 `finished_ts` and transition-audit invariants.
 

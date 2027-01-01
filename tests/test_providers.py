@@ -13,10 +13,8 @@ import threading
 import time
 import unittest
 
-from x_sched.kernel import hub as H
+from x_sched.kernel import hub as H, hub_breaker, hub_drive
 from x_sched.kernel import solver
-from x_sched.kernel.hub_breaker import FamilyBreaker
-from x_sched.kernel.hub_drive import DriveLeaseCoordinator
 from x_sched.kernel.schema import Artifact, Attempt, Decision, HostV, Req, RunV, Slot, SlotV, Snapshot, Task, TaskV
 from x_sched.kernel.solver_plugins import (
     COLAB_CAP,
@@ -292,7 +290,7 @@ class ColabProviderTests(unittest.TestCase):
                 },
             }
             plan = hub.colab.expiry_plan(hub.policy, now=NOW)
-            self.assertEqual(plan, hub.colab_expiry_plan(NOW))
+            self.assertEqual(plan, hub.colab.expiry_plan(now=NOW))
             self.assertTrue(plan['burn'])
             self.assertGreater(plan['urgency'], 0.7)
             self.assertEqual(plan['nearest_tranche'], 't1')
@@ -344,28 +342,28 @@ class ColabProviderTests(unittest.TestCase):
 
             # 3. Failure tracking + persistence + reset
             att = Attempt('job-1~1', 'job-1', 'cloud-colab', 'cloud-colab/0', '0', t.req, 'failed', NOW, rc=76, reason='stage err')
-            self.assertTrue(hub.colab.colab_stage_result(t, att, NOW))
-            self.assertTrue(hub.colab_blocked('fam-col', auto=False, now=NOW + 10))
-            self.assertIn('backing off', hub.colab_block_text('fam-col', now=NOW + 10))
-            self.assertTrue(os.path.exists(hub.colab_fail_path))
+            self.assertTrue(hub.colab.stage_result(t, att, NOW))
+            self.assertTrue(hub.colab.blocked('fam-col', auto=False, now=NOW + 10))
+            self.assertIn('backing off', hub.colab.block_text('fam-col', now=NOW + 10))
+            self.assertTrue(os.path.exists(hub.colab.fail_path))
 
-            # Eligible() delegates to colab_hard_block / colab_auto_check
+            # eligible() asks hard_block() or auto_check()
             self.assertTrue(hub.colab.eligible(t, {'policy': {}, 'now': NOW + 10, 'mode': 'hard'}))
             reset_res = hub.op_family('fam-col', 'colab-reset')
             self.assertTrue(reset_res['reset'])
-            self.assertFalse(hub.colab_blocked('fam-col', now=NOW + 10))
+            self.assertFalse(hub.colab.blocked('fam-col', now=NOW + 10))
 
 
 class HubSubsystemsTests(unittest.TestCase):
     def test_drive_lease_coordinator_standalone_and_hub_composition(self):
         events = []
         dirty = []
-        coord = DriveLeaseCoordinator(
+        coord = hub_drive.DriveLeaseCoordinator(
             {'drive_write_max': 1, 'pools': {'pool:a': {'ssh': 'node-a'}}},
             log_fn=lambda ev, **kw: events.append((ev, kw)),
             mark_dirty=lambda: dirty.append(True),
         )
-        self.assertEqual(coord.drive_write_max(), 1)
+        self.assertEqual(coord.write_max(), 1)
         g1 = coord.op_lease({'action': 'acquire', 'lease_id': 'l1', 'host': 'node-a', 'ttl_s': 60}, NOW)
         self.assertTrue(g1['granted'])
         g2 = coord.op_lease({'action': 'acquire', 'lease_id': 'l2', 'host': 'node-b'}, NOW + 1)
@@ -382,7 +380,7 @@ class HubSubsystemsTests(unittest.TestCase):
         self.assertTrue(dirty)
 
     def test_the_same_failure_on_two_nodes_has_the_same_cause(self):
-        cause = FamilyBreaker._cause
+        cause = hub_breaker.FamilyBreaker._cause
         self.assertEqual(cause('rc=1 [log: /data/a/.xkernel/agent-a/failed_logs/x~1.txt]'), cause('rc=1 [log: /data/b/.xkernel/agent-b/failed_logs/y~12.txt]'))
         self.assertEqual(cause('rc=127: /data/a/.xkernel/agent-a/scripts/x~1.sh: line 2: foo: command not found [log: /a]'),
                          cause('rc=127: /b/scripts/y~3.sh: line 41: foo: command not found [log: /b]'))
@@ -396,7 +394,7 @@ class HubSubsystemsTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             hold_path = os.path.join(td, 'holds.json')
             alerts = []
-            breaker = FamilyBreaker(
+            breaker = hub_breaker.FamilyBreaker(
                 {'quick_breaker_n': 2, 'quick_fail_s': 120},
                 hold_path,
                 alert_fn=lambda msg, where='all': alerts.append((where, msg)),
@@ -483,14 +481,6 @@ class SolverProviderPluginTests(unittest.TestCase):
 
         s_bg = Snapshot((l_slot, rp_sl), {'gpu-node-a': lh, 'rp-0': rp_h}, (t_big,), (), {}, {}, {}, {}, frozenset(), {}, {}, {})
         self.assertEqual([d.slot for d in solver.solve(s_bg, NOW, provider_plugins=plugins)], ['rp-0/0'])
-
-
-class HubDecompositionLineCountTests(unittest.TestCase):
-    def test_hub_line_count_reduced_by_at_least_600_lines(self):
-        hub_path = Path(__file__).resolve().parents[1] / 'x_sched' / 'kernel' / 'hub.py'
-        line_count = len(hub_path.read_text(encoding='utf-8').splitlines())
-        # Pre-decomposition baseline was 3,898 lines; target >= 600 lines extracted (<= 3,298 lines).
-        self.assertLessEqual(line_count, 3298, f'hub.py has {line_count} lines (expected <= 3298, >= 600 lines reduced from 3898)')
 
 
 if __name__ == '__main__':

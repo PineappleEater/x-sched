@@ -164,7 +164,7 @@ class RelayOomBreakerStagingTest(unittest.TestCase):
             ac = Attempt(f'qfam-s0~c{k}', 'qfam-s0', 'colab', 'colab/0', '0', t0.req, 'running', self.now, self.now)
             self.hub.attempts[ac.id] = ac
             self.hub.end_attempt(ac, 76, self.now + 10, 'rc=76')
-        self.assertNotIn(t0.family, self.hub.fam_hold)
+        self.assertNotIn(t0.family, self.hub.breaker.fam_hold)
 
         for i in range(3):
             ti = self.hub.tasks[f'qfam-s{i}']
@@ -173,9 +173,9 @@ class RelayOomBreakerStagingTest(unittest.TestCase):
             self.hub.attempts[ai.id] = ai
             self.hub.end_attempt(ai, 2, self.now + 35, 'rc=2')
             if i < 2:
-                self.assertNotIn(ti.family, self.hub.fam_hold)
-        self.assertIn(t0.family, self.hub.fam_hold)
-        self.assertEqual(self.hub.fam_hold[t0.family].get('kind'), 'quick')
+                self.assertNotIn(ti.family, self.hub.breaker.fam_hold)
+        self.assertIn(t0.family, self.hub.breaker.fam_hold)
+        self.assertEqual(self.hub.breaker.fam_hold[t0.family].get('kind'), 'quick')
 
     @unittest.skipUnless(_HAS_NUMPY, "numpy is optional; bootstrap CI path needs it")
     def test_batched_clustered_partial_spearman_ci(self):

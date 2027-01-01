@@ -19,8 +19,8 @@ from unittest import mock
 
 
 from x_sched.client import hub_api
-from x_sched.kernel import agent as A  # noqa: E402
-from x_sched.kernel import hub as H  # noqa: E402
+from x_sched.kernel import agent as A, hub_snapshot, schema
+from x_sched.kernel import hub as H, hub_http  # noqa: E402
 from x_sched.kernel import solver  # noqa: E402
 from x_sched.kernel import xctl  # noqa: E402
 from x_sched.kernel.schema import Req, SlotV, TaskV  # noqa: E402
@@ -95,9 +95,9 @@ class DriveCapPinMigrateTests(unittest.TestCase):
         add_host(self.hub, 'node-bad', 'pool:shared', self.now, cards={'0': 80.0}, cpu=64, load1m=0.0, caps=['no_drive'])
         add_host(self.hub, 'node-good', 'pool:shared', self.now, cards={'0': 80.0}, cpu=32, load1m=4.0, caps=['drive'])
 
-        self.assertTrue(H.script_needs_drive('#!/bin/bash\nrclone copy gdrive-own:a /tmp/a\n'))
-        self.assertTrue(H.script_needs_drive('#!/bin/bash\npython3 run.py --rclone-conf /tmp/rclone-local.conf\n'))
-        self.assertFalse(H.script_needs_drive('#!/bin/bash\n# comment mentions rclone gdrive-own:\npython3 run.py\n'))
+        self.assertTrue(hub_snapshot.script_needs_drive('#!/bin/bash\nrclone copy gdrive-own:a /tmp/a\n'))
+        self.assertTrue(hub_snapshot.script_needs_drive('#!/bin/bash\npython3 run.py --rclone-conf /tmp/rclone-local.conf\n'))
+        self.assertFalse(hub_snapshot.script_needs_drive('#!/bin/bash\n# comment mentions rclone gdrive-own:\npython3 run.py\n'))
 
         # Job invoking rclone (no explicit requires_cap=drive!) must auto-require drive and skip node-bad
         rclone_script = (
@@ -234,7 +234,7 @@ class DriveCapPinMigrateTests(unittest.TestCase):
         self.assertIsNone(t3.pools)
         self.assertIn('pin_softened', t3.hdr)
 
-        att = H.Attempt(
+        att = schema.Attempt(
             id='api-soft-restore~1', task='api-soft-restore', host='other-1', slot='other-1/cpu',
             state='running', dispatched_ts=self.now, started_ts=self.now + 1,
         )
@@ -292,7 +292,7 @@ class DriveCapPinMigrateTests(unittest.TestCase):
         # why() exposes target_hosts and per-host rejection reason
         self.hub.snap = snap
         self.hub.publish(self.now, 0.0, 0)
-        w = H.why(self.hub, 'cpu-pin', unpin=True)
+        w = hub_http.why(self.hub, 'cpu-pin', unpin=True)
         self.assertEqual(w.get('target_hosts'), ['node-1'])
         n2_row = next(r for r in w['hosts'] if r['host'] == 'node-2')
         self.assertIn('not in target hosts', n2_row['reason'])

@@ -16,6 +16,7 @@ import time
 from typing import Any
 
 from ..cluster import cluster_json
+from ..kernel import script_paths
 from ..kernel.schema import header
 from ..kernel.secret_names import is_secret, looks_secret
 from ..kernel.workdir import placed
@@ -49,10 +50,8 @@ _CA_HELD_OUT = re.compile(r'^(tests?|test[-_.].*|.*[-_]tests?|holdout|held-?out)
 # Host-local absolute paths absent on Colab VMs (tasks should use $XP_WORK / $XP_DATA / relative paths)
 _CA_ABS = re.compile(r'(?<![\w$}.~-])/(data|storage|home|root|mnt|nfs|opt|srv|scratch|Users|media|public|share|workspace)(/|\b)')
 _CA_PATH = re.compile(r'[\w.$/{}~-]*/[\w.$/{}~-]*')
-# Relative $XP_WORK and $XP_DATA references inside scripts
-_CA_WORK = re.compile(r'\$\{?XP_WORK\}?/([\w./-]+)')
+# Relative $XP_DATA references inside scripts
 _CA_DATA = re.compile(r'\$\{?XP_DATA\}?/([\w.-]+)')
-_CA_BLOB = re.compile(r'\.(pt|pth|ckpt|safetensors|bin|npy|npz|h5|parquet|tar|zst|zip|gz|pkl|joblib|onnx)$', re.I)
 # Portable env fallback expressions (${XK_STAGE_...:-/storage/...}) are not hardcoded host paths
 _ENV_FALLBACK_RE = re.compile(r'\$\{(?:XK_STAGE_[A-Za-z0-9_]+|XP_STAGE_[A-Za-z0-9_]+|XP_DATA|XP_WORK|XP_PY):-[^}]+\}')
 
@@ -162,20 +161,19 @@ def colab_static_block(t, no_privacy=False, hard_exclude=(), red_patterns=(), he
     unaliased_abs = script_unaliased_abs_paths(text, hdr.get('path_aliases'))
     if unaliased_abs:
         return f'script references host absolute path {unaliased_abs[0]} (unavailable on Colab; use $XP_WORK/$XP_DATA)'
-    # Relative $XP_WORK reads are validated dynamically in colab_auto_check against relay/hub-host copies.
+    # Relative $XP_WORK reads are validated dynamically in auto_check against relay/hub-host copies.
     return ''
 
 
 def colab_work_reads(t):
     """Relative $XP_WORK input paths read by the task (excluding its own outputs and helper scripts)."""
-    from ..kernel import relay as _R
     hdr = t.hdr or {}
     try:
         decl = hdr.get('outputs') if hdr.get('outputs') is not None else (header(t.script or '').get('outputs') or [])
     except ValueError:
         decl = []
-    outs = _R.outputs_of(t.script, decl)
-    return [r for r in _R.inputs_of(t.script, outs, hdr.get('code') or [])[1] if r not in COLAB_HELPERS]
+    outs = script_paths.outputs_of(t.script, decl)
+    return [r for r in script_paths.inputs_of(t.script, outs, hdr.get('code') or [])[1] if r not in COLAB_HELPERS]
 
 
 def colab_denied(rel, extra=(), red_patterns=(), held_out=False):
@@ -323,7 +321,7 @@ class ColabProvider(Provider):
         return self._hub.fam_has_success(fam) if self._hub is not None else False
 
     # ------------------------------------------------------------ Provider interface methods
-    def colab_red_patterns(self):
+    def red_patterns(self):
         """Return configured Colab red-list patterns from hub cfg, live policy, and cluster settings."""
         pats = []
         for src in (
@@ -421,9 +419,6 @@ class ColabProvider(Provider):
             self._expiry_cache = (tnow, plan)
         return plan
 
-    def colab_expiry_plan(self, now=None):
-        return self.expiry_plan(policy=self._policy, now=now)
-
     def eligible(self, task: Any, ctx: dict | None = None) -> str:
         """Evaluate Colab eligibility using `ctx` (pools, req, policy, slot_max, extra_in, now, mode)."""
         c = ctx or {}
@@ -432,21 +427,21 @@ class ColabProvider(Provider):
             cp = (self._policy or {}).get('colab') or {}
         now = c.get('now')
         if c.get('mode') == 'hard' or 'colab' in (getattr(task, 'requires_cap', None) or ()):
-            return self.colab_hard_block(task, cp, now=now)
+            return self.hard_block(task, cp, now=now)
         pools = c.get('pools')
         rq = c.get('req', getattr(task, 'req', None))
         slot_max = float(c.get('slot_max', 0.0))
         extra_in = c.get('extra_in', ())
-        return self.colab_auto_check(task, pools, rq, cp, slot_max, extra_in=extra_in, now=now)
+        return self.auto_check(task, pools, rq, cp, slot_max, extra_in=extra_in, now=now)
 
     def prepare_run(self, task: Any, slot: Any, cmd: dict) -> dict:
         """Prepare agent `run` payload for a Colab slot."""
         if not self.matches_slot(slot):
             return cmd
         nfiles = list(cmd.get('needs_files') or [])
-        nfiles += [r for r in self.colab_needs(task) if r not in nfiles]
+        nfiles += [r for r in self.needs(task) if r not in nfiles]
         cmd['needs_files'] = nfiles
-        cmd['script'] = self.colab_script(task)
+        cmd['script'] = self.script_for(task)
         cmd['env'] = ''
         cmd['env_sha'] = ''
         cmd['env_path'] = ''
@@ -477,7 +472,7 @@ class ColabProvider(Provider):
         )
 
     # ------------------------------------------------------------ Colab-specific Hub logic
-    def colab_auto_failed(self, t, a, now):
+    def auto_failed(self, t, a, now):
         """Permanently disable auto-Colab for a family after a task-code failure on Colab (excluding transient stage/env errors)."""
         if (not t or self._pool_of().get(a.host) != COLAB_POOL or 'colab' in (t.requires_cap or []) or a.rc in (RC_STAGE, RC_ENV)
                 or not (a.state == 'failed' or (a.state == 'lost' and a.reason.startswith(('lost: needs_files', 'lost: code snapshot'))))):
@@ -488,12 +483,12 @@ class ColabProvider(Provider):
             return
         self.fail[fam] = dict(ts=round(now), task=t.id, attempt=a.id, line=t.line, reason=(a.reason or '')[:200],
                               kind='auto', blocked=True)
-        self.save_colab_fail()
+        self.save_fail()
         self._log('COLAB_AUTO_FAIL', family=fam, task=t.id, reason=(a.reason or '')[:200])
         self._alert(f"Family {fam} ({t.line}) failed on auto-Colab ({a.id}: {(a.reason or '')[:80]}); "
                     f"disabled auto-Colab for this family (local hosts unaffected). Reset after fixing: xctl family colab-reset {fam}")
 
-    def colab_stage_result(self, t, a, now):
+    def stage_result(self, t, a, now):
         """Track transient Colab stage/env/session failures with exponential backoff (10m..6h); clears on first normal run."""
         if not t or self._pool_of().get(a.host) != COLAB_POOL or a.state not in ('failed', 'lost', 'done'):
             return False
@@ -504,7 +499,7 @@ class ColabProvider(Provider):
         if not stage:
             if rec and rec.get('kind') in ('stage', 'env'):     # Remote task actually executed; clear stage/env backoff
                 self.fail.pop(fam)
-                self.save_colab_fail()
+                self.save_fail()
             return False
         if rec and rec.get('kind') == 'auto':
             return True                                    # Preserve permanent auto-Colab block
@@ -522,10 +517,10 @@ class ColabProvider(Provider):
         if n >= COLAB_STAGE_MAX or env:                 # Alert on env errors or repeated stage failures
             print(json.dumps(dict(event='COLAB_STAGE_BACKOFF', family=fam, msg=msg), ensure_ascii=False), flush=True)
             self._alert(msg)
-        self.save_colab_fail()
+        self.save_fail()
         return True
 
-    def colab_blocked(self, fam, auto=True, now=None):
+    def blocked(self, fam, auto=True, now=None):
         """Return True if family is currently blocked from Colab (auto=True includes permanent auto-fail; auto=False checks backoff only)."""
         rec = self.fail.get(fam)
         if not rec:
@@ -536,7 +531,7 @@ class ColabProvider(Provider):
             return (time.time() if now is None else now) < rec['until']
         return bool(rec.get('blocked', False))
 
-    def colab_block_text(self, fam, now=None):
+    def block_text(self, fam, now=None):
         r = self.fail.get(fam) or {}
         if r.get('kind') == 'auto':
             return f"family {fam} failed on auto-Colab ({r.get('reason', '')[:80]}); auto-Colab disabled; reset via xctl family colab-reset {fam}"
@@ -545,7 +540,7 @@ class ColabProvider(Provider):
         return (f"family hit {r.get('stage_n', COLAB_STAGE_MAX)} consecutive Colab {what} ({r.get('reason', '')[:60]}), "
                 + (f'backing off ({left / 60:.0f} min remaining)' if left > 0 else 'paused') + f'; reset via xctl family colab-reset {fam}')
 
-    def colab_work(self, t):
+    def work_dir(self, t):
         """The directory of a job in the workspace of the hub host, from where its files are sent to the VM."""
         return os.path.join(os.path.expanduser(self._cfg.get('colab_work', '~/workspace')), (t.hdr or {}).get('place') or '')
 
@@ -556,15 +551,15 @@ class ColabProvider(Provider):
             return rel in self._hub.code_members(sha)
         return bool(sha) and any(c and (rel == c or rel.startswith(c + '/')) for c in roots)
 
-    def colab_pkg_mib(self, t):
+    def package_mib(self, t):
         """Estimate Colab code bundle size in MiB (excluding Drive inputs), cached per task code signature."""
         hdr = t.hdr or {}
         code = sorted({x.strip().strip('/') for x in hdr.get('code') or [] if x and x.strip()})
-        extra = sorted({x.strip().strip('/') for x in list(hdr.get('needs_files') or []) + self.colab_needs(t, existing=False) if x and x.strip()})
+        extra = sorted({x.strip().strip('/') for x in list(hdr.get('needs_files') or []) + self.needs(t, existing=False) if x and x.strip()})
         key = (hdr.get('code_sha') or '', tuple(code), tuple(extra), hdr.get('place') or '')
         if key in self._pkg:
             return self._pkg[key]
-        snap, work = None, self.colab_work(t)
+        snap, work = None, self.work_dir(t)
         if hdr.get('code_sha') and os.path.exists(self._code_path(hdr['code_sha'])):
             try:
                 with tarfile.open(self._code_path(hdr['code_sha'])) as tf:
@@ -598,7 +593,7 @@ class ColabProvider(Provider):
         self._pkg[key] = None if tot is None else round(tot / 2**20, 1)
         return self._pkg[key]
 
-    def colab_needs(self, t, existing=True):
+    def needs(self, t, existing=True):
         """Relative $XP_WORK inputs to bundle from hub-host for Colab (excluding code snapshot)."""
         rels = list(colab_work_reads(t))
         if self._is_portable(t):
@@ -611,14 +606,14 @@ class ColabProvider(Provider):
             rels = [r for r in dict.fromkeys(rels) if not self._is_hard_excluded_text(r) and not _CA_CRED_ONLY.search(str(r)) and not is_secret(str(r))]
         else:
             deny = tuple(self._cfg.get('colab_deny_inputs') or ())
-            red_pats = self.colab_red_patterns()
+            red_pats = self.red_patterns()
             rels = [r for r in dict.fromkeys(rels) if not colab_denied(r, deny, red_pats, self._cfg.get('script_path_guard'))]
         if existing:
-            w = self.colab_work(t)
+            w = self.work_dir(t)
             rels = [r for r in rels if os.path.exists(os.path.join(w, r))]
         return rels
 
-    def colab_script(self, t):
+    def script_for(self, t):
         """Prepare script copy for Colab dispatch (inject # env=, # xk_code=, # xk_code_sha=, and rewrite aliased paths)."""
         text, add = t.script or '', []
         try:
@@ -645,7 +640,7 @@ class ColabProvider(Provider):
         at = 1 if lines and lines[0].startswith('#!') else 0
         return '\n'.join(lines[:at] + add + lines[at:])
 
-    def colab_env_block(self, tag):
+    def env_block(self, tag):
         """Verify locked env spec under envs/<tag>/ (lock.txt, python_version, probe.py, build_env.sh, and hosts.json) for Colab."""
         d = self._cfg.get('envs_dir') or os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'envs')
         miss = [f for f in ('lock.txt', 'python_version', 'probe.py') if not os.path.isfile(os.path.join(d, tag, f))]
@@ -660,13 +655,13 @@ class ColabProvider(Provider):
             pass
         return ''
 
-    def colab_hard_block(self, t, cp, now=None):
+    def hard_block(self, t, cp, now=None):
         """Hard eligibility checks required for all Colab tasks (both explicit and auto-eligible); returns '' if allowed."""
         if self._is_hard_excluded_task(t):
             return 'matches privacy_hard_exclude (blocked from Colab/Drive)'
         fam = t.family or t.id
-        if self.colab_blocked(fam, auto=False, now=now):
-            return self.colab_block_text(fam, now)
+        if self.blocked(fam, auto=False, now=now):
+            return self.block_text(fam, now)
         artifacts, replicas = self._artifacts(), self._replicas()
         for x in t.artifacts_in:            # Dataset artifacts must have a pool:drive replica; work:/env: inputs are relayed/rebuilt
             art = artifacts.get(x)
@@ -674,10 +669,10 @@ class ColabProvider(Provider):
                 return f'needs label {x} has no pool:drive replica (available on: {",".join(sorted(replicas.get(x, {}))) or "none"})'
         tag = self._env_tag(t)
         if tag:
-            eb = self.colab_env_block(tag)
+            eb = self.env_block(tag)
             if eb:
                 return eb
-        mib, cap = self.colab_pkg_mib(t), float(cp.get('max_upload_mib', COLAB_MAX_UPLOAD_MIB))
+        mib, cap = self.package_mib(t), float(cp.get('max_upload_mib', COLAB_MAX_UPLOAD_MIB))
         if mib is not None and mib > cap:
             return f'Colab code bundle is ~{mib:.0f} MiB > limit {cap:.0f} MiB (narrow # code= to source files; stage large files via Drive)'
         text = t.script or ''
@@ -685,7 +680,7 @@ class ColabProvider(Provider):
             return 'task uses vLLM which is not in default Colab image; install in script or declare # env=<tag> / # colab_env=<env>'
         return ''
 
-    def save_colab_fail(self):
+    def save_fail(self):
         if not self.fail_path:
             return
         tmp = self.fail_path + '.tmp'
@@ -696,12 +691,12 @@ class ColabProvider(Provider):
     def reset_family(self, family: str) -> dict:
         gone = self.fail.pop(family, None) if family else None
         if gone:
-            self.save_colab_fail()
+            self.save_fail()
             self._mark_dirty()
             self._log('COLAB_AUTO_RESET', family=family)
         return dict(family=family, reset=bool(gone), colab_fail=self.fail)
 
-    def colab_auto_check(self, t, pools, rq, cp, slot_max, extra_in=(), now=None):
+    def auto_check(self, t, pools, rq, cp, slot_max, extra_in=(), now=None):
         """Check automatic Colab overflow eligibility for a ready task; returns '' if eligible, else the first blocking reason."""
         if 'colab' in (t.requires_cap or []):
             return 'already declares requires_cap=colab (explicit Colab mode)'
@@ -714,9 +709,9 @@ class ColabProvider(Provider):
         if pools is not None and COLAB_POOL not in pools:
             return f'pinned to {sorted(pools)}, excluding pool:drive'
         fam = t.family or t.id
-        if self.colab_blocked(fam, now=now):
-            return self.colab_block_text(fam, now)
-        plan = self.colab_expiry_plan(now)
+        if self.blocked(fam, now=now):
+            return self.block_text(fam, now)
+        plan = self.expiry_plan(now=now)
         if cp.get('require_local_smoke') and plan.get('urgency', 0.0) < 0.50 and not self._fam_has_success(fam):
             return f'family {fam} has no local success sample yet (colab.require_local_smoke gate)'
         if not (rq.vram > 0 or t.exclusive):
@@ -727,7 +722,7 @@ class ColabProvider(Provider):
             return 'matches privacy_hard_exclude (blocked from Colab/Drive)'
         no_priv = self._no_privacy_rules()
         hard_ex = self._privacy_hard_exclude()
-        red_pats = () if no_priv else self.colab_red_patterns()
+        red_pats = () if no_priv else self.red_patterns()
         artifacts, replicas = self._artifacts(), self._replicas()
         for x in t.artifacts_in:
             art = artifacts.get(x)
@@ -774,7 +769,7 @@ class ColabProvider(Provider):
             if COLAB_RELAY_POOL not in reps and not (self._stageable(x, art) and any(self._relay_reachable(p) for p in reps)):
                 return f'input {x} is not on hub-host and cannot be relayed (replicas: {",".join(sorted(reps)) or "none"})'
             ok_rels += list(art.rels or [])
-        w = self.colab_work(t)
+        w = self.work_dir(t)
         for rel in r[2]:
             if not no_priv:
                 d = colab_denied(rel, deny, red_pats, self._cfg.get('script_path_guard'))
@@ -785,7 +780,7 @@ class ColabProvider(Provider):
             where, = placed(t.hdr, [rel])
             if not (any(where == o or where.startswith(o.rstrip('/') + '/') for o in ok_rels) or os.path.exists(os.path.join(w, rel))):
                 return f'script reads $XP_WORK/{rel}, which is missing on hub-host and has no registered upstream/static replica'
-        return self.colab_hard_block(t, cp, now)
+        return self.hard_block(t, cp, now)
 
     def drive_manifest(self, t):
         """Build Colab Drive input specs ('<remote_path>:data/<mount>') from pool:drive replicas (supports path@mount)."""

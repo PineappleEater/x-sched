@@ -16,11 +16,11 @@ from test_portable import Base, by_date
 
 from x_sched import cli, mcp_server
 from x_sched.client import hub_api, job_report
-from x_sched.kernel import hub_http, relay, workdir
+from x_sched.kernel import hub_http, relay, relay_commands, relay_runner, workdir
 from x_sched.kernel.runstats import err_kind
 
 
-WRITTEN = relay.WRITTEN
+WRITTEN = relay_commands.WRITTEN
 
 
 def put(base: str | Path, age: float = 0, **files: str) -> None:
@@ -47,9 +47,9 @@ class CheckTests(unittest.TestCase):
             os.utime(self.work / name, (time.time() - age,) * 2)
 
     def check(self, *rels: str, every_file: bool = False, **env: str) -> dict:
-        script = relay.manifest_script([("k", str(self.work), list(rels), False, 0, time.time() - 60, every_file)])
+        script = relay_commands.manifest_script([("k", str(self.work), list(rels), False, 0, time.time() - 60, every_file)])
         out = subprocess.run(["bash", "-s"], input=script, capture_output=True, text=True, timeout=30, env=dict(os.environ, **env))
-        return relay.parse_manifest(out.stdout)["k"]
+        return relay_commands.parse_manifest(out.stdout)["k"]
 
     def test_a_new_file_next_to_earlier_ones(self):
         res = self.check("results", "only-new/x.txt")
@@ -129,12 +129,12 @@ class CopyTests(Base):
         put(self.a, model="old")
         put(self.b, age=86400, model="new")
         put(self.b, metrics="0.9")
-        with mock.patch.object(relay, "WRITTEN", WRITTEN):
+        with mock.patch.object(relay_commands, "WRITTEN", WRITTEN):
             self.assertIn("another version of results/model.txt", self.copy(others_stay=True, generation=time.time() - 60)["err"])
             for started, rc in ((time.time() - 60, 0), (time.time() + 60, 6)):
-                script = relay.manifest_script([("k", self.b, ["results/model.txt"], False, 0, started)])
+                script = relay_commands.manifest_script([("k", self.b, ["results/model.txt"], False, 0, started)])
                 out = subprocess.run(["bash", "-s"], input=script, capture_output=True, text=True, timeout=30).stdout
-                self.assertEqual(relay.parse_manifest(out)["k"]["rc"], rc)
+                self.assertEqual(relay_commands.parse_manifest(out)["k"]["rc"], rc)
 
     def test_a_letter_with_an_accent(self):
         """A Mac stores it as two characters."""
@@ -266,7 +266,7 @@ class JobTests(Base):
 class LoginTests(unittest.TestCase):
     """The Hub logs in to a node to check its results and to copy them."""
 
-    def runner(self, refused: str, shared: bool) -> relay.Runner:
+    def runner(self, refused: str, shared: bool) -> relay_runner.Runner:
         td = tempfile.TemporaryDirectory()
         self.addCleanup(td.cleanup)
         self.calls = Path(td.name) / "calls"
@@ -283,10 +283,10 @@ exec sh -c "$command"
 """)
         ssh.chmod(0o755)
         for patch in (mock.patch.dict(os.environ, PATH=f"{td.name}{os.pathsep}{os.environ['PATH']}"), mock.patch.object(relay.time, "sleep"),
-                      mock.patch.object(relay.Runner, "use_shared", set())):
+                      mock.patch.object(relay_runner.Runner, "use_shared", set())):
             patch.start()
             self.addCleanup(patch.stop)
-        return relay.Runner()
+        return relay_runner.Runner()
 
     def logins(self) -> list[str]:
         return [line.split()[0] for line in self.calls.read_text().splitlines()]

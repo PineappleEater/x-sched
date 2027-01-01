@@ -25,10 +25,10 @@ x-sched consists of a Hub, which decides where jobs run, an agent on every node,
 
 **The Hub, in `x_sched/kernel/`**
 
-- `hub.py`: the main loop, and what happens to jobs and attempts in it. `hub_http.py`, `hub_array.py`, `hub_metrics.py`, `hub_rerun.py`, `hub_breaker.py` and `hub_drive.py` are parts of it: the HTTP API, job arrays, measurements, whether a job runs again, families on hold, and the limit for uploads to Google Drive.
+- `hub.py`: the main loop. Each `hub_*.py` next to it is one more part of the Hub, for example `hub_submit.py` for new jobs or `hub_outputs.py` for their results. [This table](#3-the-hub-x_schedkernel) has all of them.
 - `solver.py` and `solver_plugins.py`: where the next jobs run. A pure function of a snapshot.
 - `schema.py`: the database, and how `# key=value` headers become a job. `lifecycle.py`: the states of a job.
-- `portable.py`, `relay.py`, `resumable_transfer.py` and `remote_exec.py`: outputs, inputs and environments that move between nodes.
+- `relay.py`: copies files between nodes. `relay_commands.py` has the shell commands for it, `relay_runner.py` runs them over SSH, `relay_drive.py` goes over a cloud drive, and `resumable_transfer.py` and `remote_exec.py` continue after a lost connection. `script_paths.py`: which files a job reads and writes, judging by its script.
 - `workdir.py`, `job_env.py`, `env_locks.py` and `secret_names.py`: the directory and the environment variables of a job, and files that never leave your computer.
 - `machine_policy.py`, `policy_limits.py`, `vram_truth.py` and `elastic_yield.py`: the rules of a node, temporary limits, how much GPU memory a job really uses, and jobs that make room for others.
 - `runstats.py`, `provenance.py` and `hooks.py`: statistics of finished jobs, who submitted a job, and notifications.
@@ -87,23 +87,40 @@ All Hub task state changes go through `transition_task(task, to_state, now=..., 
 
 See [docs/concepts.md](concepts.md) for the full state transition diagram.
 
-## 3. Hub Control Plane and Subsystems (`x_sched/kernel/`)
+## 3. The Hub (`x_sched/kernel/`)
 
-The Hub runs a single-writer control loop backed by SQLite WAL (`schema.py:DB`, 6 core tables + periodic `VACUUM` + daily JSONL archival). Read endpoints serve the latest published immutable view (`hub.view`), while mutating API calls marshal onto the Hub main thread.
+The Hub is one process. Jobs, attempts and GPUs are in memory and in SQLite (`schema.py:DB`, in WAL mode), and only its main thread changes them. A request that changes something waits for that thread. All others read the view that was published last (`hub.view`), so they never wait for a round.
 
-The Hub is divided into these modules:
+The class `Hub` has these parts:
 
-| Module | Responsibility |
+| Module | What it does |
 |---|---|
-| `hub.py` | Main scheduling loop, round orchestration, attempt lifecycle, OOM escalation, pin softening, and pure-gate `--after` relaxation |
-| `hub_http.py` | HTTP/1.1 + HMAC-SHA256 server, loopback `/v1/health`, `/v1/why`, `/v1/task`, and singleton `hub.lock` (`flock`) adoption |
-| `hub_breaker.py` | `FamilyBreaker`: per-family failure circuit breaker (`import`, `code_missing`, `quick`, `repeat`, `perf`) with JSON hold persistence and debounced auto-resume |
-| `hub_drive.py` | `DriveLeaseCoordinator`: bounded concurrent cloud-storage write leases (`/v1/drive/leases`, `/v1/drive/lease`) and global/per-host 429 rate-limit backoff |
-| `hub_array.py` | `HubArrayMixin`: dynamic work-stealing TaskArray item leasing (`/v1/items/<task>`) and completion tracking |
-| `hub_metrics.py` | `HubMetricsMixin`: 14-day sample persistence, P95 VRAM/RAM/CPU calibration, paired slowdown tracking, `/v1/metrics`, and isolated `solver_shadow` evaluation |
-| `portable.py` & `relay.py` | Portable output verification, artifact registration, `tar -T` (`ARG_MAX`-safe) cross-pool transfers, SHA-256 verification, and environment builds |
+| `hub.py` | The main loop and the round: takes the snapshot, asks the solver, carries out its decisions, and publishes the view |
+| `hub_http.py` | The HTTP API with its HMAC-SHA256 signatures, `/v1/health`, `/v1/why` and `/v1/task`, and the lock that lets only one Hub run (`hub.lock`) |
+| `hub_uplink.py` | What the agents send: heartbeats, GPUs, and events of their attempts |
+| `hub_submit.py` | New jobs: what is refused, what gets a warning, and pins that become a mere preference (`pin_policy`) |
+| `hub_ops.py` | Cancel, retry, change, `xctl stage`, and families on hold |
+| `hub_snapshot.py` | Builds the `Snapshot` for the solver, and with it decides which jobs are ready |
+| `hub_calibration.py` | Books what earlier jobs of a family used (P95 of GPU memory, memory and CPU cores), lends idle CPU cores, and estimates when a family is done |
+| `hub_attempts.py` | The end of an attempt: done, again or failed. More GPU memory after an out-of-memory error, nodes that are ruled out, and jobs that can never start |
+| `hub_array.py` | Jobs with `# items=`: gives items to workers (`/v1/items/<task>`) and sees when the last one is done |
+| `hub_code.py` | The code that jobs bring along (`<sha>.tgz`) |
+| `hub_inputs.py` | What a job reads: outputs of other jobs, files in the workspace, and environments. Starts the copies that it needs |
+| `hub_outputs.py` | What a job wrote: checks it, registers it for other jobs, and sends it home |
+| `hub_relay.py` | Orders copies from `relay.py`, and registers what has arrived |
+| `hub_portable.py` | Jobs that may leave the node that they were pinned to (`/v1/portable`) |
+| `hub_privacy.py` | Jobs and files that have to stay where they are |
+| `hub_policy.py` | `policy.json`: who may use which GPU, the modes of the nodes, and the parameters of the solver |
+| `hub_metrics.py` | Keeps measurements for 14 days, goodput, advice, `/v1/metrics`, and the comparison of two ways to score |
+| `hub_breaker.py` | `FamilyBreaker`: puts a family on hold when its jobs keep failing in the same way, and resumes it when one succeeds |
+| `hub_drive.py` | `DriveLeaseCoordinator`: how many jobs may write to a cloud drive at the same time, and the pause after an HTTP 429 |
 | `env_locks.py` | Per-host environment identity: verified lock hash from `envs/<tag>/hosts.json` or the machine inventory, else the hash of `lock.txt` |
 | `hooks.py` | Pluggable `notify()` and `audit_log()` hooks with programmatic registration, `$XK_HOOKS_MODULE`, and JSONL sinks (`notify.jsonl`, `audit.jsonl`) |
+
+There are two ways to add a part:
+
+- **A class of its own, which the Hub holds**, for a topic that has a state of its own in a file of its own: `FamilyBreaker`, `DriveLeaseCoordinator` and `ColabProvider` (`hub.breaker`, `hub.drive`, `hub.colab`). It gets the settings and a few callbacks, and is tested without a Hub.
+- **A mixin**, for code that reads and writes jobs, attempts and GPUs. It is part of the class `Hub` and uses what the others define, but never imports `hub.py`. No two parts define the same method. `tests/test_hub_parts.py` checks both.
 
 ### Shadow-Mode Solver Evaluation
 

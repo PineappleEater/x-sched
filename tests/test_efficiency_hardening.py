@@ -22,7 +22,7 @@ XK = os.path.join(os.path.dirname(HERE), 'x_sched', 'kernel')
 SCRIPTS = os.path.join(os.path.dirname(XK), 'gates')
 
 from x_sched.client import hub_api, send_code
-from x_sched.kernel import hub as H  # noqa: E402
+from x_sched.kernel import hub as H, hub_http, relay_commands, relay_runner, schema, script_paths
 from x_sched.kernel import relay as R  # noqa: E402
 from x_sched.kernel import solver  # noqa: E402
 from x_sched.kernel.schema import DB, Req, Slot, Task  # noqa: E402
@@ -30,7 +30,7 @@ from own_home import setUpModule  # noqa: E402, F401
 from test_calib_pin import Base, run_att, round_, submit  # noqa: E402
 
 
-class LocalRunner(R.Runner):
+class LocalRunner(relay_runner.Runner):
     """Redirect any SSH alias to local bash for real tar/bash end-to-end tests."""
     def argv(self, alias, cmd='bash -s'):
         return ['bash', '-c', cmd] if cmd != 'bash -s' else ['bash', '-s']
@@ -44,14 +44,14 @@ class EfficiencyHardeningTests(Base):
             dst_d = os.path.join(td, 'dst')
             os.makedirs(os.path.join(src_d, 'many'), exist_ok=True)
             rels = []
-            # 220 files with long paths (~26 KB total) -> triggers _needs_tar_list + bash -s + tar -T
+            # 220 files with long paths (~26 KB total) -> triggers needs_file_list + bash -s + tar -T
             for i in range(220):
                 name = f'many/unit_{i:04d}_' + ('a' * 95) + '.txt'
                 p = os.path.join(src_d, name)
                 with open(p, 'w') as f:
                     f.write(f'payload-{i}\n')
                 rels.append(name)
-            self.assertTrue(R._needs_tar_list(rels))
+            self.assertTrue(relay_commands.needs_file_list(rels))
             cfg = dict(
                 pools={'pool:a': {'ssh': ''}, 'pool:b': {'ssh': ''}},
                 relay=dict(
@@ -162,7 +162,7 @@ class EfficiencyHardeningTests(Base):
         self.hub.pool_of['colab'] = 'pool:drive'
         cp = {'enabled': True, 'auto': True, 'require_local_smoke': True}
         t = submit(self.hub, 'freshfam-f0', self.now, gpu_gib=8, cpu=4)
-        why1 = self.hub.colab_auto_check(t, None, t.req, cp, 22.0, (), self.now)
+        why1 = self.hub.colab.auto_check(t, None, t.req, cp, 22.0, (), self.now)
         self.assertIn('require_local_smoke', why1)
         # Once one member finishes locally, smoke gate clears
         a_ok = run_att(self.hub, t, 'a/0', self.now - 120, receipt=dict(vram_peak_gib=5.0, cpu_cores_avg=1.0))
@@ -172,8 +172,8 @@ class EfficiencyHardeningTests(Base):
         t2 = submit(self.hub, 'freshfam-f1', self.now, gpu_gib=8, cpu=4)
         a_col = run_att(self.hub, t2, 'colab/0', self.now - 30)
         a_col.state, a_col.rc, a_col.reason = 'failed', 42, 'rc=42'
-        self.assertTrue(self.hub.colab_stage_result(t2, a_col, self.now))
-        self.assertTrue(self.hub.colab_blocked(t2.family, auto=False, now=self.now))
+        self.assertTrue(self.hub.colab.stage_result(t2, a_col, self.now))
+        self.assertTrue(self.hub.colab.blocked(t2.family, auto=False, now=self.now))
 
     def test_gc_code_snapshots_preserves_active_deletes_old(self):
         cdir = tempfile.mkdtemp(prefix='xk_codegc_')
@@ -271,7 +271,7 @@ class Round2ComputeUtilization(Base):
         from x_sched.kernel import agent as A
         self.hub.slots['a/0'].vram = 80.0
         t = submit(self.hub, 'eval-lowcpu-s1', self.now, gpu_gib=40, cpu=16)
-        self.hub.fam[(H.fam_key(t), '24g')] = dict(vram=[8.0, 9.0, 10.0], cpu=[1.0, 1.1, 1.2])
+        self.hub.fam[(schema.fam_key(t), '24g')] = dict(vram=[8.0, 9.0, 10.0], cpu=[1.0, 1.1, 1.2])
         s = round_(self.hub, self.now)
         # 1. apply() dispatches calibrated cpu=4, cpu_calibrated=True, and +25% buffered VRAM limit (not raw 40G/16-core)
         self.hub.apply(H.solver.Decision('run', t.id, 'a/0'), self.now)
@@ -322,11 +322,11 @@ class Round2ComputeUtilization(Base):
             'PYTHONPATH="$XP_WORK/tools/scripts:$XP_WORK/lib" "$XP_PY" run.py '
             '--data "$XP_WORK/frozen/val.json" --out "$XP_WORK/out/res"\n'
         )
-        _, inp = R.inputs_of(script, ['out/res'])
+        _, inp = script_paths.inputs_of(script, ['out/res'])
         self.assertEqual(inp, ['frozen/val.json'])
         # While cooling, do not dispatch stale stage/run; why reports cooling instead of fits now
         self.hub.cfg['solver'] = {'allow_stage': True}
-        self.hub.artifacts['work-static:sm:foo'] = H.Artifact('work-static:sm:foo', bytes=1024, kind='work-static', rels=['foo'])
+        self.hub.artifacts['work-static:sm:foo'] = schema.Artifact('work-static:sm:foo', bytes=1024, kind='work-static', rels=['foo'])
         self.hub.replicas['work-static:sm:foo'] = {'pool:a': '$XP_WORK'}
         self.hub.port_cool[('work-static:sm:foo', 'pool:b')] = self.now + 600
         self.hub.port_err[('work-static:sm:foo', 'pool:b')] = 'sha mismatch'
@@ -334,7 +334,7 @@ class Round2ComputeUtilization(Base):
                    needs=['work-static:sm:foo'])
         s = round_(self.hub, self.now)
         self.assertEqual(H.solver.solve(s, self.now), [])
-        w = H.why(self.hub, t.id)
+        w = hub_http.why(self.hub, t.id)
         hb = {r['host']: r['reason'] for r in w['hosts']}['b']
         self.assertIn('cooling', hb)
         self.assertIn('sha mismatch', hb)
@@ -477,18 +477,18 @@ class Round3NorthStar(Base):
         self.assertEqual(ts.pools, ['pool:a'])
         # why() surfaces pin_softened details
         round_(self.hub, self.now)
-        w = H.why(self.hub, tf.id)
+        w = hub_http.why(self.hub, tf.id)
         self.assertIn('pin_softened', w)
 
     def test_perf_family_hold_not_blindly_autoresumed(self):
         r = self.hub.op_family('slow-fam', 'hold', reason='gpu_idle_guard: idle', kind='perf')
         self.assertTrue(r['held'])
-        self.assertEqual(self.hub.fam_hold['slow-fam']['kind'], 'perf')
+        self.assertEqual(self.hub.breaker.fam_hold['slow-fam']['kind'], 'perf')
         t = submit(self.hub, 'slow-fam-f0', self.now, gpu_gib=8)
         t.family = 'slow-fam'
-        a = H.Attempt('slow-fam-f0~1', t.id, 'a', 'a/0', '0', 'done', self.now, self.now, self.now + 60, rc=0)
-        self.hub.family_autoresume(t, a, self.now + 60)
-        self.assertIn('slow-fam', self.hub.fam_hold, 'kind=perf hold must not auto-release on an arbitrary rc=0')
+        a = schema.Attempt('slow-fam-f0~1', t.id, 'a', 'a/0', '0', 'done', self.now, self.now, self.now + 60, rc=0)
+        self.hub.breaker.autoresume(t, a, self.now + 60)
+        self.assertIn('slow-fam', self.hub.breaker.fam_hold, 'kind=perf hold must not auto-release on an arbitrary rc=0')
 
     def test_runtime_env_guards_tf32_and_colab_telemetry(self):
         import threading

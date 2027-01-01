@@ -1,4 +1,4 @@
-"""Unit tests for x_sched.kernel.runstats (key parity with hub, family/link/node stats, archive cache)."""
+"""Unit tests for x_sched.kernel.runstats (family keys, family/link/node stats, archive cache)."""
 import json
 import os
 import sys
@@ -26,15 +26,15 @@ def att(aid, tid, state="done", host="node-a", slot="node-a/0", start=NOW - DAY,
                                    receipt=dict(vram_peak_gib=vram, gpu_busy_ratio=busy, cpu_cores_avg=cpu, host_pss_peak_gib=ram)))
 
 
-class KeyParity(unittest.TestCase):
-    def test_calib_and_pack_key_match_hub(self):
-        for fam in ("vision-sg19-r3-pf", "sm795-raw20-main-q35-9b", "x-m3-f2:pack4", ""):
-            self.assertEqual(RS.calib_key(fam), H.calib_key(fam))
+class FamilyKeys(unittest.TestCase):
+    def test_numbers_become_hashes_and_versions_stay(self):
+        for fam, want in {"vision-sg19-r3-pf": "vision-sg#-r3-pf", "sm795-raw20-main-q35-9b": "sm#-raw#-main-q#-#b", "x-v2-m3-f2:pack4": "x-v2-m#-f#:pack4", "": ""}.items():
+            self.assertEqual(schema.calib_key(fam), want)
+
+    def test_a_row_of_the_database_has_the_key_of_its_task(self):
         for packed in (0, 1, 4):
-            t = schema.Task(id="a-s1", line="l", script="", family="fam-N", hdr={"packed": packed}) if hasattr(schema, "Task") else None
-            if t is None:
-                self.skipTest("schema.Task unavailable")
-            self.assertEqual(RS.fam_key_of(dict(id=t.id, family=t.family, hdr=t.hdr)), H.fam_key(t))
+            t = schema.Task(id="a-s1", line="l", script="", family="fam-N", hdr={"packed": packed})
+            self.assertEqual(RS.fam_key_of(dict(id=t.id, family=t.family, hdr=t.hdr)), schema.fam_key(t))
 
 
 class BuildStats(unittest.TestCase):
@@ -58,10 +58,10 @@ class BuildStats(unittest.TestCase):
     def test_measured_estimates_and_override_events(self):
         stats = RS.build_stats(self.tasks, self.atts, [], self.tiers, {}, [], [], NOW)
         h = H.Hub.__new__(H.Hub)
-        h.log = mock.Mock()
+        h.log, h._runstats_warned = mock.Mock(), {}
         t = schema.Task(id="vision-a-s8", line="vision", script="", family="vision-a",
                         est_s=1200, req=schema.Req(8), hdr={"_measured_vram": True})
-        entry = stats["families"][H.fam_key(t)]
+        entry = stats["families"][schema.fam_key(t)]
         self.assertEqual(h._measured_estimates(t, t.req, {}, adjust_vram=True), (1200, t.req))
         duration, req = h._measured_estimates(t, t.req, entry, adjust_vram=True)
         self.assertEqual((duration, req.vram), (5400, 24))

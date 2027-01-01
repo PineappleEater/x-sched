@@ -11,7 +11,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Callable, Sequence
 
-from ..kernel import solver
+from ..kernel import solver, solver_plugins
 from ..kernel.schema import Req, RunV, SlotV, Snapshot, TaskV
 from .metrics import SimMetrics, TaskRecord, compute_metrics
 from .trace import Trace, TraceTask
@@ -156,7 +156,7 @@ def _true_sm(task: TraceTask, measured_gb: float | None, eff_params: dict) -> fl
         return max(0.0, min(1.0, float(task.req.sm)))
     if task.kind in solver.HEAVY_KINDS:
         return float(eff_params["default_compute_sm"])
-    if task.kind in solver.FILL_KINDS:
+    if task.kind in solver_plugins.FILL_KINDS:
         return 0.35
     return float(eff_params["sm_unknown"])
 
@@ -436,7 +436,7 @@ def simulate(
                 if cand > now + _EPS and cand < best:
                     best = cand
             if drive_hosts and r.host in drive_hosts:
-                cand = r.started_ts + solver.COLAB_STABLE_S
+                cand = r.started_ts + solver_plugins.COLAB_STABLE_S
                 if cand > now + _EPS and cand < best:
                     best = cand
 

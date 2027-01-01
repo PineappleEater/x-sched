@@ -79,7 +79,7 @@ class ContainerVramAndEgressTests(unittest.TestCase):
         self.assertEqual(t.hdr.get('measured_estimates_exempt'), '1')
         hub = H.Hub.__new__(H.Hub)
         hub.log = mock.Mock()
-        hub.cfg = {}
+        hub.cfg, hub._runstats_warned = {}, {}
         entry = {'dur_s': {'p50': 3600}, 'vram_gib': {'p95': 37.0, 'n': 9}}
         t.hdr['_measured_vram'] = True
         self.assertEqual(hub._measured_estimates(t, t.req, entry, adjust_vram=True)[1].vram, 22.0)

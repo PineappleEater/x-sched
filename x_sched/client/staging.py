@@ -11,7 +11,7 @@ import subprocess
 import sys
 
 from ..cluster import cluster_json
-from ..kernel import agent, relay
+from ..kernel import agent, relay_runner
 from ..perf_kit import pagecache_warm
 from . import hub_api
 
@@ -89,7 +89,7 @@ def _measure_on(node, path):
             'p = sys.argv[1]\n'
             'size = sum(os.path.getsize(os.path.join(d, f)) for d, _, fs in os.walk(p) for f in fs) if os.path.isdir(p) else os.path.getsize(p)\n'
             'print(json.dumps(dict(sha=tree_sha256(p), size=size, path=os.path.abspath(p))))\n')
-    runner = relay.Runner()
+    runner = relay_runner.Runner()
     rc, out, err = runner.run(runner.argv(node, checksum_command(path)), input=code, timeout=3600)
     if rc:
         raise SystemExit(f'remote checksum failed on {node}: {err[-400:]}')

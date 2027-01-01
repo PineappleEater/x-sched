@@ -25,9 +25,8 @@ import unittest
 from unittest import mock
 
 
-from x_sched.kernel import agent as A  # noqa: E402
-from x_sched.kernel import hub as H  # noqa: E402
-from x_sched.kernel import solver  # noqa: E402
+from x_sched.kernel import agent as A, hub_attempts
+from x_sched.kernel import solver, solver_plugins  # noqa: E402
 from x_sched.kernel.schema import Artifact, HostV, Req, RunV, SlotV, Snapshot, TaskV  # noqa: E402
 from x_sched.providers.colab import colab_static_block  # noqa: E402
 from test_calib_pin import add_host, mk_hub, run_att, submit  # noqa: E402
@@ -203,7 +202,7 @@ class FullPoolPortabilityHubTests(unittest.TestCase):
             self.assertEqual(self.hub.tasks[f'env-hard-{i}'].hdr.get('env'), '', body)
 
     def test_oom_quota_exact_single_hop_escalation(self):
-        self.assertEqual(H.GPU_OOM_MAX, 2)
+        self.assertEqual(hub_attempts.GPU_OOM_MAX, 2)
         t = submit(self.hub, 'oom-q1', self.now, gpu_gib=14.0, kind='eval')
         a = run_att(self.hub, t, 'a/0', self.now - 300, receipt=dict(vram_peak_gib=20.0))
         self.hub.end_attempt(a, 1, self.now, 'GPU_OOM: OOM_QUOTA(52.9G/35.2G) process killed')
@@ -366,7 +365,7 @@ class ColabExpiryAndNoPrivacyTests(unittest.TestCase):
                 ],
             }
         }
-        plan = self.hub.colab_expiry_plan(self.now)
+        plan = self.hub.colab.expiry_plan(now=self.now)
         self.assertGreaterEqual(plan['urgency'], 0.85)
         self.assertEqual(plan['score_mult'], 0.005)
         self.assertTrue(plan['burn'])
@@ -387,7 +386,7 @@ class ColabExpiryAndNoPrivacyTests(unittest.TestCase):
         t_auto = TaskV(
             id='t_auto', line='line-a', req=Req(12.0, 0.0, 4.0, 16.0),
             priority=5, submit_ts=1.0, pools=None, privacy_tier='normal',
-            requires_cap=frozenset({'colab', solver.COLAB_AUTO}), kind='eval', family='t_auto',
+            requires_cap=frozenset({'colab', solver_plugins.COLAB_AUTO}), kind='eval', family='t_auto',
         )
         s = Snapshot(slots=slots, hosts={h.name: h for h in hosts}, tasks=[t_auto], running=running, params=params)
         decs = [d for d in solver.solve(s, now=self.now) if d.kind == 'run']
@@ -396,7 +395,7 @@ class ColabExpiryAndNoPrivacyTests(unittest.TestCase):
 
         # Far-out tranche only -> gentle pacing, NOT emergency A100 burn
         self.hub.policy['colab']['tranches'] = [{'id': 'b2', 'remaining_cu': 200.0, 'expires_at': exp_far}]
-        plan_far = self.hub.colab_expiry_plan(self.now)
+        plan_far = self.hub.colab.expiry_plan(now=self.now)
         self.assertLess(plan_far['urgency'], 0.35)
         self.assertFalse(plan_far['burn'])
         self.assertFalse(plan_far['open_a100'])
@@ -478,10 +477,10 @@ class ColabExpiryAndNoPrivacyTests(unittest.TestCase):
         tv = next(x for x in snap.tasks if x.id == 'open-all-job')
         self.assertIsNone(solver.effective_pools(snap, tv))
 
-        # 4. colab_auto_check passes & colab_script rewrites hardcoded path -> $XP_DATA/sealed_ds
-        self.assertEqual(self.hub.colab_why.get('open-all-job'), '')
-        self.assertIn('open-all-job', self.hub.colab_auto)
-        cscript = self.hub.colab_script(t)
+        # 4. auto_check passes & script_for rewrites hardcoded path -> $XP_DATA/sealed_ds
+        self.assertEqual(self.hub.colab.why.get('open-all-job'), '')
+        self.assertIn('open-all-job', self.hub.colab.auto)
+        cscript = self.hub.colab.script_for(t)
         self.assertIn('--data="$XP_DATA/sealed_ds/cohort.csv"', cscript)
 
         # 5. colab.safe_rel allows test/private/mimic when no_privacy_rules=True, still blocks .ssh/id_ed25519
@@ -541,8 +540,8 @@ class ColabExpiryAndNoPrivacyTests(unittest.TestCase):
         snap = self.hub.build_snapshot(self.now)
         tv = next(x for x in snap.tasks if x.id == 'pii-raw-job')
         self.assertEqual(solver.effective_pools(snap, tv), frozenset({'pool:a'}))
-        self.assertNotIn('pii-raw-job', self.hub.colab_auto)
-        self.assertTrue(self.hub.colab_hard_block(t, self.hub.policy['colab'], self.now))
+        self.assertNotIn('pii-raw-job', self.hub.colab.auto)
+        self.assertTrue(self.hub.colab.hard_block(t, self.hub.policy['colab'], self.now))
         self.hub.relay.enabled = True
         self.hub.relay.rc['drive_auto_archive_runs'] = True
         fake_art = schema.Artifact('work:pii-raw-job', 'abc', 123, 'restricted', 'work', ['pool:a'], rels=['out.json'])

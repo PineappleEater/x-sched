@@ -23,6 +23,12 @@ WHOLE_KINDS = frozenset({'train-large', 'llm-serve'})                   # Reques
 FILL_KINDS = frozenset({'eval', 'api'})                                 # Prefer spare VRAM on busy cards when heavy jobs wait
 
 
+def task_kind(t):
+    """Return normalized task kind (# kind=), or '' if undeclared or unrecognized."""
+    k = str((t.hdr or {}).get('kind') or '').strip().lower()
+    return k if k in KINDS else ''
+
+
 def _max_fit(caps_asc, reqs_asc):
     """1D capacity max-matching between sorted-ascending empty-card VRAMs and pending heavy VRAM demands."""
     i = m = 0

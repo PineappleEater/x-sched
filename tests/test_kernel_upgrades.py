@@ -15,7 +15,7 @@ import urllib.request
 from pathlib import Path
 
 
-from x_sched.kernel import hub as H
+from x_sched.kernel import hub as H, schema
 from x_sched.kernel import hub_http
 from x_sched.kernel import resumable_transfer as rt
 from x_sched.kernel import runstats
@@ -73,7 +73,7 @@ class CoarseSlowdownAndCpuCalibrationTests(PortableBase):
             tid = f"t-solo-{subj}"
             tasks[tid] = dict(
                 id=tid, line="vision", family=f"vision-ds-subject{subj}-gpu", fkey=f"vision-ds-subject{subj}-gpu",
-                fam=runstats.calib_key(f"vision-ds-subject{subj}-gpu"), kind="eval", gpu_gib=8.0,
+                fam=schema.calib_key(f"vision-ds-subject{subj}-gpu"), kind="eval", gpu_gib=8.0,
             )
             attempts.append(dict(
                 id=f"a-solo-{subj}", task=tid, host="node-a", slot="node-a/0", state="done", rc=0,
@@ -85,7 +85,7 @@ class CoarseSlowdownAndCpuCalibrationTests(PortableBase):
                 tid = f"t-pair-{subj}"
                 tasks[tid] = dict(
                     id=tid, line="vision", family=f"vision-ds-subject{subj}-gpu", fkey=f"vision-ds-subject{subj}-gpu",
-                    fam=runstats.calib_key(f"vision-ds-subject{subj}-gpu"), kind="eval", gpu_gib=8.0,
+                    fam=schema.calib_key(f"vision-ds-subject{subj}-gpu"), kind="eval", gpu_gib=8.0,
                 )
                 attempts.append(dict(
                     id=f"a-pair-{subj}", task=tid, host="node-a", slot="node-a/0", state="done", rc=0,
@@ -94,7 +94,7 @@ class CoarseSlowdownAndCpuCalibrationTests(PortableBase):
 
         stats = runstats.build_stats(tasks, attempts, [], tiers, {}, [], [], now=t0 + 5000)
         ps = stats["paired_slowdown_fallback"]
-        ck = runstats.calib_key("vision-ds-subject99-gpu")
+        ck = schema.calib_key("vision-ds-subject99-gpu")
         self.assertAlmostEqual(ps["80g"]["_coarse"][ck][ck], 1.4, places=2)
         self.assertAlmostEqual(ps["80g"]["_kind"]["eval"]["eval"], 1.4, places=2)
         self.assertGreater(stats["coarse"][ck]["cpu_avg_p95"], 1.0)
@@ -114,7 +114,7 @@ class CoarseSlowdownAndCpuCalibrationTests(PortableBase):
         self.assertAlmostEqual(st._sharing_factor(t_new, slot, 0.8), 1.60, places=3)
 
     def test_hub_coarse_fallback_and_cpu_soft_calibration(self):
-        ck = H.calib_key("vision-ds-subject99-gpu")
+        ck = schema.calib_key("vision-ds-subject99-gpu")
         self.hub._runstats_cache = (
             self.now,
             {

@@ -10,7 +10,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from test_portable import FakeSSH as FakeRunner, R
+from test_portable import FakeSSH as FakeRunner
+from x_sched.kernel import relay as R, relay_drive
 
 class Base(unittest.TestCase):
     def setUp(self):
@@ -126,7 +127,7 @@ class ResumableRelay(Base):
         packed.write_bytes(payload)
         args = ('pool:a', 'pool:b', 'a', 'b', shlex.quote(str(packed)), shlex.quote(str(part)),
                 hashlib.sha256(payload).hexdigest(), len(payload))
-        with patch.object(R, 'DRIVE_SEGMENT_BYTES', 32768):
+        with patch.object(relay_drive, 'DRIVE_SEGMENT_BYTES', 32768):
             rc, n, _, err = self.rl._resume_via_drive(*args)
             self.assertEqual(rc, 1, err)
             packed.unlink()  # no second upload can succeed after the source is gone

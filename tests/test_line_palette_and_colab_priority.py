@@ -8,7 +8,7 @@ from pathlib import Path
 from unittest import mock
 
 from x_sched.kernel import agent as A
-from x_sched.kernel import solver
+from x_sched.kernel import solver, solver_plugins
 from x_sched.kernel.schema import HostV, Req, SlotV, Snapshot, TaskV
 from x_sched.panel import line_palette as lp
 
@@ -74,7 +74,7 @@ class TestColabBurnPriority(unittest.TestCase):
             id="portable-eval", line="vision", priority=5,
             req=Req(18.0, 0.5, 4.0, 16.0), submit_ts=now - 30.0,
             pools=None, privacy_tier="normal",
-            requires_cap=frozenset({solver.COLAB_CAP, solver.COLAB_AUTO}),
+            requires_cap=frozenset({solver_plugins.COLAB_CAP, solver_plugins.COLAB_AUTO}),
             est_s=3600.0, kind="eval", family="portable-eval",
         )
         # 1) When local-a/0 is idle (state=='up') and Colab is only acquirable/booting,
@@ -113,7 +113,7 @@ class TestColabBurnPriority(unittest.TestCase):
             id="bg-filler", line="vision", priority=9,
             req=Req(18.0, 0.5, 4.0, 16.0), submit_ts=now - 30.0,
             pools=None, privacy_tier="normal", filler=True,
-            requires_cap=frozenset({solver.COLAB_CAP, solver.COLAB_AUTO}),
+            requires_cap=frozenset({solver_plugins.COLAB_CAP, solver_plugins.COLAB_AUTO}),
             est_s=3600.0, kind="eval", family="bg-filler",
         )
         snap_f = Snapshot(

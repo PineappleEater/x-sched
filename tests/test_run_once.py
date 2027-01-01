@@ -16,9 +16,8 @@ from test_calib_pin import Base, add_host, run_att, submit
 
 from x_sched import cli, mcp_server
 from x_sched.client import hub_api, job_command, job_report
-from x_sched.kernel import agent as A
+from x_sched.kernel import agent as A, hub_attempts
 from x_sched.kernel import elastic_yield, hub_http, machine_policy, schema
-from x_sched.kernel.hub_rerun import EARLY_S
 from x_sched.kernel.schema import Attempt, Req, Slot
 from x_sched.panel import server
 
@@ -55,20 +54,20 @@ class RunOnceTests(Base):
     def test_an_early_failure_because_the_node_lacks_something(self):
         for i, (rc, reason) in enumerate(((1, "IMPORT_ERR: ModuleNotFoundError: No module named 'x'"), (127, "rc=127: foo: command not found"),
                                           (1, "CODE_MISSING_FILE: d.csv | FileNotFoundError: d.csv"))):
-            t = self.end(rc, reason, EARLY_S - 1, name=f"early{i}")
+            t = self.end(rc, reason, hub_attempts.EARLY_S - 1, name=f"early{i}")
             self.assertEqual((t.state, t.pools, list(t.status.excluded)), ("pending", ["pool:b"], ["a"]), "tried on the other node")
-            self.assertEqual(self.end(rc, reason, EARLY_S, name=f"late{i}").state, "failed")
+            self.assertEqual(self.end(rc, reason, hub_attempts.EARLY_S, name=f"late{i}").state, "failed")
             self.assertEqual(self.end(rc, reason, name=f"only{i}", pools=["pool:a"]).state, "failed", "there is no other node")
 
     def test_memory_problems_are_sorted_out_early_only(self):
         oom = "GPU_OOM: OOM_QUOTA(7.9G/8G) CUDA out of memory. 8.00 GiB allowed"
-        t = self.end(1, oom, EARLY_S - 1)
+        t = self.end(1, oom, hub_attempts.EARLY_S - 1)
         self.assertEqual((t.state, t.req.vram), ("pending", 12.0))
-        late = self.end(1, oom, EARLY_S, name="late")
+        late = self.end(1, oom, hub_attempts.EARLY_S, name="late")
         self.assertEqual((late.state, late.req.vram), ("failed", 8.0))
-        self.assertEqual(self.end(1, oom, EARLY_S, name="goes-on", resumable="1").req.vram, 12.0)
+        self.assertEqual(self.end(1, oom, hub_attempts.EARLY_S, name="goes-on", resumable="1").req.vram, 12.0)
         self.assertEqual(self.end(143, "HOST_OOM_PREVENTED", name="ram").state, "pending")
-        self.assertEqual(self.end(143, "HOST_OOM_PREVENTED", EARLY_S, name="ram-late").state, "failed")
+        self.assertEqual(self.end(143, "HOST_OOM_PREVENTED", hub_attempts.EARLY_S, name="ram-late").state, "failed")
 
     def test_a_job_that_x_sched_stopped_waits_for_its_turn(self):
         self.assertEqual(self.end(143, "killed", 9000, state="stopped").state, "pending")

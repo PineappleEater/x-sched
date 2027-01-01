@@ -7,7 +7,7 @@ import tempfile
 import time
 import unittest
 
-from x_sched.kernel import hub as H  # noqa: E402
+from x_sched.kernel import hub as H, hub_http  # noqa: E402
 from x_sched.kernel.schema import Attempt, Slot, family  # noqa: E402
 
 
@@ -162,19 +162,19 @@ class Pins(Base):
         round_(self.hub, self.now)
         v = self.hub.view['tasks']['pinned-s1']
         self.assertEqual((v['pins'], v['pin_no_reason']), (['pool:a'], True))
-        w = H.why(self.hub, 'pinned-s1', unpin=True)
+        w = hub_http.why(self.hub, 'pinned-s1', unpin=True)
         self.assertIn('missing pin_reason', w['pin_warning'])
         self.assertEqual(w['unpinned_fits'], [])                                   # b lacks data replica: not an unpinned fit
         submit(self.hub, 'pinned2-s1', self.now, gpu_gib=4, machines=['a'])
         round_(self.hub, self.now)
-        self.assertEqual(H.why(self.hub, 'pinned2-s1', unpin=True)['unpinned_fits'], ['b'])
-        self.assertNotIn('unpinned_fits', H.why(self.hub, 'pinned2-s1'))
+        self.assertEqual(hub_http.why(self.hub, 'pinned2-s1', unpin=True)['unpinned_fits'], ['b'])
+        self.assertNotIn('unpinned_fits', hub_http.why(self.hub, 'pinned2-s1'))
 
     def test_pin_with_reason_not_marked(self):
         submit(self.hub, 'why-s1', self.now, gpu_gib=4, machines=['a'], pin_reason='debug_single_host: repro only on a')  # Reason must be a pin_policy enum
         round_(self.hub, self.now)
         self.assertFalse(self.hub.view['tasks']['why-s1']['pin_no_reason'])
-        self.assertNotIn('pin_warning', H.why(self.hub, 'why-s1'))
+        self.assertNotIn('pin_warning', hub_http.why(self.hub, 'why-s1'))
 
 
 class AutoUnpin(Base):
@@ -188,7 +188,7 @@ class AutoUnpin(Base):
         round_(self.hub, self.now)
         self.assertEqual(t.pools, ['pool:a'])
         self.assertFalse(self.hub.view['tasks']['stay-s1']['pin_no_reason'])
-        self.assertNotIn('pin_warning', H.why(self.hub, 'stay-s1'))
+        self.assertNotIn('pin_warning', hub_http.why(self.hub, 'stay-s1'))
 
     def old(self, name, **hdr):
         t = submit(self.hub, name, self.now, gpu_gib=4, **hdr)

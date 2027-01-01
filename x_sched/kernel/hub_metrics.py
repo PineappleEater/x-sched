@@ -1,24 +1,18 @@
-"""Sample persistence, resource calibration, goodput/MFU publishing, and live advice mixin extracted from `hub.py`."""
+"""Measurements that outlast a restart, goodput, advice, and the comparison with a second way to score."""
 from __future__ import annotations
 
 import collections
 import dataclasses
 import json
-import math
 import os
 import time
 import traceback
 
-from . import runstats, solver
-from .schema import GPU_CPU_MIN, Req, TERMINAL
-
 from ..gates import goodput as GP
+from . import solver
+from .hub_calibration import CARD_UTIL_S
+from .schema import ALIVE, TERMINAL
 
-ALIVE = ('starting', 'running')
-FAM_MIN_RUN_S = 600.0
-FAM_RAM_MARGIN = 1.2
-FAM_CPU_MARGIN = 1.5
-CARD_UTIL_S = 120.0
 SAMPLES_KEEP_S = 14 * 86400.0
 SAMPLES_FLUSH_S = 60.0
 SHADOW_DIFF_CAP = 50
@@ -33,9 +27,17 @@ def _dispatched_runs(decisions):
     }
 
 
-def _fam_key(t):
-    k = int((t.hdr or {}).get('packed') or 0)
-    return f'{t.family}:pack{k}' if k > 1 else t.family
+def new_shadow_counters() -> dict:
+    return dict(
+        rounds=0,
+        diff_rounds=0,
+        error_rounds=0,
+        active_ms_sum=0.0,
+        shadow_ms_sum=0.0,
+        recent_diffs=collections.deque(maxlen=SHADOW_DIFF_CAP),
+        active_scoring='',
+        shadow_scoring='',
+    )
 
 
 class HubMetricsMixin:
@@ -65,58 +67,6 @@ class HubMetricsMixin:
         if force or now - self.samples_pruned > 3600:
             self.samples_pruned = now
             self.db.prune_samples(now - self.cfg.get('samples_keep_s', SAMPLES_KEEP_S))
-
-    def family_ram(self, running, now):
-        """Estimate host RAM demand per coarse family (P95 PSS * 1.2; requires >=3 samples)."""
-        peaks = collections.defaultdict(list)
-        for a in running:
-            t = self.tasks.get(a.task)
-            if t and now - (a.started_ts or now) >= FAM_MIN_RUN_S:
-                v = self.ram_peak(a)
-                if v:
-                    peaks[runstats.calib_key(_fam_key(t))].append(v)
-        for (f, _tier), st in self.fam.items():
-            peaks[runstats.calib_key(f)].extend(st.get('ram') or [])
-        out = {}
-        for f, v in peaks.items():
-            if len(v) >= 3:
-                v = sorted(v)
-                out[f] = v[min(len(v) - 1, int(0.95 * len(v)))] * FAM_RAM_MARGIN
-        return out
-
-    def family_cpu(self, running, now):
-        """Estimate GPU-job CPU core demand per coarse family = max(GPU_CPU_MIN, ceil(P95 * 1.5))."""
-        vals = collections.defaultdict(list)
-        for a in running:
-            t = self.tasks.get(a.task)
-            c = (a.receipt or {}).get('cpu_cores_avg')
-            if t and isinstance(c, (int, float)) and c > 0 and now - (a.started_ts or now) >= FAM_MIN_RUN_S:
-                vals[runstats.calib_key(_fam_key(t))].append(float(c))
-        for (f, _tier), st in self.fam.items():
-            vals[runstats.calib_key(f)].extend(st.get('cpu') or [])
-        out = {}
-        for f, v in vals.items():
-            if len(v) >= 3:
-                v = sorted(v)
-                p95 = v[min(len(v) - 1, int(0.95 * len(v)))]
-                out[f] = max(GPU_CPU_MIN, float(math.ceil(p95 * FAM_CPU_MARGIN)))
-        return out
-
-    @staticmethod
-    def calibrated(t, fv, fr, fc=None):
-        """Calibrate task resource request against measured family peaks (respecting strict flags)."""
-        rq = t.req
-        v, r, c = rq.vram, rq.ram, rq.cpu
-        on = lambda k: str((t.hdr or {}).get(k) or '').strip().lower() in ('1', 'true', 'yes')
-        if fv and 0 < fv < v and not t.exclusive and not on('vram_strict'):
-            v = fv
-        if fr and fr > r:
-            r = fr
-        elif fr and fr < r and not t.exclusive and not on('ram_strict'):
-            r = fr
-        if fc and rq.vram > 0 and GPU_CPU_MIN <= fc < c and not t.exclusive and not on('cpu_strict'):
-            c = fc
-        return rq if (v, r, c) == (rq.vram, rq.ram, rq.cpu) else Req(round(v, 3), rq.sm, round(c, 2), round(r, 3), rq.gpus)
 
     def gp_rows(self):
         names = {(h, str(g.get('i'))): (g.get('name'), (g.get('total') or 0) / 1024) for h, T in self.tele.items() for g in (T or {}).get('gpus') or []}
@@ -199,29 +149,13 @@ class HubMetricsMixin:
         return out + self.portable_advice()
 
     # ------------------------------------------------------------ Solver shadow-mode comparison & /v1/metrics
-    def _shadow_state(self) -> dict:
-        st = getattr(self, '_shadow', None)
-        if st is None:
-            st = dict(
-                rounds=0,
-                diff_rounds=0,
-                error_rounds=0,
-                active_ms_sum=0.0,
-                shadow_ms_sum=0.0,
-                recent_diffs=collections.deque(maxlen=SHADOW_DIFF_CAP),
-                active_scoring='',
-                shadow_scoring='',
-            )
-            self._shadow = st
-        return st
-
     def run_solver_shadow(self, snap, now: float, active_decisions, active_ms: float) -> None:
         """Run an alternate scoring mode in shadow without mutating live state or applying shadow decisions."""
         shadow_mode = str(self.cfg.get('solver_shadow') or '').strip()
         active_mode = str((snap.params or {}).get('scoring') or solver.DEFAULTS['scoring']).strip()
         if not shadow_mode or shadow_mode == active_mode:
             return
-        st = self._shadow_state()
+        st = self._shadow
         st['active_scoring'] = active_mode
         st['shadow_scoring'] = shadow_mode
         saved_starve = dict(solver.LAST_STARVE)
@@ -266,7 +200,7 @@ class HubMetricsMixin:
 
     def shadow_stats(self) -> dict:
         """Return rolling solver shadow-mode counters and up to 50 recent dispatch diffs."""
-        st = self._shadow_state()
+        st = self._shadow
         shadow_cfg = str(self.cfg.get('solver_shadow') or '').strip()
         active_cfg = st['active_scoring'] or str((self.cfg.get('solver') or {}).get('scoring') or solver.DEFAULTS['scoring'])
         rounds = int(st['rounds'])

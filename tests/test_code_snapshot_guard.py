@@ -2,7 +2,7 @@
 """Code snapshot guard regression tests:
 1. xctl.auto_code AST recursive import + sys.path.insert sibling dir + static protocol file packing,
    plus LINT_CODE_IMPORT_UNRESOLVED warnings.
-2. agent.missing_file_err_line (CODE_MISSING_FILE) + hub.family_breaker + gpu_idle_guard non-misattribution.
+2. agent.missing_file_err_line (CODE_MISSING_FILE) + hub.breaker + gpu_idle_guard non-misattribution.
 3. hub.py LINT_NEEDS_STAGE_ENV regex matching XK_STAGE_<ID>.
 """
 from __future__ import annotations
@@ -14,7 +14,7 @@ from unittest import mock
 
 from x_sched.client import code_trace, hub_api, send_code
 from x_sched.gates import gpu_idle_guard as GIG
-from x_sched.kernel import hub as H
+from x_sched.kernel import schema
 from own_home import setUpModule  # noqa: F401
 from test_nas_io_stall_guard import _make_agent, _make_hub
 
@@ -113,10 +113,10 @@ class CodeSnapshotAndStageEnvLintTests(unittest.TestCase):
         self.assertEqual(res['accepted'], ['demo-f0'])
         t = hub.tasks['demo-f0']
         for i in range(2):
-            a = H.Attempt(f'demo-f0~{i + 1}', 'demo-f0', 'node-a', 'node-a/0', 'running', self.now - 5 + i)
+            a = schema.Attempt(f'demo-f0~{i + 1}', 'demo-f0', 'node-a', 'node-a/0', 'running', self.now - 5 + i)
             hub.attempts[a.id] = a
             hub.end_attempt(a, 1, self.now + i, f'CODE_MISSING_FILE: {work_rel} | FileNotFoundError')
-        self.assertEqual(hub.fam_hold[t.family].get('kind'), 'code_missing')
+        self.assertEqual(hub.breaker.fam_hold[t.family].get('kind'), 'code_missing')
         self.assertIn(f'code snapshot missing {work_rel}', alerts[-1][1])
         self.assertIn('not a storage I/O issue', alerts[-1][1])
 
@@ -139,7 +139,7 @@ class CodeSnapshotAndStageEnvLintTests(unittest.TestCase):
 
     def test_hub_lint_needs_stage_env_accepts_xk_stage_prefixed_vars(self):
         hub = _make_hub(self.td)
-        hub.artifacts['demo-packs'] = H.Artifact('demo-packs', kind='dataset', bytes=1024)
+        hub.artifacts['demo-packs'] = schema.Artifact('demo-packs', kind='dataset', bytes=1024)
         hub.replicas['demo-packs'] = {'pool:a': '/data/packs'}
         res_ok = hub.op_submit([{
             'name': 'stage-ok',
