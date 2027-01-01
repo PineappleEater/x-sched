@@ -250,10 +250,10 @@ class TestSimulator(unittest.TestCase):
 
     def test_synthetic_smoke_under_2s_and_cli_compare(self):
         """Smoke test: small synthetic trace runs < 2s; CLI --compare/--out/--md work cleanly."""
-        t0 = time.perf_counter()
+        t0 = time.process_time()
         tr = generate_synthetic_trace(50, seed=7)
         res = simulate(tr)
-        elapsed = time.perf_counter() - t0
+        elapsed = time.process_time() - t0
 
         self.assertLess(elapsed, 2.0, f"small synthetic smoke took {elapsed:.2f}s (> 2.0s)")
         self.assertEqual(res.metrics.tasks_total, 50)

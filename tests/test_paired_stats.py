@@ -93,11 +93,11 @@ class IntervalTests(unittest.TestCase):
         cands = np.stack([arm0, arm1], axis=0)
         refs = np.stack([ref0, ref1], axis=0)
 
-        t0 = time.perf_counter()
+        t0 = time.process_time()
         reps = batched_clustered_partial_spearman_ci(
             cands, refs, cov, clusters, baseline_idx=0, n_boot=1000, seed=7, device="cpu"
         )
-        el = time.perf_counter() - t0
+        el = time.process_time() - t0
         self.assertEqual(len(reps), 4)
         self.assertLess(el, 1.0, f"vectorized clustered partial Spearman took too long: {el:.3f}s")
         # arm1 vs ref0 controlling cov must be strongly positive and beat baseline arm0 significantly

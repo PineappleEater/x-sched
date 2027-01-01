@@ -4,12 +4,13 @@ from __future__ import annotations
 import io
 import json
 import os
+import secrets
 import socket
 import sys
 import tempfile
 import time
 import unittest
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout, suppress
 from pathlib import Path
 from unittest import mock
 
@@ -65,8 +66,11 @@ while True:
 
 
 def free_port() -> int:
-    with socket.create_server(("127.0.0.1", 0)) as s:
-        return s.getsockname()[1]
+    """A port for a server that starts later. The system gives those from 32768 on to connections, and one of them could take it until then."""
+    while True:
+        port = 20000 + secrets.randbelow(12768)
+        with suppress(OSError), socket.create_server(("127.0.0.1", port)):
+            return port
 
 
 def run_cli(argv, entry=cli.main):
@@ -122,7 +126,7 @@ class ClusterCase(unittest.TestCase):
         for name, node in doc["nodes"].items():                     # the computer that runs the tests may be busy, and its disk nearly full
             doc["nodes"][name] = {"mem_floor_gib": 0.1, "disk_floor_gib": 0.1, **node, "agent_extra": {"cpu_overload_mult": 0, **node.get("agent_extra", {})}}
         path.write_text(json.dumps(doc))
-        res = deploy.deploy_cluster(path, wait_s=15)
+        res = deploy.deploy_cluster(path, wait_s=60)
         self.assertTrue(res["ok"], res)
         return res
 
@@ -138,10 +142,14 @@ class ClusterCase(unittest.TestCase):
 
     def hold(self, name: str):
         """Start a job that ends when the returned function is called. Jobs that come `--after` it wait as long as the test needs."""
-        end = self.root / f"{name}.end"
-        run_cli(["run", "--cpu-only", "-n", name, "--", f"until [ -e {end} ]; do sleep 0.1; done"])
-        wait_until(lambda: hub_api.get(f"/v1/task/{name}")["task"]["state"] == "running")
+        began, end = self.root / f"{name}.began", self.root / f"{name}.end"
+        run_cli(["run", "--cpu-only", "-n", name, "--", f"touch {began}; until [ -e {end} ]; do sleep 0.1; done"])
+        wait_until(began.exists)                                     # the Hub says `running` already when it sends the job to the node
         return end.touch
+
+    def attempts(self, name: str) -> list[str]:
+        """Their states. Unlike that of the job, `running` means that the node has started it."""
+        return [a["state"] for a in hub_api.get(f"/v1/task/{name}")["attempts"]]
 
     def finish(self, name: str) -> dict:
         ask = lambda: hub_api.get(f"/v1/task/{name}")

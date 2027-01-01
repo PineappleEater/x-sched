@@ -67,7 +67,7 @@ def run(args: list[str], folder: str) -> tuple[int, str, float]:
         except subprocess.TimeoutExpired:
             process.kill()
             said = f"{process.communicate()[0]}\nIt did not end within {TIMEOUT_S} s"
-    if left := end_processes_of(tmp, wait_s=5):
+    if left := end_processes_of(tmp, wait_s=20):
         said = "\n".join([said, "These processes were still there:", *left])
     return process.returncode or bool(left), said, time.monotonic() - begin
 

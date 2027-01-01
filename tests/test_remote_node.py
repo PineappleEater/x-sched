@@ -55,8 +55,8 @@ class RemoteNodeTests(ClusterCase):
         doc = self.finish("hello")
         self.assertEqual((doc["task"]["state"], doc["attempts"][-1]["host"]), ("done", "gpu01"), doc["attempts"])
         self.assertFalse((self.remote / "~").exists(), "~ in the state path must be expanded")
-        disks = self.wait(lambda: hub_api.get("/v1/telemetry")["hosts"].get("gpu01", {}).get("disks"))
-        self.assertEqual([d["path"] for d in disks], ["~/workspace"], "the dashboard shows how full it is")
+        disks = lambda: [d["path"] for d in hub_api.get("/v1/telemetry")["hosts"].get("gpu01", {}).get("disks") or ()]
+        wait_until(lambda: disks() == ["~/workspace"], instead=disks)     # the dashboard shows how full it is
         shown, run = [], subprocess.run
         with mock.patch.object(subprocess, "run", side_effect=lambda cmd: shown.append(run(cmd, capture_output=True, text=True)) or shown[0]):
             self.assertEqual(cli.main(["logs", "hello"]), 0)
@@ -129,7 +129,7 @@ class RemoteNodeTests(ClusterCase):
                 cli.main(["run", "--cpu-only", "--node", node, "-n", name, "--", f"until [ -e {self.root}/end ]; do sleep 0.1; done"])
             for name, node in (("stuck", "gpu01"), ("free", "box")):
                 cli.main(["ctl", "submit", "--name", name, "--after", "long", "--machines", node, "--pin-reason", "test", "--gpu-gib", "0", "--cmd", "true"])
-            self.wait(lambda: {hub_api.get(f"/v1/task/{name}")["task"]["state"] for name in ("long", "elsewhere")} == {"running"})
+            self.wait(lambda: self.attempts("long") + self.attempts("elsewhere") == ["running", "running"])
             self.assertEqual(cli.main(["node", "rm", "gpu01"]), 0)
             self.assertEqual(cli.main(["run", "--cpu-only", "--node", "gpu01", "-n", "next", "--", "true"]), 1)
         self.assertIn("Removed node gpu01 (remaining: box)\n  Note:   jobs still run there: long. They go on, but x-sched follows them only if you add the node again\n"
@@ -288,7 +288,7 @@ class ReconnectTests(ClusterCase):
         ssh = self.ssh.read_text()
         with redirect_stdout(io.StringIO()):
             cli.main(["run", "--cpu-only", "--node", "gpu01", "-n", "long", "--", "sleep", "60"])
-        self.wait(lambda: hub_api.get("/v1/task/long")["task"]["state"] == "running")
+        self.wait(lambda: self.attempts("long") == ["running"])
         tries = self.refuse("me@gpu01: Permission denied (publickey).")
         res = deploy.deploy_cluster(path)                                # the tunnel is still there
         self.assertEqual((res["ok"], res["nodes_online"], res["offline"], res["warnings"]),
