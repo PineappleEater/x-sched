@@ -1,9 +1,17 @@
 """Bring the code of a job to its directory on this node, without touching files that x-sched did not write."""
 from __future__ import annotations
 
-import contextlib, hashlib, os, re, shutil, subprocess, threading, time, unicodedata
+import contextlib
+import hashlib
+import os
+import re
+import shutil
+import subprocess
+import threading
+import time
+import unicodedata
 
-from ._header import _read_json, dir_id, link_dir, own_link, same_dir
+from .files import _read_json, dir_id, link_dir, own_link, same_dir
 
 # A job that has just started may still be reading its code. For so many seconds, no other version replaces it.
 LOAD_S = 60

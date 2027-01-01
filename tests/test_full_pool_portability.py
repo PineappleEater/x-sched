@@ -483,22 +483,22 @@ class ColabExpiryAndNoPrivacyTests(unittest.TestCase):
         cscript = self.hub.colab.script_for(t)
         self.assertIn('--data="$XP_DATA/sealed_ds/cohort.csv"', cscript)
 
-        # 5. colab.safe_rel allows test/private/mimic when no_privacy_rules=True, still blocks .ssh/id_ed25519
-        from x_sched.kernel import colab as C
+        # 5. safe_rel allows test/private/mimic when no_privacy_rules=True, still blocks .ssh/id_ed25519
+        from x_sched.kernel import colab_bundle, colab_sessions
         from x_sched.kernel import schema
         pol_f = os.path.join(self._td.name, 'colab_pol.json')
         with open(pol_f, 'w') as f:
             json.dump({'no_privacy_rules': True}, f)
-        with mock.patch.object(C, 'POLICY', pol_f):
-            self.assertTrue(C.safe_rel('exp/tests/eval_holdout.py'))
-            self.assertTrue(C.safe_rel('data/mimic/cohort.csv'))
-            self.assertFalse(C.safe_rel('.ssh/id_ed25519'))
-            self.assertFalse(C.safe_rel('.env'))
-            self.assertFalse(C.safe_rel('.secrets/api.env'))
-            self.assertFalse(C.safe_rel('drive/rclone-token.conf'))
+        with mock.patch.object(colab_sessions, 'POLICY', pol_f):
+            self.assertTrue(colab_bundle.safe_rel('exp/tests/eval_holdout.py'))
+            self.assertTrue(colab_bundle.safe_rel('data/mimic/cohort.csv'))
+            self.assertFalse(colab_bundle.safe_rel('.ssh/id_ed25519'))
+            self.assertFalse(colab_bundle.safe_rel('.env'))
+            self.assertFalse(colab_bundle.safe_rel('.secrets/api.env'))
+            self.assertFalse(colab_bundle.safe_rel('drive/rclone-token.conf'))
 
     def test_no_privacy_rules_honors_privacy_hard_exclude(self):
-        from x_sched.kernel import colab as C
+        from x_sched.kernel import colab_bundle, colab_sessions
         from x_sched.kernel import schema
         self.hub.cfg['no_privacy_rules'] = True
         self.hub.cfg['privacy_hard_exclude'] = ['/mnt/clinical_raw', 'private_pii_map']
@@ -550,9 +550,9 @@ class ColabExpiryAndNoPrivacyTests(unittest.TestCase):
         pol_f = os.path.join(self._td.name, 'colab_pol_ex.json')
         with open(pol_f, 'w') as f:
             json.dump({'no_privacy_rules': True, 'privacy_hard_exclude': ['private_pii_map']}, f)
-        with mock.patch.object(C, 'POLICY', pol_f):
-            self.assertFalse(C.safe_rel('private_pii_map/table.json'))
-            self.assertTrue(C.safe_rel('exp/tests/eval_holdout.py'))
+        with mock.patch.object(colab_sessions, 'POLICY', pol_f):
+            self.assertFalse(colab_bundle.safe_rel('private_pii_map/table.json'))
+            self.assertTrue(colab_bundle.safe_rel('exp/tests/eval_holdout.py'))
 
         t_env = schema.Task(id='env-leak', line='line-a', script='#!/bin/bash\nsource .env\npython3 run.py\n',
                             hdr={'code': ['exp'], 'code_sha': 'abc'})

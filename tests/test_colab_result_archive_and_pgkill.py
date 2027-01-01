@@ -1,6 +1,6 @@
 import unittest
 
-from x_sched.kernel import colab
+from x_sched.kernel import colab, colab_bundle, colab_vm
 
 
 class ColabResultArchiveAndPgKillTest(unittest.TestCase):
@@ -11,10 +11,10 @@ class ColabResultArchiveAndPgKillTest(unittest.TestCase):
         self.assertLessEqual(colab.result_download_timeout(10 * 1024 ** 3), 1800)
 
     def test_sup_uses_gzip_archive_and_cleans_up_job_process_group(self):
-        self.assertIn("result.tar.gz", colab.SUP)
-        self.assertIn("'w:gz',compresslevel=1", colab.SUP)
-        self.assertIn("os.killpg(p.pid,_sig.SIGTERM)", colab.SUP)
-        self.assertIn("os.killpg(p.pid,_sig.SIGKILL)", colab.SUP)
+        self.assertIn("result.tar.gz", colab_vm.SUP)
+        self.assertIn("'w:gz',compresslevel=1", colab_vm.SUP)
+        self.assertIn("os.killpg(p.pid,_sig.SIGTERM)", colab_vm.SUP)
+        self.assertIn("os.killpg(p.pid,_sig.SIGKILL)", colab_vm.SUP)
 
     def test_refresh_extracted_mtimes_clamps_old_fixture_timestamps(self):
         import os, tarfile, tempfile, time
@@ -43,7 +43,7 @@ class ColabResultArchiveAndPgKillTest(unittest.TestCase):
                 members = [m for m in tf.getmembers() if m.isfile()]
                 tf.extractall(dst, members=members, filter='data')
             self.assertLess((dst / 'out/fixture.json').stat().st_mtime, now_ts - 3600.0)
-            updated = colab._refresh_extracted_mtimes(dst, members, floor_ts=now_ts - 10.0)
+            updated = colab_bundle._refresh_extracted_mtimes(dst, members, floor_ts=now_ts - 10.0)
             self.assertEqual(updated, 1)
             self.assertGreaterEqual((dst / 'out/fixture.json').stat().st_mtime, now_ts - 10.0)
             self.assertGreaterEqual((dst / 'out/summary.json').stat().st_mtime, now_ts - 10.0)
