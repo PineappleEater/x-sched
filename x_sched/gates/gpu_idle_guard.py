@@ -82,7 +82,7 @@ def pyspy_dump(slot, task, timeout=40):
     host = (slot or '').split('/')[0]
     ssh = cluster_json.ssh_aliases().get(host, host)
     remote = (f'P=""; best=-1; for p in $(ls /proc | grep -E "^[0-9]+$"); do '
-              f'grep -Fqxz -- {shlex.quote(f"XK_ATTEMPT={task}")} /proc/$p/environ 2>/dev/null || continue; '
+              f'grep -Fqxz -- {shlex.quote(f"XK_TASK={task}")} /proc/$p/environ 2>/dev/null || continue; '
               f'c=$(ps -o pcpu= -p $p 2>/dev/null | tr -d " " | cut -d. -f1); [ -n "$c" ] && [ "$c" -gt "$best" ] && best=$c && P=$p; done; '
               f'[ -z "$P" ] && exit 0; for s in {" ".join(PYSPY_CANDIDATES)}; do s=$(eval echo $s); x=$(command -v $s 2>/dev/null || ([ -x "$s" ] && echo $s)); '
               f'[ -n "$x" ] && {{ timeout 20 $x dump --pid $P 2>&1 | head -25; exit 0; }}; done')
@@ -171,9 +171,9 @@ class _Round:
         """Tell a line of work, at most once an hour about the same thing: `seen[key]` is when it was told last. Returns whether it was time to do so."""
         if self.now - float(seen.get(key) or 0) < ALERT_COOLDOWN_MIN * 60:
             return False
+        seen[key] = round(self.now)
         if not self.dry:
             self.post(line, text(), dedup=dedup, cooldown_min=ALERT_COOLDOWN_MIN, kind='job')
-            seen[key] = round(self.now)
         return True
 
     def _stacks(self, attempt):
@@ -381,10 +381,11 @@ class _Round:
         held, still = self.holds[root], []
         for family in held.get('families') or []:
             line = held.get('lines', {}).get(family)             # the guard of version 3.3 did not note it
-            task, busy, _ = healthy.get((family, line)) or next(iter(healthy.values()))
-            if line is not None and (family, line) not in healthy:
+            good = next((job for (name, its_line), job in healthy.items() if name == family and line in (None, its_line)), None)
+            if line is not None and not good:
                 still.append(family)
                 continue
+            task, busy, _ = good or next(iter(healthy.values()))
             resumed = self.dry or self.hold_fn(family, 'resume')
             if resumed:
                 self.out['resumed'].append(family)
