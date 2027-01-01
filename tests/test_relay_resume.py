@@ -13,7 +13,7 @@ from unittest.mock import patch
 from support.home import new_folder
 from support.relay import FakeSSH
 
-from x_sched.kernel import relay_drive
+from x_sched.kernel import relay_drive, resumable_transfer
 from x_sched.kernel.relay import Relay
 
 
@@ -31,7 +31,7 @@ class Base(unittest.TestCase):
         direct = {'pool:a->pool:b': dict(client='dst', target='fixture@node-a', key='fixture-key')} if direct is None else direct
         rc = dict(inline=True, pool_dirs=self.dirs, direct=direct, **kwargs)
         cfg = dict(pools={p: dict(ssh=p[5:]) for p in self.dirs}, relay=rc)
-        return Relay(cfg, runner=FakeSSH(), xk_dir=self.td)
+        return Relay(cfg, runner=FakeSSH())
 
     def sha(self, pool, rels):
         return self.rl.measure(pool, [('k', 'work', rels)])['k']['sha']
@@ -118,7 +118,24 @@ class ResumableRelay(Base):
         self.rl.drive_hub = True
         with patch.object(self.rl, 'drive_cfg', return_value={'local': True}):
             self.assertIsNone(self.rl.job_route(job))
-            self.assertEqual(self.rl.job_route(dict(job, no_drive=True))[0], 'direct')
+            for other in (dict(no_drive=True), dict(bytes=2 ** 20 - 1)):
+                self.assertEqual(self.rl.job_route(dict(job, **other))[0], 'direct', other)
+            stats.write_text(json.dumps({'links': {'a->b': {'mb_per_s_p50': 80, 'n_done': 5}}}))
+            read = self.rl._link_stats[0]
+            for later, direct in ((59, False), (60, True)):
+                with patch.object(self.rl, 'clock', return_value=read + later):
+                    self.assertEqual(self.rl.job_route(job) is not None, direct, 'the file is read once a minute')
+
+    def test_what_counts_as_a_slow_link(self):
+        for slow, row in ((True, dict(mb_per_s_p50=.49)), (False, dict(mb_per_s_p50=.5)),
+                          (True, dict(mb_per_s_p50=80, timeout_mb_per_s_max=.1)), (False, dict(mb_per_s_p50=80, relay_ewma_mb_per_s=.1)), (True, dict(relay_ewma_mb_per_s=.1)),
+                          (True, dict(mb_per_s_p50=80, n_done=1, n_failed=2, fail_rate=.5)), (False, dict(mb_per_s_p50=80, n_done=2, n_failed=2, fail_rate=.49)),
+                          (False, dict(mb_per_s_p50=80, n_failed=2, fail_rate=1)), (True, dict(n_failed=3, fail_rate=1)), (False, dict(n_done=3))):
+            with self.subTest(row):
+                self.assertEqual(resumable_transfer.slow_link({'a->b': row}, 'a->b'), slow)
+        few, slow = dict(n_failed=2, fail_rate=1), dict(mb_per_s_p50=.1)
+        links = {'a->b': few, 'pool:a->pool:b': slow, 'fast': dict(n_done=3)}
+        self.assertEqual([resumable_transfer.slow_link(links, *names) for names in (('a->b', 'pool:a->pool:b'), ('fast', 'pool:a->pool:b'), ('new',))], [True, False, False])
 
     @unittest.skipUnless(shutil.which('rclone'), 'rclone is required for the local Drive backend')
     def test_drive_download_resumes_without_reupload(self):
@@ -176,7 +193,7 @@ class ResumableRelay(Base):
         rel = 'result.dat'
         (Path(self.dirs['pool:a']['work']) / rel).write_bytes(payload)
         sha = self.sha('pool:a', [rel])
-        job = dict(src='pool:a', rels=[rel], drive_dir='phd-data/synthetic/run', sha=sha, bytes=len(payload))
+        job = dict(src='pool:a', rels=[rel], drive_dir='lab/synthetic/run', sha=sha, bytes=len(payload))
         with patch.object(self.rl, 'codec_of', return_value='gzip'):
             original = self.rl.do_drive_push(job)
         self.assertTrue(original['ok'], original)
@@ -192,5 +209,4 @@ class ResumableRelay(Base):
     def _local_drive(self):
         config = Path(self.td) / 'rclone.conf'
         config.write_text('[fixture]\ntype = alias\nremote = ' + self.td + '\n')
-        self.rl.rc['drive_tmp'] = 'drive-staging'
-        self.rl.drive.update(remote='fixture', rclone=shutil.which('rclone'), conf=str(config))
+        self.rl.drive.update(remote='fixture', folder='lab', rclone=shutil.which('rclone'), conf=str(config))

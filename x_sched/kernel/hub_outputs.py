@@ -251,17 +251,10 @@ class HubOutputsMixin:
         if not self.relay.enabled or not self.relay.rc.get('drive_auto_archive_runs') or not art.rels:
             return False
         ln = re.sub(r'[^a-z0-9_-]+', '-', (t.line or 'other').lower()).strip('-') or 'other'
-        hard_ex = self.is_hard_excluded_artifact(art.id, art) or self.is_hard_excluded_task(t)
-        if hard_ex:
+        if self.is_hard_excluded_artifact(art.id, art) or self.is_hard_excluded_task(t) or art.privacy_tier == 'restricted' and not self.no_privacy_rules():
             return False
-        no_priv = self.no_privacy_rules()
-        excl = {str(x).lower() for x in (self.relay.rc.get('drive_exclude_restricted_lines') or ())}
-        if not no_priv and art.privacy_tier == 'restricted' and ln in excl:
-            return False
-        prefix = (self.relay.rc.get('drive_prefix') or 'phd-data').strip('/')
-        sub = 'runs' if (no_priv or art.privacy_tier != 'restricted') else 'sealed/runs'
         day = time.strftime('%Y-%m-%d', time.localtime(now))
-        drive_dir = f'{prefix}/{ln}/{sub}/{day}/{t.id}'
+        drive_dir = f"{self.relay.drive['folder']}/{ln}/runs/{day}/{t.id}"
         job = dict(kind='drive_push', key=('drive_push', art.id), aid=art.id, src=pool, dst='pool:drive',
                    root='work', rels=list(art.rels), sha=art.sha256, bytes=int(art.bytes or 0),
                    drive_dir=drive_dir, name=t.id, purpose='drive_archive', task=t.id,
@@ -314,10 +307,11 @@ class HubOutputsMixin:
             t.hdr['sync'] = dict(state='restricted', pool=pool)
             self.db.put_task(t)
             return
-        sync_cap = float(self.relay.rc.get('max_sync_bytes', 5e9))
-        if sync_cap > 0 and art.bytes > sync_cap:      # 0 or negative = uncapped
+        most = float(self.relay.rc.get('max_sync_bytes') or 0)
+        if 0 < most < art.bytes:
             if gated:
-                self.fail_output_verification(t, now, home, f'output {art.bytes} bytes exceeds sync limit {sync_cap:g}')
+                self.fail_output_verification(t, now, home, f'its {art.bytes / 1e9:.3g} GB stay on {pool}, because `relay.max_sync_bytes` in cluster.json '
+                                                            f'allows copies of up to {most / 1e9:.3g} GB')
                 return
             t.hdr['sync'] = dict(state='too_big', pool=pool, bytes=art.bytes, ts=round(now))
             self.db.put_task(t)

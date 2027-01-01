@@ -21,6 +21,23 @@ from . import profiles as policy_profiles
 
 _CACHE: dict[str, object] = {"key": None, "doc": {}}
 
+# Settings that had another place up to 3.4, as (section, name): where they were, and where they are now. The old ones still count
+_MOVED = {
+    ("colab", "rclone_remote"): ("drive", "remote"), ("relay", "drive_remote"): ("drive", "remote"),
+    ("colab", "rclone"): ("drive", "rclone"), ("relay", "rclone"): ("drive", "rclone"),
+    ("colab", "rclone_conf"): ("drive", "rclone_conf"), ("relay", "rclone_conf"): ("drive", "rclone_conf"),
+    ("relay", "drive_prefix"): ("drive", "folder"), ("relay", "drive_proxy"): ("drive", "proxy"), ("relay", "envs_src"): ("hub_extra", "envs_dir"),
+}
+
+
+def _up_to_date(doc: dict) -> dict:
+    """cluster.json with the settings of earlier versions where this one looks for them."""
+    for (before, name), (now, new) in _MOVED.items():
+        old, section = doc.get(before), doc.get(now) or {}
+        if isinstance(old, dict) and old.get(name) and isinstance(section, dict):
+            doc = {**doc, now: {new: old[name], **section}}
+    return doc
+
 
 def _candidate_paths(explicit: str | os.PathLike[str] | None = None) -> list[Path]:
     if explicit is not None:
@@ -74,8 +91,7 @@ def load_cluster_profile(path: str | os.PathLike[str] | None = None) -> dict:
         return _CACHE["doc"]  # type: ignore[return-value]
     try:
         doc = json.loads(p.read_text(encoding="utf-8"))
-        if not isinstance(doc, dict):
-            doc = {}
+        doc = _up_to_date(doc) if isinstance(doc, dict) else {}
     except (OSError, ValueError):
         doc = {}
     if path is None:
@@ -194,6 +210,19 @@ def booking_quota_group(profile: dict | None = None) -> str:
     return str(prof.get("booking_quota_group") or "").strip()
 
 
+def drive_settings(profile: dict | None = None) -> dict[str, str]:
+    """Google Drive for large files and archived results, by way of rclone: the `remote` in its settings, the `folder` of x-sched there, the
+    `proxy` for it if it needs one of its own, and where the program and its settings file are."""
+    said = (load_cluster_profile() if profile is None else profile).get("drive") or {}
+    own, usual = os.path.expanduser("~/.local/bin/rclone"), [os.path.join(os.environ.get("XDG_CONFIG_HOME") or "~/.config", "rclone/rclone.conf"),
+                                                             "~/.config/rclone/rclone.conf", "~/.rclone.conf"]
+    program = os.environ.get("XK_RCLONE") or said.get("rclone") or shutil.which("rclone") or (own if os.path.isfile(own) else "rclone")
+    conf = (os.environ.get("XK_RCLONE_CONF") or said.get("rclone_conf") or os.environ.get("RCLONE_CONFIG")
+            or next((path for path in usual if os.path.isfile(os.path.expanduser(path))), usual[0]))                    # where rclone looks itself
+    return {"remote": str(said.get("remote") or "gdrive"), "folder": str(said.get("folder") or "x-sched").strip("/"), "proxy": str(said.get("proxy") or ""),
+            "rclone": os.path.expanduser(str(program)), "rclone_conf": os.path.expanduser(str(conf))}
+
+
 def colab_settings(profile: dict | None = None) -> dict[str, object]:
     prof = load_cluster_profile() if profile is None else profile
     c = dict(prof.get("colab") or {})
@@ -278,7 +307,7 @@ class ClusterConfigMissing(FileNotFoundError):
 
 def load_doc_and_source(doc_or_path: dict | str | os.PathLike[str] | None) -> tuple[dict, Path | None]:
     if isinstance(doc_or_path, dict):
-        return dict(doc_or_path), None
+        return _up_to_date(dict(doc_or_path)), None
     p = find_cluster_config(doc_or_path)
     if p is None and doc_or_path is not None:
         raise ClusterConfigMissing(
@@ -291,7 +320,7 @@ def load_doc_and_source(doc_or_path: dict | str | os.PathLike[str] | None) -> tu
         raise ClusterConfigError(f"{p} is not valid JSON: {e}") from None
     if not isinstance(doc, dict):
         raise ClusterConfigError(f"{p} has to begin with {{ and end with }}")
-    return doc, p
+    return _up_to_date(doc), p
 
 
 # One example for each setting that is more than a word or a number
@@ -301,7 +330,8 @@ _EXAMPLES = {
     "lines": {"default": 1}, "line_names": {"nlp": "Language"}, "line_prefixes": {"bert-": "nlp"}, "line_home": {"nlp": "pool:gpu01"},
     "host_aliases": {"gpu01-old": "gpu01"}, "policy_twins": {"gpu01": ["gpu01-docker"]}, "home_alias": {"pool:nas": "pool:gpu01"},
     "relay": {"local_pools": ["pool:local"]}, "pin_soften": {"enabled": False}, "hub_extra": {"max_retries": 2},
-    "colab": {"rclone_remote": "drive", "deny_inputs": ["patients"], "extra_red_patterns": ["patient"], "helpers": ["tools/startup.py"]},
+    "colab": {"bridge_module": "my_colab", "deny_inputs": ["patients"], "extra_red_patterns": ["patient"], "helpers": ["tools/startup.py"]},
+    "drive": {"remote": "gdrive", "folder": "x-sched"},
     "gates": ["my_gate"], "colab_deny_inputs": ["patients"], "code_exclude": ["^data/"]}
 _NODE_EXAMPLES = {
     "gpus": {"0": {"limit_gib": 22}}, "disk_floors_gib": {"/data": 50}, "env": {"HF_HOME": "/data/hf"}, "agent_extra": {"sample_s": 5},

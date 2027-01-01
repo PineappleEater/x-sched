@@ -8,12 +8,10 @@ import os
 import re
 import shlex
 import shutil
-import socket
 import time
-from datetime import datetime
-from urllib.parse import urlparse
 
 from . import resumable_transfer as _transfer
+from .drive import environment, lasting_token, proxy_variables
 from .relay_commands import pack_parts, qpath
 
 DRIVE_SEGMENT_BYTES = 32 * 2**20
@@ -64,14 +62,11 @@ class RelayDriveMixin:
         return bool(cls._EGRESS_429_RE.search(str(err or '')))
 
     def _remote_drive_healthy(self, pool):
-        bad = getattr(self, '_bad_remote_drive', None) or {}
-        return self.clock() >= float(bad.get(pool, 0.0))
+        return self.clock() >= self._bad_remote_drive.get(pool, 0.0)
 
     def _note_remote_drive_err(self, pool, err):
         if pool and self._REMOTE_DRIVE_BAD_RE.search(str(err or '')):
-            bad = self.__dict__.setdefault('_bad_remote_drive', {})
-            rc = getattr(self, 'rc', None) or {}
-            bad[pool] = self.clock() + float(rc.get('remote_drive_cooldown_s', 1800.0))
+            self._bad_remote_drive[pool] = self.clock() + float(self.rc.get('remote_drive_cooldown_s', 1800.0))
             return True
         return False
 
@@ -81,8 +76,7 @@ class RelayDriveMixin:
             return dict(local=True)
         if not self._remote_drive_healthy(pool):
             return None
-        on = (getattr(self, 'drive', None) or {}).get('dst', {}).get(pool)
-        if on:
+        if on := self.drive['dst'].get(pool):
             return dict(on, ephemeral=False)
         e = self.eph.get(pool)
         return dict(e, ephemeral=True) if e else None
@@ -106,11 +100,11 @@ class RelayDriveMixin:
         """Use content-addressed 32 MiB segments so either leg can resume."""
         q = shlex.quote
         scfg, dcfg = self.drive_cfg(src) or {}, self.drive_cfg(dst) or {}
-        tdir = dcfg.get('tmp') or self.rc.get('drive_tmp') or 'phd-data/_system/xk-relay-tmp'
+        tdir = dcfg.get('tmp') or f"{self.drive['folder']}/_system/xk-relay-tmp"
         route_id = hashlib.sha256(f'{src}->{dst}:{part}'.encode()).hexdigest()[:16]
         remote = f"{self.drive['remote']}:{tdir}/segments-{route_id}-{sha}"
         local = f"{q(self.drive['rclone'])} --config {q(self.drive['conf'])}"
-        env = self._local_drive_env()
+        env = environment(self.drive['proxy'])
         chunk = DRIVE_SEGMENT_BYTES
         n_chunks = (size + chunk - 1) // chunk
         start = time.monotonic()
@@ -166,7 +160,7 @@ class RelayDriveMixin:
                 return rc, size - offset if not rc else 0, 0, err
 
         download = lambda offset: self.runner.argv('', download_command(local, offset))
-        options = dict(size=size, sha=sha, bps=self.link_bps_cap('pool:drive', dst), timeout=self.timeout_s, env=env)
+        options = dict(size=size, sha=sha, bps=self.hub_bps_cap('pool:drive', dst), timeout=self.timeout_s, env=env)
         rc, n, _, err = _transfer.resume_stream(self.runner, download, da, part, transfer=remote_download, **options)
         if rc and retry_through_hub:
             rc, resumed, _, err = _transfer.resume_stream(self.runner, download, da, part, **options)
@@ -175,68 +169,10 @@ class RelayDriveMixin:
             self.runner.run(self.runner.argv('', f'{local} purge {q(remote)}'), timeout=120, env=env)
         return rc, n, time.monotonic() - start, err
 
-    @staticmethod
-    def _proxy_can_connect(proxy_url, host='www.googleapis.com', port=443, timeout=3.0):
-        try:
-            u = urlparse(proxy_url if '://' in str(proxy_url) else 'http://' + str(proxy_url))
-            if not u.hostname or not u.port:
-                return False
-            with socket.create_connection((u.hostname, u.port), timeout=timeout) as s:
-                s.settimeout(timeout)
-                req = f'CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n\r\n'.encode('ascii')
-                s.sendall(req)
-                buf = b''
-                while b'\r\n' not in buf and len(buf) < 256:
-                    chunk = s.recv(128)
-                    if not chunk:
-                        break
-                    buf += chunk
-                line = buf.split(b'\r\n', 1)[0]
-                return line.startswith((b'HTTP/1.1 200', b'HTTP/1.0 200'))
-        except OSError:
-            return False
-
-    def _proxy_usable(self, proxy_url, ttl_s=60.0):
-        if not proxy_url or self.inline:
-            return False
-        now = self.clock()
-        cache = getattr(self, '_proxy_cache', None)
-        if cache is None:
-            cache = self._proxy_cache = {}
-        hit = cache.get(proxy_url)
-        if hit and now - hit[0] < ttl_s:
-            return hit[1]
-        ok = self._proxy_can_connect(proxy_url)
-        cache[proxy_url] = (now, ok)
-        return ok
-
-    def _local_drive_env(self):
-        env = {k: v for k, v in os.environ.items() if k.lower() not in ('http_proxy', 'https_proxy', 'all_proxy', 'no_proxy')}
-        if self.drive.get('proxy') and self._proxy_usable(self.drive['proxy']):
-            env.update(HTTPS_PROXY=self.drive['proxy'], HTTP_PROXY=self.drive['proxy'])
-        return env
-
-    def _drive_token(self):
-        """Read the current Drive access token and public client_id from hub rclone config, refreshing if <40m remain."""
-        def read():
-            c = configparser.RawConfigParser()
-            c.read(self.drive['conf'])
-            sec = c[self.drive['remote']]
-            t = json.loads(sec['token'])
-            cid = str(sec.get('client_id') or '').strip()
-            e = re.sub(r'(\.\d{6})\d+', r'\1', str(t.get('expiry', ''))).replace('Z', '+00:00')
-            try:
-                return t, exp_ts(e), cid
-            except ValueError:
-                return t, 0.0, cid
-        exp_ts = lambda s: datetime.fromisoformat(s).timestamp()
-        t, exp, cid = read()
-        if exp - self.clock() < 2400:
-            q = shlex.quote
-            self.runner.run(self.runner.argv('', f"{q(self.drive['rclone'])} --config {q(self.drive['conf'])} about {q(self.drive['remote'] + ':')}"),
-                            timeout=120, env=self._local_drive_env())
-            t, exp, cid = read()
-        return t, exp, cid
+    def _ask_drive(self, conf):
+        q = shlex.quote
+        self.runner.run(self.runner.argv('', f"{q(self.drive['rclone'])} --config {q(conf)} about {q(self.drive['remote'] + ':')}"),
+                        timeout=120, env=environment(self.drive['proxy']))
 
     def _eph_push(self, dst):
         """Push a short-lived access-token-only rclone config (no refresh_token/client_secret) to dst."""
@@ -246,11 +182,11 @@ class RelayDriveMixin:
         if self._eph_until.get(dst, 0) - self.clock() > 1800:
             return True
         try:
-            tok_res = self._drive_token()
-            t, exp = tok_res[0], tok_res[1]
-            cid = tok_res[2] if len(tok_res) > 2 else ''
-        except (OSError, KeyError, ValueError) as e:
-            self.route_errors.append(f'drive token: {e!r}'[:200])
+            t, exp, cid = lasting_token(self.drive['conf'], self.drive['remote'], 2400, self.clock(), self._ask_drive)
+        except (OSError, KeyError, ValueError, configparser.Error) as e:
+            problem = f"no token for {self.drive['remote']} in {self.drive['conf']} ({type(e).__name__})"        # `e` itself may quote the file
+            if problem not in self.route_errors:
+                self.route_errors.append(problem)
             return False
         if exp - self.clock() < 600:
             return False
@@ -284,11 +220,11 @@ class RelayDriveMixin:
         q = shlex.quote
         scfg, dcfg = self.drive_cfg(src), self.drive_cfg(dst) or {}
         ext = 'zst' if cz == 'zstd' else 'gz'
-        tdir = dcfg.get('tmp') or self.rc.get('drive_tmp') or 'phd-data/_system/xk-relay-tmp'
+        tdir = dcfg.get('tmp') or f"{self.drive['folder']}/_system/xk-relay-tmp"
         tmp = f"{self.drive['remote']}:{tdir}/{src.split(':')[-1]}-{dst.split(':')[-1]}-{os.urandom(6).hex()}.tar.{ext}"
         rcl = f"{q(self.drive['rclone'])} --config {q(self.drive['conf'])}"
         on = lambda c: ''.join(f'{k}={q(v)} ' for k, v in (c.get('env') or {}).items()) + f"{c.get('rclone', 'rclone')} --config {q(c['conf'])}"
-        ld_env = self._local_drive_env()
+        ld_env = environment(self.drive['proxy'])
         t0, n = self.clock(), 0
         def _hub_upload():
             if tar_setup:
@@ -327,14 +263,14 @@ class RelayDriveMixin:
                     rc2, _, _, err2 = self.runner.pipe(
                         [self.drive['rclone'], '--config', self.drive['conf'], 'cat', tmp],
                         self.runner.argv(da, 'bash -c ' + q(d_cmd)),
-                        self.link_bps_cap('pool:drive', dst), self.timeout_s, env=ld_env,
+                        self.hub_bps_cap('pool:drive', dst), self.timeout_s, env=ld_env,
                     )
             else:
                 d_cmd = f'set -o pipefail; {probe}mkdir -p {qpath(db)} && cd {qpath(db)} && {dec} | {untar}'
                 rc2, _, _, err2 = self.runner.pipe(
                     [self.drive['rclone'], '--config', self.drive['conf'], 'cat', tmp],
                     self.runner.argv(da, 'bash -c ' + q(d_cmd)),
-                    self.link_bps_cap('pool:drive', dst), self.timeout_s, env=ld_env,
+                    self.hub_bps_cap('pool:drive', dst), self.timeout_s, env=ld_env,
                 )
             return rc2, n, self.clock() - t0, (f'drive -> {dst}: {err2[-300:]}' if rc2 else '')
         finally:
@@ -344,7 +280,7 @@ class RelayDriveMixin:
         """Unify Drive packed downloads onto resumable_transfer.resume_drive_download."""
         q = shlex.quote
         local_rcl = f"{q(self.drive['rclone'])} --config {q(self.drive['conf'])}"
-        ld_env = self._local_drive_env()
+        ld_env = environment(self.drive['proxy'])
         rc_st, info, _ = self.runner.run(self.runner.argv('', f'{local_rcl} lsjson --stat {q(remote)}'),
                                          timeout=45, env=ld_env)
         try:
@@ -370,7 +306,7 @@ class RelayDriveMixin:
         rem_rcl = _transfer.rclone_cmd_prefix(on) if on else None
         rc, _, _, err = _transfer.resume_drive_download(
             self.runner, local_rclone=local_rcl, remote=remote, dst_alias=da, part=part,
-            size=size, bps=self.link_bps_cap('pool:drive', dst), timeout=self.timeout_s,
+            size=size, bps=self.hub_bps_cap('pool:drive', dst), timeout=self.timeout_s,
             env=ld_env, remote_rclone=rem_rcl,
             on_remote_err=lambda e: self._note_remote_drive_err(dst, e),
         )
@@ -400,10 +336,7 @@ class RelayDriveMixin:
         if not on and dst in self.local_pools:
             rbin, rconf = self.drive.get('rclone') or '', self.drive.get('conf') or ''
             if rbin and rconf and os.path.isfile(rconf) and (os.path.isfile(rbin) or shutil.which(rbin)):
-                loc_env = {}
-                if self.drive.get('proxy') and self._proxy_usable(self.drive['proxy']):
-                    loc_env = {'HTTPS_PROXY': self.drive['proxy'], 'HTTP_PROXY': self.drive['proxy']}
-                on = {'rclone': rbin, 'conf': rconf, 'env': loc_env}
+                on = {'rclone': rbin, 'conf': rconf, 'env': proxy_variables(self.drive['proxy'])}
         if not on and dst in self.eph and self._remote_drive_healthy(dst):
             if self._eph_push(dst):
                 on = self.eph[dst]
@@ -427,10 +360,10 @@ class RelayDriveMixin:
                     if rc and not self._note_remote_drive_err(dst, err):
                         return dict(ok=False, err=f'rclone work on {dst}: {self.summarize_rclone_err(err)}')
                 if rc:
-                    env = self._local_drive_env()
+                    env = environment(self.drive['proxy'])
                     d_cmd = f'set -o pipefail; mkdir -p {qpath(base_dir)} && {dec} tar -xf - -C {qpath(base_dir)}'
                     rc, n, secs, err = self.runner.pipe([self.drive['rclone'], '--config', self.drive['conf'], 'cat', remote],
-                                                        self.runner.argv(da, 'bash -c ' + q(d_cmd)), self.link_bps_cap('pool:drive', dst),
+                                                        self.runner.argv(da, 'bash -c ' + q(d_cmd)), self.hub_bps_cap('pool:drive', dst),
                                                         self.timeout_s, env=env)
                     if rc:
                         return dict(ok=False, err=f'drive work relay -> {dst}: {err}')
@@ -468,10 +401,10 @@ class RelayDriveMixin:
             if rc:
                 if not packed:
                     return dict(ok=False, err=f'directory Drive replica requires rclone on {dst}; configure rclone or register a packed .tar.zst archive')
-                env = self._local_drive_env()
+                env = environment(self.drive['proxy'])
                 d_cmd = f'set -o pipefail; mkdir -p {q(tmp)} && {dec} tar -xf - -C {q(tmp)} && ( {fin} ) || {{ r=$?; rm -rf {q(tmp)}; exit $r; }}'
                 rc, n, secs, err = self.runner.pipe([self.drive['rclone'], '--config', self.drive['conf'], 'cat', remote],
-                                                    self.runner.argv(da, 'bash -c ' + q(d_cmd)), self.link_bps_cap('pool:drive', dst),
+                                                    self.runner.argv(da, 'bash -c ' + q(d_cmd)), self.hub_bps_cap('pool:drive', dst),
                                                     self.timeout_s, env=env)
                 if rc:
                     return dict(ok=False, err=f'drive relay -> {dst}: {err}')
@@ -498,7 +431,7 @@ class RelayDriveMixin:
         tar_c = tar_c.replace('tar --format=pax -chf - ', f'tar --format=pax -chf - {sec_excl} ', 1)
         rcl_local = f"{q(self.drive['rclone'])} --config {q(self.drive['conf'])}"
         on_fn = _transfer.rclone_cmd_prefix
-        ld_env = self._local_drive_env()
+        ld_env = environment(self.drive['proxy'])
         t0 = self.clock()
         expected = job.get('sha')
         if expected:

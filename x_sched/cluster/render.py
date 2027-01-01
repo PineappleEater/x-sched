@@ -282,6 +282,7 @@ def _hub_json(cluster: _Cluster, modes: dict[str, str], reconnect: str) -> dict:
         "listen": f"{cluster.bind_host}:{cluster.hub_port}",
         "db": str(cluster.state_dir / "hub.db"),
         "archive_dir": str(cluster.state_dir / "archive"),
+        "code_dir": str(cluster.state_dir / "code"),
         "policy_path": str(cluster.state_dir / "policy.json"),
         "control_host": cluster.control_host,
         "colab_relay_pool": control_pool,
@@ -303,6 +304,8 @@ def _hub_json(cluster: _Cluster, modes: dict[str, str], reconnect: str) -> dict:
     }
     if reconnect and (ssh_of := {name: node.ssh for name, node in nodes.items() if node.ssh}):
         hub.update(revive=dict.fromkeys(ssh_of, reconnect), revive_after_s=75, revive_backoff_s=[15, 300], ssh_of=ssh_of)
+    if doc.get("drive"):
+        hub["drive"] = section("drive")
     if doc.get("booking_quota_group"):
         hub["booking_quota_group"] = str(doc["booking_quota_group"])
     if doc.get("colab_deny_inputs"):

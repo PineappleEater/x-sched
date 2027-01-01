@@ -146,7 +146,7 @@ class PortableCase(RelayCase):
         write(os.path.join(envs, 'build_env.sh'), '#!/bin/bash\nset -e\nmkdir -p "$2/$1/bin"\nprintf "#!/bin/sh\\n" > "$2/$1/bin/python"\n'
                                                        'chmod +x "$2/$1/bin/python"\necho "ENV_OK $1 0123456789abcdef"\n')
         write(os.path.join(envs, 'env-x', 'lock.txt'), 'torch==2.8\n')
-        self.relay = dict(self.relay, envs_src=envs)
+        self.config = dict(self.config, envs_dir=envs)
         super().setUp()
 
     TRAIN = '#!/bin/bash\n# line=rl\n# outputs=ng/ck/m3-f0/train-v1/last_model.pth,ng/ck/m3-f0/train-v1/complete.json\ntrue\n'

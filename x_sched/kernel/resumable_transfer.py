@@ -1,26 +1,33 @@
 """Which link is fast enough, and transfers that continue where they stopped.
 
-`estimate_link` reads what earlier transfers measured (`runstats.json`) and prefers the numbers of two hosts to those of their pools.
 `resume_stream` and `resume_drive_download` append to a partial file, which survives a broken connection, and check its SHA-256 before use.
 """
 from __future__ import annotations
 
+import json
 import os
-import re
 import shlex
 import time
 from typing import Callable
 
 
-def load_link_stats(path: str | None = None) -> dict:
-    import json
-
+def link_stats(path: str) -> dict:
+    """What earlier copies on each link have measured: `links` in runstats.json, which `x-sched stats build` writes."""
     try:
-        with open(os.path.expanduser(path or "~/.xkernel/runstats.json")) as f:
-            value = json.load(f)
-            return value if isinstance(value, dict) else {}
-    except (OSError, ValueError):
+        with open(os.path.expanduser(path), encoding='utf-8') as f:
+            return json.load(f)['links']
+    except (OSError, ValueError, KeyError, TypeError):
         return {}
+
+
+def slow_link(links: dict, *names: str) -> bool:
+    """Whether copies were slower than 0.5 MB/s, or at least half of them failed. The first of `names` counts for which there are numbers."""
+    for row in filter(None, map(links.get, names)):
+        speed, copies = row.get('mb_per_s_p50'), (row.get('n_done') or 0) + (row.get('n_failed') or 0)
+        speeds = [x for x in (row.get('relay_ewma_mb_per_s') if speed is None else speed, row.get('timeout_mb_per_s_max')) if x is not None]
+        if speeds or copies >= 3:
+            return min(speeds, default=1) < 0.5 or copies >= 3 and (row.get('fail_rate') or 0) >= 0.5
+    return False
 
 
 def stream_sha(path: str) -> str:
@@ -68,69 +75,6 @@ def resume_stream(runner, source_at, destination, part, *, size, sha, bps, timeo
     )
     rc, _, err = runner.run(runner.argv(destination, verify), timeout=timeout)
     return rc, sent, time.monotonic() - t0, f'partial verification rc={rc}: {err}' if rc else ''
-
-
-def pool_for_host(host: str, hub_cfg: dict | None = None, fallback_map: dict | None = None) -> str:
-    if not host or host == "local":
-        return ""
-    pools = (hub_cfg or {}).get("pools") or {}
-    for p, info in pools.items():
-        if isinstance(info, dict) and info.get("ssh") == host:
-            return p
-    poh = (hub_cfg or {}).get("pools_of_host") or {}
-    if host in poh:
-        return poh[host]
-    if fallback_map and host in fallback_map:
-        return fallback_map[host]
-    stem = re.sub(r"-(native|direct)$", "", host)
-    return f"pool:{stem}"
-
-
-def estimate_link(
-    src_host: str,
-    dst_host: str,
-    runstats_doc: dict | None,
-    *,
-    hub_cfg: dict | None = None,
-    fallback_pools: dict | None = None,
-    default_mb_s: float = 2.0,
-    min_mb_per_s: float = 0.5,
-    max_fail_rate: float = 0.5,
-) -> dict:
-    """Return link metrics dict(key, mb_per_s, fail_rate, n_total, slow, reason, matched)."""
-    if not dst_host or dst_host in ("local", src_host):
-        return dict(key="local", mb_per_s=1000.0, fail_rate=0.0, n_total=0, slow=False, reason="", matched=True)
-    links = (runstats_doc or {}).get("links") or {}
-    src_pool = pool_for_host(src_host, hub_cfg, fallback_pools)
-    dst_pool = pool_for_host(dst_host, hub_cfg, fallback_pools)
-    candidates = [f"{src_host}->{dst_host}"]
-    if src_pool and dst_pool:
-        candidates.append(f"{src_pool}->{dst_pool}")
-    for key in candidates:
-        row = links.get(key)
-        if not isinstance(row, dict):
-            continue
-        bw = row.get("mb_per_s_p50")
-        if bw is None:
-            bw = row.get("relay_ewma_mb_per_s")
-        tbw = row.get("timeout_mb_per_s_max")
-        n_tot = int(row.get("n_done") or 0) + int(row.get("n_failed") or 0)
-        fr = float(row["fail_rate"]) if isinstance(row.get("fail_rate"), (int, float)) else 0.0
-        has_evidence = isinstance(bw, (int, float)) or isinstance(tbw, (int, float)) or n_tot >= 3
-        if not has_evidence:
-            continue
-        eff_bw = float(bw) if isinstance(bw, (int, float)) else (float(tbw) if isinstance(tbw, (int, float)) else default_mb_s)
-        if isinstance(bw, (int, float)) and bw < min_mb_per_s:
-            return dict(key=key, mb_per_s=eff_bw, fail_rate=fr, n_total=n_tot, slow=True,
-                        reason=f"slow_link({key}: {bw:.3f} MB/s < {min_mb_per_s} MB/s)", matched=True)
-        if isinstance(tbw, (int, float)) and tbw < min_mb_per_s:
-            return dict(key=key, mb_per_s=min(eff_bw, float(tbw)), fail_rate=fr, n_total=n_tot, slow=True,
-                        reason=f"slow_link_timeout({key}: <= {tbw:.3f} MB/s < {min_mb_per_s} MB/s)", matched=True)
-        if n_tot >= 3 and fr >= max_fail_rate:
-            return dict(key=key, mb_per_s=eff_bw, fail_rate=fr, n_total=n_tot, slow=True,
-                        reason=f"high_fail_rate({key}: {fr:.0%}, n={n_tot})", matched=True)
-        return dict(key=key, mb_per_s=max(0.01, eff_bw), fail_rate=fr, n_total=n_tot, slow=False, reason="", matched=True)
-    return dict(key=f"{src_host}->{dst_host}", mb_per_s=default_mb_s, fail_rate=0.0, n_total=0, slow=False, reason="", matched=False)
 
 
 def rclone_cmd_prefix(cfg: dict) -> str:

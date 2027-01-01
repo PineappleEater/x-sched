@@ -56,12 +56,12 @@ class FileTests(unittest.TestCase):
     def test_the_hub(self):
         nodes = dict(box=dict(prime=True, data="/d", baseline_cards=2, shared_pools=["nas"]), gpu01=dict(ssh="me@gpu01", pool="lab", baseline_cards=0), gpu02=dict(ssh="gpu02", pool="lab", work="/other"))
         doc = dict(hub=dict(host="box", work="/w"), nodes=nodes, line_home={"a": "pool:lab"}, host_aliases={"old": "box"}, policy_twins={"gpu01": ["gpu02"]}, home_alias={"pool:nas": "pool:local"},
-                   relay=dict(slots=3), pin_soften=dict(enabled=False), solver=dict(cpu_control_hosts=["box"]), booking_quota_group=5, colab_deny_inputs=["x"],
+                   relay=dict(slots=3), pin_soften=dict(enabled=False), solver=dict(cpu_control_hosts=["box"]), booking_quota_group=5, colab_deny_inputs=["x"], drive=dict(folder="lab"),
                    defaults=dict(strict_outputs=True), hub_extra=dict(max_retries=2, revive_after_s=9))
         hub, state = self.render(**doc)["hub"], str(self.state)
         again = f"{sys.executable} -m x_sched.cluster.reconnect --ssh-bin ssh {state} {{hosts}}"
         self.assertEqual(hub, dict(
-            listen="127.0.0.1:18800", db=f"{state}/hub.db", archive_dir=f"{state}/archive", policy_path=f"{state}/policy.json", control_host="box", colab_relay_pool="pool:local",
+            listen="127.0.0.1:18800", db=f"{state}/hub.db", archive_dir=f"{state}/archive", code_dir=f"{state}/code", drive=dict(folder="lab"), policy_path=f"{state}/policy.json", control_host="box", colab_relay_pool="pool:local",
             policy_profile="default", perf_gate_mode="off", pin_gate_mode="off", script_path_guard=False, strict_outputs=True, admins=["admin", "panel"],
             keys={who: f"{state}/keys/{who}.key" for who in ("admin", "panel", "box", "gpu01", "gpu02")}, pools_of_host=dict(box="pool:local", gpu01="pool:lab", gpu02="pool:lab"),
             pools={"pool:local": dict(ssh="", work="/w", data="/d"), "pool:nas": dict(ssh=""), "pool:lab": dict(ssh="me@gpu01", work="~/workspace")}, line_home={"a": "pool:lab"},
@@ -77,7 +77,7 @@ class FileTests(unittest.TestCase):
     def test_a_hub_with_little_to_say(self):
         hub = self.render(hub=dict(host="box"))["hub"]
         self.assertEqual((hub["pools_of_host"], hub["solver"]["prime_hosts"], hub["relay"]["local_pools"]), (dict(box="pool:local"), ["box"], ["pool:local"]), "only this computer")
-        for key in ("revive", "ssh_of", "booking_quota_group", "colab_deny_inputs"):
+        for key in ("revive", "ssh_of", "booking_quota_group", "colab_deny_inputs", "drive"):
             self.assertNotIn(key, hub)
         self.assertEqual([self.render(hub=dict(host="box", panel_port=port))["xctl"]["panel_port"] for port in (None, 0, "9000")], [8791, 0, 9000])
         hub = self.render(hub=dict(host="elsewhere"), nodes=dict(gpu01=dict(ssh="gpu01")))["hub"]

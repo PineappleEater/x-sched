@@ -10,7 +10,7 @@ from support.home import new_folder
 from support.hubs import HubCase, round_, submit
 from support.relay import RelayCase, write
 
-from x_sched.kernel import hub_why, relay_commands, relay_runner, schema, solver
+from x_sched.kernel import drive, hub_why, relay_commands, relay_runner, schema, solver
 from x_sched.kernel.relay import Relay
 from x_sched.kernel.schema import Artifact
 
@@ -24,7 +24,7 @@ class PortableCase(RelayCase):
         write(os.path.join(envs, 'build_env.sh'), '#!/bin/bash\nset -e\nmkdir -p "$2/$1/bin"\nprintf "#!/bin/sh\\n" > "$2/$1/bin/python"\n'
                                                        'chmod +x "$2/$1/bin/python"\necho "ENV_OK $1 0123456789abcdef"\n')
         write(os.path.join(envs, 'env-x', 'lock.txt'), 'torch==2.8\n')
-        self.relay = dict(self.relay, envs_src=envs)
+        self.config = dict(self.config, envs_dir=envs)
         super().setUp()
 
     TRAIN = '#!/bin/bash\n# line=rl\n# outputs=ng/ck/m3-f0/train-v1/last_model.pth,ng/ck/m3-f0/train-v1/complete.json\ntrue\n'
@@ -99,6 +99,16 @@ class CopyTests(PortableCase):
         self.hub.relay.observe_bw('pool:a', 'pool:b', 4e6, 2.0)
         self.assertEqual(self.hub.relay.bw_table()['pool:a->pool:b'], 2e6)
         self.assertEqual(self.hub.relay.bw_table()['pool:b->pool:a'], 400000.0, 'unmeasured link uses configured rate cap')
+
+    def test_copies_are_as_fast_as_they_can_be(self):
+        """Unless the settings say something else, for all links or for some of them."""
+        def speeds(**relay):
+            relay = Relay({'relay': dict(inline=True, pool_dirs=self.dirs, **relay), 'pools': {'pool:a': {'ssh': 'a'}, 'pool:b': {'ssh': 'b'}}})
+            there, back = ('pool:a', 'pool:b'), ('pool:b', 'pool:a')
+            return relay.hub_bps_cap(*there), relay.hub_bps_cap(*back), {k: v for k, v in relay.bw_table().items() if 'drive' not in k}
+        self.assertEqual(speeds(), (0, 0, {}))
+        self.assertEqual(speeds(link_bps={'pool:a->pool:b': 3e6}), (3e6, 0, {'pool:a->pool:b': 3e6}))
+        self.assertEqual(speeds(default_bps=5e6, link_bps={'pool:a->pool:b': 0}), (0, 5e6, {'pool:b->pool:a': 5e6}))
 
 
 class RecoveryTests(PortableCase):
@@ -180,7 +190,7 @@ class LongListTests(unittest.TestCase):
 class ErrorTests(RelayCase):
     line = 'sm'
 
-    def test_proxy_can_connect_rejects_502_and_accepts_200(self):
+    def test_a_proxy_for_drive_is_used_while_it_works(self):
         def serve_once(status_line):
             srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             srv.bind(('127.0.0.1', 0))
@@ -199,11 +209,19 @@ class ErrorTests(RelayCase):
             threading.Thread(target=worker, daemon=True).start()
             return f'http://127.0.0.1:{port}'
 
-        bad_url = serve_once(b'HTTP/1.1 502 Bad Gateway')
-        self.assertFalse(Relay._proxy_can_connect(bad_url, timeout=1.0))
-
-        ok_url = serve_once(b'HTTP/1.1 200 Connection established')
-        self.assertTrue(Relay._proxy_can_connect(ok_url, timeout=1.0))
+        others = dict(HTTPS_PROXY='http://other:1', https_proxy='http://other:1', NO_PROXY='*.googleapis.com')
+        with mock.patch.dict(os.environ, others), mock.patch.dict(drive._TRIED, clear=True):
+            self.assertEqual(drive.environment('')['HTTPS_PROXY'], 'http://other:1', 'rclone uses the proxy of the user')
+            for status, works in ((b'HTTP/1.1 502 Bad Gateway', False), (b'HTTP/1.1 200 Connection established', True)):
+                proxy = serve_once(status)
+                for _ in range(2):                                   # the second time it is known
+                    found = {name: value for name, value in drive.environment(proxy).items() if name.lower().endswith('_proxy')}
+                    self.assertEqual(found, dict(HTTPS_PROXY=proxy, HTTP_PROXY=proxy) if works else {})
+            tried, works = drive._TRIED[proxy]
+            drive._TRIED[proxy] = tried - 60, works
+            self.assertEqual(drive.proxy_variables(proxy), {}, 'a minute later it is gone')
+            short = serve_once(status).partition('//')[2]
+            self.assertEqual([drive.proxy_answers(odd) for odd in (short, 'localhost:1', 'proxy', 'http://proxy:x')], [True, False, False, False])
 
     def test_deterministic_relay_errors_stop_immediately_while_network_retries(self):
         cases = [
@@ -276,53 +294,67 @@ class RouteTests(HubCase):
 
     def test_standby_off_host_skips_revive_and_relay_but_resumes_on_use(self):
         # Powered-off standby host: registered in config; when offline with all cards off, skip revive/measure SSH; resumes on card enable or heartbeat
-        self.hub.pools_of['cloud-4gpu'] = ['pool:4v']
-        self.hub.pool_of['cloud-4gpu'] = 'pool:4v'
-        self.hub.hosts['cloud-4gpu'] = dict(pool='pool:4v', last=self.now - 3600, paused=False, caps=frozenset(), cpu=32, ram=64)
+        self.hub.pools_of['cloud-4gpu'] = ['pool:cloud']
+        self.hub.pool_of['cloud-4gpu'] = 'pool:cloud'
+        self.hub.hosts['cloud-4gpu'] = dict(pool='pool:cloud', last=self.now - 3600, paused=False, caps=frozenset(), cpu=32, ram=64)
         self.hub.policy['gpu_access'] = {'cloud-4gpu': {'0': {'state': 'off'}, '1': {'state': 'off'}}}
         self.hub.cfg['revive'] = {'cloud-4gpu': 'echo should-not-run'}
         self.assertTrue(self.hub.host_all_off('cloud-4gpu'))
-        self.assertTrue(self.hub.pool_standby_off('pool:4v', self.now))
+        self.assertTrue(self.hub.pool_standby_off('pool:cloud', self.now))
         self.hub.revive(self.now)
         self.assertNotIn('cloud-4gpu', self.hub.revived)
         # Automatically exits standby once host boots and sends a heartbeat
         self.hub.hosts['cloud-4gpu']['last'] = self.now - 5
-        self.assertFalse(self.hub.pool_standby_off('pool:4v', self.now))
+        self.assertFalse(self.hub.pool_standby_off('pool:cloud', self.now))
         # Or toggling any card back to 'use' in the panel immediately clears standby silence
         self.hub.hosts['cloud-4gpu']['last'] = self.now - 3600
         self.hub.policy['gpu_access']['cloud-4gpu']['0']['state'] = 'use'
         self.assertFalse(self.hub.host_all_off('cloud-4gpu'))
-        self.assertFalse(self.hub.pool_standby_off('pool:4v', self.now))
+        self.assertFalse(self.hub.pool_standby_off('pool:cloud', self.now))
 
 
 class LargeFileTests(unittest.TestCase):
-    def test_relay_direct_upload_max_bytes_falls_back_to_hub_pipe(self):
-        rcfg = {'drive_hub': True, 'drive_ephemeral': {'pool:edge': {'rclone': 'rclone', 'conf': '/tmp/eph.conf', 'direct_upload_max_bytes': 2 * 1024 ** 3}}}
-        rel = Relay.__new__(Relay)
-        rel.rc = rcfg
-        rel.eph = rcfg['drive_ephemeral']
-        rel.drive_hub = True
-        rel.drive = {'rclone': 'rclone', 'conf': '/tmp/local.conf', 'remote': 'remote'}
-        rel.pools = {'pool:edge': {'ssh': 'edge'}}
-        rel.local_pools = set()
-        rel._drive_disabled_until = {}
-        rel.clock = lambda: 1000.0
-        rel.timeout_s = 600
-        rel.on_drive_rate_limit = None
-        rel.codec_of = lambda p: 'zstd'
-        rel._local_drive_env = lambda: {}
-        rel.reachable = lambda p: True
-        rel._remote_drive_healthy = lambda p: True
-        rel._eph_push = mock.Mock(return_value=True)
-        rel.runner = mock.MagicMock()
-        rel.runner.argv = lambda alias, cmd='': [alias or 'local', cmd]
-        rel.runner.run.return_value = (0, '', '')
-        rel.runner.pipe.return_value = (0, 1024, 1.0, '')
+    def test_a_node_that_must_not_upload_them(self):
+        """Large files pass through the machine of the Hub. The node uploads the others itself."""
+        limit = {'rclone': 'rclone', 'conf': '/tmp/eph.conf', 'direct_upload_max_bytes': 2 * 2**30}
+        relay = Relay({'relay': dict(inline=True, local_pools=['pool:hub'], drive_hub=True, drive_ephemeral={'pool:edge': limit}),
+                       'pools': {'pool:edge': {'ssh': 'edge', 'data': '/data'}}}, runner=mock.MagicMock())
+        relay._eph_push = mock.Mock(return_value=True)
+        relay.runner.argv = lambda alias, cmd='': [alias or 'here', cmd]
+        relay.runner.run.return_value, relay.runner.pipe.return_value = (0, '', ''), (0, 1024, 1.0, '')
+        job = dict(src='pool:edge', src_base='/data', rels=['big.bin'], drive_dir='x-sched/line-a/runs/2026-12-09/big')
+        for size, through_the_hub in ((512 * 2**20, False), (5 * 2**30, True)):
+            with self.subTest(size=size):
+                relay.runner.pipe.reset_mock()
+                relay._eph_push.reset_mock()
+                self.assertTrue(relay.do_drive_push({**job, 'bytes': size})['ok'])
+                self.assertEqual((relay.runner.pipe.called, relay._eph_push.called), (through_the_hub, not through_the_hub))
 
-        self.assertTrue(rel._allow_remote_drive_upload('pool:edge', 512 * 1024 ** 2))
-        self.assertFalse(rel._allow_remote_drive_upload('pool:edge', 5 * 1024 ** 3))
-        res = rel.do_drive_push({'src': 'pool:edge', 'src_base': '/data', 'rels': ['big.bin'],
-                                 'drive_dir': 'phd-data/line-a/runs/2026-12-09/big', 'bytes': 5 * 1024 ** 3})
-        self.assertTrue(res['ok'], res)
-        rel.runner.pipe.assert_called_once()
-        rel._eph_push.assert_not_called()
+
+class LoginTests(unittest.TestCase):
+    def started(self, **relay):
+        """Of four copies that go to different nodes, all from `pool:hub`: how many run at the same time."""
+        pools = {f'pool:{name}': {'ssh': name, 'work': '/w'} for name in ('gpu', 'gpu-big', 'nas', 'other')}
+        rl = Relay({'relay': dict(inline=True, local_pools=['pool:hub'], max_total=9, **relay), 'pools': pools}, runner=LocalRunner())
+        rl.inline, release = False, threading.Event()
+        self.addCleanup(release.set)
+        rl._exec = lambda job: release.wait(5)
+        for pool in pools:
+            rl.submit(dict(kind='copy', key=pool, aid=pool, src='pool:hub', dst=pool))
+        rl.pump()
+        return sorted(key[5:] for key in rl.running), rl.runner.login_server
+
+    def test_nodes_with_the_same_login_server(self):
+        """Some servers lock out who logs in too often. `ssh_gates` says which nodes have the same one."""
+        same = {'pool:gpu': 'login1', 'pool:gpu-big': 'login1', 'pool:nas': 'login1', 'pool:gone': 'login1'}
+        self.assertEqual(self.started(ssh_gate_max=1), (['gpu', 'gpu-big', 'nas', 'other'], {}))
+        self.assertEqual(self.started(ssh_gate_max=1, ssh_gates=same), (['gpu', 'other'], dict.fromkeys(('gpu', 'gpu-big', 'nas'), 'login1')))
+        self.assertEqual(self.started(ssh_gate_max=2, ssh_gates=same)[0], ['gpu', 'gpu-big', 'other'])
+
+    def test_logins_there_come_one_after_the_other(self):
+        runner, waits = relay_runner.Runner(), []
+        runner.login_server, runner._pace_last = {'gpu': 'login1', 'gpu-big': 'login1'}, {}
+        with mock.patch.object(relay_runner.time, 'sleep', waits.append), mock.patch.object(relay_runner.time, 'monotonic', lambda: 100.0):
+            for host in ('gpu', 'other', 'gpu-big'):
+                runner._pace_ssh(['ssh', host, 'true'])
+        self.assertEqual(waits, [runner.ssh_pace_s])

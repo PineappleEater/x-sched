@@ -23,7 +23,7 @@ MIGRATE_EVERY_S = 60.0
 
 class HubPortableMixin:
     def portable_init(self, p):
-        self.relay = R.Relay(self.cfg, deliver=self.relay_deliver, xk_dir=os.path.dirname(os.path.abspath(__file__)))
+        self.relay = R.Relay(self.cfg, deliver=self.relay_deliver)
         self.port_path = p(self.cfg.get('portable_state', os.path.join(os.path.dirname(p(self.cfg.get('db', 'xkernel.db'))), 'portable.json')))
         try:
             with open(self.port_path) as f:

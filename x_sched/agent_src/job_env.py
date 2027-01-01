@@ -141,10 +141,10 @@ class JobEnvMixin:
                 if want_sha and f'lock_sha256={want_sha}' not in ok_txt:
                     continue
                 return py
-        data = (self.cfg.get('env') or {}).get('XP_DATA') or self.path('data')
+        data = os.path.expanduser(os.path.expandvars(str((self.cfg.get('env') or {}).get('XP_DATA') or self.path('data'))))
         cands = []
         if c.get('env_path'):
-            cands.append(os.path.join(c['env_path'].replace('${XP_DATA}', data).replace('$XP_DATA', data), 'bin', 'python'))
+            cands.append(os.path.join(os.path.expanduser(c['env_path'].replace('${XP_DATA}', data).replace('$XP_DATA', data)), 'bin', 'python'))
         if tag:
             cands.append(os.path.join(data, tag, 'bin', 'python'))
         return next((x for x in cands if os.path.isfile(x) and os.access(x, os.X_OK)), '')
