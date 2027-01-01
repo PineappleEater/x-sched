@@ -160,6 +160,25 @@ class ShipCodeTests(PackingCase):
         with mock.patch.dict(os.environ, HOME=str(self.root)):
             self.assertEqual(xctl.dir_files("python3 ../tools/train.py", str(self.root / "configs")), {}, "the home directory is not a project")
 
+    def test_lists_what_git_ignores_and_the_code_names(self):
+        self.write(**{".gitignore": "data/\n*.bin\n.venv/\ncache/\nresults/\n", "data/d.bin": "", "w.bin": "", ".venv/x": "", "cache/c": "", "results/r.csv": "",
+                      "train.py": 'data = 1\nprint(data, cache)\nopen("data/d.bin", "rb")\nopen(f"{root}/results/r.csv")\n', "job.sh": "python3 train.py --weights w.bin\n"})
+        subprocess.run(["git", "init", "-q", str(self.root)], check=True)
+        said = self.ship("bash job.sh", code=["."])[1]
+        self.assertIn("Not sent with the code: data/ (ignored by Git); results/ (ignored by Git); w.bin (ignored by Git). To send such a file anyway, name the file itself in --code.", said)
+        self.assertNotIn("data/", self.ship("bash job.sh", code=[".", "data/d.bin"])[1], "it goes along")
+        self.assertNotIn("results/", self.ship("bash job.sh", code=["."], outputs=["results"])[1], "the job writes it")
+        self.write(**{"train.py": "data = open('/mnt/data/d.txt')\nimport cache\n", "job.sh": "python3 train.py --d sub/data/x\n"})
+        self.assertNotIn("ignored by Git", self.ship("bash job.sh", code=["."])[1])
+        self.write(**{"conf/a.yaml": "root: data\n"})
+        self.assertIn("data/ (ignored by Git)", self.ship("python3 train.py --config conf/a.yaml")[1])
+
+    def test_data_that_the_command_names(self):
+        self.write(**{"plot.py": "", "results/run1/m.json": "{}", "other.json": "{}"})
+        names, _, header = self.ship("python3 plot.py results/run1/m.json", code=["."])
+        self.assertEqual(sorted(names), ["other.json", "plot.py", "results/run1/m.json"])
+        self.assertEqual(sorted(header["code"]), [".", "plot.py", "results/run1/m.json"], "so that a node does not take it for an old result")
+
     def test_finds_the_files_that_code_reads(self):
         self.write(**{
             "train.py": """

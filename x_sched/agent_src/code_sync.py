@@ -75,8 +75,10 @@ class CodeSyncMixin:
             if src:
                 self._note(c, f'No code came with this job. It uses the files that are in {home}. To send code, submit with --code PATHS.')
             return home, None
-        err = self.sync_job_code(c)
-        return home, f'code snapshot {err}' if err else None
+        if err := self.sync_job_code(c):
+            return home, f'code snapshot {err}'
+        self._remember_outputs(str(c.get('place') or ''), c.get('outputs') or ())
+        return home, None
 
     def _find_workdir(self, c):
         """The first directory in `workdir` that holds the project. Return (directory, error).
@@ -131,7 +133,7 @@ class CodeSyncMixin:
                 try:
                     cwd, err = self._settle_dir(c)
                 except Exception as e:  # noqa: BLE001 - report it, or the job would wait forever
-                    cwd, err = None, f'code snapshot {type(e).__name__}: {str(e)[:160]}'
+                    cwd, err = None, f'code snapshot {type(e).__name__}: {str(e)[:300]}'
                 if not (err or '').endswith(LOADING):
                     return start(cwd, err) if wanted() else None
             time.sleep(1)
@@ -199,6 +201,18 @@ class CodeSyncMixin:
                     for rel, shas in files.items():
                         out.setdefault(place, {}).setdefault(rel, set()).update(shas)
         return out
+
+    def _outputs_of(self, place):
+        """What jobs that brought the project in `place` have declared as `# outputs=`, relative to it. Agents may share the workspace."""
+        d = os.path.join(self.work, '.x-sched')
+        return {out for name in (os.listdir(d) if os.path.isdir(d) else ()) if name.startswith('outputs-') and name.endswith('.json')
+                for out in (_read_json(os.path.join(d, name), {}) or {}).get(place) or ()}
+
+    def _remember_outputs(self, place, outputs):
+        if set(outputs) - self._outputs_of(place):
+            record = self._workspace_notes(f'outputs-{self.host}.json')
+            known = _read_json(record, {}) or {}
+            self._persist_json(record, {**known, place: sorted({*(known.get(place) or ()), *outputs})}, label='outputs_record')
 
     def _is_sent_copy(self, path):
         """True if x-sched put the project at `path` for jobs that brought their code."""
@@ -340,8 +354,9 @@ class CodeSyncMixin:
 
         Files that an older version brought and this one does not have are removed, if they are below the paths in `sent`. Only files
         that x-sched wrote are replaced or removed. If a file on this node differs from both that and the new version, nothing is
-        changed. Two kinds of files stay as they are instead: results, such as a table that jobs append to, and in a `rerun` all that
-        has changed since the job first started here, because it may have written that itself in an earlier item or attempt.
+        changed. Two kinds of files stay as they are instead: results, such as a table that jobs append to or what an earlier job
+        declared in `# outputs=`, and in a `rerun` all that has changed since the job first started here, because it may have written
+        that itself in an earlier item or attempt. A file that `sent` names itself is not taken for a result of an earlier job.
         `code_sync: true` in the node config gives the whole workspace to x-sched."""
         work, sync, home, prefix = os.path.realpath(self.work), bool(self.cfg.get('code_sync')), self._project_dir(dict(place=place)), place and place + '/'
         files, own = {prefix + name: about for name, about in files.items()}, self._own_record()
@@ -353,7 +368,8 @@ class CodeSyncMixin:
             if own_link(os.path.join(work, d)):          # the workspace belongs to x-sched, but not the project that its link leads to
                 os.unlink(os.path.join(work, d))
         gone, changed = self._left_over(prefix, files, sent, shipped.get(place) or {}, (c or {}).get('keep_files') or ())
-        respelled = {_fold(name): name for name in gone}
+        respelled, named = {_fold(name): name for name in gone}, {prefix + os.path.normpath(p) for p in sent}
+        outputs = [prefix + out + '/' for out in self._outputs_of(place)]
         for name, (new, mode) in files.items():
             path = os.path.join(work, name)
             old = self._content_sha(path)
@@ -373,7 +389,8 @@ class CodeSyncMixin:
             elif old == '' or ours:
                 todo.append((name, new, old))
             else:
-                stays = c and c.get('rerun') or RESULT_LIKE.search(name) and os.stat(path).st_mtime >= self._first_write()
+                stays = (c and c.get('rerun') or RESULT_LIKE.search(name) and os.stat(path).st_mtime >= self._first_write()
+                         or name not in named and not name.endswith(('.py', '.sh')) and any((name + '/').startswith(out) for out in outputs))
                 (kept if stays else blocked).append(name)
 
         def some(names):
@@ -585,12 +602,24 @@ class CodeSyncMixin:
                 return None, f'{last} after 4 tries'
         if hashlib.sha256(data).hexdigest() != sha:
             return None, 'sha256 mismatch'
-        if not os.path.exists(cache):
+        if os.path.exists(cache):
+            os.utime(cache)
+        else:
             os.makedirs(os.path.dirname(cache), exist_ok=True)
             with open(cache + '.tmp', 'wb') as f:
                 f.write(data)
             os.replace(cache + '.tmp', cache)
+            self._drop_old_snapshots()
         return data, None
+
+    def _drop_old_snapshots(self):
+        """Delete the snapshots that nothing here has used for three days. The Hub has those of its jobs. One with an `.applied` file
+        is the record of a version up to 3.4.1."""
+        for name in os.listdir(d := self.path('code')):
+            path = os.path.join(d, name)
+            with contextlib.suppress(OSError):
+                if name.endswith('.tgz') and time.time() - os.stat(path).st_mtime > 3 * 86400 and not os.path.exists(path[:-4] + '.applied'):
+                    os.unlink(path)
 
     def _snapshot_files(self, sha):
         """({path: (sha256, mode)}, error) of a packed snapshot. It stays in memory, because every start of a job compares it with the disk."""

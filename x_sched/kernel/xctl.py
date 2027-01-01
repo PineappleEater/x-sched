@@ -20,6 +20,7 @@ import http.client
 
 from . import workdir
 from .agent import Client, dir_id, tree_sha256
+from .machine_policy import access_text
 from .secret_names import BACKUP, SOURCE_EXT, is_secret, looks_secret
 
 
@@ -1103,6 +1104,24 @@ def sweep_input(fields, path):
     return dict(dir_files=dict(list(files.items())[:64]), dir_needs=[rel, *(fields.get('dir_needs') or [])])
 
 
+def _ignored_but_named(root, script, files):
+    """What Git ignores in a project although the command or its code names it, such as `data/`. Other nodes do not have it."""
+    try:
+        ignored = [f for f in _git(root, 'ls-files', '-oi', '--exclude-standard', '--directory') or () if not f.endswith('.pyc')]
+    except GitFails:
+        return []
+    code, other = '', script
+    for f in files if ignored else ():
+        with open(os.path.join(root, f), encoding='utf-8', errors='replace') as fh:
+            code, other = (code + fh.read(), other) if f.endswith('.py') else (code, other + '\n' + fh.read())
+
+
+    def names(f):
+        path = r'(?<![\w./-])(?:\./|\$\w+/|\$?\{\w+\}/)?' + re.escape(f.rstrip('/'))
+        return re.search(path + r'(?=[/\'"])', code) or re.search(path + r'(?=[/\'"\s]|$)', other)               # in Python, `data` alone is a variable
+    return [f for f in ignored if names(f)]
+
+
 def _is_small(path):
     """Whether an input exists here and can travel with the code of a job. The Hub moves larger ones between nodes."""
     size, files = 0, [path] if os.path.isfile(path) else [os.path.join(path, f) for f in _files_below(path)]
@@ -1170,7 +1189,7 @@ def ship_code(specs, root=None, say=lambda text: print(text, file=sys.stderr)):
         if has_perf_kit and 'tools/perf_kit' not in paths and _uses_perf_kit(script, paths, root):
             paths.append('tools/perf_kit')
         dirs = sorted({os.path.dirname(f) for f in used['paths'] if '/' in f and f.lower().endswith(SOURCE_EXT)})
-        plan.append((sp, h, paths, used['maybe'], dict(chosen=code, inputs=small, skip=mine + others, used=dirs)))
+        plan.append((sp, h, paths, used, dict(chosen=code, inputs=small, skip=mine + others, used=dirs)))
         left_out.update({f: 'below # outputs=' for f in old - used['maybe'] if f not in paths})
         left_out.update({f: 'outside of this directory' for f in used['outside']})
         left_out.update({f: 'not found here' for f in used['absent']})
@@ -1179,11 +1198,13 @@ def ship_code(specs, root=None, say=lambda text: print(text, file=sys.stderr)):
         left_out.update({f: why for f, why in used['refused'].items() if f not in paths and why not in ('cache', 'excluded')})
         left_out.update({f: f'over {CODE_MAX_FILE >> 20} MiB' if os.path.exists(os.path.join(root, f)) else 'not found here' for f in inputs
                          if f not in small and not any(_below(f, out) for out in others)})
+        left_out.update({f: IGNORED for f in _ignored_but_named(root, script, used['paths'])
+                         if not any(_below(f, p) or _below(p, f) for p in [*code, *small, *mine, *others, *left_out])})
         if prefix and work and (inputs or any(results.get(job) for job in (name, *(h.get('after') or ())))):
             link_dir(root, os.path.join(os.path.expanduser(work), place))      # where the Hub looks for files of the project on this machine
     sent, packed, found = set(), {}, {}
     here = dir_id(root)
-    for sp, h, paths, maybe, how in plan:
+    for sp, h, paths, used, how in plan:
         hdr_out = sp.setdefault('header', {})
         hdr_out.update(code_dir=root, dir_id=here, place=place)
         if absent := [p for p in h.get('needs_files') or [] if not os.path.exists(os.path.join(root, p))]:      # a node may have the only copy
@@ -1208,14 +1229,14 @@ def ship_code(specs, root=None, say=lambda text: print(text, file=sys.stderr)):
         code = [os.path.normpath(p) for p in h.get('code') or ()]
         brought = [p for p in paths if (p in names or any(f.startswith(p.rstrip('/') + '/') for f in names)) and not (code and _path_covered_by(p, code))]
         if brought or not code:
-            sure = [p for p in brought if p not in maybe]
+            sure = [p for p in brought if p not in used['maybe']]
             others = f"{len(brought) - len(sure)} other file{'s' * (len(brought) - len(sure) > 1)} that it may use" if len(sure) < len(brought) else ''
             found[bool(code), ', and '.join(filter(None, [', '.join(sure[:3]) + (f' and {len(sure) - 3} more' if len(sure) > 3 else ''), others]))] = None
         if sha not in sent:
             post('/v1/code', dict(sha=sha, data=base64.b64encode(data).decode()))
             sent.add(sha)
         hdr_out['code_sha'] = sha
-        hdr_out['code'] = paths
+        hdr_out['code'] = paths + [f for f in used['data'] if f in names and f not in paths]       # the command names these itself
     if left_out:
         reasons = set(left_out.values())
         say(f'Not sent with the code: {_listed(left_out)}.'
@@ -1659,7 +1680,7 @@ def cmd_status(a):
                 jobs = [x['task'] + ('(drain)' if x['draining'] else '') + (f"[RAMx{x['ram_over']:.1f}]" if x.get('ram_over') else '') for x in on]
                 bk = sum((x.get('booked') or {}).get('vram', 0) for x in on)
                 bk = f" booked {bk:5.1f}G" if on and s['index'] is not None else ''
-                print(f"  {sid:16s} {s['tier']:5s} {s['vram']:6.1f}G {s['state']:10s}{bk} {', '.join(jobs) or ('idle ' + fmt_age(s['idle_since']))}")
+                print(f"  {sid:16s} {s['tier']:5s} {s['vram']:6.1f}G {s['state']:10s}{bk} {', '.join(jobs) or access_text(s) or ('idle ' + fmt_age(s['idle_since']))}")
     for h, why in sorted((v.get('offline') or {}).items()):
         print(f'{h:12s} {why}')
     c = {}

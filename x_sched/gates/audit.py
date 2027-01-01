@@ -8,7 +8,7 @@ Read-only scan of `~/.xkernel/hub.db` (and archived jsonl history, grouped by `f
 4. Markdown + JSON reports (`YYYY-MM-DD.md`, `YYYY-MM-DD.json`) and an appended `trend.tsv` history row.
 
 Usage:
-    x-sched audit [--db ~/.xkernel/hub.db] [--days 7] [--out-dir experiments/plans/efficiency] [--stdout]
+    x-sched audit [--db ~/.xkernel/hub.db] [--days 7] [--out-dir ~/.xkernel/efficiency] [--stdout]
 """
 from __future__ import annotations
 
@@ -23,9 +23,7 @@ import sys
 import time
 from typing import Any
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-WS = os.environ.get("PHD_WS") or os.path.abspath(os.path.join(HERE, "..", ".."))
-from .perf_gate import fam_root
+from .perf_gate import fam_root, state_dir
 
 
 def _med(xs: list[float]) -> float | None:
@@ -549,7 +547,7 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Cluster compute efficiency and hotspot audit tool")
     ap.add_argument("--db", default="~/.xkernel/hub.db")
     ap.add_argument("--days", type=float, default=7.0)
-    ap.add_argument("--out-dir", default=os.path.join(WS, "experiments", "plans", "efficiency"))
+    ap.add_argument("--out-dir", default=os.path.join(state_dir(), "efficiency"))
     ap.add_argument("--stdout", action="store_true")
     args = ap.parse_args(argv)
     rep = audit_db(args.db, days=args.days)

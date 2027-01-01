@@ -11,6 +11,7 @@ Launch via:
 """
 from __future__ import annotations
 
+import difflib
 import json
 import os
 import shlex
@@ -22,8 +23,8 @@ from pathlib import Path
 from typing import Any, BinaryIO
 
 from . import __version__, user_errors
-from .cli import (_auto_job_name, _never_ran, _parse_gib, called_script, env_warnings, failure_notes, job_log, latest_attempts, locate,
-                  remote_quote, start_notes)
+from .cli import (_auto_job_name, _never_ran, _parse_gib, called_script, copied_to, env_warnings, failure_notes, header_warnings, job_log,
+                  latest_attempts, locate, remote_quote, start_notes)
 from .kernel import cluster as cluster_mod
 from .kernel import job_env
 from .kernel import provenance as prov_mod
@@ -236,6 +237,8 @@ def _tool_cluster_status(_args: dict[str, Any]) -> dict[str, Any]:
                 "vram_gib": s.get("vram"),
                 "booked_vram_gib": booked_vram,
                 "state": s.get("state"),
+                **({"access": s.get("access") or "on"} if s.get("index") is not None else {}),
+                **({"note": s["note"]} if s.get("note") else {}),
                 "running_jobs": [a.get("task") for a in on],
             })
         nodes_out[host] = {
@@ -282,7 +285,7 @@ def _tool_run_job(args: dict[str, Any]) -> dict[str, Any]:
             p = Path(workdir_mod.absolute(str(args.get("workdir") or "") or _project_dir())) / p
         if not p.is_file():
             raise ValueError(f"Script file not found: {script_path}")
-        script_text = p.read_text(encoding="utf-8")
+        called, script_text = str(p), p.read_text(encoding="utf-8")
         parsed_hdr = schema_mod.header(script_text)
         tokens = [str(p)]
     else:
@@ -365,7 +368,8 @@ def _tool_run_job(args: dict[str, Any]) -> dict[str, Any]:
 
     cli, _ = _hub_client_or_hint()
     task = {"name": job_name, "script": script_text, "header": hdr}
-    warnings = env_warnings(script_text, workdir_mod.absolute(wanted or str(parsed_hdr.get("workdir") or "") or project), passed, location.get("dir_files"))
+    warnings = header_warnings(called)
+    warnings += env_warnings(script_text, workdir_mod.absolute(wanted or str(parsed_hdr.get("workdir") or "") or project), passed, location.get("dir_files"))
     if not location.get("workdir"):
         xctl_mod.ship_code([task], wanted or project, say=warnings.append)
     res = cli.call("POST", "/v1/submit", {"tasks": [task], "actor": actor})
@@ -482,6 +486,7 @@ def _tool_why_job(args: dict[str, Any]) -> dict[str, Any]:
         "state": (task_doc.get("task") or {}).get("state"),
         "why": why_doc,
         "problems": failure_notes(task_doc),
+        **({"results": copied} if (copied := copied_to(task_doc)) else {}),
         "latest_attempt": {
             "id": latest.get("id"),
             "host": latest.get("host"),
@@ -502,13 +507,14 @@ def _tool_cancel_job(args: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("`names` must be a non-empty list of job names.")
     why = str(args.get("why") or "")
     cli, _ = _hub_client_or_hint()
-    out, failed = [], []
+    out, ended, failed = [], [], []
     for n in names:
         try:
-            out.append({"name": n, "result": cli.call("POST", "/v1/cancel", {"task": n, "why": why, "actor": "mcp"})})
+            res = cli.call("POST", "/v1/cancel", {"task": n, "why": why, "actor": "mcp"})
+            (out if res.get("state") == "cancelled" else ended).append({"name": n, "result": res})
         except urllib.error.HTTPError as exc:                # one wrong name must not keep the others running
             failed.append({"name": n, "error": user_errors.explain(exc) or str(exc)})
-    return {"ok": not failed, "cancelled": out, **({"failed": failed} if failed else {})}
+    return {"ok": not failed, "cancelled": out, **({"had_already_ended": ended} if ended else {}), **({"failed": failed} if failed else {})}
 
 
 def _tool_add_node(args: dict[str, Any]) -> dict[str, Any]:
@@ -556,6 +562,15 @@ _TOOL_DISPATCH = {
 }
 
 
+def _check_arguments(tool: str, args: dict[str, Any]) -> None:
+    """Clients do not check the names of arguments. One that is ignored, such as `gpu_mem`, gives a job that is not the one that was asked for."""
+    known = next(t for t in TOOLS if t["name"] == tool)["inputSchema"]["properties"]
+    for name in args:
+        if name not in known:
+            like = difflib.get_close_matches(name, known, 1, 0.5)
+            raise ValueError(f"{tool} has no argument {name}." + (f" Did you mean {like[0]}?" if like else "") + f" It takes: {', '.join(known) or 'none'}")
+
+
 def handle_request(msg: dict[str, Any]) -> dict[str, Any] | None:
     """Process one JSON-RPC 2.0 MCP message and return a response dict (or None for notifications)."""
     method = msg.get("method")
@@ -590,6 +605,7 @@ def handle_request(msg: dict[str, Any]) -> dict[str, Any] | None:
         if fn is None:
             return err(-32602, f"Unknown tool: {tname!r}")
         try:
+            _check_arguments(str(tname), targs)
             res = fn(targs)
             is_err = isinstance(res, dict) and res.get("ok") is False
             return ok({

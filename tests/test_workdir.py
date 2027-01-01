@@ -292,6 +292,40 @@ class SettleDirTests(unittest.TestCase):
         self.assertEqual(self.agent._settle_dir(dict(cmd, dir_id=A.dir_id(str(self.src)))), (str(self.src), None))
         self.assertEqual((self.src / "train").read_text(), "edited since")
 
+    def test_the_results_of_an_earlier_job_stay(self):
+        first = dict(self.snapshot(_place="p", **{"a.py": "1"}), outputs=["results/run1", "models"])
+        self.assertEqual(self.agent._settle_dir(first), (str(self.work / "p"), None))
+        for name in ("results/run1/m.json", "results/run2/m.json", "models/net.py"):
+            (self.work / "p" / name).parent.mkdir(parents=True, exist_ok=True)
+            (self.work / "p" / name).write_text("written by a job on this node")
+        old = {"a.py": "2", "results/run1/m.json": "older copy from the laptop"}
+        for agent in (self.agent, self.start(host="n2")):                 # also if another agent shares the workspace
+            self.agent = agent
+            later = dict(self.snapshot(["."], "p", **old), attempt="u~1")
+            self.assertEqual(self.agent._settle_dir(later), (str(self.work / "p"), None), "it does not stop a job that has nothing to do with it")
+            self.assertEqual((self.work / "p/results/run1/m.json").read_text(), "written by a job on this node")
+            self.assertIn("Kept the version of results/run1/m.json", later["_notes"][0])
+        for code, files, said in ((["."], {"results/run2/m.json": "x"}, "results/run2/m.json"), (["."], {"models/net.py": "x"}, "models/net.py"),
+                                  ([".", "results/run1/m.json"], old, "results/run1/m.json")):
+            self.assertEqual(self.agent._settle_dir(self.snapshot(code, "p", **files)),
+                             (str(self.work / "p"), f"code snapshot would replace {said} in {self.work}/p, which x-sched did not write"),
+                             "nobody declared it, it is code, or the command names it")
+        self.agent._settle_dir(dict(self.snapshot(_place="q", **{"a.py": "1"}), outputs=["out"]))
+        self.assertEqual((self.agent._outputs_of("p"), self.agent._outputs_of("q")), ({"results/run1", "models"}, {"out"}))
+
+    def test_snapshots_do_not_pile_up(self):
+        old, used, legacy, new = (self.snapshot(**{"a.py": str(i)})["code_sha"] for i in range(4))
+        cache = lambda sha: Path(self.agent.path("code", sha + ".tgz"))
+        cache(legacy).with_suffix(".applied").touch()
+        data = cache(new).read_bytes()
+        cache(new).unlink()
+        for sha in (old, used, legacy):
+            os.utime(cache(sha), (time.time() - 4 * 86400,) * 2)
+        self.assertIsNone(self.agent._fetch_code(used)[1])
+        with mock.patch.object(self.agent.client, "call", return_value=data):
+            self.assertEqual(self.agent._fetch_code(new), (data, None))
+        self.assertEqual([cache(sha).exists() for sha in (old, used, legacy, new)], [False, True, True, True], "only what nothing has used for days goes")
+
     def test_a_job_without_code_runs_and_says_so(self):
         for place, where in (("/submitted/elsewhere", self.work), (str(self.src), self.src)):
             cmd = dict(code_dir=place, dir_id="x", git_commit="a" * 40)

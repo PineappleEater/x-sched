@@ -413,7 +413,8 @@ def _run_parser() -> argparse.ArgumentParser:
     ap.add_argument("-C", "--workdir", default="", metavar="DIR",
                     help="Directory to run in (default: the current one). The job goes to a node that has it, unless you use --code")
     ap.add_argument("--code", default="", metavar="PATHS",
-                    help="Send these files or directories with the job, and what the command uses, for nodes without a copy. Use . for the whole project")
+                    help="Send these files or directories with the job, and what the command uses, for nodes without a copy. Use . for the whole "
+                         "project, except for what Git ignores")
     ap.add_argument("-e", "--env", action="append", default=[], metavar="NAME[=VALUE]",
                     help="Give the job this variable of your shell, or one with this value. Repeat it for more. The job gets no others, "
                          "except for the active virtual or conda environment")
@@ -518,7 +519,8 @@ def _cmd_run(argv: list[str]) -> int:
             hdr["env_vars"] = passed
     except ValueError as exc:
         ap.error(str(exc))
-    notes = env_warnings(script_text, workdir.absolute(args.workdir or str(parsed_hdr.get("workdir") or "")), passed, location.get("dir_files"))
+    notes = header_warnings(script_file if is_script else called)
+    notes += env_warnings(script_text, workdir.absolute(args.workdir or str(parsed_hdr.get("workdir") or "")), passed, location.get("dir_files"))
 
     from .kernel import provenance as _prov
     explicit_issuer = args.issuer.strip() or (_prov.format_session_key(args.agent, args.session) if (args.agent or args.session) else "")
@@ -617,6 +619,14 @@ def locate(header: dict, script: str, directory: str = "", project: str = "", as
         fields["code"] = ["."]
         where += f". The project goes along because {f'{parent} declares # outputs=' if parent else f'of # {tied[0]}='}"
     return fields, where + env
+
+
+def header_warnings(path: str) -> list[str]:
+    """Which comments in the script of a job look like headers and are none. `path` is '' for a command without a script."""
+    from .kernel import schema
+
+    found = schema.misspelled(Path(path).read_text(encoding="utf-8", errors="replace")) if path else {}
+    return [f"`# {said}=` in {os.path.basename(path)} is not a header of x-sched, so it has no effect. Did you mean `# {meant}=`?" for said, meant in found.items()]
 
 
 def env_warnings(script: str, directory: str, passed: dict, files=None) -> list[str]:
@@ -854,9 +864,9 @@ def failure_notes(doc: dict) -> list[str]:
         lines.append(f"No node that can run this job has the project. Copy it to one, then: {retry}. Or send it with the job: "
                      "repeat your x-sched run command with --code .")
     if any("code snapshot would replace" in r for r in reasons.values()):
-        lines.append(f"Somebody put these files there or has edited them since. Move them away, then: {retry}. If jobs write them, "
-                     "do not send them: add them to .gitignore, or to code_exclude in cluster.json if the command names them. "
-                     "If x-sched may overwrite that workspace, set code_sync: true for the node.")
+        lines.append(f"A job or somebody else wrote these files. Move them away, then: {retry}. If jobs write them, "
+                     "do not send them: let Git ignore them, or name what to send in --code instead of the whole project, or add them to "
+                     "code_exclude in cluster.json. If x-sched may overwrite that workspace, set code_sync: true for the node.")
     task = doc.get("task") or {}
     if task.get("state") == "outputs_missing":
         lines.append(f"# outputs=: {((task.get('status') or {}).get('sync') or {}).get('detail') or 'they were not found'}")
@@ -871,6 +881,18 @@ def failure_notes(doc: dict) -> list[str]:
 def _ended(attempt: dict) -> str:
     """How a run of a job ended that was not its last one."""
     return f"{attempt.get('host')}: {_humanize_reason(str(attempt.get('reason') or '')) or 'it was stopped'}"
+
+
+def copied_to(doc: dict) -> str:
+    """Where the copy of a job's results is that `# home=` asks for, or ''."""
+    from .kernel import workdir
+
+    task = doc.get("task") or {}
+    sync = (task.get("status") or {}).get("sync") or {}
+    if sync.get("state") != "synced" or not sync.get("paths"):
+        return ""
+    more = f" and {len(sync['paths']) - 3} more" if len(sync["paths"]) > 3 else ""
+    return f"copied to {', '.join(workdir.tilde(p) for p in sync['paths'][:3])}{more} on {(task.get('hdr') or {}).get('home') or sync.get('pool')}"
 
 
 def start_notes(attempt: dict) -> list[str]:
@@ -949,7 +971,10 @@ def _cmd_cancel(argv: list[str]) -> int:
             state = (res or {}).get("state", "cancelled")
             print(f"Cancelled {name}" if state == "cancelled" else f"{name} had already ended ({state})")
     if args.json:
-        payload = {"ok": not failed, "cancelled": results, "failed": failed}
+        ended = [r for r in results if (r["result"] or {}).get("state", "cancelled") != "cancelled"]
+        payload = {"ok": not failed, "cancelled": [r for r in results if r not in ended], "failed": failed}
+        if ended:
+            payload["had_already_ended"] = ended
         if failed:
             payload["error"] = "; ".join(f["error"] for f in failed)
         print(json.dumps(payload, ensure_ascii=False, indent=2))
@@ -1065,9 +1090,12 @@ def _cmd_why(argv: list[str]) -> int:
     args = ap.parse_args(argv)
     from .kernel import xctl as _xctl
     from .user_errors import no_job
-    if args.json:
-        return _xctl.main(["why", args.name] + (["--unpin"] if args.unpin else []))
+    if args.json and not args.unpin:
+        return _xctl.main(["why", args.name])
     doc = _xctl.get(f"/v1/why/{args.name}" + ("?unpin=1" if args.unpin else ""))
+    if args.json:
+        print(json.dumps(doc, ensure_ascii=False, indent=1))
+        return 0
     if doc.get("error"):
         print(no_job(args.name), file=sys.stderr)
         return 1
@@ -1111,6 +1139,8 @@ def _cmd_why(argv: list[str]) -> int:
         if st == "verifying_outputs":
             err = str(a.get("reason") or "").partition("): ")[2].strip()
             print("  checking the files it declares in # outputs=" + (f". The last check failed, the next one starts within 6 minutes: {err}" if err else ""))
+        if copied := copied_to(full):
+            print(f"  {_paint('results:', 'dim')} {copied}")
         if st in ("failed", "outputs_missing"):
             notes = failure_notes(full)
             for line in notes:
@@ -1242,6 +1272,7 @@ def _cmd_node(argv: list[str]) -> int:
             print(f"Removed node {res['removed']} (remaining: {', '.join(res.get('hosts') or [])})")
             for w in res["warnings"]:
                 print(f"  Note:   {w}")
+            print("  Files:  x-sched deletes none there. {} has logs and code, {} the projects and their results".format(*res["kept_there"]))
         return 0 if res.get("ok") else 1
     return 0
 
@@ -1308,10 +1339,7 @@ def _merge_json_mcp_config(cfg_path: Path, entry: dict, *, dry_run: bool = False
     servers["x-sched"] = entry
     existing["mcpServers"] = servers
     if not dry_run:
-        cfg_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = cfg_path.with_suffix(cfg_path.suffix + ".tmp")
-        tmp.write_text(json.dumps(existing, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        os.replace(tmp, cfg_path)
+        cluster_mod.replace_file(cfg_path, json.dumps(existing, ensure_ascii=False, indent=2) + "\n")
     return {"path": str(cfg_path), "ok": True, "action": action}
 
 
@@ -1328,11 +1356,8 @@ def _merge_codex_toml_mcp(cfg_path: Path, python_exe: str, *, dry_run: bool = Fa
         'XSCHED_AGENT = "codex"\n'
     )
     if not dry_run:
-        cfg_path.parent.mkdir(parents=True, exist_ok=True)
         sep = "" if (not text or text.endswith("\n")) else "\n"
-        tmp = cfg_path.with_suffix(cfg_path.suffix + ".tmp")
-        tmp.write_text(text + sep + block.lstrip("\n"), encoding="utf-8")
-        os.replace(tmp, cfg_path)
+        cluster_mod.replace_file(cfg_path, text + sep + block.lstrip("\n"))
     return {"path": str(cfg_path), "ok": True, "action": "added"}
 
 
@@ -1356,10 +1381,7 @@ def _merge_opencode_json_mcp(cfg_path: Path, python_exe: str, *, dry_run: bool =
     }
     existing["mcp"] = mcp_map
     if not dry_run:
-        cfg_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = cfg_path.with_suffix(cfg_path.suffix + ".tmp")
-        tmp.write_text(json.dumps(existing, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        os.replace(tmp, cfg_path)
+        cluster_mod.replace_file(cfg_path, json.dumps(existing, ensure_ascii=False, indent=2) + "\n")
     return {"path": str(cfg_path), "ok": True, "action": action}
 
 

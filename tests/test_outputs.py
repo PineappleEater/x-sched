@@ -14,8 +14,8 @@ from unittest import mock
 
 from test_portable import Base, by_date
 
-from x_sched import cli
-from x_sched.kernel import hub_http, relay, xctl
+from x_sched import cli, mcp_server
+from x_sched.kernel import hub_http, relay, workdir, xctl
 from x_sched.kernel.runstats import err_kind
 
 
@@ -186,6 +186,34 @@ class JobTests(Base):
     def test_the_same_result_again(self):
         put(self.a, age=600, one="1")
         self.assertEqual(self.run_job("one", one="1").state, "done")
+
+    def test_why_says_where_the_copy_is(self):
+        project = Path(self.a).resolve().parent / "project"
+        project.mkdir()
+        os.symlink(project, f"{self.a}/proj")                             # the workspace on the machine of the user has a link to the project
+        self.hub.relay.pools["pool:a"]["ssh"] = ""
+        task = self.submit("one", "# line=rl\n# outputs=results\n# home=pool:a\ntrue\n", place="proj", code_dir=str(project))
+        put(f"{self.b}/proj", one="1")
+        self.finish_on(task, "b")
+        doc = hub_http.show(self.hub, "one")
+        self.assertEqual((task.state, (project / "results" / "one.txt").read_text()), ("done", "1"))
+        self.assertEqual(cli.copied_to(doc), f"copied to {workdir.tilde(str(project / 'results'))} on pool:a")
+        self.assertEqual(doc["output_locations"]["paths"], [str(project / "results")])
+        self.assertEqual(self.hub.output_paths_on("pool:a", ["a.txt"])[1], [f"{self.a}/a.txt"], "nothing leads out of the workspace")
+        self.assertEqual(self.hub.output_paths_on("pool:b", ["a.txt"])[1], [f"{self.b}/a.txt"])
+        doc["task"]["status"]["sync"]["paths"] *= 5
+        self.assertIn(" and 2 more on pool:a", cli.copied_to(doc))
+        for state in ("home", "syncing"):
+            doc["task"]["status"]["sync"]["state"] = state
+            self.assertEqual(cli.copied_to(doc), "")
+        out = io.StringIO()
+        with mock.patch.object(xctl, "get", side_effect=lambda path: self.hub.view if path == "/v1/snapshot" else (hub_http.show if "/task/" in path else hub_http.why)(self.hub, "one")):
+            self.hub.publish(time.time(), 0.0, 0)
+            with redirect_stdout(out):
+                self.assertEqual(cli.main(["why", "one"]), 0)
+            self.assertIn("results: copied to ", out.getvalue())
+            with mock.patch.object(mcp_server, "_hub_client_or_hint", return_value=(mock.Mock(call=lambda _m, path: xctl.get(path)), "")):
+                self.assertIn("copied to ", mcp_server._tool_why_job({"name": "one"})["results"])
 
     def test_a_copy_that_somebody_changes_at_once(self):
         """It may be another job that writes there. What this one has written was compared when it arrived."""

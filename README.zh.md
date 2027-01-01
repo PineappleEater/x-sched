@@ -87,7 +87,7 @@ x-sched why <job>                         # 查看作业为什么在排队，或
 x-sched run --gpus 2 -- torchrun --nproc_per_node=2 train.py
 ```
 
-**作业在哪里运行。** 在你提交时所在的目录和环境里运行，只会分到有这个目录的节点，不复制文件。节点上没有这个项目时，加 [`--code .`](docs/concepts.md#10-where-a-job-runs) 把项目随作业发过去，放在该节点的 `~/workspace` 下，每个项目一个目录。shell 里的环境变量只有虚拟环境或 conda 环境会带上，其他的用 `--env WANDB_API_KEY` 传过去，或用 `--env LR=0.1` 直接设值。
+**作业在哪里运行。** 在你提交时所在的目录和环境里运行，只会分到有这个目录的节点，不复制文件。节点上没有这个项目时，加 [`--code .`](docs/concepts.md#10-where-a-job-runs) 把项目随作业发过去（Git 忽略的文件除外），放在该节点的 `~/workspace` 下，每个项目一个目录。shell 里的环境变量只有虚拟环境或 conda 环境会带上，其他的用 `--env WANDB_API_KEY` 传过去，或用 `--env LR=0.1` 直接设值。
 
 **取回结果。** 作业写出的文件留在它运行的目录里，`x-sched why <job>` 会显示位置。想自动拷回自己的项目，就在脚本开头写上 `# outputs=results/run1`（作业写出的文件或目录）和 `# home=<节点>`（你这台机器，名称见 `x-sched status`），再用 `x-sched run ./train.sh` 提交。你已有的文件不会被覆盖。
 

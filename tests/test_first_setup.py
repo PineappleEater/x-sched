@@ -401,7 +401,7 @@ class GpuReportTests(unittest.TestCase):
         self.hub.op_submit([dict(name="t", script="true", header=dict(gpu_gib=12))], self.now)
         self.hub.round(self.now)
         a, b = hub_http.why(self.hub, "t")["hosts"]
-        self.assertEqual(a["slots"], ["a/0: lent or switched off in the dashboard", "a/1: card limit 10.0 GiB < request 12.0 GiB", "a/2: others use 9 of its 24 GiB",
+        self.assertEqual(a["slots"], ["a/0: switched off", "a/1: card limit 10.0 GiB < request 12.0 GiB", "a/2: others use 9 of its 24 GiB",
                                       "a/3: other programs use this GPU: 5.0 of 22 GiB are free, the job asks for 12 GiB"])
         self.assertIn("has not reported for 5 min", b["reason"])
 

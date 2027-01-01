@@ -54,6 +54,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `x-sched ctl retry` works for a job that waits because a node was ruled out for it. The advice to run it was printed, and the command was refused. For a job whose code was sent with it, it now says that the same code runs again.
 - The log of a job shows where a new run begins. Only what the last run has written counts as the reason of a failure. An `out of memory` of an earlier run could be taken for it.
 - A new job no longer shows the node, the failures and the log of an older job with the same name.
+- **A second run into the same `# outputs=` no longer stops later `--code .` jobs.** If a job had written a newer result on a node than your copy, every later job of the project failed there. Now the result stays, and the log says so, unless the command names the file.
+- `x-sched why` says where the results of a job were copied to. The MCP tool `why_job` gave a path in the workspace instead of the project.
+- **`x-sched install-agent` keeps the permissions of the files that it changes, and links stay links.** It made private settings such as `~/.codex/config.toml` readable for everybody on the machine.
+- The MCP tools refuse arguments that they do not know and suggest the right one. A job with `gpu_mem: 30` started with 4 GiB. `cluster_status` says which GPUs are lent or switched off, with the note. `cancel_job`, and `x-sched cancel --json`, list jobs that had already ended separately. `run_job` follows the headers of a script in `cmd`, like `x-sched run`.
+- A header that looks misspelled, such as `# output=` or `# gpu-gib=`, gives a warning at submission. It was ignored.
+- The submission lists what Git ignores and the command or its code names, such as `data/`. The job failed on the node without a hint.
+- `x-sched why` gives the whole reason. Some were cut off in the middle, so that `which x-sched did not write` became `which x-sched did`.
+- `x-sched run --wait` no longer says that a job runs on a node which then hands it back.
+- Nodes delete the code snapshots that they have not used for three days. They kept all of them. `x-sched node rm` says what stays on the node.
+- `x-sched audit` writes its report to `~/.xkernel/efficiency`, and the performance gate keeps its records in the state directory. They went to the directory in which x-sched is installed.
+- `x-sched why --unpin --json` no longer ends with an error.
 - The reasons for running out of GPU memory are readable, and true. On the largest GPU they said, for example, `need 8G > pool max 22G`.
 - **`x-sched run --node` holds.** After 30 minutes in the queue such a job could move to any node.
 - **A job that keeps failing in the same way ends as failed.** After two import errors or three quick failures it stayed pending without a reason, `run --wait` never returned, and a new job of the same name did not start either. `x-sched why` and `run --wait` now say which jobs are on hold and how to go on, and `x-sched ctl retry` lifts the hold.

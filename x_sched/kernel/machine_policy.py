@@ -21,6 +21,12 @@ def gpu_state(setting):
     return GPU_STATES.get(str((setting or {}).get('state') or 'use').strip().lower(), 'off')
 
 
+def access_text(slot):
+    """Say that a GPU is lent or switched off, from what the Hub publishes about it. '' if it is in use."""
+    said = {'lent': 'lent to others', 'off': 'switched off'}.get((slot or {}).get('access'), '')
+    return said + (f" ({slot['note']})" if said and slot.get('note') else '')
+
+
 def gpu_access_changes(wanted, aliases, gpus):
     """Check {node: {GPU: setting}} from a user, and return it as policy.json has it. `gpus` has the GPUs of each node, or None if it has not reported yet."""
     out = {}

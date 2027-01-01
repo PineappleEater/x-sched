@@ -38,7 +38,6 @@ CPU_BOUND_EXEMPT_GPU_H = 5.0
 DECOUPLE_OK = re.compile(r'.{8,}')
 OPT_KEYS = ('amp', 'tf32', 'num_workers', 'pin_memory', 'prefetch', 'batch_fill', 'compile', 'no_thread_pin',
             'preprocess_parallel', 'request_concurrency')
-WS = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..'))
 KEYS = ('n1_step_s', 'top_ops', 'fusion', 'equiv_test')
 PACK_MIN, PACK_MAX = 8, 16
 ELASTIC_PACK_BUSY = 0.70  # Auto-allow packed=1..7 when probe busy>=70%, peak VRAM>=12GiB, or free cards>=shards
@@ -850,9 +849,14 @@ def is_probe(name, d):
     return str(d.get('perf_probe') or '').strip().lower() in ('1', 'yes', 'true', 'on') or bool(_SMOKE.search(name or ''))
 
 
+def state_dir():
+    """Where x-sched keeps its records."""
+    return os.path.expanduser(os.environ.get('XK_STATE_DIR') or '~/.xkernel')
+
+
 def idle_families(ws=None):
     try:
-        with open(os.path.join(ws or WS, '_xpool', 'perf', 'idle_families.json')) as f:
+        with open(os.path.join(ws or state_dir(), '_xpool', 'perf', 'idle_families.json')) as f:
             return json.load(f)
     except (OSError, ValueError):
         return {}
@@ -2130,8 +2134,9 @@ def push_reason(ws, card_key, single_gpu_h=0.0):
     return ''
 
 
-def record_exempt(specs, hs, gpu_h, reason, actor=None, ws=WS):
+def record_exempt(specs, hs, gpu_h, reason, actor=None, ws=None):
     """Record a gate exemption to the audit log and route either to daily digest or immediate per-line alert."""
+    ws = ws or state_dir()
     names = [sp.get('name', '?') for sp in specs]
     card, line = (hs[0].get('card') or '', hs[0].get('line') or '') if hs else ('', '')
     text = (f'Skipped performance gate: {len(names)} job(s) ({names[0]}{"..." if len(names) > 1 else ""}, '
@@ -2198,9 +2203,10 @@ def _agg_add(ws, line, grp, names, gpu_h, reason, who, now=None):
     return first
 
 
-def flush_exempt_agg(ws=WS, now=None, post=None):
+def flush_exempt_agg(ws=None, now=None, post=None):
     """Flush expired aggregation windows and emit one summary alert per group with buffered exemptions."""
     import fcntl, json
+    ws = ws or state_dir()
     now = now or time.time()
     p = _agg_path(ws)
     if not os.path.exists(p):

@@ -179,5 +179,5 @@ def run_fields(hdr: dict, in_workspace: bool = False) -> dict:
     """The part of the agent's `run` command that says where to run. `in_workspace`: the Hub looks up files of this job there."""
     out = {k: hdr[k] for k in ('workdir', 'venv', 'env_vars', 'code_dir', 'place', 'keep_files', 'dir_id', 'dir_files', 'dir_needs') if hdr.get(k)}
     if in_workspace and 'code_dir' in out:
-        out['in_workspace'] = True
+        out.update(in_workspace=True, outputs=[o for o in placed(None, hdr.get('outputs') or ()) if o != 'none'])
     return out

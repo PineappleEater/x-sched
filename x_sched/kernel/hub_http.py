@@ -13,7 +13,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
 
-from . import job_env, solver
+from . import job_env, machine_policy, solver
 from .agent import sign_reply
 from .cluster import offline_nodes, refused_logins, what_next
 from .schema import to_doc
@@ -184,7 +184,7 @@ def _gpu_note(hub, note):
     host, _, index = slot.rpartition('/')
     card = (((hub.hosts.get(host) or {}).get('hb') or {}).get('cards') or {}).get(index) or {}
     if why == 'state down':
-        return f"{slot}: {'lent or switched off in the dashboard' if slot in hub.switched_off else card.get('why') or why}"
+        return f"{slot}: {machine_policy.access_text(hub.switched_off.get(slot)) or card.get('why') or why}"
     if m := re.fullmatch(r'card limit ([\d.]+) GiB < request ([\d.]+) GiB', why):
         if float(card.get('limit_gib') or 0) < (need := float(m[2])) <= float(card.get('cap_gib') or 0):
             return f"{slot}: other programs use this GPU: {m[1]} of {card['cap_gib']:g} GiB are free, the job asks for {need:g} GiB"
@@ -317,7 +317,7 @@ def why(hub, name, unpin=False):
             }
             for r in out.get('hosts') or []:
                 if r.get('host') in exc and str(r.get('reason', '')).startswith('pool '):
-                    r['reason'] = f"auto-excluded after startup failure ({exc[r['host']][:120]}); run xctl retry after fixing"
+                    r['reason'] = f"auto-excluded after startup failure ({exc[r['host']]}); run xctl retry after fixing"
         tv = next((x for x in hub.snap.tasks if x.id == name), None)
         if unpin and tv is not None and (tv.pools is not None or tv.hosts is not None):
             s2 = dataclasses.replace(hub.snap, tasks=tuple(dataclasses.replace(x, pools=None, hosts=None) if x.id == name else x for x in hub.snap.tasks))
@@ -358,7 +358,7 @@ def why(hub, name, unpin=False):
             hosts = out.get('hosts') or []
             if hosts and not any(not r.get('reason') for r in hosts):
                 first_k, first_v = next(iter(out['stage_det_fail'].items()))
-                out['blocked_reason'] = f"stage failed [{first_v.get('err_kind')}]: {first_k} ({str(first_v.get('err') or '')[:120]})"
+                out['blocked_reason'] = f"stage failed [{first_v.get('err_kind')}]: {first_k} ({str(first_v.get('err') or '')[:400]})"
                 out['ready'] = False
         if (ht.state == 'pending' or ht.items) and (hold := hub.breaker.explain(ht.family)):
             out.update(blocked_reason=hold, ready=False)

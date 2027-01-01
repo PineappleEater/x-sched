@@ -143,7 +143,7 @@ Custom gates implement `name: str` and `check(specs: list[dict], ctx: dict) -> G
 | `mem_floor_gib` | `float` | auto | Available host RAM floor below which `memory_protect()` intervenes (sacrificing CPU jobs before GPU jobs). |
 | `disk_path`, `disk_min_gb` | `str`, `float` | `""`, `0` | The node starts no jobs while this disk has less free space (GiB). `x-sched up` enters the workspace and `disk_floor_gib` of `cluster.json`, which is `1` by default. |
 | `extra_disk_floors` | `dict[str, float]` | `{}` | The same for other disks, e.g. `{"/home": 30}`. Set by `disk_floors_gib` in `cluster.json`. |
-| `protected_processes` | `list[str]` | `[]` | Command/process patterns excluded from orphan/D-state zombie process cleanup on the node (for example lab daemons, editors, or long-running local servers). |
+| `protected_processes` | `list[str]` | `[]` | Parts of the command lines of processes to leave out when the node reports orphaned or hanging ones, such as daemons and long-running servers. x-sched never stops a process that is not a job. In `cluster.json`, put it into `agent_extra` of the node. |
 | `auto_update` | `bool` | `true` | Automatically fetch updated `agent.py` from Hub when `agent_sha` changes and `os.execv` without killing running jobs. |
 | `master_addr`, `master_port` | `str`, `int` | `"127.0.0.1"`, ephemeral | Optional DDP `MASTER_ADDR` / `MASTER_PORT` overrides for multi-GPU gang launches. |
 | `gpus` | `dict[str, dict]` | `{}` | GPU inventory (`{"0": {"total_gib": 80, "limit_gib": 78, "tier": "80g"}}`); rendered from the node's `gpus` in `cluster.json`. Without it the agent offers no GPU slots. |

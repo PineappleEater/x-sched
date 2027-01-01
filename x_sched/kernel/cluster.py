@@ -1141,13 +1141,19 @@ def _tunnel_error(state_dir: Path, node: str) -> str:
     return said[0][-240:] if said else f"see {log}"
 
 
-def _replace_json(path: Path, doc: dict) -> None:
+def replace_file(path: Path, text: str) -> None:
     """Nobody reads half a file, a file that only the user can read stays that way, and a link stays a link."""
     path = path.resolve()
+    path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
-    tmp.write_text(json.dumps(doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as f:
+        f.write(text)
     os.chmod(tmp, path.stat().st_mode & 0o777 if path.exists() else 0o600)
     os.replace(tmp, path)
+
+
+def _replace_json(path: Path, doc: dict) -> None:
+    replace_file(path, json.dumps(doc, ensure_ascii=False, indent=2) + "\n")
 
 
 _USED_PY = r"""
@@ -2137,4 +2143,5 @@ def remove_node_from_cluster(
             notes.append(f"jobs that may only run there wait: {listed(jobs)}. Cancel them, or add the node again")
     res = deploy_cluster(src_path, ssh_bin=ssh_bin) if deploy and hub_runs else {"ok": True}
     return {"ok": True, "removed": name, "cluster_config": str(src_path), "hosts": rendered["hosts"],
+            "kept_there": [str((node or {}).get("state_dir") or "~/.xkernel"), str((node or {}).get("work") or "~/workspace")],
             "warnings": notes + ([str(res["error"])] if res.get("error") else [])}

@@ -433,8 +433,8 @@ class Hub(PortableHub, HubArrayMixin, HubRerunMixin, HubMetricsMixin):
         batch, rejected, pin_warns = [], {}, {}
         for sp in specs:
             name = sp['name']
-            if not re.fullmatch(r'[\w.@+-]{1,160}', name or ''):
-                rejected[name] = [f'bad task name {name!r}']
+            if not re.fullmatch(r'(?!\.+$)[\w.@+-]{1,160}', name or ''):
+                rejected[name] = [f'{name!r} cannot be the name of a job. Use up to 160 letters, digits and . _ - + @']
                 continue
             raw = sp['script'].encode('utf-8', 'surrogateescape') if isinstance(sp.get('script'), str) else b''
             try:
@@ -2151,7 +2151,7 @@ class Hub(PortableHub, HubArrayMixin, HubRerunMixin, HubMetricsMixin):
                 _tk.state = 'running'
                 self.db.put_task(_tk)
                 self.log('TASK_STATE_HEALED_RUNNING', task=_tid)
-        self.eff_state, self.switched_off = {}, set()      # Effective slot state seen by solver (reflects policy gpu_access); exported in publish()
+        self.eff_state, self.switched_off = {}, {}         # Effective slot state seen by solver (reflects policy gpu_access); exported in publish()
         busy = collections.Counter(sid for a in running for sid in (a.slots or [a.slot]))
         # Do not immediately refill the yielded GPU while its external user is still there.
         yielding = {a.slot for a in running if a.draining and a.reason.startswith('elastic_yield:')}
@@ -2183,8 +2183,8 @@ class Hub(PortableHub, HubArrayMixin, HubRerunMixin, HubMetricsMixin):
                 state = 'down'
             pk = (self.cfg.get('host_aliases') or POLICY_HOST).get(s.host, s.host)        # Normalize host alias to canonical policy key
             setting = access.get(pk, {}).get(str(s.index), {}) if s.index is not None else {}
-            if machine_policy.gpu_state(setting) != 'use':
-                self.switched_off.add(s.id)
+            if (access_state := machine_policy.gpu_state(setting)) != 'use':
+                self.switched_off[s.id] = dict(access=access_state, note=str(setting.get('note') or ''))
                 state = 'reclaim' if setting.get('evict') == 'now' and setting.get('confirmed') is True else 'down'
             mc = ((active_policy.get('machines') or {}).get(pk) or {}).get('max_cards')
             if (mc is not None and s.index is not None and not busy[s.id]
@@ -3150,7 +3150,7 @@ class Hub(PortableHub, HubArrayMixin, HubRerunMixin, HubMetricsMixin):
                  for h, v in self.hosts.items()}
         eff = getattr(self, 'eff_state', {})
         slots = {s.id: dict(host=s.host, index=s.index, tier=s.tier, vram=s.vram, state=eff.get(s.id, s.state), idle_since=s.idle_since, quota_group=s.quota_group,
-                            reserved_for=solver.LAST_STARVE.get(s.id))
+                            reserved_for=solver.LAST_STARVE.get(s.id), **getattr(self, 'switched_off', {}).get(s.id, {}))
                  for s in self.slots.values()}
         offline = offline_now(self, hosts, now)
         note_silence(atts.values(), offline)

@@ -87,7 +87,7 @@ x-sched why <job>                         # why a job is pending, or where it ra
 x-sched run --gpus 2 -- torchrun --nproc_per_node=2 train.py
 ```
 
-**Where jobs run.** In the directory and environment you submit from, on a node that has that directory. Files are not copied. Add [`--code .`](docs/concepts.md#10-where-a-job-runs) to send the project to nodes without a copy. There it runs in `~/workspace`, in a directory for each project. Of the variables in your shell, a job gets only the virtual or conda environment. `--env WANDB_API_KEY` passes another one on, and `--env LR=0.1` sets one.
+**Where jobs run.** In the directory and environment you submit from, on a node that has that directory. Files are not copied. Add [`--code .`](docs/concepts.md#10-where-a-job-runs) to send the project, except for what Git ignores, to nodes without a copy. There it runs in `~/workspace`, in a directory for each project. Of the variables in your shell, a job gets only the virtual or conda environment. `--env WANDB_API_KEY` passes another one on, and `--env LR=0.1` sets one.
 
 **Getting results back.** What a job writes stays in the directory where it ran, which `x-sched why <job>` shows. For a copy in your project, begin your script with `# outputs=results/run1` (files or directories that the job writes) and `# home=<node>` (your machine, as `x-sched status` calls it), and submit it with `x-sched run ./train.sh`. Files that you already have are never replaced.
 

@@ -1,0 +1,169 @@
+"""What coding agents and users get back when a name is wrong, a job has ended, or a GPU is lent, and what setup does to their files."""
+from __future__ import annotations
+
+import io
+import json
+import os
+import tempfile
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+from unittest import mock
+
+from own_home import setUpModule  # noqa: F401
+from test_calib_pin import Base, round_
+
+from x_sched import cli, mcp_server
+from x_sched.gates import audit, perf_gate
+from x_sched.kernel import cluster, hub_http, schema, xctl
+
+
+def call(tool: str, **args) -> dict:
+    res = mcp_server.handle_request({"id": 1, "method": "tools/call", "params": {"name": tool, "arguments": args}})["result"]
+    return dict(json.loads(res["content"][0]["text"]), isError=res["isError"])
+
+
+class ArgumentTests(unittest.TestCase):
+    def test_an_unknown_argument_is_an_error(self):
+        for tool, name, said in (("run_job", "gpu_mem", "run_job has no argument gpu_mem. Did you mean gpu_gib? It takes: cmd, script_path"),
+                                 ("run_job", "seed", "run_job has no argument seed. It takes: "), ("cluster_status", "host", "cluster_status has no argument host. It takes: none"),
+                                 ("cancel_job", "name", "Did you mean names?")):
+            res = call(tool, **{name: 1})
+            self.assertEqual((res["ok"], res["isError"]), (False, True))
+            self.assertIn(said, res["error"])
+        for tool in mcp_server.TOOLS:
+            mcp_server._check_arguments(tool["name"], tool["inputSchema"]["properties"])
+
+    def test_cancel_tells_ended_jobs_apart(self):
+        state = {"runs": "cancelled", "over": "done"}
+        with mock.patch.object(mcp_server, "_hub_client_or_hint", return_value=(mock.Mock(call=lambda _m, _p, body: dict(task=body["task"], state=state[body["task"]])), "")):
+            res = call("cancel_job", names=["runs", "over"])
+        self.assertEqual(([r["name"] for r in res["cancelled"]], [r["name"] for r in res["had_already_ended"]], res["ok"]), (["runs"], ["over"], True))
+        out = io.StringIO()
+        with mock.patch.object(xctl, "post", side_effect=lambda _p, body: dict(task=body["task"], state=state[body["task"]])), redirect_stdout(out):
+            self.assertEqual(cli.main(["cancel", "runs", "over", "--json"]), 0)
+        doc = json.loads(out.getvalue())
+        self.assertEqual(([r["name"] for r in doc["cancelled"]], [r["name"] for r in doc["had_already_ended"]]), (["runs"], ["over"]))
+
+
+class HeaderTests(unittest.TestCase):
+    def test_misspelled(self):
+        text = "#!/bin/bash\n# output=results/x\n#gpu-gib = 12\n# GPU=2\n# lr=0.1\n# workers=3\n# mem=8G\n# This = that\n\n# needs_file=\n# outpus=x\n# gpus=2\nset -e\n# hom=later\n"
+        self.assertEqual(schema.misspelled(text), {"output": "outputs", "gpu-gib": "gpu_gib", "GPU": "gpu_gib", "mem": "host_mem_gib", "outpus": "outputs"})
+        for name in {*schema._OFTEN_MEANT.values()}:
+            self.assertIn(name, schema.HEADER_DEFAULTS)
+        self.assertFalse(set(schema._OFTEN_MEANT) & set(schema.HEADER_DEFAULTS))
+
+    def test_the_user_is_told(self):
+        with tempfile.TemporaryDirectory() as td:
+            here = Path(td).resolve()
+            (here / "job.sh").write_text("#!/bin/bash\n# output=results\n# gpu_gib=6\necho hi\n")
+            sent = []
+            post = lambda _p, body, actor=None: sent.extend(body["tasks"]) or dict(accepted=[t["name"] for t in body["tasks"]], rejected={})
+            client = mock.Mock(call=lambda _m, path, body: post(path, body))
+            with mock.patch.object(xctl, "post", side_effect=post), mock.patch.object(xctl, "stamp_provenance", return_value="me"), \
+                    mock.patch.object(mcp_server, "_hub_client_or_hint", return_value=(client, "")):
+                for args in (["./job.sh"], ["--", "bash", "job.sh", "3"]):
+                    err = io.StringIO()
+                    with redirect_stdout(io.StringIO()), redirect_stderr(err):
+                        self.assertEqual(cli._cmd_run(["-C", str(here), *args]), 0)
+                    self.assertIn("Warning: `# output=` in job.sh is not a header of x-sched, so it has no effect. Did you mean `# outputs=`?", err.getvalue())
+                for args in ({"script_path": "job.sh"}, {"cmd": "bash job.sh 3"}):
+                    res = mcp_server._tool_run_job({**args, "workdir": str(here)})
+                    self.assertIn("Did you mean `# outputs=`?", res["warnings"][0])
+                    self.assertEqual((res["gpu_gib"], sent[-1]["header"]["gpu_gib"]), (6.0, 6.0), "an agent's `bash job.sh` follows the headers of the script too")
+                (here / "job.sh").write_text("# gpu_gib=8G\n")
+                with self.assertRaisesRegex(ValueError, "job.sh: header field gpu_gib='8G' is not a number"):
+                    mcp_server._tool_run_job({"cmd": "bash job.sh", "workdir": str(here)})
+
+
+class HubAnswerTests(Base):
+    def test_names_of_jobs(self):
+        for name in ("a b", "", ".", "..", "x/y", "x" * 161):
+            self.assertIn("cannot be the name of a job. Use up to 160 letters, digits and . _ - + @", self.hub.op_submit([dict(name=name, script="true\n")], self.now)["rejected"][name][0])
+        self.assertEqual(self.hub.op_submit([dict(name=".a", script="true\n")], self.now)["accepted"], [".a"])
+
+    def test_a_reason_is_not_cut_short(self):
+        reason = "lost: code snapshot would replace " + "results/a-rather-long-name/" * 10 + "m.json, which x-sched did not write"
+        self.hub.op_submit([dict(name="j", script="true\n", header={"gpu_gib": 0})], self.now)
+        self.assertTrue(self.hub.exclude_host(self.hub.tasks["j"], "a", reason, self.now))
+        for slot in self.hub.slots.values():
+            slot.state = "down"                                           # so that it waits
+        round_(self.hub, self.now)
+        rows = {r["host"]: str(r.get("reason")) for r in hub_http.why(self.hub, "j")["hosts"]}
+        self.assertIn("which x-sched did not write", rows["a"])
+
+    def test_who_has_a_gpu(self):
+        self.hub.policy = {"gpu_access": {"a": {"0": {"state": "lent", "note": "deadline"}}}}
+        round_(self.hub, self.now)
+        slot = self.hub.view["slots"]["a/0"]
+        self.assertEqual((slot["state"], slot["access"], slot["note"]), ("down", "lent", "deadline"))
+        self.assertNotIn("access", self.hub.view["slots"]["a/cpu"])
+        out = io.StringIO()
+        with mock.patch.object(mcp_server, "_hub_client_or_hint", return_value=(mock.Mock(call=lambda *_: self.hub.view), "")), redirect_stdout(out), \
+                mock.patch.object(xctl, "get", side_effect=lambda _p: self.hub.view):
+            slots = {s["slot"]: s for n in call("cluster_status")["nodes"].values() for s in n["slots"]}
+            self.assertEqual(xctl.main(["status"]) or 0, 0)
+        self.assertEqual((slots["a/0"]["access"], slots["a/0"]["note"]), ("lent", "deadline"))
+        self.assertNotIn("access", slots["a/cpu"])
+        self.assertIn("lent to others (deadline)", out.getvalue())
+
+
+class FilesOfTheUserTests(unittest.TestCase):
+    def setUp(self):
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        self.home = Path(td.name).resolve()
+        for patch in (mock.patch.dict(os.environ, {"HOME": str(self.home)}), mock.patch("sys.stdout", io.StringIO())):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def test_install_agent_keeps_permissions_and_links(self):
+        old = os.umask(0o022)
+        self.addCleanup(os.umask, old)
+        (self.home / "dot").mkdir()
+        private = [self.home / "dot" / "claude.json", self.home / ".codex" / "config.toml", self.home / ".config" / "opencode" / "opencode.json"]
+        for path, text in zip(private, ('{"token": "s3cret"}', 'model = "x"\n', "{}")):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text)
+            path.chmod(0o600)
+        (self.home / ".claude.json").symlink_to("dot/claude.json")
+        self.assertEqual(cli.main(["install-agent", "--claude", "--codex", "--cursor", "--opencode"]), 0)
+        self.assertEqual([path.stat().st_mode & 0o777 for path in private], [0o600] * 3)
+        self.assertTrue((self.home / ".claude.json").is_symlink())
+        doc = json.loads(private[0].read_text())
+        self.assertEqual((doc["token"], "x-sched" in doc["mcpServers"]), ("s3cret", True))
+        self.assertIn("[mcp_servers.x_sched]", private[1].read_text())
+        private[1].chmod(0o644)
+        cluster.replace_file(private[1], "a\n")
+        self.assertEqual((private[1].read_text(), private[1].stat().st_mode & 0o777), ("a\n", 0o644))
+        self.assertEqual([p.name for p in self.home.rglob("*.tmp")], [])
+
+    def test_records_go_to_the_state_directory(self):
+        for env, where in (({}, self.home / ".xkernel"), ({"XK_STATE_DIR": str(self.home / "other")}, self.home / "other")):
+            with mock.patch.dict(os.environ, env), mock.patch.object(audit, "audit_db", return_value=dict(date="d", tot_gpu_h=0, tot_eff_pct=0, tot_waste_pct=0, tot_recoverable_gpu_h=0)), \
+                    mock.patch.object(audit, "write_outputs", return_value=("", "")) as write:
+                os.environ.pop("XK_STATE_DIR", None) if not env else None
+                self.assertEqual(audit.main([]), 0)
+                self.assertEqual(write.call_args[0][1], str(where / "efficiency"))
+                with mock.patch.object(perf_gate.hooks, "audit_log"), mock.patch.object(perf_gate.hooks, "notify"):
+                    perf_gate.record_exempt([{"name": "j"}], [{"line": "l", "card": "c"}], 1.0, "perf_exempt=short run", "me")
+                self.assertTrue((where / "_alerts" / "perf_exempt_day.json").is_file())
+                self.assertEqual(perf_gate.flush_exempt_agg(), [])
+
+    def test_removing_a_node_says_what_stays(self):
+        said = dict(ok=True, removed="gpu01", hosts=["box"], warnings=[], kept_there=["~/.xkernel", "~/work"])
+        with mock.patch.object(cluster, "remove_node_from_cluster", return_value=said):
+            self.assertEqual(cli.main(["node", "rm", "gpu01"]), 0)
+        import sys
+        self.assertIn("x-sched deletes none there. ~/.xkernel has logs and code, ~/work the projects and their results", sys.stdout.getvalue())
+
+    def test_why_without_the_pin_as_json(self):
+        with mock.patch.object(xctl, "get", side_effect=lambda path: {"asked": path}):
+            self.assertEqual(cli.main(["why", "j", "--unpin", "--json"]), 0)
+        import sys
+        self.assertEqual(json.loads(sys.stdout.getvalue()), {"asked": "/v1/why/j?unpin=1"})
+
+
+if __name__ == "__main__":
+    unittest.main()

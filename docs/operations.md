@@ -77,8 +77,8 @@ curl -sf http://127.0.0.1:18800/v1/health | python3 -m json.tool
 
 # Cluster status, placement diagnostics, and queue ETAs
 xctl status
-xctl why <task>
-xctl why <task> --unpin
+x-sched why <task>
+x-sched why <task> --unpin
 xctl eta
 
 # Inspect family circuit-breaker holds and resume after fixing code
@@ -94,7 +94,7 @@ x-sched guard tick
 
 # Rebuild empirical runtime/VRAM statistics and run the weekly efficiency audit
 x-sched stats build && x-sched stats node
-x-sched audit
+x-sched audit                         # writes its report to ~/.xkernel/efficiency
 ```
 
 ### Alert and Audit Hooks
@@ -174,7 +174,7 @@ Reverting is a single config change back to `"scoring": "legacy"` and Hub restar
 
 | Symptom | Diagnosis | Resolution |
 |---|---|---|
-| Task stays `pending` despite idle GPUs | Run `xctl why <task>` and `xctl why <task> --unpin`. | Inspect the exact failing filter from `HOST_FILTERS` / `SLOT_FILTERS` (pool pin, missing artifact replica, `stack_gate` headroom, `resumable_only`, or `family_breaker` hold). |
+| Task stays `pending` despite idle GPUs | Run `x-sched why <task>` and `x-sched why <task> --unpin`. | Inspect the exact failing filter from `HOST_FILTERS` / `SLOT_FILTERS` (pool pin, missing artifact replica, `stack_gate` headroom, `resumable_only`, or `family_breaker` hold). |
 | `The Hub at ... rejected the key`, or `401 authentication failed` in an agent's log | The Hub still uses an older key, another program or another person's Hub has the port, or the clocks of two machines differ by more than 5 minutes. | Run `x-sched up`. For a Hub on another machine, check `XK_HUB`, `XK_KEY_FILE` and the clocks. |
 | `The program at ... did not sign its answer` | A Hub from an older x-sched is still running, or another program has the port. Nothing was submitted. | Run `x-sched up`. |
 | A remote node is stale in the dashboard, or `x-sched why` says that it has not reported | Its SSH tunnel broke, for example because your laptop slept or changed networks, or the server was restarted. A broken tunnel does not stop the jobs there. | Usually nothing: the Hub connects the node again, for the first time 75 seconds after its last report and then with pauses of up to 5 minutes. It takes another port if the server still holds the old one. `x-sched status` says what went wrong. After three refused logins the Hub stops trying, because many servers lock out an address that goes on. A login that ends without a reason counts too, as with `ssh -q` to a jump host in your SSH configuration. When `ssh HOST` works again, run `x-sched up`, which also tries at once in all other cases. Logs are in `~/.xkernel/logs/` on both machines; `reconnect.log` lists the attempts. |
@@ -182,14 +182,14 @@ Reverting is a single config change back to `"scoring": "legacy"` and Hub restar
 | Job stays `pending` and `x-sched why` says that its family is on hold | Similar jobs failed several times in the same way ([details](concepts.md#3-job-families-family)). | Fix the cause, then run `x-sched ctl family resume <family>`. |
 | Job fails with `has no directory ...`, `... has no train.py`, `... has a different train.py` or `... is only a copy that an earlier job with --code brought` | No node has the project you submitted from. `x-sched run` does not copy files unless you ask for it. `different` appears only for the top of a workspace, where every node may have another project. | Copy the project to a node, then `x-sched ctl retry <job>`. Or repeat the command with `x-sched run --code .` to send the project with the job ([details](concepts.md#10-where-a-job-runs)). |
 | `... differs from your copy at submission` in a job's log or in `x-sched why` | The node has another version of the project. | Update the copy on the node, or send yours with `x-sched run --code .` |
-| Job fails with `code snapshot would replace ...` | The copy of the project in the node's workspace has a file that x-sched did not write, or that has been edited there since. | Move the file away, then `x-sched ctl retry <job>`. If jobs write that file, do not send it: add it to `.gitignore`, or to `code_exclude` in `cluster.json` if the command names it. Set `code_sync: true` if nobody edits files in that workspace. |
+| Job fails with `code snapshot would replace ...` | The copy of the project in the node's workspace has a file that x-sched did not write, or that has been edited there since. | Move the file away, then `x-sched ctl retry <job>`. If jobs write that file, do not send it: let Git ignore it, name what to send in `--code` instead of the whole project, or add it to `code_exclude` in `cluster.json`. Set `code_sync: true` if nobody edits files in that workspace. |
 | Job stays `pending` with `needs_files missing on pool:<node>: <path>` | The job is limited to that node, and the node does not have the file. | Put the file at this path. x-sched looks for it every minute. |
 | Job stays `pending` with `its agent is from an older x-sched and could overwrite your files` | The node's agent is 3.4.1 or older. It updates itself when no array job is running on the node. | Wait, or run `x-sched up` to install the current agent on every node. Array items in progress there start again. |
 | Task rejected with `touches excluded segment` | `script_path_guard` is on (default under `strict-lab`). | Point the script at a non-test path, or set `defaults.script_path_guard` to `false` in `cluster.json`, then run `x-sched up`. |
 | A job ends as `outputs_missing` although its exit code is 0 | It wrote no new file to one of its `# outputs=`, fewer files than `# expect_files=`, or another version of a file is already at `# home=`. `x-sched why <job>` says which. | Fix the path or the script, then run `x-sched ctl retry <job>`. If only the copy failed, move the old file away and run `x-sched ctl portable sync <job>`, which does not run the job again. |
 | `x-sched why` says that a node is `paused` because of its disk | The disk has less free space than `disk_floor_gib` (or `disk_floors_gib`) in the node's settings. | Free some space, or change the limit in `cluster.json` and run `x-sched up`. |
 | WSL2 agent hangs inside `bwrap` | WSL2 kernel network-namespace deadlock with `bwrap --unshare-net`. | Ensure the node is running v3 `agent.py` (which probes `bwrap --share-net` and injects a PATH guard automatically). |
-| Agent kills a non-job daemon during orphan scan | A long-running CPU process matched orphan heuristics. | Add the process command pattern to `agent.json -> protected_processes`. |
+| A daemon of yours is reported as an orphaned process | A process that is not a job has used the CPU for more than a day. x-sched only reports it, and never stops it. | To leave it out, add a part of its command line to `"agent_extra": {"protected_processes": []}` in the settings of the node, and run `x-sched up`. |
 | Hub refuses to start (`hub_already_running`) | Another Hub holds `hub.lock` (`flock`). | Check `curl http://127.0.0.1:18800/v1/health` or `ps` before removing stale wrappers. |
 
 ---

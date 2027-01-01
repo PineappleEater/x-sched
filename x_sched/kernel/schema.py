@@ -313,6 +313,25 @@ def header_lines(text: str) -> list[str]:
     return [line for line in text.splitlines() if (m := re.match(r'\s*#+\s*(\w+)\s*=', line)) and m[1] in HEADER_DEFAULTS]
 
 
+_OFTEN_MEANT = {**dict.fromkeys(('gpu', 'gpu_mem', 'gpu_memory', 'vram'), 'gpu_gib'), **dict.fromkeys(('mem', 'memory', 'ram', 'host_mem'), 'host_mem_gib'),
+                **dict.fromkeys(('node', 'nodes', 'host', 'hosts'), 'machines'), 'cpus': 'cpu', 'retries': 'max_retries', 'resume': 'resumable', 'exclusive': 'exclusive_gpu'}
+
+
+def misspelled(text: str) -> dict[str, str]:
+    """{name: the header that it is probably meant to be} of the `# name=value` lines that come before the first command of a script."""
+    import difflib
+    from ..gates.perf_gate import GATE_KEYS
+    known, out = {*HEADER_DEFAULTS, *GATE_KEYS}, {}
+    for line in text.splitlines():
+        if line.strip() and not line.lstrip().startswith('#'):
+            break
+        if (m := re.match(r'\s*#+\s*([A-Za-z][\w-]*)\s*=\s*\S', line)) and m[1] not in known:
+            name = m[1].lower().replace('-', '_')
+            if like := [_OFTEN_MEANT[name]] if name in _OFTEN_MEANT else difflib.get_close_matches(name, sorted(known), 1, 0.8):
+                out[m[1]] = like[0]
+    return out
+
+
 def header(text: str) -> dict:
     """Parse `# key=value` script header comments (value = text up to the first whitespace; lists are comma-separated)."""
     h = {k: (list(v) if isinstance(v, list) else v) for k, v in HEADER_DEFAULTS.items()}
