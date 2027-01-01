@@ -17,6 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `x-sched run -C DIR`, `workdir` in the MCP tool `run_job`, and the headers `# workdir=` and `# venv=` choose where a job runs. The submission shows it as `Runs in:`.
 - `x-sched run --code PATHS`, and `code` in `run_job`, send code with the job, for nodes without a copy of the project: these paths and the files that the command uses. `--code .` sends the whole project except for what Git ignores.
+- `x-sched run --env NAME[=VALUE]`, and `env` in `run_job`, give a job environment variables. It gets no others of your shell, except for the virtual or conda environment. The submission now names those that your shell has and the scripts of the job read, and says that a `CUDA_VISIBLE_DEVICES` of your shell has no effect.
 - `code_sync: true` in a node's settings gives its workspace to x-sched, as in earlier versions.
 - `code_exclude` in `cluster.json`: more paths that are never sent with a job.
 

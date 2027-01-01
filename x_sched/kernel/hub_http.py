@@ -13,7 +13,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
 
-from . import solver
+from . import job_env, solver
 from .agent import sign_reply
 from .cluster import offline_nodes, refused_logins, what_next
 from .schema import to_doc
@@ -161,9 +161,17 @@ def make_handler(hub):
     return H
 
 
+def task_doc(t):
+    """A task as others may see it."""
+    doc = to_doc(t)
+    if doc['hdr'].get('env_vars'):
+        doc['hdr']['env_vars'] = job_env.shown(doc['hdr']['env_vars'])
+    return doc
+
+
 def show(hub, name):
     t = hub.tasks[name]                              # an earlier job of this name may have left attempts behind
-    out = dict(task=to_doc(t), items=hub.items.get(name), attempts=[to_doc(a) for a in hub.attempts.values() if a.task == name and a.dispatched_ts >= t.submit_ts])
+    out = dict(task=task_doc(t), items=hub.items.get(name), attempts=[to_doc(a) for a in hub.attempts.values() if a.task == name and a.dispatched_ts >= t.submit_ts])
     note_silence(out['attempts'], hub.view.get('offline') or {})
     if hasattr(hub, 'output_locations'):
         out['output_locations'] = hub.output_locations(t)

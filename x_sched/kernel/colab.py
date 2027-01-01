@@ -1126,6 +1126,14 @@ def result_download_timeout(size_bytes: int | float = 0) -> int:
 COMMON_HELPERS = tuple(_COLAB_CFG.get('helpers') or ())   # cluster.json colab.helpers: shared helper scripts shipped with every bundle
 
 
+def job_environment(gpu_gib):
+    """The variables of a job on a GPU with `gpu_gib`: its limits, and what its user passed on with --env."""
+    env = {k: os.environ[k] for k in ('XP_GPU_GIB', 'XP_ALLOC_GIB', 'XP_CPU', 'OMP_NUM_THREADS', 'MKL_NUM_THREADS', 'TORCH_NUM_THREADS', 'XK_TASK', 'XK_ATTEMPT',
+                                       'XP_JOB', 'XP_JOB_BASE', 'XP_MACHINE') if k in os.environ}
+    env.update(json.loads(os.environ.get('XK_JOB_ENV') or '{}'))
+    return {**env, 'XP_GPU_FRACTION': f"{min(0.95, float(os.environ.get('XP_GPU_GIB') or 0) / gpu_gib):.4f}"}
+
+
 def run(script, be=None, poll_s=15):
     """Invoked by the agent as an exec wrapper; returns the job exit code while streaming stdout to the job log."""
     from . import schema
@@ -1164,9 +1172,7 @@ def run(script, be=None, poll_s=15):
                     return f(*a, **kw)
             return g
     be = _Locked()
-    env = {k: os.environ[k] for k in ('XP_GPU_GIB', 'XP_ALLOC_GIB', 'XP_CPU', 'OMP_NUM_THREADS', 'MKL_NUM_THREADS', 'TORCH_NUM_THREADS', 'XK_TASK', 'XK_ATTEMPT',
-                                       'XP_JOB', 'XP_JOB_BASE', 'XP_MACHINE') if k in os.environ}
-    env['XP_GPU_FRACTION'] = f"{min(0.95, float(os.environ.get('XP_GPU_GIB') or 0) / SLOTS[idx][1]):.4f}"
+    env = job_environment(SLOTS[idx][1])
     est_h = max(0.25, float(os.environ.get('XK_EST_S') or h['est_s'] or h['est_h'] * 3600 or 3600) / 3600)
     stop = {'v': False}
     signal.signal(signal.SIGTERM, lambda *_: stop.update(v=True))

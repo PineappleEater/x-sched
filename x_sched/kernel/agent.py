@@ -3504,6 +3504,7 @@ class RunnerMixin:
         cpu = c['cpu_granted'] = self.cpu_grant(c)
         env = dict(os.environ, **cfg.get('env', {}))
         env.update(cfg.get('env_by_line', {}).get(c.get('line', ''), {}))
+        env.update(c.get('env_vars') or {})              # from `x-sched run --env`
         gpus_map = getattr(self, 'gpus', None) or {}
         gids = _job_gpu_list(c)
         gid0 = gids[0] if gids else ''
@@ -3739,6 +3740,7 @@ class RunnerMixin:
             env['XK_NEEDS_FILES'] = json.dumps(sorted(set(c.get('needs_files') or []) | set(c.get('code') or [])))
             env['XK_DRIVE_INPUTS'] = ','.join(c.get('drive_inputs') or [])
             env['XK_EST_S'] = str(c.get('est_s') or '')
+            env['XK_JOB_ENV'] = json.dumps(c.get('env_vars') or {})
             shim = self.path('scripts', aid + '.wrap.sh')
             with open(shim, 'w') as f:
                 f.write('exec ' + ' '.join(shlex.quote(str(x)) for x in self.cfg['exec_wrapper']) + ' ' + shlex.quote(sp) + '\n')

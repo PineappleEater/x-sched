@@ -36,6 +36,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from ..gates import profiles as policy_profiles
+from . import job_env
 from .machine_policy import gpu_state
 
 HERE = Path(__file__).resolve().parent
@@ -1672,6 +1673,7 @@ def _deploy(doc: dict, src_path: Path | None, local_only: bool, start_panel: boo
         started[h] = 0
         if status != "already_running":
             started[h], cur_pid = time.time(), _spawn_daemon(cmd, logs_dir / f"agent-{h}.log", pid_file, env=child_env, digest=digest)
+            job_env.remember(state_dir / "agent-env.json", child_env)
         agents[h] = {"host": h, "mode": "local", "ok": True, "status": status, "pid": cur_pid}
 
     # 4. Connect the other nodes, and wait until the Hub hears from all of them

@@ -22,8 +22,10 @@ from pathlib import Path
 from typing import Any, BinaryIO
 
 from . import __version__, user_errors
-from .cli import _auto_job_name, _never_ran, _parse_gib, failure_notes, job_log, latest_attempts, locate, remote_quote, start_notes
+from .cli import (_auto_job_name, _never_ran, _parse_gib, called_script, env_warnings, failure_notes, job_log, latest_attempts, locate,
+                  remote_quote, start_notes)
 from .kernel import cluster as cluster_mod
+from .kernel import job_env
 from .kernel import provenance as prov_mod
 from .kernel import schema as schema_mod
 from .kernel import workdir as workdir_mod
@@ -63,6 +65,12 @@ TOOLS: list[dict[str, Any]] = [
                     "type": "array",
                     "items": {"type": "string"},
                     "description": "Files or directories to send with the job, and what the command uses, for nodes without a copy. [\".\"] sends the whole project.",
+                },
+                "env": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Environment variables for the job: NAME=VALUE, or only NAME for the value that this session has, which keeps a secret out of "
+                                   "the conversation. The job gets no others, except for the active virtual or conda environment.",
                 },
                 "name": {"type": "string", "description": "Optional job name (auto-generated if omitted)."},
                 "gpu_gib": {"type": "number", "description": "VRAM per GPU in GiB (0 for CPU-only; default 4.0 for GPU jobs)."},
@@ -278,12 +286,16 @@ def _tool_run_job(args: dict[str, Any]) -> dict[str, Any]:
         parsed_hdr = schema_mod.header(script_text)
         tokens = [str(p)]
     else:
-        script_text = f"#!/usr/bin/env bash\nset -euo pipefail\n{cmd}\n"
-        parsed_hdr = schema_mod.header(script_text)
         try:
             tokens = shlex.split(cmd)
         except ValueError:
             tokens = cmd.split()
+        called, declared = called_script(tokens, str(args.get("workdir") or "") or _project_dir())
+        script_text = "\n".join(["#!/usr/bin/env bash", *declared, "set -euo pipefail", cmd, ""])
+        try:
+            parsed_hdr = schema_mod.header(script_text)
+        except ValueError as exc:
+            raise ValueError(f"{called}: {exc}" if called else str(exc)) from None
 
     job_name = str(args.get("name") or "").strip() or _auto_job_name(tokens)
     cpu_only = bool(args.get("cpu_only"))
@@ -293,7 +305,7 @@ def _tool_run_job(args: dict[str, Any]) -> dict[str, Any]:
     elif args.get("gpu_gib") is not None:
         gpu_gib = _parse_gib(args["gpu_gib"])
         gpus = int(args["gpus"]) if args.get("gpus") is not None else (1 if gpu_gib > 0 else 0)
-    elif script_path and schema_mod.declares(script_text, "gpu_gib"):
+    elif schema_mod.declares(script_text, "gpu_gib"):
         gpu_gib = float(parsed_hdr["gpu_gib"])
         gpus = int(args["gpus"]) if args.get("gpus") is not None else int(parsed_hdr.get("gpus") or 1) if gpu_gib > 0 else 0
     else:
@@ -327,6 +339,8 @@ def _tool_run_job(args: dict[str, Any]) -> dict[str, Any]:
     project = "" if wanted or parsed_hdr.get("workdir") else _project_dir()
     location, where = locate({**parsed_hdr, **hdr}, script_text, wanted, project)
     hdr.update(location)
+    if passed := job_env.parse(args.get("env")):
+        hdr["env_vars"] = passed
 
     explicit_issuer = str(args.get("issuer") or "").strip() or None
     agent_arg = str(args.get("agent") or "").strip() or None
@@ -351,7 +365,7 @@ def _tool_run_job(args: dict[str, Any]) -> dict[str, Any]:
 
     cli, _ = _hub_client_or_hint()
     task = {"name": job_name, "script": script_text, "header": hdr}
-    warnings: list[str] = []
+    warnings = env_warnings(script_text, workdir_mod.absolute(wanted or str(parsed_hdr.get("workdir") or "") or project), passed, location.get("dir_files"))
     if not location.get("workdir"):
         xctl_mod.ship_code([task], wanted or project, say=warnings.append)
     res = cli.call("POST", "/v1/submit", {"tasks": [task], "actor": actor})

@@ -25,7 +25,7 @@ from .hub_breaker import FamilyBreaker, _family_hold_submit_warning
 from .hub_drive import DriveLeaseCoordinator
 from .hub_metrics import HubMetricsMixin
 from .hub_rerun import HubRerunMixin, SENT_CODE
-from .hub_http import _ReusableHTTPServer, make_handler, note_silence, offline_now, run_hub_main, show, why
+from .hub_http import _ReusableHTTPServer, make_handler, note_silence, offline_now, run_hub_main, show, task_doc, why
 from ..gates import halving, goodput as GP, pin_policy as PIN, profiles as policy_profiles
 from ..providers import Provider, ProviderRegistry, ColabProvider, ShellProvider, build_shell_providers
 from ..providers.colab import (
@@ -1101,7 +1101,7 @@ class Hub(PortableHub, HubArrayMixin, HubRerunMixin, HubMetricsMixin):
                 self.log('migrate', task=name, pools=t.pools, hosts=t.hdr.get('target_hosts'), op=k)
         self.db.put_task(t)
         self.dirty = True
-        return to_doc(t) | {'script': None}
+        return task_doc(t) | {'script': None}
 
     def op_stage(self, body, now):
         if body.get('unregister'):

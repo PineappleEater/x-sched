@@ -389,6 +389,15 @@ def _script_in(tokens: list[str]) -> str:
     return ""
 
 
+def called_script(tokens: list[str], directory: str = "") -> tuple[str, list[str]]:
+    """The script that a command runs, and the lines in it that set a header. `bash job.sh 3` and `./job.sh 3` follow them too."""
+    from .kernel import schema, workdir
+
+    name = _script_in(tokens) if tokens else ""
+    path = os.path.join(workdir.absolute(directory), name) if name else ""
+    return (path, schema.header_lines(Path(path).read_text(encoding="utf-8", errors="replace"))) if os.path.isfile(path) else ("", [])
+
+
 def _run_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
         prog="x-sched run",
@@ -405,6 +414,9 @@ def _run_parser() -> argparse.ArgumentParser:
                     help="Directory to run in (default: the current one). The job goes to a node that has it, unless you use --code")
     ap.add_argument("--code", default="", metavar="PATHS",
                     help="Send these files or directories with the job, and what the command uses, for nodes without a copy. Use . for the whole project")
+    ap.add_argument("-e", "--env", action="append", default=[], metavar="NAME[=VALUE]",
+                    help="Give the job this variable of your shell, or one with this value. Repeat it for more. The job gets no others, "
+                         "except for the active virtual or conda environment")
     ap.add_argument("-g", "--gpu", "--gpu-gib", dest="gpu", default=None,
                     help="VRAM per GPU, e.g. 12G, 24, 0 for CPU-only (default: 4G for GPU jobs)")
     ap.add_argument("--gpus", type=int, default=None, help="Number of GPUs on a single host (gang scheduling)")
@@ -440,17 +452,15 @@ def _cmd_run(argv: list[str]) -> int:
     if not tokens or not tokens[0].strip():
         ap.error("expected a command or script, e.g.: x-sched run -- python train.py")
 
+    from .kernel import job_env, workdir
     from .kernel import schema as _schema
-    from .kernel import workdir
     from .kernel import xctl as _xctl
 
     script_file = os.path.join(workdir.absolute(args.workdir), tokens[0]) if len(tokens) == 1 and tokens[0].endswith(".sh") else ""
     is_script = os.path.isfile(script_file)
     if script_file and not is_script and os.path.isdir(os.path.dirname(script_file)) and os.path.isfile(tokens[0]):
         ap.error(f"{args.workdir} has no {tokens[0]}. With -C, the paths in a command start in that directory.")
-    declared: list[str] = []                         # `bash job.sh 3` and `./job.sh 3` follow the headers of the script too
-    if not is_script and (called := _script_in(tokens)) and os.path.isfile(called := os.path.join(workdir.absolute(args.workdir), called)):
-        declared = _schema.header_lines(Path(called).read_text(encoding="utf-8", errors="replace"))
+    called, declared = ("", []) if is_script else called_script(tokens, args.workdir)
     preamble = "" if is_script else "\n".join(["#!/usr/bin/env bash", *declared, "set -euo pipefail", ""])
     if is_script:
         script_text = Path(script_file).read_text(encoding="utf-8")
@@ -503,6 +513,12 @@ def _cmd_run(argv: list[str]) -> int:
     except ValueError as exc:
         ap.error(str(exc))
     hdr.update(location)
+    try:
+        if passed := job_env.parse(args.env):
+            hdr["env_vars"] = passed
+    except ValueError as exc:
+        ap.error(str(exc))
+    notes = env_warnings(script_text, workdir.absolute(args.workdir or str(parsed_hdr.get("workdir") or "")), passed, location.get("dir_files"))
 
     from .kernel import provenance as _prov
     explicit_issuer = args.issuer.strip() or (_prov.format_session_key(args.agent, args.session) if (args.agent or args.session) else "")
@@ -523,22 +539,28 @@ def _cmd_run(argv: list[str]) -> int:
         tasks = [{"name": job_name, "script": script_text, "header": hdr}]
     prov_actor = _xctl.stamp_provenance(tasks, explicit_issuer=explicit_issuer or None)
     if args.dry_run:
+        for task in tasks if passed else ():
+            task["header"] = {**task["header"], "env_vars": job_env.shown(passed)}
         if args.json:
             if args.sweep:
                 for task in tasks:
                     task["config"] = configs[task["name"]]
-            print(json.dumps({"ok": True, "dry_run": True, "count": len(tasks), "tasks": tasks}, ensure_ascii=False, indent=2))
+            print(json.dumps({"ok": True, "dry_run": True, "count": len(tasks), "tasks": tasks, **({"warnings": notes} if notes else {})}, ensure_ascii=False, indent=2))
         else:
             print(f"Dry run: {len(tasks)} {'task' if len(tasks) == 1 else 'tasks'}, no jobs submitted")
             print(f"  Runs in: {where}")
             for task in tasks:
                 command = task["script"].removeprefix(preamble)
                 print(f"[{task['name']}] {command.rstrip()}")
+            for note in notes:
+                print(f"Warning: {note}", file=sys.stderr)
         return 0
 
     if not location.get("workdir"):
         _xctl.ship_code(tasks, args.workdir or None)
     res = _xctl.post("/v1/submit", {"tasks": tasks}, actor=prov_actor)
+    if notes and res.get("accepted"):
+        res["warnings"] = {"": " | ".join(notes), **(res.get("warnings") or {})}
     if args.sweep:
         return _sweep_result(configs, res, args, where)
     rejected = res.get("rejected") or {}
@@ -595,6 +617,24 @@ def locate(header: dict, script: str, directory: str = "", project: str = "", as
         fields["code"] = ["."]
         where += f". The project goes along because {f'{parent} declares # outputs=' if parent else f'of # {tied[0]}='}"
     return fields, where + env
+
+
+def env_warnings(script: str, directory: str, passed: dict, files=None) -> list[str]:
+    """Which variables of this shell a job would use and does not get. `files`: what its command uses, relative to `directory`."""
+    from .kernel import job_env, xctl
+
+    if files is None:
+        files = xctl.dir_files(script, directory).get("dir_files") or {}
+    shell, other = [script], []
+    for name in files:
+        (shell if name.endswith(".sh") else other).append(Path(directory, name).read_text(encoding="utf-8", errors="replace"))
+    state = Path(os.environ.get("XK_STATE_DIR", "~/.xkernel")).expanduser()
+    try:
+        nodes = json.loads(cluster_mod.find_cluster_config().read_text(encoding="utf-8")).get("nodes") or {}
+    except (OSError, ValueError, AttributeError):
+        nodes = {}
+    remote = any((n or {}).get("ssh") for n in nodes.values())
+    return job_env.notes("\n".join(shell), "\n".join(other), passed, state / "agent-env.json", remote)
 
 
 def _submit_warnings(res: dict, as_json: bool) -> list[str]:
@@ -658,11 +698,11 @@ def _wait_for_jobs(names: list[str], as_json: bool) -> dict:
                 if a.get("state") in ("failed", "lost", "preempted") and a["id"] not in told:
                     told.add(a["id"])
                     print(f"[{name}] {_ended(a)}. It runs again", file=sys.stderr, flush=True)
-            if st != pending[name] and not as_json:
-                slot = last.get("slot")
-                where = f" on {slot}" if slot else ""
-                print(f"[{name}] {st}{where}", flush=True)
-            pending[name] = st
+            now = "starting" if st == "running" and not last.get("started_ts") else st           # a node without its directory hands it back
+            now += f" on {last['slot']}" if last.get("slot") and st != "pending" else ""
+            if now != pending[name] and not as_json:
+                print(f"[{name}] {now}", flush=True)
+            pending[name] = now
             for line in () if as_json else start_notes(last):
                 if (seen := (last.get("id"), re.sub(r"\d+", "#", line))) not in told:
                     told.add(seen)
@@ -1038,6 +1078,8 @@ def _cmd_why(argv: list[str]) -> int:
     if t.get("line"):
         need.append(f"line {t['line']}")
     print(f"{_paint(args.name, 'bold')}  {_paint(st, _STATE_COLOR.get(st, ''), 'bold')}  {_paint(' · '.join(need), 'dim')}")
+    if passed := (full["task"].get("hdr") or {}).get("env_vars"):
+        print(f"  {_paint('env:', 'dim')} {' '.join(f'{k}={v}' for k, v in passed.items())}")
 
     atts = full.get("attempts") or []
     runs = [a for a in atts if a.get("started_ts")]
