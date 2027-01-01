@@ -95,12 +95,24 @@ x-sched audit                         # writes its report to ~/.xkernel/efficien
 
 ### Alert and Audit Hooks
 
-Gates, the Hub, and the Colab provider report through `x_sched.kernel.hooks`:
+x-sched writes alerts, for example that a GPU is idle or that a job family keeps failing, to `notify.jsonl` in the state directory (`~/.xkernel`), and an operations log, who changed what and why, to `audit.jsonl`. The dashboard shows the alerts of the last 24 hours.
 
-- `notify(kind, text, **meta)`: operator alerts (perf-gate rejections/exemptions, idle GPUs, failing families, shadow diffs).
-- `audit_log(actor, text, **meta)`: append-only operations log recording who changed what and why.
+To do something else with them, write a file `~/.xkernel/hooks.py` with any of these functions:
 
-By default both log via Python `logging` (`x_sched.hooks`) and append JSONL records to `notify.jsonl` and `audit.jsonl` in the Hub directory or `$XK_STATE_DIR`. To route alerts to Slack, Feishu, e-mail, or an external ops log, either call `hooks.register(notify=..., audit_log=...)` in a custom launcher or set `XK_HOOKS_MODULE=<importable.module>`.
+```python
+def notify(kind, text, **meta):                     # send the alert to a chat or by e-mail as well
+    ...
+
+def audit_log(actor, text, **meta):                 # write the entry to another log instead of audit.jsonl
+    ...
+
+def issuer(found, *, said, env, card, line):        # correct who submits a job, and return what is different
+    return {"issuer_label": "..."}
+```
+
+`meta` has what is known about it, such as `line`, `where` (the node or the part of x-sched), `job`, and `digest=True` if it is not urgent. `found` has the three headers about [who submits a job](job-headers.md#2-classification-priority-and-preemption), `said` is what the user wrote, and `env` has the environment variables.
+
+The Hub, the waste monitor, the MCP server and the commands use this file, each on its own computer, and a change takes effect at once. A mistake in it is logged and stops nothing. `$XK_HOOKS_MODULE` names an installed module to use instead. Programs that import x-sched can call `x_sched.kernel.hooks.register(notify=..., audit_log=..., issuer=...)`.
 
 ---
 

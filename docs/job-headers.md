@@ -32,6 +32,7 @@ Parsing rules (`x_sched/kernel/schema.py:header()`):
 |---|---|---|---|
 | `# line=` | `str` | `"unassigned"` | Project line for fair-share weights and `line_home` routing. |
 | `# card=` | `str` | `""` | Optional experiment or tracking tag displayed in the dashboard and alerts. |
+| `# issuer_session=`, `# issuer_label=`, `# submitted_via=` | `str` | found out | Who submits the job, for the dashboard: the coding agent with its session, such as `claude:<session id>`, the same for people to read, and `direct`, `mcp` or `manual`. x-sched takes them from `--issuer` or from the variables that coding agents set. Without either it is your user name. |
 | `# kind=` | `str` | `""` | Workload class: `train-small`, `train-large`, `eval`, `llm-serve`, `cpu`, or `api`. Optional under `policy_profile="default"`; required under `strict-lab`. |
 | `# priority=` | `int` | `5` | Integer priority (lower number = higher priority; typical range `0`–`10`). |
 | `# filler=` | `0 \| 1` | `0` | Marks a low-priority backfill job eligible for preemption by non-filler work. |

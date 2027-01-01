@@ -10,6 +10,7 @@ import urllib.error
 import urllib.parse
 
 from ..cluster import cluster_json
+from ..kernel import hooks
 from ..kernel.agent import UnverifiedHub
 from . import hub_api
 
@@ -76,7 +77,7 @@ def explain(exc: BaseException) -> str | None:
 
 def run_guarded(fn, argv: list[str], *, wants_json):
     """Run a command line entry point, turning expected failures into a message and a non-zero exit code."""
-    debug = os.environ.get("XSCHED_DEBUG") == "1"
+    debug, folder = os.environ.get("XSCHED_DEBUG") == "1", hooks.configure(cluster_json.state_dir())
     try:
         return fn(argv)
     except KeyboardInterrupt:
@@ -92,3 +93,5 @@ def run_guarded(fn, argv: list[str], *, wants_json):
         else:
             print(message, file=sys.stderr)
         return 1
+    finally:
+        hooks.configure(folder)

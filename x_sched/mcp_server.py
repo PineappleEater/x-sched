@@ -11,6 +11,7 @@ Launch via:
 """
 from __future__ import annotations
 
+import contextlib
 import difflib
 import json
 import os
@@ -25,8 +26,9 @@ from typing import Any, BinaryIO, NamedTuple
 
 from . import __version__
 from .client import checks, hub_api, job_command, job_report, job_spec, send_code, user_errors
+from .cluster import cluster_json
 from .cluster.nodes import add_node
-from .kernel import job_env, provenance as prov_mod, schema as schema_mod, workdir as workdir_mod
+from .kernel import hooks, job_env, provenance, schema as schema_mod, workdir as workdir_mod
 
 PROTOCOL_VERSION = "2024-11-05"
 
@@ -340,26 +342,12 @@ def _job_header(args: dict[str, Any], script: _Script) -> tuple[dict[str, Any], 
 
 def _record_submitter(args: dict[str, Any], script_header: dict, header: dict[str, Any]) -> str:
     """Write into `header` which agent and session send the job. Return the name under which it is sent."""
-    explicit_issuer = str(args.get("issuer") or "").strip() or None
-    agent_arg = str(args.get("agent") or "").strip() or None
-    session_arg = str(args.get("session_id") or "").strip() or None
-    prov = prov_mod.detect_provenance(
-        explicit_issuer=explicit_issuer or script_header.get("issuer_session"),
-        agent=agent_arg,
-        session_id=session_arg,
-        line=header["line"],
-    )
-    if prov.get("issuer_session"):
-        header["issuer_session"] = prov["issuer_session"]
-    if prov.get("issuer_label"):
-        header["issuer_label"] = prov["issuer_label"]
-    via = prov.get("submitted_via") or ""
-    header["submitted_via"] = via if via.startswith("card") else "mcp"
-    return (
-        f"{header['issuer_label']} ({prov_mod.short_session(header['issuer_session'])})"
-        if (header.get("issuer_label") and header.get("issuer_session"))
-        else (header.get("issuer_label") or "mcp")
-    )
+    said = str(args.get("issuer") or "").strip() or provenance.format_session_key(args.get("agent"), args.get("session_id"))
+    found = provenance.detect_provenance(explicit_issuer=said or script_header.get("issuer_session"), card=header.get("card") or script_header.get("card"),
+                                         line=header["line"], via="mcp")
+    header.update({key: value for key, value in found.items() if value})
+    session, label = found["issuer_session"], found["issuer_label"]
+    return f"{label} ({provenance.short_session(session)})" if session and label else label or "mcp"
 
 
 def _tool_run_job(args: dict[str, Any]) -> dict[str, Any]:
@@ -695,4 +683,7 @@ def main(argv: list[str] | None = None) -> int:
             "Configure in Claude Code / Codex / Cursor via:  x-sched install-agent --claude --codex --cursor\n"
         )
         return 0
-    return serve_stdio()
+    hooks.configure(cluster_json.state_dir())
+    answers = sys.stdout.buffer
+    with contextlib.redirect_stdout(sys.stderr):         # a print() in hooks.py or in a gate is not an answer
+        return serve_stdio(out_stream=answers)

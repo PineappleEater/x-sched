@@ -1,7 +1,7 @@
 """Who submitted a job, and the colors of lines."""
+import getpass
 import io
 import json
-import os
 import time
 import unittest
 from contextlib import redirect_stdout
@@ -20,30 +20,33 @@ ROOT = Path(__file__).resolve().parent.parent
 
 
 class ProvenanceTests(unittest.TestCase):
-    def setUp(self):
-        self.td = new_folder(self)
-        plans = os.path.join(self.td, 'experiments', 'plans')
-        os.makedirs(plans, exist_ok=True)
-        with open(os.path.join(plans, 'commanders.tsv'), 'w', encoding='utf-8') as f:
-            f.write("alpha\tclaude:11111111-2222-3333-4444-555555555555\talpha\tboard.md\n")
-        with open(os.path.join(plans, 'discussion_leads.tsv'), 'w', encoding='utf-8') as f:
-            f.write("alpha\tantigravity:aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee\talpha\n")
+    def test_what_the_user_says_counts_most(self):
+        env = {'USER': 'bob', 'CODEX_THREAD_ID': '019c8e2a-7788-4990-a112-000000000003'}
+        for said, want in ((dict(explicit_issuer='claude:11111111-2222-3333-4444-555555555555', line='vision'),
+                            ('claude:11111111-2222-3333-4444-555555555555', 'vision·Claude Code(11111111)', 'direct')),
+                           (dict(explicit_issuer='the night shift (agy:aaaaaaaa-bbbb)'), ('antigravity:aaaaaaaa-bbbb', 'the night shift', 'direct')),
+                           (dict(explicit_issuer='Claude Code'), ('claude:active', 'Claude Code(active)', 'direct')),
+                           (dict(explicit_issuer='my cron job'), ('', 'my cron job', 'direct')),
+                           (dict(agent='cursor'), ('cursor:active', 'Cursor(active)', 'direct')),
+                           (dict(agent='cursor', session_id='ab12', via='mcp'), ('cursor:ab12', 'Cursor(ab12)', 'mcp')),
+                           (dict(session_id='cursor:ab12'), ('cursor:ab12', 'Cursor(ab12)', 'direct')),
+                           (dict(explicit_issuer='my cron job', agent='cursor'), ('', 'my cron job', 'direct')),
+                           (dict(), ('codex:019c8e2a-7788-4990-a112-000000000003', 'Codex(019c8e2a)', 'direct'))):
+            got = provenance.detect_provenance(env=env, **said)
+            self.assertEqual((got['issuer_session'], got['issuer_label'], got['submitted_via']), want, said)
 
-    def test_detect_session_card_and_manual(self):
-        d1 = provenance.detect_provenance(env={'XSCHED_SESSION_KEY': 'claude:11111111-2222-3333-4444-555555555555'}, ws=self.td)
-        self.assertEqual(d1['issuer_label'], 'alpha·exec-Claude Code')
-        self.assertEqual(d1['submitted_via'], 'direct')
+    def test_a_person(self):
+        for env, name in (({'USER': 'bob', 'CODEX_CI': '0', 'GEMINI_CLI': ' ', 'CODEX_HOME': '/srv/codex'}, 'bob'), ({'LOGNAME': 'ann'}, 'ann'), ({}, getpass.getuser())):
+            got = provenance.detect_provenance(env=env)
+            self.assertEqual((got['issuer_session'], got['submitted_via'], got['issuer_label'].split('@')[0]), ('', 'manual', name))
 
-        d2 = provenance.detect_provenance(
-            env={'XK_CARD': 'card-1', 'XR_EXECUTOR': 'codex', 'XK_CARD_ISSUER': 'claude:11111111-2222-3333-4444-555555555555'},
-            ws=self.td,
-        )
-        self.assertEqual(d2['issuer_session'], 'claude:11111111-2222-3333-4444-555555555555')
-        self.assertEqual(d2['submitted_via'], 'card:card-1(codex)')
-
-        d3 = provenance.detect_provenance(env={'USER': 'bob'}, ws=self.td)
-        self.assertEqual(d3['submitted_via'], 'manual')
-        self.assertTrue(d3['issuer_label'].startswith('bob@'))
+    def test_names_of_sessions(self):
+        for agent, session, want in (('Claude Code', 's1', 'claude:s1'), (None, 'agy: s1', 'antigravity:s1'), ('codex', 'claude:s1', 'claude:s1'), ('codex', None, 'codex:active'),
+                                     ('codex', 'claude:', 'codex:claude:'), ('codex', '!:s1', 'codex:!:s1'), (None, ' s1 ', 's1'), (None, None, '')):
+            self.assertEqual(provenance.format_session_key(agent, session), want)
+        self.assertEqual([provenance.short_session(s) for s in ('claude:12345678-aaaa', 'codex:active', '')], ['claude:12345678', 'codex:active', ''])
+        self.assertEqual([provenance.session_label(s, line) for s, line in (('my_bot:12345678-aaaa', 'vision'), ('codex:active', None), (':7', ''))],
+                         ['vision\u00b7my-bot(12345678)', 'Codex(active)', 'Agent(7)'])
 
     def test_detect_native_coding_agents_and_script_header_session(self):
         cases = [
@@ -55,9 +58,13 @@ class ProvenanceTests(unittest.TestCase):
             ({'GEMINI_SESSION_ID': 'gem_12345678abcd'}, 'gemini:gem_12345678abcd', 'Gemini CLI'),
             ({'LC_XSCHED_SESSION': 'antigravity:99999999-aaaa-bbbb-cccc-000000000001'}, 'antigravity:99999999-aaaa-bbbb-cccc-000000000001', 'Antigravity'),
             ({'XSCHED_AGENT': 'open-code', 'XSCHED_SESSION': 'ses_11223344'}, 'opencode:ses_11223344', 'OpenCode'),
+            ({'XSCHED_SESSION_KEY': 'nightly-7'}, 'agent:nightly-7', 'Agent'),
+            ({'XSCHED_SESSION_ID': 'nightly-7'}, 'agent:nightly-7', 'Agent'),
+            ({'XSCHED_AGENT': 'cursor'}, 'cursor:active', 'Cursor'),
+            ({'CLAUDECODE': '1'}, 'claude:active', 'Claude Code'),
         ]
         for env, want_sk, want_name in cases:
-            got = provenance.detect_provenance(env=env, ws=self.td)
+            got = provenance.detect_provenance(env=env)
             self.assertEqual(got['issuer_session'], want_sk)
             self.assertEqual(got['submitted_via'], 'direct')
             self.assertEqual(provenance.agent_display(got['issuer_session']), want_name)
@@ -74,14 +81,14 @@ class ProvenanceTests(unittest.TestCase):
         self.assertIn('Antigravity', specs[0]['header']['issuer_label'])
 
     def test_xctl_hub_view_propagation(self):
-        hub = new_hub(self.td)
+        hub = new_hub(new_folder(self))
         try:
             now = time.time()
             add_host(hub, 'a', 'pool:a', now)
             specs = [dict(name='prov-1', script='#!/bin/bash\nsleep 1\n', header=dict(gpu_gib=4, line='alpha'))]
             actor = job_spec.stamp_provenance(
                 specs,
-                env={'XSCHED_SESSION_KEY': 'antigravity:aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee', 'XSCHED_WS': self.td},
+                env={'XSCHED_SESSION_KEY': 'antigravity:aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'},
             )
             self.assertIn('aaaaaaaa', actor)
             t = submit(hub, 'prov-1', now, **specs[0]['header'])
