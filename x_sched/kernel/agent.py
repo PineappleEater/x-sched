@@ -3126,7 +3126,8 @@ class CodeSyncMixin:
         # Both versions count as ours while files are replaced, so that a retry can finish an interrupted update.
         save({**before, **{name: [new] + ([old] if old else []) for name, new, old in todo}})
         for name in gone:
-            os.unlink(os.path.join(work, name))
+            with contextlib.suppress(FileNotFoundError):             # two names of one file: a Mac sends Net/a.py also as net/a.py if the code imports that
+                os.unlink(os.path.join(work, name))
             for d in _parents(name.removeprefix(place + '/') if place else name):
                 if not self._remove_empty(os.path.join(work, place, d)):
                     break
@@ -3171,9 +3172,10 @@ class CodeSyncMixin:
         That is, below the paths that were sent, and elsewhere modules that Python might import instead of one in `files`. A file that
         is only spelled in another way now, such as `Data.py` for `data.py`, goes as well if the filesystem has one file for both.
 
-        What a version would not bring anyway is not known to be gone. The only copy may be here, or another job may be using it. So these
-        stay: data, what Git ignores, unless this job names it, inputs that were only here when the job was submitted (`keep_files`), and
-        results below `# outputs=`."""
+        Source code always follows the version, or a job could import what its project no longer has. Of the other files, a version says
+        nothing about those that it would not bring anyway. The only copy may be here, or another job may be using it. So these stay: data,
+        what Git ignores, unless this job names it, and results below `# outputs=`. Inputs stay too if the node already had the only copy
+        when the job was submitted (`keep_files`)."""
         prefix, work, folded = place and place + '/', os.path.realpath(self.work), {_fold(name): name for name in files}
         keep, named = ({os.path.normpath(p) for p in paths} for paths in (c.get('keep_files') or (), sent))
         outputs, ignored = {*self._on_record('outputs', place), *(c.get('outputs') or ())}, self._ignored(place, [name.removeprefix(prefix) for name in files], c)
@@ -3187,7 +3189,7 @@ class CodeSyncMixin:
                 continue
             respelled = same_dir(path, os.path.join(work, folded[_fold(name)])) if _fold(name) in folded else False
             hides = name.endswith('.py') and (name[:-3] in packages or not modules.isdisjoint(_parents(name)))
-            stays = DATA.search(rel) or _below(rel, ignored) and not _below(rel, named) or _below(rel, outputs) and not SOURCE.search(rel)
+            stays = DATA.search(rel) or not SOURCE.search(rel) and (_below(rel, outputs) or _below(rel, ignored) and not _below(rel, named))
             if not (respelled or hides or not stays and ('.' in named or _below(rel, named))):
                 continue
             if self._link_in_the_way(work, name):        # behind it is the user's own copy

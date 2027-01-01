@@ -425,6 +425,10 @@ class SettleDirTests(unittest.TestCase):
             self.assertEqual(self.agent._settle_dir(new), (str(home), None))
             for name, text in {"conf/a.cfg": "1", "utils/__init__.py": "1", "utils/x.py": "2", "\u00fc.txt": "1", "main.py": "1"}.items():
                 self.assertEqual((home / name).read_text(), text, name)
+        both = self.snapshot(["."], "q", **{"Net/a.py": "1", "net/a.py": "1", "main": "1"})         # a Mac sends both if the code imports `net.a`
+        for cmd in (both, self.snapshot(["."], "q", main="1")):
+            self.assertEqual(self.agent._settle_dir(cmd), (str(self.work / "q"), None))
+        self.assertEqual([p.name for p in (self.work / "q").iterdir()], ["main"])
         if one_file:
             self.assertEqual(sorted(str(p.relative_to(home)) for p in home.rglob("*") if p.is_file()),
                              ["conf/a.cfg", "main.py", "utils/__init__.py", "utils/made.log", "utils/x.py", "\u00fc.txt"], "imports look at the exact name")
@@ -669,16 +673,21 @@ class SettleDirTests(unittest.TestCase):
         gen = {"gen/a.py": "1", "gen/b.py": "1", "gen/t.csv": "1"}
         self.agent._settle_dir(dict(self.snapshot([".", "gen"], "p", main="1", **gen), extras=["gen"]))
         self.agent._settle_dir(self.snapshot(["."], "p", main="1"))
-        self.assertEqual(there(), ["gen/a.py", "gen/b.py", "gen/t.csv", "main"], "the project may still have all of it")
-        self.agent._settle_dir(dict(self.snapshot([".", "gen/t.csv"], "p", main="1", **{"gen/t.csv": "1"}), extras=["gen"]))
-        self.assertEqual(there(), ["gen/a.py", "gen/b.py", "gen/t.csv", "main"])
+        self.assertEqual(there(), ["gen/t.csv", "main"], "the project may still have the table. Code comes with each job that needs it")
+        self.agent._settle_dir(dict(self.snapshot([".", "gen"], "p", main="1", **gen), extras=["gen"]))
         self.agent._settle_dir(self.snapshot(["."], "p", main="1", **{"gen/a.py": "1"}))
         self.assertEqual(there(), ["gen/a.py", "main"], "now `--code .` brings gen, and that is all it has")
         self.agent._settle_dir(self.snapshot(["."], "p", main="1"))
         self.assertEqual(there(), ["main"], "and now it has no gen")
-        for cmd in (dict(self.snapshot([".", "local.py"], "p", main="1", **{"local.py": "1"}), extras=["local.py"]), self.snapshot(["."], "p", main="1", **{"local.py": "1"}), self.snapshot(["."], "p", main="1")):
+        for cmd in (dict(self.snapshot([".", "my.yaml"], "p", main="1", **{"my.yaml": "1"}), extras=["my.yaml"]), self.snapshot(["."], "p", main="1", **{"my.yaml": "1"}), self.snapshot(["."], "p", main="1")):
             self.assertEqual(self.agent._settle_dir(cmd), (str(home), None))
         self.assertEqual(there(), ["main"], "the same for a single file")
+
+    def test_old_code_does_not_stay_because_git_ignores_its_directory(self):
+        home, there = self.work / "p", lambda: sorted(str(p.relative_to(home)) for p in home.rglob("*") if p.is_file())
+        self.agent._settle_dir(self.snapshot(["."], "p", main="1", **{"lib/helper.py": "1", "lib/conf.yaml": "1", "exp/old.py": "1"}))
+        self.agent._settle_dir(dict(self.snapshot(["."], "p", main="2", **{"pkg/helper.py": "1"}), extras=["exp", "lib"]))
+        self.assertEqual(there(), ["lib/conf.yaml", "main", "pkg/helper.py"], "`git mv` of the only file in lib that Git had, and exp is new in .gitignore")
 
     def test_what_a_version_would_not_bring_stays(self):
         home, there = self.work / "p", lambda: sorted(str(p.relative_to(home)) for p in home.rglob("*") if p.is_file())

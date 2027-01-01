@@ -642,12 +642,35 @@ def header_warnings(path: str) -> list[str]:
     return [f"`# {said}=` in {os.path.basename(path)} is not a header of x-sched, so it has no effect. Did you mean `# {meant}=`?" for said, meant in found.items()]
 
 
+_FILE_TOOLS = frozenset("cat chmod cp diff echo git grep head less ln ls mv printf rm rsync scp sed tail tar touch wc zip".split())
+
+
+def _python_script(command: str, directory: str) -> str:
+    """The path of the first Python script that a command runs, not one that it only copies or prints. '' if there is none."""
+    lex, part = shlex.shlex(command.replace("\n", " ; "), posix=True, punctuation_chars=True), []
+    lex.whitespace_split, lex.commenters = True, ""
+    try:
+        words = [*lex, ";"]
+    except ValueError:                                                   # a quote that does not end
+        return ""
+    for word in words:
+        if word.strip("();<>|&"):
+            part += [word] if part or not re.match(r"\w+=", word) else []
+            continue
+        if part[:1] == ["cd"]:
+            directory = os.path.join(directory, *part[1:2])
+        elif part and os.path.basename(part[0]) not in _FILE_TOOLS:
+            if path := next((p for p in (os.path.join(directory, w) for w in part if w.endswith(".py")) if os.path.isfile(p)), ""):
+                return path
+        part = []
+    return ""
+
+
 def unread_headers(tokens: list[str], directory: str = "") -> list[str]:
     """A note if the command runs a Python script that begins with headers. Only those of shell scripts are read."""
-    from .kernel import schema, workdir, xctl
+    from .kernel import schema, workdir
 
-    command = tokens[0] if len(tokens) == 1 else shlex.join(tokens)
-    path = next((p for p in xctl._named_files(command, workdir.absolute(directory))["runs"] if p.endswith(".py")), "")
+    path = _python_script(tokens[0] if len(tokens) == 1 else shlex.join(tokens), workdir.absolute(directory))
     if not path:
         return []
     begin = itertools.takewhile(lambda line: not line.strip() or line.lstrip().startswith("#"), Path(path).read_text(encoding="utf-8", errors="replace").splitlines())

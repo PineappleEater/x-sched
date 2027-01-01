@@ -35,7 +35,7 @@ class VariablesTests(unittest.TestCase):
         plain = dict.fromkeys(("LR", "TOKENIZERS_PARALLELISM", "MONKEY", "KEYBOARD", "DATA_DIR", "COMPASS", "PATTERN", "N_TOKENS_MAX"), "v")
         self.assertEqual({k for k, v in job_env.shown(plain).items() if v != "v"}, {"N_TOKENS_MAX"}, "in doubt, hidden")
         self.assertEqual(job_env.shown({"MAX_NEW_TOKENS": "512", "PASSWORD": "512"}), {"MAX_NEW_TOKENS": "512", "PASSWORD": "(hidden)"})
-        for url, seen in (("postgres://me:p@ss/w@h:5432/db", "postgres://(hidden)@h:5432/db"), ("https://ghp_abc@github.com/o/r", "https://(hidden)@github.com/o/r"),
+        for url, seen in (("postgres://me:p@ss/w@h:5432/db", "postgres://(hidden)@h:5432/db"), ("redis://:p/w?#@h/0", "redis://(hidden)@h/0"), ("https://ghp_abc@github.com/o/r", "https://(hidden)@github.com/o/r"),
                           *((same, same) for same in ("http://h:80/x", "me@h:/x", "git+https://github.com/o/r@v1", "https://h/?to=me@h.org", '{"url": "https://h", "to": "me@h.org"}'))):
             self.assertEqual(job_env.shown({"DATABASE_URL": url}), {"DATABASE_URL": seen})
 

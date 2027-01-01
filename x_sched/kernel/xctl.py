@@ -792,7 +792,7 @@ _RUNS_FILES = re.compile(r'(python[\d.]*|(ba|z|da|k)?sh|source|\.|torchrun|accel
 def _named_files(script, root_abs, cwd=''):
     """The files that a shell script names, relative to the root: `scripts`, `settings` and `data`, and the directories that it adds to
     PYTHONPATH as `imports`. `outside`: scripts and settings that are not below the root, `absent`: scripts that do not exist, both as
-    the script names them. `runs`: the paths of the scripts that it starts, not of those that it copies, for example.
+    the script names them.
 
     `cwd` is where the script starts, by default at the root."""
     cwd = cwd or root_abs
@@ -827,13 +827,12 @@ def _named_files(script, root_abs, cwd=''):
     runs, brought = [], set(re.findall(r'>\s*["\']?([\w./+-]+)', script or ''))
     for part in re.split(r'[;&|\n(){}]+', re.sub(r'(?m)(^|\s)#.*$', '', text)):
         words = re.sub(r'^(\s*(then|do|else|if|while|until|!|\w+=\S*)(?=\s))*', '', part).split()
-        files = [w for w in words if re.fullmatch(r'[\w.+/-][\w./+-]*\.(py|sh)', w)]
+        files = [w for w in words if re.fullmatch(r'[\w.+-][\w./+-]*\.(py|sh)', w)]
         if files and _RUNS_FILES.fullmatch(os.path.basename(words[0])):
             runs += [w for w in files if w not in brought]
         brought.update(files)                                # curl, cp or git may bring one that is not here
-    found['runs'] = [path for w in runs if (path := next(filter(os.path.isfile, (os.path.join(base, w) for base in bases)), ''))]
     if all(map(os.path.isdir, bases)):                       # else the script goes to a directory that is not here or not known
-        found['absent'] = [w for w in runs if not os.path.isabs(w) and not any(os.path.lexists(os.path.join(base, w)) for base in bases)]
+        found['absent'] = [w for w in runs if not any(os.path.lexists(os.path.join(base, w)) for base in bases)]
     for mod in re.findall(r'\s-m\s+([A-Za-z_][\w.]*)', text):
         found['scripts'] += _resolve_mod_in_dirs(mod, ('__main__',), bases + imports, root_abs)
     return {**{kind: list(dict.fromkeys(files)) for kind, files in found.items()}, 'imports': imports}

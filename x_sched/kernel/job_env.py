@@ -21,7 +21,7 @@ _KNOWN = re.compile(r'PYTHONPATH|CUDA_VISIBLE_DEVICES|(WANDB|HF|HUGGINGFACE|TRAN
                     r'ACCELERATE|DEEPSPEED|MLFLOW|COMET|NEPTUNE|CLEARML|VLLM|RAY)_\w+')
 _SECRET = re.compile(r'((^|_)(KEY|PASS|PWD|O?AUTH|PAT)|(API|ACCESS|SECRET|PRIVATE)KEY|TOKEN|SECRET|PASSWORD|PASSWD|PASSPHRASE|PASSCODE|SSHPASS|CREDENTIAL|COOKIE)S?(_|\d*$)', re.I)
 # The login in an address: `postgres://me:pass@host`, also if the password has an `@` or `/`, but not the `@` in `https://host/repo@v1`.
-_LOGIN = re.compile(r'''(?<=://)([^/\s:"']+:\S+|[^/?#\s"']+)(?=@)''')
+_LOGIN = re.compile(r'''(?<=://)([^/\s:"']*:\S+|[^/?#\s"']+)(?=@)''')
 
 
 def parse(items, env=None) -> dict[str, str]:

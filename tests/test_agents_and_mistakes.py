@@ -120,10 +120,14 @@ class HeaderTests(unittest.TestCase):
             (here / "sub").mkdir()
             (here / "sub" / "deep.py").write_text("# gpu_gib=3\n")
             for cmd in (["./train.py"], ["python", "-u", "train.py", "--data", "other.py"], ["python train.py | tee log.txt"], ["torchrun", "--nproc_per_node=2", "train.py"], ["python3 train.py>log"],
-                        ["A=1 python train.py;echo"], ["python3.11", str(here / "train.py")], ["cp other.py x.py && uv run train.py"]):
+                        ["A=1 B=2 python train.py;echo"], ["python3.11", str(here / "train.py")], ["cp other.py x.py && uv run train.py"], ['$PYTHON "train.py"'], ["taskset -c 0 python train.py"],
+                        ["pipenv", "run", "python", "train.py"], ["(python train.py)"], ["set -e\npython train.py"]):
                 self.assertEqual(cli.unread_headers(cmd, td), said, cmd)
-            self.assertIn("so `# gpu_gib=3` in deep.py has no effect. Write it into a .sh script that runs deep.py", cli.unread_headers(["cd sub && python deep.py"], td)[0])
-            for cmd in (["python", "other.py"], ["python", "-m", "train"], ["python", "none.py"], ["bash", "job.sh"], ["true"], ["echo 'open"], ["cp", "train.py", "x.py"], ["cat train.py | wc -l"], ["git", "add", "train.py"]):
+            for cmd in ("cd sub && python deep.py", "cd sub\npython deep.py"):
+                self.assertEqual(cli.unread_headers([cmd], td), ["x-sched reads headers only from .sh scripts, so `# gpu_gib=3` in deep.py has no effect. Write it into a .sh script that runs deep.py, and submit that"])
+            (here / "my run.py").write_text("# gpu_gib=3\n")
+            self.assertIn("in my run.py has", cli.unread_headers(["python", "my run.py"], td)[0])
+            for cmd in (["python", "other.py"], ["python", "-m", "train"], ["python", "none.py"], ["bash", "job.sh"], ["true"], ["echo 'open"], ["cp", "train.py", "x.py"], ["A=1 cat train.py | wc -l"], ["git", "add", "train.py"]):
                 self.assertEqual(cli.unread_headers(cmd, td), [], cmd)
             for cmd in (["bash", "job.sh", "3"], ["bash job.sh 3 | tee log.txt"], ["./job.sh 3"]):
                 path, lines = cli.called_script(cmd, td)
