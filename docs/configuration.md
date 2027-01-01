@@ -34,7 +34,7 @@ Search order for `load_cluster_profile()`:
 | `colab` | `dict` | Elastic Colab settings (`deny_inputs`, `extra_red_patterns`, `rclone`, `rclone_conf`, `rclone_remote`, `drive_exclude_restricted_lines`, `helpers`). |
 | `gates` | `list[str]` | Custom submission gate module specs (for example `["my_pkg.gates:BudgetGate"]`). |
 | `ui` | `dict` | Panel display hints (`panel_to_xk`, `skip_hosts`, `own_whole_hosts`). |
-| `hub_extra` | `dict` | Additional keys merged directly into generated `hub.json` (for example `solver_shadow`, `privacy_hard_exclude`, `providers`). |
+| `hub_extra` | `dict` | Additional keys merged directly into generated `hub.json` (for example `solver_shadow`, `privacy_hard_exclude`, `providers`). `"revive": {}` keeps the Hub from connecting silent nodes again on its own. |
 
 ---
 

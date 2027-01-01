@@ -414,6 +414,12 @@ class Agent(TelemetryMixin, ProtectMixin, CodeSyncMixin, RunnerMixin):
         except OSError:
             print('agent already running', flush=True)
             return
+        try:                                             # `x-sched up` reads it: this agent looks for the Hub at another port too
+            lock.truncate(0)
+            lock.write(f'{os.getpid()}\n')
+            lock.flush()
+        except OSError:
+            pass
         self._mem_pre = {}      # skip PSS scan on initial tick so startup heartbeats are immediate; monitor fills it on first cycle
         self.sample(time.time())
         threading.Thread(target=self.monitor, daemon=True).start()
@@ -432,6 +438,9 @@ class Agent(TelemetryMixin, ProtectMixin, CodeSyncMixin, RunnerMixin):
             else:
                 time.sleep(backoff)
                 backoff = min(backoff * 2, self.cfg.get('retry_max_s', 10))
+                now = _read_json(self.cfg_path)          # the tunnel to the Hub may use another port by now
+                if isinstance(now, dict) and now.get('hub'):
+                    self.client.hub = str(now['hub']).rstrip('/')
 
 
 if __name__ == '__main__':

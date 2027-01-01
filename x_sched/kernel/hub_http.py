@@ -10,10 +10,12 @@ import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
 
 from . import solver
 from .agent import sign_reply
+from .cluster import offline_nodes, refused_logins, what_next
 from .schema import to_doc
 
 ALIVE = ('starting', 'running')
@@ -162,6 +164,7 @@ def make_handler(hub):
 def show(hub, name):
     t = hub.tasks[name]
     out = dict(task=to_doc(t), items=hub.items.get(name), attempts=[to_doc(a) for a in hub.attempts.values() if a.task == name])
+    note_silence(out['attempts'], hub.view.get('offline') or {})
     if hasattr(hub, 'output_locations'):
         out['output_locations'] = hub.output_locations(t)
     return out
@@ -188,12 +191,38 @@ def _owned_helps(hub, task, host):
     return len(fit) >= max(1, task.req.gpus) and any('a shared node gives' in str(c.get('why')) for c in fit)
 
 
-def _paused(h, now, stale_s):
+def offline_note(hub, host, now):
+    """Since when a node does not report, why, and who acts next."""
+    quiet = now - hub.hosts[host]['last'] if host in hub.hosts else None
+    since = ('since x-sched started' if quiet is None else f'for {quiet:.0f} s' if quiet < 120 else f'for {quiet / 60:.0f} min' if quiet < 7200 else
+             f'for {quiet / 3600:.0f} h')
+    tried = offline_nodes(Path(hub.base), {h: v['last'] for h, v in hub.hosts.items()})
+    ssh = hub.cfg.get('ssh_of', {}).get(host, host)
+    why = (tried.get(host) or next((v for v in tried.values() if v['ssh'] == ssh and v['denied']), {})).get('why')
+    return (f"has not reported {since}{f': {why}' if why else ''}. "
+            + what_next(ssh, refused_logins(tried, ssh), host in hub.cfg.get('revive', {}), hub.host_all_off(host)))
+
+
+def offline_now(hub, hosts, now):
+    """{node: what to tell the user} for the nodes that do not report. Just after a start of the Hub, those are only the ones that could not be connected."""
+    tried = offline_nodes(Path(hub.base))
+    silent = lambda h: hosts[h]['stale'] if h in hosts else now - hub.since > 30 or tried.get(h, {}).get('at', 0) >= hub.since
+    return {h: offline_note(hub, h, now) for h in hub.cfg.get('revive', {}) if silent(h)}
+
+
+def note_silence(attempts, offline):
+    """Say so if nothing is known at the moment about the node on which a job should be running."""
+    for a in attempts:
+        if a['state'] in ALIVE and a['host'] in offline:
+            a['notes'] = [*(a.get('notes') or []), f"{a['host']} {offline[a['host']]}"]
+
+
+def _paused(hub, host, now, stale_s):
     """Why a node takes no jobs at the moment."""
+    h = hub.hosts[host]
     mem, said = (h.get('hb') or {}).get('mem') or {}, str(h.get('pause_reason') or '')
-    if (quiet := now - h['last']) > stale_s:
-        ago = f'{quiet:.0f} s' if quiet < 120 else f'{quiet / 60:.0f} min' if quiet < 7200 else f'{quiet / 3600:.0f} h'
-        return f'has not reported for {ago}. If the machine is on, `x-sched up` connects it again'
+    if now - h['last'] > stale_s:
+        return offline_note(hub, host, now)
     if said.startswith('disk_low'):
         return f"paused: {said.partition(':')[2] or 'its disk'} is nearly full"
     if said == 'pause_file':
@@ -268,7 +297,9 @@ def why(hub, name, unpin=False):
                 r['slots'] = [_gpu_note(hub, n) for n in r['slots']]
                 r['owned_helps'] = ht is not None and _owned_helps(hub, ht, r['host'])
             if str(r['reason']).startswith('host paused') and r['host'] in hub.hosts:
-                r['reason'] = _paused(hub.hosts[r['host']], time.time(), float(hub.cfg.get('stale_s', 60)))
+                r['reason'] = _paused(hub, r['host'], time.time(), float(hub.cfg.get('stale_s', 60)))
+        out['hosts'] += [dict(host=h, pool=hub.pool_of.get(h), reason=offline_note(hub, h, time.time())) for h in hub.cfg.get('revive', {})
+                         if h not in hub.hosts and (out.get('pools') is None or hub.pool_of.get(h) in out['pools'])]
         exc = (ht.hdr.get('excluded') or {}) if ht is not None else {}
         if exc:
             out['auto_excluded'] = {

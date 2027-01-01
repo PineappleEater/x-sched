@@ -7,7 +7,7 @@ commands to agents. All mutations run on the hub main thread; read endpoints ser
 latest published snapshot. Usage: python -m x_sched.kernel.hub hub.json
 """
 from __future__ import annotations
-import collections, copy, dataclasses, hashlib, hmac, json, math, os, queue, re, statistics, subprocess, sys, threading, time, traceback
+import collections, copy, dataclasses, hashlib, hmac, json, math, os, queue, re, shlex, statistics, subprocess, sys, threading, time, traceback
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse, parse_qs, unquote
 
@@ -24,7 +24,7 @@ from .hub_array import HubArrayMixin
 from .hub_breaker import FamilyBreaker, _family_hold_submit_warning
 from .hub_drive import DriveLeaseCoordinator
 from .hub_metrics import HubMetricsMixin
-from .hub_http import _ReusableHTTPServer, make_handler, run_hub_main, show, why
+from .hub_http import _ReusableHTTPServer, make_handler, note_silence, offline_now, run_hub_main, show, why
 from ..gates import halving, goodput as GP, pin_policy as PIN, profiles as policy_profiles
 from ..providers import Provider, ProviderRegistry, ColabProvider, ShellProvider, build_shell_providers
 from ..providers.colab import (
@@ -245,6 +245,7 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
         self.agent_code = open(agent_path, 'rb').read()
         self.agent_sha = hashlib.sha256(self.agent_code).hexdigest()
         self.view, self.snap, self.last_round, self.last_archive, self.revived = {'ts': 0}, None, 0.0, time.time(), {}
+        self.since, self.revivers, self.killed = time.time(), {}, set()
         for v in cfg.get('virtual_slots', []):
             sid = f"{v['host']}/{v['index']}"
             if sid not in self.slots:
@@ -375,6 +376,8 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
     def push(self, host, cmd):
         self.seq += 1
         cmd['id'] = self.seq
+        if cmd['cmd'] == 'kill':
+            self.killed.add(cmd['attempt'])
         with self.cmd_lock:
             self.cmds.setdefault(host, []).append(cmd)
         self.wake.setdefault(host, threading.Event()).set()
@@ -1411,6 +1414,8 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
             a = self.attempts.get(aid)
             if not a or a.host != host or a.state not in ALIVE:
                 continue
+            if a.stopping and aid not in self.killed:       # the Hub was restarted before the node got the command
+                self.push(host, dict(cmd='kill', attempt=aid, reason='stopped before the Hub was restarted'))
             if r.get('pid') and a.state == 'starting':
                 a.state, a.started_ts = 'running', r.get('t0') or now
             sm = a.samples
@@ -3206,7 +3211,9 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
         slots = {s.id: dict(host=s.host, index=s.index, tier=s.tier, vram=s.vram, state=eff.get(s.id, s.state), idle_since=s.idle_since, quota_group=s.quota_group,
                             reserved_for=solver.LAST_STARVE.get(s.id))
                  for s in self.slots.values()}
-        self.view = dict(ts=now, solve_ms=round(solve_ms, 3), decisions=n_dec, tasks=tasks, attempts=atts, hosts=hosts,
+        offline = offline_now(self, hosts, now)
+        note_silence(atts.values(), offline)
+        self.view = dict(ts=now, solve_ms=round(solve_ms, 3), decisions=n_dec, tasks=tasks, attempts=atts, hosts=hosts, offline=offline,
                          slots=slots, staging=[list(k) for k in self.staging], relay=self.relay_view(),
                          drive_leases=self.drive_lease_snapshot(now), agent_sha=self.agent_sha, policy_revision=self.policy.get('revision'),
                          replicas={k: sorted(v) for k, v in self.replicas.items()}, quotas=dict(self.cfg.get('quotas', {})),
@@ -3241,8 +3248,7 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
     def host_all_off(self, host):
         """Return True when all GPUs for host are turned off in policy gpu_access (e.g. standby on-demand cloud host)."""
         pk = (self.cfg.get('host_aliases') or POLICY_HOST).get(host, host)
-        ga = (self.policy.get('gpu_access') or {}).get(pk) or {}
-        return bool(ga) and all((v or {}).get('state', 'use') != 'use' for v in ga.values() if isinstance(v, dict))
+        return _cluster_mod.gpus_all_off(self.policy, pk)
 
     def pool_standby_off(self, pool, now=None):
         """Return True if every host mapped to pool has all GPUs off and no fresh heartbeat (suppresses idle SSH probes)."""
@@ -3260,22 +3266,23 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
         return True
 
     def revive(self, now):
-        """Restart stale remote agents via SSH with exponential backoff (5s..300s), skipping hosts with all GPUs off."""
-        lo, hi = self.cfg.get('revive_backoff_s', [5, 300])
+        """Connect silent nodes again, with longer and longer pauses (5s..300s), but not those with all GPUs off.
+        Nodes with the same command share one process, if it takes {hosts}."""
+        (lo, hi), due = self.cfg.get('revive_backoff_s', [5, 300]), {}
         for host, cmd in self.cfg.get('revive', {}).items():
             if self.host_all_off(host):
                 continue
-            h, st = self.hosts.get(host), self.revived.setdefault(host, dict(next=0.0, wait=lo))
-            if not h:
-                continue
-            if now - h['last'] <= self.cfg.get('revive_after_s', 180):
+            st = self.revived.setdefault(host, dict(next=0.0, wait=lo))
+            if now - self.hosts.get(host, {'last': self.since})['last'] <= self.cfg.get('revive_after_s', 180):
                 if now - st['next'] > 60:
                     st['wait'] = lo
-                continue
-            if now >= st['next']:
+            elif now >= st['next'] and not ((p := self.revivers.get(cmd)) and p.poll() is None):
                 st['next'], st['wait'] = now + st['wait'], min(hi, st['wait'] * 2)
-                subprocess.Popen(cmd, shell=True, start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                due.setdefault(cmd if '{hosts}' in cmd else (cmd, host), []).append(host)
                 self.log('revive', host=host, next_in_s=st['wait'])
+        for cmd, hosts in due.items():
+            run = cmd.replace('{hosts}', shlex.join(hosts)) if isinstance(cmd, str) else cmd[0]
+            self.revivers[cmd] = subprocess.Popen(run, shell=True, start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
 def main(argv=None):

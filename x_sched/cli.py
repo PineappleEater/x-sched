@@ -348,14 +348,11 @@ def _cmd_up(argv: list[str]) -> int:
         pending = res.get("nodes_pending") or []
         if online:
             print(f"  Online:    {', '.join(online)}")
-        why = res.get("pending_why") or {}
-        if waiting := [h for h in pending if h not in why]:
+        offline = res.get("offline") or {}
+        if waiting := [h for h in pending if h not in offline]:
             print(f"  Pending:   {', '.join(waiting)} (started, but not heard from yet; look again with `x-sched status`)")
-        for h in why:
-            print(f"  Offline:   {h}: {why[h]}")
-        failed_agents = [a for a in (res.get("agents") or []) if not a.get("ok")]
-        for fa in failed_agents:
-            print(f"  Error on {fa.get('host')}: {fa.get('error')}", file=sys.stderr)
+        for h in offline:
+            print(f"  Offline:   {h}: {offline[h]}")
         for w in res.get("warnings") or []:
             print(f"  Warning: {w}", file=sys.stderr)
         print("Next:", *_next_steps(Path(res["cluster_config"])), sep="\n  ")
@@ -370,10 +367,12 @@ def _cmd_down(argv: list[str]) -> int:
     res = cluster_mod.stop_cluster(args.config)
     if args.json:
         print(json.dumps(res, ensure_ascii=False, indent=2))
+    elif res.get("error"):
+        print(f"x-sched did not stop: {res['error']}", file=sys.stderr)
     else:
         svcs = [s["service"] for s in (res.get("stopped") or []) if s.get("status") == "stopped"]
         print(f"Stopped x-sched ({', '.join(svcs) or 'no running local services'}; detached jobs kept running)")
-    return 0
+    return 0 if res["ok"] else 1
 
 
 def _script_in(tokens: list[str]) -> str:
@@ -656,9 +655,10 @@ def _wait_for_jobs(names: list[str], as_json: bool) -> dict:
                 where = f" on {slot}" if slot else ""
                 print(f"[{name}] {st}{where}", flush=True)
             pending[name] = st
-            if last.get("notes") and last.get("id") not in told and not as_json:
-                told.add(last.get("id"))
-                print("\n".join(f"[{name}] {line}" for line in start_notes(last)), file=sys.stderr, flush=True)
+            for line in () if as_json else start_notes(last):
+                if (seen := (last.get("id"), re.sub(r"\d+", "#", line))) not in told:
+                    told.add(seen)
+                    print(f"[{name}] {line}", file=sys.stderr, flush=True)
             if st in schema.TERMINAL:
                 results[name] = {"ok": st == "done", "name": name, "state": st, "rc": last.get("rc")}
                 if last.get("notes"):
@@ -815,7 +815,7 @@ def failure_notes(doc: dict) -> list[str]:
 
 
 def start_notes(attempt: dict) -> list[str]:
-    """What a node reported when it started the job, for example that its copy of a file is another version."""
+    """What a node reported when it started the job, for example that its copy of a file is another version, or that the node is silent."""
     return [str(x) for x in attempt.get("notes") or []]
 
 
@@ -1091,6 +1091,7 @@ def _cmd_node(argv: list[str]) -> int:
     p_rm = sub.add_parser("rm", aliases=("remove",), help="Remove a remote node from the cluster")
     p_rm.add_argument("name", help="Node name to remove")
     p_rm.add_argument("--config", default=None, help="Path to cluster.json")
+    p_rm.add_argument("--no-deploy", action="store_true", help="Update cluster.json without stopping the agent there or telling the Hub")
     p_rm.add_argument("--ssh-bin", default="ssh", help="SSH binary")
     p_rm.add_argument("--json", action="store_true", help="Emit machine-readable JSON output")
 
@@ -1132,12 +1133,15 @@ def _cmd_node(argv: list[str]) -> int:
                 elif not res["ok"]:
                     print(f"  Status: saved, but it did not start: {res['error']}\n          When this is fixed, run: {up}", file=sys.stderr)
                 else:
-                    online, why = res["deploy"]["nodes_online"], res["deploy"]["pending_why"].get(res["node"])
+                    online, why = res["deploy"]["nodes_online"], res["deploy"]["offline"].get(res["node"])
                     print("  Status: " + ("deployed & online" if res["node"] in online else
                                           f"offline: {why}" if why else "deployed, but not heard from yet; look again with `x-sched status`"))
         return 0 if res.get("ok") else 1
     if args.action in ("rm", "remove"):
-        res = cluster_mod.remove_node_from_cluster(args.name, config_path=args.config, ssh_bin=args.ssh_bin)
+        try:
+            res = cluster_mod.remove_node_from_cluster(args.name, config_path=args.config, ssh_bin=args.ssh_bin, deploy=not args.no_deploy)
+        except TimeoutError as e:
+            res = {"ok": False, "error": str(e)}
         if args.json:
             print(json.dumps(res, ensure_ascii=False, indent=2))
         else:
@@ -1145,6 +1149,8 @@ def _cmd_node(argv: list[str]) -> int:
                 print(f"Error: {res.get('error')}", file=sys.stderr)
                 return 1
             print(f"Removed node {res['removed']} (remaining: {', '.join(res.get('hosts') or [])})")
+            for w in res["warnings"]:
+                print(f"  Note:   {w}")
         return 0 if res.get("ok") else 1
     return 0
 

@@ -236,6 +236,8 @@ def _tool_cluster_status(_args: dict[str, Any]) -> dict[str, Any]:
             "ram_gib": hv.get("ram"),
             "slots": slots_out,
         }
+    for host, said in (snap.get("offline") or {}).items():
+        nodes_out.setdefault(host, {"stale": True, "slots": []})["offline"] = said
 
     counts: dict[str, int] = {}
     for t in (snap.get("tasks") or {}).values():

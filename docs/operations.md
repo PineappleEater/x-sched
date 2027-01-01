@@ -27,6 +27,14 @@ x-sched tunnel ~/.xkernel/cluster.json
 x-sched down ~/.xkernel/cluster.json
 ```
 
+### SSH Connections to the Nodes
+
+x-sched uses your `~/.ssh/config`. `ssh HOST true` has to work without a password.
+
+x-sched opens connections of its own, also if your terminals share one (`ControlMaster`). The exception is a server that asks for more than a key, such as a one-time code. Set `ControlMaster auto`, `ControlPath ~/.ssh/%C`, `ControlPersist yes` and `ServerAliveInterval 30` for this server and log in once. x-sched then uses that connection for as long as it is open. If you reach a node through another server (`ProxyJump`) and share connections to that server, set `ControlPersist` for it, too. Otherwise your terminals there may use x-sched's connection and end with it.
+
+Ports that your configuration forwards for a node (`LocalForward`, for example for a notebook) are also open while x-sched is connected to it. A terminal that forwards them too warns that they are in use. If you do not want that, give x-sched a `Host` entry of its own.
+
 ### Zero-Downtime Code Updates
 
 ```bash
@@ -169,7 +177,7 @@ Reverting is a single config change back to `"scoring": "legacy"` and Hub restar
 | Task stays `pending` despite idle GPUs | Run `xctl why <task>` and `xctl why <task> --unpin`. | Inspect the exact failing filter from `HOST_FILTERS` / `SLOT_FILTERS` (pool pin, missing artifact replica, `stack_gate` headroom, `resumable_only`, or `family_breaker` hold). |
 | `The Hub at ... rejected the key`, or `401 authentication failed` in an agent's log | The Hub still uses an older key, another program or another person's Hub has the port, or the clocks of two machines differ by more than 5 minutes. | Run `x-sched up`. For a Hub on another machine, check `XK_HUB`, `XK_KEY_FILE` and the clocks. |
 | `The program at ... did not sign its answer` | A Hub from an older x-sched is still running, or another program has the port. Nothing was submitted. | Run `x-sched up`. |
-| A remote node is stale in the dashboard, or `x-sched why` says that it has not reported | Its SSH tunnel broke, for example because your laptop slept or changed networks, or its agent stopped. Jobs there continue. | Run `x-sched up`. It connects the node again, through another port if the server still holds the old one, or says what is wrong. Logs are in `~/.xkernel/logs/` on both machines. |
+| A remote node is stale in the dashboard, or `x-sched why` says that it has not reported | Its SSH tunnel broke, for example because your laptop slept or changed networks, or the server was restarted. A broken tunnel does not stop the jobs there. | Usually nothing: the Hub connects the node again, for the first time 75 seconds after its last report and then with pauses of up to 5 minutes. It takes another port if the server still holds the old one. `x-sched status` says what went wrong. After three refused logins the Hub stops trying, because many servers lock out an address that goes on. When `ssh HOST` works again, run `x-sched up`, which also tries at once in all other cases. Logs are in `~/.xkernel/logs/` on both machines; `reconnect.log` lists the attempts. |
 | Task rejected with `PIN_REASON_REQUIRED` or `perf_gate` error | Cluster is using `policy_profile: "strict-lab"`. | Either supply the required `# pin_reason=` / `# kind=` / `# perf_receipt=`, or switch `defaults.policy_profile` to `"default"` or `"warn"` in `cluster.json` and re-render. |
 | Job stays `pending` and `x-sched why` says that its family is on hold | Similar jobs failed several times in the same way ([details](concepts.md#3-job-families-family)). | Fix the cause, then run `x-sched ctl family resume <family>`. |
 | Job fails with `has no directory ...`, `... has no train.py`, `... has a different train.py` or `... is only a copy that an earlier job with --code brought` | No node has the project you submitted from. `x-sched run` does not copy files unless you ask for it. `different` appears only for the top of a workspace, where every node may have another project. | Copy the project to a node, then `x-sched ctl retry <job>`. Or repeat the command with `x-sched run --code .` to send the project with the job ([details](concepts.md#10-where-a-job-runs)). |

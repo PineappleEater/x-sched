@@ -252,7 +252,7 @@ Checks GPU activity every minute after startup. Sustained, attributable underuse
 2. **The Hub** is the single writer: it keeps state in SQLite (WAL) and runs the pure-function solver every round, or immediately on submit.
 3. **Agents** on each node long-poll the Hub, launch jobs inside their slice (`CUDA_VISIBLE_DEVICES`, CPU and VRAM budgets), and report measured usage back, which feeds the next placement.
 
-Run the Hub on your laptop (running jobs keep going on their nodes while it sleeps; new dispatches resume when it wakes) or on any always-on Linux box for a 24/7 queue. No dedicated orchestrator machine is required.
+Run the Hub on your laptop (running jobs keep going on their nodes while it sleeps; when it wakes, it connects to them again and starts the next jobs) or on any always-on Linux box for a 24/7 queue. No dedicated orchestrator machine is required.
 
 ## Comparison
 
@@ -322,7 +322,7 @@ No. It only manages processes it launched. Other users' GPU processes are attrib
 <details>
 <summary><b>Does my laptop have to stay on?</b></summary>
 <br/>
-Jobs already running on remote nodes keep running if the Hub goes to sleep; queued jobs dispatch again when it's back. For a 24/7 queue, run <code>x-sched up</code> on any always-on Linux machine instead.
+Jobs already running on remote nodes keep running while the Hub sleeps. When it wakes, it connects to the nodes again on its own and starts queued jobs. For a 24/7 queue, run <code>x-sched up</code> on any always-on Linux machine instead.
 </details>
 
 <details>
