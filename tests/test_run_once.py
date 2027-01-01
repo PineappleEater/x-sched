@@ -19,7 +19,7 @@ from x_sched.client import hub_api, job_command, job_report
 from x_sched.kernel import agent as A, hub_attempts
 from x_sched.kernel import elastic_yield, hub_http, machine_policy, schema
 from x_sched.kernel.schema import Attempt, Req, Slot
-from x_sched.panel import server
+from x_sched.panel.adapter import Adapter
 
 
 class RunOnceTests(Base):
@@ -384,7 +384,7 @@ class LentGpuTests(Base):
         self.assertTrue(self.hub.host_all_off("a"))
 
     def test_the_dashboard_shows_a_gpu_that_was_taken_back(self):
-        shown = lambda **setting: server.Adapter({}, {}).access(dict(gpu_access={"a": {"1": setting}}), "a", "1")["state"]
+        shown = lambda **setting: Adapter({}, {}).access(dict(gpu_access={"a": {"1": setting}}), "a", "1")["state"]
         self.assertEqual([shown(state="lent"), shown(state="on"), shown()], ["lent", "use", "use"])
 
 

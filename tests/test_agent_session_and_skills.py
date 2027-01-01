@@ -12,7 +12,7 @@ from unittest import mock
 
 from x_sched import cli as xcli
 from x_sched.panel import demo as demo_mod
-from x_sched.panel import server as panel_srv
+from x_sched.panel.adapter import Adapter, queue_rows
 from x_sched.perf_kit import fast_eval_primitives as fep
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -70,9 +70,9 @@ class AgentSessionAndSkillsTests(unittest.TestCase):
         snap = dh.get("/v1/snapshot")
         tele = dh.get("/v1/telemetry")["hosts"]
         cfg = demo_mod.demo_dash_config({})
-        ad = panel_srv.Adapter(cfg, {})
+        ad = Adapter(cfg, {})
         live, _ = ad.machines(snap, tele, dh.policy, snap["ts"])
-        rows = panel_srv.queue_rows(snap, live, ad, snap["ts"])
+        rows = queue_rows(snap, live, ad, snap["ts"])
         sessions = {r.get("issuer_session") for r in rows if r.get("issuer_session")}
         self.assertTrue(any(s.startswith("antigravity:") for s in sessions), sessions)
         self.assertTrue(any(s.startswith("claude:") for s in sessions), sessions)

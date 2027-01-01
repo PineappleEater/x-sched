@@ -16,7 +16,10 @@ from x_sched import cli as xcli
 from x_sched.client import hub_api
 from x_sched.cluster import cluster_json
 from x_sched.lab import live, sim_job
-from x_sched.panel import server as panel
+from x_sched.panel.adapter import Adapter
+from x_sched.panel.history import History
+from x_sched.panel.policy_write import Writes
+from x_sched.panel.state import State
 
 REPO = Path(__file__).resolve().parent.parent
 
@@ -98,7 +101,7 @@ class LiveLabTests(unittest.TestCase):
             root = Path(td) / "lab"
             n_jobs = live.seed_history(root, hours=6)
             self.assertGreater(n_jobs, 30)
-            hist = panel.History(str(root / "state" / "panel-history.sqlite"))
+            hist = History(str(root / "state" / "panel-history.sqlite"))
             try:
                 now = __import__("time").time()
                 short = hist.frames(1800, now)
@@ -119,7 +122,7 @@ class PanelRealModeTests(unittest.TestCase):
     def _state(self):
         dash = {"version": 2, "order": ["gpu-node-a"], "machines": {"gpu-node-a": {"label": "A800", "gpu_count": 2, "cpu_total": 128,
                                                                                     "subtitle": "2× A800 80G", "own_whole": False}}}
-        st = panel.State(_FakeHub(), panel.History(":memory:"), panel.Adapter(dash, {}), {"policy": {}})
+        st = State(_FakeHub(), History(":memory:"), Adapter(dash, {}), {"policy": {}})
         st.snap = {"slots": {"gpu-node-a/0": {"host": "gpu-node-a", "index": "0", "vram": 78.0},
                              "gpu-node-a/1": {"host": "gpu-node-a", "index": "1", "vram": 78.0}}}
         st.policy = {"revision": 3, "gpu_access": {}, "line_weights": {"nlp": 1.0}}
@@ -136,10 +139,10 @@ class PanelRealModeTests(unittest.TestCase):
         st = self._state()
         draft = json.loads(json.dumps(st.policy_payload()["policy"]))
         draft["machines"]["gpu-node-a"]["mode"] = "\u6b63\u5e38"         # zh label for "balanced" sent back by the Rules page
-        _cards, _lines, bad = panel.Writes(st).plan({"policy": draft})
+        _cards, _lines, bad = Writes(st).plan({"policy": draft})
         self.assertEqual(bad, [])
         draft["machines"]["gpu-node-a"]["mode"] = "greedy"
-        self.assertEqual(panel.Writes(st).plan({"policy": draft})[2], ["machines"])
+        self.assertEqual(Writes(st).plan({"policy": draft})[2], ["machines"])
 
     def test_panel_html_has_no_glued_i18n_calls(self):
         # Regression: an i18n extraction turned `return "..."` into `return_I(...)`, crashing the real-mode overview.
@@ -157,7 +160,7 @@ class PanelRealModeTests(unittest.TestCase):
     def test_gang_job_attributes_all_occupied_gpus_to_ours(self):
         # Regression: a 2-GPU gang attempt (`slots: ["gpu-node-b/0", "gpu-node-b/1"]`) only attributed GPU 0 to
         # `Ours`, leaking GPU 1's VRAM into `Others` and leaving GPU 1 absent on the Timeline.
-        ad = panel.Adapter({"machines": {"gpu-node-b": {"label": "H200 node"}}}, {})
+        ad = Adapter({"machines": {"gpu-node-b": {"label": "H200 node"}}}, {})
         now = time.time()
         snap = {
             "tasks": {"qwen-sft": {"state": "running", "gpu_gib": 80.0, "cpu": 8, "line": "nlp"}},
@@ -186,7 +189,7 @@ class PanelRealModeTests(unittest.TestCase):
             self.assertAlmostEqual(g["own_by_line"]["nlp"], 70.0, places=1)
         # History.observe must also record both GPU lanes for Timeline rendering.
         with tempfile.TemporaryDirectory() as td:
-            h = panel.History(str(Path(td) / "hist.sqlite"))
+            h = History(str(Path(td) / "hist.sqlite"))
             h.observe(frames, {"own_gib": 140.0}, live, now)
             rows = h.jobs(now - 120, now + 10)
             self.assertEqual(sorted(g for _host, g, *_ in rows), ["0", "1"])
@@ -197,7 +200,7 @@ class PanelRealModeTests(unittest.TestCase):
             live.build_lab(root, port=18995, panel_port=8805)
             live.seed_history(root, hours=2)
             db = live.lab_paths(root)["state"] / "panel-history.sqlite"
-            h = panel.History(str(db))
+            h = History(str(db))
             self.assertGreater(h.last10, time.time() - 5.0)
 
 
