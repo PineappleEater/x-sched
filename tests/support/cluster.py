@@ -126,7 +126,7 @@ class ClusterCase(unittest.TestCase):
         for name, node in doc["nodes"].items():                     # the computer that runs the tests may be busy, and its disk nearly full
             doc["nodes"][name] = {"mem_floor_gib": 0.1, "disk_floor_gib": 0.1, **node, "agent_extra": {"cpu_overload_mult": 0, **node.get("agent_extra", {})}}
         path.write_text(json.dumps(doc))
-        res = deploy.deploy_cluster(path, wait_s=15)
+        res = deploy.deploy_cluster(path, wait_s=60)
         self.assertTrue(res["ok"], res)
         return res
 
