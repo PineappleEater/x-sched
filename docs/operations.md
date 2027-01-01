@@ -108,6 +108,24 @@ By default both log via Python `logging` (`x_sched.hooks`) and append JSONL reco
 
 `x-sched run --sweep "configs/*.yaml" -- python train.py` appends `--config PATH` for each file. Place `{config}` explicitly to use another argument format. The jobs run in the current directory, on nodes that have it. Names include a path digest. A nonzero exit may mean partial admission. Inspect the per-job results with `--json` before submitting more work. Plain CPU jobs request one core by default. Use `--cpu` for larger reservations.
 
+## Plans
+
+`xctl plan jobs.json` submits the jobs of a file, for example those that wait for each other. `xctl plan validate jobs.json` only checks them.
+
+```json
+{
+  "line": "vision",
+  "defaults": {"gpu_gib": 10, "est_h": 2},
+  "jobs": [
+    {"name": "prepare", "cmd": "python prepare.py", "gpu_gib": 0, "cpu": 8},
+    {"name_tpl": "train-f{fold}", "expand_folds": [0, 1, 2], "script": "train.sh", "after": "prepare"},
+    {"name": "report", "cmd": "python report.py", "gpu_gib": 0, "after": ["train-f0", "train-f1", "train-f2"]}
+  ]
+}
+```
+
+A job has a `cmd` or a `script`, whose path starts at the file, and all that a script can say in its [headers](job-headers.md). `defaults` is for all of them, a job can say something else, and both count more than the headers of the script. `name_tpl` and `expand_folds` give one job for each number. At the top of the file, `line`, `card` and the [directives for the performance gate](job-headers.md#6-performance-gate-directives-strict-lab--warn) apply to jobs that do not name their own, and `"retry": {"max_attempts": 3}` runs a job that fails up to three times.
+
 ## Cooperative checkpoints
 
 Set the guaranteed GPU count and the external-pressure threshold per host in Rules. On a four-card machine with two guaranteed cards, the other two are eligible when total memory use crosses your threshold and external process memory is positively attributed. The threshold is a fraction (0.8 for 80%). The monitor asks the newest eligible task for a checkpoint. Each task must explicitly opt in. The agent never kills a task to force a checkpoint.

@@ -69,10 +69,10 @@ def prior_card_gpu_h(tasks, cards):
 def stamp_spec_metadata(specs, root, extra=None):
     """Put what the Hub wants to know for its plan into the headers: the kind, the receipt and its gpu_busy, packed, and perf_probe. This works without the gate, too."""
     for sp in specs:
-        d, hdr = job_directives(sp.get('script'), extra), sp.setdefault('header', {})
-        if kind := d.get('kind') or hdr.get('kind'):
-            sp['kind'] = hdr['kind'] = str(kind).strip().lower()
-        if receipt := str(d.get('perf_receipt') or hdr.get('perf_receipt') or '').split():
+        d, hdr = job_directives(sp, extra), sp.setdefault('header', {})
+        if kind := d.get('kind', '').strip().lower():
+            sp['kind'] = hdr['kind'] = kind
+        if receipt := d.get('perf_receipt', '').split():
             hdr['perf_receipt'] = receipt[0]
             if busy := Receipt(receipt[0], root).busy:
                 hdr.setdefault('receipt_gpu_busy', round(busy, 3))

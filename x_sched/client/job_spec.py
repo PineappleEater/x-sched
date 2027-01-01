@@ -8,7 +8,7 @@ import sys
 from ..gates import halving
 from ..gates.directives import GATE_KEYS
 from ..kernel import provenance
-from ..kernel.schema import header, norm_pools
+from ..kernel.schema import HEADER_DEFAULTS, LISTS, header, meant, norm_pools
 
 
 class Several(argparse.Action):
@@ -151,10 +151,24 @@ def plan_halving(raw):
     return out
 
 
-PLAN_HEADER = ('gpu_gib', 'gpus', 'cpu', 'priority', 'line', 'card', 'est_h', 'est_s', 'host_mem_gib', 'after', 'needs', 'needs_files',
-               'checkpoint_files', 'machines', 'max_retries', 'why', 'output_key', 'pin_reason', 'fairness_group',
-               'pools', 'requires_cap', 'outputs', 'sm', 'issuer_session', 'issuer_label', 'submitted_via', 'workdir', 'venv')
-PLAN_LISTS = ('after', 'needs', 'needs_files', 'checkpoint_files', 'machines', 'pools', 'requires_cap', 'outputs')
+# What a job of a plan can say: all that a script can, except for what x-sched itself puts into the header when it packs the code
+PLAN_FIELDS = tuple(dict.fromkeys(k for k in (*HEADER_DEFAULTS, *GATE_KEYS) if k not in ('code_sha', 'git_commit', 'git_diff_sha', 'code_dir', 'place', 'dir_id', 'dir_files', 'dir_needs')))
+
+
+def _plan_header(job):
+    """The header for a job of a plan, with a warning for each name that is probably a mistake."""
+    h = {}
+    for k, v in job.items():
+        if like := meant(k):
+            print(f"Warning: plan job {job['name']}: `{k}` has no effect. Did you mean `{like}`?", file=sys.stderr)
+        if k not in PLAN_FIELDS or v in (None, '', []):
+            continue
+        if isinstance(v, bool) or v in ('true', 'false'):
+            v = '1' if v in (True, 'true') else ''
+        h[k] = [x.strip() for x in v.split(',') if x.strip()] if k in LISTS and isinstance(v, str) else v
+    if h.get('pools'):
+        h['pools'] = norm_pools(h['pools'])
+    return h
 
 
 def _expand_plan_jobs(raw):
@@ -187,9 +201,9 @@ def _expand_plan_jobs(raw):
 
 
 def plan_specs(path):
-    """Plan JSON -> submit specs. Format: {version, name, line, card, retry: {max_attempts}, defaults: {...},
-    halving, jobs: [{name, cmd | script, est_h, gpu_gib, after, pools, ..., expand_folds, name_tpl}]}.
-    `xctl plan` reads the top-level perf-gate flags and the issuer from the file itself."""
+    """The jobs in a JSON file. docs/operations.md describes the format.
+
+    `xctl plan` itself reads from the top of the file who submits it, and what all of its jobs say to the gates."""
     with open(path) as f:
         plan = json.load(f)
     if not isinstance(plan, dict) or not isinstance(plan.get('jobs'), list):
@@ -215,20 +229,10 @@ def plan_specs(path):
             script = f'#!/usr/bin/env bash\nset -e\ncd "$XP_WORK"\n{j["cmd"]}\n'
         else:
             raise ValueError(f"plan job {j['name']} needs cmd or script")
-        h = {k: j[k] for k in PLAN_HEADER if j.get(k) not in (None, '', [])}
+        h = _plan_header(j)
         for k in ('line', 'card'):
             if not h.get(k) and raw.get(k):
                 h[k] = raw[k]
-        for k in PLAN_LISTS:
-            if isinstance(h.get(k), str):
-                h[k] = [x.strip() for x in h[k].split(',') if x.strip()]
-        if h.get('pools'):
-            h['pools'] = norm_pools(h['pools'])
-        for k in ('resumable', 'exclusive_gpu', 'anywhere'):
-            if j.get(k) in (True, 1, '1', 'true'):
-                h[k] = '1'
-        if j.get('filler') in (True, 1, '1'):
-            h['filler'] = 1
         if 'max_retries' not in h and retries is not None:
             h['max_retries'] = max(0, int(retries) - 1)
         if h.get('gpu_gib') and 'cpu' not in h:

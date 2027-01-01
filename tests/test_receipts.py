@@ -8,7 +8,7 @@ from support.home import new_folder
 
 from x_sched.client import checks
 from x_sched.gates import receipt_eta
-from x_sched.gates.directives import Job, job_directives
+from x_sched.gates.directives import jobs_of
 from x_sched.gates.receipts import Receipt
 from x_sched.gates.vram_plan import recommend_vram_gib, size_label
 from x_sched.kernel import xctl
@@ -23,7 +23,7 @@ class ReceiptCase(unittest.TestCase):
         return Receipt('r.md', str(self.root))
 
     def job(self, script='', name='j', **h):
-        return Job(name, script, h, job_directives(script), str(self.root))
+        return jobs_of([dict(name=name, script=script, header=h)], lambda text: {}, str(self.root))[0]
 
 
 class ReadingTests(ReceiptCase):

@@ -6,7 +6,7 @@ Parsing rules (`x_sched/kernel/schema.py:header()`):
 - Leading `#` characters and surrounding whitespace are stripped.
 - Comma-separated list fields accept optional spaces after commas (for example `# after=prep-1, prep-2`).
 - Text fields preserve spaces to end of line; scalar numeric/token fields take the first whitespace-delimited token.
-- CLI flags passed to `xctl submit` override script header comments when both are present.
+- CLI flags passed to `xctl submit` and the fields of a [plan](operations.md#plans) override script header comments when both are present. Of the directives in section 6, the flags are only for scripts that do not have them.
 
 ## 1. Resource Directives
 

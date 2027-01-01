@@ -79,6 +79,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Nodes delete the code snapshots that they have not used for three days. They kept all of them. `x-sched node rm` says what stays on the node.
 - `x-sched audit` writes its report to `~/.xkernel/efficiency`, and the performance gate keeps its records in the state directory. They went to the directory in which x-sched is installed.
 - The performance gate decides by `# est_s=` too which jobs need a signed receipt, and reads `its/s` in a receipt. If the weights of a model are larger than the measured peak, it suggests enough memory for them. `if step % args.log_interval == 0:` counts as logging now and then. A reason in a job without a GPU no longer speaks for the other jobs of a large submission.
+- A job in a plan (`xctl plan`) can have all that a script can say in its headers. `kind`, `code`, `env`, `items` and others were ignored there and in `defaults`, without a word. A name that looks misspelled gives a warning. [Operations](docs/operations.md#plans) describes the format.
+- An empty `# perf_exempt=` is no reason. It took the next line of the script for one.
 - `x-sched why --unpin --json` no longer ends with an error.
 - The reasons for running out of GPU memory are readable, and true. On the largest GPU they said, for example, `need 8G > pool max 22G`.
 - **`x-sched run --node` holds.** After 30 minutes in the queue such a job could move to any node.

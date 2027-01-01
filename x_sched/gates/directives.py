@@ -12,7 +12,7 @@ GATE_KEYS = ('kind', 'kind_exempt', 'packed', 'pack_rng', 'pack_exempt', 'ckpts'
              'perf_lint_exempt', 'stream_predictions')
 _SIGNED_PROBE_KEYS = ('perf_runner', 'signed_probe', 'probe_script')
 _SCRIPT_KEYS = GATE_KEYS + ('cpu_phase_ok', 'serial_ok', 'underpacked_waiver') + _SIGNED_PROBE_KEYS
-_DIRECTIVE = re.compile(r'^\s*#\s*(' + '|'.join(_SCRIPT_KEYS) + r')\s*=\s*(.*?)\s*$', re.M)
+_DIRECTIVE = re.compile(r'^[ \t]*#[ \t]*(' + '|'.join(_SCRIPT_KEYS) + r')[ \t]*=[ \t]*(.*?)[ \t\r]*$', re.M)
 _VERSION = re.compile(r'(?:-(?:v|r|c)\d+[a-z]?)+$')        # of a job that is sent again: -v3a, -r30b, -c4
 _SMOKE = re.compile(r'(^|[-_.])smoke($|[-_.])', re.I)
 
@@ -23,7 +23,7 @@ class Job:
     name: str
     script: str
     h: dict                     # its headers, as the Hub is going to get them
-    d: dict                     # its `# key=value` lines for the gate
+    d: dict                     # what it says to the gates
     root: str                   # the directory to which its paths belong
 
     @property
@@ -32,7 +32,7 @@ class Job:
 
     @property
     def kind(self):
-        return str(self.d.get('kind') or self.h.get('kind') or '').strip().lower()
+        return self.d.get('kind', '').strip().lower()
 
     @property
     def hours(self):
@@ -52,17 +52,17 @@ class Job:
 
 
 def jobs_of(specs, header_fn, root, extra=None):
-    return [Job(sp.get('name', '?'), sp.get('script') or '', h, job_directives(sp.get('script'), extra), root) for sp, h in zip(specs, merged_headers(specs, header_fn))]
+    return [Job(sp.get('name', '?'), sp.get('script') or '', h, job_directives(sp, extra), root) for sp, h in zip(specs, merged_headers(specs, header_fn))]
 
 
-def job_directives(script, extra=None):
-    """The `# key=value` lines of a script that are for the gates. If a key is there twice, the first counts. `extra` is for the whole submission."""
+def job_directives(sp, extra=None):
+    """What a job says to the gates: {key: text}.
+
+    First come the fields that were given with the job, for example in a plan, then the `# key=value` lines of its script, of which the first counts,
+    and then `extra`, which is for the whole submission."""
     d = {}
-    for k, v in _DIRECTIVE.findall(script or ''):
-        d.setdefault(k, v)
-    for k, v in (extra or {}).items():
-        if k in GATE_KEYS + _SIGNED_PROBE_KEYS and v not in (None, '') and k not in d:
-            d[k] = str(v)
+    for source in (sp.get('header') or {}, dict(reversed(_DIRECTIVE.findall(sp.get('script') or ''))), extra or {}):
+        d = {**{k: str(v) for k, v in source.items() if k in _SCRIPT_KEYS and v not in (None, '')}, **d}
     return d
 
 

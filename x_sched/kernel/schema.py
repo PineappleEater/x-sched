@@ -299,7 +299,7 @@ def calib_key(fam: str) -> str:
     return _NUMBER_OR_VERSION.sub(lambda m: m.group(1) if m.group(1) else '#', base) + sep + k
 
 
-_LISTS = ('after', 'machines', 'needs', 'needs_files', 'checkpoint_files', 'pools', 'requires_cap', 'outputs', 'code')
+LISTS = ('after', 'machines', 'needs', 'needs_files', 'checkpoint_files', 'pools', 'requires_cap', 'outputs', 'code')
 _FLOATS = ('gpu_gib', 'est_h', 'est_s', 'host_mem_gib', 'sm')
 _INTS = ('cpu', 'priority', 'filler', 'items', 'max_retries', 'max_workers', 'packed', 'expect_files', 'gpus')
 _TEXT = ('why', 'pin_reason', 'output_key', 'anywhere', 'dep_local', 'code_sha', 'git_commit', 'git_diff_sha',
@@ -340,19 +340,25 @@ _OFTEN_MEANT = {**dict.fromkeys(('gpu', 'gpu_mem', 'gpu_memory', 'vram'), 'gpu_g
                 **dict.fromkeys(('node', 'nodes', 'host', 'hosts'), 'machines'), 'cpus': 'cpu', 'retries': 'max_retries', 'resume': 'resumable', 'exclusive': 'exclusive_gpu'}
 
 
-def misspelled(text: str) -> dict[str, str]:
-    """{name: the header that it is probably meant to be} of the `# name=value` lines that come before the first command of a script."""
+def meant(name: str) -> str | None:
+    """The header that somebody probably means by `name`, or None if it is one or looks like none."""
     import difflib
 
     from ..gates.directives import GATE_KEYS
-    known, out = {*HEADER_DEFAULTS, *GATE_KEYS}, {}
+    known, plain = {*HEADER_DEFAULTS, *GATE_KEYS}, name.lower().replace('-', '_')
+    if name in known:
+        return None
+    return _OFTEN_MEANT.get(plain) or next(iter(difflib.get_close_matches(plain, sorted(known), 1, 0.8)), None)
+
+
+def misspelled(text: str) -> dict[str, str]:
+    """{name: the header that it is probably meant to be} of the `# name=value` lines that come before the first command of a script."""
+    out = {}
     for line in text.splitlines():
         if line.strip() and not line.lstrip().startswith('#'):
             break
-        if (m := re.match(r'\s*#+\s*([A-Za-z][\w-]*)\s*=\s*\S', line)) and m[1] not in known:
-            name = m[1].lower().replace('-', '_')
-            if like := [_OFTEN_MEANT[name]] if name in _OFTEN_MEANT else difflib.get_close_matches(name, sorted(known), 1, 0.8):
-                out[m[1]] = like[0]
+        if (m := re.match(r'\s*#+\s*([A-Za-z][\w-]*)\s*=\s*\S', line)) and (like := meant(m[1])):
+            out[m[1]] = like
     return out
 
 
@@ -368,10 +374,10 @@ def header(text: str) -> dict:
         k = k.strip()
         if not eq or k not in h:
             continue
-        raw_v = re.sub(r',\s+', ',', v.strip()) if k in _LISTS else v.strip()
+        raw_v = re.sub(r',\s+', ',', v.strip()) if k in LISTS else v.strip()
         v = raw_v if k in _TEXT else (raw_v.split() or [''])[0]
         try:
-            if k in _LISTS:
+            if k in LISTS:
                 items = [x.strip() for x in v.split(',') if x.strip()]
                 h[k] = norm_pools(items) if k == 'pools' else items
             elif k in _FLOATS:

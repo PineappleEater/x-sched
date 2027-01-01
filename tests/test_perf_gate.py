@@ -12,6 +12,7 @@ from support.home import new_folder
 from support.receipts import signed_receipt
 
 from x_sched.gates import perf_gate, signed_receipts
+from x_sched.gates.directives import job_directives, job_gpu_h, jobs_of, positive
 from x_sched.gates.receipts import OPT_KEYS
 from x_sched.kernel.schema import header
 
@@ -49,6 +50,31 @@ class GateCase(unittest.TestCase):
             self.assertEqual(len(answer[key]), 0 if part is None else 1, (key, answer[key]))
             self.assertIn(part or '', ''.join(answer[key]))
         self.assertEqual([rule for rule, _ in answer['exempts']], skipped or [])
+
+
+class DirectiveTests(GateCase):
+    def test_what_counts_if_a_job_says_it_twice(self):
+        script = '# kind=eval\r\n  #  ckpts = 4 \n# kind=cpu\n# packed=\n# color=red\n'
+        for fields, extra, expected in (({}, {}, {'kind': 'eval', 'ckpts': '4'}), ({}, {'kind': 'api', 'workers': 2, 'ckpts': None, 'pack_rng': '', 'color': 'blue'}, {'kind': 'eval', 'ckpts': '4', 'workers': '2'}),
+                                        ({'kind': 'train-small', 'packed': 8, 'gpu_gib': 11, 'ckpts': None}, {'kind': 'api', 'packed': 2}, {'kind': 'train-small', 'ckpts': '4', 'packed': '8'})):
+            with self.subTest(fields, extra=extra):
+                self.assertEqual(job_directives(dict(script=script, header=fields), extra), expected)
+        self.assertEqual(job_directives({}), {})
+
+    def test_each_job_of_a_plan_can_say_it(self):
+        fields = dict(kind='Train-Small', packed=8, pack_rng='per-run', perf_receipt=self.receipt(vram_peak='10 GiB'), gpu_gib=11)
+        job = dict(name='tune', script='python run.py', header=fields)
+        self.check(self.ask(job))
+        self.check(self.ask(dict(job, header={**fields, 'packed': 4, 'perf_receipt': self.receipt('half.md', gpu_busy=0.6, vram_peak='10 GiB')})), problem='must pack 8-16 runs')
+        perf_gate.stamp_spec_metadata([job], str(self.root))
+        self.assertEqual({key: job['header'][key] for key in ('kind', 'packed', 'perf_receipt', 'receipt_gpu_busy')}, dict(kind='train-small', packed=8, perf_receipt='r.md', receipt_gpu_busy=0.9))
+
+    def test_how_long_it_takes(self):
+        for fields, hours, gpu_h in (({}, 0, 1), (dict(est_h=2), 2, 2), (dict(est_s=1800), 0.5, 0.5), (dict(est_s=1800, est_h=2), 0.5, 0.5), (dict(est_h=2, items=3), 2, 6), (dict(est_h=2, gpu_gib=0), 2, 0), (dict(est_h='soon'), 0, None)):
+            with self.subTest(fields):
+                job, = jobs_of([dict(header={'gpu_gib': 8, **fields})], lambda text: {}, '.')
+                self.assertEqual((job.hours, None if gpu_h is None else job_gpu_h(job.h)), (hours, gpu_h))
+        self.assertEqual([positive(x) for x in ('1.5', 0, -1, 'inf', 'nan', None, 'x')], [1.5] + [None] * 6)
 
 
 class KindTests(GateCase):
@@ -143,7 +169,7 @@ class ReceiptTests(GateCase):
         slow, both, bound = 'optimize per checklist first', 'both CPU and GPU underutilized', 'CPU-bound GPU noisy neighbor'
         why, exempt = {'perf_exempt': 'reads from a disk'}, ['perf_exempt']
         for changes, said, problems, skipped in (
-                ({'gpu_busy': 0.5, 'cpu_util': 0.3}, {}, [], []), ({'gpu_busy': 0.4}, {}, [slow], []), ({'gpu_busy': 0.4}, why, [], exempt), ({'gpu_busy': 0.4}, {'perf_exempt': 'io'}, [slow], []),
+                ({'gpu_busy': 0.5, 'cpu_util': 0.3}, {}, [], []), ({'gpu_busy': 0.4}, {}, [slow], []), ({'gpu_busy': 0.4}, why, [], exempt), ({'gpu_busy': 0.4}, {'perf_exempt': 'io'}, [slow], []), ({'gpu_busy': 0.4}, {'perf_exempt': 'once'}, [], exempt),
                 ({'gpu_busy': 0.4, 'cpu_util': 0.7}, why, [], exempt), ({'cpu_util': None}, {}, ['is missing cpu_util'], []),
                 ({'gpu_busy': 0.4, 'cpu_util': 0.3}, why, [both], exempt), ({'gpu_busy': 0.4, 'cpu_util': 0.3}, {}, [slow, both], []),
                 ({'gpu_busy': 0.4, 'cpu_util': 0.3, 'serial_reason': 'one long chain of steps'}, why, [], exempt), ({'gpu_busy': 0.4, 'cpu_util': 0.3, 'serial_reason': 'serial'}, why, [both], exempt),
