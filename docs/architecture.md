@@ -47,7 +47,7 @@ x-sched consists of a Hub, which decides where jobs run, an agent on every node,
 
 **Around them**
 
-- `x_sched/providers/`: machines that are started when they are needed (Colab, shell commands). `gcp.py` computes prices and budgets for Google Cloud. The Hub does not start machines with it yet.
+- `x_sched/providers/`: machines that are started when they are needed (Colab, shell commands). In `gcp/`, for Google Cloud, `prices.py` has what a machine costs, `budget.py` the accounts, reservations and caps, `choice.py` which machine to take, and `machines.py` how it is started and deleted. The Hub does not start machines with it yet.
 - `x_sched/gates/`: checks at submission, the monitor for idle GPUs, and the efficiency report ([details](#6-policy-profiles-and-pluggable-gates-x_schedgates)).
 - `x_sched/perf_kit/`: helpers that job scripts can import ([README](../x_sched/perf_kit/README.md)).
 - `x_sched/sim/`: the simulator ([guide](simulator.md)).

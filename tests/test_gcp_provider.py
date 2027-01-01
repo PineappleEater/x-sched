@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import datetime as dt
 import unittest
+from unittest import mock
 
 from x_sched.providers import (
     DryRunGcpBackend,
@@ -21,6 +22,8 @@ from x_sched.providers import (
 )
 
 NOW = dt.datetime(2026, 12, 30, 12, 0, tzinfo=dt.timezone(dt.timedelta(hours=-8))).timestamp()
+
+SPOT = GcpGpuOffering('g2-standard-4', 'nvidia-l4', 1, 24.0, 22.0, 4, 16.0, 1.0, 0.28, {'us-central1': 1.0}, provisioning_model='SPOT')
 
 
 def _catalog() -> list[GcpGpuOffering]:
@@ -204,3 +207,128 @@ class GcpProviderTest(unittest.TestCase):
         best, _, _ = select_gcp_candidate(task, [a1, a2], _catalog(), quotas, caps, ledger, now=NOW)
         self.assertIsNotNone(best)
         self.assertEqual(best.account.account_id, 'gcp-u2')
+
+    def test_spot_machines_are_never_taken(self):
+        acc = _account(enabled=True, dry_run=False, verified=True)
+        quotas = {'acct-a': {'us-central1': GcpRegionQuota('us-central1', gpu_limits={'nvidia-l4': 1})}}
+        caps = {'acct-a': [GcpZoneCapacity('us-central1', 'us-central1-a', frozenset({'nvidia-l4'}))]}
+        best, _, rejs = select_gcp_candidate(GcpTaskSpec(task_id='cheap', vram_gib=20.0), [acc], [SPOT], quotas, caps, GcpBudgetLedger({'allow_spot': True}), now=NOW)
+        self.assertEqual((best, [r.category for r in rejs]), (None, ['spot_forbidden']))
+
+    def test_a_zone_that_is_out_of_stock_or_has_no_capacity_is_rejected(self):
+        acc = _account(enabled=True, dry_run=False, verified=True)
+        quotas = {'acct-a': {'us-central1': GcpRegionQuota('us-central1', gpu_limits={'nvidia-l4': 1})}}
+        task = GcpTaskSpec(task_id='no-room', vram_gib=20.0, est_s=1800)
+        for stockout, score in ((True, 1.0), (False, 0.0)):
+            with self.subTest(stockout=stockout, capacity_score=score):
+                caps = {'acct-a': [GcpZoneCapacity('us-central1', 'us-central1-a', frozenset({'nvidia-l4'}), score, stockout)]}
+                best, _, rejs = select_gcp_candidate(task, [acc], _catalog(), quotas, caps, GcpBudgetLedger(), now=NOW)
+                self.assertIsNone(best)
+                self.assertIn('zone_no_capacity', [r.category for r in rejs])
+
+
+class MoneyTest(unittest.TestCase):
+    """From what is reserved for a run to what it has cost."""
+
+    def setUp(self):
+        self.account = _account(enabled=True, dry_run=False, verified=True)
+        quotas = {'acct-a': {'us-central1': GcpRegionQuota('us-central1', gpu_limits={'nvidia-l4': 1}, egress_usd_per_gb=2.0)}}
+        zones = {'acct-a': [GcpZoneCapacity('us-central1', 'us-central1-a', frozenset({'nvidia-l4'}))]}
+        self.task = GcpTaskSpec(task_id='t', vram_gib=20.0, max_runtime_s=3600, est_egress_gb=10.0)
+        self.ledger, self.backend, catalog = GcpBudgetLedger(), FakeGcpBackend(), [*_catalog(), SPOT]
+        self.manager = GcpLifecycleManager(self.backend, self.ledger, catalog, dry_run=False)
+        self.choice, _, _ = select_gcp_candidate(self.task, [self.account], catalog, quotas, zones, self.ledger, now=NOW)
+        _, self.run, _ = self.manager.launch(self.choice, self.task, now=NOW)
+        self.id, self.reserved = self.run.reservation_id, self.run.reserved_total_usd
+
+    def test_a_run_that_uses_all_of_its_time(self):
+        """It costs what was reserved, with the price for traffic in this region, and the price of the machine that it had."""
+        self.assertGreater(self.reserved, 20.0)
+        self.assertEqual(self.manager.teardown(self.id, now=NOW + 3600, reason='done'), (True, self.reserved))
+        self.assertEqual(self.manager.teardown(self.id, now=NOW + 9000, reason='again'), (True, self.reserved))
+        self.assertEqual((self.ledger.settled_month_usd, self.ledger.settled_day_usd), ({('acct-a', '2026-12'): self.reserved}, {('acct-a', '2026-12-30'): self.reserved}), 'counted once')
+        self.assertEqual(self.ledger.monthly_committed_usd('acct-a', '2026-12'), self.reserved)
+
+    def test_how_long_a_machine_stays(self):
+        """Until its time is up, or until it has not answered for three minutes. Nobody else may delete it before."""
+        at = self.manager.enforce_watchdogs
+        self.assertEqual((at(now=NOW + 180), self.manager.reap_orphans([self.account], now=NOW + 180), self.run.state), ([], dict(vms=[], disks=[]), 'RUNNING'))
+        self.run.last_hb_ts = NOW + 3599
+        self.assertEqual((at(now=NOW + 3599), at(now=NOW + 3600), self.run.reason), ([], [self.id], 'ttl_max_runtime_exceeded'))
+        _, silent, _ = self.manager.launch(self.choice, self.task, now=NOW + 86400)
+        self.assertEqual((at(now=NOW + 86400 + 180), at(now=NOW + 86400 + 181), silent.reason), ([], [silent.reservation_id], 'heartbeat_timeout_cleanup'))
+        self.assertEqual((self.backend.instances, at(now=NOW + 90000)), ({}, []))
+
+    def test_when_google_has_no_gpu(self):
+        """It costs nothing, and the zone is not asked again for a while."""
+        self.manager.teardown(self.id, now=NOW + 60, reason='done', actual_egress_gb=0.0)
+        spent = self.ledger.monthly_committed_usd('acct-a', '2026-12')
+        for why, pause in (('QUOTA_EXCEEDED', 0), ('ZONE_RESOURCE_POOL_EXHAUSTED', 900), ('STOCKOUT', 1800)):
+            self.backend.fail_create_zones = {('us-central1-a', 'nvidia-l4'): why}
+            started, run, said = self.manager.launch(self.choice, self.task, now=NOW + 100)
+            self.assertEqual((started, run.state, run.settled_usd, said), (False, 'RELEASED', 0.0, why))
+            self.assertEqual((self.ledger.zone_in_cooldown('us-central1-a', 'nvidia-l4', NOW + 100), self.ledger.monthly_committed_usd('acct-a', '2026-12')), (pause, spent))
+
+    def test_nothing_starts_unless_all_three_say_so(self):
+        """The manager, `enabled` and `dry_run` of the account."""
+        machines = dict(self.backend.instances)
+        for manager, enabled, dry_run in ((True, True, False), (False, False, False), (False, True, True)):
+            self.manager.dry_run, self.account.enabled, self.account.dry_run = manager, enabled, dry_run
+            started, run, why = self.manager.launch(self.choice, self.task, now=NOW + 86400)
+            self.assertEqual((started, run.state, why, self.backend.instances, list(self.ledger.reservations)), (False, 'DRY_RUN', 'DRY_RUN_NO_CLOUD_CALL', machines, [self.id]))
+
+    def test_a_machine_that_cannot_be_deleted_at_once(self):
+        self.backend.fail_delete_once.add(self.run.instance_name)
+        self.assertEqual((self.manager.enforce_watchdogs(now=NOW + 3600), self.run.state), ([], 'CLEANUP_PENDING'))
+        self.assertEqual(self.ledger.monthly_committed_usd('acct-a', '2026-12'), self.reserved)
+        self.assertEqual((self.manager.enforce_watchdogs(now=NOW + 3700), self.run.state), ([self.id], 'DELETED'))
+        self.assertGreater(self.run.settled_usd, self.reserved, 'it ran for longer')
+
+    def test_a_disk_that_cannot_be_deleted_at_once(self):
+        next(iter(self.backend.instances.values()))['auto_delete'] = False
+        with mock.patch.object(self.backend, 'delete_disk', return_value=(False, 'busy')):
+            self.assertEqual(self.manager.teardown(self.id, now=NOW + 3600, reason='done'), (False, self.reserved))
+        with mock.patch.object(self.backend, 'list_unattached_managed_disks', side_effect=TimeoutError):
+            self.assertEqual((self.manager.enforce_watchdogs(now=NOW + 3700), self.run.state), ([], 'CLEANUP_PENDING'))
+        with mock.patch.object(self.backend, 'delete_instance', return_value=(False, 'notFound')):           # it is gone already
+            self.assertEqual(self.manager.enforce_watchdogs(now=NOW + 10 * 3600), [self.id])
+        self.assertEqual((self.backend.unattached_disks, self.run.state), ({}, 'DELETED'))
+        self.assertTrue(self.reserved < self.run.settled_usd < self.reserved + 1, f'nine more hours of a disk, and not of the machine: {self.run.settled_usd} of {self.reserved}')
+
+    def test_when_nobody_knows_if_there_is_a_machine(self):
+        """The money stays reserved until Google says that there is none, or that it is gone."""
+        self.manager.teardown(self.id, now=NOW + 60, reason='done', actual_egress_gb=0.0)
+        spent, create = self.ledger.monthly_committed_usd('acct-a', '2026-12'), self.backend.create_instance
+
+        def created_without_an_answer(spec):
+            create(spec)
+            raise TimeoutError('no answer')
+
+        with mock.patch.object(self.backend, 'create_instance', created_without_an_answer):
+            started, run, why = self.manager.launch(self.choice, self.task, now=NOW + 100)
+        self.assertEqual((started, run.state, why), (False, 'CLEANUP_PENDING', 'create_unknown:TimeoutError: no answer'))
+        self.assertAlmostEqual(self.ledger.monthly_committed_usd('acct-a', '2026-12'), spent + run.reserved_total_usd, places=3)
+        with mock.patch.object(self.backend, 'delete_instance', side_effect=TimeoutError):
+            self.assertEqual((self.manager.enforce_watchdogs(now=NOW + 200), run.state), ([], 'CLEANUP_PENDING'))
+        self.assertEqual(self.manager.enforce_watchdogs(now=NOW + 300), [run.reservation_id])
+        self.assertEqual((self.backend.instances, run.state), ({}, 'DELETED'))
+        self.assertTrue(0 < run.settled_usd < run.reserved_total_usd)
+
+    def test_a_machine_that_should_not_be_there_any_more(self):
+        """It is deleted, and paid for if the ledger knows it."""
+        next(iter(self.backend.instances.values()))['status'] = 'TERMINATED'
+        spec = build_safe_gcp_vm_spec(self.run)
+        self.backend.create_instance(dict(spec, name='unknown', labels={'managed-by': 'x-sched', 'reservation-id': 'other'}))
+        self.backend.create_instance(dict(spec, name='not-ours', labels={}))
+        self.backend.unattached_disks['demo-project-a', 'us-central1-a', 'left'] = dict(project='demo-project-a', zone='us-central1-a', name='left', labels={'managed-by': 'x-sched'})
+        self.account.auth_ready = False
+        self.assertEqual(self.manager.reap_orphans([self.account], now=NOW + 3600), dict(vms=[], disks=[]))
+        self.account.auth_ready = True
+        found = self.manager.reap_orphans([self.account], now=NOW + 3600)
+        self.assertEqual(found, dict(vms=[f'demo-project-a/us-central1-a/{name}' for name in (self.run.instance_name, 'unknown')], disks=['demo-project-a/us-central1-a/left']))
+        self.assertEqual([m['name'] for m in self.backend.instances.values()], ['not-ours'])
+        self.assertEqual((self.run.state, self.run.settled_usd), ('DELETED', self.reserved))
+
+
+if __name__ == '__main__':
+    unittest.main()

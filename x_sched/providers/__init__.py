@@ -22,24 +22,17 @@ from .colab import (
     script_data_mounts,
     script_unaliased_abs_paths,
 )
-from .gcp import (
-    AccountConfig as GcpAccountConfig,
-    CandidateDecision as GcpCandidateDecision,
+from .gcp import GcpProvider, load_gcp_config
+from .gcp.budget import AccountConfig as GcpAccountConfig, GcpBudgetLedger, Reservation as GcpReservation
+from .gcp.choice import CandidateDecision as GcpCandidateDecision, select_candidate as select_gcp_candidate
+from .gcp.machines import DryRunGcpBackend, FakeGcpBackend, GcpLifecycleManager, build_safe_vm_spec as build_safe_gcp_vm_spec
+from .gcp.prices import (
     CostBreakdown as GcpCostBreakdown,
-    DryRunGcpBackend,
-    FakeGcpBackend,
-    GcpBudgetLedger,
-    GcpLifecycleManager,
-    GcpProvider,
     GpuOffering as GcpGpuOffering,
     RegionQuota as GcpRegionQuota,
-    Reservation as GcpReservation,
     TaskSpec as GcpTaskSpec,
     ZoneCapacity as GcpZoneCapacity,
-    build_safe_vm_spec as build_safe_gcp_vm_spec,
     estimate_all_in_cost as estimate_gcp_all_in_cost,
-    load_gcp_config,
-    select_candidate as select_gcp_candidate,
 )
 from .shell import ShellProvider, build_shell_providers
 
