@@ -12,7 +12,7 @@ import sys
 import tarfile
 
 from ..kernel.agent import DATA
-from ..kernel.secret_names import BACKUP, is_secret, looks_secret, SOURCE_EXT
+from ..kernel.secret_names import BACKUP, SOURCE_EXT, is_secret, looks_secret
 from . import hub_api
 
 

@@ -15,7 +15,6 @@
 
 Read-only with respect to running processes; usage: x-sched guard [tick|list|clear <family>] [--dry-run]
 """
-from contextlib import contextmanager, nullcontext
 import json
 import math
 import os
@@ -24,6 +23,7 @@ import shlex
 import subprocess
 import sys
 import time
+from contextlib import contextmanager, nullcontext
 
 from ..client import hub_api
 from ..cluster import cluster_json

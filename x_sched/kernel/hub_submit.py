@@ -8,7 +8,7 @@ from ..gates import pin_policy as PIN, profiles as policy_profiles
 from ..providers.colab import COLAB_POOL, script_unaliased_abs_paths
 from . import elastic_yield, solver
 from .hub_breaker import held_family_warning
-from .schema import declares, fam_key, header, task_from_header, TERMINAL
+from .schema import TERMINAL, declares, fam_key, header, task_from_header
 
 PIN_UNPIN_S = 1800.0      # Auto-soften legacy --machines pins without pin_reason after 30 min ready wait
 

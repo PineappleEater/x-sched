@@ -9,7 +9,6 @@ from pathlib import Path
 
 from . import cluster_json, connections, render
 
-
 # ---------------------------------------------------------------- Hardware probe & ergonomic node management
 _PROBE_PY = connections.USED_PY + r"""
 import json, os, shutil, subprocess, sys

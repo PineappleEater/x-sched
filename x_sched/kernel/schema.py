@@ -1,7 +1,13 @@
 """x-sched data layer: snapshot/decision dataclasses (solver I/O), record dataclasses, script-header parsing, SQLite tables and JSONL archive."""
 from __future__ import annotations
-import copy, json, os, re, sqlite3, time
-from dataclasses import dataclass, field, asdict, fields
+
+import copy
+import json
+import os
+import re
+import sqlite3
+import time
+from dataclasses import asdict, dataclass, field, fields
 from typing import NamedTuple
 
 from . import workdir
@@ -337,6 +343,7 @@ _OFTEN_MEANT = {**dict.fromkeys(('gpu', 'gpu_mem', 'gpu_memory', 'vram'), 'gpu_g
 def misspelled(text: str) -> dict[str, str]:
     """{name: the header that it is probably meant to be} of the `# name=value` lines that come before the first command of a script."""
     import difflib
+
     from ..gates.perf_gate import GATE_KEYS
     known, out = {*HEADER_DEFAULTS, *GATE_KEYS}, {}
     for line in text.splitlines():

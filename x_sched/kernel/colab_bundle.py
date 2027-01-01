@@ -12,7 +12,7 @@ import time
 from pathlib import Path, PurePosixPath
 
 from ..cluster import cluster_json
-from .colab_sessions import whole_policy, WS
+from .colab_sessions import WS, whole_policy
 from .secret_names import is_secret, looks_secret
 
 PART = 2 * 1024**2                      # Per-chunk CLI upload size (retried 3x per chunk for slow uplinks)

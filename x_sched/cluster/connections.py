@@ -14,7 +14,6 @@ from pathlib import Path
 
 from . import cluster_json, daemons
 
-
 OWN = ("-o", "ControlMaster=no", "-o", "ControlPath=none")
 USE_SHARED: set[str] = set()                        # servers that want more than a key
 DENIED = re.compile(r"permission denied|host key verification failed|identification has changed|authentication fail", re.I)

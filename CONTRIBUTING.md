@@ -26,7 +26,7 @@ python -m pip install --no-deps -e .
   python -m pip install -e ".[stats]"
   ```
 
-- **`dev` (`pytest`, `build`)** — for pytest runners and local distribution builds:
+- **`dev` (`pytest`, `build`, `ruff`)** — for pytest runners, local distribution builds and lint:
 
   ```bash
   python -m pip install -e ".[dev]"
@@ -34,38 +34,22 @@ python -m pip install --no-deps -e .
 
 ## Running Tests & Checks
 
-Run the full stdlib-only test suite (no GPUs, network access, or external packages needed):
-
 ```bash
-python -W ignore::ResourceWarning -m unittest discover -s tests -p "test_*.py"
+python scripts/check.py            # everything that CI checks, about a minute
+python scripts/check.py solver     # only tests/test_solver.py
 ```
 
-When `numpy` is installed via `.[stats]`, the same command automatically exercises the
-NumPy-only test cases as well. With Chrome or Chromium on your computer it also opens the
-dashboard and clicks through it, headless and with a profile of its own (`tests/test_page.py`).
-`CHROME=/path/to/chrome` names another one, and `CHROME=` leaves these tests out.
+It needs no GPU and no network. Without [ruff](https://docs.astral.sh/ruff/), which `.[dev]` installs, it leaves out the check for
+unused names and for the order of imports; `ruff check --fix` repairs both. [tests/README.md](tests/README.md) says where a new test
+belongs and what is there to build on.
 
-Before opening a pull request, run the full local validation checklist:
+With `numpy` from `.[stats]` the tests that need it run as well. With Chrome or Chromium on your computer they also open the
+dashboard and click through it, headless and with a profile of its own (`tests/test_page.py`). `CHROME=/path/to/chrome` names
+another one, and `CHROME=` leaves these tests out.
 
-```bash
-# 1. Bytecode compile check
-python -m compileall -q x_sched tests scripts
-
-# 2. Full unit test suite
-python -W ignore::ResourceWarning -m unittest discover -s tests -p "test_*.py"
-
-# 3. The agent matches its parts in x_sched/agent_src/
-python scripts/build_agent.py --check
-
-# 4. Hygiene & secret scan (must report 0 hits)
-python scripts/scan_hygiene.py .
-
-# 5. Release packaging, version consistency, and CJK gate
-python scripts/release/check_release.py
-```
-
-If you maintain a local deployment denylist (never committed to Git), pass it to the
-hygiene and release checks via `--denylist /path/to/denylist.json`.
+When you change the version, the files of the package or the release itself, also run `python scripts/release/check_release.py`.
+If you keep a list of private names of your own (never commit it), pass it to `scripts/scan_hygiene.py` and
+`scripts/release/check_release.py` with `--denylist /path/to/denylist.json`.
 
 If you edit files under `x_sched/panel/`, also look at the page yourself with `x-sched demo`:
 in a wide and a narrow window, light and dark, in English and in Chinese. A new text needs a
@@ -92,7 +76,7 @@ translation in `x_sched/panel/static/i18n/`, which `tests/test_panel_texts.py` c
    being verified (not internal ticket or issue IDs). Preserve schema compatibility, keep
    numeric thresholds in configuration/policy, and do not weaken hard limits to make a
    fixture pass. Tests must not write to `~/.xkernel` of the person who runs them: see
-   `tests/own_home.py`.
+   `tests/support/home.py`.
 6. **No deployment facts in the repository**: Never commit credentials, SSH keys, private
    hostnames, non-loopback/non-RFC5737 IP addresses, personal home directory paths, or
    site-specific policies. Put deployment-specific rules in local configuration files

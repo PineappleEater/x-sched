@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-GUIDES = sorted(p for d in (".", "docs", ".github", "examples", "skills", "x_sched") for p in ((ROOT / d).glob("*.md") if d == "." else (ROOT / d).rglob("*.md")))
+GUIDES = sorted(p for d in (".", "docs", ".github", "examples", "skills", "tests", "x_sched") for p in ((ROOT / d).glob("*.md") if d == "." else (ROOT / d).rglob("*.md")))
 
 
 def prose(path):
@@ -43,6 +43,16 @@ class GuideTests(unittest.TestCase):
                         self.assertIn(anchor, anchors(there), "no such heading")
         self.assertGreater(seen, 100)
 
+    def test_the_files_that_the_guides_name_exist(self):
+        seen = 0
+        for page in GUIDES:
+            if page.name != "CHANGELOG.md":        # that one tells how it was
+                for name in re.findall(r"`((?:tests|scripts|examples|x_sched)/[\w./]+)`", page.read_text(encoding="utf-8")):
+                    seen += 1
+                    with self.subTest(page=page.relative_to(ROOT).as_posix(), name=name):
+                        self.assertTrue((ROOT / name).exists())
+        self.assertGreater(seen, 50)
+
     def test_python_in_the_guides_imports_what_exists(self):
         found = {("x_sched.kernel.xctl", "get"), ("x_sched.kernel.xctl", "post")}                      # in the guides up to 3.4.1
         for page in GUIDES:
@@ -61,6 +71,7 @@ class GuideTests(unittest.TestCase):
                 with self.subTest(module=path.relative_to(ROOT).as_posix()):
                     self.assertTrue(f"`{path.name}`" in text or f"/{path.name}`" in text or f"[`{path.name}`]" in text, f"{page} does not say what this module is for")
 
-
-if __name__ == "__main__":
-    unittest.main()
+    def test_each_file_of_tests_says_what_it_is_about(self):
+        for path in sorted((ROOT / "tests").rglob("*.py")):
+            with self.subTest(path.name):
+                self.assertTrue(path.name == "__init__.py" or path.read_text(encoding="utf-8").startswith('"""'))

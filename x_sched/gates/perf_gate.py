@@ -17,10 +17,10 @@ Receipt file format (`key: value` per line, `#` starts a comment):
 import ast
 import json
 import math
-import time
 import os
 import re
 import sys
+import time
 
 from ..cluster import cluster_json
 from ..kernel import hooks
@@ -2179,7 +2179,8 @@ def _agg_path(ws):
 
 def _agg_add(ws, line, grp, names, gpu_h, reason, who, now=None):
     """Register an exemption event; returns True if first in window (alert immediately), False if buffered."""
-    import fcntl, json
+    import fcntl
+    import json
     now = now or time.time()
     p = _agg_path(ws)
     os.makedirs(os.path.dirname(p), exist_ok=True)
@@ -2207,7 +2208,8 @@ def _agg_add(ws, line, grp, names, gpu_h, reason, who, now=None):
 
 def flush_exempt_agg(ws=None, now=None, post=None):
     """Flush expired aggregation windows and emit one summary alert per group with buffered exemptions."""
-    import fcntl, json
+    import fcntl
+    import json
     ws = ws or state_dir()
     now = now or time.time()
     p = _agg_path(ws)

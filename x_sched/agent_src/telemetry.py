@@ -11,8 +11,7 @@ import time
 
 from .files import _read_json
 from .gpus import _job_gpu_list
-from .processes import GROUP_D_STATE, group_mem_gib, GROUP_TICKS
-
+from .processes import GROUP_D_STATE, GROUP_TICKS, group_mem_gib
 
 CPU_RCPT_V = 2      # CPU receipt algorithm version; discard older cpu_* accumulators on adoption (see tick_cores)
 

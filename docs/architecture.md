@@ -79,9 +79,7 @@ Both `solver.best_slot()` and `solver.explain()` (`GET /v1/why/<task>`) execute 
 
 ### Measured Solver Latency
 
-On the 50-GPU, 1,000-queued-task, 40-running benchmark (`tests/test_solver.py`):
-- `SolverBench.test_single_round_50_cards_1000_tasks_under_10ms`: **6.60 ms median**, **7.02 ms p95** (247 decisions).
-- Dual-scorer comparison (`tests/test_cost_model_and_shadow.py`): **5.91 ms median** (`legacy`) and **5.89 ms median** (`cost`), 239 decisions.
+One round for 50 GPUs, 40 running and 1,000 waiting jobs takes **7.0 ms** (median, p95 7.3 ms) on an Apple M4 Pro, with either way of scoring. `SpeedTests` in `tests/test_solver.py` fails if it takes more than 10 ms.
 
 ## 2. Explicit Task Lifecycle FSM (`x_sched/kernel/lifecycle.py`)
 

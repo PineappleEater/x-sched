@@ -28,9 +28,7 @@ from dataclasses import dataclass, field
 from typing import Protocol, runtime_checkable
 
 from ..kernel import hooks
-from . import perf_gate as _perf_gate
-from . import pin_policy as _pin_policy
-from . import profiles as _profiles
+from . import perf_gate as _perf_gate, pin_policy as _pin_policy, profiles as _profiles
 
 log = logging.getLogger("x_sched.gates.registry")
 

@@ -7,12 +7,12 @@ from __future__ import annotations
 
 import logging
 import os
-from pathlib import Path
 import signal
 import subprocess
 import sys
 import threading
 import time
+from pathlib import Path
 
 from ..client import hub_api
 from ..cluster import cluster_json, daemons

@@ -20,17 +20,8 @@ jobs:
           python-version: ${{ matrix.python-version }}
       - name: Install package (no dependencies)
         run: python -m pip install --no-deps -e .
-      - name: Compile check
-        run: python -m compileall -q x_sched tests scripts
-      - name: Verify standalone agent bundle
-        run: python scripts/build_agent.py --check
-      - name: Run unit test suite
-        run: |
-          mkdir ~/.xkernel
-          python -W ignore::ResourceWarning -m unittest discover -s tests -p "test_*.py"
-          test -z "$(ls -A ~/.xkernel)" || { ls -A ~/.xkernel; echo "The tests wrote into ~/.xkernel. See tests/own_home.py"; exit 1; }
-      - name: Hygiene & secret scan
-        run: python scripts/scan_hygiene.py .
+      - name: Tests and other checks
+        run: python scripts/check.py
       - name: CLI & package smoke
         run: |
           x-sched --version
@@ -48,7 +39,9 @@ jobs:
         with:
           python-version: "3.11"
       - name: Install build tools
-        run: python -m pip install build wheel setuptools
+        run: python -m pip install build wheel setuptools ruff
+      - name: Names that do not exist or are not used, and the order of imports
+        run: python -m ruff check
       - name: Verify version, package contents, hygiene and language checks
         run: python scripts/release/check_release.py
       - name: Replay the quickstart, as the release does
@@ -69,4 +62,4 @@ jobs:
       - name: Verify numpy is importable
         run: python -c "import numpy; print('numpy', numpy.__version__)"
       - name: Run unit test suite (numpy-only cases included)
-        run: python -W ignore::ResourceWarning -m unittest discover -s tests -p "test_*.py"
+        run: python scripts/check.py

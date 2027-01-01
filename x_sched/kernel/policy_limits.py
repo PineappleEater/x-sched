@@ -1,8 +1,8 @@
 """Lifecycle for temporary scheduler restrictions shared by writers and readers."""
 
 import copy
-import ipaddress
 import datetime
+import ipaddress
 import math
 import time
 

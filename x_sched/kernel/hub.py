@@ -26,7 +26,7 @@ import time
 import traceback
 
 from ..gates import halving
-from ..providers import build_shell_providers, ColabProvider, ProviderRegistry, ShellProvider
+from ..providers import ColabProvider, ProviderRegistry, ShellProvider, build_shell_providers
 from ..providers.colab import COLAB_POOL
 from . import elastic_yield, env_locks, hooks, solver, vram_truth, workdir
 from .agent import sign
@@ -49,7 +49,7 @@ from .hub_snapshot import HubSnapshotMixin
 from .hub_submit import HubSubmitMixin
 from .hub_uplink import HubUplinkMixin
 from .lifecycle import transition_task
-from .schema import ALIVE, Artifact, Attempt, DB, GPU_CPU_MIN, norm_pools, Slot, TERMINAL
+from .schema import ALIVE, DB, GPU_CPU_MIN, TERMINAL, Artifact, Attempt, Slot, norm_pools
 from .solver_plugins import task_kind
 
 QUOTA_COOLDOWN_S = 180.0  # Group-wide cooldown when an acquirable quota_group hits its account cap (rc=2)

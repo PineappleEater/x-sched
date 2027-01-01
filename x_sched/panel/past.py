@@ -7,7 +7,7 @@ import random
 from typing import NamedTuple
 
 from .adapter import gpu_row
-from .history import sample, STEP_S
+from .history import STEP_S, sample
 from .state import tiles
 
 

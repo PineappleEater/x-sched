@@ -7,7 +7,7 @@ import re
 from ..providers.colab import COLAB_AUTO, COLAB_POOL, COLAB_RELAY_POOL
 from . import machine_policy, solver, workdir
 from .hub_policy import POLICY_HOST
-from .schema import ALIVE, calib_key, fam_key, HostV, Req, RunV, SlotV, Snapshot, TaskV, TERMINAL
+from .schema import ALIVE, TERMINAL, HostV, Req, RunV, SlotV, Snapshot, TaskV, calib_key, fam_key
 from .solver_plugins import task_kind
 
 RAM_OVER_X = 1.5          # Flag ram_over when running attempt P95 host RAM exceeds 1.5x declared RAM

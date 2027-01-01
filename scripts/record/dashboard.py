@@ -5,6 +5,7 @@ import threading
 import time
 
 import gif
+
 from x_sched.panel import server
 
 WIDTH, HEIGHT = 1280, 780

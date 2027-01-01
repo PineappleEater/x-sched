@@ -7,7 +7,6 @@ import re
 import threading
 import time
 
-
 NET_FS_TYPES = frozenset({'nfs', 'nfs4', 'lustre', 'gpfs', 'ceph', 'beegfs', 'glusterfs', 'panfs', 'wekafs', 'cifs', 'smb3'})
 
 

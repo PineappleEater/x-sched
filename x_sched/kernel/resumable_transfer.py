@@ -11,6 +11,7 @@ import shlex
 import time
 from typing import Callable
 
+
 def load_link_stats(path: str | None = None) -> dict:
     import json
 

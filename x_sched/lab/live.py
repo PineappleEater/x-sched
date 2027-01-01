@@ -24,7 +24,6 @@ from pathlib import Path
 from ..cluster import deploy, render
 from ..panel import history, past
 
-
 PKG_ROOT = Path(__file__).resolve().parent.parent.parent
 
 # name -> hardware profile of the emulated lab

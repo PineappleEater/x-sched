@@ -26,10 +26,7 @@ from typing import Any, BinaryIO
 from . import __version__
 from .client import hub_api, job_command, job_report, send_code, user_errors
 from .cluster import deploy
-from .kernel import job_env
-from .kernel import provenance as prov_mod
-from .kernel import schema as schema_mod
-from .kernel import workdir as workdir_mod
+from .kernel import job_env, provenance as prov_mod, schema as schema_mod, workdir as workdir_mod
 
 PROTOCOL_VERSION = "2024-11-05"
 

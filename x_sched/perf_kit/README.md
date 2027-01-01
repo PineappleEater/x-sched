@@ -115,4 +115,4 @@ print(format_paired_summary(rep, metric_name="MAE"))
 New primitives are added to `x_sched/perf_kit/` when they satisfy three gates:
 1. **Rule of Two**: the bottleneck recurs across >= 2 projects/experiments, or yields >= 10 GPU-h saved / >= 3x measured speedup.
 2. **Project-Agnostic**: only generic primitives (zero-decode IO, pipelines, ROI, handoff, integrity checks, paired stats, sandboxing, fast Torch) with no hardcoded dataset paths or domain fields.
-3. **Complete Package**: stdlib-compatible implementation + unit tests (`tests/test_perf_kit.py`) + minimal example above + optional static check in `x_sched/gates/perf_gate.py`.
+3. **Complete Package**: stdlib-compatible implementation + unit tests in `tests/test_<name>.py` + minimal example above + optional static check in `x_sched/gates/perf_gate.py`.

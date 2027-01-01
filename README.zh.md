@@ -344,13 +344,10 @@ Hub 休眠时，远程节点上已经在运行的作业会继续运行；Hub 唤
 
 ## 参与贡献
 
-欢迎提交 Issue 和 Pull Request，请先阅读 [CONTRIBUTING.md](CONTRIBUTING.md)。全部检查可离线运行，约两分钟：
+欢迎提交 Issue 和 Pull Request，请先阅读 [CONTRIBUTING.md](CONTRIBUTING.md)。全部测试和检查都可离线运行，不需要 GPU，约一分钟：
 
 ```bash
-python3 -W ignore::ResourceWarning -m unittest discover -s tests -p "test_*.py"
-python3 scripts/build_agent.py --check      # 单文件 Agent 与 x_sched/agent_src/ 保持一致
-python3 scripts/scan_hygiene.py .           # 密钥、个人路径、内网 IP 扫描
-python3 scripts/release/check_release.py    # 版本号、wheel/sdist、Agent 打包、卫生检查
+python3 scripts/check.py
 ```
 
 ## 许可证

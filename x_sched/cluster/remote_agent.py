@@ -9,7 +9,6 @@ from pathlib import Path
 from ..kernel import agent
 from . import connections, silent_nodes
 
-
 _REMOTE_BOOTSTRAP_PY = r"""
 import base64, json, os, signal, subprocess, sys, time
 payload = json.loads(sys.stdin.read())

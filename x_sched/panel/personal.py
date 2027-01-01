@@ -11,14 +11,13 @@ Hiding UI is NOT data protection:
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
 import json
 import os
-from pathlib import Path
 import re
 import time
+from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
-
 
 VERSION = 1
 DEFAULT_MAX_BYTES = 120_000

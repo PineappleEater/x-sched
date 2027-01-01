@@ -9,7 +9,6 @@ import sys
 from ..kernel.schema import header
 from . import code_files
 
-
 _OUTPUT_FLAG = re.compile(r'^-o$|^--?([a-z]+[-_])*(save|dump)s?([-_]|$)|'                         # `--save-config`, but not `--log-config`
                           r'^--?(?!.*(config|cfg|conf|settings|template|schema)$)([a-z]+[-_])*(out|output|log|result|metric|report|pred|prediction)s?([-_]|$)')
 

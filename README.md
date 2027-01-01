@@ -345,13 +345,10 @@ No. x-sched is a trusted-lab scheduler, not a sandbox. Jobs run as your Unix use
 
 ## Contributing
 
-Issues and pull requests are welcome; start with [CONTRIBUTING.md](CONTRIBUTING.md). The full check suite runs offline in about two minutes:
+Issues and pull requests are welcome; start with [CONTRIBUTING.md](CONTRIBUTING.md). All tests and checks run offline, without a GPU, in about a minute:
 
 ```bash
-python3 -W ignore::ResourceWarning -m unittest discover -s tests -p "test_*.py"
-python3 scripts/build_agent.py --check      # standalone agent matches x_sched/agent_src/
-python3 scripts/scan_hygiene.py .           # secrets, personal paths, private IPs
-python3 scripts/release/check_release.py    # version, wheel/sdist, agent bundle, hygiene
+python3 scripts/check.py
 ```
 
 ## License

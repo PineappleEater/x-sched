@@ -8,7 +8,6 @@ import time
 
 from .gpus import _job_gpu_list
 
-
 GPU_OOM_RE = re.compile(r'CUDA out of memory|torch\.OutOfMemoryError|OutOfMemoryError: CUDA|CUBLAS_STATUS_ALLOC_FAILED|cudaErrorMemoryAllocation'
                         r'|No available memory for the cache blocks|larger than the available KV cache memory|CUDA error: out of memory', re.I)
 # Missing module errors (incomplete code snapshot or missing package) never recover on retry; match final traceback line in log tail.

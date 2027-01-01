@@ -12,7 +12,7 @@ from ..providers.colab import COLAB_POOL, COLAB_RELAY_POOL
 from .hub_attempts import SENT_CODE
 from .hub_http import task_doc
 from .lifecycle import transition_task
-from .schema import ALIVE, Artifact, norm_pool_token, TERMINAL, to_doc
+from .schema import ALIVE, TERMINAL, Artifact, norm_pool_token, to_doc
 
 
 class HubOpsMixin:

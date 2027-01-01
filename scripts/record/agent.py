@@ -5,6 +5,7 @@ import subprocess
 
 import gif
 from terminal import Terminal
+
 from x_sched.lab import live
 
 STYLE = """
