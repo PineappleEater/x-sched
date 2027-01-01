@@ -133,7 +133,7 @@ def verify(root, cli, browser):
                 if time.monotonic() > deadline:
                     raise AssertionError((state, access))
                 time.sleep(.5)
-        rpc("run_job", name="prep", cpu_only=True, cmd="echo prep-ok")
+        rpc("run_job", name="prep", cpu_only=True, cmd="echo prep-ok", workdir=str(root))
         run("run", "--gpu", "4G", "--gpus", "2", "--after", "prep", "--name", "train",
             "--wait", "--", "python", "-c",
             "import os; assert len(os.environ['CUDA_VISIBLE_DEVICES'].split(',')) == 2")
