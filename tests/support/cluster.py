@@ -4,7 +4,6 @@ from __future__ import annotations
 import io
 import json
 import os
-import signal
 import socket
 import sys
 import tempfile
@@ -15,6 +14,7 @@ from pathlib import Path
 from unittest import mock
 
 from support.hubs import run_att, serve
+from support.processes import end_processes_of
 from support.wait import wait_until
 
 from x_sched import cli
@@ -134,8 +134,7 @@ class ClusterCase(unittest.TestCase):
 
     def stop(self, path: Path) -> None:
         deploy.stop_cluster(path)
-        for pid_file in (self.remote / ".xkernel" / "pids").glob("*.pid"):      # `down` leaves remote agents running
-            os.kill(int(pid_file.read_text()), signal.SIGTERM)
+        end_processes_of(self.root)                                  # jobs, and the agents of other machines: `down` leaves them running
 
     def hold(self, name: str):
         """Start a job that ends when the returned function is called. Jobs that come `--after` it wait as long as the test needs."""

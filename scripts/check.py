@@ -21,6 +21,11 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(ROOT), str(ROOT / "tests")]
+
+from support.cluster import ClusterCase
+from support.processes import end_processes_of
+
 CHECKS = {
     "compile": ["-m", "compileall", "-q", "x_sched", "tests", "scripts"],
     "agent.py": ["scripts/build_agent.py", "--check"],
@@ -28,12 +33,11 @@ CHECKS = {
     "names": ["-m", "ruff", "check", "--quiet"],
 }
 TIMEOUT_S = 600
+RUNNING: list[subprocess.Popen] = []
 
 
 def groups_of_tests(names: list[str]) -> list[str]:
     """What goes into a process of its own, the slow ones first: each test that starts a whole cluster, and all others class by class."""
-    sys.path[:0] = [str(ROOT), str(ROOT / "tests")]
-    from support.cluster import ClusterCase
     loader = unittest.TestLoader()
     suite = loader.loadTestsFromNames([f"test_{name.removeprefix('test_')}" for name in names]) if names else loader.discover(str(ROOT / "tests"))
     slow, classes, waiting = [], {}, [suite]
@@ -51,15 +55,21 @@ def groups_of_tests(names: list[str]) -> list[str]:
     return sorted(slow) + sorted(classes, key=classes.get, reverse=True)
 
 
-def run(args: list[str], home: str) -> tuple[int, str, float]:
-    """Run Python in a home directory of its own: (exit code, what it prints, seconds)."""
-    begin, env = time.monotonic(), {**os.environ, "HOME": home, "PYTHONPATH": f"{ROOT}{os.pathsep}{ROOT / 'tests'}"}
-    try:
-        done = subprocess.run([sys.executable, "-W", "ignore::ResourceWarning", *args], cwd=ROOT, env=env, text=True, errors="replace", timeout=TIMEOUT_S,
-                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-        return done.returncode, done.stdout, time.monotonic() - begin
-    except subprocess.TimeoutExpired as e:
-        return 1, f"{e.stdout or ''}\nIt did not end within {TIMEOUT_S} s", TIMEOUT_S
+def run(args: list[str], folder: str) -> tuple[int, str, float]:
+    """Run Python with the home directory in this folder: (exit code, what it prints, seconds). It must not leave a process behind."""
+    begin, tmp = time.monotonic(), tempfile.mkdtemp(dir=folder)
+    env = {**os.environ, "HOME": f"{folder}/home", "TMPDIR": tmp, "PYTHONPATH": f"{ROOT}{os.pathsep}{ROOT / 'tests'}"}
+    with subprocess.Popen([sys.executable, "-W", "ignore::ResourceWarning", *args], cwd=ROOT, env=env, text=True, errors="replace",
+                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as process:
+        RUNNING.append(process)
+        try:
+            said = process.communicate(timeout=TIMEOUT_S)[0]
+        except subprocess.TimeoutExpired:
+            process.kill()
+            said = f"{process.communicate()[0]}\nIt did not end within {TIMEOUT_S} s"
+    if left := end_processes_of(tmp, wait_s=5):
+        said = "\n".join([said, "These processes were still there:", *left])
+    return process.returncode or bool(left), said, time.monotonic() - begin
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -71,10 +81,11 @@ def main(argv: list[str] | None = None) -> int:
     if importlib.util.find_spec("ruff") is None and checks.pop("names", None):
         print("names         left out: `python -m pip install ruff` adds it")
     failed, ran, skipped, begin = [], 0, 0, time.monotonic()
-    with tempfile.TemporaryDirectory(prefix="x-sched-check-") as home, concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
+    with tempfile.TemporaryDirectory(prefix="xs-", ignore_cleanup_errors=True) as folder, concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
+        os.mkdir(f"{folder}/home")
         for what in groups_of_tests(args.tests):
             checks[what] = ["-m", "unittest", what]
-        running = {pool.submit(run, command, home): what for what, command in checks.items()}
+        running = {pool.submit(run, command, folder): what for what, command in checks.items()}
         try:
             for future in concurrent.futures.as_completed(running):
                 what, (code, said, seconds) = running[future], future.result()
@@ -85,10 +96,13 @@ def main(argv: list[str] | None = None) -> int:
                     print(f"{what:13} {'failed' if code else 'ok'}, {seconds:.0f} s", flush=True)
                 ran += sum(map(int, re.findall(r"^Ran (\d+) test", said, re.M)))
                 skipped += sum(map(int, re.findall(r"^(?:OK|FAILED) \(.*?skipped=(\d+)", said, re.M)))
-        except KeyboardInterrupt:        # the processes that run now get the Ctrl-C, too
-            pool.shutdown(cancel_futures=True)
+        except KeyboardInterrupt:
+            pool.shutdown(wait=False, cancel_futures=True)
+            for process in RUNNING:
+                process.kill()
+            end_processes_of(folder)
             return 130
-        if left := sorted(p.name for p in Path(home, ".xkernel").glob("*")):
+        if left := sorted(p.name for p in Path(folder, "home", ".xkernel").glob("*")):
             failed.append("~/.xkernel")
             print(f"The tests wrote into ~/.xkernel: {', '.join(left)}. See setUpModule in tests/support/home.py")
     print(f"{'tests':13} {ran} ran, {skipped} of them were skipped, {time.monotonic() - begin:.0f} s")

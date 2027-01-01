@@ -28,5 +28,6 @@ picks, the files in the directory of a job, or the words in the terminal.
 | `support/relay.py` | Two nodes that cannot reach each other, and the Hub that copies between them. |
 | `support/cluster.py` | `ClusterCase`: a real Hub, dashboard and agent in a home directory of their own, and an `ssh` that leads to a second one. The slowest, and the closest to what a user has. |
 | `support/proc.py` | The `/proc` of a Linux machine with processes of your choice. |
+| `support/processes.py` | `end_processes_of(folder)` ends what a test has started there. `check.py` complains about a test that leaves something running. |
 | `support/wait.py` | `wait_until(condition)`, for what another thread or process does. |
 | `support/optional.py` | `np` and `torch`, or `None` where they are not installed. |
