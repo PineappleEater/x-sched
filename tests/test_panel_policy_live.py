@@ -10,7 +10,10 @@ from pathlib import Path
 from x_sched.kernel import solver
 from x_sched.kernel.hub import Hub
 from x_sched.kernel.schema import Req, RunV, TaskV
-from x_sched.panel import server
+from x_sched.panel.adapter import Adapter
+from x_sched.panel.history import History
+from x_sched.panel.policy_write import Writes
+from x_sched.panel.state import State
 
 
 class LivePolicyTests(unittest.TestCase):
@@ -28,12 +31,12 @@ class LivePolicyTests(unittest.TestCase):
         card = dict(tier="24g", total_gib=24, limit_gib=20, state="up")
         self.hub.op_poll(dict(host="node", hb=dict(cpu=32, cards={"0": card})), time.time())
         dash = {"order": ["lab"], "machines": {"lab": {"gpu_count": 1}}}
-        hist = server.History(":memory:")
+        hist = History(":memory:")
         self.addCleanup(hist.db.close)
-        self.st = server.State(self, hist, server.Adapter(dash, {"node": "lab"}), {})
+        self.st = State(self, hist, Adapter(dash, {"node": "lab"}), {})
         self.st.set(dict(hosts={"node": {}}, slots={"node/0": dict(host="node", index="0", vram=20, state="up")}))
         self.st.refresh_policy()
-        self.writes = server.Writes(self.st)
+        self.writes = Writes(self.st)
 
     def get(self, path, timeout):
         self.assertEqual(path, "/v1/policy")

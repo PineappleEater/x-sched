@@ -21,7 +21,11 @@ x-sched consists of a Hub, which decides where jobs run, an agent on every node,
   - `cluster_json.py`: finds and reads `cluster.json`. `render.py`: makes the settings of the Hub, the agents and the dashboard from it.
   - `daemons.py`: the processes on this computer. `remote_agent.py`: the agent on another one. `hardware.py`: what a machine has.
   - `connections.py`: SSH, and the tunnels to the Hub. `silent_nodes.py`: why a node is offline. `reconnect.py`: connects it again.
-- `x_sched/panel/`: the dashboard. `server.py` answers the browser, `static/` is the page, `auth.py` the sign-in, `line_palette.py` the colors of project lines. `demo.py` invents a cluster for `x-sched demo`. `personal.py` is an optional page for private numbers and is off by default.
+- `x_sched/panel/`: the dashboard.
+  - `server.py` answers the browser with the page in `static/` and with data. `views.py` makes the data for each request, `auth.py` is the sign-in.
+  - `state.py` asks the Hub every few seconds. `adapter.py` turns the answers into the rows of the page, and `history.py` keeps them for the charts.
+  - `policy_write.py` checks what you change on the Rules page and sends it to the Hub.
+  - `line_palette.py`: the colors of project lines. `demo.py` invents a cluster for `x-sched demo`. `personal.py` is an optional page for private numbers and is off by default.
 
 **The Hub, in `x_sched/kernel/`**
 

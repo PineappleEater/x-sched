@@ -23,6 +23,7 @@ import time
 from pathlib import Path
 
 from ..cluster import deploy, render
+from ..panel import history
 
 
 PKG_ROOT = Path(__file__).resolve().parent.parent.parent
@@ -295,10 +296,7 @@ def seed_history(root: Path, hours: int = 24) -> int:
     db_path = lab_paths(root)["state"] / "panel-history.sqlite"
     db_path.parent.mkdir(parents=True, exist_ok=True)
     con = sqlite3.connect(str(db_path))
-    con.executescript("""PRAGMA journal_mode=WAL;
-        CREATE TABLE IF NOT EXISTS frame(host TEXT, t INTEGER, data TEXT, PRIMARY KEY(host, t)) WITHOUT ROWID;
-        CREATE TABLE IF NOT EXISTS kpi(t INTEGER PRIMARY KEY, data TEXT);
-        CREATE TABLE IF NOT EXISTS job(id TEXT PRIMARY KEY, host TEXT, gpu TEXT, start REAL, end REAL, data TEXT);""")
+    con.executescript(history.SCHEMA)
 
     now = time.time()
     start_ts = now - hours * 3600
