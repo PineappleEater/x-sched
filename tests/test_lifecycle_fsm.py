@@ -402,7 +402,7 @@ class TestHubLifecycleIntegration(unittest.TestCase):
         self._td.cleanup()
 
     def test_hub_routes_transitions_through_fsm(self):
-        res = self.hub.op_submit([dict(name='j1', script='#!/bin/bash\n# line=l1\n# cpu=1\ntrue\n')], self.now)
+        res = self.hub.op_submit([dict(name='j1', script='#!/bin/bash\n# line=l1\n# cpu=1\n# max_retries=2\ntrue\n')], self.now)
         self.assertEqual(res['accepted'], ['j1'])
         t = self.hub.tasks['j1']
         self.assertEqual(t.state, 'pending')

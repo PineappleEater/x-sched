@@ -84,6 +84,7 @@ Custom gates implement `name: str` and `check(specs: list[dict], ctx: dict) -> G
 | `admins` | `list[str]` | `["admin"]` | Principals authorized for admin mutations (`submit`, `cancel`, `retry`, `policy`, `family`, `stage`, `portable`). |
 | `policy_profile` | `str` | `"default"` | Active submission profile (`"default"` \| `"warn"` \| `"strict-lab"`). |
 | `perf_gate_mode`, `pin_gate_mode` | `str` | from profile | Independent overrides (`"off"` \| `"warn"` \| `"enforce"`). |
+| `max_retries` | `int` | `0` | How often a job that does not say so itself is run again after a failure ([details](concepts.md#when-a-job-runs-again)). Set it in `hub_extra`. |
 | `script_path_guard` | `bool` | `false` | Treat test, private and key paths as off limits (see Section 2). A missing key means off. |
 | `strict_outputs` | `bool` | `false` | All files in `# outputs=` have to be written by the job (see Section 2). |
 | `gates` | `list[str]` | `[]` | Custom submission gate module specs. |
@@ -161,7 +162,7 @@ Live mutable policy stored at `hub.json -> policy_path` (edited atomically via `
 | Key | Description |
 |---|---|
 | `revision` | Monotonic policy revision incremented on every mutation. |
-| `gpu_access` | Per-host, per-GPU access state (`use`, `lent`, `off`), optional `note`, `since`, `by`. |
+| `gpu_access` | Per-host, per-GPU access state (`use`, `lent`, `off`), optional `note`, `since`, `by`. `on` means `use`. |
 | `line_weights` | Per-line fair-share weights (`{"vision": 1.0, "llm": 2.0}`). |
 | `machines` | Per-host settings (`label`, `mode`: `gentle` \| `balanced` \| `greedy`, `base_cards`, `max_cards`, `limits_meta`, `own_whole`). In these modes, 4, 2 or 1 GiB of each GPU stay free: by default, a 24 GB card offers 22 GiB. The Rules page of the dashboard can set another margin. |
 | `colab` | Live Colab controls (`enabled`, `auto`, `auto_lines`, `burn_mode`, `min_gain_s`, `max_upload_mib`, `require_local_smoke`, `red_patterns`, `tranches`, `exhaust_lead_days`). |

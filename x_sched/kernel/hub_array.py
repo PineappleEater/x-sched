@@ -71,9 +71,16 @@ class HubArrayMixin:
         else:
             self.finish_task(t, 'done', now)
 
+    def could_hold(self, t, host):
+        """Whether a node has enough GPUs for a job, each with enough memory. A node that the Hub has not heard of yet may."""
+        mine = [s for s in self.slots.values() if s.host == host]
+        if t.req.vram <= 0 or not mine and host not in self.hosts:
+            return True
+        return sum(s.index is not None and max(s.vram, s.cap) >= t.req.vram for s in mine) >= t.req.gpus
+
     def pool_viable(self, t, pool):
         for h, p in self.pool_of.items():
-            if p != pool or (h == 'colab' and 'colab' not in (t.requires_cap or []) and t.id not in self.colab_auto):
+            if p != pool or (h == 'colab' and 'colab' not in (t.requires_cap or []) and t.id not in self.colab_auto) or not self.could_hold(t, h):
                 continue
             near = set(self.pools_of.get(h, [p]))
             if all(a not in self.artifacts or near & set(self.replicas.get(a, {})) for a in t.artifacts_in):
@@ -86,6 +93,10 @@ class HubArrayMixin:
             self.host_missing_files = {k: v for k, v in self.host_missing_files.items() if k[1] != f}
             for seen in (self.port_cool, self.port_measure_err):
                 seen.pop(f'work-static:{t.line}:{f}', None)
+
+    def node_left(self, t):
+        """Whether a node that has not been ruled out could hold the job, now or later."""
+        return any(self.could_hold(t, h) for h, p in self.pool_of.items() if t.pools is None or p in t.pools)
 
     def exclude_host(self, t, host, reason, now, fail_if_none=True):
         bad = self.pool_of.get(host, 'pool:' + host)

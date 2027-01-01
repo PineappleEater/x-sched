@@ -277,7 +277,7 @@ class LiveHubTests(_Cluster):
         self.init()
         hub = self.start_hub()
         _run(["run", "-n", "real", "--", "true"])
-        hub.attempts["real~1"] = Attempt("real~1", "real", "devbox", "devbox/cpu", None, Req(0, 0, 1, 0), "running", 1.0, 1.0)
+        hub.attempts["real~1"] = Attempt("real~1", "real", "devbox", "devbox/cpu", None, Req(0, 0, 1, 0), "running", time.time(), time.time())
         log = self.tmp / "real.log"
         log.write_text("hello\n", encoding="utf-8")
         with mock.patch.object(cli, "job_log", return_value=("", str(log))), mock.patch.object(cli.time, "sleep", side_effect=KeyboardInterrupt):
@@ -348,7 +348,7 @@ class FailingJobTests(ClusterCase):
         hub = _make_hub(str(self.root))
 
         def submit(name):
-            return hub.op_submit([dict(name=name, script="#!/bin/bash\n# family=fold\ntrue\n")], now)
+            return hub.op_submit([dict(name=name, script="#!/bin/bash\n# family=fold\n# max_retries=2\ntrue\n")], now)
 
         def fail(name, n, why="IMPORT_ERR: No module named 'x'"):
             hub.tasks[name].state = "running"

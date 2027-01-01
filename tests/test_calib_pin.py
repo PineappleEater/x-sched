@@ -260,7 +260,7 @@ class GpuOomPoolBound(unittest.TestCase):
         self._td.cleanup()
 
     def _fail(self, t, slot, reason, peak=None):
-        a = run_att(self.hub, t, slot, self.now - 600, receipt=dict(vram_peak_gib=peak) if peak else None)
+        a = run_att(self.hub, t, slot, self.now - 300, receipt=dict(vram_peak_gib=peak) if peak else None)
         self.hub.end_attempt(a, 1, self.now, reason)
         return a
 

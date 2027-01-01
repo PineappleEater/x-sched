@@ -141,10 +141,10 @@ Cancels a task and pushes `kill` commands to any live attempts.
 
 ### `POST /v1/retry`
 
-Re-queues a task from `failed`, `cancelled`, `outputs_missing`, or `done` (when post-sync outputs are marked `outputs_missing`). Resets retry counters, clears host auto-exclusions, restores `pools0`, and resets unfinished TaskArray items to `todo`.
+Re-queues a task from `failed`, `cancelled`, `outputs_missing`, or `done` (when post-sync outputs are marked `outputs_missing`). A `pending` task is accepted if nodes have been ruled out for it, for example because a module was missing there. Resets retry counters, clears host auto-exclusions, restores `pools0`, and resets unfinished TaskArray items to `todo`.
 
 - Request: `{"task": "<task_id>", "actor": "alice"}`
-- Response: `{"task": "<task_id>", "state": "pending", ...}`
+- Response: `{"task": "<task_id>", "state": "pending", ...}`. A `note` says so if the task runs code that was sent with it, and not the files as they are now.
 
 ### `POST /v1/update`
 

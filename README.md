@@ -63,11 +63,13 @@ Slurm and Kubernetes need an admin and root on every node. `tmux` plus a group c
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
-pip install x-sched
+pip install "git+https://github.com/PineappleEater/x-sched.git"
 x-sched demo --live                    # optional: real Hub + panel + 4 agents on your laptop, emulated GPUs
 ```
 
-Open the printed URL (default http://127.0.0.1:8799) and press Ctrl+C to stop the demo. Its 15 GPUs and workload are emulated. Use Python 3.10+. For a specific [PyPI release](https://pypi.org/project/x-sched/), run `pip install x-sched==3.4.1` or download its wheel from [GitHub Releases](https://github.com/PineappleEater/x-sched/releases).
+This page describes version 3.5.0, which is not on [PyPI](https://pypi.org/project/x-sched/) yet. `pip install x-sched` still installs 3.4.1, without much of this and without the [recent fixes](CHANGELOG.md).
+
+Open the printed URL (default http://127.0.0.1:8799) and press Ctrl+C to stop the demo. Its 15 GPUs and workload are emulated. Use Python 3.10+.
 
 **Run a first job on your machine**
 
@@ -88,6 +90,8 @@ x-sched run --gpus 2 -- torchrun --nproc_per_node=2 train.py
 **Where jobs run.** In the directory and environment you submit from, on a node that has that directory. Files are not copied. Add [`--code .`](docs/concepts.md#10-where-a-job-runs) to send the project to nodes without a copy. There it runs in `~/workspace`, in a directory for each project.
 
 **Getting results back.** What a job writes stays in the directory where it ran, which `x-sched why <job>` shows. For a copy in your project, begin your script with `# outputs=results/run1` (files or directories that the job writes) and `# home=<node>` (your machine, as `x-sched status` calls it), and submit it with `x-sched run ./train.sh`. Files that you already have are never replaced.
+
+**When a job fails.** A job runs once, so that a second run cannot replace what the first one has written. `x-sched why <job>` says what went wrong, and `x-sched ctl retry <job>` runs it again. `x-sched run --retries 2` does so up to twice without asking you. Only a job that stops in its first minutes because a node lacks GPU memory, a command or a Python module is [tried again on its own](docs/concepts.md#when-a-job-runs-again), with more memory or on another node.
 
 **Sweeps and sharing.** Preview with `x-sched run --dry-run --sweep "configs/*.yaml" -- python train.py --config "{config}"`. Remove `--dry-run` to submit. Try the [24-config example](examples/sweep/train.py). The Rules page saves three per-host modes and VRAM margins. To lend a running GPU cooperatively, opt into [checkpoint handoff](docs/operations.md#cooperative-checkpoints).
 

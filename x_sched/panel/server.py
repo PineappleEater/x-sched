@@ -113,8 +113,7 @@ class Adapter:
         c = ((policy.get('cards') or {}).get(f'{h}/{i}') or
              ((policy.get('gpu_access') or {}).get(self.name(h)) or {}).get(str(i)) or
              ((policy.get('gpu_access') or {}).get(h) or {}).get(str(i)) or {})
-        st = {'lend': 'lent'}.get(c.get('state'), c.get('state') or 'use')
-        return {'state': st, 'note': c.get('note', ''), 'since': c.get('since'), 'by': c.get('by') or 'hub'}
+        return {'state': machine_policy.gpu_state(c), 'note': c.get('note', ''), 'since': c.get('since'), 'by': c.get('by') or 'hub'}
 
     def job(self, aid, a, t, tl, slot, now, slots=None):
         b, ms, r = a.get('booked') or {}, a.get('measured') or {}, a.get('receipt') or {}

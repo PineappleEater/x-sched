@@ -11,6 +11,7 @@ import os
 import socket
 import tempfile
 import threading
+import time
 import unittest
 from contextlib import redirect_stdout
 from http.server import ThreadingHTTPServer
@@ -123,7 +124,7 @@ class McpAndAgentNativeTests(unittest.TestCase):
                     log_dir.mkdir(parents=True, exist_ok=True)
                     (log_dir / f"{jname}.log").write_text("step 1\nstep 2 loss=0.11\n", encoding="utf-8")
                     h.attempts[f"{jname}~1"] = schema_mod.Attempt(
-                        id=f"{jname}~1", task=jname, host="devbox", slot="devbox/0", state="running", started_ts=1000.0
+                        id=f"{jname}~1", task=jname, host="devbox", slot="devbox/0", state="running", dispatched_ts=time.time(), started_ts=time.time()
                     )
                     lg, is_err = call_tool("job_logs", {"name": jname, "lines": 10})
                     self.assertFalse(is_err, lg)

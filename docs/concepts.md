@@ -104,10 +104,10 @@ stateDiagram-v2
     pending --> failed : static doom / TaskArray item failure
     pending --> cancelled : xctl cancel / halving elim
 
-    running --> pending : preempt / lost / OOM requeue / retryable failure
+    running --> pending : stopped for another job / early failure because the node lacks something / retries left
     running --> verifying_outputs : attempt rc=0 (declared outputs)
     running --> done : attempt rc=0 (no outputs to verify)
-    running --> failed : retries exhausted / fatal error
+    running --> failed : failed, killed or lost, and no retries left
     running --> cancelled : xctl cancel / halving elim
 
     verifying_outputs --> done : outputs verified & synced
@@ -125,6 +125,17 @@ stateDiagram-v2
     failed --> [*] : archived after 24h
     cancelled --> [*] : archived after 24h
 ```
+
+### When a Job Runs Again
+
+**A job runs once.** If it fails, is killed, or disappears with its node, it ends as `failed`. x-sched does not start it again by itself, because another run from the start could replace the checkpoints and results that it has already written. `x-sched ctl retry <job>` runs it again. With `x-sched run --retries N`, or `# max_retries=N` in the script, x-sched does so up to `N` times after any failure. The same goes for each item of an array.
+
+Two kinds of jobs start again without being asked:
+
+- A job that stops in its first ten minutes because its node lacks something. If it runs out of GPU memory, it gets more, or another GPU. If a command, a Python module or a file is missing, it goes to another node, if there is one that can run it.
+- A job that is made for it. `# filler=1` jobs give way to others and wait for their next turn. `# resumable=1` jobs continue from their last checkpoint when they were killed, ran out of memory, or their node was restarted.
+
+The log of a job shows where a new run begins, and `x-sched why <job>` lists the runs before.
 
 ### Spec vs. Runtime Status Separation
 

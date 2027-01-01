@@ -63,11 +63,13 @@ Slurm 和 Kubernetes 需要管理员和每台节点的 root 权限；靠 `tmux` 
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
-pip install x-sched
+pip install "git+https://github.com/PineappleEater/x-sched.git"
 x-sched demo --live                    # 可选：在笔记本上跑起真实 Hub + 面板 + 4 个 Agent（模拟 GPU）
 ```
 
-打开终端显示的地址（默认 http://127.0.0.1:8799 ），用 Ctrl+C 结束演示。演示中的 15 张 GPU 和任务负载由模拟器提供。使用 Python 3.10 或以上。要安装指定的 [PyPI 版本](https://pypi.org/project/x-sched/)，可运行 `pip install x-sched==3.4.1`，也可下载 [GitHub Releases](https://github.com/PineappleEater/x-sched/releases) 中的 wheel。
+本页介绍的是 3.5.0 版，还没有发布到 [PyPI](https://pypi.org/project/x-sched/)。`pip install x-sched` 目前装到的是 3.4.1，缺少本页的许多功能，也不含[近期的修复](CHANGELOG.md)。
+
+打开终端显示的地址（默认 http://127.0.0.1:8799 ），用 Ctrl+C 结束演示。演示中的 15 张 GPU 和任务负载由模拟器提供。使用 Python 3.10 或以上。
 
 **在自己的机器上跑第一个任务**
 
@@ -88,6 +90,8 @@ x-sched run --gpus 2 -- torchrun --nproc_per_node=2 train.py
 **作业在哪里运行。** 在你提交时所在的目录和环境里运行，只会分到有这个目录的节点，不复制文件。节点上没有这个项目时，加 [`--code .`](docs/concepts.md#10-where-a-job-runs) 把项目随作业发过去，放在该节点的 `~/workspace` 下，每个项目一个目录。
 
 **取回结果。** 作业写出的文件留在它运行的目录里，`x-sched why <job>` 会显示位置。想自动拷回自己的项目，就在脚本开头写上 `# outputs=results/run1`（作业写出的文件或目录）和 `# home=<节点>`（你这台机器，名称见 `x-sched status`），再用 `x-sched run ./train.sh` 提交。你已有的文件不会被覆盖。
+
+**作业失败时。** 作业默认只运行一次，这样第二次运行就不会覆盖第一次已经写出的文件。`x-sched why <job>` 会说明失败原因，`x-sched ctl retry <job>` 让它再跑一次；提交时加 `--retries 2`，失败后会自动再跑，最多两次。只有一种情况会[自动再试](docs/concepts.md#when-a-job-runs-again)：作业在开头几分钟内就因为节点缺显存、缺命令或缺 Python 模块而停下，这时会换更多显存或换一个节点。
 
 **批量扫参和共享卡。** 先用 `x-sched run --dry-run --sweep "configs/*.yaml" -- python train.py --config "{config}"` 预览，再去掉 `--dry-run` 提交。[24 个配置的示例](examples/sweep/train.py)使用标准库。面板的用卡规则支持切换三档与修改显存余量。弹性让卡需要作业主动保存检查点，见[接入示例](docs/operations.md#cooperative-checkpoints)。
 

@@ -22,6 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **A job runs once.** A job that failed, was killed or disappeared with its node was run again from the start up to two more times, without a word. That could replace the checkpoints and results of the first run. Now it ends as `failed`. `x-sched run --retries N` and `# max_retries=N` allow more runs, and `max_retries: 2` in `hub_extra` brings back the old default. A job that stops in its first ten minutes because the node lacks GPU memory, a command, a module or a file is still tried with more memory or on another node ([details](docs/concepts.md#when-a-job-runs-again)). `x-sched run --wait`, `x-sched why` and the job's log say when a job runs again.
 - **Each project has its own directory in the workspace of a node.** The code of `~/proj/a` goes to `~/workspace/proj/a`, and so do the files that the job writes. All projects shared the workspace, where they overwrote each other's code and results. Nothing moves for the project in whose directory you first ran `x-sched up`.
 - `x-sched run` needs a node that has the directory you submit from. If there is none, the job fails and says so. Before, it ran in the first project of whichever node was free. Copy the project to a node, or add `--code .`
 - `run_job` in an MCP session that was started in the home directory needs `workdir`.
@@ -45,6 +46,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - **Common mistakes give a short message with the next step instead of a traceback**: the Hub is not running, does not answer, or uses another key, another program has its port, `XK_HUB` is wrong, a job or node name does not exist, or `cluster.json` has a comma too many or `"50GB"` for a number. With `--json` the message is JSON too. `XSCHED_DEBUG=1` brings the traceback back.
+- **A GPU job ends when no node is left for it.** If it failed early on the only node with a GPU, or that node did not have the project, it stayed pending forever, because the laptop counted as another place to try. `run --wait` never returned.
+- **A GPU that an agent has lent can be taken back.** The MCP tool `set_gpu_access` stored `on`, which the Hub took for switched off. The GPU was never used again.
+- Lending one of several GPUs no longer counts as switching off the node, which the Hub then did not connect again after a break.
+- `set_gpu_access` and `x-sched ctl gpu-access` refuse nodes, GPUs and states that do not exist. They answered with success, and the GPU that you meant to lend stayed in use. A new setting no longer keeps `evict` from an older one.
+- `x-sched ctl retry` works for a job that waits because a node was ruled out for it. The advice to run it was printed, and the command was refused. For a job whose code was sent with it, it now says that the same code runs again.
+- The log of a job shows where a new run begins. Only what the last run has written counts as the reason of a failure. An `out of memory` of an earlier run could be taken for it.
+- A new job no longer shows the node, the failures and the log of an older job with the same name.
+- The reasons for running out of GPU memory are readable, and true. On the largest GPU they said, for example, `need 8G > pool max 22G`.
 - **`x-sched run --node` holds.** After 30 minutes in the queue such a job could move to any node.
 - **A job that keeps failing in the same way ends as failed.** After two import errors or three quick failures it stayed pending without a reason, `run --wait` never returned, and a new job of the same name did not start either. `x-sched why` and `run --wait` now say which jobs are on hold and how to go on, and `x-sched ctl retry` lifts the hold.
 - `x-sched why` names the failed job that kept a later one from starting.

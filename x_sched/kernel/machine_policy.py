@@ -13,6 +13,28 @@ _MODE_ALIASES = {
     'balanced': 'balanced', 'normal': 'balanced', '\u6b63\u5e38': 'balanced',
     'greedy': 'greedy', 'aggressive': 'greedy', '\u6fc0\u8fdb': 'greedy',
 }
+GPU_STATES = {'use': 'use', 'on': 'use', 'lent': 'lent', 'lend': 'lent', 'off': 'off'}
+
+
+def gpu_state(setting):
+    """`use`, `lent` or `off`, for a GPU with this setting in policy.json. A word that x-sched does not know keeps jobs off the GPU."""
+    return GPU_STATES.get(str((setting or {}).get('state') or 'use').strip().lower(), 'off')
+
+
+def gpu_access_changes(wanted, aliases, gpus):
+    """Check {node: {GPU: setting}} from a user, and return it as policy.json has it. `gpus` has the GPUs of each node, or None if it has not reported yet."""
+    out = {}
+    for host, cards in wanted.items():
+        pk = aliases.get(host, host)
+        if gpus and pk not in gpus:
+            raise ValueError(f"no node named {host}; nodes: {', '.join(sorted(gpus))}")
+        for idx, setting in cards.items():
+            if str(setting.get('state')).strip().lower() not in GPU_STATES:
+                raise ValueError(f"a GPU can be use (or on), lent or off, not {setting.get('state')}")
+            if (has := gpus.get(pk)) is not None and str(idx) not in has:
+                raise ValueError(f"{host} has no GPU {idx}; it has {', '.join(sorted(has)) or 'none'}")
+            out.setdefault(pk, {})[str(idx)] = dict(setting, state=gpu_state(setting))
+    return out
 
 
 def normalize_mode(raw):

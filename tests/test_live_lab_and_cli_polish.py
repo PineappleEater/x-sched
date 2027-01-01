@@ -206,7 +206,7 @@ class CliHumanOutputTests(unittest.TestCase):
         "tasks": {"big-run": {"state": "pending", "gpu_gib": 40.0, "cpu": 4, "line": "nlp"},
                   "ddp-run": {"state": "running", "gpu_gib": 70.0, "cpu": 8, "line": "nlp", "submit_ts": 1.0}},
         "attempts": {"ddp-run~1": {"task": "ddp-run", "host": "gpu-node-b", "slot": "gpu-node-b/0", "state": "running",
-                                   "started_ts": 2.0, "slots": ["gpu-node-b/0", "gpu-node-b/1"]}},
+                                   "dispatched_ts": 2.0, "started_ts": 2.0, "slots": ["gpu-node-b/0", "gpu-node-b/1"]}},
     }
     WHY = {"task": "big-run", "state": "pending", "ready": True, "hosts": [
         {"host": "gpu-node-a", "reason": "", "slots": ["gpu-node-a/0: state down", "gpu-node-a/2: card has 1 heavy job(s)"], "queue_s": 1500.0},
@@ -220,6 +220,9 @@ class CliHumanOutputTests(unittest.TestCase):
             return dict(self.WHY)
         if path == "/v1/snapshot":
             return json.loads(json.dumps(self.SNAP))
+        if path.startswith("/v1/task/"):
+            name = path.rsplit("/", 1)[1]
+            return {"task": dict(self.SNAP["tasks"][name], id=name), "attempts": [dict(a, id=i) for i, a in self.SNAP["attempts"].items() if a["task"] == name]}
         if path == "/v1/telemetry":
             return {"hosts": {"gpu-node-b": {"progress": {"ddp-run": {"done": 500, "total": 1000, "ts": 200.0, "t0": 100.0, "stage": "train"}}}}}
         raise AssertionError(path)

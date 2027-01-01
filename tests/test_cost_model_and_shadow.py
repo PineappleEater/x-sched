@@ -17,7 +17,7 @@ from x_sched.kernel import solver
 from x_sched.kernel.agent import sign
 from x_sched.kernel.hub_http import _ReusableHTTPServer, make_handler
 from x_sched.kernel.schema import Attempt, HostV, Req, RunV, Slot, SlotV, Snapshot, TaskV
-from tests.test_solver import bench_snapshot
+from tests.test_solver import ROUND_LIMIT_MS, bench_snapshot
 
 NOW = 10000.0
 
@@ -243,7 +243,6 @@ class CostModelUnitTests(unittest.TestCase):
 
     def test_bench_50_cards_1000_tasks_under_10ms_both_scorers(self):
         base = bench_snapshot()
-        limit_ms = 25.0 if os.environ.get('CI') else 10.0
         for mode in ('legacy', 'cost'):
             s = dataclasses.replace(base, params={**base.params, 'scoring': mode})
             solver.solve(s, 1000.0)
@@ -257,7 +256,7 @@ class CostModelUnitTests(unittest.TestCase):
                 meds.append(sorted(ts)[len(ts) // 2])
             med_ms = min(meds) * 1e3
             print(f'\n[bench:{mode}] 50 cards / 1000 tasks / 40 running: median {med_ms:.2f} ms, {len(decs)} decisions')
-            self.assertLess(med_ms, limit_ms, f'scoring={mode} exceeded {limit_ms} ms budget ({med_ms:.2f} ms)')
+            self.assertLess(med_ms, ROUND_LIMIT_MS, f'scoring={mode}')
 
 
 def _make_shadow_hub(td: str, *, active_scoring: str = 'legacy', solver_shadow: str = 'cost',

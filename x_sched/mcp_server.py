@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any, BinaryIO
 
 from . import __version__, user_errors
-from .cli import _auto_job_name, _never_ran, _parse_gib, failure_notes, job_log, locate, remote_quote, start_notes
+from .cli import _auto_job_name, _never_ran, _parse_gib, failure_notes, job_log, latest_attempts, locate, remote_quote, start_notes
 from .kernel import cluster as cluster_mod
 from .kernel import provenance as prov_mod
 from .kernel import schema as schema_mod
@@ -77,6 +77,7 @@ TOOLS: list[dict[str, Any]] = [
                     "items": {"type": "string"},
                     "description": "Optional list of parent job names that must finish first.",
                 },
+                "retries": {"type": "integer", "description": "If the job fails, run it again from the start, up to so many times (default 0: a job runs once)."},
                 "line": {"type": "string", "description": "Project line / fair-share group (default 'default')."},
                 "priority": {"type": "integer", "description": "Priority (lower runs first; default 5)."},
                 "exclusive": {"type": "boolean", "description": "Request exclusive whole-GPU access."},
@@ -314,6 +315,8 @@ def _tool_run_job(args: dict[str, Any]) -> dict[str, Any]:
         hdr["exclusive_gpu"] = "1"
     if args.get("after"):
         hdr["after"] = [str(x).strip() for x in args["after"] if str(x).strip()]
+    if args.get("retries") is not None:
+        hdr["max_retries"] = max(0, int(args["retries"]))
     if args.get("pool"):
         hdr["pools"] = [str(args["pool"]).strip()]
     elif args.get("node"):
@@ -380,14 +383,7 @@ def _tool_list_jobs(args: dict[str, Any]) -> dict[str, Any]:
     include_all = bool(args.get("include_all"))
     limit = min(200, max(1, int(args.get("limit") or 30)))
 
-    latest_att: dict[str, dict] = {}
-    for a in (snap.get("attempts") or {}).values():
-        tn = a.get("task")
-        if not tn:
-            continue
-        prev = latest_att.get(tn)
-        if prev is None or (a.get("started_ts") or 0) >= (prev.get("started_ts") or 0):
-            latest_att[tn] = a
+    latest_att = latest_attempts(snap)
 
     rows = []
     for name, t in (snap.get("tasks") or {}).items():

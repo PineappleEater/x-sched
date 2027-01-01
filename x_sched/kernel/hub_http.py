@@ -162,8 +162,8 @@ def make_handler(hub):
 
 
 def show(hub, name):
-    t = hub.tasks[name]
-    out = dict(task=to_doc(t), items=hub.items.get(name), attempts=[to_doc(a) for a in hub.attempts.values() if a.task == name])
+    t = hub.tasks[name]                              # an earlier job of this name may have left attempts behind
+    out = dict(task=to_doc(t), items=hub.items.get(name), attempts=[to_doc(a) for a in hub.attempts.values() if a.task == name and a.dispatched_ts >= t.submit_ts])
     note_silence(out['attempts'], hub.view.get('offline') or {})
     if hasattr(hub, 'output_locations'):
         out['output_locations'] = hub.output_locations(t)

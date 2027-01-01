@@ -15,6 +15,7 @@ import threading
 import time
 
 from . import cluster as _cluster_mod
+from .machine_policy import gpu_state
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -236,7 +237,7 @@ def machines(config, access, now=None):
             if rest > 0.05:
                 by_line['other'] = by_line.get('other', 0.0) + rest  # Own-account processes outside the scheduler pool
             setting = (access.get(ph, {}) or {}).get(i, {}) or {}
-            state = setting.get('state', 'use' if (not allowed or i in allowed) else 'lent')
+            state = gpu_state(setting or dict(state='use' if not allowed or i in allowed else 'lent'))
             sl = slots.get(f'{h}/{i}') or {}
             free_slot = float(sl.get('vram') or 0) - tb
             placeable = state == 'use' and sl.get('state') in ('up', 'acquirable') and free_slot >= PLACE_MIN_GIB

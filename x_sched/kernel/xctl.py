@@ -1937,9 +1937,9 @@ def main(argv=None):
     sp = sub.add_parser('set-priority', help='Update task priority (smaller number = higher priority: 1=urgent, 3/5=normal, 9=low)')
     sp.add_argument('name')
     sp.add_argument('priority', type=int, help='Smaller number = higher priority (1=urgent, 3/5=normal, 9=low)')
-    ga = sub.add_parser('gpu-access')
-    for k in ('host', 'index', 'state'):
-        ga.add_argument(k)
+    ga = sub.add_parser('gpu-access', help='Lend a GPU, take it back, or switch it off')
+    for k, what in (('host', 'name of the node'), ('index', 'number of the GPU'), ('state', 'use, lent or off')):
+        ga.add_argument(k, help=what)
     ga.add_argument('--evict')
     ga.add_argument('--confirmed', action='store_true')
     ga.add_argument('--note', default='')
