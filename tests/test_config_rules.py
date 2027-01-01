@@ -101,9 +101,14 @@ class HubPrivacyConfigTests(unittest.TestCase):
             hub = _make_hub(os.path.join(self.td, f'guard-{guard}'), extra_cfg={'script_path_guard': guard})
             try:
                 self.assertEqual([bool(why(hub, s)) for s in ordinary], [guard, False, guard])
-                for secret in ('src/hf_token', 'src/token.json', 'src/api_tokens.txt', 'src/hftoken.txt', 'src/token-prod', 'src/server.pem', 'private/x.py', 'src/.env.local'):
+                for secret in ('src/hf_token', 'src/token.json', 'src/api_tokens.txt', 'src/hftoken.txt', 'src/token-prod', 'src/server.pem', 'private/x.py', 'src/.env.local',
+                               'src/token.pickle', 'src/github.token', 'src/server.key.bak'):
                     self.assertTrue(why(hub, f'python src/run.py {secret}\n'), secret)
                 self.assertFalse(why(hub, '# outputs=out/tokens.json\npython src/run.py --out out/tokens.json\n'), 'a result')
+                self.assertFalse(why(hub, 'python src/run.py --vocab src/tokens.txt --data src/tokens\n'), 'a vocabulary')
+                both = S.Task('both', line='demo', script='# outputs=src\npython src/run.py\n', req=S.Req(8, 0, 2, 0),
+                              hdr={'code_sha': 'abc123def456', 'code': ['src'], 'needs_files': ['src/hf_token']})
+                self.assertIn('hf_token', hub.colab_auto_check(both, None, both.req, {}, 40.0, now=self.now), 'an input, although it lies below the results')
             finally:
                 hub.db.con.close()
 
@@ -126,12 +131,28 @@ class HubPrivacyConfigTests(unittest.TestCase):
             self.assertEqual([r for r, _ in colab.collect_inputs(os.path.join(self.td, 'w'), ['data'])], ['data/in.csv', 'data/token_counts.json'])
             with self.assertRaisesRegex(ValueError, 'data/hf_tokens does not go to Colab'):
                 colab.collect_inputs(os.path.join(self.td, 'w'), ['data/hf_tokens'])
-            self.assertTrue(colab.safe_rel('out/tokens.json', chosen=True), 'a result comes back')
+            self.assertTrue(colab.safe_rel('out/tokens.json', chosen=True) and colab.safe_rel('out/answer.key', chosen=True), 'a result comes back')
             self.assertFalse(any(colab.safe_rel(p, chosen=True) for p in ('out/.ssh/id', '../x', '/etc/x', '.env', 'a/.git/config')))
             self.assertTrue(colab.safe_rel('ckpt/special_tokens_map.json') and colab.safe_rel('ckpt/tokenizer_config.json') and colab.safe_rel('out/tests/a.json'))
             self.assertFalse(colab.safe_rel('ckpt/token') or colab.safe_rel('private/a.csv') or colab.safe_rel('a/.config/b.yaml'))
+            self.assertFalse(any(colab.safe_rel(p) for p in ('token.pickle', 'a/github.token', 'hf_token.bak', 'server.key.bak')))
+        with mock.patch.object(colab, '_no_privacy_enabled', return_value=True):
+            self.assertEqual([colab.safe_rel(p) for p in ('private/a.csv', 'data/hf_tokens', 'id_rsa', 'a/.aws/credentials')], [True, True, False, False])
         self.assertIn('private data: src/.env\n', out.getvalue())
         self.assertIn('private data: ' + ', '.join(secrets[:5]) + ' and 1 more\n', out.getvalue())
+
+    def test_results_from_colab_do_not_replace_a_credential_that_stayed_here(self):
+        work = os.path.join(self.td, 'w')
+        os.makedirs(os.path.join(work, 'keys'))
+        for rel in ('token.json', 'keys/api.txt', 'metrics.json'):
+            with open(os.path.join(work, rel), 'w', encoding='utf-8') as f:
+                f.write('mine')
+        found = [tarfile.TarInfo(n) for n in ('token.json', 'keys/api.txt', 'hf_token', 'metrics.json', 'in.csv', 'data/x.bin', '../up', 'a/.ssh/id')]
+        with mock.patch.object(colab, 'POLICY', os.path.join(self.td, 'none.json')):
+            members, mine = colab.returned_files(found, [], {'in.csv'}, work)
+            self.assertEqual(([m.name for m in members], mine), (['hf_token', 'metrics.json'], ['token.json', 'keys/api.txt']))
+            members, mine = colab.returned_files(found, ['keys', '*.json'], {'in.csv'}, work)
+            self.assertEqual(([m.name for m in members], mine), (['token.json', 'keys/api.txt', 'metrics.json'], []), 'the user has named these')
 
     def test_colab_red_patterns_configurable_and_respects_no_privacy_rules(self):
         hub = _make_hub(

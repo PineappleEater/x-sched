@@ -381,6 +381,13 @@ class HubSubsystemsTests(unittest.TestCase):
         self.assertTrue(any(e == 'DRIVE_EGRESS_BACKOFF' for e, _ in events))
         self.assertTrue(dirty)
 
+    def test_the_same_failure_on_two_nodes_has_the_same_cause(self):
+        cause = FamilyBreaker._cause
+        self.assertEqual(cause('rc=1 [log: /data/a/.xkernel/agent-a/failed_logs/x~1.txt]'), cause('rc=1 [log: /data/b/.xkernel/agent-b/failed_logs/y~12.txt]'))
+        self.assertEqual(cause('rc=127: /data/a/.xkernel/agent-a/scripts/x~1.sh: line 2: foo: command not found [log: /a]'),
+                         cause('rc=127: /b/scripts/y~3.sh: line 41: foo: command not found [log: /b]'))
+        self.assertNotEqual(cause("rc=1: KeyError: 'lr' [log: /a]"), cause("rc=1: KeyError: 'wd' [log: /a]"))
+
     def test_family_breaker_standalone_and_hub_composition(self):
         with tempfile.TemporaryDirectory() as td:
             hold_path = os.path.join(td, 'holds.json')

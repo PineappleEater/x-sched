@@ -56,7 +56,7 @@ class PackCodeTests(PackingCase):
                 "src/.env_sample", "src/.env.local.template", "src/.environment", "src/train.py.bak",
                 "src/max_token.yaml", "src/eos_token.txt", "src/stop_token.yaml", "src/special_token.json", "src/sort_key.json", "src/primary_key.json",
                 "src/token_counts.json", "src/token_type_ids_2.json", "src/eos_token_2.txt", "src/maxtokens.yaml", "src/train_tokens.txt", "src/pretokenized.json",
-                "src/tokens/train.txt", "src/eye.asc"]                    # recordings of eye trackers and maps have this ending
+                "src/tokens/train.txt", "src/tokens.txt", "src/eos.token", "src/train.tokens", "src/eye.asc"]                    # recordings of eye trackers and maps have this ending
         secret = ["src/.env", "src/.env.local", "src/.envrc", "src/server.key", "src/id_ed25519.pub", "src/.aws/config", "src/.npmrc", "src/.kube/config", "src/kaggle.json",
                   "src/.config/gh/hosts.yml", "src/.zsh_history", "src/.pgpass", "src/_netrc", "src/.my.cnf", "src/.htpasswd", "src/.s3cfg", "src/kubeconfig",
                   "src/.cache/huggingface/stored_tokens", "src/terraform.tfstate", "src/prod.tfvars", "src/release.keystore", "src/id.ppk", "src/rclone.conf",
@@ -66,7 +66,8 @@ class PackCodeTests(PackingCase):
                 "src/api_key.txt", "src/client_secret_12-ab.apps.googleusercontent.com.json", "src/openai_key.txt", "src/private_key", "src/secrets/db.yaml", "src/key.json",
                 "src/passwords.txt", "src/.ssh_key", "src/deploy_key", "src/keys/prod.txt", "src/private/x.txt", "src/tokens.json", "src/cookies.txt", "src/token.json.old",
                 "src/hf_tokens", "src/hftoken.txt", "src/wandb_tokens.yaml", "src/api_tokens.txt", "src/access_token2", "src/mytoken", "src/token_hf.txt", "src/token-prod",
-                "src/token.prod", "src/token_2.txt", "src/hf_tokens2/a.txt"]
+                "src/token.prod", "src/token_2.txt", "src/hf_tokens2/a.txt", "src/token.pickle", "src/github.token", "src/hf.token", "src/token.dat", "src/cookies.pkl",
+                "src/credentials.xml"]
         self.write(**{n: "x" for n in [*code, *secret, *like, "src/mean.npy", "src/mean.npy.1", "src/__pycache__/a.pyc", "src/venv/pyvenv.cfg", "src/myenv/pyvenv.cfg", "src/myenv/a.py"]})
         self.write(**{"src/notes.txt": "-----BEGIN OPENSSH " + "PRIVATE KEY-----\nx", "src/key.asc": "-----BEGIN PGP " + "PRIVATE KEY BLOCK-----\nx"})
         names, left = self.packed("src")

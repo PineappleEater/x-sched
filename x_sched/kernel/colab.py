@@ -41,7 +41,7 @@ REMOTE = '/content/xk'
 # under CACHE so VMs pull directly from Google Drive and verify sha256.
 from . import cluster as _cluster_mod  # noqa: E402
 from . import hooks  # noqa: E402
-from .secret_names import SECRET, looks_secret  # noqa: E402
+from .secret_names import is_secret, looks_secret  # noqa: E402
 _COLAB_CFG = _cluster_mod.colab_settings()
 _PATH_GUARD = _cluster_mod.script_path_guard()
 DENIED = re.compile(r'(^|/)(private|keys|\.ssh|\.config|\.git' + ('|tests?' if _PATH_GUARD else '') + r')(/|$)|(^|/)\.env|credential|id_ed25519', re.I)
@@ -932,9 +932,9 @@ def safe_rel(p, chosen=False):
     """Whether a path may go to a Colab VM or come back from it. `chosen`: its name alone does not keep it back, because the submission has
     already sorted out the secrets, as in the code of a job, or because it is a result."""
     q, private = PurePosixPath(p), not _no_privacy_enabled()
-    if not p or q.is_absolute() or '..' in q.parts or '\\' in p or DENIED_CRED_ONLY.search(p):
+    if not p or q.is_absolute() or '..' in q.parts or '\\' in p or DENIED_CRED_ONLY.search(p) or not chosen and is_secret(p):
         return False
-    if private and (_PATH_GUARD or not chosen) and DENIED.search(p) or private and not chosen and (SECRET.search(p) or looks_secret(p)):
+    if private and ((_PATH_GUARD or not chosen) and DENIED.search(p) or not chosen and looks_secret(p)):
         return False
     pl = str(p).lower()
     if any(pat in pl for pat in _hard_exclude_patterns()):
@@ -1102,6 +1102,19 @@ def _refresh_extracted_mtimes(extract_base, members, *, floor_ts):
         except OSError:
             pass
     return updated
+
+
+def returned_files(members, outputs, inputs, work):
+    """What to unpack of a result archive, and which files to leave alone because the user has a credential or private file with that name."""
+    members = [m for m in members if safe_rel(m.name, chosen=True)]
+    if outputs:                # Match glob patterns on extraction to mirror VM-side packing
+        return [m for m in members if (m.isfile() or m.isdir())
+                and any(m.name == o or m.name.startswith(o.rstrip('/') + '/')
+                        or (any(ch in o for ch in '*?[') and fnmatch.fnmatchcase(m.name, o)) for o in outputs)], []
+    # Auto-collected outputs: never overwrite uploaded inputs, data/, or _xkenv/
+    members = [m for m in members if m.isfile() and m.name not in inputs and not m.name.startswith(('data/', '_xkenv/'))]
+    mine = [m.name for m in members if not safe_rel(m.name) and os.path.lexists(os.path.join(work, m.name))]
+    return [m for m in members if m.name not in mine], mine
 
 
 def result_download_timeout(size_bytes: int | float = 0) -> int:
@@ -1359,13 +1372,9 @@ def run(script, be=None, poll_s=15):
                     return _classify_artifact_fetch_rc(rc, dl_err)
                 inputs = {f['path'] for f in man['files']}
                 with tarfile.open(tmp / arc_name, 'r:*') as t:
-                    if outputs:
-                        members = [m for m in t.getmembers() if safe_rel(m.name, chosen=True) and (m.isfile() or m.isdir())
-                                   and any(m.name == o or m.name.startswith(o.rstrip('/') + '/')
-                                           or (any(ch in o for ch in '*?[') and fnmatch.fnmatchcase(m.name, o)) for o in outputs)]   # Match glob patterns on extraction to mirror VM-side packing
-                    else:                  # Auto-collected outputs: never overwrite uploaded inputs, data/, or _xkenv/
-                        members = [m for m in t.getmembers() if safe_rel(m.name, chosen=True) and m.isfile() and m.name not in inputs
-                                   and not m.name.startswith(('data/', '_xkenv/'))]
+                    members, mine = returned_files(t.getmembers(), outputs, inputs, work)
+                    if mine:
+                        print(f"[colab] kept your own {', '.join(mine)}: the job wrote files with these names, which look like credentials or private data")
                     t.extractall(work, members=members, filter='data')
                     _refresh_extracted_mtimes(work, members, floor_ts=t0)
                 roots = [r for r in (res.get('collected') or outputs) if safe_rel(r, chosen=True)]

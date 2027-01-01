@@ -20,7 +20,7 @@ import http.client
 
 from . import workdir
 from .agent import Client, dir_id, tree_sha256
-from .secret_names import SECRET, SOURCE_EXT, looks_secret
+from .secret_names import BACKUP, SOURCE_EXT, is_secret, looks_secret
 
 
 def _state_dir():
@@ -174,7 +174,6 @@ CODE_MAX_FILE = 20 * 2**20          # Larger files are data and stay behind
 CODE_MAX_TOTAL = 64 * 2**20
 _CODE_CACHE = re.compile(r'(^|/)(\.git|\.hg|\.svn|\.x-sched|__pycache__|\.?venv|\.tox|\.(mypy|pytest|ruff)_cache|\.ipynb_checkpoints|node_modules)(/|$)|'
                          r'\.py[co]$|(^|/)\.DS_Store$')
-_BACKUP = re.compile(r'(~|\.(bak|backup|old|orig|save|sw[a-p]|\d+))+$', re.I)
 LIKE_SECRET, LIKE_RESULT, WRITTEN, IGNORED, UNSURE = 'looks like a secret', 'probably a result', 'the code writes it', 'ignored by Git', 'Git cannot say if it is ignored'
 _CODE_DATA = re.compile(r'\.(pt|pth|ckpt|safetensors|bin|gguf|onnx|npy|npz|h5|hdf5|parquet|arrow|feather|tfrecord|lmdb|mdb|mat|nii|dcm|edf|tiff?|'
                         r'tar|tgz|zst|zip|gz|7z|mp4|mov|avi|mkv|mp3|wav|flac|db|sqlite|sqlite3|pkl|pickle|joblib)$', re.I)
@@ -182,7 +181,7 @@ _CODE_DATA = re.compile(r'\.(pt|pth|ckpt|safetensors|bin|gguf|onnx|npy|npz|h5|hd
 
 def _not_code(rel):
     """Why a path is not packed with the code of a job: 'cache', 'excluded' (in cluster.json), 'secret', LIKE_SECRET, 'data', or '' if it is."""
-    rel = _BACKUP.sub('', rel)                       # `.env~` and `server.key.bak` hold what the originals held
+    rel = BACKUP.sub('', rel)
     if _CODE_CACHE.search(rel):
         return 'cache'
     for rx in _code_exclude():
@@ -191,7 +190,7 @@ def _not_code(rel):
                 return 'excluded'
         except (re.error, TypeError) as e:
             raise SystemExit(f'code_exclude in cluster.json has {rx!r}, which is not a regular expression: {e}') from None
-    return 'secret' if SECRET.search(rel) else LIKE_SECRET if looks_secret(rel) else 'data' if _CODE_DATA.search(rel) else ''
+    return 'secret' if is_secret(rel) else LIKE_SECRET if looks_secret(rel) else 'data' if _CODE_DATA.search(rel) else ''
 
 
 def _norm_code_rel(rel: str) -> str | None:

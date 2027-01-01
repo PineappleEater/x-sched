@@ -17,7 +17,7 @@ from typing import Any
 
 from ..kernel import cluster as _cluster_mod
 from ..kernel.schema import header
-from ..kernel.secret_names import SECRET, looks_secret
+from ..kernel.secret_names import is_secret, looks_secret
 from ..kernel.workdir import placed
 from .base import Provider
 from .shell import ShellProvider
@@ -96,7 +96,7 @@ def _ca_bad_path(p, held_out=False, results=()):
     bad = next((seg for seg in segs if seg and (_CA_SEG.match(seg) or (held_out and _CA_HELD_OUT.match(seg)))), None)
     if bad or any((str(p) + '/').startswith(o.rstrip('/') + '/') for o in results):
         return bad
-    return segs[-1] if SECRET.search(str(p)) or looks_secret(str(p)) else None
+    return segs[-1] if is_secret(str(p)) or looks_secret(str(p)) else None
 
 
 def colab_static_block(t, no_privacy=False, hard_exclude=(), red_patterns=(), held_out=False):
@@ -148,7 +148,7 @@ def colab_static_block(t, no_privacy=False, hard_exclude=(), red_patterns=(), he
                     return f'path/label {p} matches privacy_hard_exclude pattern {pat!r} (blocked from Colab/Drive)'
     if not no_privacy:
         for p in list(t.artifacts_in) + code + nf + outs:
-            bad = _ca_bad_path(p, held_out, outs) or (_CA_RED.search(p) and p) or (_match_red_patterns(p, red_patterns) and p)
+            bad = _ca_bad_path(p, held_out, () if p in nf or p in t.artifacts_in else outs) or (_CA_RED.search(p) and p) or (_match_red_patterns(p, red_patterns) and p)
             if bad:
                 return f'needs/code path {p} matches privacy blocklist ({bad})'
         for tok in _CA_PATH.findall(text):
