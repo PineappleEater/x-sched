@@ -552,15 +552,16 @@
     for (const ch of node.childNodes) applyNode(ch);
   }
 
+  // sweep() runs again after each change of the page, so it must not write a text that is already there
+  const setText = (el, text) => { if (el && el.textContent !== text) el.textContent = text; };
+
   let scheduled = false;
   function sweep() {
     scheduled = false;
     const root = document.getElementById("root") || document.body;
     if (root) applyNode(root);
-    const btn = document.getElementById("lang-toggle");
-    if (btn) btn.textContent = window.__LANG === "en" ? "中文" : "EN";
-    const brand = document.querySelector(".brand .txt");
-    if (brand) brand.textContent = "x-sched";
+    setText(document.getElementById("lang-toggle"), window.__LANG === "en" ? "中文" : "EN");
+    setText(document.querySelector(".brand .txt"), "x-sched");
     const brandWrap = document.querySelector(".brand");
     if (brandWrap && !brandWrap.dataset.xschedLogo) {
       brandWrap.dataset.xschedLogo = "1";
@@ -575,7 +576,7 @@
         brandWrap.appendChild(tag);
       }
     }
-    document.title = window.__LANG === "en" ? "x-sched · GPU/CPU Compute Panel" : "x-sched · 算力调度面板";
+    setText(document.querySelector("title"), window.__LANG === "en" ? "x-sched · GPU/CPU Compute Panel" : "x-sched · 算力调度面板");
   }
 
   function scheduleSweep() {

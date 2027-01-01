@@ -117,9 +117,21 @@ def verify(root, cli, browser):
                         page.reload()
                         page.locator('[data-v8tab="policy"]').first.click()
                         expect(button).to_have_attribute("aria-pressed", "true", timeout=8000)
+                    # People leave the dashboard open for days
+                    page.goto(url + "/?lang=en")
+                    metrics = page.context.new_cdp_session(page)
+                    metrics.send("Performance.enable")
+                    def script_seconds():
+                        found = metrics.send("Performance.getMetrics")["metrics"]
+                        return next(m["value"] for m in found if m["name"] == "ScriptDuration")
+                    page.wait_for_timeout(5000)
+                    before = script_seconds()
+                    page.wait_for_timeout(5000)
+                    spent = script_seconds() - before
+                    assert spent < 1.5, f"The open dashboard ran scripts for {spent:.1f} of 5 seconds"
                 finally:
                     chrome.close()
-            print("Three mode changes persisted through reload", flush=True)
+            print("Three mode changes persisted through reload, and an open page is idle", flush=True)
 
         run("install-agent", "--claude", "--codex", "--cursor", "--dry-run")
         assert rpc("cluster_status")["running"]
