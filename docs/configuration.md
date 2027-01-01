@@ -4,7 +4,7 @@ All cluster-specific topology, hostnames, SSH aliases, HMAC keys, privacy rules,
 
 ## 1. Single-File Cluster Config (`cluster.json`)
 
-`x-sched init` creates `~/.xkernel/cluster.json` (see [examples/cluster.example.json](../examples/cluster.example.json)). `x-sched render` and `x-sched up` compile it idempotently into `hub.json`, `agent-<host>.json`, `policy.json`, `dashboard.config.json`, `keys/`, and `env.sh`.
+`x-sched up` creates `~/.xkernel/cluster.json` for this machine the first time it runs, and `x-sched init` for the nodes that you name (see [examples/cluster.example.json](../examples/cluster.example.json)). Both look for GPUs, CPU cores and memory, and use the next free port if another program has 18800 or 8791. `init` does not touch an existing file. `x-sched render` and `x-sched up` compile it idempotently into `hub.json`, `agent-<host>.json`, `policy.json`, `dashboard.config.json`, `keys/`, and `env.sh`.
 
 Search order for `load_cluster_profile()`:
 1. Explicit CLI path argument
@@ -21,7 +21,7 @@ Search order for `load_cluster_profile()`:
 | `state_dir` | `str` | Local directory for compiled configs, keys, SQLite DB, logs, and PID files (default `"~/.xkernel"`). |
 | `hub` | `dict` | Hub settings: `host`, `ssh`, `listen` (default `"127.0.0.1:18800"`), `panel_port` (default `8791`), `panel_login` (default `true`; `false` serves the dashboard without sign-in to anyone who can reach the port), `work`, optional `stats_remote`, `colab_relay_pool`. |
 | `defaults` | `dict` | Cluster-wide defaults: `slot_mode` (`"shared"`), `auto_update` (`true`), `policy_profile` (`"default"`), optional `perf_gate_mode`, `pin_gate_mode`, `script_path_guard`, `gates`. |
-| `nodes` | `dict[str, dict]` | Per-host definitions (key = host name). Fields: `ssh` (`""` for local), `pool`, `shared_pools`, `work` (default `"~/workspace"`), `data`, `slot_mode` (`"owned"` \| `"shared"` \| `"reserve"`), `tunnel` (`bool`), `baseline_cards`, `prime`, `cpu`, `ram_gib`, `mem_floor_gib`, `disk_floor_gib`, `disk_floors_gib`, `quota_group`, `extra_path`, `capabilities`, `gpu_source`, `label`, `mode`, `allowed_gpus`, `retired`, `gpus` (per-GPU `total_gib` / `limit_gib` / `tier` / `name`, filled in by `x-sched node add`), `gpu_total_gib`, `tier`, `env` (extra job environment), `code_sync`, `agent_extra` (any other `agent.json` key). |
+| `nodes` | `dict[str, dict]` | Per-host definitions (key = host name). Fields: `ssh` (`""` for local), `pool`, `shared_pools`, `work` (default `"~/workspace"`), `data`, `slot_mode` (`"owned"` \| `"shared"` \| `"reserve"`), `tunnel` (`bool`), `tunnel_port` (the port of the Hub as seen from the node, if another program there uses `hub.listen`; x-sched chooses it), `baseline_cards`, `prime`, `cpu`, `ram_gib`, `mem_floor_gib`, `disk_floor_gib`, `disk_floors_gib`, `quota_group`, `extra_path`, `capabilities`, `gpu_source`, `label`, `mode`, `allowed_gpus`, `retired`, `gpus` (per-GPU `total_gib` / `limit_gib`, the most that x-sched may use of it / `tier` / `name`, filled in by `x-sched node add`; GPUs that you remove from it are not used), `gpu_total_gib`, `tier`, `env` (extra job environment), `code_sync`, `agent_extra` (any other `agent.json` key). |
 | `code_exclude` | `list[str]` | Regular expressions for paths that are never sent with a job, for example `["(^\|/)private/"]` ([details](concepts.md#10-where-a-job-runs)). |
 | `lines` | `dict[str, float]` | Project line fair-share weights (for example `{"vision": 1.0, "llm": 1.5}`). |
 | `line_rules`, `line_exact`, `line_prefixes` | `list` / `dict` | Automatic line-name normalization rules applied to incoming jobs. |
@@ -158,7 +158,7 @@ Live mutable policy stored at `hub.json -> policy_path` (edited atomically via `
 | `revision` | Monotonic policy revision incremented on every mutation. |
 | `gpu_access` | Per-host, per-GPU access state (`use`, `lent`, `off`), optional `note`, `since`, `by`. |
 | `line_weights` | Per-line fair-share weights (`{"vision": 1.0, "llm": 2.0}`). |
-| `machines` | Per-host settings (`label`, `mode`: `gentle` \| `balanced` \| `greedy`, `base_cards`, `max_cards`, `limits_meta`, `own_whole`). |
+| `machines` | Per-host settings (`label`, `mode`: `gentle` \| `balanced` \| `greedy`, `base_cards`, `max_cards`, `limits_meta`, `own_whole`). In these modes, 4, 2 or 1 GiB of each GPU stay free: by default, a 24 GB card offers 22 GiB. The Rules page of the dashboard can set another margin. |
 | `colab` | Live Colab controls (`enabled`, `auto`, `auto_lines`, `burn_mode`, `min_gain_s`, `max_upload_mib`, `require_local_smoke`, `red_patterns`, `tranches`, `exhaust_lead_days`). |
 | `privacy_hard_exclude` | Additional immutable substrings blocking Colab/Drive staging. |
 
