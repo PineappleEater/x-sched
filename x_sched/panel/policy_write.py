@@ -74,7 +74,8 @@ class Writes:
                 changes[mode] = delta
         return changes
 
-    def _plan(self, body):
+    def plan(self, body):
+        """The revision that `body` was made for, and the patch of the policy that it asks for."""
         allowed = {'revision', 'combined', 'rollback', 'dry_run', 'preview_id', 'policy', 'gpu_access_request', 'async', 'force'}
         if set(body) - allowed or body.get('rollback') or type(body.get('dry_run', False)) is not bool or type(body.get('force', False)) is not bool:
             raise ValueError('Invalid policy request or unsupported rollback')
@@ -150,17 +151,12 @@ class Writes:
             machine_policy.apply_policy_patch({}, patch, aliases={}, counts=counts, actor='panel:user')
         return rev, patch
 
-    def plan(self, body):
-        """Keep the legacy cards, lines and additional section names interface."""
-        _, patch = self._plan(body)
-        return patch.pop('cards', {}), patch.pop('lines', {}), sorted(patch)
-
     def apply(self, path, body):
         if path == '/api/policy/rollback':
             raise ValueError('Full policy rollback is unavailable')
         force = bool(body.get('force'))
         with self.st.cv:
-            rev, patch = self._plan(body)
+            rev, patch = self.plan(body)
         if not patch:
             raise ValueError('No applicable changes')
         diff = [f'{section}.{name} → {json.dumps(change, sort_keys=True)}'

@@ -32,6 +32,17 @@ def series(pts, step, begin, end):
             'avg10': [None] * len(ts), 'min': [None] * len(ts), 'max': [None] * len(ts), 'envelope_window_s': 10}
 
 
+def live(st):
+    v = st.view()
+    st.register_lines(v['live'], v['queue'])
+    return {'ts': v['now'], 'machines': v['live'], 'mute': st.mute, 'version': v['version'], 'full': True, 'line_palette': st.export_lines()}
+
+
+def live_gpu(st):
+    v = st.view()
+    return {'ts': v['now'], 'machines': v['frames'], 'source': 'xcluster', 'streams': {h: {'source': 'xcluster'} for h in v['frames']}}
+
+
 def public_snapshot(st, offset, machine, category):
     v = st.view()
     q = v['queue']

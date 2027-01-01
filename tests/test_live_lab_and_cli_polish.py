@@ -139,10 +139,9 @@ class PanelRealModeTests(unittest.TestCase):
         st = self._state()
         draft = json.loads(json.dumps(st.policy_payload()["policy"]))
         draft["machines"]["gpu-node-a"]["mode"] = "\u6b63\u5e38"         # zh label for "balanced" sent back by the Rules page
-        _cards, _lines, bad = Writes(st).plan({"policy": draft})
-        self.assertEqual(bad, [])
+        self.assertEqual(Writes(st).plan({"policy": draft})[1], {})
         draft["machines"]["gpu-node-a"]["mode"] = "greedy"
-        self.assertEqual(Writes(st).plan({"policy": draft})[2], ["machines"])
+        self.assertEqual(list(Writes(st).plan({"policy": draft})[1]), ["machines"])
 
     def test_panel_html_has_no_glued_i18n_calls(self):
         # Regression: an i18n extraction turned `return "..."` into `return_I(...)`, crashing the real-mode overview.

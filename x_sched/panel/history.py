@@ -6,16 +6,17 @@ import threading
 import time
 
 KEEP_S = 30 * 86400
+SCHEMA = '''PRAGMA journal_mode=WAL;
+    CREATE TABLE IF NOT EXISTS frame(host TEXT, t INTEGER, data TEXT, PRIMARY KEY(host, t)) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS kpi(t INTEGER PRIMARY KEY, data TEXT);
+    CREATE TABLE IF NOT EXISTS job(id TEXT PRIMARY KEY, host TEXT, gpu TEXT, start REAL, end REAL, data TEXT);'''
 
 
 class History:
     def __init__(self, path):
         self.db = sqlite3.connect(path, check_same_thread=False)
         self.lock = threading.Lock()
-        self.db.executescript('''PRAGMA journal_mode=WAL;
-            CREATE TABLE IF NOT EXISTS frame(host TEXT, t INTEGER, data TEXT, PRIMARY KEY(host, t)) WITHOUT ROWID;
-            CREATE TABLE IF NOT EXISTS kpi(t INTEGER PRIMARY KEY, data TEXT);
-            CREATE TABLE IF NOT EXISTS job(id TEXT PRIMARY KEY, host TEXT, gpu TEXT, start REAL, end REAL, data TEXT);''')
+        self.db.executescript(SCHEMA)
         self.ring = collections.defaultdict(lambda: collections.deque(maxlen=720))       # 10s samples per host (2h)
         self.acc, self.minute, self.last10, self.cache = {}, None, 0.0, {}
         self._hydrate_ring(time.time())
