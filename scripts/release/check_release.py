@@ -29,11 +29,7 @@ BINARY_EXTS = {
     ".ico", ".sqlite", ".db", ".gz", ".tar", ".zip", ".whl", ".pdf", ".ttf", ".otf",
 }
 
-ALLOWED_CJK_FILES = {
-    "README.zh.md",
-    "x_sched/panel/i18n.json",
-    "x_sched/panel/static/i18n-runtime.js",
-}
+TRANSLATIONS = re.compile(r".+\.zh\.md|x_sched/panel/static/i18n/\w+\.json")   # the only files with Chinese
 
 CJK_RE = re.compile(r"[\u4e00-\u9fff\u3400-\u4dbf\u3000-\u303f\uff00-\uffef]")
 
@@ -189,8 +185,7 @@ def check_hygiene(root: Path, denylist: Path | None) -> dict:
     return {"ok": not hits, "errors": errors, "files": files, "hits": hits}
 
 
-def check_cjk(root: Path, extra_allow: set[str] | None = None) -> dict:
-    allowed = set(ALLOWED_CJK_FILES) | (extra_allow or set())
+def check_cjk(root: Path) -> dict:
     violations: list[dict] = []
     scanned = 0
 
@@ -201,7 +196,7 @@ def check_cjk(root: Path, extra_allow: set[str] | None = None) -> dict:
             continue
         rel = path.relative_to(root).as_posix()
         scanned += 1
-        if rel in allowed or rel.endswith(".zh.md"):
+        if TRANSLATIONS.fullmatch(rel):
             continue
         text = path.read_text(encoding="utf-8", errors="replace")
         hit_lines: list[int] = []
@@ -220,13 +215,12 @@ def check_cjk(root: Path, extra_allow: set[str] | None = None) -> dict:
             })
 
     errors = [
-        f"CJK characters found outside allowed i18n files in {len(violations)} file(s)"
+        f"Chinese characters outside the translations in {len(violations)} file(s)"
     ] if violations else []
     return {
         "ok": not violations,
         "errors": errors,
         "scanned_files": scanned,
-        "allowed_i18n": sorted(allowed),
         "violations": violations,
     }
 
@@ -238,7 +232,6 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--denylist", type=Path, default=None, help="Optional private regex denylist JSON path")
     ap.add_argument("--dist-dir", type=Path, default=None, help="Directory for built distributions (default: temp dir)")
     ap.add_argument("--skip-build", action="store_true", help="Inspect existing distributions in --dist-dir without building")
-    ap.add_argument("--allow-cjk", action="append", default=[], help="Additional relative file path allowed to contain CJK")
     ap.add_argument("--json", action="store_true", help="Emit JSON summary only")
     args = ap.parse_args(argv)
 
@@ -272,7 +265,7 @@ def main(argv: list[str] | None = None) -> int:
             tmp_ctx.cleanup()
 
     hygiene_res = check_hygiene(root, args.denylist)
-    cjk_res = check_cjk(root, set(args.allow_cjk))
+    cjk_res = check_cjk(root)
     agent_bundle_res = check_agent_bundle(root)
 
     checks = {

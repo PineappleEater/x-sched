@@ -54,7 +54,7 @@ jobs:
       - name: Replay the quickstart, as the release does
         run: |
           python -m pip install --no-deps .
-          python scripts/release/verify_quickstart.py
+          python scripts/release/verify_quickstart.py --browser "$(command -v google-chrome)"
 
   optional-deps:
     name: optional deps (numpy, Python 3.11)
