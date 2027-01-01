@@ -4,12 +4,13 @@ from __future__ import annotations
 import io
 import json
 import os
+import secrets
 import socket
 import sys
 import tempfile
 import time
 import unittest
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout, suppress
 from pathlib import Path
 from unittest import mock
 
@@ -65,8 +66,11 @@ while True:
 
 
 def free_port() -> int:
-    with socket.create_server(("127.0.0.1", 0)) as s:
-        return s.getsockname()[1]
+    """A port for a server that starts later. The system gives those from 32768 on to connections, and one of them could take it until then."""
+    while True:
+        port = 20000 + secrets.randbelow(12768)
+        with suppress(OSError), socket.create_server(("127.0.0.1", port)):
+            return port
 
 
 def run_cli(argv, entry=cli.main):

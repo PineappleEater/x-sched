@@ -18,6 +18,7 @@ from pathlib import Path
 from unittest import mock
 
 from support.agents import new_agent
+from support.cluster import free_port
 from support.home import new_folder
 
 from x_sched.cluster import cluster_json, connections, daemons, deploy, render
@@ -168,9 +169,7 @@ class ClusterLifecycleTests(unittest.TestCase):
         self.root = Path(td).resolve()
 
     def config(self, state: Path) -> Path:
-        with socket.create_server(("127.0.0.1", 0)) as s:
-            port = s.getsockname()[1]
-        doc = render.scaffold_cluster_doc(host="box", work=str(self.root / "work"), port=port, panel_port=0, state_dir=str(state))
+        doc = render.scaffold_cluster_doc(host="box", work=str(self.root / "work"), port=free_port(), panel_port=0, state_dir=str(state))
         doc["nodes"]["box"]["gpu_source"] = "mock:"
         path = self.root / "cluster.json"
         path.write_text(json.dumps(doc))

@@ -19,6 +19,7 @@ from contextlib import redirect_stderr, redirect_stdout, suppress
 from pathlib import Path
 from unittest import mock
 
+from support.cluster import free_port
 from support.home import new_folder
 from support.hubs import new_hub
 
@@ -313,8 +314,7 @@ class OpenSshTests(TempCase):
         self.addCleanup(connections.USE_SHARED.clear)
         for name in ("host", "me"):
             subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(self.state / name)], check=True, timeout=20)
-        with socket.create_server(("127.0.0.1", 0)) as s:
-            port = s.getsockname()[1]
+        port = free_port()
         (self.state / "sshd_config").write_text(f"Port {port}\nListenAddress 127.0.0.1\nHostKey {self.state}/host\nAuthorizedKeysFile {self.state}/me.pub\n"
                                                 "PidFile none\nStrictModes no\nUsePAM no\nPasswordAuthentication no\n")
         with open(self.state / "logs" / "sshd.log", "w") as log:
@@ -415,8 +415,7 @@ class OpenSshTests(TempCase):
         """The user has logged in to the server. All their terminals use this connection. Return its PID."""
         folder = tempfile.TemporaryDirectory(dir="/tmp")                  # the path of a socket must not be long
         self.addCleanup(folder.cleanup)
-        with socket.create_server(("127.0.0.1", 0)) as s:
-            self.notebook = s.getsockname()[1]
+        self.notebook = free_port()
         self.config.write_text(self.config.read_text() + f"ControlMaster auto\nControlPath {folder.name}/%C\nControlPersist 60\nLocalForward {self.notebook} 127.0.0.1:1\n")
         ssh = lambda *args: subprocess.run([str(self.bin), *args], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20)
         self.addCleanup(ssh, "-O", "exit", "server")
@@ -459,9 +458,7 @@ class OpenSshTests(TempCase):
         self.tunnel("stop")
         self.wait_until_closed()
         self.assertEqual((self.tunnel("check"), self.tunnel("ensure")), ("down", "shared"))
-        with socket.create_server(("127.0.0.1", 0)) as s:
-            self.port = s.getsockname()[1]
-        self.doc["nodes"]["a"]["tunnel_port"] = self.port
+        self.doc["nodes"]["a"]["tunnel_port"] = self.port = free_port()
         self.assertEqual((self.tunnel("check"), self.tunnel("ensure")), ("down", "shared"))
         self.check_that_it_works()
         path = self.state / "cluster.json"
