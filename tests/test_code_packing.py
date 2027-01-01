@@ -694,15 +694,19 @@ class ArchiveTests(RelayCase):
         self.assertEqual(len([a for a in self.hub.attempts if a.startswith('sm-missing-code~')]), 1)
 
 
-class PerfKitTests(HubCase):
-    def test_a_perf_kit_of_the_project_is_sent_with_the_job(self):
-        for path, text in (('tools/perf_kit/__init__.py', 'X = 1\n'), ('exp/train.py', 'from x_sched.perf_kit import X\n')):
-            write(os.path.join(self.td, path), text)
-        job = dict(name='t-pk', script='#!/usr/bin/env bash\npython3 exp/train.py\n', header={})
-        with mock.patch.object(hub_api, 'post', return_value={'ok': True}) as post:
-            send_code.ship_code([job], root=self.td)
-        self.assertIn('tools/perf_kit', job['header']['code'])
-        post.assert_called_once()
+class BigProjectTests(unittest.TestCase):
+    def test_every_module_that_the_command_imports_is_sent(self):
+        root, n = new_folder(self), code_trace.MAX_MAYBE + 50
+        for i in range(n):
+            write(os.path.join(root, 'big', f'm{i}.py'), f'from . import m{i + 1}\n' if i + 1 < n else '')
+        write(os.path.join(root, 'big', '__init__.py'), '')
+        write(os.path.join(root, 'train.py'), 'from big import m0\n')
+        write(os.path.join(root, 'eval.py'), 'from other import m0\n')             # next to the script. Maybe it needs this, too
+        write(os.path.join(root, 'other', 'm0.py'), 'from . import m1\n')
+        write(os.path.join(root, 'other', 'm1.py'), '')
+        sent = code_trace.trace_code('python train.py', root)['paths']
+        self.assertEqual(sum(p.startswith('big/m') for p in sent), n)
+        self.assertNotIn('other/m1.py', sent, 'nobody follows a guess through a project of this size')
 
 
 class CleanUpTests(HubCase):
