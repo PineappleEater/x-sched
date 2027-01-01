@@ -387,6 +387,10 @@ class HubSubsystemsTests(unittest.TestCase):
         self.assertEqual(cause('rc=127: /data/a/.xkernel/agent-a/scripts/x~1.sh: line 2: foo: command not found [log: /a]'),
                          cause('rc=127: /b/scripts/y~3.sh: line 41: foo: command not found [log: /b]'))
         self.assertNotEqual(cause("rc=1: KeyError: 'lr' [log: /a]"), cause("rc=1: KeyError: 'wd' [log: /a]"))
+        self.assertEqual(cause("rc=2: python3: can't open file '/data/a/.xkernel/agent-a/code/x~1/train.py'"),
+                         cause("rc=2: python3: can't open file '/b/agent-b/code/x~12/train.py'"))
+        self.assertNotEqual(cause('rc=1 [log: /a]'), cause('rc=12 [log: /a]'))
+        self.assertEqual(cause('rc=12: 3 of 40 files are missing'), 'rc=12: # of # files are missing')
 
     def test_family_breaker_standalone_and_hub_composition(self):
         with tempfile.TemporaryDirectory() as td:

@@ -69,10 +69,11 @@ class FamilyBreaker:
 
     @staticmethod
     def _cause(reason: str) -> str:
-        """The same text for failures that count as the same. Paths of the agent differ from node to node."""
+        """The same text for failures that count as the same. Paths of the agent differ from node to node, and numbers from try to try."""
         if reason.startswith(('IMPORT_ERR', 'CODE_MISSING_FILE')):
             return reason[:160]
-        return re.sub(r'\d+', '#', re.sub(r' \[log: .*|\S+/scripts/\S+: line \d+: ', '', reason))[:80]
+        text = re.sub(r""" \[log: .*|\S+/scripts/\S+: line \d+: |[^\s'"]*/agent-[^/\s'"]+/""", '', reason)
+        return re.sub(r'(?<!\d)(?<!^rc=)\d+', '#', text)[:80]
 
     def record_failure(self, t, a, now: float) -> None:
         """Trip the family circuit breaker if repeated identical failures exceed threshold."""

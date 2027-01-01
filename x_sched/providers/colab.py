@@ -157,6 +157,8 @@ def colab_static_block(t, no_privacy=False, hard_exclude=(), red_patterns=(), he
             bad = _ca_bad_path(tok, held_out, outs)
             if bad:
                 return f'script path {tok} matches restricted segment {bad!r}'
+    elif bad := next((p for p in [*t.artifacts_in, *nf] if is_secret(str(p))), ''):
+        return f'the name of the input {bad} is one of a credential (blocked from Colab)'
     unaliased_abs = script_unaliased_abs_paths(text, hdr.get('path_aliases'))
     if unaliased_abs:
         return f'script references host absolute path {unaliased_abs[0]} (unavailable on Colab; use $XP_WORK/$XP_DATA)'
@@ -606,7 +608,7 @@ class ColabProvider(Provider):
                     rels += [r for r in (x.removeprefix(here) for x in rr if here == '/' or x.startswith(here)) if r not in rels]
         rels = [r for r in rels if not self._comes_with_code(t, r)]
         if self._no_privacy_rules():
-            rels = [r for r in dict.fromkeys(rels) if not self._is_hard_excluded_text(r) and not _CA_CRED_ONLY.search(str(r))]
+            rels = [r for r in dict.fromkeys(rels) if not self._is_hard_excluded_text(r) and not _CA_CRED_ONLY.search(str(r)) and not is_secret(str(r))]
         else:
             deny = tuple(self._cfg.get('colab_deny_inputs') or ())
             red_pats = self.colab_red_patterns()

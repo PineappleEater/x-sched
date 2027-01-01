@@ -786,7 +786,7 @@ class RunnerMixin:
             ln for ln in own
             if not re.match(r'\[colab\] \S+ \{"', ln.lstrip())  # bridge timing record: "[colab] <label> {json}"
         ] or own
-        last_line = meaningful[-1].strip() if meaningful else ''
+        last_line = re.sub(r'^\S+/scripts/\S+: line \d+: ', '', meaningful[-1].strip()) if meaningful else ''      # bash puts the path of our script first
         tail_excerpt = '\n'.join(meaningful[-12:])[-1200:]
         elapsed = round(max(0.0, time.time() - float(j.get('t0') or time.time())), 1)
         src_log = ''
