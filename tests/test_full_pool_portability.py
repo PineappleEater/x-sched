@@ -25,8 +25,7 @@ import unittest
 from unittest import mock
 
 
-from x_sched.kernel import agent as A  # noqa: E402
-from x_sched.kernel import hub as H  # noqa: E402
+from x_sched.kernel import agent as A, hub_attempts
 from x_sched.kernel import solver, solver_plugins  # noqa: E402
 from x_sched.kernel.schema import Artifact, HostV, Req, RunV, SlotV, Snapshot, TaskV  # noqa: E402
 from x_sched.providers.colab import colab_static_block  # noqa: E402
@@ -203,7 +202,7 @@ class FullPoolPortabilityHubTests(unittest.TestCase):
             self.assertEqual(self.hub.tasks[f'env-hard-{i}'].hdr.get('env'), '', body)
 
     def test_oom_quota_exact_single_hop_escalation(self):
-        self.assertEqual(H.GPU_OOM_MAX, 2)
+        self.assertEqual(hub_attempts.GPU_OOM_MAX, 2)
         t = submit(self.hub, 'oom-q1', self.now, gpu_gib=14.0, kind='eval')
         a = run_att(self.hub, t, 'a/0', self.now - 300, receipt=dict(vram_peak_gib=20.0))
         self.hub.end_attempt(a, 1, self.now, 'GPU_OOM: OOM_QUOTA(52.9G/35.2G) process killed')

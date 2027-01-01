@@ -11,17 +11,16 @@ import unittest
 from unittest import mock
 
 from x_sched.client import checks
-from x_sched.kernel import hub as H  # noqa: E402
-from x_sched.kernel import relay as R  # noqa: E402
+from x_sched.kernel import hub as H, relay_commands, relay_runner, script_paths
 from x_sched.kernel import solver  # noqa: E402
 from x_sched.kernel.schema import Artifact, Attempt, Decision, Slot  # noqa: E402
 
 
 # Tests make files look old by changing their date. What the file system notes on its own says that they were written just now.
-by_date = mock.patch.object(R, 'WRITTEN', 'written = lambda s: s.st_mtime')
+by_date = mock.patch.object(relay_commands, 'WRITTEN', 'written = lambda s: s.st_mtime')
 
 
-class FakeSSH(R.Runner):
+class FakeSSH(relay_runner.Runner):
     """Fake SSH runner: records aliases and runs commands locally in bash against temp host dirs, with optional tamper hook."""
     def __init__(self):
         self.calls, self.corrupt = [], None
@@ -54,20 +53,20 @@ class Inference(unittest.TestCase):
             '--source "$XP_WORK/ng/source" --readout "$XP_WORK/ng/readout.json" --refs "$XP_WORK/frozen/score"\n')
 
     def test_outputs_inputs(self):
-        self.assertEqual(R.outputs_of(self.EVAL), ['ng/exports/m3/mcd/f0'])
-        self.assertEqual(R.outputs_of(self.EVAL, ['a/b', '../x', '/abs']), ['a/b'])          # Declared wins; unsafe paths dropped
-        allr, inp = R.inputs_of(self.EVAL, ['ng/exports/m3/mcd/f0'], ['ng'])
+        self.assertEqual(script_paths.outputs_of(self.EVAL), ['ng/exports/m3/mcd/f0'])
+        self.assertEqual(script_paths.outputs_of(self.EVAL, ['a/b', '../x', '/abs']), ['a/b'])          # Declared wins; unsafe paths dropped
+        allr, inp = script_paths.inputs_of(self.EVAL, ['ng/exports/m3/mcd/f0'], ['ng'])
         self.assertIn('ng/source', allr)
         self.assertEqual(inp, ['ng/checkpoints/m3-f0/train-v1/last_model.pth', 'ng/source', 'ng/readout.json', 'frozen/score'])
-        _, inp2 = R.inputs_of(self.EVAL + '--nextgen-dir "$XP_WORK/ng"\n', ['ng/exports/m3/mcd/f0'], ['ng'])
+        _, inp2 = script_paths.inputs_of(self.EVAL + '--nextgen-dir "$XP_WORK/ng"\n', ['ng/exports/m3/mcd/f0'], ['ng'])
         self.assertNotIn('ng', inp2, 'root-dir arg (parent of other refs) should not be staged')
         s3 = '#!/bin/bash\ncat > ng/score-configs/x.json <<EOF\n{}\nEOF\nexec "$XP_PY" score.py --config "$XP_WORK/ng/score-configs/x.json" --refs "$XP_WORK/frozen/score"\n'
-        self.assertEqual(R.inputs_of(s3, R.outputs_of(s3), ['ng'])[1], ['frozen/score'], 'heredoc config written by script is not an input')
+        self.assertEqual(script_paths.inputs_of(s3, script_paths.outputs_of(s3), ['ng'])[1], ['frozen/score'], 'heredoc config written by script is not an input')
 
     def test_norm(self):
-        self.assertEqual(R.norm('a/b/'), 'a/b')
-        self.assertIsNone(R.norm('a/../b'))
-        self.assertIsNone(R.norm('a b'))
+        self.assertEqual(script_paths.norm('a/b/'), 'a/b')
+        self.assertIsNone(script_paths.norm('a/../b'))
+        self.assertIsNone(script_paths.norm('a b'))
 
 
 class Base(unittest.TestCase):

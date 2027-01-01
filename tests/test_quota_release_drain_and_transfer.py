@@ -9,7 +9,7 @@ import time
 import unittest
 
 
-from x_sched.kernel import agent as A  # noqa: E402
+from x_sched.kernel import agent as A, relay_runner
 from x_sched.kernel import hub as H  # noqa: E402
 from x_sched.kernel import relay as R  # noqa: E402
 from x_sched.kernel import solver as S  # noqa: E402
@@ -27,7 +27,7 @@ esac
 '''
 
 
-class _LocalRunner(R.Runner):
+class _LocalRunner(relay_runner.Runner):
     ssh_pace_s = 0.0
 
     def argv(self, alias, cmd='bash -s'):

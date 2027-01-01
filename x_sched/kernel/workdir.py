@@ -15,7 +15,7 @@ import os
 import re
 import unicodedata
 
-from . import job_env
+from . import job_env, script_paths
 from .agent import links_in
 
 # The Hub finds the files in these headers by their place in the workspace of a node, so a job that uses one has to have a place there.
@@ -140,7 +140,6 @@ def workspace_headers(header: dict) -> list[str]:
 
 def task_fields(h: dict) -> dict:
     """Check the location headers of a submission and return those to store with the task."""
-    from .relay import norm
     out = {}
     for key in ('workdir', 'venv'):
         places = [h[key]] if isinstance(h.get(key), str) else list(h.get(key) or [])
@@ -152,7 +151,7 @@ def task_fields(h: dict) -> dict:
         out[key] = places[:8]
     if 'workdir' in out and (tied := workspace_headers(h)):
         raise ValueError(f"workdir cannot be combined with # {tied[0]}=, whose paths are relative to the workspace of a node")
-    if bad := [str(o) for o in h.get('outputs') or () if str(o).strip() and norm(o) is None]:     # the Hub could not look for it
+    if bad := [str(o) for o in h.get('outputs') or () if str(o).strip() and script_paths.norm(o) is None]:     # the Hub could not look for it
         raise ValueError(f"# outputs= takes files or directories below the directory of the job, relative to it and without special characters: {bad[0]!r}")
     if h.get('env_vars'):
         out['env_vars'] = job_env.check(h['env_vars'])

@@ -13,9 +13,8 @@ _HAS_NUMPY = importlib.util.find_spec("numpy") is not None
 
 
 from x_sched.client import checks
-from x_sched.kernel import agent as A, schema  # noqa: E402
+from x_sched.kernel import agent as A, schema, script_paths
 from x_sched.kernel import hub_http  # noqa: E402
-from x_sched.kernel import relay as R  # noqa: E402
 from test_calib_pin import add_host, mk_hub, run_att, submit  # noqa: E402
 from x_sched.perf_kit import (  # noqa: E402
     append_prediction_journal,
@@ -47,7 +46,7 @@ class OutputsHomeSyncAccountingTests(unittest.TestCase):
         t = self.hub.tasks['job-none-out']
         self.assertEqual(t.hdr['outputs'], [])
         self.assertTrue(t.hdr.get('outputs_none'))
-        self.assertEqual(R.outputs_of('python3 run.py --out-dir "$XP_WORK/x"', ['none']), [])
+        self.assertEqual(script_paths.outputs_of('python3 run.py --out-dir "$XP_WORK/x"', ['none']), [])
 
         self.assertEqual(self.hub.line_home('line-a'), 'pool:a')
         self.hub.cfg['line_home'] = {'proj': 'pool:a'}

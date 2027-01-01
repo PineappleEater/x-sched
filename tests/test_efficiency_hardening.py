@@ -22,7 +22,7 @@ XK = os.path.join(os.path.dirname(HERE), 'x_sched', 'kernel')
 SCRIPTS = os.path.join(os.path.dirname(XK), 'gates')
 
 from x_sched.client import hub_api, send_code
-from x_sched.kernel import hub as H, hub_http, schema  # noqa: E402
+from x_sched.kernel import hub as H, hub_http, relay_commands, relay_runner, schema, script_paths
 from x_sched.kernel import relay as R  # noqa: E402
 from x_sched.kernel import solver  # noqa: E402
 from x_sched.kernel.schema import DB, Req, Slot, Task  # noqa: E402
@@ -30,7 +30,7 @@ from own_home import setUpModule  # noqa: E402, F401
 from test_calib_pin import Base, run_att, round_, submit  # noqa: E402
 
 
-class LocalRunner(R.Runner):
+class LocalRunner(relay_runner.Runner):
     """Redirect any SSH alias to local bash for real tar/bash end-to-end tests."""
     def argv(self, alias, cmd='bash -s'):
         return ['bash', '-c', cmd] if cmd != 'bash -s' else ['bash', '-s']
@@ -51,7 +51,7 @@ class EfficiencyHardeningTests(Base):
                 with open(p, 'w') as f:
                     f.write(f'payload-{i}\n')
                 rels.append(name)
-            self.assertTrue(R._needs_tar_list(rels))
+            self.assertTrue(relay_commands._needs_tar_list(rels))
             cfg = dict(
                 pools={'pool:a': {'ssh': ''}, 'pool:b': {'ssh': ''}},
                 relay=dict(
@@ -322,7 +322,7 @@ class Round2ComputeUtilization(Base):
             'PYTHONPATH="$XP_WORK/tools/scripts:$XP_WORK/lib" "$XP_PY" run.py '
             '--data "$XP_WORK/frozen/val.json" --out "$XP_WORK/out/res"\n'
         )
-        _, inp = R.inputs_of(script, ['out/res'])
+        _, inp = script_paths.inputs_of(script, ['out/res'])
         self.assertEqual(inp, ['frozen/val.json'])
         # While cooling, do not dispatch stale stage/run; why reports cooling instead of fits now
         self.hub.cfg['solver'] = {'allow_stage': True}

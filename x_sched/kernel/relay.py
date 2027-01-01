@@ -1,660 +1,32 @@
-"""Hub-side relay engine for portable tasks (code, data, and environments).
+"""The relay: copies code, data and environments between nodes.
 
-Because worker hosts generally cannot SSH directly to one another, transfers are
-streamed through the hub host by default:
+Nodes can rarely reach each other over SSH, so the bytes usually pass through the machine of the Hub:
   ssh SRC "cd <base> && tar -chf - <rel>... | zstd -1" | (rate-limited pump) | ssh DST "zstd -d | tar -xf -"
-After transfer, the destination re-runs the same manifest script and only registers
-the replica when its SHA-256 matches the source. Supported artifact classes:
-  work:<task>               Task outputs relative to $XP_WORK (# outputs= or inferred --out* args)
-  work-static:<line>:<rel>  Read-only $XP_WORK paths without an upstream producer (measured on line home)
-  env:<tag>                 Python environment rebuilt on DST via envs/build_env.sh <tag> <XP_DATA>
-Datasets (`needs` tags) are staged when sized within `max_dataset_bytes`; `pool:drive`
-sources use rclone (directly on DST if configured, otherwise via the hub host).
-Restricted artifacts are never transferred to Drive.
+Afterwards the destination measures the files again, and they only count when the SHA-256 is the same. Kinds of artifacts:
+  work:<job>                What a job wrote, relative to $XP_WORK
+  work-static:<line>:<rel>  Files below $XP_WORK that no job wrote, measured at the home of the line
+  env:<tag>                 A Python environment, built at the destination with envs/build_env.sh <tag> <XP_DATA>
+Datasets (`# needs=`) are copied up to `max_dataset_bytes`. `relay.direct` and `relay.shared_fs` name pairs of nodes that need no detour,
+and `relay_drive.py` has the ways over a cloud drive. Restricted artifacts never go there.
 
-Optional bypass routes (see `_load_routes`): `relay.direct` runs pull/push directly
-between configured host pairs, and `relay.shared_fs` copies locally on a host sharing
-the filesystem prefix; in both cases bytes bypass the hub host while the hub controls
-progress and SHA verification.
-
-This module does not mutate hub state directly: `Relay.submit(job)` enqueues work,
-`pump()` dispatches threads within concurrency limits, and finished jobs are passed
-to `deliver(job)`. Pure stdlib; `runner` is injectable for tests.
+Nothing here changes the state of the Hub: `Relay.submit(job)` queues a job, `pump()` starts threads within the limits, and finished jobs
+go to `deliver(job)`. Tests pass a `runner` of their own.
 """
 from __future__ import annotations
-import hashlib, json, math, os, re, shlex, signal, socket, subprocess, threading, time, unicodedata
 
-from ..cluster import cluster_json, connections
-from . import resumable_transfer as _transfer
-
-# ------------------------------------------------------------------ Script inference (pure functions)
-_REL = r'[\w.*/-]+'
-WORK_REF = re.compile(r'\$\{?XP_WORK\}?/(' + _REL + ')')
-_ENV_PATH_ASSIGN = re.compile(r'\b(?:PYTHONPATH|PATH|LD_LIBRARY_PATH)\s*=\s*(?:"[^"]*"|\'[^\']*\'|[^\s;]+)')
-OUT_ARG = re.compile(r'--out[\w-]*(?:=|\s+)["\']?\$\{?XP_WORK\}?/(' + _REL + ')')
-WRITE = re.compile(r'>\s*["\']?([^\s<>]+)["\']?')   # Redirected outputs written by the script itself (not inputs)
-BLOB = re.compile(r'\.(pt|pth|ckpt|safetensors|bin|npy|npz|h5|parquet|tar|zst|zip|gz|pkl|joblib|onnx)$', re.I)
-SAFE = re.compile(r'^[\w.*/-]+$')
-DRIVE_SEGMENT_BYTES = 32 * 2**20
-
-
-def body(text):
-    """Return script body with comment/header lines stripped."""
-    return '\n'.join(x for x in (text or '').splitlines() if not x.lstrip().startswith('#'))
-
-
-def norm(rel):
-    """Normalize a relative path; return None if unsafe (absolute, '..', or disallowed chars)."""
-    rel = str(rel or '').strip().strip('"\'')
-    while rel.endswith('/') or rel.endswith('/.'):
-        rel = rel[:-2] if rel.endswith('/.') else rel[:-1]
-    if rel.startswith('./'):
-        rel = rel[2:]
-    if not rel or rel == '.' or rel.startswith('/') or '..' in rel.split('/') or not SAFE.match(rel):
-        return None
-    return rel
-
-
-def under(rel, roots):
-    return any(rel == r or rel.startswith(r.rstrip('/') + '/') for r in roots if r)
-
-
-def written_paths(script):
-    """Return relative paths written via shell redirection (excluded from inferred inputs)."""
-    out = set()
-    for m in WRITE.finditer(body(script)):
-        p = m.group(1)
-        r = re.sub(r'^\$\{?XP_WORK\}?/', '', p)
-        r = norm(r)
-        if r:
-            out.add(r)
-    return out
-
-
-_OUTPUTS_NONE = frozenset({'none', 'null', 'nil', '-', 'n/a', 'na'})
-
-
-def outputs_of(script, declared=()):
-    """Infer task outputs relative to $XP_WORK (`# outputs=` takes precedence; none/null/- returns []; else infer from --out* args)."""
-    raw = [str(x).strip() for x in (declared or ()) if str(x).strip()]
-    if raw and all(x.lower() in _OUTPUTS_NONE for x in raw):
-        return []
-    outs = [r for r in (norm(x) for x in raw if x.lower() not in _OUTPUTS_NONE) if r]
-    if outs:
-        return sorted(dict.fromkeys(outs))
-    return sorted(dict.fromkeys(r for r in (norm(x) for x in OUT_ARG.findall(body(script))) if r))
-
-
-def work_refs(script):
-    """Return deduplicated $XP_WORK/<rel> references in script body, ignoring PYTHONPATH/PATH/LD_LIBRARY_PATH assignments."""
-    cleaned = _ENV_PATH_ASSIGN.sub(' ', body(script))
-    return list(dict.fromkeys(r for r in (norm(x) for x in WORK_REF.findall(cleaned)) if r))
-
-
-def inputs_of(script, outputs, code=()):
-    """Infer $XP_WORK paths read by the task (excluding own outputs, redirected writes,
-    and parent directory arguments that contain other referenced paths).
-    Paths under `# code=` are kept because host-generated files may not exist in code snapshots.
-    Returns (all_non_output_refs, inputs)."""
-    refs = work_refs(script)
-    written = written_paths(script)
-    out = [r for r in refs if not under(r, outputs)]
-    roots = refs + list(outputs)
-    return out, [r for r in out if not under(r, written) and not any(x != r and x.startswith(r.rstrip('/') + '/') for x in roots)]
-
-
-# ------------------------------------------------------------------ Remote commands (fed via bash -s stdin)
-OUTPUT_MTIME_SLOP_S = 5
-
-SHA256 = 'H=sha256sum; command -v $H > /dev/null 2>&1 || H="shasum -a 256"'      # macOS up to 14 has only shasum
-WRITTEN = 'written = lambda s: max(s.st_mtime, s.st_ctime)'                      # `cp -p`, `rsync -a` and `tar x` keep an old mtime
-
-
-def manifest_script(items):
-    """Build a remote manifest script for items: (key, base, rels[, allow_partial[, min_mtime[, strict_after[, every_file]]]]).
-    rc=0 ok, 3=missing, 4=base missing, 6=failed the output freshness check. With strict_after, each path needs a file that is newer
-    (every_file: all files have to be), and only those are counted."""
-    import time as _time
-    out = ['set -u', 'export LC_ALL=C', SHA256]
-    for row in items:
-        key, base, rels = row[0], row[1], row[2]
-        allow_partial = bool(row[3]) if len(row) > 3 else False
-        min_mtime = int(row[4]) if len(row) > 4 and row[4] else 0
-        strict_after = float(row[5] or 0) if len(row) > 5 else 0
-        every_file = bool(row[6]) if len(row) > 6 else False
-        pats = ' '.join(rels)             # rels passed SAFE check ([\w.*/-]+); left unquoted so globs expand
-        miss_cond = '[ -z "$L" ]' if allow_partial else '[ -n "$MISS" ] || [ -z "$L" ]'
-        stale_check = ''
-        if strict_after:
-            # The hub and filesystem clocks can differ, and tar can truncate fractional seconds.
-            oldest = strict_after - OUTPUT_MTIME_SLOP_S
-            count = shlex.quote(
-                f"import os, sys\n{WRITTEN}\n"
-                "paths = set(os.fsdecode(sys.stdin.buffer.read()).split(chr(0))) - {''}\n"
-                "new = {p for p in paths if written(os.stat(p)) >= float(sys.argv[1])}\n"
-                "has = lambda r, files: any(p == r or p.startswith(r.rstrip('/') + '/') for p in files)\n"
-                f"print(len(new), *(r for r in sys.argv[2:] if {'has(r, paths - new)' if every_file else 'not has(r, new)'}))\n"
-            )
-            stale_check = (
-                f'X=$(find -L $L $F -print0 | python3 -c {count} {oldest!r} $L) || {{ echo "ITEM {key} $? - 0 0 -"; exit 0; }}\n'
-                f'set -- $X; NEW=$1; shift\n'
-                f'if [ $# -gt 0 ]; then echo "ITEM {key} 6 - 0 0 $(echo $* | tr \' \' \'|\')"; exit 0; fi\n'
-            )
-        elif min_mtime > 0:
-            t_stamp = _time.strftime('%Y%m%d%H%M.%S', _time.gmtime(max(1, min_mtime - 1)))
-            stale_cond = '[ -z "$FRESH" ]' if allow_partial else '[ -n "$STALE" ]'
-            narrow_l = 'L="$FRESH"' if allow_partial else ':'
-            tr_pipe = "tr ' ' '|'"
-            stale_check = (
-                f'TREF=$(mktemp /tmp/xk-mref.XXXXXX 2>/dev/null || mktemp -t xk-mref); '
-                f'TZ=UTC0 touch -t {t_stamp} "$TREF" 2>/dev/null || {{ rm -f "$TREF"; TREF=""; }};\n'
-                f'if [ -n "$TREF" ]; then\n'
-                f'  FRESH=""; STALE=""\n'
-                f'  for r in $L; do\n'
-                f'    if [ -n "$(find -L "$r" $F -newer "$TREF" -print 2>/dev/null | head -n 1)" ]; then FRESH="$FRESH $r"; else STALE="$STALE $r"; fi\n'
-                f'  done\n'
-                f'  rm -f "$TREF"\n'
-                f'  if {stale_cond}; then echo "ITEM {key} 6 - 0 0 $(echo $STALE | {tr_pipe})"; exit 0; fi\n'
-                f'  {narrow_l}\n'
-                f'fi\n'
-            )
-        out.append(f"""(
-cd {qpath(base)} 2>/dev/null || {{ echo "ITEM {key} 4 - 0 0 -"; exit 0; }}
-L=""; MISS=""
-for r in {pats}; do if [ -e "$r" ]; then case " $L " in *" $r "*) ;; *) L="$L $r";; esac; else MISS="$MISS $r"; fi; done
-if {miss_cond}; then echo "ITEM {key} 3 - 0 0 $(echo $MISS | tr ' ' '|')"; exit 0; fi
-set -f; F="-type f -not -path */__pycache__/* -not -name *.pyc"
-{stale_check}S=$(find -L $L $F -print0 | sort -z | xargs -0 -r $H | $H | cut -c1-64)
-B=$(find -L $L $F -print0 | xargs -0 cat | wc -c | tr -d ' ')
-N=${{NEW:-$(find -L $L $F -print0 | sort -zu | tr -cd '\\000' | wc -c | tr -d ' ')}}
-echo "ITEM {key} 0 $S $B $N $(echo $L | tr ' ' '|')"
-)""")
-    return '\n'.join(out) + '\n'
-
-
-def parse_manifest(text):
-    res = {}
-    for line in (text or '').splitlines():
-        p = line.split()
-        if len(p) >= 7 and p[0] == 'ITEM':
-            rels = [] if p[6] == '-' else [x for x in p[6].split('|') if x]
-            res[p[1]] = dict(rc=int(p[2]), sha=p[3] if p[3] != '-' else '', bytes=int(p[4]), files=int(p[5]), rels=rels)
-    return res
-
-
-# ------------------------------------------------------------------ Direct / shared-FS bypass commands
-DIRECT_SSH_OPTS = ('BatchMode=yes', 'ConnectTimeout=15', 'ServerAliveInterval=15', 'ServerAliveCountMax=4',
-                   'StrictHostKeyChecking=accept-new')
-# Connection/auth errors: only checked when inner SSH fails (or outer SSH to client fails),
-# so tar's "Cannot open: Permission denied" is not misclassified as an SSH auth error.
-CONN_ERR = re.compile(r'Permission denied|Connection timed out|Operation timed out|Could not resolve|Connection refused|'
-                      r'No route to host|Network is unreachable|Host key verification failed|Connection closed by|'
-                      r'Connection reset by|kex_exchange_identification|ssh: connect to host')
-
-
-def qrels(rels):
-    """Format rels for shell commands: leave SAFE globs unquoted, shlex-quote anything else."""
-    return ' '.join(r if SAFE.match(r) else shlex.quote(r) for r in rels)
-
-
-def _needs_tar_list(rels):
-    """Use a temporary file list when rels would risk hitting Linux MAX_ARG_STRLEN (E2BIG)."""
-    return len(rels) > 150 or sum(len(r) + 1 for r in rels) > 24000
-
-
-def _tar_c_parts(rels):
-    """Return (setup_sh, tar_cmd, cleanup_sh, uses_list); use a temp manifest with `tar -T` for large lists."""
-    if not _needs_tar_list(rels):
-        return '', f'tar --format=pax -chf - --exclude=__pycache__ --exclude=*.pyc -- {qrels(rels)}', '', False
-    eof = '__XK_TAR_' + os.urandom(6).hex() + '__'
-    body = '\n'.join(str(r).replace('\n', '') for r in rels) + '\n'
-    has_glob = any(any(c in str(r) for c in '*?[') for r in rels)
-    if has_glob:
-        setup = (f'XK_FL=$(mktemp /tmp/xk-tar-XXXXXX); XK_FR=$(mktemp /tmp/xk-tarr-XXXXXX)\n'
-                 f"cat <<'{eof}' > \"$XK_FR\"\n{body}{eof}\n"
-                 f'while IFS= read -r _p; do [ -n "$_p" ] || continue; for _m in $_p; do [ -e "$_m" ] && printf "%s\\n" "$_m"; done; done < "$XK_FR" > "$XK_FL"\n'
-                 f'rm -f "$XK_FR"\n')
-    else:
-        setup = f'XK_FL=$(mktemp /tmp/xk-tar-XXXXXX)\ncat <<\'{eof}\' > "$XK_FL"\n{body}{eof}\n'
-    return setup, 'tar --format=pax -chf - --exclude=__pycache__ --exclude=*.pyc -T "$XK_FL"', 'rm -f "$XK_FL"', True
-
-
-def _untar_cmd(rels, keep=''):
-    """The command that unpacks `rels` below the current directory.
-
-    macOS tar does not unpack through a symlink. One leads from the workspace to a project on the machine that submits its jobs, so
-    this starts behind the last symlink above `rels`."""
-    above = [d for d in os.path.commonpath([os.path.dirname(r) for r in rels]).split('/') if d] if rels else []
-    links = [shlex.quote('/'.join(above[:n])) for n in range(len(above), 0, -1)]
-    if not links:
-        return f'tar -xf -{keep}'
-    find = ' el'.join(f'if [ -L {d} ]; then cd {d} && N=--strip-components={len(above) - i};' for i, d in enumerate(links))
-    return f'(N=; {find} fi && tar -xf - $N{keep})'
-
-
-def qpath(p):
-    """Shell-quote a remote path while preserving ~/ expansion via $HOME."""
-    p = str(p)
-    return '"$HOME"/' + shlex.quote(p[2:]) if p.startswith('~/') else shlex.quote(p)
-
-
-def pid_head(tag, role):
-    """Record the shell's PGID to /tmp/<tag>.<role>.pid for timeout cleanup when PGID == SID (never kill sshd)."""
-    return (f'PF=/tmp/{tag}.{role}.pid; PG=$(ps -o pgid= -p $$ 2>/dev/null | tr -d " "); '
-            f'SI=$(ps -o sid= -p $$ 2>/dev/null | tr -d " "); '
-            f'if [ -n "$PG" ] && [ "$PG" = "$SI" ]; then echo "$PG" > "$PF"; fi\n')
-
-
-def counter_cmd(tag, bps=0):
-    """Inline stdin->stdout byte counter emitting 'XKP <bytes>' every 2s to stderr (with optional bps rate limit)."""
-    code = ('import sys,time\n'
-            'i,o,e=sys.stdin.buffer,sys.stdout.buffer,sys.stderr\n'
-            'L=float(sys.argv[1]);n=0;t=0.0;t0=time.time()\n'
-            'while 1:\n'
-            ' b=i.read1(262144)\n'
-            ' if not b:break\n'
-            ' o.write(b);n+=len(b)\n'
-            ' if time.time()-t>=2:o.flush();e.write("XKP %d\\n"%n);e.flush();t=time.time()\n'
-            ' if L>0:\n'
-            '  g=n/L-(time.time()-t0)\n'
-            '  if g>0:time.sleep(min(g,5.0))\n'
-            'o.flush();e.write("XKP %d END\\n"%n);e.flush()\n')
-    return f'python3 -u -c {shlex.quote(code)} {int(bps or 0)} {tag}'
-
-
-_DELTA_TAR_CODE = r"""import io,json,math,os,re,struct,sys,tarfile
-import numpy as np
-M=b"XKTD\x01";DT={"uint8":1,"int8":1,"bool":1,"uint16":2,"int16":2,"float16":2,"bfloat16":2,"uint32":4,"int32":4,"float32":4};mode=sys.argv[1];idx_c={}
-def enc_s(raw,items):
- mv=memoryview(raw);L=mv.nbytes;out=bytearray(mv);ops=[]
- for it in sorted(items,key=lambda r:int(r.get("offset",0))):
-  o,nb=int(it.get("offset",0)),int(it.get("nbytes",0));esz=DT.get(str(it.get("dtype","")),0);sh=it.get("shape")
-  if esz not in (1,2,4) or not isinstance(sh,(list,tuple)) or len(sh)<2:continue
-  dm=[int(x) for x in sh]
-  if any(x<=0 for x in dm) or max(dm)<8 or math.prod(dm)*esz!=nb or o<0 or o+nb>L:continue
-  ud={1:np.uint8,2:np.uint16,4:np.uint32}[esz];ax=int(np.argmax(dm));u=np.frombuffer(mv[o:o+nb],dtype=ud).reshape(dm);d=u.copy()
-  sc,sp=[slice(None)]*len(dm),[slice(None)]*len(dm);sc[ax],sp[ax]=slice(1,None),slice(0,-1);d[tuple(sc)]=u[tuple(sc)]-u[tuple(sp)]
-  out[o:o+nb]=d.view(np.uint8).reshape(-1,esz).T.tobytes() if esz>1 else d.tobytes();ops.append([o,nb,esz,ax,dm])
- h=json.dumps({"orig_len":L,"ops":ops},separators=(",",":")).encode();return M+struct.pack("<I",len(h))+h+bytes(out)
-def dec_s(blob):
- mv=memoryview(blob);hl=struct.unpack("<I",mv[5:9])[0];meta=json.loads(mv[9:9+hl].tobytes().decode());buf=bytearray(mv[9+hl:])
- for o,nb,esz,ax,dm in meta["ops"]:
-  ud={1:np.uint8,2:np.uint16,4:np.uint32}[int(esz)];sl=memoryview(buf)[o:o+nb]
-  d=np.frombuffer(sl,dtype=np.uint8).reshape(esz,-1).T.copy().view(ud).reshape(dm) if esz>1 else np.frombuffer(sl,dtype=ud).reshape(dm)
-  buf[o:o+nb]=np.cumsum(d,axis=int(ax),dtype=ud).tobytes()
- return bytes(buf)
-with tarfile.open(fileobj=sys.stdin.buffer,mode="r|") as tin,tarfile.open(fileobj=sys.stdout.buffer,mode="w|") as tout:
- for ti in tin:
-  f=tin.extractfile(ti) if ti.isfile() else None
-  if f is None:tout.addfile(ti);continue
-  raw=f.read()
-  if mode=="enc" and re.search(r"(^|/)shard-\d{5}\.bin$",ti.name):
-   dn=os.path.dirname(ti.name) or ".";ip=os.path.join(dn,"index.json")
-   if ip not in idx_c:
-    try:
-     doc=json.load(open(ip,"rb"));bs={}
-     for x in doc.get("items") or []:bs.setdefault(int(x["shard"]),[]).append(x)
-     idx_c[ip]=({s["file"]:i for i,s in enumerate(doc.get("shards") or [])},bs)
-    except Exception:idx_c[ip]=({}, {})
-   sf,bs=idx_c[ip];bn=os.path.basename(ti.name)
-   if bn in sf:
-    raw=enc_s(raw,bs.get(sf[bn],[]));ti.name=ti.name+".__xktd__";ti.size=len(raw)
-  elif mode=="dec" and ti.name.endswith(".__xktd__") and raw[:5]==M:
-   raw=dec_s(raw);ti.name=ti.name[:-9];ti.size=len(raw)
-  tout.addfile(ti,io.BytesIO(raw))
-"""
-
-
-def delta_tar_cmd(mode, py='python3'):
-    return f'{shlex.quote(py)} -c {shlex.quote(_DELTA_TAR_CODE)} {mode}'
-
-
-PS_TAIL = ('S=("${PIPESTATUS[@]}"); echo "XKD_PS ${S[*]}" >&2\n'
-           'for s in "${S[@]}"; do [ "$s" = 0 ] || exit "$s"; done; exit 0\n')
-
-
-def direct_kill_script(tag):
-    """Kill all processes for a direct transfer tag on a host (PGID TERM -> 2s -> KILL, then pkill -f fallback)."""
-    pat = f'[{tag[0]}]{tag[1:]}'
-    return (f'for f in /tmp/{tag}.*.pid; do [ -s "$f" ] || continue; p=$(cat "$f"); '
-            f'case "$p" in ""|*[!0-9]*|0|1) continue;; esac; kill -TERM -- "-$p" 2>/dev/null; done\n'
-            f'sleep 2\n'
-            f'for f in /tmp/{tag}.*.pid; do [ -e "$f" ] || continue; p=$(cat "$f" 2>/dev/null); '
-            f'case "$p" in ""|*[!0-9]*|0|1) ;; *) kill -KILL -- "-$p" 2>/dev/null;; esac; rm -f "$f"; done\n'
-            f'pkill -KILL -f "{pat}" 2>/dev/null; true\n')
-
-
-def aside_script(base, rels, ts):
-    """Move existing differing destination paths aside to <rel>.pre-xk-<ts> without deleting anything."""
-    q = ' '.join(shlex.quote(r) for r in rels)
-    return (f'set -eu\nmkdir -p {qpath(base)}\ncd {qpath(base)}\n'
-            f'for r in {q}; do if [ -e "$r" ] || [ -L "$r" ]; then mv "$r" "$r.pre-xk-{ts}"; echo "ASIDE $r"; fi; done\n')
-
-
-def remote_wrap_cmd(cmd: str, timeout: float, tag: str) -> str:
-    """Wrap remote SSH commands in a bounded timeout process group writing /tmp/<tag>.pgid.
-    Preserves stdin/stdout untouched for bash -s and binary tar/zstd streams."""
-    t_sec = max(5, int(math.ceil(float(timeout or 600))) + 5)
-    inner = (
-        'PF="/tmp/$0.pgid"; '
-        'PG=$(ps -o pgid= -p $$ </dev/null 2>/dev/null | tr -d " "); '
-        'SI=$(ps -o sid= -p $$ </dev/null 2>/dev/null | tr -d " "); '
-        'case "$PG" in ""|*[!0-9]*|0|1) ;; *) '
-        'if [ "$PG" = "$PPID" ] || [ "$PG" = "$$" ] || [ "$PG" = "$SI" ]; then printf "%s\\n" "$PG" > "$PF"; fi;; esac; '
-        'trap \'rm -f "$PF"\' EXIT\n'
-        + cmd
-    )
-    from .remote_exec import bounded_command
-    return bounded_command(f'export XK_RTOK={shlex.quote(tag)}\n' + inner, t_sec,
-                           tag=tag, kill_after=30)
-
-
-def remote_reap_script(tag: str) -> str:
-    """Reap timed-out or stalled remote commands owned by our UID matching the tag/PGID."""
-    pat = f'[{tag[0]}]{tag[1:]}'
-    q_pf = shlex.quote(f'/tmp/{tag}.pgid')
-    return (
-        f'u=$(id -u); pf={q_pf}; pg=""\n'
-        'if [ -s "$pf" ]; then pg=$(tr -d " \\n\\r" < "$pf" 2>/dev/null || true); fi\n'
-        'case "$pg" in ""|*[!0-9]*|0|1) pg="";; esac\n'
-        'if [ -n "$pg" ]; then pkill -TERM -u "$u" -g "$pg" . 2>/dev/null || kill -TERM -"$pg" 2>/dev/null || true; fi\n'
-        f'pkill -TERM -u "$u" -f "{pat}" 2>/dev/null || true\n'
-        'for _i in 1 2 3 4 5 6; do\n'
-        '  alive=0\n'
-        '  if [ -n "$pg" ] && kill -0 -"$pg" 2>/dev/null; then alive=1; fi\n'
-        f'  if pgrep -u "$u" -f "{pat}" >/dev/null 2>&1; then alive=1; fi\n'
-        '  [ "$alive" = 0 ] && break\n'
-        '  sleep 0.25\n'
-        'done\n'
-        'if [ -n "$pg" ]; then pkill -KILL -u "$u" -g "$pg" . 2>/dev/null || kill -KILL -"$pg" 2>/dev/null || true; fi\n'
-        f'pkill -KILL -u "$u" -f "{pat}" 2>/dev/null || true\n'
-        'rm -f "$pf" 2>/dev/null || true\n'
-    )
-
-
-# ------------------------------------------------------------------ Runner
-class Runner:
-    """Subprocess/SSH runner (BatchMode) with rate-limited pipe(). It uses a connection that the user's terminals share (ControlMaster) only for
-    servers that refuse one of its own, as x_sched/cluster/connections.py does.
-    Each child runs in its own session so aborts kill the whole process group (SIGTERM -> 3s -> SIGKILL)."""
-    SSH = ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=20', '-o', 'LogLevel=ERROR', '-o', 'ClearAllForwardings=yes',
-           '-o', 'ServerAliveInterval=30']
-
-    stall_s = float(os.environ.get('XK_RELAY_STALL_S', '300'))   # Abort stalled pipes with no bytes for this long (0 disables)
-    ssh_pace_s = float(os.environ.get('XK_SSH_PACE_S', '0.5'))
-    _pace_lock = threading.Lock()
-    _pace_last: dict[str, float] = {}
-    use_shared: set[str] = set()
-
-    def argv(self, alias, cmd='bash -s'):
-        return ['bash', '-c', cmd] if not alias else [*self.SSH, alias, cmd]
-
-    def _pace_ssh(self, argv):
-        if not argv or argv[0] != 'ssh' or self.ssh_pace_s <= 0 or len(argv) < 2:
-            return
-        alias = argv[-2]
-        gate = alias.split('-', 1)[0] if re.search(r'-(h200|nas)$', alias) else alias
-        with self._pace_lock:
-            now = time.monotonic()
-            wait = self.ssh_pace_s - (now - self._pace_last.get(gate, 0.0))
-            if wait > 0:
-                time.sleep(min(wait, 2.0))
-            self._pace_last[gate] = time.monotonic()
-
-    def _spawn(self, argv, stdin, env=None):
-        self._pace_ssh(argv)
-        if not argv or argv[0] != 'ssh':
-            run_env = dict(os.environ if env is None else env)
-            local_bin = os.path.expanduser('~/.local/bin')
-            cur_path = run_env.get('PATH', '')
-            if local_bin and local_bin not in cur_path.split(os.pathsep):
-                run_env['PATH'] = f'{local_bin}{os.pathsep}{cur_path}' if cur_path else local_bin
-            env = run_env
-        return subprocess.Popen(argv, stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                env=env, start_new_session=True)
-
-    def _killpg(self, p):
-        try:
-            pgid = os.getpgid(p.pid)
-            os.killpg(pgid, signal.SIGTERM)
-        except (ProcessLookupError, OSError):
-            return
-        for _ in range(30):                       # Wait up to 3s for graceful exit
-            if p.poll() is not None:
-                return
-            time.sleep(0.1)
-        try:
-            os.killpg(pgid, signal.SIGKILL)
-        except (ProcessLookupError, OSError):
-            pass
-
-    def _prepare_ssh(self, argv, timeout):
-        if argv and argv[0] == 'ssh' and len(argv) >= 3:
-            tag = 'xkr-' + os.urandom(6).hex()
-            *ssh, alias, cmd = argv
-            return [*ssh, *self._own(alias), alias, remote_wrap_cmd(cmd, timeout, tag)], alias, tag
-        return argv, '', ''
-
-    def _own(self, alias):
-        return () if alias in self.use_shared else connections.OWN
-
-    @staticmethod
-    def _close_pipes(p):
-        for f in (p.stdin, p.stdout, p.stderr):
-            if f is not None:
-                try:
-                    f.close()
-                except OSError:
-                    pass
-
-    def _reap_remote(self, alias, tag):
-        """Best-effort remote process-group cleanup after local timeout/stall (scoped to current UID and tag, <=15s)."""
-        if not alias or not tag:
-            return
-        from .remote_exec import bounded_command
-        cmd = ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5', *self._own(alias), alias, bounded_command('bash -s', 12)]
-        try:
-            p = self._spawn(cmd, subprocess.PIPE)
-        except OSError:
-            return
-        try:
-            p.communicate(input=remote_reap_script(tag).encode(), timeout=15)
-        except subprocess.TimeoutExpired:
-            self._killpg(p)
-        except OSError:
-            pass
-        finally:
-            self._close_pipes(p)
-
-    def run(self, argv, input=None, timeout=600, env=None):
-        is_ssh = bool(argv and argv[0] == 'ssh')
-        max_tries = 3 if is_ssh else 1
-        for attempt in range(1, max_tries + 1):
-            t0 = time.monotonic()
-            w_argv, alias, tag = self._prepare_ssh(argv, timeout)
-            try:
-                p = self._spawn(w_argv, subprocess.PIPE if input is not None else None, env=env)
-            except OSError as e:
-                return -1, '', repr(e)[:300]
-            try:
-                out, err = p.communicate(input=input.encode() if input is not None else None, timeout=timeout)
-                rc = p.returncode
-                err_s = err.decode(errors='replace')[-800:]
-                if rc == 255 and connections.DENIED.search(err_s):      # again at once would only bring the server closer to locking us out
-                    if alias in self.use_shared or connections.ask_shared('ssh', 'check', alias):
-                        return rc, '', err_s
-                    self.use_shared.add(alias)
-                    return self.run(argv, input, timeout, env)
-                if (rc == 255 and attempt < max_tries and (time.monotonic() - t0) < min(30.0, timeout * 0.5)
-                        and (CONN_ERR.search(err_s) or '198.18.' in err_s)):
-                    time.sleep(0.8 * attempt)
-                    continue
-                return rc, out.decode(errors='replace'), err_s
-            except subprocess.TimeoutExpired:
-                self._killpg(p)
-                self._close_pipes(p)
-                self._reap_remote(alias, tag)
-                return -9, '', f'timeout after {timeout}s'
-
-    def pipe(self, src_argv, dst_argv, bps, timeout, src_input=None, dst_input_prefix=None, env=None):
-        """Stream src stdout -> dst stdin with optional bps cap; kills both process groups and reaps remotes on abort."""
-        t0, n = time.time(), 0
-        w_src, s_alias, s_tag = self._prepare_ssh(src_argv, timeout)
-        w_dst, d_alias, d_tag = self._prepare_ssh(dst_argv, timeout)
-        try:
-            src = self._spawn(w_src, subprocess.PIPE if src_input else subprocess.DEVNULL, env=env)
-            dst = self._spawn(w_dst, subprocess.PIPE)
-        except OSError as e:
-            return -1, 0, 0.0, repr(e)[:300]
-        if src_input:
-            threading.Thread(target=lambda: (src.stdin.write(src_input.encode()), src.stdin.close()), daemon=True).start()
-        err = ''
-        prog, stalled, fin = [time.time()], [], threading.Event()
-
-        def watchdog():                  # Abort hung SSH pipes that stop making byte progress
-            while not fin.wait(min(10.0, max(0.2, self.stall_s / 3 if self.stall_s else 10.0))):
-                if self.stall_s and time.time() - prog[0] > self.stall_s:
-                    stalled.append(time.time() - prog[0])
-                    self._killpg(src); self._killpg(dst)
-                    return
-        threading.Thread(target=watchdog, daemon=True).start()
-        try:
-            if dst_input_prefix:
-                dst.stdin.write(dst_input_prefix.encode())
-            while True:
-                if time.time() - t0 > timeout:
-                    err = f'timeout after {timeout}s'
-                    break
-                b = src.stdout.read1(1 << 18) if hasattr(src.stdout, 'read1') else src.stdout.read(1 << 18)
-                if not b:
-                    break
-                dst.stdin.write(b)
-                n += len(b)
-                prog[0] = time.time()
-                if bps and bps > 0:              # Token bucket: keep cumulative bytes <= bps * elapsed
-                    lag = n / bps - (time.time() - t0)
-                    if lag > 0:
-                        time.sleep(min(lag, 5.0))
-        except (BrokenPipeError, OSError) as e:
-            err = err or repr(e)[:200]
-        finally:
-            fin.set()
-            try:
-                dst.stdin.close()
-            except OSError:
-                pass
-        need_remote_reap = bool(stalled) or ('timeout' in (err or ''))
-        if stalled:
-            err = f'stall: no progress for {stalled[0]:.0f}s ({n} B transferred); aborted for retry'
-        if err:
-            self._killpg(src); self._killpg(dst)
-            try:
-                src.wait(timeout=10); dst.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                pass
-        else:
-            try:
-                # Source finished; destination unpack/flush should not hang beyond stall_s
-                rd = dst.wait(timeout=max(60, min(timeout - (time.time() - t0), self.stall_s or float('inf'))))
-                rs = src.wait(timeout=60)
-            except subprocess.TimeoutExpired:
-                self._killpg(src); self._killpg(dst)
-                need_remote_reap = True
-                rd = rs = -9
-                err = err or 'timeout waiting for ssh to exit'
-            if not err and (rs or rd):
-                err = f'rc src={rs} dst={rd}: {src.stderr.read().decode(errors="replace")[-300:]} | {dst.stderr.read().decode(errors="replace")[-300:]}'
-        if need_remote_reap:
-            self._reap_remote(s_alias, s_tag)
-            self._reap_remote(d_alias, d_tag)
-        for f in (src.stdout, src.stderr, dst.stdout, dst.stderr):
-            try:
-                f.close()
-            except OSError:
-                pass
-        return (0 if not err else 1), n, time.time() - t0, err
-
-    def direct(self, argv, timeout, input=None):
-        """Run a bypass transfer on a client host, monitoring 'XKP <n>' progress on stderr.
-        Aborts and reaps on stall_s without progress or total timeout. Returns dict(rc, bytes, secs, err, stalled, timeout, ps)."""
-        t0 = time.time()
-        w_argv, alias, rtag = self._prepare_ssh(argv, timeout)
-        try:
-            p = self._spawn(w_argv, subprocess.PIPE if input is not None else subprocess.DEVNULL)
-        except OSError as e:
-            return dict(rc=-1, bytes=0, secs=0.0, err=repr(e)[:300], stalled=0.0, timeout=False, ps=None)
-        if input is not None:
-            def _feed():
-                try:
-                    p.stdin.write(input.encode() if isinstance(input, str) else input)
-                    p.stdin.close()
-                except OSError:
-                    pass
-            threading.Thread(target=_feed, daemon=True).start()
-        st = dict(n=0, t=time.time(), end=None, ps=None)
-        tail = []
-
-        def reader():
-            for raw in iter(p.stderr.readline, b''):
-                line = raw.decode(errors='replace').rstrip('\r\n')
-                if line.startswith('XKP '):
-                    parts = line.split()
-                    try:
-                        v = int(parts[1])
-                    except (IndexError, ValueError):
-                        continue
-                    if v > st['n']:
-                        st['n'], st['t'] = v, time.time()
-                    if 'END' in parts[2:]:
-                        st['end'] = time.time()
-                elif line.startswith('XKD_PS '):
-                    st['ps'] = [int(x) for x in line.split()[1:] if x.lstrip('-').isdigit()]
-                else:
-                    tail.append(line)
-                    del tail[:-40]
-        th = threading.Thread(target=reader, daemon=True)
-        th.start()
-        threading.Thread(target=lambda: p.stdout.read(), daemon=True).start()   # Drain stdout to prevent blocking
-        stalled, tmo = 0.0, False
-        step = min(1.0, max(0.05, (self.stall_s or 10.0) / 10))
-        while p.poll() is None:
-            time.sleep(step)
-            now = time.time()
-            if now - t0 > timeout:
-                tmo = True
-                break
-            if st['end'] is not None:                # Payload finished; cap remote finalization wait to max(60, stall_s)
-                if now - st['end'] > max(60.0, self.stall_s or 0.0):
-                    stalled = now - st['t']
-                    break
-            elif self.stall_s and now - st['t'] > self.stall_s:
-                stalled = now - st['t']
-                break
-        if p.poll() is None:
-            self._killpg(p)
-        try:
-            p.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            pass
-        if stalled or tmo:
-            self._reap_remote(alias, rtag)
-        th.join(timeout=5)
-        for f in (p.stdout, p.stderr):
-            try:
-                f.close()
-            except OSError:
-                pass
-        err = '\n'.join(tail)[-800:]
-        if stalled:
-            err = f'stall: no progress for {stalled:.0f}s ({st["n"]} B transferred); aborted | {err[-300:]}'
-        elif tmo:
-            err = f'timeout after {timeout}s | {err[-300:]}'
-        rc = p.returncode if p.returncode is not None else -9
-        return dict(rc=rc if not (stalled or tmo) else (rc or -9), bytes=st['n'], secs=time.time() - t0, err=err,
-                    stalled=stalled, timeout=tmo, ps=st['ps'])
-
-
-# ------------------------------------------------------------------ Relay coordinator
+import hashlib
+import json
+import math
+import os
+import re
+import shlex
+import socket
+import threading
+import time
+import unicodedata
+
+from ..cluster import cluster_json
+from . import relay_commands, relay_drive, relay_runner, resumable_transfer as _transfer
 
 SMALL_BYTES = 64 * 2**20
 URGENT_PURPOSES = ('stage', 'manual')
@@ -672,7 +44,7 @@ def job_order(job):
     return (urgent, small, job.get('t_submit', 0.0))
 
 
-class Relay:
+class Relay(relay_drive.RelayDriveMixin):
     direct, shared = {}, {}                                  # Class defaults so partially constructed test instances can still pump()
     eph, via_drive, drive_hub, local_pools = {}, frozenset(), False, frozenset({'pool:hub'})
 
@@ -689,7 +61,7 @@ class Relay:
         if self.hub_host and not self.inline and socket.gethostname() != self.hub_host:
             self.enabled = False
             self.block_reason = f'relay must run on hub host {self.hub_host}; this host is {socket.gethostname()} (disabled)'
-        self.runner = runner or Runner()
+        self.runner = runner or relay_runner.Runner()
         self.deliver = deliver or (lambda job: None)
         self.xk_dir = xk_dir or os.path.dirname(os.path.abspath(__file__))
         self.max_link = int(rc.get('max_per_link', 2))
@@ -974,61 +346,6 @@ class Relay:
             self.pending[job['key']] = job
             return True
 
-    _REMOTE_DRIVE_BAD_RE = re.compile(
-        r'198\.18\.|proxyconnect|Connection refused|Connection closed by|Connection reset by|'
-        r'TLS handshake|dial tcp 127\.0\.0\.1:|oauth2|token expired|invalid_grant|'
-        r'fatal error:|SIGSEGV|SIGABRT|runtime:\s+failed|\brdx\s+0x|\brsp\s+0x|'
-        r'automated queries|429\s+too\s+many|http\s+error\s+429|too\s+many\s+requests|unusual\s+traffic',
-        re.I,
-    )
-    _GO_CRASH_RE = re.compile(
-        r'fatal error:|panic:|SIGSEGV|SIGABRT|runtime:\s+(?:failed|out of memory|throw)|'
-        r'^\s*(?:r(?:ax|bx|cx|dx|di|si|bp|sp|8|9|1[0-5])|rip|eflags)\s+0x[0-9a-f]+',
-        re.I | re.M,
-    )
-    _REG_LINE_RE = re.compile(
-        r'^\s*(?:(?:r(?:ax|bx|cx|dx|di|si|bp|sp|8|9|1[0-5])|rip|eflags|cs|fs|gs)\s+0x[0-9a-f]+|0x[0-9a-f]{6,})\s*$',
-        re.I,
-    )
-    _EGRESS_429_RE = re.compile(
-        r'automated\s+queries|we.?re\s+sorry.*automated|unusual\s+traffic|'
-        r'(?:429|too\s+many\s+requests).*(?:sorry|automated|google|captcha|abuse)|'
-        r'http\s+error\s+429|429\s+too\s+many\s+requests',
-        re.I | re.S,
-    )
-
-    @classmethod
-    def summarize_rclone_err(cls, err, max_len=240):
-        """Convert raw Go/rclone register dumps into a readable node_fault headline instead of hex registers."""
-        txt = str(err or '').strip()
-        if not txt:
-            return ''
-        if cls._GO_CRASH_RE.search(txt):
-            lines = [ln.strip() for ln in txt.splitlines() if ln.strip()]
-            head = [ln for ln in lines if re.search(r'fatal error:|panic:|SIGSEGV|SIGABRT|runtime:|cannot allocate|cannot create|killed', ln, re.I)]
-            if not head:
-                head = [ln for ln in lines if not cls._REG_LINE_RE.match(ln)]
-            summary = ' | '.join(head[:2]) if head else 'Go runtime crash (register dump stripped)'
-            return f'rclone_crash(node_fault): {summary}'[:max_len]
-        return txt[-max_len:]
-
-    @classmethod
-    def is_egress_429_err(cls, err):
-        """Return True for Google anti-abuse HTTP 429 ('Sorry... automated queries') tied to a proxy egress IP."""
-        return bool(cls._EGRESS_429_RE.search(str(err or '')))
-
-    def _remote_drive_healthy(self, pool):
-        bad = getattr(self, '_bad_remote_drive', None) or {}
-        return self.clock() >= float(bad.get(pool, 0.0))
-
-    def _note_remote_drive_err(self, pool, err):
-        if pool and self._REMOTE_DRIVE_BAD_RE.search(str(err or '')):
-            bad = self.__dict__.setdefault('_bad_remote_drive', {})
-            rc = getattr(self, 'rc', None) or {}
-            bad[pool] = self.clock() + float(rc.get('remote_drive_cooldown_s', 1800.0))
-            return True
-        return False
-
     def ssh_gate_of(self, pool):
         local_pools = getattr(self, 'local_pools', None) or ()
         if not pool or pool in local_pools or pool == 'pool:drive':
@@ -1052,33 +369,6 @@ class Relay:
             if g:
                 gs.add(g)
         return gs
-
-    def drive_cfg(self, pool):
-        """Return rclone config for `pool`: {'local': True} on local_pools, rclone_on, drive_ephemeral, or None."""
-        if pool in self.local_pools:
-            return dict(local=True)
-        if not self._remote_drive_healthy(pool):
-            return None
-        on = (getattr(self, 'drive', None) or {}).get('dst', {}).get(pool)
-        if on:
-            return dict(on, ephemeral=False)
-        e = self.eph.get(pool)
-        return dict(e, ephemeral=True) if e else None
-
-    def hub_drive_job(self, job):
-        """Return True when a copy job can transfer directly via Drive between two rclone-capable pools."""
-        return (self.drive_hub and not job.get('no_drive') and job.get('kind') == 'copy' and job.get('src') != job.get('dst')
-                and self.drive_cfg(job.get('src')) is not None and self.drive_cfg(job.get('dst')) is not None)
-
-    def dst_pulls(self, job):
-        """Return True when a Drive source job can be pulled directly by a healthy rclone-capable destination."""
-        dst = job.get('dst')
-        return job.get('kind') == 'drive' and self._remote_drive_healthy(dst) and (dst in self.drive.get('dst', {}) or dst in self.eph)
-
-    def src_pushes_drive(self, job):
-        src = job.get('src')
-        return (job.get('kind') == 'drive_push' and self.drive_cfg(src) is not None
-                and self._allow_remote_drive_upload(src, int(job.get('bytes') or 0)))
 
     def cap_link(self, job):
         """Return the (src, dst) pair used for concurrency accounting (Drive-relayed transfers count against src->pool:drive)."""
@@ -1200,14 +490,14 @@ class Relay:
     def measure(self, pool, items, timeout=900):
         """Measure items [(key, root, rels[, ...])] on `pool` in one SSH call; returns {key: {rc, sha, bytes, files, rels}}."""
         alias = (self.pools.get(pool) or {}).get('ssh')
-        script = manifest_script([
+        script = relay_commands.manifest_script([
             (r[0], self.base(pool, r[1]) or '/nonexistent', r[2],
              bool(r[3]) if len(r) > 3 else False,
              int(r[4]) if len(r) > 4 and r[4] else 0, *r[5:7])
             for r in items
         ])
         rc, out, err = self.runner.run(self.runner.argv(alias), input=script, timeout=timeout)
-        res = parse_manifest(out)
+        res = relay_commands.parse_manifest(out)
         if rc and not res:
             raise RuntimeError(f'measure on {pool} rc={rc}: {err[-200:]}')
         return res
@@ -1282,7 +572,7 @@ class Relay:
             return res
         ts = time.strftime('%Y%m%d%H%M%S', time.localtime(self.clock()))
         if not add_only and pre.get('rc') in (0, 3):
-            rc, out, err = self.runner.run(self.runner.argv(da), input=aside_script(db, rels, ts), timeout=300)
+            rc, out, err = self.runner.run(self.runner.argv(da), input=relay_commands.aside_script(db, rels, ts), timeout=300)
             if rc:
                 return dict(ok=False, err=f'move-aside on {dst} failed: {err[-200:]}')
         if rkind == 'shared':
@@ -1293,13 +583,13 @@ class Relay:
             if job.get('delta'):
                 pys, pyd = self.py_np_of(src), self.py_np_of(dst)
                 if pys and pyd:
-                    enc = f"{delta_tar_cmd('enc', pys)} | {enc}"
-                    dec = f"{dec} | {delta_tar_cmd('dec', pyd)}"
+                    enc = f"{relay_commands.delta_tar_cmd('enc', pys)} | {enc}"
+                    dec = f"{dec} | {relay_commands.delta_tar_cmd('dec', pyd)}"
                     cz = cz + '+tdelta'
-        tar_setup, tar_c, tar_clean, uses_tar_list = _tar_c_parts(rels)
+        tar_setup, tar_c, tar_clean, uses_tar_list = relay_commands._tar_c_parts(rels)
         # Use --skip-old-files instead of --keep-old-files so partial retries skip existing files without exiting 2;
         # post-transfer SHA verification catches any content discrepancy.
-        untar = _untar_cmd(rels, ' $K' if add_only else '')
+        untar = relay_commands._untar_cmd(rels, ' $K' if add_only else '')
         probe = ('K=$(tar --skip-old-files -cf /dev/null /dev/null 2>/dev/null && echo --skip-old-files || echo -k); '
                  if add_only else '')                     # GNU tar uses --skip-old-files; bsdtar uses -k
         resumed = None
@@ -1327,13 +617,13 @@ class Relay:
             if rc:
                 return dict(ok=False, err=f'transfer {src}->{dst} (via drive): {err}', bytes=n, secs=secs, route='drive')
         else:
-            d_cmd = f'{probe}mkdir -p {qpath(db)} && cd {qpath(db)} && {dec} | {untar}'
+            d_cmd = f'{probe}mkdir -p {relay_commands.qpath(db)} && cd {relay_commands.qpath(db)} && {dec} | {untar}'
             if uses_tar_list:
-                s_script = f'set -o pipefail\ncd {qpath(sb)} || exit 3\n{tar_setup}trap {shlex.quote(tar_clean)} EXIT\n{tar_c} | {enc}\n'
+                s_script = f'set -o pipefail\ncd {relay_commands.qpath(sb)} || exit 3\n{tar_setup}trap {shlex.quote(tar_clean)} EXIT\n{tar_c} | {enc}\n'
                 rc, n, secs, err = self.runner.pipe(self.runner.argv(sa, 'bash -s'), self.runner.argv(da, d_cmd),
                                                     self.hub_bps_cap(src, dst), self.timeout_s, src_input=s_script)
             else:
-                s_cmd = f'cd {qpath(sb)} && {tar_c} | {enc}'
+                s_cmd = f'cd {relay_commands.qpath(sb)} && {tar_c} | {enc}'
                 rc, n, secs, err = self.runner.pipe(self.runner.argv(sa, s_cmd), self.runner.argv(da, d_cmd),
                                                     self.hub_bps_cap(src, dst), self.timeout_s)
             if rc:
@@ -1367,7 +657,7 @@ class Relay:
         freeze = (
             f'set -euo pipefail\n{prep}if [ ! -f {packed} ]; then\n'
             f'TMP=$(mktemp "$S/bundle.XXXXXXXX"); trap {cleanup} EXIT\n'
-            f'cd {qpath(sb)}\n{tar_setup}{tar_c} | {enc} > "$TMP"\n'
+            f'cd {relay_commands.qpath(sb)}\n{tar_setup}{tar_c} | {enc} > "$TMP"\n'
             f'mv -f "$TMP" {packed}\nfi\n'
             f'wc -c < {packed}\n{_transfer.stream_sha(packed)}\n'
         )
@@ -1397,7 +687,7 @@ class Relay:
             )
         if rc:
             return rc, n, secs, err, fallback
-        extract = (f'set -o pipefail; {probe}mkdir -p {qpath(db)} && cd {qpath(db)} '
+        extract = (f'set -o pipefail; {probe}mkdir -p {relay_commands.qpath(db)} && cd {relay_commands.qpath(db)} '
                    f'&& {dec} < {part} | {untar}')
         rc, _, err = self.runner.run(self.runner.argv(da, 'bash -c ' + q(extract)), timeout=self.timeout_s)
         if not rc:
@@ -1405,269 +695,27 @@ class Relay:
                 self.runner.run(self.runner.argv(alias, f'rm -f {path}'), timeout=60)
         return rc, n, secs, err, False
 
-    def _resume_via_drive(self, src, dst, sa, da, packed, part, sha, size):
-        """Use content-addressed 32 MiB segments so either leg can resume."""
-        q = shlex.quote
-        scfg, dcfg = self.drive_cfg(src) or {}, self.drive_cfg(dst) or {}
-        tdir = dcfg.get('tmp') or self.rc.get('drive_tmp') or 'phd-data/_system/xk-relay-tmp'
-        route_id = hashlib.sha256(f'{src}->{dst}:{part}'.encode()).hexdigest()[:16]
-        remote = f"{self.drive['remote']}:{tdir}/segments-{route_id}-{sha}"
-        local = f"{q(self.drive['rclone'])} --config {q(self.drive['conf'])}"
-        env = self._local_drive_env()
-        chunk = DRIVE_SEGMENT_BYTES
-        n_chunks = (size + chunk - 1) // chunk
-        start = time.monotonic()
-
-        def rclone_on(cfg):
-            return (''.join(f'{k}={q(v)} ' for k, v in (cfg.get('env') or {}).items())
-                    + f"{q(cfg.get('rclone', 'rclone'))} --config {q(cfg['conf'])}")
-
-        rc, out, _ = self.runner.run(self.runner.argv('', f'{local} lsf --files-only --format ps --separator " " {q(remote)}'),
-                                     timeout=120, env=env)
-        existing = dict(line.split() for line in out.splitlines() if len(line.split()) == 2) if rc == 0 else {}
-        from_source = (self.drive_hub and scfg and not scfg.get('local')
-                       and self._allow_remote_drive_upload(src, size) and self._eph_push(src))
-        for index in range(n_chunks):
-            length = min(chunk, size - index * chunk)
-            name = f'{index:06d}'
-            if existing.get(name) == str(length):
-                continue
-            block = f'dd if={packed} bs={chunk} skip={index} count=1 2>/dev/null'
-            obj = q(f'{remote}/{name}')
-            if from_source:
-                command = f'set -o pipefail; {block} | {rclone_on(scfg)} rcat --size {length} {obj}'
-                rc, _, err = self.runner.run(self.runner.argv(sa, 'bash -c ' + q(command)), timeout=self.timeout_s)
-                if rc and not self._note_remote_drive_err(src, err):
-                    return rc, 0, time.monotonic() - start, f'Drive upload segment {name}: {err[-250:]}'
-                if rc:
-                    from_source = False
-            if not from_source:
-                rc, _, _, err = self.runner.pipe(
-                    self.runner.argv(sa, block), self.runner.argv('', f'{local} rcat --size {length} {obj}'),
-                    self.hub_bps_cap(src, 'pool:drive'), self.timeout_s, env=env,
-                )
-                if rc:
-                    return rc, 0, time.monotonic() - start, f'Drive upload segment {name}: {err[-250:]}'
-
-        def download_command(rclone, offset):
-            first, skip = divmod(offset, chunk)
-            commands = []
-            for index in range(first, n_chunks):
-                obj = q(f'{remote}/{index:06d}')
-                commands.append(f'{rclone} cat --offset {skip if index == first else 0} {obj} || exit $?')
-            return '\n'.join(commands)
-
-        remote_download = None
-        retry_through_hub = False
-        if dcfg and not dcfg.get('local') and self._eph_push(dst):
-            def remote_download(offset, sink):
-                nonlocal retry_through_hub
-                cmd = f'set -o pipefail; (\n{download_command(rclone_on(dcfg), offset)}\n) | {sink}'
-                rc, _, err = self.runner.run(self.runner.argv(da, 'bash -c ' + q(cmd)), timeout=self.timeout_s)
-                if rc:
-                    retry_through_hub = self._note_remote_drive_err(dst, err)
-                return rc, size - offset if not rc else 0, 0, err
-
-        download = lambda offset: self.runner.argv('', download_command(local, offset))
-        options = dict(size=size, sha=sha, bps=self.link_bps_cap('pool:drive', dst), timeout=self.timeout_s, env=env)
-        rc, n, _, err = _transfer.resume_stream(self.runner, download, da, part, transfer=remote_download, **options)
-        if rc and retry_through_hub:
-            rc, resumed, _, err = _transfer.resume_stream(self.runner, download, da, part, **options)
-            n += resumed
-        if not rc or (rc == 5 and err.startswith('partial verification')):
-            self.runner.run(self.runner.argv('', f'{local} purge {q(remote)}'), timeout=120, env=env)
-        return rc, n, time.monotonic() - start, err
-
-    # -------------------------------------------------------------- Drive relay helpers
-    @staticmethod
-    def _proxy_can_connect(proxy_url, host='www.googleapis.com', port=443, timeout=3.0):
-        from urllib.parse import urlparse
-        try:
-            u = urlparse(proxy_url if '://' in str(proxy_url) else 'http://' + str(proxy_url))
-            if not u.hostname or not u.port:
-                return False
-            with socket.create_connection((u.hostname, u.port), timeout=timeout) as s:
-                s.settimeout(timeout)
-                req = f'CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n\r\n'.encode('ascii')
-                s.sendall(req)
-                buf = b''
-                while b'\r\n' not in buf and len(buf) < 256:
-                    chunk = s.recv(128)
-                    if not chunk:
-                        break
-                    buf += chunk
-                line = buf.split(b'\r\n', 1)[0]
-                return line.startswith((b'HTTP/1.1 200', b'HTTP/1.0 200'))
-        except OSError:
-            return False
-
-    def _proxy_usable(self, proxy_url, ttl_s=60.0):
-        if not proxy_url or self.inline:
-            return False
-        now = self.clock()
-        cache = getattr(self, '_proxy_cache', None)
-        if cache is None:
-            cache = self._proxy_cache = {}
-        hit = cache.get(proxy_url)
-        if hit and now - hit[0] < ttl_s:
-            return hit[1]
-        ok = self._proxy_can_connect(proxy_url)
-        cache[proxy_url] = (now, ok)
-        return ok
-
-    def _local_drive_env(self):
-        env = {k: v for k, v in os.environ.items() if k.lower() not in ('http_proxy', 'https_proxy', 'all_proxy', 'no_proxy')}
-        if self.drive.get('proxy') and self._proxy_usable(self.drive['proxy']):
-            env.update(HTTPS_PROXY=self.drive['proxy'], HTTP_PROXY=self.drive['proxy'])
-        return env
-
-    def _drive_token(self):
-        """Read the current Drive access token and public client_id from hub rclone config, refreshing if <40m remain."""
-        import configparser
-        from datetime import datetime
-        def read():
-            c = configparser.RawConfigParser()
-            c.read(self.drive['conf'])
-            sec = c[self.drive['remote']]
-            t = json.loads(sec['token'])
-            cid = str(sec.get('client_id') or '').strip()
-            e = re.sub(r'(\.\d{6})\d+', r'\1', str(t.get('expiry', ''))).replace('Z', '+00:00')
-            try:
-                return t, exp_ts(e), cid
-            except ValueError:
-                return t, 0.0, cid
-        exp_ts = lambda s: datetime.fromisoformat(s).timestamp()
-        t, exp, cid = read()
-        if exp - self.clock() < 2400:
-            q = shlex.quote
-            self.runner.run(self.runner.argv('', f"{q(self.drive['rclone'])} --config {q(self.drive['conf'])} about {q(self.drive['remote'] + ':')}"),
-                            timeout=120, env=self._local_drive_env())
-            t, exp, cid = read()
-        return t, exp, cid
-
-    def _eph_push(self, dst):
-        """Push a short-lived access-token-only rclone config (no refresh_token/client_secret) to dst."""
-        cfg = self.drive_cfg(dst) or {}
-        if not cfg.get('ephemeral'):
-            return True                                   # Local or permanent rclone config needs no ephemeral token push
-        if self._eph_until.get(dst, 0) - self.clock() > 1800:
-            return True
-        try:
-            tok_res = self._drive_token()
-            t, exp = tok_res[0], tok_res[1]
-            cid = tok_res[2] if len(tok_res) > 2 else ''
-        except (OSError, KeyError, ValueError) as e:
-            self.route_errors.append(f'drive token: {e!r}'[:200])
-            return False
-        if exp - self.clock() < 600:
-            return False
-        eph = dict(access_token=t['access_token'], token_type=t.get('token_type', 'Bearer'), expiry=t['expiry'])
-        cid_line = f'client_id = {cid}\n' if cid else ''
-        text = f"[{self.drive['remote']}]\ntype = drive\nscope = drive\n{cid_line}token = {json.dumps(eph)}\n"
-        conf, q = cfg['conf'], shlex.quote
-        cmd = f'umask 077; mkdir -p {q(os.path.dirname(conf))} && cat > {q(conf + ".tmp")} && mv -f {q(conf + ".tmp")} {q(conf)}'
-        rc, out, err = self.runner.run(self.runner.argv(self.pools[dst]['ssh'], cmd), input=text, timeout=120)
-        if rc:
-            return False
-        self._eph_until[dst] = exp
-        return True
-
-    def _allow_remote_drive_upload(self, pool, size_bytes=0):
-        """Return whether source pool allows direct remote upload for size_bytes; falls back to hub pipe when exceeded."""
-        scfg = self.drive_cfg(pool) or (self.rc.get('drive_ephemeral') or {}).get(pool) or {}
-        if scfg.get('no_direct_upload'):
-            return False
-        cap = scfg.get('direct_upload_max_bytes')
-        if cap is None:
-            caps = self.rc.get('drive_direct_upload_max_bytes') or {}
-            cap = caps.get(pool)
-        if cap is not None and int(cap) > 0 and int(size_bytes or 0) > int(cap):
-            return False
-        return True
-
-    def _copy_via_drive(self, src, dst, sa, da, sb, db, tar_c, enc, dec, probe, untar, cz, tar_setup='', tar_clean='', size_bytes=0):
-        """Transfer via temporary Drive object: upload directly from source (if drive_hub and under size cap) or via hub, then extract on dst.
-        Always deletes the temporary object in finally. Returns (rc, bytes, secs, err)."""
-        q = shlex.quote
-        scfg, dcfg = self.drive_cfg(src), self.drive_cfg(dst) or {}
-        ext = 'zst' if cz == 'zstd' else 'gz'
-        tdir = dcfg.get('tmp') or self.rc.get('drive_tmp') or 'phd-data/_system/xk-relay-tmp'
-        tmp = f"{self.drive['remote']}:{tdir}/{src.split(':')[-1]}-{dst.split(':')[-1]}-{os.urandom(6).hex()}.tar.{ext}"
-        rcl = f"{q(self.drive['rclone'])} --config {q(self.drive['conf'])}"
-        on = lambda c: ''.join(f'{k}={q(v)} ' for k, v in (c.get('env') or {}).items()) + f"{c.get('rclone', 'rclone')} --config {q(c['conf'])}"
-        ld_env = self._local_drive_env()
-        t0, n = self.clock(), 0
-        def _hub_upload():
-            if tar_setup:
-                s_script = f'set -o pipefail\ncd {qpath(sb)} || exit 3\n{tar_setup}trap {q(tar_clean)} EXIT\n{tar_c} | {enc}\n'
-                return self.runner.pipe(self.runner.argv(sa, 'bash -s'),
-                                        self.runner.argv('', f'{rcl} rcat {q(tmp)}'),
-                                        self.hub_bps_cap(src, 'pool:drive'), self.timeout_s, src_input=s_script, env=ld_env)
-            return self.runner.pipe(self.runner.argv(sa, f'cd {qpath(sb)} && {tar_c} | {enc}'),
-                                    self.runner.argv('', f'{rcl} rcat {q(tmp)}'),
-                                    self.hub_bps_cap(src, 'pool:drive'), self.timeout_s, env=ld_env)
-
-        if self.drive_hub and scfg and not scfg.get('local') and self._allow_remote_drive_upload(src, size_bytes) and self._eph_push(src):
-            if tar_setup:
-                up = f'set -o pipefail\ncd {qpath(sb)} || exit 3\n{tar_setup}trap {q(tar_clean)} EXIT\n{tar_c} | {enc} | {on(scfg)} rcat {q(tmp)}\n'
-                rc, out, err = self.runner.run(self.runner.argv(sa, 'bash -s'), input=up, timeout=self.timeout_s)
-            else:
-                up = f'set -o pipefail; cd {qpath(sb)} && {tar_c} | {enc} | {on(scfg)} rcat {q(tmp)}'
-                rc, out, err = self.runner.run(self.runner.argv(sa, 'bash -c ' + q(up)), timeout=self.timeout_s)
-            if rc and self._note_remote_drive_err(src, err):
-                rc, n, _, err = _hub_upload()
-        else:
-            rc, n, secs, err = _hub_upload()
-        try:
-            if rc:
-                return rc, n, self.clock() - t0, f'upload to drive ({src}): {err[-300:]}'
-            if not n:
-                r2, out2, _ = self.runner.run(self.runner.argv('', f'{rcl} lsf --format s {q(tmp)}'), timeout=120, env=ld_env)
-                n = int(out2.strip().splitlines()[0]) if r2 == 0 and out2.strip().splitlines() and out2.strip().splitlines()[0].isdigit() else 0
-            body = lambda r: f'set -o pipefail; {probe}mkdir -p {qpath(db)} && cd {qpath(db)} && {r} cat {q(tmp)} | {dec} | {untar}'
-            if dcfg.get('local'):
-                rc2, out, err2 = self.runner.run(self.runner.argv('', 'bash -c ' + q(body(rcl))), timeout=self.timeout_s, env=ld_env)
-            elif dcfg and self._eph_push(dst):
-                rc2, out, err2 = self.runner.run(self.runner.argv(da, 'bash -c ' + q(body(on(dcfg)))), timeout=self.timeout_s)
-                if rc2 and self._note_remote_drive_err(dst, err2):
-                    d_cmd = f'set -o pipefail; {probe}mkdir -p {qpath(db)} && cd {qpath(db)} && {dec} | {untar}'
-                    rc2, _, _, err2 = self.runner.pipe(
-                        [self.drive['rclone'], '--config', self.drive['conf'], 'cat', tmp],
-                        self.runner.argv(da, 'bash -c ' + q(d_cmd)),
-                        self.link_bps_cap('pool:drive', dst), self.timeout_s, env=ld_env,
-                    )
-            else:
-                d_cmd = f'set -o pipefail; {probe}mkdir -p {qpath(db)} && cd {qpath(db)} && {dec} | {untar}'
-                rc2, _, _, err2 = self.runner.pipe(
-                    [self.drive['rclone'], '--config', self.drive['conf'], 'cat', tmp],
-                    self.runner.argv(da, 'bash -c ' + q(d_cmd)),
-                    self.link_bps_cap('pool:drive', dst), self.timeout_s, env=ld_env,
-                )
-            return rc2, n, self.clock() - t0, (f'drive -> {dst}: {err2[-300:]}' if rc2 else '')
-        finally:
-            self.runner.run(self.runner.argv('', f'{rcl} deletefile {q(tmp)}'), timeout=120, env=ld_env)
-
     def _bypass(self, route, src, dst, sb, db, tar_c, enc, dec, probe, untar, tar_setup='', tar_clean='', sink=None):
         """Execute a direct pull/push or shared-FS local copy. Returns (rc, bytes, secs, err, should_fallback)."""
         kind, rkey, cfg = route
         tag = 'xkd-' + os.urandom(6).hex()
         bps = cfg.get('bps') or 0
-        cnt = counter_cmd(tag, bps)
+        cnt = relay_commands.counter_cmd(tag, bps)
         q = shlex.quote
         trap_clean = f'rm -f "$PF"; {tar_clean}' if tar_clean else 'rm -f "$PF"'
         if kind == 'shared':
             cpool, far, mode = cfg['run_on'], None, 'shared'
-            body = (f'{probe}mkdir -p {qpath(db)} || exit 3\ncd {qpath(sb)} || exit 3\n'
-                    f'{tar_setup}{tar_c} | {cnt} | (cd {qpath(db)} && {untar})\n')
+            body = (f'{probe}mkdir -p {relay_commands.qpath(db)} || exit 3\ncd {relay_commands.qpath(sb)} || exit 3\n'
+                    f'{tar_setup}{tar_c} | {cnt} | (cd {relay_commands.qpath(db)} && {untar})\n')
             ssh_i = None
         else:
             cpool = cfg['client_pool']
             mode = 'push' if cpool == src else 'pull'
             far = dst if mode == 'push' else src
-            opts = cfg.get('opts') or DIRECT_SSH_OPTS
+            opts = cfg.get('opts') or relay_commands.DIRECT_SSH_OPTS
             if cfg.get('opts'):                         # Always keep BatchMode and ConnectTimeout on custom SSH options
                 opts = ['BatchMode=yes', 'ConnectTimeout=15'] + [o for o in opts if not o.startswith(('BatchMode', 'ConnectTimeout'))]
-            ssh = 'ssh' + (' -n' if mode == 'pull' else '') + f' -i {qpath(cfg["key"])}' + \
+            ssh = 'ssh' + (' -n' if mode == 'pull' else '') + f' -i {relay_commands.qpath(cfg["key"])}' + \
                   ''.join(f' -o {q(o)}' for o in opts) + ' ' + ' '.join(q(a) for a in shlex.split(cfg['target']))
             far_tmo = max(5, int(math.ceil(float(self.timeout_s or 600))) + 5)
             from .remote_exec import bounded_command
@@ -1676,7 +724,7 @@ class Relay:
                 return bounded_command(command, far_tmo, kill_after=30)
             if sink is not None:
                 far_cmd = tar_c if mode == 'pull' else sink
-                far_s = pid_head(tag, 'far') + f'trap \'rm -f "$PF"\' EXIT\n{far_cmd}\n'
+                far_s = relay_commands.pid_head(tag, 'far') + f'trap \'rm -f "$PF"\' EXIT\n{far_cmd}\n'
                 peer = f'{ssh} {q(far_wrap("bash -c " + q(far_s)))}'
                 body = f'{peer} | {cnt} | {sink}\n' if mode == 'pull' else f'{tar_c} | {cnt} | {peer}\n'
                 ssh_i = 0 if mode == 'pull' else -1
@@ -1684,22 +732,22 @@ class Relay:
                 if tar_setup:
                     # Pass long pull scripts via bash -s stdin to avoid inner SSH argv limits
                     fe = '__XK_FAR_' + os.urandom(5).hex() + '__'
-                    far_s = (pid_head(tag, 'far') + f'set -o pipefail\ncd {qpath(sb)} || exit 3\n{tar_setup}'
+                    far_s = (relay_commands.pid_head(tag, 'far') + f'set -o pipefail\ncd {relay_commands.qpath(sb)} || exit 3\n{tar_setup}'
                              f'trap \'rm -f "$PF"; {tar_clean}\' EXIT\n{tar_c} | {enc}\n')
                     ssh_no_n = ssh.replace('ssh -n ', 'ssh ', 1)
-                    body = (f'{probe}mkdir -p {qpath(db)} && cd {qpath(db)} || exit 3\n'
+                    body = (f'{probe}mkdir -p {relay_commands.qpath(db)} && cd {relay_commands.qpath(db)} || exit 3\n'
                             f'{ssh_no_n} {q(far_wrap("bash -s"))} <<\'{fe}\' | {cnt} | {dec} | {untar}\n{far_s}{fe}\n')
                 else:
-                    far_s = (pid_head(tag, 'far') + f'set -o pipefail; cd {qpath(sb)} && {tar_c} | {enc}; r=$?; rm -f "$PF"; exit $r')
-                    body = (f'{probe}mkdir -p {qpath(db)} && cd {qpath(db)} || exit 3\n'
+                    far_s = (relay_commands.pid_head(tag, 'far') + f'set -o pipefail; cd {relay_commands.qpath(sb)} && {tar_c} | {enc}; r=$?; rm -f "$PF"; exit $r')
+                    body = (f'{probe}mkdir -p {relay_commands.qpath(db)} && cd {relay_commands.qpath(db)} || exit 3\n'
                             f'{ssh} {q(far_wrap("bash -c " + q(far_s)))} | {cnt} | {dec} | {untar}\n')
                 ssh_i = 0
             else:
-                far_s = (pid_head(tag, 'far') + f'set -o pipefail; {probe}mkdir -p {qpath(db)} && cd {qpath(db)} && {dec} | {untar}; '
+                far_s = (relay_commands.pid_head(tag, 'far') + f'set -o pipefail; {probe}mkdir -p {relay_commands.qpath(db)} && cd {relay_commands.qpath(db)} && {dec} | {untar}; '
                          f'r=$?; rm -f "$PF"; exit $r')
-                body = f'cd {qpath(sb)} || exit 3\n{tar_setup}{tar_c} | {enc} | {cnt} | {ssh} {q(far_wrap("bash -c " + q(far_s)))}\n'
+                body = f'cd {relay_commands.qpath(sb)} || exit 3\n{tar_setup}{tar_c} | {enc} | {cnt} | {ssh} {q(far_wrap("bash -c " + q(far_s)))}\n'
                 ssh_i = -1
-        script = pid_head(tag, 'client') + f"trap '{trap_clean}' EXIT\n" + body + PS_TAIL
+        script = relay_commands.pid_head(tag, 'client') + f"trap '{trap_clean}' EXIT\n" + body + relay_commands.PS_TAIL
         alias = self.pools[cpool]['ssh']
         if tar_setup or len(script) > 48000:
             r = self.runner.direct(self.runner.argv(alias, 'bash -s'), self.timeout_s, input=script)
@@ -1711,7 +759,7 @@ class Relay:
             hosts = [alias] + ([self.pools[far]['ssh']] if far else [])
             for h in dict.fromkeys(hosts):
                 try:
-                    self.runner.run(self.runner.argv(h), input=direct_kill_script(tag), timeout=60)
+                    self.runner.run(self.runner.argv(h), input=relay_commands.direct_kill_script(tag), timeout=60)
                 except Exception:  # noqa: BLE001 -- cleanup failures should not hide the transfer result
                     pass
         if rc and (r.get('stalled') or r.get('timeout')):
@@ -1720,10 +768,10 @@ class Relay:
         fb = False
         if rc:
             if not ps:                                    # Outer SSH to client failed before pipeline ran
-                fb = rc == 255 or bool(CONN_ERR.search(err))
+                fb = rc == 255 or bool(relay_commands.CONN_ERR.search(err))
             elif ssh_i is not None:                       # Check inner SSH exit status (first in pull, last in push)
                 s = ps[ssh_i]
-                fb = s == 255 or (s != 0 and bool(CONN_ERR.search(err)))
+                fb = s == 255 or (s != 0 and bool(relay_commands.CONN_ERR.search(err)))
         return rc, r.get('bytes', 0), r.get('secs', 0.0), f'{mode}: {err}' if rc else '', fb
 
     def _verify(self, job, src, dst, sb, db, rels, exp, add_only, n, secs, cz):
@@ -1739,7 +787,7 @@ class Relay:
                             resealed=dict(old=exp, bytes=int(now_src.get('bytes') or post.get('bytes') or 0)))
         if exp and post['sha'] != exp:
             # Without strict_outputs, all that matters is that the files of this job have arrived. Earlier jobs may have left others.
-            since = (job.get('generation') or 0) - OUTPUT_MTIME_SLOP_S if job.get('others_stay') else 0
+            since = (job.get('generation') or 0) - relay_commands.OUTPUT_MTIME_SLOP_S if job.get('others_stay') else 0
             sent, there = (self._files_at(src, sb, rels, since), self._files_at(dst, db, rels)) if add_only else ({}, {})
             if others := sorted(p for p, sha in sent.items() if there.get(p, sha) != sha):
                 more = f' and {len(others) - 3} more' if len(others) > 3 else ''
@@ -1751,9 +799,9 @@ class Relay:
 
     def _files_at(self, pool, base, rels, since=0):
         """{path: sha256} of the files that manifest_script counts, if they are not older than `since`."""
-        newer = (f"import os, sys; {WRITTEN}; paths = sys.stdin.buffer.read().split(bytes(1)); "
+        newer = (f"import os, sys; {relay_commands.WRITTEN}; paths = sys.stdin.buffer.read().split(bytes(1)); "
                  "sys.stdout.buffer.write(bytes(1).join(p for p in paths if p and written(os.stat(p)) >= float(sys.argv[1])))")
-        script = (f'set -o pipefail; export LC_ALL=C; {SHA256}; cd {qpath(base)} && find -L {qrels(rels)} -type f -not -path "*/__pycache__/*" '
+        script = (f'set -o pipefail; export LC_ALL=C; {relay_commands.SHA256}; cd {relay_commands.qpath(base)} && find -L {relay_commands.qrels(rels)} -type f -not -path "*/__pycache__/*" '
                   f'-not -name "*.pyc" -print0 | python3 -c {shlex.quote(newer)} {since} | xargs -0 -r $H\n')
         rc, out, _ = self.runner.run(self.runner.argv((self.pools.get(pool) or {}).get('ssh')), input=script, timeout=900)
         # A Mac may store a letter with an accent as two characters.
@@ -1761,8 +809,8 @@ class Relay:
 
     def _measure_at(self, pool, base, rels):
         alias = (self.pools.get(pool) or {}).get('ssh')
-        rc, out, err = self.runner.run(self.runner.argv(alias), input=manifest_script([('x', base, rels)]), timeout=900)
-        return parse_manifest(out).get('x') or dict(rc=rc or 5, err=err)
+        rc, out, err = self.runner.run(self.runner.argv(alias), input=relay_commands.manifest_script([('x', base, rels)]), timeout=900)
+        return relay_commands.parse_manifest(out).get('x') or dict(rc=rc or 5, err=err)
 
     # -------------------------------------------------------------- Environments: rebuild on dst from lockfiles
     def env_buildable(self, tag):
@@ -1815,254 +863,4 @@ class Relay:
             return dict(ok=False, err=f'build_env.sh rc={rc}: {(out or "")[-200:]} {err[-200:]}')
         return dict(ok=True, sha=m.group(2), path=os.path.join(data, tag), secs=self.clock() - job.get('t_start', self.clock()))
 
-    def _try_resumable_drive_pull(self, dst, da, remote, on, dec, extract_cmd):
-        """Unify Drive packed downloads onto resumable_transfer.resume_drive_download."""
-        q = shlex.quote
-        local_rcl = f"{q(self.drive['rclone'])} --config {q(self.drive['conf'])}"
-        ld_env = self._local_drive_env()
-        rc_st, info, _ = self.runner.run(self.runner.argv('', f'{local_rcl} lsjson --stat {q(remote)}'),
-                                         timeout=45, env=ld_env)
-        try:
-            obj = json.loads(info) if rc_st == 0 else None
-        except ValueError:
-            obj = None
-        if not isinstance(obj, dict) or obj.get('IsDir'):
-            return None
-        size = int(obj.get('Size') or 0)
-        max_b = int(self.rc.get('resume_max_bytes', 512 * 2**20))
-        if not (2**20 <= size <= max_b):
-            return None
-        key = hashlib.sha256(f'drive-pull:{dst}:{remote}:{size}'.encode()).hexdigest()[:24]
-        stage = '/tmp/xkernel-relay-$(id -u)'
-        part = f'"{stage}/drive-{key}.part"'
-        min_kb = 1 + (size * 2) // 1024
-        prep = (f'umask 077; S="{stage}"; mkdir -p "$S" || exit 74; '
-                f'[ -d "$S" ] && [ ! -L "$S" ] && [ -O "$S" ] || exit 74; '
-                f'[ "$(df -Pk "$S" | awk \'END {{print $4}}\')" -ge {min_kb} ] || exit 74\n')
-        rc_p, _, _ = self.runner.run(self.runner.argv(da, 'bash -s'), input=prep, timeout=60)
-        if rc_p != 0:
-            return None
-        rem_rcl = _transfer.rclone_cmd_prefix(on) if on else None
-        rc, _, _, err = _transfer.resume_drive_download(
-            self.runner, local_rclone=local_rcl, remote=remote, dst_alias=da, part=part,
-            size=size, bps=self.link_bps_cap('pool:drive', dst), timeout=self.timeout_s,
-            env=ld_env, remote_rclone=rem_rcl,
-            on_remote_err=lambda e: self._note_remote_drive_err(dst, e),
-        )
-        if rc:
-            return rc, err
-        ext = f'set -o pipefail; {dec} < {part} | {extract_cmd}' if dec else f'set -o pipefail; {extract_cmd} < {part}'
-        rc, _, err = self.runner.run(self.runner.argv(da, 'bash -c ' + q(ext)), timeout=self.timeout_s)
-        if not rc:
-            self.runner.run(self.runner.argv(da, f'rm -f {part}'), timeout=60)
-        return rc, err
 
-    # -------------------------------------------------------------- pool:drive source (rclone)
-    def do_drive(self, job):
-        """Download a Drive replica to $XP_DATA/<name> (or unpack directly into $XP_WORK when root=='work')."""
-        dst, name = job['dst'], job['name']
-        path = job['path'].partition('@')[0]
-        is_work = job.get('root') == 'work'
-        base_dir = self.base(dst, 'work' if is_work else 'data')
-        if not base_dir or not self.reachable(dst):
-            return dict(ok=False, err=f'{dst} not reachable')
-        da, remote = self.pools[dst]['ssh'], f"{self.drive['remote']}:{path}"
-        target = base_dir if is_work else os.path.join(base_dir, name)
-        packed = path.endswith(('.tar.zst', '.tar.gz', '.tgz', '.tar'))
-        dec = 'PATH="$HOME/.local/bin:$PATH" zstd -d -q -c |' if path.endswith('.zst') else ('gzip -dc |' if path.endswith(('.tar.gz', '.tgz')) else '')
-        dec_stream = 'PATH="$HOME/.local/bin:$PATH" zstd -d -q -c' if path.endswith('.zst') else ('gzip -dc' if path.endswith(('.tar.gz', '.tgz')) else '')
-        on = self.drive['dst'].get(dst) if self._remote_drive_healthy(dst) else None
-        if not on and dst in self.local_pools:
-            import shutil as _shutil
-            rbin, rconf = self.drive.get('rclone') or '', self.drive.get('conf') or ''
-            if rbin and rconf and os.path.isfile(rconf) and (os.path.isfile(rbin) or _shutil.which(rbin)):
-                loc_env = {}
-                if self.drive.get('proxy') and self._proxy_usable(self.drive['proxy']):
-                    loc_env = {'HTTPS_PROXY': self.drive['proxy'], 'HTTP_PROXY': self.drive['proxy']}
-                on = {'rclone': rbin, 'conf': rconf, 'env': loc_env}
-        if not on and dst in self.eph and self._remote_drive_healthy(dst):
-            if self._eph_push(dst):
-                on = self.eph[dst]
-            elif not packed:
-                return dict(ok=False, err=f'push drive token to {dst} failed')
-        q = shlex.quote
-        if is_work:
-            if not packed:
-                return dict(ok=False, err='work replica on Drive must be packed .tar/.tar.zst/.tar.gz')
-            resumed = self._try_resumable_drive_pull(dst, da, remote, on, dec_stream, f'mkdir -p {qpath(base_dir)} && tar -xf - -C {qpath(base_dir)}')
-            if resumed is not None:
-                rc, err = resumed
-                if rc:
-                    return dict(ok=False, err=f'resumable drive work -> {dst}: {err[-300:]}')
-            else:
-                rc, err = 1, ''
-                if on:
-                    rcl = _transfer.rclone_cmd_prefix(on)
-                    cmd = f'set -o pipefail; mkdir -p {qpath(base_dir)} && {rcl} cat {q(remote)} | {dec} tar -xf - -C {qpath(base_dir)}'
-                    rc, out, err = self.runner.run(self.runner.argv(da, 'bash -c ' + q(cmd)), timeout=self.timeout_s)
-                    if rc and not self._note_remote_drive_err(dst, err):
-                        return dict(ok=False, err=f'rclone work on {dst}: {self.summarize_rclone_err(err)}')
-                if rc:
-                    env = self._local_drive_env()
-                    d_cmd = f'set -o pipefail; mkdir -p {qpath(base_dir)} && {dec} tar -xf - -C {qpath(base_dir)}'
-                    rc, n, secs, err = self.runner.pipe([self.drive['rclone'], '--config', self.drive['conf'], 'cat', remote],
-                                                        self.runner.argv(da, 'bash -c ' + q(d_cmd)), self.link_bps_cap('pool:drive', dst),
-                                                        self.timeout_s, env=env)
-                    if rc:
-                        return dict(ok=False, err=f'drive work relay -> {dst}: {err}')
-            rels = list(job.get('rels') or [])
-            post = self._measure_at(dst, base_dir, rels) if rels else dict(rc=0, sha='', bytes=0)
-            if post.get('rc') != 0:
-                return dict(ok=False, err=f'work outputs missing after rclone: {post.get("rels")}')
-            return dict(ok=True, sha=post['sha'], path='$XP_WORK', data_bytes=post.get('bytes', 0))
-
-        tmp = f'{target}.xk-part-{os.urandom(4).hex()}'
-        ts = time.strftime('%Y%m%d%H%M%S', time.localtime(self.clock()))
-        fin = (f'set -e; n=$(ls -A {q(tmp)} | wc -l | tr -d " "); if [ "$n" = 1 ] && [ -d {q(tmp + "/" + name)} ]; then src={q(tmp + "/" + name)}; '
-               f'else src={q(tmp)}; fi; if [ -e {q(target)} ]; then mv {q(target)} {q(target + ".pre-xk-" + ts)}; fi; '
-               f'mv "$src" {q(target)}; rmdir {q(tmp)} 2>/dev/null || true')
-        resumed = (self._try_resumable_drive_pull(
-            dst, da, remote, on, dec_stream,
-            f'(mkdir -p {q(tmp)} && tar -xf - -C {q(tmp)} && ( {fin} )) || {{ r=$?; rm -rf {q(tmp)}; exit $r; }}',
-        ) if packed else None)
-        if resumed is not None:
-            rc, err = resumed
-            if rc:
-                return dict(ok=False, err=f'resumable drive -> {dst}: {self.summarize_rclone_err(err)}')
-        else:
-            rc, err = 1, ''
-            if on:
-                rcl = _transfer.rclone_cmd_prefix(on)
-                cmd = (f'set -o pipefail; mkdir -p {q(tmp)} && ' +
-                       (f'{rcl} cat {q(remote)} | {dec} tar -xf - -C {q(tmp)}'
-                        if packed else f'{rcl} copy {q(remote)} {q(tmp)} --transfers 4 -q') +
-                       f' && ( {fin} ) || {{ r=$?; rm -rf {q(tmp)}; exit $r; }}')
-                rc, out, err = self.runner.run(self.runner.argv(da, 'bash -c ' + q(cmd)), timeout=self.timeout_s)
-                if rc and not (packed and self._note_remote_drive_err(dst, err)):
-                    self._note_remote_drive_err(dst, err)
-                    return dict(ok=False, err=f'rclone on {dst}: {self.summarize_rclone_err(err)}')
-            if rc:
-                if not packed:
-                    return dict(ok=False, err=f'directory Drive replica requires rclone on {dst}; configure rclone or register a packed .tar.zst archive')
-                env = self._local_drive_env()
-                d_cmd = f'set -o pipefail; mkdir -p {q(tmp)} && {dec} tar -xf - -C {q(tmp)} && ( {fin} ) || {{ r=$?; rm -rf {q(tmp)}; exit $r; }}'
-                rc, n, secs, err = self.runner.pipe([self.drive['rclone'], '--config', self.drive['conf'], 'cat', remote],
-                                                    self.runner.argv(da, 'bash -c ' + q(d_cmd)), self.link_bps_cap('pool:drive', dst),
-                                                    self.timeout_s, env=env)
-                if rc:
-                    return dict(ok=False, err=f'drive relay -> {dst}: {err}')
-        post = self._measure_at(dst, base_dir, [name])
-        if post.get('rc') != 0:
-            return dict(ok=False, err=f'{target} missing after rclone')
-        return dict(ok=True, sha=post['sha'], path=target, data_bytes=post.get('bytes', 0))
-
-    def do_drive_push(self, job):
-        src, rels, drive_dir = job['src'], job.get('rels') or [], (job.get('drive_dir') or '').strip('/')
-        sb = job.get('src_base') or self.base(src, job.get('root', 'work'))
-        if not sb or not rels or not drive_dir or '..' in drive_dir.split('/') or not self.reachable(src):
-            return dict(ok=False, err=f'invalid drive_push spec for {src}: {drive_dir}')
-        sa = self.pools.get(src, {}).get('ssh')
-        scfg = self.drive_cfg(src)
-        q = shlex.quote
-        cz = 'zstd' if self.codec_of(src) == 'zstd' else 'gzip'
-        ext, enc = ('zst', 'PATH="$HOME/.local/bin:$PATH" zstd -1 -q -c -T2') if cz == 'zstd' else ('gz', 'gzip -n -1 -c')
-        arc_rel = f'{drive_dir}/outputs.tar.{ext}'
-        rem_arc = f"{self.drive['remote']}:{arc_rel}"
-        rem_mani = f"{self.drive['remote']}:{drive_dir}/MANIFEST.json"
-        tar_setup, tar_c, tar_clean, uses_tar_list = _tar_c_parts(rels)
-        sec_excl = "--exclude='*.env' --exclude='*.env.*' --exclude='*secret*' --exclude='*token*' --exclude='*.key' --exclude='*.pem'"
-        tar_c = tar_c.replace('tar --format=pax -chf - ', f'tar --format=pax -chf - {sec_excl} ', 1)
-        rcl_local = f"{q(self.drive['rclone'])} --config {q(self.drive['conf'])}"
-        on_fn = _transfer.rclone_cmd_prefix
-        ld_env = self._local_drive_env()
-        t0 = self.clock()
-        expected = job.get('sha')
-        if expected:
-            rc, existing, _ = self.runner.run(self.runner.argv('', f'{rcl_local} cat {q(rem_mani)}'),
-                                               timeout=60, env=ld_env)
-            try:
-                meta = json.loads(existing) if rc == 0 else None
-            except ValueError:
-                meta = None
-            if isinstance(meta, dict) and meta.get('sha256') == expected:
-                previous = meta.get('archive')
-                if previous in (f'{drive_dir}/outputs.tar.gz', f'{drive_dir}/outputs.tar.zst'):
-                    target = self.drive['remote'] + ':' + previous
-                    rc, info, _ = self.runner.run(self.runner.argv('', f'{rcl_local} lsjson --stat {q(target)}'),
-                                                  timeout=60, env=ld_env)
-                    try:
-                        obj = json.loads(info) if rc == 0 else None
-                    except ValueError:
-                        obj = None
-                    if isinstance(obj, dict) and not obj.get('IsDir') and (obj.get('Size') or 0) > 0:
-                        return dict(ok=True, sha=expected, path=previous, route='drive-push', skipped=True,
-                                    secs=self.clock() - t0, data_bytes=int(job.get('bytes') or 0))
-
-        tps = float(self.rc.get('drive_tpslimit', 4))
-        tps_burst = int(self.rc.get('drive_tpslimit_burst', 8))
-        tps_sfx = f' --tpslimit={tps:g} --tpslimit-burst={tps_burst}' if tps > 0 else ''
-
-        def _is_rate_err(e_txt):
-            low = str(e_txt or '').lower()
-            return any(p in low for p in ('userratelimitexceeded', 'ratelimitexceeded', 'quotaexceeded', 'rate limit exceeded')) or ('403' in low and 'rate' in low)
-
-        def _pipe_push():
-            if uses_tar_list:
-                s_script = f'set -o pipefail\ncd {qpath(sb)} || exit 3\n{tar_setup}trap {q(tar_clean)} EXIT\n{tar_c} | {enc}\n'
-                return self.runner.pipe(self.runner.argv(sa, 'bash -s'),
-                                        self.runner.argv('', f'{rcl_local} rcat {q(rem_arc)}{tps_sfx}'),
-                                        0, self.timeout_s, src_input=s_script, env=ld_env)
-            s_cmd = f'cd {qpath(sb)} && {tar_c} | {enc}'
-            return self.runner.pipe(self.runner.argv(sa, s_cmd),
-                                    self.runner.argv('', f'{rcl_local} rcat {q(rem_arc)}{tps_sfx}'),
-                                    0, self.timeout_s, env=ld_env)
-
-        used_pipe = False
-        if (scfg and not scfg.get('local')
-                and self._allow_remote_drive_upload(src, int(job.get('bytes') or 0))
-                and self._eph_push(src)):
-            if uses_tar_list:
-                up = f'set -o pipefail\ncd {qpath(sb)} || exit 3\n{tar_setup}trap {q(tar_clean)} EXIT\n{tar_c} | {enc} | {on_fn(scfg)} rcat {q(rem_arc)}{tps_sfx}\n'
-                rc, _, err = self.runner.run(self.runner.argv(sa, 'bash -s'), input=up, timeout=self.timeout_s)
-            else:
-                up = f'set -o pipefail; cd {qpath(sb)} && {tar_c} | {enc} | {on_fn(scfg)} rcat {q(rem_arc)}{tps_sfx}'
-                rc, _, err = self.runner.run(self.runner.argv(sa, 'bash -c ' + q(up)), timeout=self.timeout_s)
-            if rc and self._note_remote_drive_err(src, err):
-                used_pipe = True
-                rc, _, _, err = _pipe_push()
-        elif scfg and scfg.get('local'):
-            up = f'set -o pipefail; cd {qpath(sb)} && {tar_setup}{tar_c} | {enc} | {rcl_local} rcat {q(rem_arc)}{tps_sfx}'
-            rc, _, err = self.runner.run(self.runner.argv('', 'bash -c ' + q(up)), timeout=self.timeout_s, env=ld_env)
-        else:
-            used_pipe = True
-            rc, _, _, err = _pipe_push()
-        if rc:
-            if self.on_drive_rate_limit is not None:
-                if self.is_egress_429_err(err):
-                    try:
-                        self.on_drive_rate_limit(src, self.summarize_rclone_err(err, 220), self.clock(), scope='host')
-                    except TypeError:
-                        self.on_drive_rate_limit(src, self.summarize_rclone_err(err, 220), self.clock())
-                    except Exception:
-                        pass
-                elif _is_rate_err(err):
-                    try:
-                        self.on_drive_rate_limit(src, self.summarize_rclone_err(err, 220), self.clock())
-                    except Exception:
-                        pass
-            if used_pipe:
-                self.runner.run(self.runner.argv('', f'{rcl_local} deletefile {q(rem_arc)}'), timeout=60, env=ld_env)
-            return dict(ok=False, err=f'drive_push {src}->{arc_rel}: {self.summarize_rclone_err(err)}')
-        meta_json = json.dumps(dict(job.get('meta') or {}, archive=arc_rel, sha256=expected),
-                               ensure_ascii=False, indent=2) + '\n'
-        rc, _, err = self.runner.run(self.runner.argv('', f'{rcl_local} rcat {q(rem_mani)}{tps_sfx}'),
-                                     input=meta_json, timeout=120, env=ld_env)
-        if rc:
-            if _is_rate_err(err) and self.on_drive_rate_limit is not None:
-                try:
-                    self.on_drive_rate_limit(src, err[-240:], self.clock())
-                except Exception:
-                    pass
-            return dict(ok=False, err=f'drive_push manifest {src}->{arc_rel}: {err[-300:]}')
-        return dict(ok=True, sha=job.get('sha', ''), path=arc_rel, route='drive-push',
-                    secs=self.clock() - t0, data_bytes=int(job.get('bytes') or 0))

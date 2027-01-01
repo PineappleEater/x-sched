@@ -16,6 +16,7 @@ import time
 from typing import Any
 
 from ..cluster import cluster_json
+from ..kernel import script_paths
 from ..kernel.schema import header
 from ..kernel.secret_names import is_secret, looks_secret
 from ..kernel.workdir import placed
@@ -166,14 +167,13 @@ def colab_static_block(t, no_privacy=False, hard_exclude=(), red_patterns=(), he
 
 def colab_work_reads(t):
     """Relative $XP_WORK input paths read by the task (excluding its own outputs and helper scripts)."""
-    from ..kernel import relay as _R
     hdr = t.hdr or {}
     try:
         decl = hdr.get('outputs') if hdr.get('outputs') is not None else (header(t.script or '').get('outputs') or [])
     except ValueError:
         decl = []
-    outs = _R.outputs_of(t.script, decl)
-    return [r for r in _R.inputs_of(t.script, outs, hdr.get('code') or [])[1] if r not in COLAB_HELPERS]
+    outs = script_paths.outputs_of(t.script, decl)
+    return [r for r in script_paths.inputs_of(t.script, outs, hdr.get('code') or [])[1] if r not in COLAB_HELPERS]
 
 
 def colab_denied(rel, extra=(), red_patterns=(), held_out=False):

@@ -383,6 +383,7 @@ class _ReusableHTTPServer(ThreadingHTTPServer):
 
 class _InheritedLockFD:
     """Keep an inherited flock'd fd open for hub's lifetime without altering its open mode."""
+
     def __init__(self, fd: int):
         self._fd = int(fd)
 

@@ -7,6 +7,7 @@ from typing import NamedTuple
 from . import workdir
 from .lifecycle import LEGACY_HDR_STATUS_KEYS, TaskHdr, TaskStatus, split_spec_and_status
 
+
 # ---------------------------------------------------------------- Snapshots & decisions (immutable, read-only for solver)
 @dataclass(frozen=True, slots=True)
 class Req:

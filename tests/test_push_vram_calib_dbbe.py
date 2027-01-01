@@ -24,7 +24,7 @@ class EffectivePushVramTest(unittest.TestCase):
         a = schema.Attempt('t~1', 't', 'gpu-node-a', 'gpu-node-a/3', '3', schema.Req(vram=21.5, cpu=4), 'running', 1.0)
         self.assertEqual(float(a.D.vram), 21.5)
         self.assertFalse(hasattr(a, 'req'))
-        src = Path(hub.__file__).read_text(encoding='utf-8')
+        src = ''.join(p.read_text(encoding='utf-8') for p in Path(hub.__file__).parent.glob('hub*.py'))
         self.assertIn('float(a0.D.vram or 0.0)', src)
         self.assertNotIn('a0.req.vram', src)
 

@@ -19,7 +19,7 @@ from unittest import mock
 
 
 from x_sched.client import hub_api
-from x_sched.kernel import agent as A, schema  # noqa: E402
+from x_sched.kernel import agent as A, hub_snapshot, schema
 from x_sched.kernel import hub as H, hub_http  # noqa: E402
 from x_sched.kernel import solver  # noqa: E402
 from x_sched.kernel import xctl  # noqa: E402
@@ -95,9 +95,9 @@ class DriveCapPinMigrateTests(unittest.TestCase):
         add_host(self.hub, 'node-bad', 'pool:shared', self.now, cards={'0': 80.0}, cpu=64, load1m=0.0, caps=['no_drive'])
         add_host(self.hub, 'node-good', 'pool:shared', self.now, cards={'0': 80.0}, cpu=32, load1m=4.0, caps=['drive'])
 
-        self.assertTrue(H.script_needs_drive('#!/bin/bash\nrclone copy gdrive-own:a /tmp/a\n'))
-        self.assertTrue(H.script_needs_drive('#!/bin/bash\npython3 run.py --rclone-conf /tmp/rclone-local.conf\n'))
-        self.assertFalse(H.script_needs_drive('#!/bin/bash\n# comment mentions rclone gdrive-own:\npython3 run.py\n'))
+        self.assertTrue(hub_snapshot.script_needs_drive('#!/bin/bash\nrclone copy gdrive-own:a /tmp/a\n'))
+        self.assertTrue(hub_snapshot.script_needs_drive('#!/bin/bash\npython3 run.py --rclone-conf /tmp/rclone-local.conf\n'))
+        self.assertFalse(hub_snapshot.script_needs_drive('#!/bin/bash\n# comment mentions rclone gdrive-own:\npython3 run.py\n'))
 
         # Job invoking rclone (no explicit requires_cap=drive!) must auto-require drive and skip node-bad
         rclone_script = (

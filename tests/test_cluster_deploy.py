@@ -301,11 +301,11 @@ class ClusterConfigAndDeployTests(unittest.TestCase):
         probe = (
             "import types\n"
             "from x_sched.cluster import cluster_json\n"
-            "from x_sched.kernel import colab, portable, runstats, xctl\n"
+            "from x_sched.kernel import colab, hub_outputs, runstats, xctl\n"
             "assert isinstance(colab.RCLONE, str) and colab.RCLONE\n"
             "assert isinstance(colab.TOKEN_CONF, str) and colab.TOKEN_CONF\n"
             "assert cluster_json.stats_remote() == ''\n"
-            "class DummyHub(portable.PortableHub):\n"
+            "class DummyHub(hub_outputs.HubOutputsMixin):\n"
             "    def __init__(self):\n"
             "        self.cfg = {'relay': {'home_alias': {'pool:shared': 'pool:main'}}}\n"
             "        self.relay = types.SimpleNamespace(pools={'pool:main': {'work': '/tmp'}})\n"

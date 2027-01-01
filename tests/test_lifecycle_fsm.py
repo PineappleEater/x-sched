@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ast
+import glob
 import json
 import os
 import secrets
@@ -460,8 +461,10 @@ class TestHubLifecycleIntegration(unittest.TestCase):
             else:
                 yield node
 
-        for rel in ('x_sched/kernel/hub.py', 'x_sched/kernel/hub_array.py', 'x_sched/kernel/portable.py'):
-            path = os.path.join(root, rel)
+        parts = sorted(glob.glob(os.path.join(root, 'x_sched', 'kernel', 'hub*.py')))
+        self.assertGreater(len(parts), 10)
+        for path in parts:
+            rel = os.path.relpath(path, root)
             with open(path, encoding='utf-8') as fh:
                 tree = ast.parse(fh.read(), filename=rel)
             for node in ast.walk(tree):

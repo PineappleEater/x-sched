@@ -3,13 +3,13 @@ import tempfile
 import unittest
 from types import SimpleNamespace
 
-from x_sched.kernel.relay import Runner
+from x_sched.kernel import relay_runner
 from x_sched.providers.colab import ColabProvider
 
 
 class RelayZstdAndColabCodeReadsTest(unittest.TestCase):
     def test_runner_spawn_includes_local_bin_on_path_for_local_cmd(self):
-        r = Runner()
+        r = relay_runner.Runner()
         p = r._spawn(['bash', '-c', 'printf "%s" "$PATH"'], stdin=None, env={'PATH': '/usr/bin:/bin'})
         out, _ = p.communicate(timeout=10)
         local_bin = os.path.expanduser('~/.local/bin')
