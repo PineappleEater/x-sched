@@ -22,30 +22,34 @@ from x_sched.kernel import cluster, colab, hub_http, job_env, schema, xctl
 class VariablesTests(unittest.TestCase):
     def test_from_the_command_line(self):
         self.assertEqual(job_env.parse(["A=1", "B", "C=", "D=x=y"], {"B": "here"}), {"A": "1", "B": "here", "C": "", "D": "x=y"})
-        for item, said in (("NOPE", "no variable NOPE here"), ("1A=2", "not the name"), ("=x", "not the name"), ("A B=x", "not the name"), ("A=\0", "null byte"),
+        for item, said in (("NOPE", "no variable NOPE here"), ("1A=2", "not the name"), ("=x", "not the name"), ("A B=x", "not the name"), ("A=\0", "null byte"), ("N=caf\udce9", "value of N is not valid UTF-8"),
                            ("CUDA_VISIBLE_DEVICES=1", "--node"), ("XP_WORK=/x", "sets XP_WORK itself"), ("XK_TASK=x", "itself"), ("BIG=" + "x" * 65536, "64 KiB")):
             with self.assertRaisesRegex(ValueError, said, msg=item[:30]):
                 job_env.parse([item], {})
         self.assertEqual(job_env.check({"N": 3, "ON": True, "S": "3"}), {"N": "3", "ON": "true", "S": "3"}, "as JSON writes them")
 
     def test_values_that_look_secret_are_not_shown(self):
-        names = ("WANDB_API_KEY", "HF_TOKEN", "DB_PASSWORD", "AWS_SECRET_ACCESS_KEY", "GOOGLE_APPLICATION_CREDENTIALS", "pass", "TOKEN", "MY_PASSPHRASE")
+        names = ("WANDB_API_KEY", "HF_TOKEN", "DB_PASSWORD", "AWS_SECRET_ACCESS_KEY", "GOOGLE_APPLICATION_CREDENTIALS", "pass", "TOKEN", "MY_PASSPHRASE",
+                 "PGPASSWORD", "OPENAI_APIKEY", "MYSQL_PWD", "GITHUB_PAT", "HF_TOKENS", "API_KEY2", "authtoken", "OAUTH")
         self.assertEqual(set(job_env.shown(dict.fromkeys(names, "v")).values()), {"(hidden)"})
-        plain = dict.fromkeys(("LR", "TOKENIZERS_PARALLELISM", "MONKEY", "KEYBOARD", "DATA_DIR", "COMPASS", "N_TOKENS_MAX"), "v")
+        plain = dict.fromkeys(("LR", "TOKENIZERS_PARALLELISM", "MONKEY", "KEYBOARD", "DATA_DIR", "COMPASS", "PATTERN", "N_TOKENS_MAX"), "v")
         self.assertEqual({k for k, v in job_env.shown(plain).items() if v != "v"}, {"N_TOKENS_MAX"}, "in doubt, hidden")
+        self.assertEqual(job_env.shown({"MAX_NEW_TOKENS": "512", "PASSWORD": "512"}), {"MAX_NEW_TOKENS": "512", "PASSWORD": "(hidden)"})
+        for url, seen in (("postgres://me:p@ss/w@h:5432/db", "postgres://(hidden)@h:5432/db"), ("http://h/x", "http://h/x"), ("me@h:/x", "me@h:/x")):
+            self.assertEqual(job_env.shown({"DATABASE_URL": url}), {"DATABASE_URL": seen})
 
-    def notes(self, shell="", other="", passed=(), agent=None, remote=True, **env):
+    def notes(self, shell="", other="", passed=(), agent=None, remote=True, here=True, **env):
         with tempfile.TemporaryDirectory() as td:
             path = Path(td) / "agent-env.json"
             if agent is not None:
                 job_env.remember(path, agent)
                 self.assertEqual(path.stat().st_mode & 0o777, 0o600)
                 self.assertNotIn("s3cret", path.read_text(), "only a digest is kept")
-            return job_env.notes(shell, other, passed, path, remote, env)
+            return job_env.notes(shell, other, passed, path, remote, here, env)
 
     def told(self, *args, **kw):
         """The names in the note about variables that do not go along."""
-        return [n.split("--env ")[1:] for n in self.notes(*args, **kw)]
+        return [n.split(". On this")[0].split("--env ")[1:] for n in self.notes(*args, **kw)]
 
     def test_python_code_that_reads_a_variable(self):
         for code in ('os.environ["DATA"]', "os.environ.get('DATA', 1)", 'os.getenv("DATA")', 'os.getenv( "DATA")', 'environ.setdefault("DATA", "/x")', "dir: ${oc.env:DATA}",
@@ -69,6 +73,10 @@ class VariablesTests(unittest.TestCase):
         self.assertEqual(self.told(WANDB_MODE="offline", agent={"WANDB_MODE": "online"}), [["WANDB_MODE"]])
         self.assertEqual(self.notes("echo $DATA", DATA="s3cret", agent={"DATA": "s3cret"}, remote=False), [], "the agent on this machine has it as well")
         self.assertEqual(self.told("echo $DATA", DATA="s3cret", agent={"DATA": "s3cret"}), [["DATA"]], "but not one on a server")
+        old = ". On this machine, it gets the old value of DATA, from when you ran x-sched up"
+        for agent, remote, here, added in (({"DATA": "/old"}, True, True, old), ({"DATA": "/old"}, False, True, old), ({"DATA": "/old"}, True, False, ""), ({"DATA": "/d"}, True, True, ""), ({}, False, True, "")):
+            self.assertEqual(self.notes("echo $DATA $NEW", DATA="/d", NEW="1", agent=agent, remote=remote, here=here),
+                             ["This shell has variables that the job does not get: DATA, NEW. To pass them on, add --env DATA --env NEW" + added])
         said = self.notes("echo " + " ".join(f"$V{i}" for i in range(8)), **{f"V{i}": "x" for i in range(8)})
         self.assertIn("V0, V1, V2, V3, V4 and 3 more", said[0])
 
@@ -162,6 +170,15 @@ class SubmitTests(unittest.TestCase):
                 rc, out, _ = self.run_cli("--cpu-only", "--json", *args)
             self.assertEqual((rc, json.loads(out)["warnings"][0].split(". ")[0]), (0, "This shell has variables that the job does not get: API_TOKEN, DATA_DIR"), args)
 
+    def test_only_the_nodes_that_the_job_may_use_count(self):
+        (state := self.here / "home" / ".xkernel").mkdir(parents=True)
+        (state / "cluster.json").write_text(json.dumps({"nodes": {"box": {}, "gpu01": {"ssh": "gpu01"}}}))
+        job_env.remember(state / "agent-env.json", {"DATA_DIR": "/d"})
+        (self.here / "job.sh").write_text("# machines=box\npython train.py\n")
+        with mock.patch.dict(os.environ, {"XK_CLUSTER_CONFIG": str(state / "cluster.json")}):
+            for args, told in ((("--", "python", "train.py"), True), (("--node", "gpu01", "--", "python", "train.py"), True), (("--node", "box", "--", "python", "train.py"), False), (("./job.sh",), False)):
+                self.assertEqual("does not get: DATA_DIR" in self.run_cli("--dry-run", "--cpu-only", *args)[2], told, args)
+
     def test_a_preview_shows_no_secret(self):
         rc, out, err = self.run_cli("--dry-run", "--json", "-e", "API_TOKEN", "--cpu-only", "--", "python", "train.py")
         doc = json.loads(out)
@@ -189,12 +206,20 @@ class SubmitTests(unittest.TestCase):
 
 class LiveTests(ClusterCase):
     def test_here_and_on_a_server(self):
+        os.environ["PYTHONPATH"] = "/my/modules"
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(self.home)                                               # where Python does not find x-sched by chance
         self.start(panel=False)
         cluster.add_node_to_cluster("gpu01")
         proj = self.home / "proj"
         proj.mkdir()
         (proj / "t.py").write_text('import os\nopen("said", "w").write(f"{os.environ[\'LR\']} {os.environ[\'MY_TOKEN\']}")\n')
         os.environ.update(MY_TOKEN="s3cret")
+        odd = ["caf\udce9.py"]                                            # the name of a file that is not UTF-8
+        xctl.post("/v1/submit", {"tasks": [dict(name="odd", script='echo "$PYTHONPATH"\n', header=dict(gpu_gib=0, machines=["box"], code=odd))]})
+        self.assertEqual(self.finish("odd")["task"]["hdr"]["code"], odd, "it does not keep the node from getting commands")
+        modules = (self.state / "agent-box" / "logs" / "odd.log").read_text().splitlines()[-1].split(os.pathsep)
+        self.assertEqual(modules[1:], ["/my/modules", str(self.root / "work")], "not the packages that are installed next to x-sched")
         for node in ("box", "gpu01"):
             name, out, err = f"on-{node}", io.StringIO(), io.StringIO()
             with redirect_stdout(out), redirect_stderr(err):

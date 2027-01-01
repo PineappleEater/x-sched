@@ -19,7 +19,7 @@ _LOCAL = re.compile(r'HOME|USER|LOGNAME|PATH|PWD|OLDPWD|SHELL|SHLVL|TERM\w*|COLO
 # Programs read these without a word in the scripts of the user.
 _KNOWN = re.compile(r'PYTHONPATH|CUDA_VISIBLE_DEVICES|(WANDB|HF|HUGGINGFACE|TRANSFORMERS|DATASETS|TORCH|PYTORCH|CUDA|NCCL|OMP|MKL|TOKENIZERS|JAX|XLA|TF|KERAS|'
                     r'ACCELERATE|DEEPSPEED|MLFLOW|COMET|NEPTUNE|CLEARML|VLLM|RAY)_\w+')
-_SECRET = re.compile(r'(^|_)(KEYS?|TOKENS?|SECRETS?|PASS(WORD|WD|PHRASE)?|CREDENTIALS?|AUTH|COOKIES?)(_|$)', re.I)
+_SECRET = re.compile(r'((^|_)(KEY|PASS|PWD|O?AUTH|PAT)|(API|ACCESS|SECRET|PRIVATE)KEY|TOKEN|SECRET|PASSWORD|PASSWD|PASSPHRASE|CREDENTIAL|COOKIE)S?(_|\d*$)', re.I)
 
 
 def parse(items, env=None) -> dict[str, str]:
@@ -42,14 +42,20 @@ def check(values) -> dict[str, str]:
             raise ValueError(f'x-sched sets {name} itself' + ('. Choose a node with --node, and the number of GPUs with --gpus' if name.startswith('CUDA') else ''))
         if '\0' in value:
             raise ValueError(f'the value of {name} has a null byte')
-    if sum(len(k) + len(v.encode('utf-8', 'surrogateescape')) for k, v in out.items()) > _MAX_BYTES:
+        try:
+            value.encode()
+        except UnicodeEncodeError:
+            raise ValueError(f'the value of {name} is not valid UTF-8') from None
+    if sum(len(k) + len(v.encode()) for k, v in out.items()) > _MAX_BYTES:
         raise ValueError(f'the variables of a job can have up to {_MAX_BYTES >> 10} KiB')
     return out
 
 
 def shown(values: dict) -> dict[str, str]:
-    """The variables of a job as others may see them."""
-    return {k: '(hidden)' if _SECRET.search(k) else v for k, v in values.items()}
+    """The variables of a job as others may see them: without secrets, and without the login in an address such as `postgres://me:pass@host`."""
+    def secret(name, value):
+        return _SECRET.search(name) and not (name.upper().endswith('TOKENS') and value.isdigit())      # MAX_TOKENS=512
+    return {k: '(hidden)' if secret(k, v) else re.sub(r'(?<=://)\S+(?=@)', '(hidden)', v) for k, v in values.items()}
 
 
 def _digest(value: str) -> str:
@@ -75,11 +81,12 @@ def _read_by(shell: str, other: str) -> set[str]:
     return out
 
 
-def notes(shell: str, other: str, passed, started_with: Path | None = None, remote: bool = True, env=None) -> list[str]:
+def notes(shell: str, other: str, passed, started_with: Path | None = None, remote: bool = True, here: bool = True, env=None) -> list[str]:
     """What to tell a user whose shell has variables that a job would use and does not get. `shell`: the text of its scripts, `other`: of
     its Python modules and settings files.
 
-    `started_with`: the file from `remember`. Without `remote` nodes, a variable that the agent of this machine has as well is no problem."""
+    `started_with`: the file from `remember`. `remote`, `here`: whether the job may run on another node, and on this machine, where it has
+    the variables of the agent."""
     env = dict(os.environ if env is None else env)
     try:
         agent = json.loads(started_with.read_text(encoding='utf-8')) if started_with else None
@@ -93,5 +100,7 @@ def notes(shell: str, other: str, passed, started_with: Path | None = None, remo
     names = sorted(k for k in env if k not in passed and not _OURS.fullmatch(k) and (k in new or k in read and not _LOCAL.fullmatch(k) and (remote or k in differs)))
     if names:
         more = f' and {len(names) - 5} more' if len(names) > 5 else ''
-        out.append(f"This shell has variables that the job does not get: {', '.join(names[:5])}{more}. To pass them on, add {' '.join('--env ' + n for n in names[:5])}")
+        old = [n for n in names if here and n in differs and n in (agent or {})]
+        out.append(f"This shell has variables that the job does not get: {', '.join(names[:5])}{more}. To pass them on, add {' '.join('--env ' + n for n in names[:5])}"
+                   + (f". On this machine, it gets the old value of {', '.join(old[:5])}, from when you ran x-sched up" if old else ''))
     return out

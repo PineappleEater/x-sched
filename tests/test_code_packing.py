@@ -174,6 +174,32 @@ class ShipCodeTests(PackingCase):
         self.write(**{"conf/a.yaml": "root: data\n"})
         self.assertIn("data/ (ignored by Git)", self.ship("python3 train.py --config conf/a.yaml")[1])
 
+    def test_thousands_of_ignored_files_do_not_slow_it_down(self):
+        self.write(**{".gitignore": "*.o\n", "src/keep.c": "", "train.py": "".join(f"import m{i}\n" for i in range(20)) + 'open("src/f00007.o")\n',
+                      **{f"m{i}.py": "".join(f"def f{j}(x):\n    return x + {j}  # {'padding ' * 6}\n" for j in range(300)) for i in range(20)}, **{f"src/f{i:05}.o": "" for i in range(2000)}})
+        subprocess.run(["git", "init", "-q", str(self.root)], check=True)
+        files, began, cache = sorted(p.name for p in self.root.glob("*.py")), time.process_time(), {}
+        for script in ("python3 train.py", "python3 train.py --also=src/f00009.o"):
+            found = xctl._ignored_but_named(str(self.root), script, files, cache)
+        self.assertEqual(found, ["src/f00007.o", "src/f00009.o"])
+        self.assertLess(time.process_time() - began, 3, "each of the files was searched for in all of the code, which took a minute")
+
+    def test_what_only_goes_along_because_a_job_names_it(self):
+        self.write(**{".gitignore": "data/\nlocal/\n*.log\n", "train.py": "", "w.pt": "", "sub/a.py": "", "sub/b.npy": "", "sub/c.log": "", "data/raw/x.csv": "1", "data/y.csv": "2", "local/net.py": "", "local/z/n.npy": ""})
+        for git in (True, False):
+            if git:
+                subprocess.run(["git", "init", "-q", str(self.root)], check=True)
+            else:
+                shutil.rmtree(self.root / ".git")
+            for code, extras in (([".", "data", "w.pt"], ["data", "w.pt"]), ([".", "sub/b.npy", "sub/c.log"], ["sub/b.npy", "sub/c.log"]), ([".", "data/raw"], ["data"]), ([".", "local"], ["local"]),
+                                 (["sub", "train.py"], None), (["."], None)):
+                header = self.ship("python3 train.py", code=code)[2]
+                if not git:                                               # then `--code .` sends all but data files
+                    extras = [f for f in extras or () if f in ("w.pt", "sub/b.npy")] or None
+                self.assertEqual(header.get("extras"), extras, (git, code))
+        header = self.ship("python3 train.py", code=["."], needs_files=["sub/b.npy"])[2]
+        self.assertEqual((header["extras"], workdir.task_fields(header)["extras"], workdir.run_fields(header)["extras"]), (["sub/b.npy"],) * 3)
+
     def test_data_that_the_command_names(self):
         self.write(**{"plot.py": "", "results/run1/m.json": "{}", "other.json": "{}"})
         names, _, header = self.ship("python3 plot.py results/run1/m.json", code=["."])

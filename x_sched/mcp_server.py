@@ -24,7 +24,7 @@ from typing import Any, BinaryIO
 
 from . import __version__, user_errors
 from .cli import (_auto_job_name, _never_ran, _parse_gib, called_script, copied_to, env_warnings, failure_notes, header_warnings, job_log,
-                  latest_attempts, locate, remote_quote, start_notes)
+                  latest_attempts, locate, remote_quote, start_notes, unread_headers)
 from .kernel import cluster as cluster_mod
 from .kernel import job_env
 from .kernel import provenance as prov_mod
@@ -71,7 +71,7 @@ TOOLS: list[dict[str, Any]] = [
                     "type": "array",
                     "items": {"type": "string"},
                     "description": "Environment variables for the job: NAME=VALUE, or only NAME for the value that this session has, which keeps a secret out of "
-                                   "the conversation. The job gets no others, except for the active virtual or conda environment.",
+                                   "the conversation. Of the others, the job gets only the active virtual or conda environment.",
                 },
                 "name": {"type": "string", "description": "Optional job name (auto-generated if omitted)."},
                 "gpu_gib": {"type": "number", "description": "VRAM per GPU in GiB (0 for CPU-only; default 4.0 for GPU jobs)."},
@@ -368,8 +368,9 @@ def _tool_run_job(args: dict[str, Any]) -> dict[str, Any]:
 
     cli, _ = _hub_client_or_hint()
     task = {"name": job_name, "script": script_text, "header": hdr}
-    warnings = header_warnings(called)
-    warnings += env_warnings(script_text, workdir_mod.absolute(wanted or str(parsed_hdr.get("workdir") or "") or project), passed, location.get("dir_files"))
+    warnings = header_warnings(called) + unread_headers(tokens, wanted or project)
+    warnings += env_warnings(script_text, workdir_mod.absolute(wanted or str(parsed_hdr.get("workdir") or "") or project), passed, location.get("dir_files"),
+                             hdr.get("machines") or parsed_hdr.get("machines"))
     if not location.get("workdir"):
         xctl_mod.ship_code([task], wanted or project, say=warnings.append)
     res = cli.call("POST", "/v1/submit", {"tasks": [task], "actor": actor})
@@ -563,12 +564,19 @@ _TOOL_DISPATCH = {
 
 
 def _check_arguments(tool: str, args: dict[str, Any]) -> None:
-    """Clients do not check the names of arguments. One that is ignored, such as `gpu_mem`, gives a job that is not the one that was asked for."""
+    """Clients do not check arguments. One that is ignored, such as `gpu_mem`, or read in another way than it was meant gives a job that is not
+    the one that was asked for."""
     known = next(t for t in TOOLS if t["name"] == tool)["inputSchema"]["properties"]
-    for name in args:
+    for name, value in args.items():
         if name not in known:
             like = difflib.get_close_matches(name, known, 1, 0.5)
             raise ValueError(f"{tool} has no argument {name}." + (f" Did you mean {like[0]}?" if like else "") + f" It takes: {', '.join(known) or 'none'}")
+        want = known[name].get("type")
+        if want == "array" and value is not None and not (isinstance(value, list) and all(isinstance(x, (str, int, float)) for x in value)):
+            like = [f"{k}=VALUE" for k in value] if isinstance(value, dict) else [value] if isinstance(value, str) else ["..."]
+            raise ValueError(f"{name} takes a list of strings, such as {json.dumps(like[:3], ensure_ascii=False)}")
+        if want == "boolean" and not isinstance(value, (bool, type(None))):
+            raise ValueError(f"{name} takes true or false, not {json.dumps(value, ensure_ascii=False)}")
 
 
 def handle_request(msg: dict[str, Any]) -> dict[str, Any] | None:

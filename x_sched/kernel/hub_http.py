@@ -30,7 +30,9 @@ def make_handler(hub):
             pass
 
         def reply(self, code, obj, raw=None):
-            data = raw if raw is not None else json.dumps(obj, ensure_ascii=False, default=str).encode()
+            # Names of files and arguments of commands may hold bytes that are not UTF-8. Without `backslashreplace`, one job with such a
+            # name would keep its node from getting any command.
+            data = raw if raw is not None else json.dumps(obj, ensure_ascii=False, default=str).encode('utf-8', 'backslashreplace')
             self.send_response(code)
             self.send_header('Content-Type', 'application/json' if raw is None else 'text/x-python')
             self.send_header('Content-Length', str(len(data)))

@@ -81,7 +81,7 @@ Parsing rules (`x_sched/kernel/schema.py:header()`):
 | `# item_proto=` | `str` | `"env"` | How item indices are passed to workers: `env` (runs script once per leased item with `$XK_ITEM`) or `stdin` (a long-lived worker reads item IDs from stdin and answers each of them, see below). |
 | `# max_workers=` | `int` | `0` | Maximum concurrent TaskArray workers (`0` = unlimited). |
 
-With `# item_proto=stdin`, the script stays running and loads its model only once. For every item, it reads one line from stdin and then writes `<item> <exit code>` to the file descriptor `$XK_ACK_FD`. It gets the next item only after that, and the item counts as failed if the exit code is not 0. At the end of stdin there are no more items.
+With `# item_proto=stdin`, the script stays running and loads its model only once. For every item, it reads one line from stdin and then writes `<item> <exit code>` to the file descriptor `$XK_ACK_FD`. It gets the next item only after that, and the item counts as failed if the exit code is not 0. At the end of stdin there are no more items. `x-sched why` names the items that failed, and `x-sched ctl retry` runs only those again.
 
 ```bash
 # items=100

@@ -1104,22 +1104,43 @@ def sweep_input(fields, path):
     return dict(dir_files=dict(list(files.items())[:64]), dir_needs=[rel, *(fields.get('dir_needs') or [])])
 
 
-def _ignored_but_named(root, script, files):
+def _ignored_but_named(root, script, files, cache):
     """What Git ignores in a project although the command or its code names it, such as `data/`. Other nodes do not have it."""
-    try:
-        ignored = [f for f in _git(root, 'ls-files', '-oi', '--exclude-standard', '--directory') or () if not f.endswith('.pyc')]
-    except GitFails:
+    if 'ignored' not in cache:
+        cache['ignored'] = []
+        with contextlib.suppress(GitFails):
+            cache['ignored'] = [f for f in _git(root, 'ls-files', '-oi', '--exclude-standard', '--directory') or () if not f.endswith('.pyc')]
+    if not cache['ignored']:
         return []
-    code, other = '', script
-    for f in files if ignored else ():
-        with open(os.path.join(root, f), encoding='utf-8', errors='replace') as fh:
-            code, other = (code + fh.read(), other) if f.endswith('.py') else (code, other + '\n' + fh.read())
-
+    if (key := ('text', *files)) not in cache:
+        code, other = '', ''
+        for f in files:
+            with open(os.path.join(root, f), encoding='utf-8', errors='replace') as fh:
+                code, other = (code + fh.read(), other) if f.endswith('.py') else (code, other + '\n' + fh.read())
+        cache[key] = code, other, set(re.findall(r'[\w.-]+', code + '\n' + other))
+    code, other, words = cache[key]
+    other, words = script + other, words.union(re.findall(r'[\w.-]+', script))
 
     def names(f):
+        last = os.path.basename(f.rstrip('/'))
+        if last not in words and re.fullmatch(r'[\w.-]+', last):               # searching all the code for each of a thousand object files would take long
+            return False
         path = r'(?<![\w./-])(?:\./|\$\w+/|\$?\{\w+\}/)?' + re.escape(f.rstrip('/'))
         return re.search(path + r'(?=[/\'"])', code) or re.search(path + r'(?=[/\'"\s]|$)', other)               # in Python, `data` alone is a variable
-    return [f for f in ignored if names(f)]
+    return [f for f in cache['ignored'] if names(f)]
+
+
+def _extras(root, names, cache):
+    """Which files of a snapshot `--code .` leaves behind, such as data that the command names. A directory stands for its files if that is
+    true for all of them. Nodes keep them when another job of the project does not bring them."""
+    if 'listed' not in cache:
+        cache['listed'] = frozenset()
+        with contextlib.suppress(GitFails):
+            cache['listed'] = frozenset(_git(root, 'ls-files', '-co', '--exclude-standard') or ())
+    extra = {f for f in names if _not_code(f)}.union(_ignored_by_git(root, names - cache['listed']))
+    tops = {f: ['/'.join(f.split('/')[:i]) for i in range(1, f.count('/') + 1)] for f in names}
+    shared = {d for f in names - extra for d in tops[f]}
+    return sorted({next((d for d in tops[f] if d not in shared), f) for f in extra})
 
 
 def _is_small(path):
@@ -1198,7 +1219,7 @@ def ship_code(specs, root=None, say=lambda text: print(text, file=sys.stderr)):
         left_out.update({f: why for f, why in used['refused'].items() if f not in paths and why not in ('cache', 'excluded')})
         left_out.update({f: f'over {CODE_MAX_FILE >> 20} MiB' if os.path.exists(os.path.join(root, f)) else 'not found here' for f in inputs
                          if f not in small and not any(_below(f, out) for out in others)})
-        left_out.update({f: IGNORED for f in _ignored_but_named(root, script, used['paths'])
+        left_out.update({f: IGNORED for f in _ignored_but_named(root, script, used['paths'], cache)
                          if not any(_below(f, p) or _below(p, f) for p in [*code, *small, *mine, *others, *left_out])})
         if prefix and work and (inputs or any(results.get(job) for job in (name, *(h.get('after') or ())))):
             link_dir(root, os.path.join(os.path.expanduser(work), place))      # where the Hub looks for files of the project on this machine
@@ -1217,13 +1238,16 @@ def ship_code(specs, root=None, say=lambda text: print(text, file=sys.stderr)):
         pkey = json.dumps([sorted(paths), how])
         if pkey not in packed:
             left = {}
-            packed[pkey] = pack_code(paths, root, left, **how)
+            sha, data = pack_code(paths, root, left, **how)
+            names = set(tarfile.open(fileobj=io.BytesIO(data)).getnames()) if sha else set()
+            packed[pkey] = sha, data, names, _extras(root, names, cache)
             left_out.update(left)
-        sha, data = packed[pkey]
+        sha, data, names, extras = packed[pkey]
         if not sha:
             say(f'Nothing was sent: {workdir.tilde(root)} has no files that go along with a job.')
             continue
-        names = set(tarfile.open(fileobj=io.BytesIO(data)).getnames())
+        if extras:
+            hdr_out['extras'] = extras
         for f in names:
             left_out.pop(f, None)
         code = [os.path.normpath(p) for p in h.get('code') or ()]

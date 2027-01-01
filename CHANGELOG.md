@@ -17,7 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `x-sched run -C DIR`, `workdir` in the MCP tool `run_job`, and the headers `# workdir=` and `# venv=` choose where a job runs. The submission shows it as `Runs in:`.
 - `x-sched run --code PATHS`, and `code` in `run_job`, send code with the job, for nodes without a copy of the project: these paths and the files that the command uses. `--code .` sends the whole project except for what Git ignores.
-- `x-sched run --env NAME[=VALUE]`, and `env` in `run_job`, give a job environment variables. It gets no others of your shell, except for the virtual or conda environment. The submission now names those that your shell has and the scripts of the job read, and says that a `CUDA_VISIBLE_DEVICES` of your shell has no effect.
+- `x-sched run --env NAME[=VALUE]`, and `env` in `run_job`, give a job environment variables. Of the others in your shell, it gets only the virtual or conda environment. The submission now names those that your shell has and the scripts of the job read, and says that a `CUDA_VISIBLE_DEVICES` of your shell has no effect.
 - `code_sync: true` in a node's settings gives its workspace to x-sched, as in earlier versions.
 - `code_exclude` in `cluster.json`: more paths that are never sent with a job.
 
@@ -27,12 +27,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Each project has its own directory in the workspace of a node.** The code of `~/proj/a` goes to `~/workspace/proj/a`, and so do the files that the job writes. All projects shared the workspace, where they overwrote each other's code and results. Nothing moves for the project in whose directory you first ran `x-sched up`.
 - `x-sched run` needs a node that has the directory you submit from. If there is none, the job fails and says so. Before, it ran in the first project of whichever node was free. Copy the project to a node, or add `--code .`
 - `run_job` in an MCP session that was started in the home directory needs `workdir`.
-- `x-sched ctl submit` no longer replaces code or settings in a workspace that it did not write. The job fails instead and names the file. With `--code .`, files that x-sched wrote and that the project no longer has are removed, so that an old module cannot be imported by accident. On the machine that submits the job, and on nodes with the same files at the same path, it runs in place.
+- `x-sched ctl submit` no longer replaces code or settings in a workspace that it did not write. The job fails instead and names the file. With `--code .`, files that x-sched wrote and that the project no longer has are removed, so that an old module cannot be imported by accident. Data that a job named stays, because another job may be using it. On the machine that submits the job, and on nodes with the same files at the same path, it runs in place.
 - After an upgrade, jobs that bring code wait until the agent of a node has updated itself, because older agents could overwrite your files. This takes a few seconds, or until the array jobs on that node are done.
 - `# needs_files=` and `# code=` no longer replace the code that x-sched finds on its own. They add to it.
 - A job whose `# needs_files=` are on none of its nodes fails and names the nodes. It could stay pending without a word about what is missing.
 - `# outputs=` that x-sched cannot check, such as absolute paths or `..`, are rejected at submission. The job ran and then ended as `outputs_missing`.
-- `x-sched run -- bash job.sh` and `./job.sh ARGS` follow the `# key=value` headers of the script. Only `./job.sh` without arguments did.
+- `x-sched run -- bash job.sh` and `./job.sh ARGS` follow the `# key=value` headers of the script. Only `./job.sh` without arguments did. In a Python script they have no effect, and the submission says so.
 - A path in `--code` or `# code=` that does not exist is an error. It was ignored.
 - `$XP_WORK` is the directory that the job runs in.
 - A new cluster uses `~/workspace` as the workspace on this machine too. It used the directory in which `x-sched up` ran first. Existing clusters keep theirs.
@@ -47,6 +47,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - **Common mistakes give a short message with the next step instead of a traceback**: the Hub is not running, does not answer, or uses another key, another program has its port, `XK_HUB` is wrong, a job or node name does not exist, or `cluster.json` has a comma too many or `"50GB"` for a number. With `--json` the message is JSON too. `XSCHED_DEBUG=1` brings the traceback back.
+- **Jobs on the machine that runs `x-sched up` use the packages of their own environment.** They had the directory in which x-sched is installed first in `PYTHONPATH`. With x-sched in the base environment, a job in another one imported the `numpy` and `torch` of the base environment.
 - **A GPU job ends when no node is left for it.** If it failed early on the only node with a GPU, or that node did not have the project, it stayed pending forever, because the laptop counted as another place to try. `run --wait` never returned.
 - **A GPU that an agent has lent can be taken back.** The MCP tool `set_gpu_access` stored `on`, which the Hub took for switched off. The GPU was never used again.
 - Lending one of several GPUs no longer counts as switching off the node, which the Hub then did not connect again after a break.
@@ -55,9 +56,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The log of a job shows where a new run begins. Only what the last run has written counts as the reason of a failure. An `out of memory` of an earlier run could be taken for it.
 - A new job no longer shows the node, the failures and the log of an older job with the same name.
 - **A second run into the same `# outputs=` no longer stops later `--code .` jobs.** If a job had written a newer result on a node than your copy, every later job of the project failed there. Now the result stays, and the log says so, unless the command names the file.
+- `x-sched why` names the items of an array that failed, with their exit codes, and so does the log. It said of every worker "it was stopped", also if all items were done.
 - `x-sched why` says where the results of a job were copied to. The MCP tool `why_job` gave a path in the workspace instead of the project.
 - **`x-sched install-agent` keeps the permissions of the files that it changes, and links stay links.** It made private settings such as `~/.codex/config.toml` readable for everybody on the machine.
-- The MCP tools refuse arguments that they do not know and suggest the right one. A job with `gpu_mem: 30` started with 4 GiB. `cluster_status` says which GPUs are lent or switched off, with the note. `cancel_job`, and `x-sched cancel --json`, list jobs that had already ended separately. `run_job` follows the headers of a script in `cmd`, like `x-sched run`.
+- The MCP tools refuse arguments that they do not know and suggest the right one, and lists or switches of another type. A job with `gpu_mem: 30` started with 4 GiB. `cluster_status` says which GPUs are lent or switched off, with the note. `cancel_job`, and `x-sched cancel --json`, list jobs that had already ended separately. `run_job` follows the headers of a script in `cmd`, like `x-sched run`.
 - A header that looks misspelled, such as `# output=` or `# gpu-gib=`, gives a warning at submission. It was ignored.
 - The submission lists what Git ignores and the command or its code names, such as `data/`. The job failed on the node without a hint.
 - `x-sched why` gives the whole reason. Some were cut off in the middle, so that `which x-sched did not write` became `which x-sched did`.

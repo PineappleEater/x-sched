@@ -2692,6 +2692,8 @@ LOADING = 'waits for a job that is loading another version'
 # the next job. Any other file could change what a job computes.
 RESULT_LIKE = re.compile(r'\.(csv|tsv|txt|log|out|jsonl|md|html|png|jpe?g|svg|pdf)$|'
                          r'(^|[/_.-])(results?|metrics?|scores?|summary|history|logs?|predictions?)([_.-][^/]*)?\.json$', re.I)
+# Below `# outputs=`, all files count as results except for source code. Notebooks and JavaScript are often part of a report.
+SOURCE = re.compile(r'\.(py[ix]?|sh|c|cc|cpp|cu|h|hpp|go|rs|java|jl|r)$', re.I)
 
 
 def _some(names, n=3):
@@ -2703,6 +2705,11 @@ def _parents(name):
     """`a/b/c.py` -> ['a/b', 'a']"""
     parts = name.split('/')[:-1]
     return ['/'.join(parts[:i]) for i in range(len(parts), 0, -1)]
+
+
+def _below(name, tops):
+    """Whether `name` is one of the files or directories in `tops`, or below one."""
+    return not tops.isdisjoint([name, *_parents(name)])
 
 
 def _fold(name):
@@ -2757,7 +2764,8 @@ class CodeSyncMixin:
             return home, None
         if err := self.sync_job_code(c):
             return home, f'code snapshot {err}'
-        self._remember_outputs(str(c.get('place') or ''), c.get('outputs') or ())
+        for kind in ('outputs', 'extras'):
+            self._put_on_record(kind, str(c.get('place') or ''), c.get(kind) or ())
         return home, None
 
     def _find_workdir(self, c):
@@ -2882,17 +2890,18 @@ class CodeSyncMixin:
                         out.setdefault(place, {}).setdefault(rel, set()).update(shas)
         return out
 
-    def _outputs_of(self, place):
-        """What jobs that brought the project in `place` have declared as `# outputs=`, relative to it. Agents may share the workspace."""
+    def _on_record(self, kind, place):
+        """Paths that jobs have named when they brought the project in `place`, relative to it: `outputs` are those of `# outputs=`, `extras`
+        what `--code .` leaves behind, such as data, and came along because the job needs it. Agents may share the workspace."""
         d = os.path.join(self.work, '.x-sched')
-        return {out for name in (os.listdir(d) if os.path.isdir(d) else ()) if name.startswith('outputs-') and name.endswith('.json')
-                for out in (_read_json(os.path.join(d, name), {}) or {}).get(place) or ()}
+        return {p for name in (os.listdir(d) if os.path.isdir(d) else ()) if name.startswith(kind + '-') and name.endswith('.json')
+                for p in (_read_json(os.path.join(d, name), {}) or {}).get(place) or ()}
 
-    def _remember_outputs(self, place, outputs):
-        if set(outputs) - self._outputs_of(place):
-            record = self._workspace_notes(f'outputs-{self.host}.json')
+    def _put_on_record(self, kind, place, paths):
+        if set(paths) - self._on_record(kind, place):
+            record = self._workspace_notes(f'{kind}-{self.host}.json')
             known = _read_json(record, {}) or {}
-            self._persist_json(record, {**known, place: sorted({*(known.get(place) or ()), *outputs})}, label='outputs_record')
+            self._persist_json(record, {**known, place: sorted({*(known.get(place) or ()), *paths})}, label=f'{kind}_record')
 
     def _is_sent_copy(self, path):
         """True if x-sched put the project at `path` for jobs that brought their code."""
@@ -3047,9 +3056,9 @@ class CodeSyncMixin:
         for d in {d for name in files for d in _parents(name)} if sync else ():
             if own_link(os.path.join(work, d)):          # the workspace belongs to x-sched, but not the project that its link leads to
                 os.unlink(os.path.join(work, d))
-        gone, changed = self._left_over(prefix, files, sent, shipped.get(place) or {}, (c or {}).get('keep_files') or ())
+        gone, changed = self._left_over(place, files, sent, shipped.get(place) or {}, c or {})
         respelled, named = {_fold(name): name for name in gone}, {prefix + os.path.normpath(p) for p in sent}
-        outputs = [prefix + out + '/' for out in self._outputs_of(place)]
+        outputs = self._on_record('outputs', place)
         for name, (new, mode) in files.items():
             path = os.path.join(work, name)
             old = self._content_sha(path)
@@ -3070,7 +3079,7 @@ class CodeSyncMixin:
                 todo.append((name, new, old))
             else:
                 stays = (c and c.get('rerun') or RESULT_LIKE.search(name) and os.stat(path).st_mtime >= self._first_write()
-                         or name not in named and not name.endswith(('.py', '.sh')) and any((name + '/').startswith(out) for out in outputs))
+                         or name not in named and not SOURCE.search(name) and _below(name.removeprefix(prefix), outputs))
                 (kept if stays else blocked).append(name)
 
         def some(names):
@@ -3146,24 +3155,28 @@ class CodeSyncMixin:
             os.rmdir(d)
         return not os.path.isdir(d)
 
-    def _left_over(self, prefix, files, sent, before, keep=()):
+    def _left_over(self, place, files, sent, before, c):
         """What earlier versions brought and this one does not have: ({files to remove}, [files that stay because they have changed]).
 
         That is, below the paths that were sent, and elsewhere modules that Python might import instead of one in `files`. A file that
-        is only spelled in another way now, such as `Data.py` for `data.py`, goes as well if the filesystem has one file for both. What is
-        in `keep` stays: inputs of the job that were only here when it was submitted."""
-        work, folded = os.path.realpath(self.work), {_fold(name): name for name in files}
+        is only spelled in another way now, such as `Data.py` for `data.py`, goes as well if the filesystem has one file for both.
+
+        What no version has by itself stays, another job may be using it: inputs that were only here when the job was submitted
+        (`keep_files`), what came along because a job named it, unless this one names it too, and results below `# outputs=`."""
+        prefix, work, folded = place and place + '/', os.path.realpath(self.work), {_fold(name): name for name in files}
+        keep, named = ({os.path.normpath(p) for p in paths} for paths in (c.get('keep_files') or (), sent))
+        extras, outputs = self._on_record('extras', place), {*self._on_record('outputs', place), *(c.get('outputs') or ())}
         home = os.path.join(os.path.realpath(os.path.join(self.work, prefix)), '')
         modules = {name[:-3] for name in files if name.endswith('.py')}
         packages = {d for name in files if name.endswith('.py') for d in _parents(name)}
         gone, changed = set(), []
         for name, shas in before.items():
             rel, path = name.removeprefix(prefix), os.path.join(work, name)
-            if name in files or any((rel + '/').startswith(os.path.normpath(p) + '/') for p in keep):
+            if (name in files or _below(rel, keep) or _below(rel, extras) and not _below(rel, named)
+                    or _below(rel, outputs) and not SOURCE.search(rel)):
                 continue
             respelled = same_dir(path, os.path.join(work, folded[_fold(name)])) if _fold(name) in folded else False
-            if not (respelled or any(top == '.' or (rel + '/').startswith(top + '/') for top in map(os.path.normpath, sent))
-                    or modules.intersection(_parents(name)) or name.endswith('.py') and name[:-3] in packages):
+            if not (respelled or '.' in named or _below(rel, named) or modules.intersection(_parents(name)) or name.endswith('.py') and name[:-3] in packages):
                 continue
             if self._link_in_the_way(work, name):        # behind it is the user's own copy
                 continue
@@ -3860,6 +3873,13 @@ class RunnerMixin:
         env protocol (legacy): invoke script once per item with XK_ITEM=<item>."""
         log = open(self.path('logs', j['name'] + '.log'), 'ab')
         rc = 0
+
+        def ended(i, rc_i, t0):
+            if rc_i:
+                how = f'ended with exit code {rc_i}{self._signal_label(rc_i)}' if rc_i != -1 else 'did not finish, because its worker stopped'
+                log.write(f'[x-sched] Item {i} {how}.\n'.encode())
+                log.flush()
+            self.report_item(j, i, rc_i, time.time() - t0)
         try:
             if j['proto'] == 'stdin':
                 r_fd, w_fd = os.pipe()
@@ -3879,13 +3899,13 @@ class RunnerMixin:
                         p.stdin.write(f'{i}\n')
                         p.stdin.flush()
                     except (BrokenPipeError, OSError):
-                        self.report_item(j, i, -1, 0)
+                        ended(i, -1, t0)
                         break
                     line = acks.readline().split()
                     if not line:
-                        self.report_item(j, i, -1, time.time() - t0)
+                        ended(i, -1, t0)
                         break
-                    self.report_item(j, i, int(line[1]) if len(line) > 1 else 0, time.time() - t0)
+                    ended(i, int(line[1]) if len(line) > 1 else 0, t0)
                 try:
                     p.stdin.close()
                 except OSError:
@@ -3905,7 +3925,7 @@ class RunnerMixin:
                     self.procs[j['attempt']], j['pid'] = p, p.pid
                     self._record_job_start_ticks(j, p.pid)
                     rc_i = p.wait()
-                    self.report_item(j, i, rc_i, time.time() - t0)
+                    ended(i, rc_i if rc_i >= 0 else 128 - rc_i, t0)      # as a shell would count a signal
                     if j.get('term_at'):
                         break
         finally:

@@ -1562,9 +1562,10 @@ def _deploy(doc: dict, src_path: Path | None, local_only: bool, start_panel: boo
     child_env["XK_CLUSTER_CONFIG"] = str(state_dir / "cluster.json")
     child_env["XK_HUB"] = hub_url
     child_env["XK_KEY_FILE"] = str(admin_key)
-    # Child daemons are started with `python -m x_sched...`: make the package importable from a plain checkout too.
+    # Hub and dashboard are started with `python -m x_sched...`: make the package importable from a plain checkout too. The agent is a single
+    # file and does without. Its jobs inherit its variables, and would import the packages that are installed next to x-sched, not their own.
     pkg_root = str(HERE.parent.parent)
-    child_env["PYTHONPATH"] = os.pathsep.join([pkg_root] + [x for x in child_env.get("PYTHONPATH", "").split(os.pathsep) if x and x != pkg_root])
+    module_env = {**child_env, "PYTHONPATH": os.pathsep.join([pkg_root] + [x for x in child_env.get("PYTHONPATH", "").split(os.pathsep) if x and x != pkg_root])}
 
     # 1. Start Hub idempotently
     hub_status = "already_running"
@@ -1593,7 +1594,7 @@ def _deploy(doc: dict, src_path: Path | None, local_only: bool, start_panel: boo
         if ours and not _stop_and_wait(hub_pid):
             return {**rendered, "ok": False, "error": f"The running Hub (PID {hub_pid}) did not stop. Stop it, then run `x-sched up` again."}
         snap = None
-        hub_pid = _spawn_daemon(hub_cmd, logs_dir / "hub.log", pids_dir / "hub.pid", env=child_env, digest=hub_digest)
+        hub_pid = _spawn_daemon(hub_cmd, logs_dir / "hub.log", pids_dir / "hub.pid", env=module_env, digest=hub_digest)
         hub_status = "restarted" if ours else "started"
         deadline = time.time() + 8.0
         while time.time() < deadline:
@@ -1651,7 +1652,7 @@ def _deploy(doc: dict, src_path: Path | None, local_only: bool, start_panel: boo
                 f"port {panel_port} is already used by another program. Set hub.panel_port in {state_dir / 'cluster.json'} "
                 "to a free port and run `x-sched up` again")}
         else:
-            p_pid = _spawn_daemon(panel_cmd, logs_dir / "panel.log", pids_dir / "panel.pid", env=child_env, digest=panel_digest)
+            p_pid = _spawn_daemon(panel_cmd, logs_dir / "panel.log", pids_dir / "panel.pid", env=module_env, digest=panel_digest)
             panel_info = {"status": "restarted" if ours else "started", "url": panel_url, "pid": p_pid}
 
     # 3. Start the agents on this machine
