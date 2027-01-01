@@ -1339,7 +1339,8 @@ def no_gpu_warning(task, slots, hosts, now, stale_s) -> str:
     if task.req.vram <= 0 or not online or any(s.index is not None and (s.virtual or s.host in online) for s in slots):
         return ''
     return ('No node with a GPU is online, so this job waits until one joins. '
-            'If it does not need a GPU, cancel it and submit it again with --cpu-only (in a script: # gpu_gib=0).')
+            'If it does not need a GPU, cancel it and submit it again with --cpu-only (in a script: # gpu_gib=0). '
+            'If a node has a GPU that x-sched does not know, run: x-sched node add NODE')
 
 
 def admit(task, *, known_tasks, batch=(), slot_caps=None, host_gpu_caps=None, artifacts=None, script_bytes=None, no_privacy_rules=False, script_path_guard=False) -> list:
@@ -1400,8 +1401,8 @@ def admit(task, *, known_tasks, batch=(), slot_caps=None, host_gpu_caps=None, ar
     if slot_caps and task.req.vram > 0:
         allowed = {p: c for p, c in slot_caps.items() if task.pools is None or p in task.pools}
         if allowed and max(allowed.values()) < task.req.vram:
-            why.append(f'gpu_gib={task.req.vram:g} exceeds the largest card on allowed pools '
-                       f'({", ".join(f"{p}={c:g}" for p, c in sorted(allowed.items()))})')
+            why.append(f'gpu_gib={task.req.vram:g} is more than any GPU offers: {", ".join(f"{c:g} GiB in {p}" for p, c in sorted(allowed.items()))}. '
+                       'A GPU offers its memory minus a margin (2 GiB, or what the Rules page of the dashboard says), and at most its limit_gib in cluster.json')
     names = {b.id for b in batch}
     for p in task.after:
         if p == task.id:

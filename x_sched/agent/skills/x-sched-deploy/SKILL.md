@@ -40,6 +40,7 @@ If the user hasn't named their servers, list aliases with `grep -E '^Host ' ~/.s
 x-sched node add gpu01                     # auto-probes GPUs, CPU, RAM, workspace & deploys agent
 x-sched node add gpu02 --slot-mode owned   # for a dedicated server with no external colleagues
 ```
+Run the same command again after a hardware change, also with the name of this machine. It keeps the other settings of the node, such as limits that you have lowered.
 Remote nodes only need `python3 >= 3.10` and SSH access — `x-sched` streams the standalone single-file `agent.py` and HMAC key automatically.
 
 ### 4. Wire Coding Agents (All 3 Bundled Skills + MCP with Agent Identity)

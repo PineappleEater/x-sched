@@ -167,6 +167,44 @@ def show(hub, name):
     return out
 
 
+def _gpu_note(hub, note):
+    """Say why a GPU is not available: others use it, it is switched off, or the driver does not work. The solver only sees `down` or too small."""
+    slot, _, why = note.partition(': ')
+    host, _, index = slot.rpartition('/')
+    card = (((hub.hosts.get(host) or {}).get('hb') or {}).get('cards') or {}).get(index) or {}
+    if why == 'state down':
+        return f"{slot}: {'lent or switched off in the dashboard' if slot in hub.switched_off else card.get('why') or why}"
+    if m := re.fullmatch(r'card limit ([\d.]+) GiB < request ([\d.]+) GiB', why):
+        if float(card.get('limit_gib') or 0) < (need := float(m[2])) <= float(card.get('cap_gib') or 0):
+            return f"{slot}: other programs use this GPU: {m[1]} of {card['cap_gib']:g} GiB are free, the job asks for {need:g} GiB"
+    return note
+
+
+def _owned_helps(hub, task, host):
+    """Whether a job could start on a shared node if the programs of others did not matter there."""
+    cards = (((hub.hosts.get(host) or {}).get('hb') or {}).get('cards') or {}).items()
+    need = (hub.calib.get(task.id) or task.req).vram
+    fit = [c for i, c in cards if f'{host}/{i}' not in hub.switched_off and float(c.get('cap_gib') or 0) - float(c.get('external_gib') or 0) >= need]
+    return len(fit) >= max(1, task.req.gpus) and any('a shared node gives' in str(c.get('why')) for c in fit)
+
+
+def _paused(h, now, stale_s):
+    """Why a node takes no jobs at the moment."""
+    mem, said = (h.get('hb') or {}).get('mem') or {}, str(h.get('pause_reason') or '')
+    if (quiet := now - h['last']) > stale_s:
+        ago = f'{quiet:.0f} s' if quiet < 120 else f'{quiet / 60:.0f} min' if quiet < 7200 else f'{quiet / 3600:.0f} h'
+        return f'has not reported for {ago}. If the machine is on, `x-sched up` connects it again'
+    if said.startswith('disk_low'):
+        return f"paused: {said.partition(':')[2] or 'its disk'} is nearly full"
+    if said == 'pause_file':
+        return 'paused by a PAUSE file'
+    if said:
+        return f'paused: {said}'
+    if h['ram'] > 0 and float(mem.get('avail_gib') or 0) < float(mem.get('floor_gib') or 0):
+        return f"has {mem['avail_gib']:g} GiB of free memory. It starts jobs only above {mem['floor_gib']:g} GiB (mem_floor_gib in cluster.json)"
+    return 'paused: the storage it shares with another node is too slow at the moment' if h.get('shared_io_pause') else 'paused'
+
+
 def why(hub, name, unpin=False):
     from . import runstats
     t = hub.view.get('tasks', {}).get(name)
@@ -225,6 +263,12 @@ def why(hub, name, unpin=False):
             out['vram_adjusted'] = '; '.join(v_src)
     if hub.snap is not None:
         out.update(solver.explain(hub.snap, name, time.time()))
+        for r in out['hosts']:
+            if r.get('slots'):
+                r['slots'] = [_gpu_note(hub, n) for n in r['slots']]
+                r['owned_helps'] = ht is not None and _owned_helps(hub, ht, r['host'])
+            if str(r['reason']).startswith('host paused') and r['host'] in hub.hosts:
+                r['reason'] = _paused(hub.hosts[r['host']], time.time(), float(hub.cfg.get('stale_s', 60)))
         exc = (ht.hdr.get('excluded') or {}) if ht is not None else {}
         if exc:
             out['auto_excluded'] = {

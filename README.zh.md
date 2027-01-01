@@ -76,7 +76,7 @@ x-sched up                                # 启动 Hub、面板和本机 Agent�
 x-sched run --cpu-only --wait -- python3 -c 'print(sum(range(1001)))'
 x-sched node add gpu01                    # 可选：加入任意 SSH 主机，硬件信息自动探测
 
-x-sched run --gpu 24G -- python train.py  # 在项目目录里提交（不指定显存时默认 4G）
+x-sched run --gpu 16G -- python train.py  # 在项目目录里提交（不指定显存时默认 4G）
 x-sched ps                                # 查看运行中、排队中和最近完成的作业
 x-sched logs <job> -f                     # 实时查看日志，本机和远程节点都支持
 x-sched why <job>                         # 查看作业为什么在排队，或者在哪里运行
@@ -209,7 +209,7 @@ x-sched install-agent --claude --codex --cursor
 
 - **纯函数求解器与共享过滤链。** `solver.solve(snapshot, now) -> list[Decision]` 不做 I/O、不读系统时钟，结果确定可复现。主机和卡级硬约束（`x_sched/kernel/solver_plugins.py` 中的 `HOST_FILTERS`、`SLOT_FILTERS`）由 `solve()` 与 `explain()`（`x-sched why`）共用。在 50 卡、1000 个排队作业、40 个运行作业的基准测试（`tests/test_solver.py`）中，单轮耗时中位数 **6.60 ms**，p95 **7.02 ms**（247 个决策）。
 - **以秒为统一单位的代价模型与影子模式。** 除默认的乘法打分（`scoring='legacy'`）外，`scoring='cost'` 将完成时间、同卡争用、大显存排队作业的机会成本和主机基线惩罚统一折算为秒。在线集群可以通过 `"solver_shadow": "cost"` 试运行：只在 `GET /v1/metrics` 记录决策差异（`SOLVER_SHADOW_DIFF`），不改变实际派发。
-- **离线回放模拟器（`x-sched sim`）。** 用真实求解器回放合成负载或记录下来的 `.jsonl(.gz)` 轨迹。在 300 个异构作业的合成负载上，`cost` 使 p95 排队时间下降 **19.3%**（`509.4 s -> 410.9 s`），抢占次数下降 **71.3%**（`129 -> 37`），GPU 利用率从 **80.4%** 提升到 **81.9%**，单轮 **0.128 ms**。在一份脱敏的 48 卡、48 小时实验室轨迹上（19,739 个作业，见 [docs/cost-model.md](docs/cost-model.md)），p95 排队时间下降 **4.9%**，平均同卡减速下降 **5.9%**，抢占次数下降 **15.1%**。
+- **离线回放模拟器（`x-sched sim`）。** 用真实求解器回放合成负载或记录下来的 `.jsonl(.gz)` 轨迹。在 300 个异构作业的合成负载上，`cost` 使 p95 排队时间下降 **19.3%**（`509.4 s -> 410.9 s`），抢占次数下降 **71.3%**（`129 -> 37`），GPU 利用率从 **80.4%** 提升到 **81.9%**，单轮 **0.128 ms**。在一份脱敏的 48 卡、48 小时实验室轨迹上（19,739 个作业，见 [docs/cost-model.md](docs/cost-model.md)），p95 排队时间下降 **4.9%**，平均同卡减速下降 **5.9%**，抢占次数下降 **15.1%**。代价是作业从提交到完成的中位耗时增加 **21.0%**，48 小时内完成的作业从 18,387 个减少到 18,298 个。默认仍是 `legacy`。
 - **基于实测的资源校准。** 节点 Agent 在作业启动 30 秒和 120 秒时上报显存峰值、PSS 内存、CPU、GPU 利用率和吞吐。Hub 据此校准每个作业族的资源需求，学习各卡型的同卡减速表，按实测余量决定能否叠放重作业，并在同族作业连续失败时自动熔断。
 - **单机多卡成组调度。** `--gpus N` 在同一台主机上原子地预留 `N` 张卡，并导出 `CUDA_VISIBLE_DEVICES`、`XP_GPUS`、`XP_GPU_INDICES`、`MASTER_ADDR`、`MASTER_PORT`，可直接用于 DDP / `torchrun`。
 - **默认宽松，按需收紧。** 新集群使用 `policy_profile: "default"`，直接 `x-sched run` 即可，无需额外的作业头。实验室可以切换到 `warn` 或 `strict-lab`，也可以在 `x_sched/gates/registry.py` 中注册自定义提交检查。
@@ -270,6 +270,8 @@ x-sched 面向没有专职运维、硬件以用户态方式混合使用的中小
 如果主要需求是多机分布式训练、自动开通多云资源或严格的容器隔离，建议选用上面的其他工具。
 
 ## 面板截图
+
+`x-sched up` 会打印登录链接。Hub 在服务器上时，先转发端口：`ssh -L 8791:127.0.0.1:8791 <Hub 主机>`。
 
 | 深色（默认） | 浅色 |
 |:---:|:---:|
@@ -336,10 +338,10 @@ Hub 休眠时，远程节点上已经在运行的作业会继续运行；排队�
 
 ## 参与贡献
 
-欢迎提交 Issue 和 Pull Request，请先阅读 [CONTRIBUTING.md](CONTRIBUTING.md)。全部检查可离线运行，约 25 秒：
+欢迎提交 Issue 和 Pull Request，请先阅读 [CONTRIBUTING.md](CONTRIBUTING.md)。全部检查可离线运行，约两分钟：
 
 ```bash
-python3 -W ignore::ResourceWarning -m unittest discover -s tests -p "test_*.py"   # 462 个测试
+python3 -W ignore::ResourceWarning -m unittest discover -s tests -p "test_*.py"
 python3 scripts/build_agent.py --check      # 单文件 Agent 与 x_sched/agent_src/ 保持一致
 python3 scripts/scan_hygiene.py .           # 密钥、个人路径、内网 IP 扫描
 python3 scripts/release/check_release.py    # 版本号、wheel/sdist、Agent 打包、卫生检查

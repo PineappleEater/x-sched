@@ -18,6 +18,7 @@ from x_sched.kernel import agent as A
 from x_sched.kernel import colab
 from x_sched.kernel import hub as H
 from x_sched.kernel import schema as S
+from x_sched.providers.colab import colab_static_block
 
 
 def _make_hub(td, extra_cfg=None):
@@ -135,9 +136,17 @@ class HubPrivacyConfigTests(unittest.TestCase):
             self.assertFalse(any(colab.safe_rel(p, chosen=True) for p in ('out/.ssh/id', '../x', '/etc/x', '.env', 'a/.git/config')))
             self.assertTrue(colab.safe_rel('ckpt/special_tokens_map.json') and colab.safe_rel('ckpt/tokenizer_config.json') and colab.safe_rel('out/tests/a.json'))
             self.assertFalse(colab.safe_rel('ckpt/token') or colab.safe_rel('private/a.csv') or colab.safe_rel('a/.config/b.yaml'))
-            self.assertFalse(any(colab.safe_rel(p) for p in ('token.pickle', 'a/github.token', 'hf_token.bak', 'server.key.bak')))
+            secret = ('token.pickle', 'a/github.token', 'hf_token.bak', 'server.key.bak', 'gmail_token.pkl', 'cookies.pkl', 'credentials.pickle', 'token.dat', 'tokens.json',
+                      'session_cookie.txt', 'hf_tokens2/a.txt', 'token_2.txt', 'github_token/x.dat', 'keys/rsa.dat', 'api_key.xml')
+            self.assertEqual([p for p in secret if colab.safe_rel(p)], [])
+            data = ('data/tokens.pkl', 'tokens_0.pkl', 'token_3.pkl', 'user_tokens.pkl', 'video_keys.pkl', 'state_dict_keys.pkl', 'keys.dat', 'cookie_theft.txt', 'cookie_theft.dat',
+                    'tokens_0.json', 'tokens2.json', 'tokens_0/a.json', 'class_token.json', 'patch_token.pkl')
+            self.assertEqual([p for p in data if not colab.safe_rel(p)], [])
         with mock.patch.object(colab, '_no_privacy_enabled', return_value=True):
             self.assertEqual([colab.safe_rel(p) for p in ('private/a.csv', 'data/hf_tokens', 'id_rsa', 'a/.aws/credentials')], [True, True, False, False])
+            for name in ('data/answer.key', 'certs/server.pem', '.netrc', 'data/hf_tokens', 'private/a.csv'):        # what it refuses must not get that far
+                t = S.Task('j', line='demo', script='python run.py\n', req=S.Req(8, 0, 2, 0), hdr={'code_sha': 'abc123def456', 'code': ['data', 'certs', '.netrc', 'private'], 'needs_files': [name]})
+                self.assertEqual(colab_static_block(t, no_privacy=True) == '', colab.safe_rel(name), name)
         self.assertIn('private data: src/.env\n', out.getvalue())
         self.assertIn('private data: ' + ', '.join(secrets[:5]) + ' and 1 more\n', out.getvalue())
 

@@ -53,7 +53,7 @@ When the `x-sched` MCP server is connected (`x-sched install-agent --claude --co
 ```bash
 x-sched status --json
 x-sched run --gpu 16G --line myproj --agent codex --session "$SID" -- python train.py
-x-sched run --gpu 24G --gpus 2 -- torchrun --nproc_per_node=$XP_GPUS train.py
+x-sched run --gpu 20G --gpus 2 -- torchrun --nproc_per_node=$XP_GPUS train.py
 x-sched run --cpu-only --cpu 16 -- python preprocess.py
 x-sched run --sweep "configs/*.yaml" --dry-run -- python train.py --config "{config}"
 x-sched ps --json

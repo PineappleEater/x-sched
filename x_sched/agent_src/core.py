@@ -420,7 +420,7 @@ class Agent(TelemetryMixin, ProtectMixin, CodeSyncMixin, RunnerMixin):
         threading.Thread(target=self.telemetry_loop, daemon=True).start()
         print(json.dumps(dict(event='agent_start', host=self.host, sha=self.sha[:12], adopted=sorted(self.jobs))), flush=True)
         # Reconnect with exponential backoff (retry_min_s -> retry_max_s), resetting on success.
-        lo = backoff = self.cfg.get('retry_min_s', 5)
+        lo = backoff = self.cfg.get('retry_min_s', 1)
         while True:
             try:
                 ok = self.sync(self.cfg.get('poll_wait_s', 25))
@@ -431,7 +431,7 @@ class Agent(TelemetryMixin, ProtectMixin, CodeSyncMixin, RunnerMixin):
                 backoff = lo
             else:
                 time.sleep(backoff)
-                backoff = min(backoff * 2, self.cfg.get('retry_max_s', 30))
+                backoff = min(backoff * 2, self.cfg.get('retry_max_s', 10))
 
 
 if __name__ == '__main__':

@@ -143,11 +143,11 @@ def tick_cores(prev_t, cur_t, debt, dt_s, hz, cap):
 
 
 def _nvidia_smi_exe(src):
-    """Resolve executable path for a `nvidia-smi:<path>` gpu_source; falls back to PATH lookup."""
+    """Resolve executable path for a `nvidia-smi:<path>` gpu_source; falls back to PATH lookup, and to where WSL has it."""
     if not isinstance(src, str) or not src.startswith('nvidia-smi:'):
         return None
     exe = src.split(':', 1)[1].strip()
-    return exe or shutil.which('nvidia-smi')
+    return exe or shutil.which('nvidia-smi') or next((p for p in ('/usr/bin/nvidia-smi', '/usr/lib/wsl/lib/nvidia-smi') if os.path.isfile(p)), None)
 
 
 _LIBCUDA_VRAM_PROBE = (
@@ -427,7 +427,8 @@ class TelemetryMixin:
         pmode = (getattr(self, 'policy_ov', None) or {}).get('mode')
         for idx, g in self.gpus.items():
             glim = min(float(g['limit_gib']), float(cap_ov)) if cap_ov is not None else float(g['limit_gib'])
-            row = dict(tier=g['tier'], total_gib=g['total_gib'], limit_gib=round(glim, 2), state='up')
+            row = dict(tier=g['tier'], total_gib=g['total_gib'], limit_gib=round(glim, 2), state='up',
+                       cap_gib=round(max(0.0, min(glim, g['total_gib'] - margin)), 2))       # what it offers when nobody else uses it
             if pmode:
                 row['policy_mode'] = pmode
             if 'acquire_cost' in g:
@@ -435,7 +436,8 @@ class TelemetryMixin:
             mine = [j for j in self.jobs.values() if idx in _job_gpu_list(j)]
             s = (gs or {}).get(idx)
             if gs is None or (gs and s is None):
-                row['state'] = 'down'
+                row.update(state='down', why='nvidia-smi does not list this GPU' if gs else 'nvidia-smi does not work there'
+                           + (f': {self.nvml_mismatch}. A restart of the machine usually helps' if getattr(self, 'nvml_mismatch', None) else ''))
             eff_ext = 0.0
             if s:
                 own = sum(max(j.get('vram_gib') or 0, j.get('gpu_gib') or 0) for j in mine)
@@ -458,7 +460,7 @@ class TelemetryMixin:
                 elif mode == 'reserve':
                     row['state'] = 'acquirable' if self.cu_gate(idx) else 'down'
                 else:
-                    row['state'] = 'reclaim' if mine else 'absent'
+                    row.update(state='reclaim' if mine else 'absent', why='gpus_file does not list it')
             u_avg = None
             if mode == 'shared':
                 if mine:
@@ -468,11 +470,13 @@ class TelemetryMixin:
                 elif s:
                     u_avg = self._share_util_mean(idx, s['util'], now)
                     row['util_avg'] = round(u_avg, 1)
-            if mode == 'shared' and s and row['state'] == 'up' and not mine and eff_ext > self._pol('idle_mem_gib', 2.0):
+            if mode == 'shared' and s and row['state'] == 'up' and not mine:
                 # External usage only gates placement on idle cards; active cards rely on gpus_file for reclamation.
-                row['state'] = 'absent'      # occupied by external workload (using sliding-window peak VRAM)
-            elif mode == 'shared' and s and row['state'] == 'up' and not mine and u_avg is not None and u_avg > share_pct:
-                row['state'] = 'absent'      # sliding-window GPU utilization exceeds threshold
+                idle = float(self._pol('idle_mem_gib', 2.0))
+                if eff_ext > idle:           # sliding-window peak VRAM
+                    row.update(state='absent', why=f"others use {eff_ext:.1f} of its {g['total_gib']:g} GiB, and a shared node gives jobs a GPU only below {idle:g} GiB")
+                elif u_avg is not None and u_avg > share_pct:
+                    row.update(state='absent', why=f'others keep it {u_avg:.0f}% busy, and a shared node gives jobs a GPU only below {share_pct:.0f}%')
             out[idx] = row
         return out
 

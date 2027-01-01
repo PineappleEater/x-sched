@@ -55,7 +55,8 @@ class ColabFailureSummaryTest(unittest.TestCase):
 
     def test_what_x_sched_says_is_not_the_reason(self):
         note = '[x-sched] No code came with this job. It uses the files that are in /w/p.\n'
-        for log, reason in ((note, ''), (note + 'killed\n', 'killed'), ('done\n' + note, 'done')):
+        for log, reason in ((note, ''), (note + 'killed\n', 'killed'), ('done\n' + note, 'done'),
+                            ('/h/.xkernel/agent-a/scripts/t3~1.sh: line 2: foo: command not found\n', 'foo: command not found')):
             with self.subTest(log), tempfile.TemporaryDirectory() as td:
                 a = agent.Agent.__new__(agent.Agent)
                 a.root, a.work, a.host = td, td, 'node'

@@ -52,10 +52,13 @@ python -m compileall -q x_sched tests scripts
 # 2. Full unit test suite
 python -W ignore::ResourceWarning -m unittest discover -s tests -p "test_*.py"
 
-# 3. Hygiene & secret scan (must report 0 hits)
+# 3. The agent matches its parts in x_sched/agent_src/
+python scripts/build_agent.py --check
+
+# 4. Hygiene & secret scan (must report 0 hits)
 python scripts/scan_hygiene.py .
 
-# 4. Release packaging, version consistency, and CJK gate
+# 5. Release packaging, version consistency, and CJK gate
 python scripts/release/check_release.py
 ```
 
@@ -70,10 +73,10 @@ themes, and English/Chinese toggling in the live demo (`x-sched demo`).
 1. **Stdlib-only runtime**: Keep `dependencies = []` in `pyproject.toml`. All core code in
    `x_sched/` must run on Python 3.10+ standard library only. Any third-party dependency
    (such as `numpy`) must be strictly optional and guarded with a clean fallback.
-2. **Keep `x_sched/kernel/agent.py` standalone**: `agent.py` is deployed and self-updated
-   onto remote compute nodes as a single file. It must remain executable as a standalone
-   script using only the Python standard library, with no required imports from sibling
-   `x_sched` modules when run directly.
+2. **Do not edit `x_sched/kernel/agent.py`**: it is generated. Edit the parts in
+   `x_sched/agent_src/` and run `python scripts/build_agent.py`. CI checks that both match.
+   The agent is copied to the nodes as a single file, so it uses only the Python standard
+   library and no other `x_sched` module. A new import belongs in `_header.py`.
 3. **Package imports only**: Use package-relative imports inside `x_sched/` (for example,
    `from .schema import ...`, `from ..kernel import solver`) and package imports in
    `tests/` (`from x_sched.kernel import solver`). Never use `sys.path.insert`.
@@ -85,7 +88,8 @@ themes, and English/Chinese toggling in the live demo (`x-sched demo`).
    transfers, or fault recovery should include focused unit tests named after the behavior
    being verified (not internal ticket or issue IDs). Preserve schema compatibility, keep
    numeric thresholds in configuration/policy, and do not weaken hard limits to make a
-   fixture pass.
+   fixture pass. Tests must not write to `~/.xkernel` of the person who runs them: see
+   `tests/own_home.py`.
 6. **No deployment facts in the repository**: Never commit credentials, SSH keys, private
    hostnames, non-loopback/non-RFC5737 IP addresses, personal home directory paths, or
    site-specific policies. Put deployment-specific rules in local configuration files
@@ -94,7 +98,7 @@ themes, and English/Chinese toggling in the live demo (`x-sched demo`).
 ## Submitting a Pull Request
 
 - Keep pull requests focused and small enough to review clearly.
-- Add a concise bullet under `## [Unreleased]` in `CHANGELOG.md` for user-visible
-  changes.
+- Add a concise bullet to the unreleased version at the top of `CHANGELOG.md` for
+  user-visible changes.
 - Fill out the pull request checklist and confirm CI passes for both the stdlib-only matrix
   and the optional-dependencies job.

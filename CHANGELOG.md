@@ -59,6 +59,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Submitting many jobs at once reads each source file once. A sweep of 50 jobs in a project with 100 modules took half a minute.
 - A job is given back if its directory disappears before it starts. It stayed "running" forever.
 - `x-sched why`, `logs` and `run --wait` say why a job did not start. A missing command (exit code 126 or 127) is not retried on the same node.
+- **`x-sched init` detects GPUs.** It created a cluster without any, in which GPU jobs waited forever, and it overwrote an existing `cluster.json`. For a cluster from an earlier `init`, run `x-sched node add NAME` for each node, also for this machine. GPUs are now found in WSL too, where `nvidia-smi` is not in the PATH of SSH commands.
+- **A job that needs more memory than a GPU has free at the moment waits.** If somebody else was using the GPU, the job was rejected at submission as too large for it. `x-sched why` says how much others use, and a rejection says how much each GPU can offer.
+- **`x-sched up` connects a node again after a break.** When a laptop had slept or changed networks, the server often still held the port of the old tunnel. The new tunnel failed, and `up` listed the node as online. Now it takes the next free port, lists a node as online only when it has reported, and otherwise says what is wrong.
+- Several people can use x-sched on the same machines. If the port of the Hub, the dashboard or a tunnel is taken, x-sched uses the next free one.
+- `x-sched node add` for a node that is already in the cluster, also for this machine, updates its hardware and keeps its other settings. It reset them. The argument can be the name of the node or its SSH host. It no longer fails because another node cannot be reached.
+- One GPU whose memory size `nvidia-smi` does not know no longer hides the other GPUs of a machine.
+- For a cluster outside `~/.xkernel`, `init`, `up` and `node add` print commands that find it. Those that they printed led to a second cluster.
+- `x-sched why` and `run --wait` say why a node takes no jobs: it has not reported for a while, its memory is low, others use its GPUs, or `nvidia-smi` does not work.
+- The dashboard no longer shows a GPU for nodes that have none, or a pending change that nobody made.
 - **`x-sched node add` works while the cluster is running.** The Hub did not learn about the new node, which stayed "waiting for heartbeat" until `down` and `up`.
 - **Jobs run on remote nodes that have a `~/workspace`.** The agent took the `~` in its state path literally, so every job there failed with "No such file or directory". On other nodes it kept its state in a directory named `~`, which the new agent moves to `~/.xkernel`.
 - `x-sched up` reports why it failed. It printed "x-sched is up" even when the Hub could not start.

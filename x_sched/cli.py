@@ -131,9 +131,11 @@ def _auto_job_name(tokens: list[str]) -> str:
     return f"{_job_stem(tokens)}-{secrets.token_hex(2)}"
 
 
-def _fmt_hw(hw: dict) -> str:
+def _fmt_hw(node: dict) -> str:
+    """The hardware that x-sched uses on a node, from its entry in cluster.json."""
+    hw = dict(gpus=[g if isinstance(g, dict) else {} for g in (node.get("gpus") or {}).values()], cpus=node.get("cpu"), ram_gib=node.get("ram_gib"))
     parts: list[str] = []
-    gpus = hw.get("gpus") or []
+    gpus = hw["gpus"]
     if gpus:
         first_name = gpus[0].get("name", "GPU")
         first_gib = gpus[0].get("total_gib")
@@ -192,13 +194,19 @@ def _pad(text: str, width: int, *styles: str) -> str:
     return _paint(f"{text:<{width}s}", *styles)
 
 
+def _next_steps(cluster_file: Path) -> list[str]:
+    """What to run after `up`. Other terminals find a cluster outside ~/.xkernel only with its settings."""
+    settings = f"source {shlex.quote(str(cluster_file.parent / 'env.sh'))}    # in every terminal where you use this cluster"
+    return [*([settings] if cluster_mod.config_arg(cluster_file) else []), "x-sched run -- python train.py", "x-sched ps"]
+
+
 def _cmd_init(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(prog="x-sched init", description="Scaffold cluster.json & compile HMAC keys/configs")
     ap.add_argument("target", nargs="?", default="~/.xkernel", help="Target directory or path to cluster.json (default: ~/.xkernel)")
     ap.add_argument("--host", default="workstation", help="Primary Hub/workstation host name")
     ap.add_argument("--nodes", default="", help="Optional comma-separated remote SSH node names (e.g. gpu01,gpu02)")
-    ap.add_argument("--port", type=int, default=18800, help="Hub listen port")
-    ap.add_argument("--panel-port", type=int, default=8791, help="Web dashboard listen port")
+    ap.add_argument("--port", type=int, default=None, help="Hub listen port (default: 18800, or the next free one)")
+    ap.add_argument("--panel-port", type=int, default=None, help="Web dashboard listen port (default: 8791, or the next free one)")
     ap.add_argument("--work", default="~/workspace", help="Workspace of this machine, for the code of jobs from other machines (default: ~/workspace)")
     ap.add_argument("--name", default="my-lab", help="Cluster name")
     ap.add_argument(
@@ -213,6 +221,8 @@ def _cmd_init(argv: list[str]) -> int:
         default=None,
         help="Optional perf_gate_mode override (backward-compatible with --policy-profile)",
     )
+    ap.add_argument("--no-probe", action="store_true", help="Do not look for GPUs, CPUs and memory on the nodes")
+    ap.add_argument("--ssh-bin", default="ssh", help="SSH binary")
     ap.add_argument("--json", action="store_true", help="Emit machine-readable JSON output")
     args = ap.parse_args(argv)
 
@@ -223,23 +233,32 @@ def _cmd_init(argv: list[str]) -> int:
     else:
         state_dir = raw_target.resolve()
         cluster_file = state_dir / "cluster.json"
+    if cluster_file.exists():
+        conf = cluster_mod.config_arg(cluster_file)
+        error = (f"{cluster_file} already exists. Edit it and run `x-sched up{conf.replace(' --config', '')}`, or add a machine with "
+                 f"`x-sched node add HOST{conf}`. To start over, move the file away first.")
+        print(json.dumps(dict(ok=False, error=error), ensure_ascii=False, indent=2) if args.json else error, file=sys.stdout if args.json else sys.stderr)
+        return 1
 
     extra_nodes = [n.strip() for n in args.nodes.split(",") if n.strip() and n.strip() != args.host]
     doc = cluster_mod.scaffold_cluster_doc(
         host=args.host,
         nodes=extra_nodes,
         work=args.work,
-        port=args.port,
-        panel_port=args.panel_port,
+        port=cluster_mod.free_port(18800) if args.port is None else args.port,
+        panel_port=cluster_mod.free_port(8791) if args.panel_port is None else args.panel_port,
         state_dir=str(state_dir),
         cluster_name=args.name,
         policy_profile=args.policy_profile,
         gate_mode=args.gate_mode,
     )
+    unknown, notes = ({}, {}) if args.no_probe else cluster_mod.probe_nodes(doc, ssh_bin=args.ssh_bin)
     cluster_file.parent.mkdir(parents=True, exist_ok=True)
     cluster_file.write_text(json.dumps(doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     rendered = cluster_mod.render_cluster(cluster_file)
+    conf = cluster_mod.config_arg(cluster_file)
     payload = {
+        "ok": True,
         "initialized": str(state_dir),
         "cluster_json": str(cluster_file),
         "env_sh": rendered["env_sh"],
@@ -247,11 +266,9 @@ def _cmd_init(argv: list[str]) -> int:
         "policy_profile": rendered["policy_profile"],
         "perf_gate_mode": rendered["perf_gate_mode"],
         "pin_gate_mode": rendered["pin_gate_mode"],
-        "next_steps": [
-            f"x-sched up {cluster_file}",
-            "x-sched run -- python train.py",
-            "x-sched ps",
-        ],
+        "unreachable": unknown,
+        "warnings": [f"{name}: {said}" for name, said in notes.items()] + rendered["warnings"],
+        "next_steps": [f"x-sched up{conf.replace(' --config', '')}", *_next_steps(cluster_file)],
     }
     if args.json:
         print(json.dumps(payload, ensure_ascii=False, indent=2))
@@ -259,11 +276,14 @@ def _cmd_init(argv: list[str]) -> int:
         print(f"Initialized x-sched cluster in {state_dir}")
         print(f"  Config:  {cluster_file}")
         print(f"  Profile: {rendered['policy_profile']} (perf_gate={rendered['perf_gate_mode']}, pin_gate={rendered['pin_gate_mode']})")
-        for w in rendered["warnings"]:
+        for name, node in doc["nodes"].items():
+            if name in unknown:
+                print(f"  {name}: could not look at its hardware ({unknown[name]}). When SSH works, run: x-sched node add {name}{conf}", file=sys.stderr)
+            elif not args.no_probe:
+                print(f"  {name}: {_fmt_hw(node)}")
+        for w in payload["warnings"]:
             print(f"  Warning: {w}", file=sys.stderr)
-        print("Next:")
-        print(f"  x-sched up {cluster_file}")
-        print("  x-sched run -- python train.py")
+        print("Next:", *payload["next_steps"], sep="\n  ")
     return 0
 
 
@@ -275,7 +295,7 @@ def _cmd_up(argv: list[str]) -> int:
     ap.add_argument("--no-panel", action="store_true", help="Do not start the Web Dashboard")
     ap.add_argument("--no-guard", action="store_true", help="Disable periodic GPU idle checks (also XK_AUTO_GUARD=0)")
     ap.add_argument("--ssh-bin", default="ssh", help="SSH binary to use for tunnels & remote bootstrap")
-    ap.add_argument("--wait", type=float, default=6.0, help="Seconds to wait for initial agent heartbeats")
+    ap.add_argument("--wait", type=float, default=15.0, help="Seconds to wait at most until all nodes report (default: 15)")
     ap.add_argument("--json", action="store_true", help="Emit machine-readable JSON output")
     args = ap.parse_args(argv)
 
@@ -328,16 +348,17 @@ def _cmd_up(argv: list[str]) -> int:
         pending = res.get("nodes_pending") or []
         if online:
             print(f"  Online:    {', '.join(online)}")
-        if pending:
-            print(f"  Pending:   {', '.join(pending)} (waiting for heartbeat)")
+        why = res.get("pending_why") or {}
+        if waiting := [h for h in pending if h not in why]:
+            print(f"  Pending:   {', '.join(waiting)} (started, but not heard from yet; look again with `x-sched status`)")
+        for h in why:
+            print(f"  Offline:   {h}: {why[h]}")
         failed_agents = [a for a in (res.get("agents") or []) if not a.get("ok")]
         for fa in failed_agents:
             print(f"  Error on {fa.get('host')}: {fa.get('error')}", file=sys.stderr)
         for w in res.get("warnings") or []:
             print(f"  Warning: {w}", file=sys.stderr)
-        print("Next:")
-        print("  x-sched run -- python train.py")
-        print("  x-sched ps")
+        print("Next:", *_next_steps(Path(res["cluster_config"])), sep="\n  ")
     return 0 if res.get("ok") else 1
 
 
@@ -650,7 +671,7 @@ def _wait_for_jobs(names: list[str], as_json: bool) -> dict:
         waiting = [name for name, st in pending.items() if st == "pending"]
         if waiting and seconds % 5 == 3:                 # one job at a time: with many jobs, this is a costly question
             name = waiting[seconds // 5 % len(waiting)]
-            why = str(xctl.get(f"/v1/why/{name}").get("blocked_reason") or "")
+            why = _waits(xctl.get(f"/v1/why/{name}"))
             if why and (seen := re.sub(r"\d+", "#", why)) not in told:
                 told.add(seen)
                 print(f"[{name}] waits: {why}", file=sys.stderr, flush=True)
@@ -899,10 +920,40 @@ def _humanize_reason(r: str) -> str:
     m = re.match(r"card has (\d+) heavy job\(s\); latest ran (\d+)m, waiting (\d+)m to measure throughput", r)
     if m:
         return f"won't stack next to a heavy job until its throughput is measured (~{max(0, int(m.group(3)) - int(m.group(2)))}m)"
+    if m := re.match(r"pool \S+ not in allowed \[(.*)\]", r):
+        return f"the job may only run in {m.group(1)}".replace("'", "")
     m = re.match(r"card limit ([\d.]+) GiB < request ([\d.]+) GiB", r)
     if m:
         return f"GPUs too small ({float(m.group(1)):g} GiB usable < {float(m.group(2)):g} GiB requested)"
     return r
+
+
+def _parents(doc: dict) -> str:
+    return ", ".join(f"{k} ({v})" for k, v in doc["waiting_for"].items())
+
+
+def _node_note(row: dict) -> str:
+    """Why a job does not start on this node, from a row of /v1/why."""
+    reason, notes = str(row.get("reason") or ""), [s.split(": ", 1)[1] for s in (row.get("slots") or []) if ": " in s and not s.endswith(": fits now")]
+    several = re.match(r"gang needs (\d+) GPUs, only (\d+)/", reason)
+    if reason and not several:
+        return _humanize_reason(reason)
+    said = next((_humanize_reason(n) for n in notes if n != "state down"), "")
+    if several:
+        return f"the job needs {several[1]} GPUs at once, and {several[2]} can take it now" + (f". About another one: {said}" if said else "")
+    more = len(row.get("slots") or ()) - 1
+    return said + (f" ({more} more GPU{'s are' if more > 1 else ' is'} not free either)" if more else "") if said else "no usable GPU"
+
+
+def _waits(doc: dict) -> str:
+    """One line on why a pending job does not start, from /v1/why. Empty if it is about to start."""
+    if doc.get("blocked_reason") or doc.get("waiting_for"):
+        return doc.get("blocked_reason") or f"for {_parents(doc)}"
+    rows = doc.get("hosts") or []
+    rows = [r for r in rows if not str(r.get("reason")).startswith("pool ")] or rows       # not the nodes that the user has ruled out
+    if any(s.endswith("fits now") for r in rows if not r.get("reason") for s in r.get("slots") or ()):
+        return ""
+    return "; ".join(f"{r.get('host')}: {_node_note(r)}" for r in rows[:4]) + (f"; and {len(rows) - 4} more nodes" if len(rows) > 4 else "")
 
 
 def _why_progress(name: str, host: str) -> dict:
@@ -982,11 +1033,10 @@ def _cmd_why(argv: list[str]) -> int:
         return 0
 
     if doc.get("waiting_for"):
-        dep = ", ".join(f"{k} ({v})" for k, v in doc["waiting_for"].items())
-        print(f"  {_paint('waiting for', 'yellow')} {dep}")
+        print(f"  {_paint('waiting for', 'yellow')} {_parents(doc)}")
     if doc.get("blocked_reason"):
         print(f"  {_paint('blocked:', 'red')} {doc['blocked_reason']}")
-    best_q, best_host, any_fit = None, None, False
+    best_q, best_host, any_fit, shared = None, None, False, ""
     hosts = doc.get("hosts") or []
     hw = max([len(str(r.get("host") or "")) for r in hosts] + [8])
     for r in hosts:
@@ -999,21 +1049,17 @@ def _cmd_why(argv: list[str]) -> int:
             more = f" (+{len(fits) - 1} more)" if len(fits) > 1 else ""
             print(f"  {_paint('✓', 'green')} {host:<{hw}s}  fits now on {_paint(fits[0], 'cyan')}{more}")
         else:
-            notes = [s.split(": ", 1)[1] for s in (r.get("slots") or []) if ": " in s]
-            down = [n for n in notes if n.startswith("state down")]
-            other = [n for n in notes if not n.startswith("state down")]
-            msg = _humanize_reason(other[0]) if other else "no usable GPU (busy with other users' processes, lent or switched off)"
-            if down and other:
-                msg += f"; {len(down)} more in use by others"
-            q = r.get("queue_s")
+            msg, q = _node_note(r), r.get("queue_s")
+            shared = shared or r.get("owned_helps") and host
             if q is not None and (best_q is None or q < best_q):
                 best_q, best_host = q, host
-            wait = f"; a GPU frees in ~{_fmt_dur(q)}" if q is not None and other else ""
-            print(f"  {_paint('…', 'yellow')} {host:<{hw}s}  {_paint(msg + wait, 'dim')}")
+            print(f"  {_paint('…', 'yellow')} {host:<{hw}s}  {_paint(msg + (f'; a GPU frees in ~{_fmt_dur(q)}' if q is not None else ''), 'dim')}")
     if any_fit:
         print(f"  {_paint('→', 'green')} will be placed on the next scheduling round")
     elif best_q is not None:
         print(f"  {_paint('→', 'yellow')} earliest start ~{_fmt_dur(best_q)} (estimated: when a running job on {best_host} finishes)")
+    elif shared:
+        print(f"  {_paint('→', 'yellow')} if nobody else works on {shared}, let jobs run next to your own programs: x-sched node add {shared} --slot-mode owned")
     for k in ("pin_warning", "pin_softened", "auto_unpinned", "vram_adjusted", "reserved_slot"):
         if doc.get(k):
             print(f"  {_paint(k.replace('_', ' ') + ':', 'dim')} {doc[k]}")
@@ -1033,7 +1079,7 @@ def _cmd_node(argv: list[str]) -> int:
     p_add.add_argument("ssh_host", help="SSH host alias or user@host (e.g. gpu01)")
     p_add.add_argument("--name", default=None, help="Logical node name (default: SSH host)")
     p_add.add_argument("--work", default=None, help="Workspace path on the remote node (default: auto-detected)")
-    p_add.add_argument("--slot-mode", choices=("shared", "owned", "reserve"), default="shared",
+    p_add.add_argument("--slot-mode", choices=("shared", "owned", "reserve"), default=None,
                        help="GPU sharing mode: shared (default, coexists with colleagues) or owned")
     p_add.add_argument("--config", default=None, help="Path to cluster.json (default: ~/.xkernel/cluster.json)")
     p_add.add_argument("--no-probe", action="store_true", help="Skip SSH hardware probe")
@@ -1071,20 +1117,24 @@ def _cmd_node(argv: list[str]) -> int:
         if args.json:
             print(json.dumps(res, ensure_ascii=False, indent=2))
         else:
-            if not res.get("ok"):
+            if not res.get("ok") and not res.get("node_config"):
                 print(f"Failed to add node {res.get('node')}: {res.get('error')}", file=sys.stderr)
                 return 1
-            hw_s = _fmt_hw(res.get("hardware") or {})
             prefix = "[dry-run] Would add" if args.dry_run else ("Updated" if res.get("replaced") else "Added")
-            print(f"{prefix} node {res['node']} ({hw_s})")
+            print(f"{prefix} node {res['node']} ({_fmt_hw(res['node_config'])})")
+            for w in res["warnings"]:
+                print(f"  Note:   {w}")
             if not args.dry_run:
                 print(f"  Pool:   {res.get('pool')} · Mode: {res.get('slot_mode')} · Work: {res.get('work')}")
+                up = "x-sched up" + cluster_mod.config_arg(Path(res["cluster_config"])).replace(" --config", "")
                 if args.no_deploy:
-                    print("  Status: saved (run `x-sched up` to deploy)")
+                    print(f"  Status: saved (run `{up}` to deploy)")
+                elif not res["ok"]:
+                    print(f"  Status: saved, but it did not start: {res['error']}\n          When this is fixed, run: {up}", file=sys.stderr)
                 else:
-                    online = (res.get("deploy") or {}).get("nodes_online") or []
-                    st = "deployed & online" if res["node"] in online else "deployed (waiting for heartbeat)"
-                    print(f"  Status: {st}")
+                    online, why = res["deploy"]["nodes_online"], res["deploy"]["pending_why"].get(res["node"])
+                    print("  Status: " + ("deployed & online" if res["node"] in online else
+                                          f"offline: {why}" if why else "deployed, but not heard from yet; look again with `x-sched status`"))
         return 0 if res.get("ok") else 1
     if args.action in ("rm", "remove"):
         res = cluster_mod.remove_node_from_cluster(args.name, config_path=args.config, ssh_bin=args.ssh_bin)

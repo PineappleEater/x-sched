@@ -76,7 +76,7 @@ x-sched up                                # Hub + dashboard + local agent; detec
 x-sched run --cpu-only --wait -- python3 -c 'print(sum(range(1001)))'
 x-sched node add gpu01                    # optional: add any SSH host, hardware is probed
 
-x-sched run --gpu 24G -- python train.py  # submit from your project (VRAM defaults to 4G if omitted)
+x-sched run --gpu 16G -- python train.py  # submit from your project (VRAM defaults to 4G if omitted)
 x-sched ps                                # running, pending, and recently finished jobs
 x-sched logs <job> -f                     # follow logs, local or remote
 x-sched why <job>                         # why a job is pending, or where it ran
@@ -210,7 +210,7 @@ Checks GPU activity every minute after startup. Sustained, attributable underuse
 
 - **Pure-function solver and shared filter pipeline.** `solver.solve(snapshot, now) -> list[Decision]` does zero I/O, reads no wall clock, and is deterministic. Hard host and slot constraints (`HOST_FILTERS`, `SLOT_FILTERS` in `x_sched/kernel/solver_plugins.py`) are shared between `solve()` and `explain()` (`x-sched why`). On a 50-GPU, 1,000-queued, 40-running benchmark (`tests/test_solver.py`) one round takes **6.60 ms median / 7.02 ms p95** (247 decisions).
 - **Seconds-based cost model with shadow mode.** Besides the default multiplicative scorer (`scoring='legacy'`), `scoring='cost'` expresses finish time, co-location contention, opportunity cost for pending large-VRAM jobs, and host-baseline penalties in one unit: seconds. Live clusters can trial it with `"solver_shadow": "cost"`, which records decision diffs (`SOLVER_SHADOW_DIFF`) at `GET /v1/metrics` without changing dispatch.
-- **Offline trace-driven simulator (`x-sched sim`).** Replays synthetic workloads or recorded `.jsonl(.gz)` traces against the real solver. On a 300-task heterogeneous synthetic workload, `cost` cuts p95 queue wait by **19.3%** (`509.4 s -> 410.9 s`) and preemptions by **71.3%** (`129 -> 37`), and lifts GPU utilization from **80.4% to 81.9%** at **0.128 ms/round**. On an anonymized 48-GPU, 48-hour lab trace (19,739 tasks; [docs/cost-model.md](docs/cost-model.md)), p95 queue wait drops **4.9%**, mean co-location slowdown **5.9%**, and preemptions **15.1%**.
+- **Offline trace-driven simulator (`x-sched sim`).** Replays synthetic workloads or recorded `.jsonl(.gz)` traces against the real solver. On a 300-task heterogeneous synthetic workload, `cost` cuts p95 queue wait by **19.3%** (`509.4 s -> 410.9 s`) and preemptions by **71.3%** (`129 -> 37`), and lifts GPU utilization from **80.4% to 81.9%** at **0.128 ms/round**. On an anonymized 48-GPU, 48-hour lab trace (19,739 tasks; [docs/cost-model.md](docs/cost-model.md)), p95 queue wait drops **4.9%**, mean co-location slowdown **5.9%**, and preemptions **15.1%**. The price is that the median job there takes **21.0%** longer from submission to finish, and 89 fewer of 18,387 finish within the 48 hours. `legacy` stays the default.
 - **Measurement-driven calibration.** Agents emit 30 s and 120 s receipts (peak VRAM, PSS RAM, CPU, GPU utilization, throughput). The Hub calibrates per-family demands, learns per-tier co-location slowdown tables, gates heavy-job stacking on measured headroom, and trips per-family circuit breakers on repeated failures.
 - **Single-host multi-GPU gang scheduling.** `--gpus N` reserves `N` GPUs on one host atomically and exports `CUDA_VISIBLE_DEVICES`, `XP_GPUS`, `XP_GPU_INDICES`, `MASTER_ADDR`, and `MASTER_PORT` for DDP / `torchrun`.
 - **Permissive by default, strict when you want it.** New clusters use `policy_profile: "default"`, so plain `x-sched run` works with no headers. Labs can switch to `warn` or `strict-lab`, or register custom submission gates in `x_sched/gates/registry.py`.
@@ -271,6 +271,8 @@ x-sched is aimed at small and mid-sized labs with mixed, user-space hardware and
 If your main need is multi-node distributed training, automated multi-cloud provisioning, or strict container isolation, pick one of the others.
 
 ## Dashboard
+
+`x-sched up` prints a sign-in link. If your Hub runs on a server, forward the port first: `ssh -L 8791:127.0.0.1:8791 <hub-host>`.
 
 | Dark (default) | Light |
 |:---:|:---:|
@@ -337,10 +339,10 @@ No. x-sched is a trusted-lab scheduler, not a sandbox. Jobs run as your Unix use
 
 ## Contributing
 
-Issues and pull requests are welcome; start with [CONTRIBUTING.md](CONTRIBUTING.md). The full check suite runs offline in about 25 seconds:
+Issues and pull requests are welcome; start with [CONTRIBUTING.md](CONTRIBUTING.md). The full check suite runs offline in about two minutes:
 
 ```bash
-python3 -W ignore::ResourceWarning -m unittest discover -s tests -p "test_*.py"   # 462 tests
+python3 -W ignore::ResourceWarning -m unittest discover -s tests -p "test_*.py"
 python3 scripts/build_agent.py --check      # standalone agent matches x_sched/agent_src/
 python3 scripts/scan_hygiene.py .           # secrets, personal paths, private IPs
 python3 scripts/release/check_release.py    # version, wheel/sdist, agent bundle, hygiene
