@@ -48,8 +48,8 @@ class ArgumentTests(unittest.TestCase):
 
 class HeaderTests(unittest.TestCase):
     def test_misspelled(self):
-        text = "#!/bin/bash\n# output=results/x\n#gpu-gib = 12\n# GPU=2\n# lr=0.1\n# workers=3\n# mem=8G\n# This = that\n\n# needs_file=\n# outpus=x\n# gpus=2\nset -e\n# hom=later\n"
-        self.assertEqual(schema.misspelled(text), {"output": "outputs", "gpu-gib": "gpu_gib", "GPU": "gpu_gib", "mem": "host_mem_gib", "outpus": "outputs"})
+        text = "#!/bin/bash\n# output=results/x\n#gpu-gib = 12\n# GPU=2\n# lr=0.1\n# workers=3\n# mem=8G\n# This = that\n\n# needs_file=\n# outpus=x\n# gpus=2\n# worker=3\nset -e\n# hom=later\n"
+        self.assertEqual(schema.misspelled(text), {"output": "outputs", "gpu-gib": "gpu_gib", "GPU": "gpu_gib", "mem": "host_mem_gib", "outpus": "outputs", "worker": "workers"})
         for name in {*schema._OFTEN_MEANT.values()}:
             self.assertIn(name, schema.HEADER_DEFAULTS)
         self.assertFalse(set(schema._OFTEN_MEANT) & set(schema.HEADER_DEFAULTS))

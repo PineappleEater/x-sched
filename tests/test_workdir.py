@@ -310,8 +310,14 @@ class SettleDirTests(unittest.TestCase):
             self.assertEqual(self.agent._settle_dir(self.snapshot(code, "p", **files)),
                              (str(self.work / "p"), f"code snapshot would replace {said} in {self.work}/p, which x-sched did not write"),
                              "nobody declared it, it is code, or the command names it")
-        self.agent._settle_dir(dict(self.snapshot(_place="q", **{"a.py": "1"}), outputs=["out"]))
-        self.assertEqual((self.agent._outputs_of("p"), self.agent._outputs_of("q")), ({"results/run1", "models"}, {"out"}))
+        for place, out in (("q", "out"), ("q", "more"), ("r", "out")):
+            self.agent._settle_dir(dict(self.snapshot(_place=place, **{"a.py": "1"}), outputs=[out]))
+        self.assertEqual([self.agent._outputs_of(place) for place in "pqr"], [{"results/run1", "models"}, {"out", "more"}, {"out"}])
+
+    def test_the_agent_learns_what_the_job_writes(self):
+        header = dict(code_dir="/p", place="p", outputs=["./results/", "none"])
+        self.assertEqual(workdir.run_fields(header, True), dict(code_dir="/p", place="p", in_workspace=True, outputs=["results"]))
+        self.assertEqual(workdir.run_fields(header), dict(code_dir="/p", place="p"))
 
     def test_snapshots_do_not_pile_up(self):
         old, used, legacy, new = (self.snapshot(**{"a.py": str(i)})["code_sha"] for i in range(4))

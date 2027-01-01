@@ -280,6 +280,15 @@ class WhatTheUserSeesTests(unittest.TestCase):
             self.assertEqual(result, dict(ok=True, name="x", state="done", rc=0, runs=3))
             self.assertEqual(err.getvalue(), "" if as_json else "[x] n2: exit code 1: boom. It runs again\n" * 2)
 
+    def test_wait_shows_where_a_job_really_runs(self):
+        a, b = (dict(id=f"j~{i}", host=h, slot=f"{h}/cpu", state="starting", dispatched_ts=1.0) for i, h in enumerate("ab"))
+        docs = [dict(task=dict(state=st), attempts=atts) for st, atts in (("running", [a]), ("pending", [dict(a, state="lost")]), ("running", [a, b]), (
+            "running", [a, dict(b, state="running", started_ts=2.0)]), ("done", [a, dict(b, state="done", started_ts=2.0, rc=0)]))]
+        out = io.StringIO()
+        with mock.patch.object(xctl, "get", side_effect=docs), mock.patch.object(time, "sleep"), redirect_stdout(out), redirect_stderr(io.StringIO()):
+            cli._wait_for_jobs(["j"], False)
+        self.assertEqual(out.getvalue().splitlines(), ["[j] starting on a/cpu", "[j] pending", "[j] starting on b/cpu", "[j] running on b/cpu", "[j] done on b/cpu"])
+
     def test_the_last_failure_is_not_followed_by_another_run(self):
         docs = iter([dict(task=dict(id="x", state="failed"), attempts=self.RUNS[:3])])
         err = io.StringIO()
