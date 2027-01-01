@@ -92,10 +92,16 @@ class ClusterCase(unittest.TestCase):
             d.mkdir(parents=True)
         self.ssh = self.root / "bin" / "ssh"
         (self.root / "bin" / "tunnel.py").write_text(TUNNEL)
-        self.ssh.write_text(FAKE_SSH.format(python=sys.executable, home=self.remote, tunnel=self.root / "bin" / "tunnel.py"))
-        self.ssh.chmod(0o755)
+        self.set_ssh(FAKE_SSH.format(python=sys.executable, home=self.remote, tunnel=self.root / "bin" / "tunnel.py"))
         os.environ.update(HOME=str(self.home), PATH=f"{self.root / 'bin'}{os.pathsep}{os.environ['PATH']}")
         self.state = self.home / ".xkernel"
+
+    def set_ssh(self, script: str) -> None:
+        """Replace the `ssh` of the user. Linux does not let a program that runs be written to, and the Hub may be running it."""
+        new = self.ssh.with_suffix(".new")
+        new.write_text(script)
+        new.chmod(0o755)
+        new.replace(self.ssh)
 
     def start(self, panel: bool = True) -> Path:
         doc = cluster.scaffold_cluster_doc(host="box", work=str(self.root / "work"), port=free_port(), panel_port=free_port() if panel else 0,
@@ -330,7 +336,7 @@ class ReconnectTests(ClusterCase):
         """From now on, `ssh` fails. Return a file with one line for each try."""
         tries = self.root / "tries"
         tries.unlink(missing_ok=True)
-        self.ssh.write_text(f'#!/bin/bash\n[ "$1" = -G ] || echo "$*" >> {tries}\necho {text!r} >&2\nexit 255\n')
+        self.set_ssh(f'#!/bin/bash\n[ "$1" = -G ] || echo "$*" >> {tries}\necho {text!r} >&2\nexit 255\n')
         return tries
 
     def test_the_hub_connects_a_node_again(self):
@@ -413,7 +419,7 @@ class ReconnectTests(ClusterCase):
         self.assertEqual((res["ok"], res["nodes_online"], res["offline"], res["warnings"]),
                          (False, ["box", "gpu01"], {}, ["gpu01 works, but x-sched could not log in to it: me@gpu01: Permission denied (publickey). "
                                                         "If its connection breaks, it stays offline until `ssh gpu01` works without a password"]))
-        self.ssh.write_text(ssh)
+        self.set_ssh(ssh)
         obstacle = self.remote / ".xkernel" / "agent-gpu01.json.tmp"
         obstacle.mkdir()
         res = cluster.deploy_cluster(path)
@@ -438,7 +444,7 @@ class ReconnectTests(ClusterCase):
         self.assertRegex(out.getvalue(), "placed on gpu01/cpu.*\n  note: gpu01 has not reported for [0-9]+ s: me@gpu01: Permission denied")
         self.assertRegex(out.getvalue(), "\ngpu01 .* STALE.*\n  has not reported for")
 
-        self.ssh.write_text(ssh)
+        self.set_ssh(ssh)
         self.assertEqual(self.up(path)["nodes_online"], ["box", "gpu01"])
         self.assertEqual(self.finish("late")["task"]["state"], "done")
         long = xctl.get("/v1/task/long")
@@ -486,24 +492,24 @@ class ReconnectTests(ClusterCase):
         tries = self.refuse("me@gpu01: Permission denied (publickey).")
         time.sleep(4)
         self.assertFalse(tries.exists(), "the user has been told, and the Hub does not try again")
-        self.ssh.write_text(ssh)
+        self.set_ssh(ssh)
         self.up(path)
         self.assertEqual(self.finish("first")["task"]["state"], "done")
 
     def test_down_and_up_end_what_the_hub_has_begun(self):
         path, ssh = self.pair(), self.ssh.read_text()
-        self.ssh.write_text("#!/bin/bash\nexec sleep 20\n")                # the server does not answer
+        self.set_ssh("#!/bin/bash\nexec sleep 20\n")                # the server does not answer
         os.kill(self.tunnel(), signal.SIGKILL)
         running = lambda: cluster._is_ours(cluster._read_pid(self.state / "pids" / "reconnect.pid"), str(self.state))
         self.wait(running)
-        self.ssh.write_text(ssh)
+        self.set_ssh(ssh)
         at = time.time()
         self.assertEqual(self.up(path)["nodes_online"], ["box", "gpu01"])
         self.assertLess(time.time() - at, 10)
-        self.ssh.write_text("#!/bin/bash\nexec sleep 20\n")
+        self.set_ssh("#!/bin/bash\nexec sleep 20\n")
         os.kill(self.tunnel(), signal.SIGKILL)
         self.wait(running)
-        self.ssh.write_text(ssh)
+        self.set_ssh(ssh)
         at = time.time()
         cluster.stop_cluster(path)
         self.assertLess(time.time() - at, 5)
@@ -514,7 +520,7 @@ class ReconnectTests(ClusterCase):
         begun, agent = self.root / "begun", self.remote / ".xkernel" / "pids" / "agent-gpu01.pid"
         bootstrap = base64.b64encode(cluster._REMOTE_BOOTSTRAP_PY.encode()).decode()
         slow = f'#!/bin/bash\ncase "$*" in *{bootstrap[:60]}*) cat > {begun}.in; exec < {begun}.in; touch {begun}; sleep 2;; esac\n'
-        self.ssh.write_text(slow + self.ssh.read_text().split("\n", 1)[1])
+        self.set_ssh(slow + self.ssh.read_text().split("\n", 1)[1])
         os.kill(int(agent.read_text()), signal.SIGKILL)
         os.kill(self.tunnel(), signal.SIGKILL)
         self.wait(begun.exists)                                           # the Hub is about to start the agent
