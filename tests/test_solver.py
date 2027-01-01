@@ -506,18 +506,18 @@ class SolverTests(unittest.TestCase):
 
     def test_admission_red_lines(self):
         ok = Task('t', script='python run.py --data $XP_DATA/x\n', req=Req(10, 0, 1, 0))
-        self.assertEqual(solver.admit(ok, known_tasks={}), [])
+        self.assertEqual(solver.admit(ok, known_tasks={}, script_path_guard=True), [])
         bad = Task('t', script='python tools/test/leak.py\n')
-        self.assertIn("'test'", solver.admit(bad, known_tasks={})[0])
+        self.assertIn("'test'", solver.admit(bad, known_tasks={}, script_path_guard=True)[0])
         # test-* only blocks when used like a data path (code paths and card dir names are allowed)
         for ok_script in ('python $T/test_equiv_v1.py --out $XP_DATA/o\n',
                           'cd projects/demo/paper/test-parity-audit && python run.py\n',
                           'python scripts/test_fbz.py\n'):
-            self.assertEqual(solver.admit(Task('t', script=ok_script, req=Req(4, 0, 1, 0)), known_tasks={}), [], ok_script)
+            self.assertEqual(solver.admit(Task('t', script=ok_script, req=Req(4, 0, 1, 0)), known_tasks={}, script_path_guard=True), [], ok_script)
         for bad_script in ('python run.py --split $XP_DATA/x/test-split/ids.json\n',
                            'cat tests/gold.json\n',
                            'python run.py --pids /data/splits/my-test/ids.txt\n'):
-            self.assertTrue(solver.admit(Task('t', script=bad_script, req=Req(4, 0, 1, 0)), known_tasks={}), bad_script)
+            self.assertTrue(solver.admit(Task('t', script=bad_script, req=Req(4, 0, 1, 0)), known_tasks={}, script_path_guard=True), bad_script)
         self.assertIn('empty', solver.admit(Task('t', script='  \n'), known_tasks={})[0])
         self.assertIn('UTF-8', solver.admit(Task('t', script='x'), known_tasks={}, script_bytes=b'\xff\xfe')[0])
         big = Task('t', script='x', req=Req(90, 0, 1, 0), pools=['pool:a'])

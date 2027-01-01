@@ -250,7 +250,7 @@ class Client:
         self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
     def call(self, method, path, obj=None, timeout=30.0, raw=False):
-        me = (self.hub, self.key)
+        me, path = (self.hub, self.key), urllib.parse.quote(path, safe="/?&=%~:,+@!$'()*;")       # jobs may have names in any language
         if method == 'POST' and me not in self.proven:   # a Hub up to 3.4.1 would act on this request before its reply gives it away
             self.call('GET', '/v1/attempts?since=inf', timeout=timeout)
         body = json.dumps(obj).encode() if obj is not None else b''

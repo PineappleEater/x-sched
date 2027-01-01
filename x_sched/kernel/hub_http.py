@@ -123,8 +123,8 @@ def make_handler(hub):
                     return self.reply(200, hub.view)
                 if method == 'GET' and parts == ['v1', 'policy']:
                     return self.reply(200, hub.call(hub.get_policy))
-                if method == 'GET' and parts[:2] == ['v1', 'why'] and len(parts) == 3:
-                    return self.reply(200, why(hub, parts[2], unpin=(qs.get('unpin') or [''])[0] == '1'))
+                if method == 'GET' and parts[:2] == ['v1', 'why'] and len(parts) >= 3:
+                    return self.reply(200, why(hub, '/'.join(parts[2:]), unpin=(qs.get('unpin') or [''])[0] == '1'))
                 if method == 'GET' and parts == ['v1', 'eta']:
                     fe = hub.view.get('fam_eta') or {}
                     want = (qs.get('family') or [''])[0]
@@ -139,10 +139,10 @@ def make_handler(hub):
                     if not data.get('host'):
                         data['host'] = who
                     return self.reply(200, hub.call(hub.op_drive_lease, data, now))
-                if method == 'GET' and parts[:2] == ['v1', 'task'] and len(parts) == 3:
-                    if parts[2] not in hub.tasks:
-                        return self.reply(404, dict(error='no such task: ' + parts[2]))
-                    return self.reply(200, hub.call(lambda: show(hub, parts[2])))
+                if method == 'GET' and parts[:2] == ['v1', 'task'] and len(parts) >= 3:
+                    if (name := '/'.join(parts[2:])) not in hub.tasks:
+                        return self.reply(404, dict(error='no such task: ' + name))
+                    return self.reply(200, hub.call(lambda: show(hub, name)))
                 if who not in hub.admins:
                     return self.reply(403, dict(error=f'{who} is not an admin principal'))
                 ops = {'submit': lambda: hub.op_submit(data['tasks'], now), 'cancel': lambda: hub.op_cancel(data['task'], now),
@@ -276,6 +276,8 @@ def why(hub, name, unpin=False):
                 first_k, first_v = next(iter(out['stage_det_fail'].items()))
                 out['blocked_reason'] = f"stage failed [{first_v.get('err_kind')}]: {first_k} ({str(first_v.get('err') or '')[:120]})"
                 out['ready'] = False
+        if (ht.state == 'pending' or ht.items) and (hold := hub.breaker.explain(ht.family)):
+            out.update(blocked_reason=hold, ready=False)
     rs = [k for k, v in solver.LAST_STARVE.items() if v == name]
     if rs:
         out['reserved_slot'] = rs[0] + ' (anti-starvation reservation: no new tasks stacked here until this task starts)'

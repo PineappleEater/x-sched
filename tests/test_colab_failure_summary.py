@@ -53,6 +53,15 @@ class ColabFailureSummaryTest(unittest.TestCase):
                 self.assertEqual(last_line, 'RuntimeError: real failure')
                 self.assertNotIn('ValueError', excerpt)
 
+    def test_what_x_sched_says_is_not_the_reason(self):
+        note = '[x-sched] No code came with this job. It uses the files that are in /w/p.\n'
+        for log, reason in ((note, ''), (note + 'killed\n', 'killed'), ('done\n' + note, 'done')):
+            with self.subTest(log), tempfile.TemporaryDirectory() as td:
+                a = agent.Agent.__new__(agent.Agent)
+                a.root, a.work, a.host = td, td, 'node'
+                a.job_log_tail = lambda j, nbytes=16384: log
+                self.assertEqual(a.retain_failure_log({'attempt': 't3~1', 'name': 't3', 't0': 1.0}, 1, '')[2], reason)
+
 
 if __name__ == '__main__':
     unittest.main()

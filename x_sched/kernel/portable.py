@@ -760,7 +760,9 @@ class PortableHub:
                     ))
                 )
                 no_priv = bool(hasattr(self, 'no_privacy_rules') and self.no_privacy_rules()) and not hard_ex
-                priv = 'restricted' if hard_ex else ('normal' if no_priv else ('restricted' if (t and t.privacy_tier != 'normal') or any(_RED.search(x.removeprefix(f"{(t and t.hdr or {}).get('place') or ''}/")) for x in r['rels']) else 'normal'))
+                here = f"{(t and t.hdr or {}).get('place') or ''}/"
+                named = bool(self.cfg.get('script_path_guard')) and any(_RED.search(x.removeprefix(here)) for x in r['rels'])
+                priv = 'restricted' if hard_ex or (not no_priv and (named or (t and t.privacy_tier != 'normal'))) else 'normal'
                 art = Artifact(aid, r['sha'], int(r['bytes']), priv, it['kind'], [pool] if priv != 'normal' else None,
                                rels=r['rels'], root='work', ts=now, rep_sha=dict((old.rep_sha if old else {}) or {}))
                 art.rep_sha[pool] = r['sha']

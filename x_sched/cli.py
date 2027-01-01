@@ -36,6 +36,7 @@ import shutil
 import subprocess
 import sys
 import time
+import urllib.error
 from pathlib import Path
 
 from . import __version__
@@ -367,7 +368,7 @@ def _script_in(tokens: list[str]) -> str:
     return ""
 
 
-def _cmd_run(argv: list[str]) -> int:
+def _run_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
         prog="x-sched run",
         description="Submit a command or shell script to the cluster (zero boilerplate)",
@@ -401,6 +402,11 @@ def _cmd_run(argv: list[str]) -> int:
     ap.add_argument("-w", "--wait", action="store_true", help="Wait for job completion and exit with its status")
     ap.add_argument("--json", action="store_true", help="Emit machine-readable JSON output")
     ap.add_argument("cmd", nargs=argparse.REMAINDER, help="Command or script to run")
+    return ap
+
+
+def _cmd_run(argv: list[str]) -> int:
+    ap = _run_parser()
     args = ap.parse_args(argv)
 
     tokens = list(args.cmd)
@@ -519,10 +525,13 @@ def _cmd_run(argv: list[str]) -> int:
             print(f"Rejected {job_name}: {'; '.join(why) if isinstance(why, list) else why}", file=sys.stderr)
         return 1
 
+    warnings = _submit_warnings(res, args.json)
     if not args.wait:
         if args.json:
-            print(json.dumps({"ok": True, "name": job_name, "gpu_gib": gpu_gib, "gpus": gpus, "cpu": cpu, "runs_in": where, "result": res},
-                             ensure_ascii=False, indent=2))
+            payload = {"ok": True, "name": job_name, "gpu_gib": gpu_gib, "gpus": gpus, "cpu": cpu, "runs_in": where, "result": res}
+            if warnings:
+                payload["warnings"] = warnings
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
         else:
             res_s = f"{gpus} GPU · {gpu_gib:g} GiB · {cpu} CPU" if gpu_gib > 0 else f"CPU-only · {cpu} CPU"
             print(f"Submitted {job_name} ({res_s})")
@@ -533,6 +542,8 @@ def _cmd_run(argv: list[str]) -> int:
         return 0
 
     result = _wait_for_jobs([job_name], args.json)[job_name]
+    if warnings:
+        result["warnings"] = warnings
     if args.json:
         print(json.dumps(result, ensure_ascii=False, indent=2))
     rc = result["rc"]
@@ -561,6 +572,15 @@ def locate(header: dict, script: str, directory: str = "", project: str = "", as
     return fields, where + env
 
 
+def _submit_warnings(res: dict, as_json: bool) -> list[str]:
+    """Distinct Hub warnings for this submission, printed to stderr unless they go into the JSON output."""
+    found = list(dict.fromkeys(w for text in (res.get("warnings") or {}).values() for w in str(text).split(" | ")))
+    if not as_json:
+        for w in found:
+            print(f"Warning: {w}", file=sys.stderr)
+    return found
+
+
 def _sweep_result(configs: dict[str, str], res: dict, args: argparse.Namespace, where: str) -> int:
     from collections import Counter
 
@@ -581,13 +601,17 @@ def _sweep_result(configs: dict[str, str], res: dict, args: argparse.Namespace, 
             if not args.json:
                 print(f"Submitted {name} ({path})")
         rows.append(row)
+    warnings = _submit_warnings(res, args.json)
     if args.wait:
         results = _wait_for_jobs(jobs, args.json)
         for row in rows:
             row.update(results.get(row["name"], {}))
     ok = all(row["ok"] for row in rows)
     if args.json:
-        print(json.dumps({"ok": ok, "count": len(rows), "runs_in": where, "tasks": rows, "result": res}, ensure_ascii=False, indent=2))
+        payload = {"ok": ok, "count": len(rows), "runs_in": where, "tasks": rows, "result": res}
+        if warnings:
+            payload["warnings"] = warnings
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
     else:
         print(f"Submitted {len(jobs)}/{len(rows)} tasks")
         print(f"  Runs in: {where}")
@@ -599,7 +623,7 @@ def _wait_for_jobs(names: list[str], as_json: bool) -> dict:
     from .kernel import schema, xctl
 
     pending = dict.fromkeys(names, "")
-    results, told = {}, set()
+    results, told, seconds = {}, set(), 0
     while pending:
         for name in list(pending):
             doc = xctl.get(f"/v1/task/{name}")
@@ -623,8 +647,16 @@ def _wait_for_jobs(names: list[str], as_json: bool) -> dict:
                     if not as_json:
                         print("\n".join(f"  {line}" for line in notes), file=sys.stderr)
                 del pending[name]
+        waiting = [name for name, st in pending.items() if st == "pending"]
+        if waiting and seconds % 5 == 3:                 # one job at a time: with many jobs, this is a costly question
+            name = waiting[seconds // 5 % len(waiting)]
+            why = str(xctl.get(f"/v1/why/{name}").get("blocked_reason") or "")
+            if why and (seen := re.sub(r"\d+", "#", why)) not in told:
+                told.add(seen)
+                print(f"[{name}] waits: {why}", file=sys.stderr, flush=True)
         if pending:
             time.sleep(1.0)
+            seconds += 1
     return results
 
 
@@ -732,6 +764,12 @@ def _never_ran(attempt: dict) -> bool:
     return attempt.get("state") == "lost" and str(attempt.get("reason") or "").startswith(_NOT_STARTED)
 
 
+def lost_parent(task: dict) -> str:
+    """The job whose failure kept this one from starting, or ''."""
+    reason = str((task.get("status") or {}).get("last_transition_reason") or "")
+    return reason.removeprefix("after:") if task.get("state") == "failed" and reason.startswith("after:") else ""
+
+
 def failure_notes(doc: dict) -> list[str]:
     """Say what went wrong with a job, one line per node, from its /v1/task document."""
     reasons = dict(((doc.get("task") or {}).get("status") or {}).get("excluded") or {})
@@ -746,6 +784,12 @@ def failure_notes(doc: dict) -> list[str]:
         lines.append("Somebody put these files there or has edited them since. Move them away, then: x-sched ctl retry JOB. If jobs write them, "
                      "do not send them: add them to .gitignore, or to code_exclude in cluster.json if the command names them. "
                      "If x-sched may overwrite that workspace, set code_sync: true for the node.")
+    task = doc.get("task") or {}
+    if (task.get("status") or {}).get("last_transition_reason") == "family_hold" and len(doc.get("attempts") or []) <= int(task.get("max_retries") or 0):
+        lines.append("It was not tried again, because this and similar jobs kept failing in the same way.")
+    if parent := lost_parent(task):
+        lines.append(f"It did not start, because {parent} failed or was cancelled. When that is fixed, retry both: "
+                     f"x-sched ctl retry {parent} --cascade. If {parent} is done by now: x-sched ctl retry {task.get('id')}")
     return lines
 
 
@@ -764,9 +808,6 @@ def _cmd_logs(argv: list[str]) -> int:
 
     from .kernel import xctl as _xctl
     doc = _xctl.get(f"/v1/task/{args.name}")
-    if not doc.get("task"):
-        print(f"Job not found: {args.name}", file=sys.stderr)
-        return 1
     atts = [a for a in doc.get("attempts") or [] if not _never_ran(a)]
     if not atts:
         state = doc["task"].get("state")
@@ -786,16 +827,13 @@ def _cmd_logs(argv: list[str]) -> int:
                 sys.stdout.write("".join(lines[-max(1, args.lines):]))
                 sys.stdout.flush()
             if args.follow:
-                try:
-                    while True:
-                        chunk = fh.readline()
-                        if chunk:
-                            sys.stdout.write(chunk)
-                            sys.stdout.flush()
-                        else:
-                            time.sleep(0.3)
-                except KeyboardInterrupt:
-                    return 0
+                while True:                                  # until Ctrl+C
+                    chunk = fh.readline()
+                    if chunk:
+                        sys.stdout.write(chunk)
+                        sys.stdout.flush()
+                    else:
+                        time.sleep(0.3)
         return 0
 
     tflag = "-f " if args.follow else ""
@@ -811,16 +849,31 @@ def _cmd_cancel(argv: list[str]) -> int:
     ap.add_argument("--json", action="store_true", help="Emit machine-readable JSON output")
     args = ap.parse_args(argv)
 
+    from . import user_errors
     from .kernel import xctl as _xctl
-    results = []
+    results, failed = [], []
     for name in args.names:
-        res = _xctl.post("/v1/cancel", {"task": name, "why": args.why})
+        try:
+            res = _xctl.post("/v1/cancel", {"task": name, "why": args.why})
+        except urllib.error.HTTPError as exc:
+            # A rejected key fails every name alike; report it once through the top-level handler.
+            message = None if exc.code == 401 else user_errors.explain(exc)
+            if message is None:
+                raise
+            failed.append({"name": name, "error": message})
+            if not args.json:
+                print(f"Not cancelled {name}: {message}", file=sys.stderr)
+            continue
         results.append({"name": name, "result": res})
         if not args.json:
-            print(f"Cancelled {name}")
+            state = (res or {}).get("state", "cancelled")
+            print(f"Cancelled {name}" if state == "cancelled" else f"{name} had already ended ({state})")
     if args.json:
-        print(json.dumps({"ok": True, "cancelled": results}, ensure_ascii=False, indent=2))
-    return 0
+        payload = {"ok": not failed, "cancelled": results, "failed": failed}
+        if failed:
+            payload["error"] = "; ".join(f["error"] for f in failed)
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    return 1 if failed else 0
 
 
 # An agent sends a job back with one of these reasons instead of starting it.
@@ -835,8 +888,9 @@ def _humanize_reason(r: str) -> str:
         return what if re.search(" has no | is only a copy ", what) else f"has no directory {what}"
     if r.startswith("lost: needs_files missing on host: "):
         return f"does not have {r.removeprefix('lost: needs_files missing on host: ')}"
-    if m := re.match(r"rc=(-?\d+)(?:: *(?:\S+/scripts/\S+: line \d+: )?)?", r):
-        return f"exit code {m.group(1)}" + (f": {r[m.end():]}" if r[m.end():] else "")
+    if m := re.match(r"rc=(-?\d+(?: \(\w+\))?)(?:: *(?:\S+/scripts/\S+: line \d+: )?)?", r):
+        rest = r[m.end():]
+        return f"exit code {m.group(1)}" + (", without any output" if rest.startswith(" [log: ") else f": {rest}" if rest else "")
     r = r.removeprefix("lost: ")
     m = re.match(r"in use ([\d.]+) GiB/(\d+) jobs?; need ([\d.]+) GiB within ([\d.]+)x([\d.]+)", r)
     if m:
@@ -873,11 +927,12 @@ def _cmd_why(argv: list[str]) -> int:
     ap.add_argument("--json", action="store_true", help="Emit the raw solver explanation as JSON")
     args = ap.parse_args(argv)
     from .kernel import xctl as _xctl
+    from .user_errors import no_job
     if args.json:
         return _xctl.main(["why", args.name] + (["--unpin"] if args.unpin else []))
     doc = _xctl.get(f"/v1/why/{args.name}" + ("?unpin=1" if args.unpin else ""))
     if doc.get("error"):
-        print(f"Job not found: {args.name} ({doc['error']})", file=sys.stderr)
+        print(no_job(args.name), file=sys.stderr)
         return 1
     snap = _xctl.get("/v1/snapshot")
     t = (snap.get("tasks") or {}).get(args.name) or {}
@@ -918,10 +973,12 @@ def _cmd_why(argv: list[str]) -> int:
         if st == "outputs_missing":
             print(f"  {a.get('reason') or 'its declared outputs were not found'}")
         if st in ("failed", "outputs_missing"):
-            for line in failure_notes(_xctl.get(f"/v1/task/{args.name}")):
+            full = _xctl.get(f"/v1/task/{args.name}")
+            for line in failure_notes(full):
                 print(f"  {line}")
-            logs = "" if a and _never_ran(a) else f"x-sched logs {args.name}   then   "
-            print(f"  {_paint('next:', 'dim')} {logs}x-sched ctl retry {args.name}")
+            if not lost_parent(full["task"]):
+                logs = "" if a and _never_ran(a) else f"x-sched logs {args.name}   then   "
+                print(f"  {_paint('next:', 'dim')} {logs}x-sched ctl retry {args.name}")
         return 0
 
     if doc.get("waiting_for"):
@@ -1270,8 +1327,18 @@ def _cmd_install_skill(argv: list[str]) -> int:
     return 0
 
 
+def _wants_json(argv: list[str]) -> bool:
+    if argv[:1] == ["run"]:          # a --json after the job command belongs to the job
+        return _run_parser().parse_known_args(argv[1:])[0].json
+    return "--json" in argv
+
+
 def main(argv=None):
-    argv = list(sys.argv[1:] if argv is None else argv)
+    from .user_errors import run_guarded
+    return run_guarded(_dispatch, list(sys.argv[1:] if argv is None else argv), wants_json=_wants_json)
+
+
+def _dispatch(argv: list[str]):
     if not argv or argv[0] in ("-h", "--help"):
         print(_MAIN_HELP)
         return 0

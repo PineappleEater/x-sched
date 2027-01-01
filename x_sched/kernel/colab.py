@@ -35,14 +35,16 @@ IDLE_RELEASE_S = 600                    # Release VM after 10 min with no active
 STAGE_GRACE_S = 1200                    # Minimum 20 min grace window while VM stages inputs from Drive
 STAGE_BPS = 20 * 2**20                  # Additional staging grace scaled by Drive input bytes / 20 MiB/s
 RESULT_MAX = 2 * 1024**3
-DENIED = re.compile(r'(^|/)(tests?|private|keys|\.ssh|\.config|\.git)(/|$)|(^|/)\.env|token|credential|id_ed25519|mimic', re.I)
 DENIED_CRED_ONLY = re.compile(r'(^|/)(\.ssh|\.git|\.secrets)(/|$)|(^|/)\.env(\.|$)|id_ed25519|rclone[^/]*\.conf$', re.I)
 REMOTE = '/content/xk'
 # Drive staging channel: large files are uploaded once content-addressed by sha256
 # under CACHE so VMs pull directly from Google Drive and verify sha256.
 from . import cluster as _cluster_mod  # noqa: E402
 from . import hooks  # noqa: E402
+from .secret_names import is_secret, looks_secret  # noqa: E402
 _COLAB_CFG = _cluster_mod.colab_settings()
+_PATH_GUARD = _cluster_mod.script_path_guard()
+DENIED = re.compile(r'(^|/)(private|keys|\.ssh|\.config|\.git' + ('|tests?' if _PATH_GUARD else '') + r')(/|$)|(^|/)\.env|credential|id_ed25519', re.I)
 
 RCLONE = os.path.expanduser(os.environ.get('XK_RCLONE') or str(_COLAB_CFG['rclone']))
 RCLONE_CONF = os.path.expanduser('~/.config/rclone/own-client.conf')
@@ -926,10 +928,13 @@ if p.exists():
 '''
 
 
-def safe_rel(p):
-    q = PurePosixPath(p)
-    rx = DENIED_CRED_ONLY if _no_privacy_enabled() else DENIED
-    if not p or q.is_absolute() or '..' in q.parts or '\\' in p or rx.search(p):
+def safe_rel(p, chosen=False):
+    """Whether a path may go to a Colab VM or come back from it. `chosen`: its name alone does not keep it back, because the submission has
+    already sorted out the secrets, as in the code of a job, or because it is a result."""
+    q, private = PurePosixPath(p), not _no_privacy_enabled()
+    if not p or q.is_absolute() or '..' in q.parts or '\\' in p or DENIED_CRED_ONLY.search(p) or not chosen and is_secret(p):
+        return False
+    if private and ((_PATH_GUARD or not chosen) and DENIED.search(p) or not chosen and looks_secret(p)):
         return False
     pl = str(p).lower()
     if any(pat in pl for pat in _hard_exclude_patterns()):
@@ -937,22 +942,32 @@ def safe_rel(p):
     return True
 
 
+def say_left_out(names):
+    if names:
+        print(f"[colab] not sent, because the names look like credentials or private data: {', '.join(names[:5])}"
+              + (f' and {len(names) - 5} more' if len(names) > 5 else ''))
+
+
 def collect_inputs(work, needs):
     """Resolve needs_files (workspace-relative) -> [(rel_path, abs_path)]. Fail-closed on missing or denied paths."""
-    files = []
+    files, left_out = [], []
     for n in needs:
         if not safe_rel(n):
-            raise ValueError(f'input path denied: {n}')
+            raise ValueError(f'{n} does not go to Colab, because its name looks like a credential or private data')
         p = Path(work) / n
         if p.is_symlink() and not p.resolve().exists() or not p.exists():
             raise FileNotFoundError(f'input missing: {n}')
         if p.is_dir():
             for q in sorted(p.rglob('*')):
                 r = str(q.relative_to(work))
-                if q.is_file() and safe_rel(r) and '__pycache__' not in r:
-                    files.append((r, q))
+                if q.is_file() and '__pycache__' not in r:
+                    if safe_rel(r):
+                        files.append((r, q))
+                    else:
+                        left_out.append(r)
         else:
             files.append((n, p))
+    say_left_out(left_out)
     return files
 
 
@@ -991,8 +1006,10 @@ def code_snapshot(sha, dst):
             continue
         out = []
         with tarfile.open(c) as tf:
-            ms = [m for m in tf.getmembers() if m.isfile() and safe_rel(m.name) and '__pycache__' not in m.name]
+            packed = [m for m in tf.getmembers() if m.isfile() and '__pycache__' not in m.name]
+            ms = [m for m in packed if safe_rel(m.name, chosen=True)]
             tf.extractall(dst, members=ms, filter='data')
+        say_left_out([m.name for m in packed if m not in ms])
         for m in ms:
             out.append((m.name, Path(dst) / m.name))
         return out
@@ -1087,6 +1104,19 @@ def _refresh_extracted_mtimes(extract_base, members, *, floor_ts):
     return updated
 
 
+def returned_files(members, outputs, inputs, work):
+    """What to unpack of a result archive, and which files to leave alone because the user has a credential or private file with that name."""
+    members = [m for m in members if safe_rel(m.name, chosen=True)]
+    if outputs:                # Match glob patterns on extraction to mirror VM-side packing
+        return [m for m in members if (m.isfile() or m.isdir())
+                and any(m.name == o or m.name.startswith(o.rstrip('/') + '/')
+                        or (any(ch in o for ch in '*?[') and fnmatch.fnmatchcase(m.name, o)) for o in outputs)], []
+    # Auto-collected outputs: never overwrite uploaded inputs, data/, or _xkenv/
+    members = [m for m in members if m.isfile() and m.name not in inputs and not m.name.startswith(('data/', '_xkenv/'))]
+    mine = [m.name for m in members if not safe_rel(m.name) and os.path.lexists(os.path.join(work, m.name))]
+    return [m for m in members if m.name not in mine], mine
+
+
 def result_download_timeout(size_bytes: int | float = 0) -> int:
     """Compute generous download timeout (>=600s) for Colab result archives."""
     mib = max(0.0, float(size_bytes or 0.0)) / (2 ** 20)
@@ -1109,7 +1139,7 @@ def run(script, be=None, poll_s=15):
     # Ship configured common workspace helper scripts into the empty Colab VM.
     needs = list(needs) + [x for x in COMMON_HELPERS if x not in needs and (Path(work) / x).is_file()]
     outputs = h['outputs']                 # Optional; if omitted, VM auto-collects files modified after t0
-    if not all(safe_rel(o) for o in outputs):
+    if not all(safe_rel(o, chosen=True) for o in outputs):
         print('[colab] rejected: invalid # outputs= path (must be workspace-relative)'); return 2
     m_code = re.search(r'^\s*#\s*xk_code=(\S+)', text, re.M)
     m_sha = re.search(r'^\s*#\s*xk_code_sha=([0-9a-f]{64})\s*$', text, re.M)
@@ -1342,16 +1372,12 @@ def run(script, be=None, poll_s=15):
                     return _classify_artifact_fetch_rc(rc, dl_err)
                 inputs = {f['path'] for f in man['files']}
                 with tarfile.open(tmp / arc_name, 'r:*') as t:
-                    if outputs:
-                        members = [m for m in t.getmembers() if safe_rel(m.name) and (m.isfile() or m.isdir())
-                                   and any(m.name == o or m.name.startswith(o.rstrip('/') + '/')
-                                           or (any(ch in o for ch in '*?[') and fnmatch.fnmatchcase(m.name, o)) for o in outputs)]   # Match glob patterns on extraction to mirror VM-side packing
-                    else:                  # Auto-collected outputs: never overwrite uploaded inputs, data/, or _xkenv/
-                        members = [m for m in t.getmembers() if safe_rel(m.name) and m.isfile() and m.name not in inputs
-                                   and not m.name.startswith(('data/', '_xkenv/'))]
+                    members, mine = returned_files(t.getmembers(), outputs, inputs, work)
+                    if mine:
+                        print(f"[colab] kept your own {', '.join(mine)}: the job wrote files with these names, which look like credentials or private data")
                     t.extractall(work, members=members, filter='data')
                     _refresh_extracted_mtimes(work, members, floor_ts=t0)
-                roots = [r for r in (res.get('collected') or outputs) if safe_rel(r)]
+                roots = [r for r in (res.get('collected') or outputs) if safe_rel(r, chosen=True)]
                 write_json(STATE / 'outputs' / f'{task}.json', dict(task=task, attempt=attempt, outputs=roots, files=len(members),
                                                                    bytes=res['bytes'], auto=not outputs, ts=now()))
                 tim.update(return_s=round(now() - tr, 1), result_mib=round(res['bytes'] / 2**20, 2), outputs=roots[:20])

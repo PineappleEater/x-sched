@@ -21,7 +21,7 @@ from . import env_locks, machine_policy, policy_limits, vram_truth, workdir
 from .machine_policy import MODE_RANK, MODE_TABLE, _MODE_ALIASES
 from .portable import PortableHub     # Portable task output registration, input resolution, and relay transfers
 from .hub_array import HubArrayMixin
-from .hub_breaker import FamilyBreaker
+from .hub_breaker import FamilyBreaker, _family_hold_submit_warning
 from .hub_drive import DriveLeaseCoordinator
 from .hub_metrics import HubMetricsMixin
 from .hub_http import _ReusableHTTPServer, make_handler, run_hub_main, show, why
@@ -101,20 +101,6 @@ def _llm_serve_hardcodes_127_0_0_1(t):
     if 'XP_LOCAL_HOST' in body or '127.0.0.2' in body:
         return False
     return ('127.0.0.1' in body) or ('localhost' in body)
-
-
-def _family_hold_submit_warning(family, fam_hold):
-    """Return a clear submit warning when a newly submitted task inherits an active family_hold."""
-    if not family or not isinstance(fam_hold, dict):
-        return ''
-    h = fam_hold.get(family)
-    if not isinstance(h, dict):
-        return ''
-    reason = str(h.get('reason') or 'previous failure').strip()[:160]
-    return (
-        f"FAMILY_HOLD_ACTIVE: family={family} is currently held ({reason}); "
-        f"this job is queued but will not dispatch until you run: xctl family resume {family}"
-    )
 
 
 def _effective_push_vram(declared_vram, calib_vram, slot_headroom_gib, safety_margin_gib=1.0):
@@ -480,16 +466,18 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
             has_static_pools = bool(self.cfg.get('pools_of_host') or self.cfg.get('pools'))
             if has_static_pools and t.pools:
                 known_p = self.known_pools()
+                here_p = sorted(known_p - (set() if COLAB_POOL in (self.cfg.get('pools') or {}) else {COLAB_POOL}))
                 bad_p = [p for p in t.pools if p not in known_p]
                 if bad_p:
                     import difflib
                     hints = []
                     for bp in bad_p:
-                        cl = difflib.get_close_matches(bp, sorted(known_p), n=1, cutoff=0.5)
+                        cl = difflib.get_close_matches(bp, here_p, n=1, cutoff=0.5)
                         if cl:
                             hints.append(f'{bp} -> did you mean {cl[0]}?')
                     hint_s = f' ({"; ".join(hints)})' if hints else ''
-                    why_p = [f'UNKNOWN_POOL: unknown pool(s) {bad_p}{hint_s}; known pools: {sorted(known_p)}']
+                    why_p = [f"UNKNOWN_POOL: no node or pool named {', '.join(bad_p)}{hint_s}; nodes: {', '.join(sorted({*self.hosts, *self.pool_of})) or 'none yet'}; "
+                             f"pools: {', '.join(here_p)}"]
                     rejected[name] = why_p
                     self.log('rejected', task=name, why=why_p)
                     continue
@@ -518,7 +506,8 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
         for t, raw in batch:
             why = solver.admit(t, known_tasks=self.tasks, batch=tasks, slot_caps=caps, host_gpu_caps=gpu_caps,
                                artifacts=self.artifacts, script_bytes=raw,
-                               no_privacy_rules=(self.no_privacy_rules() and not self.is_hard_excluded_task(t)))
+                               no_privacy_rules=(self.no_privacy_rules() and not self.is_hard_excluded_task(t)),
+                               script_path_guard=bool(self.cfg.get('script_path_guard')))
             if why:
                 rejected[t.id] = why
                 self.log('rejected', task=t.id, why=why)
@@ -526,6 +515,8 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
         warnings = {}
         ok_by_id = {t.id: t for t in ok}
         for t in ok:
+            if self.breaker.tripped(t.family):
+                self.breaker.clear_orphan_on_cancel(t.family, self.tasks, 'resubmitted')
             self.tasks[t.id] = t
             self.look_for_inputs_again(t)
             self.db.put_task(t)
@@ -534,6 +525,8 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
                 self.db.put_items(t.id, self.items[t.id])
             self.log('submit', task=t.id, line=t.line, items=t.items)
             tw = list(pin_warns.get(t.id) or ())
+            if no_gpu := solver.no_gpu_warning(t, self.slots.values(), self.hosts, now, self.cfg.get('stale_s', 60)):
+                tw.append(no_gpu)
             ps_info = (t.hdr or {}).get('pin_softened')
             if ps_info:
                 tw.append(
@@ -931,13 +924,17 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
         return dict(task=name, state='cancelled')
 
     def op_retry(self, name, now):
-        t = self.tasks[name]
+        t = self.tasks.get(name)
+        if not t:
+            raise KeyError(f'no task {name}')
         sync_missing = t.state == 'done' and (t.status.sync or {}).get('state') == 'outputs_missing'
         verify_failed = t.state == 'outputs_missing'
         if t.state not in ('failed', 'cancelled') and not (verify_failed or sync_missing):
             raise ValueError(f'task {name} is {t.state}; retry requires failed, cancelled or outputs_missing')
         transition_task(t, 'pending', now=now, reason='retry', retry=True)
         self.look_for_inputs_again(t)
+        if self.breaker.tripped(t.family):
+            self.breaker.resume(t.family)
         t.tries = 0
         self.port_wait.pop(name, None)
         self.dispatch_hold.pop(name, None)
@@ -1025,7 +1022,9 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
         return all_pools, pure_pools, host_targets, host_of_pool
 
     def op_update(self, name, fields):
-        t = self.tasks[name]
+        t = self.tasks.get(name)
+        if not t:
+            raise KeyError(f'no task {name}')
         if t.state in TERMINAL:                            # Return a benign ack when updating already-terminal tasks
             return dict(task=name, state=t.state, updated=False)
         for k, v in fields.items():
@@ -2005,6 +2004,8 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
             self.check_array(t, now)
         elif a.state == 'done':
             self.finish_successful_task(t, a.host, now, started_ts=a.started_ts)
+        elif a.state == 'failed' and self.breaker.hopeless(t, a):
+            self._give_up(t, a.host, now, 'family_hold')
         else:
             # Billable kind=api tasks count every non-preempted retry against max_retries to prevent runaway API spend.
             is_api = task_kind(t) == 'api' and not a.array
@@ -2013,12 +2014,7 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
                 if t.tries > t.max_retries:
                     self.log('API_RETRY_CAP_EXCEEDED', task=t.id, tries=t.tries, max_retries=t.max_retries,
                              state=a.state, reason=(a.reason or '')[:160])
-                    self.finish_task(t, 'failed', now)
-                    try:
-                        self.on_task_failed_partial(t, a.host, now)
-                    except Exception:  # noqa: BLE001
-                        traceback.print_exc()
-                    self.dirty = True
+                    self._give_up(t, a.host, now, 'api_retry_cap_exceeded')
                     return
             # Quick non-zero exit (<120s, excluding HOST_OOM) indicates host/env incompatibility: exclude host and re-queue.
             quick = a.state == 'failed' and 'HOST_OOM' not in a.reason and a.started_ts and (a.finished_ts or now) - a.started_ts < self.cfg.get('quick_fail_s', 120)
@@ -2037,11 +2033,7 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
                 cap = int(self.cfg.get('max_total_attempts', max(12, (t.max_retries + 1) * 4)))
                 if bad_n >= cap:
                     self.log('ATTEMPT_CAP_EXCEEDED', task=t.id, bad_attempts=bad_n, cap=cap, reason=(a.reason or '')[:160])
-                    self.finish_task(t, 'failed', now, reason='attempt_cap_exceeded')
-                    try:
-                        self.on_task_failed_partial(t, a.host, now)
-                    except Exception:  # noqa: BLE001
-                        traceback.print_exc()
+                    self._give_up(t, a.host, now, 'attempt_cap_exceeded')
                     return
             ps_info = t.status.pin_softened
             if (a.state == 'failed' and t.pools is None and isinstance(ps_info, dict)
@@ -2069,15 +2061,19 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
             if a.state == 'failed' and not self.oom_free(a) and not is_api:            # First 3 HOST_OOM kills do not consume retries
                 t.tries += 1
             if t.tries > t.max_retries:
-                self.finish_task(t, 'failed', now, reason='retries_exhausted')
-                try:
-                    self.on_task_failed_partial(t, a.host, now)
-                except Exception:  # noqa: BLE001
-                    traceback.print_exc()
+                self._give_up(t, a.host, now, 'retries_exhausted')
             else:
                 transition_task(t, 'pending', now=now, reason=f'requeue:{a.state}', allow_same=True)
                 self.db.put_task(t)
         self.dirty = True
+
+    def _give_up(self, t, host, now, reason):
+        """End a job that has failed for good, and bring home what it has written so far."""
+        self.finish_task(t, 'failed', now, reason=reason)
+        try:
+            self.on_task_failed_partial(t, host, now)
+        except Exception:  # noqa: BLE001
+            traceback.print_exc()
 
     # ------------------------------------------------------------ Per-round solver loop
     def _runstats(self, now):
@@ -2311,9 +2307,9 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
                     self.log('HALVING_ELIM', task=t.id, group=t.hdr['halving_elim'].get('group'),
                              cascade_of=t.hdr['halving_elim'].get('cascade_of'), reason=cut)
                     continue
-            if any(p is not None and p.state in ('failed', 'cancelled') for p in parents):
+            if lost := [p.id for p in parents if p is not None and p.state in ('failed', 'cancelled')]:
                 t.tries = t.max_retries + 1
-                self.finish_task(t, 'failed', now)
+                self.finish_task(t, 'failed', now, reason=f'after:{lost[0]}')
                 continue
             output_wait = [p.id for p in parents if p is not None and p.state in ('verifying_outputs', 'outputs_missing')]
             if output_wait and t.hdr.get('sync_wait') != output_wait[:5]:
@@ -2782,8 +2778,9 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
     def auto_unpin(self, now):
         """Soften legacy machine pins to soft preference after waiting PIN_UNPIN_S once ready.
         Wait time spent blocked on --after dependencies or sync_wait is never counted: countdown
-        starts only from ready_ts = max(submit_ts, max(parent.finished_ts)) after all parents are done."""
-        for t in self.tasks.values():
+        starts only from ready_ts = max(submit_ts, max(parent.finished_ts)) after all parents are done.
+        Where pins need no reason (pin_gate_mode 'off', the default), they hold."""
+        for t in self.tasks.values() if self.pin_gate_mode() != 'off' else ():
             if (t.state != 'pending' or not t.pools or (t.hdr or {}).get('pin_reason') or (t.hdr or {}).get('excluded')
                     or (t.hdr or {}).get('target_hosts')
                     or (t.hdr or {}).get('sync_wait') or not all(x in self.artifacts for x in t.artifacts_in)
@@ -3136,7 +3133,7 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
                 self.push(a.host, dict(cmd='kill', attempt=a.id, reason='acquire failed: card not booked'))
 
     def publish(self, now, solve_ms, n_dec):
-        tasks = {}
+        tasks, ask_why = {}, self.pin_gate_mode() != 'off'
         for t in self.tasks.values():
             rows = self.items.get(t.id) or []
             c = collections.Counter(r['state'] for r in rows)
@@ -3152,7 +3149,7 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
                 if (t.hdr or {}).get(k):
                     tasks[t.id][k] = t.hdr[k]
             if t.pools:                                   # Expose pinned pools and whether pin_reason is missing
-                tasks[t.id].update(pins=sorted(t.pools), pin_no_reason=not (t.hdr or {}).get('pin_reason'))
+                tasks[t.id].update(pins=sorted(t.pools), pin_no_reason=ask_why and not (t.hdr or {}).get('pin_reason'))
             if (t.hdr or {}).get('pools0_pin'):
                 tasks[t.id]['auto_unpinned'] = t.hdr['pools0_pin']
             if (t.hdr or {}).get('halving_elim'):         # Successive halving elimination reason

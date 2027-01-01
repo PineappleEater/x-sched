@@ -17,6 +17,7 @@ from typing import Any
 
 from ..kernel import cluster as _cluster_mod
 from ..kernel.schema import header
+from ..kernel.secret_names import is_secret, looks_secret
 from ..kernel.workdir import placed
 from .base import Provider
 from .shell import ShellProvider
@@ -42,8 +43,9 @@ _CA_ENV = re.compile(r'^\s*#\s*colab_env=\S+', re.M)
 # cfg.privacy_hard_exclude and cfg.colab.red_patterns.
 _CA_RED = re.compile(r'id_ed25519|id_rsa|\.ssh/|\.secrets/|credential|rclone[^/\s]*\.conf|(?:^|[\s"\'/=])\.env(?:\.|$|[\s"\'/])', re.I)
 _CA_CRED_ONLY = re.compile(r'id_ed25519|id_rsa|\.ssh/|\.secrets/|rclone[^/\s]*\.conf|(?:^|[\s"\'/=])\.env(?:\.|$|[\s"\'/])', re.I)
-# Path/label segment denylist for Colab privacy mode (holdout/test splits, private dirs, secrets)
-_CA_SEG = re.compile(r'^(tests?|test[-_.].*|.*[-_]tests?|holdout|held-?out|private|keys?|secrets?|\.env.*|.*token.*)$', re.I)
+# Path/label segments that keep a job off Colab. Names of secrets do as well, see secret_names.py.
+_CA_SEG = re.compile(r'^(private|keys?|secrets?|\.env.*)$', re.I)
+_CA_HELD_OUT = re.compile(r'^(tests?|test[-_.].*|.*[-_]tests?|holdout|held-?out)$', re.I)      # Only with script_path_guard
 # Host-local absolute paths absent on Colab VMs (tasks should use $XP_WORK / $XP_DATA / relative paths)
 _CA_ABS = re.compile(r'(?<![\w$}.~-])/(data|storage|home|root|mnt|nfs|opt|srv|scratch|Users|media|public|share|workspace)(/|\b)')
 _CA_PATH = re.compile(r'[\w.$/{}~-]*/[\w.$/{}~-]*')
@@ -88,11 +90,16 @@ def script_unaliased_abs_paths(script, path_aliases=None):
     return seen
 
 
-def _ca_bad_path(p):
-    return next((seg for seg in str(p).replace('\\', '/').split('/') if seg and _CA_SEG.match(seg)), None)
+def _ca_bad_path(p, held_out=False, results=()):
+    """The part of a path that keeps a job off Colab, or None. A result may have a name like a secret."""
+    segs = str(p).replace('\\', '/').split('/')
+    bad = next((seg for seg in segs if seg and (_CA_SEG.match(seg) or (held_out and _CA_HELD_OUT.match(seg)))), None)
+    if bad or any((str(p) + '/').startswith(o.rstrip('/') + '/') for o in results):
+        return bad
+    return segs[-1] if is_secret(str(p)) or looks_secret(str(p)) else None
 
 
-def colab_static_block(t, no_privacy=False, hard_exclude=(), red_patterns=()):
+def colab_static_block(t, no_privacy=False, hard_exclude=(), red_patterns=(), held_out=False):
     """Static per-task auto-Colab check; returns '' if eligible, else the first blocking reason.
 
     When no_privacy=True, general data/path privacy checks are relaxed while credential/SSH-key
@@ -123,7 +130,7 @@ def colab_static_block(t, no_privacy=False, hard_exclude=(), red_patterns=()):
         return f'failed to parse script header: {e}'
     outs = h.get('outputs') or []       # Optional; when omitted, Colab collects files modified after t0
     for o in outs:
-        if o.startswith('/') or '..' in o.split('/') or (not no_privacy and _ca_bad_path(o)):
+        if o.startswith('/') or '..' in o.split('/') or (not no_privacy and _ca_bad_path(o, held_out, outs)):
             return f'invalid outputs path for Colab: {o}'
     hdr = t.hdr or {}
     code = [c.rstrip('/') for c in (hdr.get('code') or []) if c]
@@ -141,13 +148,13 @@ def colab_static_block(t, no_privacy=False, hard_exclude=(), red_patterns=()):
                     return f'path/label {p} matches privacy_hard_exclude pattern {pat!r} (blocked from Colab/Drive)'
     if not no_privacy:
         for p in list(t.artifacts_in) + code + nf + outs:
-            bad = _ca_bad_path(p) or (_CA_RED.search(p) and p) or (_match_red_patterns(p, red_patterns) and p)
+            bad = _ca_bad_path(p, held_out, () if p in nf or p in t.artifacts_in else outs) or (_CA_RED.search(p) and p) or (_match_red_patterns(p, red_patterns) and p)
             if bad:
                 return f'needs/code path {p} matches privacy blocklist ({bad})'
         for tok in _CA_PATH.findall(text):
             if tok.startswith('#!'):
                 continue
-            bad = _ca_bad_path(tok)
+            bad = _ca_bad_path(tok, held_out, outs)
             if bad:
                 return f'script path {tok} matches restricted segment {bad!r}'
     unaliased_abs = script_unaliased_abs_paths(text, hdr.get('path_aliases'))
@@ -169,11 +176,11 @@ def colab_work_reads(t):
     return [r for r in _R.inputs_of(t.script, outs, hdr.get('code') or [])[1] if r not in COLAB_HELPERS]
 
 
-def colab_denied(rel, extra=(), red_patterns=()):
+def colab_denied(rel, extra=(), red_patterns=(), held_out=False):
     """Check whether an input path matches Colab privacy rules or configured deny lists; returns reason or ''."""
     rel = str(rel)
     red_m = _CA_RED.search(rel)
-    bad = _ca_bad_path(rel) or (red_m and red_m.group(0)) or _match_red_patterns(rel, red_patterns)
+    bad = _ca_bad_path(rel, held_out) or (red_m and red_m.group(0)) or _match_red_patterns(rel, red_patterns)
     if bad:
         return f'privacy blocklist ({bad})'
     for d in tuple(COLAB_DENY_INPUTS) + tuple(extra or ()):
@@ -603,7 +610,7 @@ class ColabProvider(Provider):
         else:
             deny = tuple(self._cfg.get('colab_deny_inputs') or ())
             red_pats = self.colab_red_patterns()
-            rels = [r for r in dict.fromkeys(rels) if not colab_denied(r, deny, red_patterns=red_pats)]
+            rels = [r for r in dict.fromkeys(rels) if not colab_denied(r, deny, red_pats, self._cfg.get('script_path_guard'))]
         if existing:
             w = self.colab_work(t)
             rels = [r for r in rels if os.path.exists(os.path.join(w, r))]
@@ -734,7 +741,7 @@ class ColabProvider(Provider):
         r = self._static.get(ckey)
         if r is None:
             r = self._static[ckey] = (
-                colab_static_block(t, no_privacy=no_priv, hard_exclude=hard_ex, red_patterns=red_pats),
+                colab_static_block(t, no_priv, hard_ex, red_pats, self._cfg.get('script_path_guard')),
                 script_data_mounts(t.script),
                 tuple(colab_work_reads(t)),
             )
@@ -758,7 +765,7 @@ class ColabProvider(Provider):
                 return f'input {x} has privacy_tier={art.privacy_tier} (restricted from Colab)'
             if not no_priv:
                 for rel in list(art.rels or []) or [x.split(':', 2)[-1]]:
-                    d = colab_denied(rel, deny, red_patterns=red_pats)
+                    d = colab_denied(rel, deny, red_pats, self._cfg.get('script_path_guard'))
                     if d:
                         return f'input {x} blocked by {d}'
             reps = replicas.get(x) or {}
@@ -768,7 +775,7 @@ class ColabProvider(Provider):
         w = self.colab_work(t)
         for rel in r[2]:
             if not no_priv:
-                d = colab_denied(rel, deny, red_patterns=red_pats)
+                d = colab_denied(rel, deny, red_pats, self._cfg.get('script_path_guard'))
                 if d:
                     return f'script reads $XP_WORK/{rel}, blocked by {d}'
             if self._comes_with_code(t, rel):

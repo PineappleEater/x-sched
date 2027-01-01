@@ -16,10 +16,11 @@ XK_KEY_FILE (default ~/.xkernel/keys/admin.key). Actor identity: XP_ACTOR env va
           (portable jobs transfer checkpoints, artifacts, and envs via the hub; hard pins require a valid pin_reason
            under strict-lab (x_sched/gates/pin_policy.py); adopt registers done-job artifacts and copies them add-only back to home)"""
 import argparse, base64, contextlib, functools, gzip, hashlib, io, json, os, re, sys, tarfile, time
+import http.client
 
 from . import workdir
 from .agent import Client, dir_id, tree_sha256
-from .secret_names import SECRET, SOURCE_EXT, looks_secret
+from .secret_names import BACKUP, SOURCE_EXT, is_secret, looks_secret
 
 
 def _state_dir():
@@ -55,7 +56,7 @@ def _code_exclude():
         raise SystemExit(f'Nothing was sent, because {path} cannot be read and may name files to leave out: {e}') from None
 
 
-def resolve_client_config():
+def resolve_client_config(env=os.environ):
     """Resolve (hub_url, principal_id, key_file) from env vars, ~/.xkernel/xctl.json, or cluster.json.
     Eliminates the need to `source ~/.xkernel/env.sh` in every new shell while keeping explicit env vars highest priority."""
     state_dir, d = _state_dir(), client_file()
@@ -76,23 +77,40 @@ def resolve_client_config():
                     cfg_key = os.path.join(c_state, 'keys', 'admin.key')
             except (OSError, ValueError):
                 pass
-    hub_url = os.environ.get('XK_HUB') or cfg_hub or 'http://127.0.0.1:18800'
-    who = os.environ.get('XK_ID') or cfg_id or 'admin'
-    key_file = os.path.expanduser(os.environ.get('XK_KEY_FILE') or cfg_key or os.path.join(state_dir, 'keys', 'admin.key'))
+    hub_url = env.get('XK_HUB') or cfg_hub or 'http://127.0.0.1:18800'
+    who = env.get('XK_ID') or cfg_id or 'admin'
+    key_file = os.path.expanduser(env.get('XK_KEY_FILE') or cfg_key or os.path.join(state_dir, 'keys', 'admin.key'))
     return hub_url, who, key_file
+
+
+class NotInitialized(SystemExit):
+    """There is no key file yet. A SystemExit so that library callers see the same behaviour as before."""
+
+
+class _HubClient(Client):
+    key_file = ''
+
+    def call(self, *args, **kwargs):
+        try:
+            return super().call(*args, **kwargs)
+        except (OSError, http.client.HTTPException, ValueError) as e:
+            e.hub_target = (self.hub, self.key_file)      # lets x_sched.user_errors name the Hub and key
+            raise
 
 
 def client():
     hub_url, who, key_file = resolve_client_config()
     if not os.path.isfile(key_file):
-        raise SystemExit(
+        raise NotInitialized(
             f"x-sched is not initialized yet (missing key file: {key_file}).\n"
             "Start a local cluster with:  x-sched up\n"
             "Or try the zero-setup demo:  x-sched demo"
         )
     with open(key_file, 'rb') as fh:
         key = fh.read().strip()
-    return Client(hub_url, who, key)
+    hub = _HubClient(hub_url, who, key)
+    hub.key_file = key_file
+    return hub
 
 
 def post(path, obj, actor=None):
@@ -156,7 +174,6 @@ CODE_MAX_FILE = 20 * 2**20          # Larger files are data and stay behind
 CODE_MAX_TOTAL = 64 * 2**20
 _CODE_CACHE = re.compile(r'(^|/)(\.git|\.hg|\.svn|\.x-sched|__pycache__|\.?venv|\.tox|\.(mypy|pytest|ruff)_cache|\.ipynb_checkpoints|node_modules)(/|$)|'
                          r'\.py[co]$|(^|/)\.DS_Store$')
-_BACKUP = re.compile(r'(~|\.(bak|backup|old|orig|save|sw[a-p]|\d+))+$', re.I)
 LIKE_SECRET, LIKE_RESULT, WRITTEN, IGNORED, UNSURE = 'looks like a secret', 'probably a result', 'the code writes it', 'ignored by Git', 'Git cannot say if it is ignored'
 _CODE_DATA = re.compile(r'\.(pt|pth|ckpt|safetensors|bin|gguf|onnx|npy|npz|h5|hdf5|parquet|arrow|feather|tfrecord|lmdb|mdb|mat|nii|dcm|edf|tiff?|'
                         r'tar|tgz|zst|zip|gz|7z|mp4|mov|avi|mkv|mp3|wav|flac|db|sqlite|sqlite3|pkl|pickle|joblib)$', re.I)
@@ -164,7 +181,7 @@ _CODE_DATA = re.compile(r'\.(pt|pth|ckpt|safetensors|bin|gguf|onnx|npy|npz|h5|hd
 
 def _not_code(rel):
     """Why a path is not packed with the code of a job: 'cache', 'excluded' (in cluster.json), 'secret', LIKE_SECRET, 'data', or '' if it is."""
-    rel = _BACKUP.sub('', rel)                       # `.env~` and `server.key.bak` hold what the originals held
+    rel = BACKUP.sub('', rel)
     if _CODE_CACHE.search(rel):
         return 'cache'
     for rx in _code_exclude():
@@ -173,7 +190,7 @@ def _not_code(rel):
                 return 'excluded'
         except (re.error, TypeError) as e:
             raise SystemExit(f'code_exclude in cluster.json has {rx!r}, which is not a regular expression: {e}') from None
-    return 'secret' if SECRET.search(rel) else LIKE_SECRET if looks_secret(rel) else 'data' if _CODE_DATA.search(rel) else ''
+    return 'secret' if is_secret(rel) else LIKE_SECRET if looks_secret(rel) else 'data' if _CODE_DATA.search(rel) else ''
 
 
 def _norm_code_rel(rel: str) -> str | None:
@@ -2234,6 +2251,12 @@ def main(argv=None):
         if a.pcmd == 'adopt':
             return j(post('/v1/portable', dict(backfill=list(a.pattern))))
         return j(post('/v1/portable', {}))
+
+
+def console_main(argv=None):
+    """Entry point of the `xctl` command; `main()` itself keeps raising for library callers."""
+    from ..user_errors import run_guarded
+    return run_guarded(main, sys.argv[1:] if argv is None else argv, wants_json=lambda a: '--json' in a)
 
 
 if __name__ == '__main__':

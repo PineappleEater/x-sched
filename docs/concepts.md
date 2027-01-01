@@ -28,7 +28,9 @@ A **family** groups repeated runs of the same workload (such as folds, seeds, or
 - Used for:
   - Per-family P95 VRAM, host RAM, and CPU calibration (`hub_metrics.py`).
   - Per-tier paired co-location slowdown tables (`Snapshot.paired_slowdown`).
-  - Family circuit breakers (`x_sched/kernel/hub_breaker.py`), which pause only queued siblings on repeated identical failures (`import`, `code_missing`, `quick`, `repeat`, or `perf` waste holds).
+  - Family circuit breakers (`x_sched/kernel/hub_breaker.py`), which put queued siblings on hold after repeated identical failures or GPU waste.
+
+The breaker trips after 2 failed imports or missing code files in a day, 3 failures in an hour that happen within 2 minutes of the start, or 20 other failures in an hour. The job that failed last ends as failed, and so does a running sibling that then fails in the same way. Waiting siblings stay queued, and `x-sched why` and `x-sched run --wait` tell you so. Fix the cause and run `x-sched ctl retry <job>` for a failed job or `x-sched ctl family resume <family>` for the waiting ones. Either lifts the hold. So does a new job of the family if no sibling waits. Holds by a person or by the GPU guard need `family resume`.
 
 ## 4. Job Kinds (`kind`)
 
