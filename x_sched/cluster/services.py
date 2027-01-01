@@ -100,17 +100,27 @@ class Services:
             cmd += ["--snap-every", str(float(self.hub["panel_snap_every"]))]
         return cmd, daemons.start_digest(cmd, (self.keys_dir / "panel.key").read_bytes(), nodes_shown)
 
+    def _probe_panel(self, timeout: float = 1.0) -> str:
+        return panel_auth.probe(self.panel_port, self.panel_token, self.panel_login, timeout)
+
     def start_panel(self) -> dict:
-        """Have the dashboard run with the current settings. Return {status, url, pid}, or {status, error} if its port is taken."""
+        """Have the dashboard run with the current settings. Return {status, url, pid}, or {status, error} if that is not possible."""
         url = f"http://127.0.0.1:{self.panel_port}/" + (f"?token={self.panel_token}" if self.panel_login else "")
         cmd, digest = self._panel_command()
         pid_file = self.pids_dir / "panel.pid"
         pid = daemons.read_pid(pid_file)
         ours = daemons.is_ours(pid, str(self.state_dir))
-        found = panel_auth.probe(self.panel_port, self.panel_token, self.panel_login)
-        if ours and (found != "ok" or not daemons.is_current(pid_file, digest)):
-            daemons.stop_and_wait(pid)                   # an older version, or started with other settings
-            found = panel_auth.probe(self.panel_port, self.panel_token, self.panel_login)
+        current = ours and daemons.is_current(pid_file, digest)
+        found = self._probe_panel()
+        for _ in range(5):                               # it may be starting or busy
+            if found == "ok" or not current:
+                break
+            time.sleep(0.3)
+            found = self._probe_panel(timeout=2.0)
+        if ours and not (current and found == "ok"):     # an older version, started with other settings, or stuck
+            if not daemons.stop_and_wait(pid):
+                return {"status": "failed", "error": f"the running dashboard (PID {pid}) did not stop. Stop it, then run `x-sched up` again"}
+            found = self._probe_panel()
         if found == "ok":
             return {"status": "already_running", "url": url, "pid": pid}
         if found == "foreign":
@@ -124,7 +134,7 @@ class Services:
         """Wait for a dashboard that has just been started. Return `panel`, or why it failed."""
         if panel["status"] in ("started", "restarted"):  # the link has to work when it is printed
             deadline = time.time() + 5.0
-            while panel_auth.probe(self.panel_port, self.panel_token, self.panel_login) != "ok" and time.time() < deadline:
+            while self._probe_panel() != "ok" and time.time() < deadline:
                 if not daemons.pid_alive(int(panel["pid"])):
                     return {"status": "failed", "error": f"the dashboard exited at once; see {self.logs_dir / 'panel.log'}"}
                 time.sleep(0.1)

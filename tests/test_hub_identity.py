@@ -6,6 +6,7 @@ import http.server
 import io
 import json
 import os
+import signal
 import socket
 import socketserver
 import stat
@@ -265,8 +266,14 @@ class ClusterLifecycleTests(unittest.TestCase):
         first = panel("started")
         self.assertEqual(first["url"], f"http://127.0.0.1:{port}/?token={token}")
         self.assertEqual(panel("already_running")["pid"], first["pid"])
+        os.kill(first["pid"], signal.SIGSTOP)             # the computer is busy
+        threading.Timer(1.5, os.kill, (first["pid"], signal.SIGCONT)).start()
+        self.assertEqual(panel("already_running")["pid"], first["pid"])
         doc["hub"]["panel_login"] = False
         path.write_text(json.dumps(doc))
+        with mock.patch.object(daemons, "stop_and_wait", return_value=False):
+            self.assertEqual(deploy.deploy_cluster(path)["panel"], {"status": "failed", "error": (
+                f"the running dashboard (PID {first['pid']}) did not stop. Stop it, then run `x-sched up` again")})
         self.assertEqual(panel("restarted")["url"], f"http://127.0.0.1:{port}/")
 
     def test_down_never_signals_a_reused_pid(self):
