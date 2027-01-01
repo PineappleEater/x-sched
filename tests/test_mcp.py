@@ -1,6 +1,7 @@
 """The tools for coding agents."""
 import io
 import json
+import sys
 import unittest
 from unittest import mock
 
@@ -8,6 +9,7 @@ from support.cluster import StateCase
 
 from x_sched import __version__, mcp_server
 from x_sched.cluster import hardware
+from x_sched.kernel import hooks
 
 
 class ProtocolTests(unittest.TestCase):
@@ -40,6 +42,18 @@ class ProtocolTests(unittest.TestCase):
         self.assertTrue(raw.startswith("Content-Length:"), raw)
         payload = json.loads(raw.split("\r\n\r\n", 1)[1])
         self.assertEqual(payload["id"], 7)
+
+
+    def test_what_somebody_prints_is_not_an_answer(self):
+        """hooks.py and the gates of the user run in the server."""
+        def handle(message):
+            print("from hooks.py")
+            return {"jsonrpc": "2.0", "id": message["id"], "result": {}}
+        self.addCleanup(hooks.reset)
+        asked, answers, log = io.TextIOWrapper(io.BytesIO(b'{"jsonrpc": "2.0", "id": 1, "method": "ping"}\n')), io.TextIOWrapper(io.BytesIO()), io.StringIO()
+        with mock.patch.multiple(sys, stdin=asked, stdout=answers, stderr=log), mock.patch.object(mcp_server, "handle_request", handle):
+            self.assertEqual(mcp_server.main([]), 0)
+        self.assertEqual((json.loads(answers.buffer.getvalue())["id"], log.getvalue()), (1, "from hooks.py\n"))
 
 
 class ToolsTests(StateCase):

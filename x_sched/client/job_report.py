@@ -40,7 +40,7 @@ def listed(snap: dict, *, state: str = "", line: str = "", everything: bool = Fa
 
 def job_log(name: str, host: str) -> tuple[str, str]:
     """Return (SSH alias, log path) of a job on a node. The alias is empty for this machine; a remote path may start with ~/."""
-    state_dir = Path(os.environ.get("XK_STATE_DIR", "~/.xkernel")).expanduser()
+    state_dir = Path(cluster_json.state_dir())
     root = alias = ""
     try:
         root = str(json.loads((state_dir / f"agent-{host}.json").read_text(encoding="utf-8")).get("root") or "")

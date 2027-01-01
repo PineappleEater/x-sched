@@ -1,25 +1,28 @@
 """Large files for Colab go over Google Drive: uploaded once, named by their sha256, and checked again on the machine."""
 from __future__ import annotations
 
+import configparser
 import json
 import os
 import re
 import subprocess
-import sys
+from pathlib import Path
 
+from ..cluster import cluster_json
+from . import drive
 from .colab_bundle import safe_rel, sha256
-from .colab_sessions import _COLAB_CFG, _MODULE_NAME, STATE, WS, now, read_json, write_json
+from .colab_sessions import STATE, now, read_json, write_json
 
-ENV_CACHE = 'phd-data/xk-envs'          # Drive env cache path: <ENV_CACHE>/<tag>/<tag>-<lock_sha[:16]>.tar.zst
-RCLONE = os.path.expanduser(os.environ.get('XK_RCLONE') or str(_COLAB_CFG['rclone']))
-RCLONE_CONF = os.path.expanduser('~/.config/rclone/own-client.conf')
-TOKEN_CONF = os.path.expanduser(os.environ.get('XK_RCLONE_CONF') or str(_COLAB_CFG['rclone_conf']))  # Short-lived access token config
-CACHE = 'phd-data/xk-cache/sha256'
+DRIVE = cluster_json.drive_settings()
+REMOTE = DRIVE['remote'] + ':'
+CACHE = DRIVE['folder'] + '/xk-cache/sha256'        # <CACHE>/<sha256[:2]>/<sha256>
+ENV_CACHE = DRIVE['folder'] + '/xk-envs'            # <ENV_CACHE>/<tag>/<tag>-<lock_sha[:16]>.tar.zst
+ARCHIVES = ('.tar', '.tar.zst', '.tar.gz', '.tgz')
 
 
-def rclone(args, timeout=600):
-    env = dict(os.environ, RCLONE_CONFIG=RCLONE_CONF)
-    p = subprocess.run([RCLONE] + args + ['--retries', '2', '--low-level-retries', '3', '--timeout', '60s'],
+def rclone(args, timeout=600, conf=None):
+    env = dict(drive.environment(DRIVE['proxy']), RCLONE_CONFIG=conf or DRIVE['rclone_conf'])
+    p = subprocess.run([DRIVE['rclone']] + args + ['--retries', '2', '--low-level-retries', '3', '--timeout', '60s'],
                        capture_output=True, text=True, timeout=timeout, env=env)
     if p.returncode:
         raise RuntimeError(f'rclone {args[0]} failed')      # Suppress rclone output to avoid leaking sensitive details
@@ -27,7 +30,7 @@ def rclone(args, timeout=600):
 
 
 def drive_ls(path, recursive=True):
-    out = rclone(['lsjson', '--hash', '--files-only'] + (['-R'] if recursive else []) + ['gdrive-own:' + path], timeout=300)
+    out = rclone(['lsjson', '--hash', '--files-only'] + (['-R'] if recursive else []) + [REMOTE + path], timeout=300)
     return json.loads(out or '[]')
 
 
@@ -59,7 +62,7 @@ def prewarm_files(files, budget=None, log=print):
                          f'`python -m x_sched.kernel.colab prewarm <script>` first, or use # drive_inputs=')
     for rel, p, sha, size in todo:
         t0 = now()
-        rclone(['copyto', str(p), f'gdrive-own:{CACHE}/{sha[:2]}/{sha}'], timeout=max(600, size // (256 * 1024)))
+        rclone(['copyto', str(p), f'{REMOTE}{CACHE}/{sha[:2]}/{sha}'], timeout=max(600, size // (256 * 1024)))
         got = [x for x in drive_ls(f'{CACHE}/{sha[:2]}', recursive=False) if x.get('Name') == sha]
         if not got or (got[0].get('Hashes') or {}).get('sha256') != sha:
             raise RuntimeError(f'Drive sha256 mismatch for {rel}')
@@ -72,7 +75,8 @@ def prewarm_files(files, budget=None, log=print):
 
 
 def drive_inputs(text):
-    """Parse `# drive_inputs=phd-data/<line>/<path>:<dest_rel>[,...]` and hub-supplied XK_DRIVE_INPUTS into Drive entries."""
+    """Parse `# drive_inputs=<path on Drive>:<path in the workspace>[,...]` and hub-supplied XK_DRIVE_INPUTS into Drive entries.
+    The latter are the data in `# needs=`. As on other nodes each is a directory: an archive is unpacked there, and a single file goes into it."""
     labels = [x for x in (os.environ.get('XK_DRIVE_INPUTS') or '').split(',') if x.strip()]
     specs = list(labels)
     for m in re.finditer(r'^\s*#\s*drive_inputs=(\S+)', text, re.M):
@@ -82,43 +86,34 @@ def drive_inputs(text):
         for spec in specs:
             src, _, dst = spec.partition(':')
             src, dst = src.strip().strip('/'), dst.strip().rstrip('/')
-            if not src.startswith('phd-data/') or not safe_rel(src.replace('phd-data/', '', 1)) or not safe_rel(dst):
+            if not safe_rel(src) or not safe_rel(dst):
                 raise ValueError(f'invalid drive_inputs path: {spec}')
-            stat = json.loads(rclone(['lsjson', '--stat', '--hash', 'gdrive-own:' + src], timeout=120) or '{}')
-            rows = drive_ls(src) if stat.get('IsDir') else [dict(stat, Path='')]
+            stat = json.loads(rclone(['lsjson', '--stat', '--hash', REMOTE + src], timeout=120) or '{}')
+            needed, archive = spec in labels and not stat.get('IsDir'), src.endswith(ARCHIVES)
+            rows = drive_ls(src) if stat.get('IsDir') else [dict(stat, Path=src.split('/')[-1] if needed and not archive else '')]
             for r in rows:
                 sha = (r.get('Hashes') or {}).get('sha256')
                 rel = dst + ('/' + r['Path'] if r['Path'] else '')
                 if not sha or not safe_rel(rel):
                     raise ValueError(f'Drive file missing sha256 or unsafe path: {src}/{r["Path"]}')
-                items.append(dict(id=r['ID'], path=rel, sha256=sha, bytes=r['Size'],
-                                  # Labeled dataset archives are unpacked into $XP_DATA/<label> on the VM after sha256 check
-                                  unpack=spec in labels and rel.endswith(('.tar', '.tar.zst'))))
+                items.append(dict(id=r['ID'], path=rel, sha256=sha, bytes=r['Size'], unpack='' if not (needed and archive) else 'zstd' if src.endswith('.zst') else 'tar'))
     return items
 
 
 def access_token():
-    """Return a short-lived Drive access token (no refresh token), renewing locally if <25 min remains. Never log."""
-    import configparser
-    from datetime import datetime
-    def read():
-        c = configparser.ConfigParser(interpolation=None)
-        c.read(TOKEN_CONF)
-        tok = json.loads(c['gdrive']['token'])
-        return tok['access_token'], datetime.fromisoformat(tok['expiry'].replace('Z', '+00:00')).timestamp()
+    """A token that opens Drive for the next 10 minutes or more, for the machine to download its inputs. It cannot get another one. Never log it."""
+    def ask_drive(conf):
+        try:
+            rclone(['about', REMOTE], timeout=120, conf=conf)
+        except RuntimeError:             # what counts is whether rclone has got a new token before
+            pass
     try:
-        tok, exp = read()
-    except (KeyError, OSError, ValueError):
-        tok, exp = None, 0
-    if exp - now() < 1500:
-        mod = str(_COLAB_CFG.get('token_renew_module') or 'source_drive')
-        if _MODULE_NAME.fullmatch(mod):
-            subprocess.run([sys.executable, '-c', f'import {mod}; {mod}.renew([], local=True, log=False)'],
-                           cwd=str(WS), capture_output=True, timeout=120)
-        tok, exp = read()
-    if exp - now() < 600:
-        raise RuntimeError('Drive access token renewal failed')
-    return tok
+        found = drive.lasting_token(DRIVE['rclone_conf'], DRIVE['remote'], 1500, now(), ask_drive)
+    except (OSError, KeyError, ValueError, configparser.Error) as e:             # `e` itself may quote the file
+        raise RuntimeError(f"no token for {REMOTE} in {DRIVE['rclone_conf']} ({type(e).__name__}). `rclone config` creates it") from None
+    if found.ends - now() < 600:
+        raise RuntimeError(f'rclone did not get a new token for Drive. Try: rclone about {REMOTE}')
+    return found.token['access_token']
 
 
 class EnvSpecError(Exception):
@@ -126,12 +121,12 @@ class EnvSpecError(Exception):
 
 
 def env_spec(tag):
-    """Build manifest entry and bundle files for # env=<tag> from tools/envs/<tag>/ + build_env.sh,
+    """Build manifest entry and bundle files for # env=<tag> from envs/<tag>/ + build_env.sh,
     attaching existing Drive cache metadata or target upload folder ID when available."""
-    sd = WS / 'tools' / 'envs'
+    sd = Path(cluster_json.envs_dir(cluster_json.load_cluster_profile().get('hub_extra') or {}))
     if not re.fullmatch(r'[\w.+-]+', tag) or not all((sd / tag / f).is_file() for f in ('lock.txt', 'python_version', 'probe.py')) \
             or not (sd / 'build_env.sh').is_file():
-        raise EnvSpecError(f'incomplete env spec in tools/envs/{tag}/ (requires lock.txt, python_version, probe.py, and build_env.sh)')
+        raise EnvSpecError(f'incomplete env spec in {sd / tag} (requires lock.txt, python_version, probe.py, and build_env.sh)')
     files = [('_xkenv/build_env.sh', sd / 'build_env.sh')] + [(f'_xkenv/{tag}/{p.name}', p) for p in sorted((sd / tag).iterdir()) if p.is_file()]
     lsha = sha256(sd / tag / 'lock.txt')
     name = f'{tag}-{lsha[:16]}.tar.zst'
@@ -143,14 +138,14 @@ def env_spec(tag):
             spec['cache'] = dict(id=got[0]['ID'], sha256=got[0]['Hashes']['sha256'], bytes=got[0]['Size'])
     except RuntimeError:
         try:
-            rclone(['mkdir', f'gdrive-own:{ENV_CACHE}/{tag}'], timeout=120)
+            rclone(['mkdir', f'{REMOTE}{ENV_CACHE}/{tag}'], timeout=120)
         except (RuntimeError, OSError, subprocess.SubprocessError):
             pass
     except (OSError, ValueError, subprocess.SubprocessError):
         pass
     if not spec['cache']:
         try:
-            st = json.loads(rclone(['lsjson', '--stat', f'gdrive-own:{ENV_CACHE}/{tag}'], timeout=120) or '{}')
+            st = json.loads(rclone(['lsjson', '--stat', f'{REMOTE}{ENV_CACHE}/{tag}'], timeout=120) or '{}')
             spec['folder'] = st.get('ID') if st.get('IsDir') else None
         except (RuntimeError, OSError, ValueError, subprocess.SubprocessError):
             pass

@@ -224,6 +224,8 @@ class ClusterLifecycleTests(unittest.TestCase):
                 state.mkdir(mode=0o755)
             if state == project:
                 (state / "train.py").touch()              # used for something else: closing it could lock out colleagues
+            else:
+                (state / "_xpool" / "perf").mkdir(parents=True)            # the guard of 3.4
             res = render.render_cluster(self.config(state))
             self.assertEqual([mode(state / d) for d in render._STATE_DIRS], [0o700] * len(render._STATE_DIRS))
             self.assertEqual((mode(state), len(res["warnings"])), (0o755, 1) if state == project else (0o700, 0), res["warnings"])

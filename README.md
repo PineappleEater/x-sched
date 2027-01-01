@@ -221,7 +221,7 @@ Checks GPU activity every minute after startup. Sustained, attributable underuse
 - **Single-host multi-GPU gang scheduling.** `--gpus N` reserves `N` GPUs on one host atomically and exports `CUDA_VISIBLE_DEVICES`, `XP_GPUS`, `XP_GPU_INDICES`, `MASTER_ADDR`, and `MASTER_PORT` for DDP / `torchrun`.
 - **Permissive by default, strict when you want it.** New clusters use `policy_profile: "default"`, so plain `x-sched run` works with no headers. Labs can switch to `warn` or `strict-lab`, or register custom submission gates in `x_sched/gates/registry.py`.
 - **Zero-install agent with rolling self-update.** `x_sched/agent_src/` builds deterministically (`scripts/build_agent.py`) into one stdlib `agent.py` served over HTTP. Agents authenticate with HMAC-SHA256, self-update through SHA-verified `os.execv` without killing jobs, protect GPU jobs under host OOM pressure by sacrificing CPU-only jobs first, and watch disk floors and shared-filesystem stalls.
-- **Elastic providers and cross-pool relay.** Cloud pools plug in through the `Provider` interface (`ShellProvider`, `ColabProvider`). The portable relay stages code, checkpoints, and datasets between SSH/NAS pools with measured bandwidth and SHA-256 verification.
+- **Elastic providers and cross-pool relay.** Cloud pools plug in through the `Provider` interface (`ShellProvider`, `ColabProvider`). The portable relay stages code, checkpoints, and datasets between SSH/NAS pools with measured bandwidth and SHA-256 verification. For Colab you need [a module that connects to it](docs/configuration.md#colab), which x-sched does not have.
 
 </details>
 

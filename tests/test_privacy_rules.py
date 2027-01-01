@@ -183,7 +183,7 @@ class NoRulesTests(HubCase):
         self.hub.op_stage({
             'register': {
                 'id': 'raw_clinical_ds', 'bytes': 4096, 'privacy_tier': 'restricted',
-                'whitelist': ['pool:a'], 'pool': 'pool:drive', 'path': 'phd-data/shared/mirror/raw_clinical_ds.tar.zst@sealed_ds',
+                'whitelist': ['pool:a'], 'pool': 'pool:drive', 'path': 'x-sched/shared/mirror/raw_clinical_ds.tar.zst@sealed_ds',
             }
         }, self.now)
 

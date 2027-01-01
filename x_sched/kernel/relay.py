@@ -46,16 +46,13 @@ def job_order(job):
 
 
 class Relay(relay_drive.RelayDriveMixin):
-    direct, shared = {}, {}                                  # Class defaults so partially constructed test instances can still pump()
-    eph, via_drive, drive_hub, local_pools = {}, frozenset(), False, frozenset({'pool:hub'})
-
-    def __init__(self, cfg, runner=None, deliver=None, xk_dir=None, clock=time.time):
+    def __init__(self, cfg, runner=None, deliver=None, clock=time.time):
         rc = dict(cfg.get('relay') or {})
         self.cfg, self.rc, self.clock = cfg, rc, clock
         self.enabled = bool(cfg.get('relay')) and bool(rc.get('enabled', True))     # Disabled if hub.json has no relay section
         self.inline = bool(rc.get('inline', False))          # Synchronous execution in pump() for tests
         self.hub_host = rc.get('hub_host')
-        self._link_stats_cache = (float('-inf'), {})
+        self._link_stats = (float('-inf'), {})               # when it was read, and `links` in runstats.json
         self.block_reason = ''
         # Fail closed if relay is initialized on a host other than configured hub_host,
         # preventing relay traffic from hairpinning through an unintended caller host.
@@ -64,23 +61,21 @@ class Relay(relay_drive.RelayDriveMixin):
             self.block_reason = f'relay must run on hub host {self.hub_host}; this host is {socket.gethostname()} (disabled)'
         self.runner = runner or relay_runner.Runner()
         self.deliver = deliver or (lambda job: None)
-        self.xk_dir = xk_dir or os.path.dirname(os.path.abspath(__file__))
         self.max_link = int(rc.get('max_per_link', 2))
         self.max_total = int(rc.get('max_total', 2))
         self.express_max = int(rc.get('express_max', 2))     # Extra slots for measure/small transfers when full
         self.link_max = dict(rc.get('link_max', {}))         # "pool:X" or "src->dst" -> concurrency cap
         self.link_bps = dict(rc.get('link_bps', {}))         # "pool:X" or "src->dst" -> bytes/s cap
-        self.default_bps = float(rc.get('default_bps', 4e6))
+        self.default_bps = float(rc.get('default_bps') or 0)  # for all others. 0: as fast as it goes
         self.max_dataset_bytes = float(rc.get('max_dataset_bytes', 5e9))
         self.max_static_bytes = float(rc.get('max_static_bytes', 2e9))
         self.env_bytes = float(rc.get('env_bytes', 3e9))     # Nominal size used by solver to estimate env build time
         self.timeout_s = float(rc.get('timeout_s', 6 * 3600))
         self.env_timeout_s = float(rc.get('env_timeout_s', 3 * 3600))
-        self.envs_src = os.path.expanduser(rc.get('envs_src') or os.path.join(os.path.dirname(self.xk_dir), 'envs'))
-        self.drive = dict(remote=rc.get('drive_remote', 'gdrive-own'),
-                          rclone=rc.get('rclone', 'rclone'),
-                          conf=os.path.expanduser(rc.get('rclone_conf', '~/.config/rclone/rclone.conf')),
-                          proxy=rc.get('drive_proxy', 'http://127.0.0.1:18443'),
+        self.envs_src = cluster_json.envs_dir(cfg)
+        drive = cluster_json.drive_settings(cfg)
+        self.drive = dict(remote=drive['remote'], folder=drive['folder'], rclone=drive['rclone'], conf=drive['rclone_conf'],
+                          proxy=drive['proxy'],
                           dst=dict(rc.get('rclone_on', {})))  # pool -> {"rclone": bin, "conf": config_path}
         # Ephemeral Drive configs for hosts that should not store long-lived refresh tokens:
         # pool -> {"rclone": bin, "conf": temp_conf_path, "env": {...}, "tmp": drive_tmp_dir}
@@ -92,7 +87,8 @@ class Relay(relay_drive.RelayDriveMixin):
         self.drive_hub = bool(rc.get('drive_hub', False))
         self.local_pools = set(rc.get('local_pools') or cluster_json.local_pools())
         self.pools = self.load_pools(cfg, rc)
-        self.bw_path = os.path.expanduser(rc.get('bw_file', '~/.xkernel/relay_bw.json')) if not self.inline else None
+        self.runner.login_server = {self.pools[pool].get('ssh'): str(name) for pool, name in (rc.get('ssh_gates') or {}).items() if pool in self.pools}
+        self.bw_path = os.path.expanduser(rc.get('bw_file') or os.path.join(cluster_json.state_dir(), 'relay_bw.json')) if not self.inline else None
         self.bw = {}
         if self.bw_path:
             try:
@@ -100,14 +96,14 @@ class Relay(relay_drive.RelayDriveMixin):
                     self.bw = {k: float(v) for k, v in json.load(f).items()}
             except (OSError, ValueError):
                 self.bw = {}
-        self.codec = {}                                      # pool -> 'zstd' | 'gzip'
+        self.codec, self._py_np = {}, {}                     # pool -> 'zstd' | 'gzip', and pool -> a Python that has numpy, or ''
         self.lock = threading.Lock()
         self.pending, self.running = {}, {}                  # key -> job
         self.degrade_s = float(rc.get('direct_degrade_s', 1800))
         self.direct_default_bps = float(rc.get('direct_default_bps', 50e6))   # Nominal solver rate for unthrottled bypass routes
         self.direct, self.direct_pairs, self.shared, self.route_errors = {}, {}, {}, []
         self.direct_bad = {}                                 # route key -> (degraded_until_ts, reason)
-        self._proxy_cache = {}                               # proxy_url -> (ts, usable)
+        self._bad_remote_drive = {}                          # pool -> until when Drive is not asked from there
         self.drive_gate = None                               # () -> (allowed, max_slots, ext_used)
         self.on_drive_rate_limit = None                      # (src, err, now) -> None
         self._load_routes(rc)
@@ -187,21 +183,17 @@ class Relay(relay_drive.RelayDriveMixin):
             return None
         sb, db = self._bases(job)
         route = self.route_for(job['src'], job['dst'], sb, db)
-        if route and route[0] == 'direct' and self.hub_drive_job(job):
-            link = self._measured_link(job['src'], job['dst'])
-            if link['matched'] and link['slow'] and int(job.get('bytes') or 0) >= 2**20:
-                return None
+        if route and route[0] == 'direct' and int(job.get('bytes') or 0) >= 2**20 and self.hub_drive_job(job) and self._slow_link(job['src'], job['dst']):
+            return None                                      # over Drive instead
         return route
 
-    def _measured_link(self, src, dst):
-        now = self.clock()
-        read_at, stats = getattr(self, '_link_stats_cache', (float('-inf'), {}))
-        if now - read_at >= 60:
-            stats = _transfer.load_link_stats(self.rc.get('runstats_file'))
-            self._link_stats_cache = (now, stats)
-        aliases = [self.pools[p].get('ssh') or self.hub_host or p for p in (src, dst)]
-        return _transfer.estimate_link(*aliases, stats, hub_cfg=self.cfg,
-                                       fallback_pools=dict(zip(aliases, (src, dst))))
+    def _slow_link(self, src, dst):
+        """Whether copies from one pool to the other were slow until now. What is known about the two nodes counts more than about their pools."""
+        now, hosts = self.clock(), [self.pools[pool].get('ssh') or self.hub_host or pool for pool in (src, dst)]
+        if now - self._link_stats[0] >= 60:
+            path = self.rc.get('runstats_file') or os.path.join(cluster_json.state_dir(), 'runstats.json')
+            self._link_stats = (now, _transfer.link_stats(path))
+        return hosts[0] != hosts[1] and _transfer.slow_link(self._link_stats[1], '->'.join(hosts), f'{src}->{dst}')
 
     def direct_status(self):
         """Return bypass route config, active count, degradation state, and observed bandwidth for diagnostics."""
@@ -224,30 +216,8 @@ class Relay(relay_drive.RelayDriveMixin):
 
     # -------------------------------------------------------------- Pool -> host directories
     def load_pools(self, cfg, rc):
-        """Build pool -> {ssh, work, data} from hub.json pools, agent_configs/*.json, and relay.pool_dirs overrides."""
+        """Build pool -> {ssh, work, data} from hub.json pools and relay.pool_dirs overrides."""
         pools = {}
-        acdir = os.path.expanduser(rc.get('agent_configs') or os.path.join(self.xk_dir, 'deploy', 'agent_configs'))
-        try:
-            names = sorted(os.listdir(acdir))
-        except OSError:
-            names = []
-        local = set(rc.get('local_pools', ['pool:hub']))
-        for n in names:
-            if not n.endswith('.json'):
-                continue
-            try:
-                with open(os.path.join(acdir, n)) as f:
-                    ac = json.load(f)
-            except (OSError, ValueError):
-                continue
-            pool = ac.get('pool')
-            if not pool or pool == 'pool:drive' or ac.get('exec_wrapper'):
-                continue
-            d = pools.setdefault(pool, {})
-            d.setdefault('work', ac.get('work'))
-            d.setdefault('data', (ac.get('env') or {}).get('XP_DATA'))
-            for sp in ac.get('shared_pools') or []:          # Shared pools inherit XP_DATA from the hosting agent config
-                pools.setdefault(sp, {}).setdefault('data', (ac.get('env') or {}).get('XP_DATA'))
         for pool, v in (cfg.get('pools') or {}).items():
             d = pools.setdefault(pool, {})
             d['ssh'] = v.get('ssh', '')
@@ -256,7 +226,7 @@ class Relay(relay_drive.RelayDriveMixin):
             pools.setdefault(pool, {}).update(v)
         for pool, d in pools.items():
             if 'ssh' not in d:
-                d['ssh'] = '' if pool in local else None      # None means unreachable
+                d['ssh'] = '' if pool in self.local_pools else None      # None means unreachable
         return pools
 
     def reachable(self, pool):
@@ -275,18 +245,11 @@ class Relay(relay_drive.RelayDriveMixin):
         return default
 
     def hub_bps_cap(self, src, dst):
-        """Return bandwidth cap (bytes/s) when relaying through the hub host."""
+        """Return bandwidth cap (bytes/s) when relaying through the hub host, or 0 without one."""
         return float(self._lim(self.link_bps, src, dst, self.default_bps))
 
-    def link_bps_cap(self, src, dst):
-        """Return effective bandwidth cap for src->dst (bypass route cap if active, else hub relay cap)."""
-        r = self.route_for(src, dst) if src != 'pool:drive' else None
-        if r:
-            return float(r[2]['bps'] or self.direct_default_bps)
-        return self.hub_bps_cap(src, dst)
-
     def bw_table(self):
-        """Build "src->dst" -> bytes/s table for the solver (observed EWMA preferred over configured caps).
+        """Build "src->dst" -> bytes/s table for the solver (observed EWMA preferred over configured caps). It has its own guess for links that are not in it.
         Also publishes "src->dst@direct" / "@shared" entries for diagnostics and ETA display."""
         out = {}
         pools = [p for p in self.pools if self.reachable(p)]
@@ -301,7 +264,8 @@ class Relay(relay_drive.RelayDriveMixin):
                     if not self.degraded(r[1]):
                         out[k] = out[f'{k}@{r[0]}']
                         continue
-                out[k] = self.bw.get(k) or self.hub_bps_cap(s, d)
+                if speed := self.bw.get(k) or self.hub_bps_cap(s, d):
+                    out[k] = speed
         return out
 
     def observe_bw(self, src, dst, nbytes, secs, route=None):
@@ -347,29 +311,10 @@ class Relay(relay_drive.RelayDriveMixin):
             self.pending[job['key']] = job
             return True
 
-    def ssh_gate_of(self, pool):
-        local_pools = getattr(self, 'local_pools', None) or ()
-        if not pool or pool in local_pools or pool == 'pool:drive':
-            return ''
-        rc = getattr(self, 'rc', None) or {}
-        gates = rc.get('ssh_gates') or {}
-        if pool in gates:
-            return str(gates[pool])
-        pools = getattr(self, 'pools', None) or {}
-        alias = str((pools.get(pool) or {}).get('ssh') or '')
-        if not alias:
-            return ''
-        if re.search(r'-(h200|nas)$', alias):
-            return alias.split('-', 1)[0]
-        return alias
-
     def _job_gates(self, job):
-        gs = set()
-        for k in ('src', 'dst', 'pool'):
-            g = self.ssh_gate_of(job.get(k))
-            if g:
-                gs.add(g)
-        return gs
+        """The servers on which this job logs in."""
+        pools = {job.get(k) for k in ('src', 'dst', 'pool')} - self.local_pools
+        return {self.runner.login_server.get(ssh, ssh) for pool in pools if pool in self.pools and (ssh := self.pools[pool].get('ssh'))}
 
     def cap_link(self, job):
         """Return the (src, dst) pair used for concurrency accounting (Drive-relayed transfers count against src->pool:drive)."""
@@ -385,7 +330,7 @@ class Relay(relay_drive.RelayDriveMixin):
     def pump(self):
         """Start queued jobs within concurrency limits (synchronously in inline mode); return number started."""
         started = []
-        gate_cap = int((getattr(self, 'rc', None) or {}).get('ssh_gate_max', 3))
+        gate_cap = int(self.rc.get('ssh_gate_max', 3))
         with self.lock:
             for key, job in sorted(self.pending.items(), key=lambda kv: job_order(kv[1])):
                 if job['kind'] == 'measure' and not job['items']:
@@ -526,9 +471,7 @@ class Relay(relay_drive.RelayDriveMixin):
         return self.codec[pool]
 
     def py_np_of(self, pool):
-        cache = getattr(self, '_py_np', None)
-        if cache is None:
-            cache = self._py_np = {}
+        cache = self._py_np
         if pool not in cache:
             alias = (self.pools.get(pool) or {}).get('ssh')
             probe = ('for p in python3 "$HOME/miniconda3/bin/python3" "$HOME/anaconda3/bin/python3" /opt/conda/bin/python3 '
@@ -817,46 +760,31 @@ class Relay(relay_drive.RelayDriveMixin):
         return (os.path.isfile(os.path.join(self.envs_src, 'build_env.sh'))
                 and os.path.isdir(os.path.join(self.envs_src, tag)))
 
-    def env_unsupported_pools(self, tag, pool_of=None):
-        hp = os.path.join(self.envs_src, tag, 'hosts.json')
+    def env_unsupported_pools(self, tag, pool_of):
+        """Where this environment does not work, as its hosts.json says with the status `unsupported` for a node, an SSH host or a pool."""
         try:
-            with open(hp) as f:
-                doc = json.load(f)
-        except (OSError, ValueError):
+            with open(os.path.join(self.envs_src, tag, 'hosts.json')) as f:
+                bad = {name for name, row in json.load(f).items() if isinstance(row, dict) and row.get('status') == 'unsupported'}
+        except (OSError, ValueError, AttributeError):
             return set()
-        pmap = dict(pool_of or {})
-        out = set()
-        for hname, info in (doc or {}).items():
-            if not isinstance(info, dict) or info.get('status') != 'unsupported':
-                continue
-            for cand in (hname, hname + '-native'):
-                if cand in pmap:
-                    out.add(pmap[cand])
-            for p, d in (self.pools or {}).items():
-                if d.get('ssh') == hname or p == 'pool:' + hname:
-                    out.add(p)
-        return out
+        return {pool for node, pool in pool_of.items() if node in bad} | {pool for pool, d in self.pools.items() if d.get('ssh') in bad or pool[5:] in bad}
 
     def do_env(self, job):
-        """Ship envs/build_env.sh and envs/<tag>/ to destination $XP_DATA/_xk_envsrc and run build_env.sh.
+        """Copy envs/build_env.sh and envs/<tag>/ to $XP_DATA/_xk_envsrc of the destination, and run build_env.sh there.
         Contract: exits 0 and prints 'ENV_OK <tag> <sha>'."""
-        tag, dst = job['tag'], job['dst']
+        tag, dst, q = job['tag'], job['dst'], relay_commands.qpath
         data = self.base(dst, 'data')
         if not data or not self.reachable(dst):
             return dict(ok=False, err=f'{dst} not reachable or has no XP_DATA')
         if not self.env_buildable(tag):
             return dict(ok=False, err=f'env recipe {tag} or build_env.sh missing on relay host')
-        da = self.pools[dst]['ssh']
-        stage = os.path.join(data, '_xk_envsrc')
-        repo = os.path.dirname(os.path.dirname(self.envs_src))        # Parent repo root of envs_src
-        rel = os.path.relpath(self.envs_src, repo)
-        s_cmd = f'cd {shlex.quote(repo)} && tar -cf - -- {shlex.quote(rel + "/build_env.sh")} {shlex.quote(rel + "/" + tag)}'
-        d_cmd = f'mkdir -p {shlex.quote(stage)} && cd {shlex.quote(stage)} && tar -xf -'
-        rc, n, secs, err = self.runner.pipe(['bash', '-c', s_cmd], self.runner.argv(da, d_cmd), 0, 600)
+        da, stage = self.pools[dst]['ssh'], q(os.path.join(data, '_xk_envsrc'))
+        rc, _, _, err = self.runner.pipe(['bash', '-c', f'cd {q(self.envs_src)} && tar -cf - -- build_env.sh {q(tag)}'],
+                                         self.runner.argv(da, f'mkdir -p {stage} && cd {stage} && tar -xf -'), 0, 600)
         if rc:
             return dict(ok=False, err='ship env recipe: ' + err)
-        mach = f'XP_MACHINE={shlex.quote(job["host"])} ' if job.get('host') else ''
-        cmd = (f'cd {shlex.quote(stage)} && {mach}bash {shlex.quote(rel + "/build_env.sh")} {shlex.quote(tag)} {shlex.quote(data)}')
+        machine = f'XP_MACHINE={q(job["host"])} ' if job.get('host') else ''
+        cmd = f'cd {stage} && {machine}bash build_env.sh {q(tag)} {q(data)}'
         rc, out, err = self.runner.run(self.runner.argv(da, cmd), timeout=self.env_timeout_s)
         m = re.search(r'^ENV_OK\s+(\S+)\s+([0-9a-f]{8,64})\s*$', out or '', re.M)
         if rc or not m or m.group(1) != tag:

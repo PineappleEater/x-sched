@@ -6,7 +6,7 @@ import os
 import shutil
 import signal
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import datetime
 
 from .files import _read_json
 from .processes import group_alive
@@ -36,10 +36,8 @@ class ProtectMixin:
                 exp_s = str(tr.get('expires_at') or '')
                 if not exp_s:
                     continue
-                dt = datetime.fromisoformat(exp_s.replace('Z', '+00:00'))
-                if dt.tzinfo is None:
-                    dt = dt.replace(tzinfo=timezone(timedelta(hours=8)))
-                if (dt.timestamp() - lead_days * 86400.0 - now) / 86400.0 <= 14.0:
+                ends = datetime.fromisoformat(exp_s.replace('Z', '+00:00')).timestamp()      # without a zone it is the one of this computer
+                if (ends - lead_days * 86400.0 - now) / 86400.0 <= 14.0:
                     floor = 0.0
                     break
             except (ValueError, TypeError):

@@ -417,10 +417,10 @@ class FirstJobTests(unittest.TestCase):
 class PlacementTests(HubCase):
     def test_cpu_smart_routing_avoids_control_plane_and_low_ram_oom_hosts(self):
         hs = {
-            'hub-host': HostV('hub-host', 'pool:win', 28.0, 96.0, cpu_phys=28.0, load1m=1.0),
+            'hub-host': HostV('hub-host', 'pool:desk', 28.0, 96.0, cpu_phys=28.0, load1m=1.0),
             'gpu-cluster': HostV('gpu-cluster', 'pool:gpu-cluster', 64.0, 128.0, cpu_phys=64.0, load1m=2.0),
-            'gpu-node-b': HostV('gpu-node-b', 'pool:qian', 96.0, 500.0, cpu_phys=96.0, load1m=4.0),
-            'gpu-node-a': HostV('gpu-node-a', 'pool:vol', 218.0, 1880.0, cpu_phys=128.0, load1m=10.0),
+            'gpu-node-b': HostV('gpu-node-b', 'pool:rtx', 96.0, 500.0, cpu_phys=96.0, load1m=4.0),
+            'gpu-node-a': HostV('gpu-node-a', 'pool:a800', 218.0, 1880.0, cpu_phys=128.0, load1m=10.0),
         }
         sl = tuple(SlotV(f'{h}/cpu', h, None, 'cpu', 0.0) for h in hs)
         # Normal CPU jobs route to high-RAM / low-load gpu-node-a and gpu-node-b rather than saturating hub-host or small-RAM gpu-cluster
@@ -430,6 +430,6 @@ class PlacementTests(HubCase):
         self.assertTrue(all(h in ('gpu-node-a', 'gpu-node-b') for h in chosen), f'expected big-RAM compute hosts, got {chosen}')
         # When gpu-node-a load1m spikes, automatically shift to idle gpu-node-b
         hs_hot = dict(hs)
-        hs_hot['gpu-node-a'] = HostV('gpu-node-a', 'pool:vol', 218.0, 1880.0, cpu_phys=128.0, load1m=240.0)
+        hs_hot['gpu-node-a'] = HostV('gpu-node-a', 'pool:a800', 218.0, 1880.0, cpu_phys=128.0, load1m=240.0)
         d_hot = H.solver.solve(Snapshot(sl, hs_hot, (TaskV('cpu-hot', 'sm', 5, Req(0.0, 0.0, 4.0, 4.0), self.now),), (), params={'cpu_control_hosts': ('hub-host',)}), self.now)
         self.assertEqual(d_hot[0].slot.split('/')[0], 'gpu-node-b')

@@ -12,7 +12,7 @@ import os
 import re
 import tarfile
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import datetime
 from typing import Any
 
 from ..cluster import cluster_json
@@ -303,7 +303,7 @@ class ColabProvider(Provider):
     def _code_path(self, sha: str) -> str:
         if self._hub is not None:
             return self._hub.code_path(sha)
-        return os.path.join(os.path.expanduser(self._cfg.get('code_dir', '~/.xkernel/code')), sha + '.tgz')
+        return os.path.join(cluster_json.code_dir(self._cfg), sha + '.tgz')
 
     def _is_portable(self, t) -> bool:
         return self._hub.is_portable(t) if self._hub is not None else False
@@ -348,17 +348,10 @@ class ColabProvider(Provider):
             cached_ts, cached_plan = self._expiry_cache
             if cached_plan is not None and abs(tnow - cached_ts) < 30.0:
                 return cached_plan
-            tpath = self._cfg.get('colab_tranches_path') or cp.get('tranches_file')
-            if not tpath and self._cfg.get('policy_path'):
-                pp = os.path.expanduser(str(self._cfg['policy_path']))
-                tpath = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(pp))), '_dashboard', 'colab-tranches.json')
-            if tpath:
-                try:
-                    with open(os.path.expanduser(str(tpath))) as f:
-                        tranches = (json.load(f) or {}).get('tranches') or []
-                except (OSError, ValueError):
-                    tranches = []
-            else:
+            try:
+                with open(str(cluster_json.colab_settings()['balance_file'])) as f:
+                    tranches = (json.load(f) or {}).get('tranches') or []
+            except (OSError, ValueError):
                 tranches = []
         active = []
         for b in tranches or ():
@@ -367,10 +360,7 @@ class ColabProvider(Provider):
                 exp_s = str(b.get('expires_at') or '')
                 if rem <= 1e-6 or not exp_s:
                     continue
-                dt = datetime.fromisoformat(exp_s.replace('Z', '+00:00'))
-                if dt.tzinfo is None:
-                    dt = dt.replace(tzinfo=timezone(timedelta(hours=8)))
-                active.append((dt.timestamp(), rem, b))
+                active.append((datetime.fromisoformat(exp_s.replace('Z', '+00:00')).timestamp(), rem, b))      # no zone: that of this computer
             except (ValueError, TypeError):
                 continue
         active.sort(key=lambda x: x[0])
@@ -390,7 +380,7 @@ class ColabProvider(Provider):
                 if min_days is None or days_dl < min_days:
                     min_days = days_dl
                     nearest_id = b.get('id')
-                    nearest_dl = datetime.fromtimestamp(dl_ts, timezone(timedelta(hours=8))).date().isoformat()
+                    nearest_dl = datetime.fromtimestamp(dl_ts).date().isoformat()
             pressure = max_req / cap
             if min_days <= 0.0:
                 tf = 1.0
@@ -445,7 +435,9 @@ class ColabProvider(Provider):
         cmd['env'] = ''
         cmd['env_sha'] = ''
         cmd['env_path'] = ''
-        cmd['drive_inputs'] = self.drive_manifest(task)
+        data = self.drive_data(task)
+        cmd['drive_inputs'] = [f'{path}:{there}' for path, there in data.values()]
+        cmd['stage_paths'] = {aid: there for aid, (_, there) in data.items()}
         return cmd
 
     def acquire(self, slot: Any) -> dict:
@@ -642,7 +634,7 @@ class ColabProvider(Provider):
 
     def env_block(self, tag):
         """Verify locked env spec under envs/<tag>/ (lock.txt, python_version, probe.py, build_env.sh, and hosts.json) for Colab."""
-        d = self._cfg.get('envs_dir') or os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'envs')
+        d = cluster_json.envs_dir(self._cfg)
         miss = [f for f in ('lock.txt', 'python_version', 'probe.py') if not os.path.isfile(os.path.join(d, tag, f))]
         if miss or not os.path.isfile(os.path.join(d, 'build_env.sh')):
             return f'env {tag} lock spec is incomplete (envs/{tag}/ missing {",".join(miss) or "build_env.sh"}); cannot build on Colab'
@@ -782,13 +774,11 @@ class ColabProvider(Provider):
                 return f'script reads $XP_WORK/{rel}, which is missing on hub-host and has no registered upstream/static replica'
         return self.hard_block(t, cp, now)
 
-    def drive_manifest(self, t):
-        """Build Colab Drive input specs ('<remote_path>:data/<mount>') from pool:drive replicas (supports path@mount)."""
-        out = []
-        replicas = self._replicas()
-        for x in t.artifacts_in:
-            rep = replicas.get(x, {}).get(COLAB_POOL)
-            if rep:
-                path, _, mount = rep.partition('@')
-                out.append(f'{path}:data/{mount or x}')
-        return out
+    def drive_data(self, t):
+        """{id: (its path on Drive, where it goes in the workspace)} for the data in `# needs=`. A replica `path@name` goes to `data/<name>`, others to `data/<id>`."""
+        replicas, found = self._replicas(), {}
+        for aid in t.artifacts_in:
+            path, _, name = (replicas.get(aid, {}).get(COLAB_POOL) or '').partition('@')
+            if path:
+                found[aid] = (path, f'data/{name or aid}')
+        return found

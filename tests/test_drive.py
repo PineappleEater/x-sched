@@ -121,7 +121,7 @@ class LeaseTests(unittest.TestCase):
             "src": "pool:local",
             "src_base": self.td,
             "rels": ["a.txt"],
-            "drive_dir": "phd-data/team-a/runs/2026-12-07/job1",
+            "drive_dir": "x-sched/team-a/runs/2026-12-07/job1",
             "sha": "deadbeef",
         })
         self.assertFalse(res["ok"])
@@ -222,9 +222,9 @@ class NodeTests(HubCase):
         add_host(self.hub, 'node-bad', 'pool:shared', self.now, {'0': 80.0}, tier='80g', ram=128.0, cpu=64, caps=['no_drive'])
         add_host(self.hub, 'node-good', 'pool:shared', self.now, {'0': 80.0}, tier='80g', ram=128.0, load1m=4.0, caps=['drive'])
 
-        self.assertTrue(hub_snapshot.script_needs_drive('#!/bin/bash\nrclone copy gdrive-own:a /tmp/a\n'))
+        self.assertTrue(hub_snapshot.script_needs_drive('#!/bin/bash\nrclone copy gdrive:a /tmp/a\n'))
         self.assertTrue(hub_snapshot.script_needs_drive('#!/bin/bash\npython3 run.py --rclone-conf /tmp/rclone-local.conf\n'))
-        self.assertFalse(hub_snapshot.script_needs_drive('#!/bin/bash\n# comment mentions rclone gdrive-own:\npython3 run.py\n'))
+        self.assertFalse(hub_snapshot.script_needs_drive('#!/bin/bash\n# comment mentions rclone gdrive:\npython3 run.py\n'))
 
         # Job invoking rclone (no explicit requires_cap=drive!) must auto-require drive and skip node-bad
         rclone_script = (
@@ -260,7 +260,7 @@ class NodeTests(HubCase):
 
     def test_rclone_job_backward_compat_when_no_host_probed_drive(self):
         add_host(self.hub, 'legacy-a', 'pool:shared', self.now, {'0': 24.0}, tier='80g', ram=128.0)
-        sc = '#!/usr/bin/env bash\n# line=line-a\n# gpu_gib=0\nrclone copy gdrive-own:x /tmp/x\n'
+        sc = '#!/usr/bin/env bash\n# line=line-a\n# gpu_gib=0\nrclone copy gdrive:x /tmp/x\n'
         self.hub.op_submit([{'name': 'drv-legacy', 'script': sc}], self.now)
         snap = self.hub.build_snapshot(self.now)
         decs = [d for d in solver.solve(snap, self.now) if d.kind == 'run']
@@ -287,7 +287,7 @@ class MirrorTests(HubCase):
         self.hub.op_stage({'register': {'id': 'ds-secret', 'bytes': 100, 'privacy_tier': 'restricted', 'pool': 'pool:a', 'path': '/mnt/pool_a/secret'}}, self.now)
         self.hub.op_stage({'register': {'id': 'work:t1', 'bytes': 100, 'privacy_tier': 'normal', 'pool': 'pool:a', 'path': '/mnt/pool_a/work_t1'}}, self.now)
         self.hub.op_stage({'register': {'id': 'env:stack-x', 'kind': 'env', 'bytes': 100, 'pool': 'pool:a', 'path': '/opt/envs/stack-x'}}, self.now)
-        self.hub.op_stage({'register': {'id': 'ds-already-drive', 'bytes': 100, 'privacy_tier': 'normal', 'pool': 'pool:drive', 'path': 'phd-data/shared/mirror/x.tar.zst@x'}}, self.now)
+        self.hub.op_stage({'register': {'id': 'ds-already-drive', 'bytes': 100, 'privacy_tier': 'normal', 'pool': 'pool:drive', 'path': 'x-sched/shared/mirror/x.tar.zst@x'}}, self.now)
         self.hub.op_stage({'register': {'id': 'ds-raw_clinical', 'bytes': 100, 'privacy_tier': 'normal', 'pool': 'pool:a', 'path': '/mnt/pool_a/raw_clinical/p1'}}, self.now)
         time.sleep(0.05)
         self.assertEqual(called, [])
@@ -355,15 +355,15 @@ class DownloadTests(unittest.TestCase):
             write(path, text)
             os.chmod(path, 0o755)
         expiry = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(time.time() + 3000)) + ".000000+08:00"
-        write(conf, "[gdrive-own]\ntype = drive\ntoken = " + json.dumps({"access_token": "AT", "expiry": expiry}) + "\n")
+        write(conf, "[gdrive]\ntype = drive\ntoken = " + json.dumps({"access_token": "AT", "expiry": expiry}) + "\n")
         dirs = {pool: {kind: os.path.join(td, pool[5:], kind) for kind in ("work", "data")} for pool in ("pool:a", "pool:b")}
         for path in [path for kinds in dirs.values() for path in kinds.values()]:
             os.makedirs(path)
         write(os.path.join(dirs["pool:a"]["work"], "d", "x.txt"), "ok-fallback")
-        relay = dict(enabled=True, inline=True, agent_configs=os.path.join(td, "none"), pool_dirs=dirs, rclone=rclone, rclone_conf=conf, drive_hub=True,
+        relay = dict(enabled=True, inline=True, pool_dirs=dirs, drive_hub=True,
                      drive_ephemeral={"pool:a": {"rclone": broken, "conf": os.path.join(td, "a.conf")}, "pool:b": {"rclone": rclone, "conf": os.path.join(td, "b.conf")}})
         done = []
-        relay = Relay({"pools": {"pool:a": {"ssh": "ha"}, "pool:b": {"ssh": "hb"}}, "relay": relay}, deliver=done.append, runner=_LocalRunner())
+        relay = Relay({"pools": {"pool:a": {"ssh": "ha"}, "pool:b": {"ssh": "hb"}}, "relay": relay, "drive": {"rclone": rclone, "rclone_conf": conf}}, deliver=done.append, runner=_LocalRunner())
         sha = relay.measure("pool:a", [("0", "work", ["d"])])["0"]["sha"]
         with mock.patch.dict(os.environ, FAKE_DRIVE=os.path.join(td, "drive")):
             relay.submit(dict(kind="copy", key=("copy", "w", "pool:b"), aid="w", src="pool:a", dst="pool:b", root="work", rels=["d"], sha=sha))

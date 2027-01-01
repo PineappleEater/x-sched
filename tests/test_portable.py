@@ -1,7 +1,9 @@
 """Jobs that can run on any node, because x-sched brings their inputs."""
+import json
 import os
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from support.agents import bare_agent
 from support.home import new_folder
@@ -44,7 +46,7 @@ class PortableCase(RelayCase):
         write(os.path.join(envs, 'build_env.sh'), '#!/bin/bash\nset -e\nmkdir -p "$2/$1/bin"\nprintf "#!/bin/sh\\n" > "$2/$1/bin/python"\n'
                                                        'chmod +x "$2/$1/bin/python"\necho "ENV_OK $1 0123456789abcdef"\n')
         write(os.path.join(envs, 'env-x', 'lock.txt'), 'torch==2.8\n')
-        self.relay = dict(self.relay, envs_src=envs)
+        self.config = dict(self.config, envs_dir=envs)
         super().setUp()
 
     TRAIN = '#!/bin/bash\n# line=rl\n# outputs=ng/ck/m3-f0/train-v1/last_model.pth,ng/ck/m3-f0/train-v1/complete.json\ntrue\n'
@@ -95,6 +97,23 @@ class EnvironmentTests(PortableCase):
         self.assertEqual(self.hub.replicas['env:env-x']['pool:b'], os.path.join(self.dirs['pool:b']['data'], 'env-x'))
         self.assertTrue(os.access(os.path.join(self.dirs['pool:b']['data'], 'env-x', 'bin', 'python'), os.X_OK))
 
+    def test_an_environment_below_the_home_directory_of_a_node(self):
+        with mock.patch.dict(os.environ, HOME=self.td):
+            self.hub.relay.pools['pool:b']['data'] = '~/b/data'
+            self.hub.op_portable(dict(env_build=dict(tag='env-x', pool='pool:b')), self.now)
+            self.hub.relay.pump()
+            found = bare_agent(cfg={}, root=self.td).env_python(dict(env='env-x', env_path=self.hub.replicas['env:env-x']['pool:b']))
+        self.assertEqual(found, os.path.join(self.dirs['pool:b']['data'], 'env-x/bin/python'))
+
+    def test_where_an_environment_does_not_work(self):
+        bad = self.hub.relay.env_unsupported_pools
+        self.assertEqual(bad('env-x', self.hub.pool_of), set(), 'there is no hosts.json')
+        hosts, no = os.path.join(self.hub.relay.envs_src, 'env-x', 'hosts.json'), {'status': 'unsupported', 'reason': 'old driver'}
+        for rows, pools in (({'a': no, 'b': {'status': 'ok'}}, {'pool:a'}), ({'host-b': no}, {'pool:b'}), ({'b': no, 'gone': no}, {'pool:b'}), ([1], set()), ({'a': 'no'}, set())):
+            with self.subTest(rows=rows):
+                write(hosts, json.dumps(rows))
+                self.assertEqual(bad('env-x', {'a': 'pool:a'}), pools)
+
     def test_label_counts_as_env_and_run_cmd_carries_path(self):
         self.hub.artifacts['stack-x'] = Artifact('stack-x')
         self.hub.replicas['stack-x'] = {'pool:b': '$XP_DATA/stack-x'}
@@ -115,6 +134,9 @@ class EnvironmentTests(PortableCase):
         os.chmod(os.path.join(data, 'e1', 'bin', 'python'), 0o755)
         self.assertEqual(ag.env_python(dict(env='e1')), os.path.join(data, 'e1', 'bin', 'python'))
         self.assertEqual(ag.env_python(dict(env='zz', env_path='$XP_DATA/e1')), os.path.join(data, 'e1', 'bin', 'python'))
+        with mock.patch.dict(os.environ, HOME=os.path.dirname(data)):
+            ag.cfg = dict(env=dict(XP_DATA=f'~/{os.path.basename(data)}'))
+            self.assertEqual(ag.env_python(dict(env='e1')), os.path.join(data, 'e1', 'bin', 'python'))
 
     def test_a_copy_of_an_environment_on_a_disk_of_the_node(self):
         """It is faster than the one on shared storage, and taken if it is complete and built from the same lock file."""
@@ -215,7 +237,7 @@ class GateTests(PortableCase):
                 checks.ask_gates([dict(name='x', script='#!/bin/bash\n# machines=gpu-node-a\n# pin_reason=data_local_only: c\ntrue\n', header={})])
             self.assertIn('PIN_REASON_RETIRED', str(cm.exception.code))
             checks.ask_gates([dict(name='y', script='#!/bin/bash\n# machines=gpu-node-a\n# pin_reason=hw_timing_fairness: t\n# kind=cpu\n# workers=auto\ntrue\n', header={})])
-            checks.ask_gates([dict(name='z', script='#!/bin/bash\n# env=vol-venv-vision\n# outputs=a\n# kind=cpu\n# workers=auto\ntrue\n', header={})])
+            checks.ask_gates([dict(name='z', script='#!/bin/bash\n# env=venv-vision\n# outputs=a\n# kind=cpu\n# workers=auto\ntrue\n', header={})])
         finally:
             if old_prof is None:
                 os.environ.pop('XK_POLICY_PROFILE', None)

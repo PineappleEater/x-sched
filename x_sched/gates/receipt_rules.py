@@ -68,7 +68,7 @@ def check_large(jobs, gpu_h, prior_gpu_h, found):
 def idle_families():
     """Whose jobs have kept a GPU idle, and when. gpu_idle_guard.py writes this."""
     try:
-        with open(os.path.join(cluster_json.state_dir(), '_xpool', 'perf', 'idle_families.json'), encoding='utf-8') as f:
+        with open(os.path.join(cluster_json.state_dir(), 'guard', 'idle_families.json'), encoding='utf-8') as f:
             return json.load(f)
     except (OSError, ValueError):
         return {}

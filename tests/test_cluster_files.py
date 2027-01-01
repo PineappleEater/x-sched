@@ -1,6 +1,7 @@
 """What the files say that x-sched makes of cluster.json."""
 import json
 import os
+import shlex
 import subprocess
 import sys
 import unittest
@@ -53,15 +54,27 @@ class FileTests(unittest.TestCase):
         self.assertEqual((named["hub"], named["key_file"], named["auto_update"]), ("http://hub:1", "~/.xkernel/keys/named.key", True))
         self.assertEqual(files["xctl"]["hub"], "http://192.0.2.1:7000")
 
+    def test_a_node_for_colab(self):
+        node = dict(ssh="", pool="drive", slot_mode="reserve", cpu=8, ram_gib=50, capabilities=["colab"], gpus={"0": GPU})
+        agent = self.render(hub=dict(host="box"), nodes=dict(box={}, colab=node, mine=dict(node, agent_extra=dict(release_idle_s=60, acquire_cmd="mine {index}")), far=dict(node, ssh="gpu09")))
+        found = {key: agent["agent-colab"][key] for key in ("gpu_source", "gpus_file", "telemetry_statusfile", "release_idle_s", "acquire_cmd", "release_cmd", "exec_wrapper", "slot_mode")}
+        command = [sys.executable, "-m", "x_sched.kernel.colab"]
+        self.assertEqual(found, dict(
+            gpu_source="", gpus_file=f"{self.state}/colab/up.json", telemetry_statusfile=f"{self.state}/colab/gpu-status.json", release_idle_s=600, slot_mode="reserve",
+            acquire_cmd=f"{shlex.join(command)} acquire {{index}}", release_cmd=f"{shlex.join(command)} release {{index}}", exec_wrapper=[*command, "run"]))
+        self.assertEqual([agent["agent-mine"][key] for key in ("release_idle_s", "acquire_cmd", "release_cmd")], [60, "mine {index}", found["release_cmd"]])
+        for other in ("box", "far"):                           # the connection to Colab is on this computer
+            self.assertNotIn("exec_wrapper", agent[f"agent-{other}"])
+
     def test_the_hub(self):
         nodes = dict(box=dict(prime=True, data="/d", baseline_cards=2, shared_pools=["nas"]), gpu01=dict(ssh="me@gpu01", pool="lab", baseline_cards=0), gpu02=dict(ssh="gpu02", pool="lab", work="/other"))
         doc = dict(hub=dict(host="box", work="/w"), nodes=nodes, line_home={"a": "pool:lab"}, host_aliases={"old": "box"}, policy_twins={"gpu01": ["gpu02"]}, home_alias={"pool:nas": "pool:local"},
-                   relay=dict(slots=3), pin_soften=dict(enabled=False), solver=dict(cpu_control_hosts=["box"]), booking_quota_group=5, colab_deny_inputs=["x"],
+                   relay=dict(slots=3), pin_soften=dict(enabled=False), solver=dict(cpu_control_hosts=["box"]), booking_quota_group=5, colab_deny_inputs=["x"], drive=dict(folder="lab"),
                    defaults=dict(strict_outputs=True), hub_extra=dict(max_retries=2, revive_after_s=9))
         hub, state = self.render(**doc)["hub"], str(self.state)
         again = f"{sys.executable} -m x_sched.cluster.reconnect --ssh-bin ssh {state} {{hosts}}"
         self.assertEqual(hub, dict(
-            listen="127.0.0.1:18800", db=f"{state}/hub.db", archive_dir=f"{state}/archive", policy_path=f"{state}/policy.json", control_host="box", colab_relay_pool="pool:local",
+            listen="127.0.0.1:18800", db=f"{state}/hub.db", archive_dir=f"{state}/archive", code_dir=f"{state}/code", drive=dict(folder="lab"), policy_path=f"{state}/policy.json", control_host="box", colab_relay_pool="pool:local",
             policy_profile="default", perf_gate_mode="off", pin_gate_mode="off", script_path_guard=False, strict_outputs=True, admins=["admin", "panel"],
             keys={who: f"{state}/keys/{who}.key" for who in ("admin", "panel", "box", "gpu01", "gpu02")}, pools_of_host=dict(box="pool:local", gpu01="pool:lab", gpu02="pool:lab"),
             pools={"pool:local": dict(ssh="", work="/w", data="/d"), "pool:nas": dict(ssh=""), "pool:lab": dict(ssh="me@gpu01", work="~/workspace")}, line_home={"a": "pool:lab"},
@@ -77,7 +90,7 @@ class FileTests(unittest.TestCase):
     def test_a_hub_with_little_to_say(self):
         hub = self.render(hub=dict(host="box"))["hub"]
         self.assertEqual((hub["pools_of_host"], hub["solver"]["prime_hosts"], hub["relay"]["local_pools"]), (dict(box="pool:local"), ["box"], ["pool:local"]), "only this computer")
-        for key in ("revive", "ssh_of", "booking_quota_group", "colab_deny_inputs"):
+        for key in ("revive", "ssh_of", "booking_quota_group", "colab_deny_inputs", "drive"):
             self.assertNotIn(key, hub)
         self.assertEqual([self.render(hub=dict(host="box", panel_port=port))["xctl"]["panel_port"] for port in (None, 0, "9000")], [8791, 0, 9000])
         hub = self.render(hub=dict(host="elsewhere"), nodes=dict(gpu01=dict(ssh="gpu01")))["hub"]

@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import os
-import re
 import signal
 import subprocess
 import threading
@@ -25,6 +24,7 @@ class Runner:
     _pace_lock = threading.Lock()
     _pace_last: dict[str, float] = {}
     use_shared: set[str] = set()
+    login_server: dict[str, str] = {}             # of SSH hosts that have the same one as others (`relay.ssh_gates`), to log in there one after the other
 
     def argv(self, alias, cmd='bash -s'):
         return ['bash', '-c', cmd] if not alias else [*self.SSH, alias, cmd]
@@ -32,8 +32,7 @@ class Runner:
     def _pace_ssh(self, argv):
         if not argv or argv[0] != 'ssh' or self.ssh_pace_s <= 0 or len(argv) < 2:
             return
-        alias = argv[-2]
-        gate = alias.split('-', 1)[0] if re.search(r'-(h200|nas)$', alias) else alias
+        gate = self.login_server.get(argv[-2], argv[-2])
         with self._pace_lock:
             now = time.monotonic()
             wait = self.ssh_pace_s - (now - self._pace_last.get(gate, 0.0))

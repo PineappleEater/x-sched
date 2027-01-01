@@ -19,7 +19,7 @@ x-sched consists of a Hub, which decides where jobs run, an agent on every node,
   - `job_report.py` and `user_errors.py`: why a job waits or failed, and error messages that say what to do.
 - `x_sched/cluster/`: sets up a cluster and keeps it running.
   - `cli.py`: the commands `up`, `down`, `node`, `status`, `init`, `render` and `tunnel`. `deploy.py` starts and stops a cluster, `nodes.py` adds and removes a node.
-  - `cluster_json.py`: finds, reads and checks `cluster.json`. `render.py`: makes the settings of the Hub, the agents and the dashboard from it.
+  - `cluster_json.py`: finds, reads and checks `cluster.json`. `profiles.py`: what the policy profiles turn on. `render.py`: makes the settings of the Hub, the agents and the dashboard from it.
   - `services.py`: the Hub, the dashboard and the agents on this computer. `daemons.py`: how such processes are started, found and stopped. `remote_agent.py`: the agent on another one. `hardware.py`: what a machine has.
   - `connections.py`: SSH, and the tunnels to the Hub. `silent_nodes.py`: why a node is offline. `reconnect.py`: connects it again.
 - `x_sched/panel/`: the dashboard.
@@ -37,8 +37,8 @@ x-sched consists of a Hub, which decides where jobs run, an agent on every node,
 - `relay.py`: copies files between nodes. `relay_commands.py` has the shell commands for it, `relay_runner.py` runs them over SSH, `relay_drive.py` goes over a cloud drive, and `resumable_transfer.py` and `remote_exec.py` continue after a lost connection. `script_paths.py`: which files a job reads and writes, judging by its script.
 - `workdir.py`, `job_env.py`, `env_locks.py` and `secret_names.py`: the directory and the environment variables of a job, and files that never leave your computer.
 - `machine_policy.py`, `policy_limits.py`, `vram_truth.py` and `elastic_yield.py`: the rules of a node, temporary limits, how much GPU memory a job really uses, and jobs that make room for others.
-- `runstats.py`, `provenance.py` and `hooks.py`: statistics of finished jobs, who submitted a job, and notifications.
-- `colab.py`: runs one job on a Colab machine. `colab_sessions.py` starts and stops the machines, `colab_bundle.py` packs what goes there and unpacks what comes back, `colab_drive.py` sends large files over Google Drive, and `colab_vm.py` has the programs that run there. Which jobs may go to Colab is decided in the Hub, by `x_sched/providers/colab.py`.
+- `runstats.py`, `provenance.py` and `hooks.py`: statistics of finished jobs, who submitted a job, and alerts, with the functions that you add yourself.
+- `colab.py`: runs one job on a Colab machine. `colab_sessions.py` starts and stops the machines, `colab_bundle.py` packs what goes there and unpacks what comes back, `colab_drive.py` sends large files over Google Drive, and `colab_vm.py` has the programs that run there. `drive.py` finds the way to Drive, and gives them a key to it that lasts an hour. Which jobs may go to Colab is decided in the Hub, by `x_sched/providers/colab.py`.
 
 **The agent on the nodes**
 
@@ -120,8 +120,8 @@ The class `Hub` has these parts:
 | `hub_metrics.py` | Keeps measurements for 14 days, goodput, advice, `/v1/metrics`, and the comparison of two ways to score |
 | `hub_breaker.py` | `FamilyBreaker`: puts a family on hold when its jobs keep failing in the same way, and resumes it when one succeeds |
 | `hub_drive.py` | `DriveLeaseCoordinator`: how many jobs may write to a cloud drive at the same time, and the pause after an HTTP 429 |
-| `env_locks.py` | Per-host environment identity: verified lock hash from `envs/<tag>/hosts.json` or the machine inventory, else the hash of `lock.txt` |
-| `hooks.py` | Pluggable `notify()` and `audit_log()` hooks with programmatic registration, `$XK_HOOKS_MODULE`, and JSONL sinks (`notify.jsonl`, `audit.jsonl`) |
+| `env_locks.py` | Which version of an [environment](concepts.md#environments) a node has: the hash in its `hosts.json`, else the one of `lock.txt` |
+| `hooks.py` | Alerts and the operations log (`notify.jsonl`, `audit.jsonl`), and the functions of your own in `~/.xkernel/hooks.py` ([details](operations.md#alert-and-audit-hooks)) |
 
 There are two ways to add a part:
 
@@ -168,9 +168,10 @@ Nodes need neither the repository nor any package. They get one file, `x_sched/k
 
 ## 6. Policy Profiles and Pluggable Gates (`x_sched/gates/`)
 
+What the profiles `default`, `warn` and `strict-lab` turn on is in `x_sched/cluster/profiles.py`.
+
 | File | What it does |
 |---|---|
-| `profiles.py` | What the profiles `default`, `warn` and `strict-lab` turn on |
 | `registry.py` | What a gate is: `check(specs, ctx) -> GateResult`. Two are built in, `pin_policy` and `perf_gate`. Others come from `gates` in `cluster.json`, `XK_GATES`, entry points (`x_sched.gates`) or `registry.register()` |
 | `pin_policy.py` | The reasons for which a job may insist on certain nodes |
 | `perf_gate.py` | The performance gate. It asks the files below, and keeps a record of the rules that were skipped |

@@ -1,17 +1,13 @@
 """Data and results that are kept outside of the nodes' own jobs: `xctl stage register`, `copy`, `unregister` and `pull-run`."""
-import difflib
 import inspect
 import json
 import os
-import re
 import shlex
-import shutil
 import socket
 import subprocess
-import sys
 
 from ..cluster import cluster_json
-from ..kernel import agent, relay_runner
+from ..kernel import agent, drive as google_drive, relay_runner
 from ..perf_kit import pagecache_warm
 from . import hub_api
 
@@ -21,47 +17,20 @@ def pools_of_nodes(snapshot):
     return {host: row['pool'] for host, row in ((snapshot or {}).get('hosts') or {}).items() if row.get('pool')}
 
 
-def resolve_pool(a, snap_fn=None):
-    raw = (getattr(a, 'pool', None) or '').strip()
-    if raw in ('', 'auto'):
-        if (getattr(a, 'path', None) or '').startswith('phd-data/'):
-            return 'pool:drive'
-        if not getattr(a, 'remote', None):
-            for cand in (os.environ.get('XK_AGENT_CFG'), os.path.expanduser('~/.xkernel/agent.json'), 'agent.json'):
-                if cand and os.path.isfile(cand):
-                    try:
-                        with open(cand, encoding='utf-8') as fh:
-                            pl = (json.load(fh) or {}).get('pool')
-                        if pl:
-                            raw = str(pl).strip()
-                            break
-                    except (OSError, ValueError):
-                        pass
-    try:
-        snap = (snap_fn or hub_api.get)('/v1/snapshot')
-    except Exception:  # noqa: BLE001
-        snap = None
-    host_pool = pools_of_nodes(snap)
-    known = {*host_pool.values(), 'pool:drive'}
-    for art in ((snap or {}).get('artifacts') or {}).values():
-        known.update((art.get('replicas') or {}).keys())
-    if raw in ('', 'auto'):
-        target = (getattr(a, 'remote', None) or socket.gethostname()).split('@')[-1].lower()
-        target_base = re.sub(r'-direct$', '', target)
-        for h, pl in sorted(host_pool.items()):
-            hl = h.lower()
-            if target in (hl, re.sub(r'-native$', '', hl)) or target_base == hl or hl.startswith(target_base):
-                raw = pl
-                break
-        if raw in ('', 'auto'):
-            raise SystemExit(f"cannot infer data pool automatically; pass --pool explicitly (known pools: {sorted(known)})")
-    elif raw in host_pool:
-        raw = host_pool[raw]
-    if host_pool and not getattr(a, 'allow_unknown_pool', False) and raw not in known:
-        close = difflib.get_close_matches(raw, sorted(known), n=1, cutoff=0.5)
-        hint = f" (did you mean {close[0]}?)" if close else ''
-        print(f"note: '{raw}' is not in online hosts' local pools{hint}; forwarding to hub for validation.", file=sys.stderr)
-    return raw
+def pool_of_path(path, remote=None):
+    """The pool that has `path`: that of the node `remote` (its name or its SSH host), that of this computer, or Drive."""
+    if not remote and path.startswith(cluster_json.drive_settings()['folder'] + '/') and not os.path.exists(path):
+        return 'pool:drive'
+    pools, ssh_of = pools_of_nodes(hub_api.get('/v1/snapshot')), cluster_json.ssh_aliases()          # None for a node on this computer
+    me, server = socket.gethostname().lower(), lambda host: (host or '').split('@')[-1]
+    if remote:
+        nodes = [node for node in pools if node == remote or server(ssh_of.get(node)) == server(remote)]
+    else:
+        nodes = [node for node in pools if ssh_of.get(node, '') is None] or [node for node in pools if node.lower() in (me, me.split('.')[0])]
+    found = {pools[node] for node in nodes} - {'pool:drive'}
+    if len(found) != 1:
+        raise SystemExit(f"Cannot tell in which pool {path} is. Add --pool with one of: {', '.join(sorted(set(pools.values())))}")
+    return found.pop()
 
 
 def checksum_command(path):
@@ -76,6 +45,8 @@ def checksum_command(path):
 
 def _measure(path):
     """The size and the checksum of a file or directory on this computer, read at idle IO priority if it is on a hard disk."""
+    if not os.path.exists(path):
+        raise SystemExit(f'There is no {path} on this computer. Name the node that has it with --remote NODE, or add --pool pool:drive if it is on Google Drive')
     try:
         pagecache_warm.apply_idle_ionice_if_rotational(path)
     except Exception:  # noqa: BLE001
@@ -85,28 +56,30 @@ def _measure(path):
 
 
 def _measure_on(node, path):
-    """The same on another node, over SSH."""
+    """The same on another node, or on an SSH host."""
     code = ('import hashlib, json, os, sys\n'
             + inspect.getsource(agent.fsha) + '\n' + inspect.getsource(agent.tree_sha256) +
-            'p = sys.argv[1]\n'
+            'p = os.path.expanduser(sys.argv[1])\n'
+            'os.path.exists(p) or sys.exit("no such file or directory")\n'
             'size = sum(os.path.getsize(os.path.join(d, f)) for d, _, fs in os.walk(p) for f in fs) if os.path.isdir(p) else os.path.getsize(p)\n'
             'print(json.dumps(dict(sha=tree_sha256(p), size=size, path=os.path.abspath(p))))\n')
     runner = relay_runner.Runner()
-    rc, out, err = runner.run(runner.argv(node, checksum_command(path)), input=code, timeout=3600)
+    rc, out, err = runner.run(runner.argv(cluster_json.ssh_aliases().get(node, node), checksum_command(path)), input=code, timeout=3600)
     if rc:
-        raise SystemExit(f'remote checksum failed on {node}: {err[-400:]}')
+        raise SystemExit(f'Cannot read {path} on {node}: {err.strip()[-400:]}')
     m = json.loads(out.strip().splitlines()[-1])
     return dict(path=m['path'], bytes=m['size'], sha256=m['sha'])
 
 
 def register(a):
-    pool = resolve_pool(a)
+    pool = a.pool if a.pool not in (None, '', 'auto') else pool_of_path(a.path, a.remote)
     entry = dict(id=a.id, privacy_tier=a.privacy, kind=a.kind, pool=pool, whitelist=a.whitelist.split(',') if a.whitelist else None,
                  allow_unknown_pool=a.allow_unknown_pool)
     if pool == 'pool:drive':
         # Drive replicas are registered by path; size and sha256 are verified on download.
-        if not a.path.startswith('phd-data/'):
-            raise SystemExit('pool:drive path must start with phd-data/...')
+        if a.path.startswith(('/', '~')):
+            drive = cluster_json.drive_settings()
+            raise SystemExit(f"{a.path} is a path on this computer. One on Drive begins at the top of {drive['remote']}:, such as {drive['folder']}/data.tar.zst")
         entry.update(path=a.path.rstrip('/'), bytes=0, sha256='')
     else:
         entry.update(_measure_on(a.remote, a.path) if a.remote else _measure(a.path), force=a.force)
@@ -118,16 +91,16 @@ def unregister(a):
 
 
 def copy(a):
-    """`a.to` has pools, nodes, or the word `all`: wherever a node is online and the data is not there yet."""
+    """`a.to` has pools, nodes, or the word `all`: wherever a node is online and the data is not there yet. A Hub without a GPU does not get it then."""
     targets = [x.strip() for x in a.to.split(',') if x.strip()]
     dst_base = '/dev/shm' if a.to_shm else a.dst_base
     if any(not x.startswith('pool:') for x in targets):
         snap = hub_api.get('/v1/snapshot')
         pool_of = pools_of_nodes(snap)
         if targets == ['all']:
-            have = ((snap.get('artifacts') or {}).get(a.id) or {}).get('replicas') or ()
-            online = {pool for node, pool in pool_of.items() if not snap['hosts'][node].get('stale')}
-            targets = sorted(online - {*have, a.from_pool, 'pool:drive', cluster_json.colab_relay_pool()})
+            gpus, hub = {slot['host'] for slot in snap['slots'].values() if slot['index'] is not None}, cluster_json.colab_relay_pool()
+            online = {pool for node, pool in pool_of.items() if not snap['hosts'][node].get('stale') and (node in gpus or pool != hub)}
+            targets = sorted(online - {*(snap['replicas'].get(a.id) or ()), a.from_pool, 'pool:drive'})
         else:
             targets = [x if x.startswith('pool:') else pool_of.get(x, 'pool:' + x) for x in targets]
     out = []
@@ -142,26 +115,18 @@ def copy(a):
 
 
 def pull_run(a):
-    """Unpack the archived outputs of a job from the rclone store into a local directory."""
-    tdoc = hub_api.get('/v1/task/' + a.task)
-    arc = ((((tdoc.get('status') or {}).get('drive_archive') or (tdoc.get('hdr') or {}).get('drive_archive')) or {}).get('path') or '').partition('@')[0]
+    """Unpack the outputs of a job that are on Google Drive into a directory here."""
+    archived = hub_api.get('/v1/task/' + a.task)['output_locations'].get('drive_archive') or {}
+    arc = archived.get('path')
     if not arc:
-        snap = hub_api.get('/v1/snapshot')
-        arc = (((snap.get('artifacts') or {}).get('work:' + a.task) or {}).get('replicas', {}).get('pool:drive') or '').partition('@')[0]
-    if not arc:
-        raise SystemExit(f'{a.task} has no archived replica in the remote store (hdr.drive_archive is empty)')
-    cs = cluster_json.colab_settings()
-    conf = a.rclone_conf or os.environ.get('XK_RCLONE_CONF') or next(
-        (os.path.expanduser(p) for p in cs['rclone_conf_candidates'] if os.path.isfile(os.path.expanduser(p))),
-        '',
-    )
-    rcl = os.environ.get('XK_RCLONE') or shutil.which('rclone') or os.path.expanduser(str(cs['rclone']))
-    remote_name = str(cs.get('rclone_remote') or 'gdrive-own')
-    cfg_arg = f'--config {shlex.quote(conf)} ' if conf else ''
+        why = {'archiving': ' yet', 'archive_failed': f". The copy failed: {archived.get('err')}"}
+        raise SystemExit(f'The outputs of {a.task} are not on Google Drive' + why.get(archived.get('state'), '. `relay.drive_auto_archive_runs` in cluster.json sends them there'))
+    drive = cluster_json.drive_settings()
     dec = 'zstd -d -q -c |' if arc.endswith('.zst') else ('gzip -d -c |' if arc.endswith('.gz') else '')
     os.makedirs(a.out, exist_ok=True)
-    cmd = f'set -o pipefail; {shlex.quote(rcl)} {cfg_arg}cat {shlex.quote(remote_name + ":" + arc)} | {dec} tar -xf - -C {shlex.quote(a.out)}'
-    r = subprocess.run(['bash', '-c', cmd], capture_output=True, text=True)
+    cmd = (f"set -o pipefail; {shlex.quote(drive['rclone'])} --config {shlex.quote(a.rclone_conf or drive['rclone_conf'])} "
+           f"cat {shlex.quote(drive['remote'] + ':' + arc)} | {dec} tar -xf - -C {shlex.quote(a.out)}")
+    r = subprocess.run(['bash', '-c', cmd], capture_output=True, text=True, env=google_drive.environment(drive['proxy']))
     if r.returncode:
         raise SystemExit(f'failed to pull {arc}: {r.stderr[-300:]}')
     return dict(task=a.task, archive=arc, out=os.path.abspath(a.out), ok=True)

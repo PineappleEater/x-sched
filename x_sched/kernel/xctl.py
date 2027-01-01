@@ -24,6 +24,7 @@ from urllib.parse import quote
 
 from ..client import checks, code_trace, hub_api, job_spec, send_code, staging, user_errors
 from ..client.hub_api import get, post  # noqa: F401  the documentation of 3.4 names them here
+from ..cluster import cluster_json
 from ..gates.directives import GATE_KEYS
 from ..gates.vram_plan import recommend_vram_gib
 from . import env_locks
@@ -315,7 +316,7 @@ def cmd_max_cards(a):
 def _lock_sha(tag):
     """The hash of envs/<tag>/lock.txt, if the settings of the Hub are on this computer."""
     try:
-        with open(os.path.join(hub_api.state_dir(), 'hub.json'), encoding='utf-8') as fh:
+        with open(os.path.join(cluster_json.state_dir(), 'hub.json'), encoding='utf-8') as fh:
             return env_locks.lock_sha(json.load(fh), tag)
     except (OSError, ValueError):
         return ''
@@ -391,11 +392,11 @@ def _parser():
     q = command('unregister', lambda a: show(staging.unregister(a)), 'id', of=stage)
     q.add_argument('--pool', help='unregister replica from this pool only (default: all pools)')
     q = command('register', lambda a: show(staging.register(a)), 'id', 'path', of=stage)
-    q.add_argument('--pool', default=None, help='data pool (omit or pass auto to infer from path, local agent.json, or hostname)')
+    q.add_argument('--pool', default=None, help='the pool that has the data (default: that of the node --remote, or of this computer)')
     q.add_argument('--privacy', default='normal')
     q.add_argument('--whitelist')
     q.add_argument('--kind', default='dataset')
-    q.add_argument('--remote', help='SSH alias where PATH resides; computes size and sha256 remotely')
+    q.add_argument('--remote', metavar='NODE', help='the node that has PATH, or its SSH host (default: this computer)')
     q.add_argument('--force', action='store_true', help='overwrite existing replica even if sha256 differs (default: reject)')
     q.add_argument('--allow-unknown-pool', action='store_true', help='allow registering a pool not yet online in the cluster')
     q = command('copy', lambda a: show(staging.copy(a)), 'id', of=stage)

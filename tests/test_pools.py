@@ -12,8 +12,8 @@ from x_sched.client import job_spec
 from x_sched.kernel import schema, xctl
 from x_sched.kernel.schema import Slot
 
-NODES = dict(pools_of_host={"node-a": "pool:alpha", "node-b": ["pool:beta", "pool:beta-shared"], "host-vol": "pool:vol"},
-             pools={"pool:alpha": {"ssh": "node-a"}, "pool:beta": {"ssh": "node-b"}, "pool:vol": {"ssh": "host-vol"}})
+NODES = dict(pools_of_host={"node-a": "pool:alpha", "node-b": ["pool:beta", "pool:beta-shared"], "host-big": "pool:a800"},
+             pools={"pool:alpha": {"ssh": "node-a"}, "pool:beta": {"ssh": "node-b"}, "pool:a800": {"ssh": "host-big"}})
 
 
 class NameTests(unittest.TestCase):
@@ -33,7 +33,7 @@ class NameTests(unittest.TestCase):
         h_bare = schema.header("#!/bin/bash\n# pools=alpha, beta\necho hi\n")
         self.assertEqual(h_bare["pools"], ["pool:alpha", "pool:beta"])
 
-        # Hub op_submit accepts bare --pools and maps host alias 'host-vol' -> 'pool:vol'
+        # Hub op_submit accepts bare --pools and maps host alias 'host-big' -> 'pool:a800'
         hub = new_hub(td, **NODES)
         res = hub.op_submit(
             [
@@ -41,7 +41,7 @@ class NameTests(unittest.TestCase):
                 {
                     "name": "smoke-alias",
                     "script": "#!/bin/bash\necho ok\n",
-                    "header": {"pools": ["host-vol"], "pin_reason": "debug_single_host: alias", "gpu_gib": 0},
+                    "header": {"pools": ["host-big"], "pin_reason": "debug_single_host: alias", "gpu_gib": 0},
                 },
             ],
             now=1000.0,
@@ -49,7 +49,7 @@ class NameTests(unittest.TestCase):
         self.assertEqual(res["rejected"], {})
         self.assertEqual(res["accepted"], ["smoke-1", "smoke-alias"])
         self.assertEqual(hub.tasks["smoke-1"].pools, ["pool:alpha", "pool:beta"])
-        self.assertEqual(hub.tasks["smoke-alias"].pools, ["pool:vol"])
+        self.assertEqual(hub.tasks["smoke-alias"].pools, ["pool:a800"])
 
     def test_hub_submit_rejects_unknown_pool_with_hint(self) -> None:
         td = new_folder(self)

@@ -3,8 +3,8 @@
 Where `load_cluster_profile()` looks:
   1. Explicit `path` argument
   2. `$XK_CLUSTER_CONFIG` (set to `"none"` to force empty defaults in tests)
-  3. `$XK_STATE_DIR/cluster.json` or `~/.xkernel/cluster.json`
-  4. `<workspace>/experiments/plans/cluster.json` or `<workspace>/cluster.json`
+  3. `$XK_STATE_DIR/cluster.json`
+  4. `~/.xkernel/cluster.json`
   5. `{}` (clean generic defaults)
 """
 from __future__ import annotations
@@ -17,9 +17,26 @@ import shlex
 import shutil
 from pathlib import Path
 
-from ..gates import profiles as policy_profiles
+from . import profiles as policy_profiles
 
 _CACHE: dict[str, object] = {"key": None, "doc": {}}
+
+# Settings that had another place up to 3.4, as (section, name): where they were, and where they are now. The old ones still count
+_MOVED = {
+    ("colab", "rclone_remote"): ("drive", "remote"), ("relay", "drive_remote"): ("drive", "remote"),
+    ("colab", "rclone"): ("drive", "rclone"), ("relay", "rclone"): ("drive", "rclone"),
+    ("colab", "rclone_conf"): ("drive", "rclone_conf"), ("relay", "rclone_conf"): ("drive", "rclone_conf"),
+    ("relay", "drive_prefix"): ("drive", "folder"), ("relay", "drive_proxy"): ("drive", "proxy"), ("relay", "envs_src"): ("hub_extra", "envs_dir"),
+}
+
+
+def _up_to_date(doc: dict) -> dict:
+    """cluster.json with the settings of earlier versions where this one looks for them."""
+    for (before, name), (now, new) in _MOVED.items():
+        old, section = doc.get(before), doc.get(now) or {}
+        if isinstance(old, dict) and old.get(name) and isinstance(section, dict):
+            doc = {**doc, now: {new: old[name], **section}}
+    return doc
 
 
 def _candidate_paths(explicit: str | os.PathLike[str] | None = None) -> list[Path]:
@@ -31,25 +48,17 @@ def _candidate_paths(explicit: str | os.PathLike[str] | None = None) -> list[Pat
     if env_cfg is not None:
         s = env_cfg.strip()
         return [] if s.lower() in ("", "none") else [Path(s).expanduser()]
-    cands: list[Path] = []
-    state_dir = os.environ.get("XK_STATE_DIR")
-    if state_dir:
-        cands.append(Path(state_dir).expanduser() / "cluster.json")
-    # Workspace-local profile takes precedence over ~/.xkernel when running from a repo checkout
-    ws_env = os.environ.get("PHD_WS") or os.environ.get("XK_WORKSPACE")
-    if ws_env:
-        ws = Path(ws_env).expanduser()
-        cands.append(ws / "experiments" / "plans" / "cluster.json")
-        cands.append(ws / "cluster.json")
-    repo_root = Path(__file__).resolve().parents[2]
-    cands.append(repo_root / "experiments" / "plans" / "cluster.json")
-    cands.append(Path("~/.xkernel/cluster.json").expanduser())
-    return cands
+    return [Path(folder).expanduser() / "cluster.json" for folder in dict.fromkeys((os.environ.get("XK_STATE_DIR") or "~/.xkernel", "~/.xkernel"))]
 
 
 def state_dir() -> str:
-    """Where x-sched keeps what belongs to this cluster."""
-    return os.path.expanduser(os.environ.get("XK_STATE_DIR") or "~/.xkernel")
+    """Where x-sched keeps what belongs to this cluster: `$XK_STATE_DIR`, or what its cluster.json says."""
+    return os.path.expanduser(str(os.environ.get("XK_STATE_DIR") or load_cluster_profile().get("state_dir") or "~/.xkernel"))
+
+
+def state_dir_of(doc: dict) -> Path:
+    """The same for the cluster that `doc` describes."""
+    return Path(doc.get("state_dir") or "~/.xkernel").expanduser().resolve()
 
 
 def find_cluster_config(explicit: str | os.PathLike[str] | None = None) -> Path | None:
@@ -63,9 +72,9 @@ def find_cluster_config(explicit: str | os.PathLike[str] | None = None) -> Path 
 
 
 def config_arg(cluster_file: Path) -> str:
-    """What a command that we suggest needs to work on this cluster: nothing, if x-sched finds it by itself."""
-    found = find_cluster_config()
-    return "" if found and found.resolve() == cluster_file.resolve() else f" --config {shlex.quote(str(cluster_file))}"
+    """What a command that we suggest needs to work on this cluster: nothing, if x-sched finds it by itself. `up` leaves a copy in the state directory."""
+    found, file = find_cluster_config(), cluster_file.resolve()
+    return "" if found and (found.resolve() == file or Path(state_dir()).resolve() == file.parent) else f" --config {shlex.quote(str(cluster_file))}"
 
 
 def load_cluster_profile(path: str | os.PathLike[str] | None = None) -> dict:
@@ -82,8 +91,7 @@ def load_cluster_profile(path: str | os.PathLike[str] | None = None) -> dict:
         return _CACHE["doc"]  # type: ignore[return-value]
     try:
         doc = json.loads(p.read_text(encoding="utf-8"))
-        if not isinstance(doc, dict):
-            doc = {}
+        doc = _up_to_date(doc) if isinstance(doc, dict) else {}
     except (OSError, ValueError):
         doc = {}
     if path is None:
@@ -124,9 +132,9 @@ def stats_remote(profile: dict | None = None) -> str:
 
 
 def ssh_aliases(profile: dict | None = None) -> dict[str, str | None]:
-    """Return `{host: ssh_alias_or_None}` map for `gpu_idle_guard` / diagnostics."""
+    """How to reach each node: {node: its SSH host, or None if it is this computer}."""
     out: dict[str, str | None] = {}
-    env_raw = os.environ.get("CS_SSH_ALIASES") or os.environ.get("XK_SSH_ALIASES")
+    env_raw = os.environ.get("XK_SSH_ALIASES")
     if env_raw:
         try:
             out.update(json.loads(env_raw))
@@ -134,9 +142,7 @@ def ssh_aliases(profile: dict | None = None) -> dict[str, str | None]:
             pass
     prof = load_cluster_profile() if profile is None else profile
     for h, ncfg in (prof.get("nodes") or {}).items():
-        if isinstance(ncfg, dict) and "ssh" in ncfg:
-            s = str(ncfg.get("ssh") or "").strip()
-            out.setdefault(str(h), s if s else None)
+        out.setdefault(str(h), str((ncfg or {}).get("ssh") or "").strip() or None)
     own = prof.get("ssh_aliases")
     for k, v in own.items() if isinstance(own, dict) else ():
         out[str(k)] = None if v is None or v == "" else str(v)
@@ -202,37 +208,42 @@ def booking_quota_group(profile: dict | None = None) -> str:
     return str(prof.get("booking_quota_group") or "").strip()
 
 
+def drive_settings(profile: dict | None = None) -> dict[str, str]:
+    """Google Drive for large files and archived results, by way of rclone: the `remote` in its settings, the `folder` of x-sched there, the
+    `proxy` for it if it needs one of its own, and where the program and its settings file are."""
+    said = (load_cluster_profile() if profile is None else profile).get("drive") or {}
+    own, usual = os.path.expanduser("~/.local/bin/rclone"), [os.path.join(os.environ.get("XDG_CONFIG_HOME") or "~/.config", "rclone/rclone.conf"),
+                                                             "~/.config/rclone/rclone.conf", "~/.rclone.conf"]
+    program = os.environ.get("XK_RCLONE") or said.get("rclone") or shutil.which("rclone") or (own if os.path.isfile(own) else "rclone")
+    conf = (os.environ.get("XK_RCLONE_CONF") or said.get("rclone_conf") or os.environ.get("RCLONE_CONFIG")
+            or next((path for path in usual if os.path.isfile(os.path.expanduser(path))), usual[0]))                    # where rclone looks itself
+    return {"remote": str(said.get("remote") or "gdrive"), "folder": str(said.get("folder") or "x-sched").strip("/"), "proxy": str(said.get("proxy") or ""),
+            "rclone": os.path.expanduser(str(program)), "rclone_conf": os.path.expanduser(str(conf))}
+
+
 def colab_settings(profile: dict | None = None) -> dict[str, object]:
     prof = load_cluster_profile() if profile is None else profile
-    c = dict(prof.get("colab") or {})
-    cands = [str(x) for x in (c.get("rclone_conf_candidates") or ())]
-    if c.get("rclone_conf") and str(c["rclone_conf"]) not in cands:
-        cands.insert(0, str(c["rclone_conf"]))
-    for d in ("~/.config/rclone/own-client.conf", "~/.xk-drive-eph/rclone.conf", "~/.config/rclone/rclone.conf"):
-        if d not in cands:
-            cands.append(d)
-    rclone_bin = str(c.get("rclone") or "").strip()
-    if not rclone_bin:
-        local_rc = os.path.expanduser("~/.local/bin/rclone")
-        rclone_bin = shutil.which("rclone") or ("~/.local/bin/rclone" if os.path.isfile(local_rc) else "rclone")
-    rclone_conf = str(c.get("rclone_conf") or "").strip()
-    if not rclone_conf:
-        rclone_conf = next((p for p in cands if os.path.isfile(os.path.expanduser(p))), "~/.config/rclone/rclone.conf")
+    said = prof.get("colab") or {}
+    names = lambda key, more=None: tuple(str(x) for x in said.get(key) or more or ())
+    place = lambda key, name: os.path.expanduser(str(said.get(key) or os.path.join(state_dir(), "colab", name)))
     return {
-        "deny_inputs": tuple(str(x) for x in (c.get("deny_inputs") or prof.get("colab_deny_inputs") or ())),
-        "extra_red_patterns": tuple(str(x) for x in (c.get("extra_red_patterns") or ())),
-        "rclone": rclone_bin,
-        "rclone_conf": rclone_conf,
-        "rclone_conf_candidates": tuple(cands),
-        "rclone_remote": str(c.get("rclone_remote") or "gdrive-own"),
-        "drive_exclude_restricted_lines": frozenset(str(x).lower() for x in (c.get("drive_exclude_restricted_lines") or ())),
-        "drive_sealed_subdir": str(c.get("drive_sealed_subdir") or "sealed/runs"),
-        # Deployment-provided helper modules (importable via PYTHONPATH): Colab CLI bridge and Drive token renewal.
-        "bridge_module": str(c.get("bridge_module") or "colab_bridge"),
-        "token_renew_module": str(c.get("token_renew_module") or "source_drive"),
-        # Workspace-relative helper scripts (e.g. a torch startup hook) bundled with every Colab job.
-        "helpers": tuple(str(x) for x in (c.get("helpers") or ())),
+        "deny_inputs": names("deny_inputs", prof.get("colab_deny_inputs")),
+        "extra_red_patterns": names("extra_red_patterns"),
+        "bridge_module": str(said.get("bridge_module") or "colab_bridge"),       # the connection to Colab, which x-sched does not have
+        "helpers": names("helpers"),                                             # scripts of the workspace that go along with every job
+        "balance_file": place("balance_file", "balance.json"),                   # {"balance_cu": 90.5, "tranches": [{"remaining_cu": 40, "expires_at": "2027-03-01"}]}
+        "claims_dir": place("claims_dir", "claims"),                             # a file for each machine: what it does, for other programs
     }
+
+
+def code_dir(hub_cfg: dict) -> str:
+    """Where the Hub keeps the code of jobs."""
+    return os.path.expanduser(str(hub_cfg.get("code_dir") or os.path.join(state_dir(), "code")))
+
+
+def envs_dir(hub_cfg: dict) -> str:
+    """Where the recipes of environments are: `build_env.sh`, and for each tag a directory with its `lock.txt`."""
+    return os.path.expanduser(str(hub_cfg.get("envs_dir") or os.path.join(state_dir(), "envs")))
 
 
 def script_path_guard(profile: dict | None = None) -> bool:
@@ -276,7 +287,7 @@ class ClusterConfigMissing(FileNotFoundError):
 
 def load_doc_and_source(doc_or_path: dict | str | os.PathLike[str] | None) -> tuple[dict, Path | None]:
     if isinstance(doc_or_path, dict):
-        return dict(doc_or_path), None
+        return _up_to_date(dict(doc_or_path)), None
     p = find_cluster_config(doc_or_path)
     if p is None and doc_or_path is not None:
         raise ClusterConfigMissing(
@@ -289,7 +300,7 @@ def load_doc_and_source(doc_or_path: dict | str | os.PathLike[str] | None) -> tu
         raise ClusterConfigError(f"{p} is not valid JSON: {e}") from None
     if not isinstance(doc, dict):
         raise ClusterConfigError(f"{p} has to begin with {{ and end with }}")
-    return doc, p
+    return _up_to_date(doc), p
 
 
 # One example for each setting that is more than a word or a number
@@ -299,7 +310,8 @@ _EXAMPLES = {
     "lines": {"default": 1}, "line_names": {"nlp": "Language"}, "line_prefixes": {"bert-": "nlp"}, "line_home": {"nlp": "pool:gpu01"},
     "host_aliases": {"gpu01-old": "gpu01"}, "policy_twins": {"gpu01": ["gpu01-docker"]}, "home_alias": {"pool:nas": "pool:gpu01"},
     "relay": {"local_pools": ["pool:local"]}, "pin_soften": {"enabled": False}, "hub_extra": {"max_retries": 2},
-    "colab": {"rclone_remote": "drive", "deny_inputs": ["patients"], "extra_red_patterns": ["patient"], "helpers": ["tools/startup.py"]},
+    "colab": {"bridge_module": "my_colab", "deny_inputs": ["patients"], "extra_red_patterns": ["patient"], "helpers": ["tools/startup.py"]},
+    "drive": {"remote": "gdrive", "folder": "x-sched"},
     "gates": ["my_gate"], "colab_deny_inputs": ["patients"], "code_exclude": ["^data/"]}
 _NODE_EXAMPLES = {
     "gpus": {"0": {"limit_gib": 22}}, "disk_floors_gib": {"/data": 50}, "env": {"HF_HOME": "/data/hf"}, "agent_extra": {"sample_s": 5},

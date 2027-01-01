@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Agents, CLI, MCP server and dashboard accept only replies signed by their own Hub.** Requests were already signed, replies were not. On a shared server another account could listen on the Hub's port while the Hub or its SSH tunnel was down and have agents run commands or install code as you. Commands of this version do not work with an older Hub: run `x-sched up` after the upgrade.
 - **The dashboard needs a sign-in link.** `x-sched up` prints it. Before, every account on the machine that runs the Hub could open the dashboard, see job commands and change policy. `hub.panel_login: false` turns this off. `x-sched demo` still opens without it.
 - **What a machine reports is only text in the dashboard.** Before, somebody with the key of an agent could bring a script of their own into the page.
+- The results of jobs with `# privacy=restricted` are not archived on Google Drive. They were, with `relay.drive_auto_archive_runs`.
 - The state directory, `~/.xkernel` by default, is readable only by its owner. It holds job commands, logs and the job database. `up` warns when a custom `state_dir` also holds other files and therefore stays open.
 
 ### Added
@@ -24,6 +25,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `x-sched run --header NAME=VALUE`, and `headers` in `run_job`, say what a line `# NAME=VALUE` says in a script, such as `kind=eval` or `est_h=2`.
 - `code_sync: true` in a node's settings gives its workspace to x-sched, as in earlier versions.
 - `code_exclude` in `cluster.json`: more paths that are never sent with a job.
+- `~/.xkernel/hooks.py`: functions of your own that send alerts to a chat, keep the operations log somewhere else, or correct who submits a job ([Operations](docs/operations.md#alert-and-audit-hooks)).
+- `drive` in `cluster.json`: the name of your Google Drive in rclone, the directory in it for x-sched, and a proxy. [Configuration](docs/configuration.md#8-copies-between-nodes-google-drive-and-colab) now describes the settings for copies between nodes, for Drive and for Colab, and [Concepts](docs/concepts.md#environments) how to write the recipe of an environment for `# env=`.
+- A node for Colab needs only its GPUs and `colab` in `capabilities`. `x-sched up` adds the commands that start, use and stop the machines.
 
 ### Changed
 
@@ -41,8 +45,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `$XP_WORK` is the directory that the job runs in.
 - A new cluster uses `~/workspace` as the workspace on this machine too. It used the directory in which `x-sched up` ran first. Existing clusters keep theirs.
 - `x-sched node add` uses `~/workspace` as the workspace. It used the whole home directory if there was no `~/workspace`.
-- `x-sched up` restarts the parts whose version, configuration or key changed: Hub, dashboard, agents and tunnels. Before, a change in `cluster.json` had no effect until `down` and `up`. Running jobs continue. Array items in progress on a restarted agent start again.
+- `x-sched up` restarts the parts whose version, configuration or key changed: Hub, dashboard, agents, tunnels and the waste monitor. Before, a change in `cluster.json` had no effect until `down` and `up`. Running jobs continue. Array items in progress on a restarted agent start again.
 - Local agents run from `~/.xkernel/agent.py`. Self-update no longer rewrites the installed package.
+- All that x-sched keeps is in the state directory, also the code of jobs, the measured speed of connections, and the machines on Colab. These were in `~/.xkernel`, whatever `state_dir` said, and `x-sched demo --live` deleted the code of jobs that were waiting in your own cluster. If you have a `state_dir` of your own, submit such jobs again after the upgrade. Every command finds it in `cluster.json`, without `env.sh`. The waste monitor has its files in `guard/`.
+- On Google Drive, x-sched uses the remote `gdrive` of rclone and the directory `x-sched`. These were `gdrive-own` and `phd-data`. To keep them, add `"drive": {"remote": "gdrive-own", "folder": "phd-data"}` to `cluster.json`. The settings for rclone in the sections `colab` and `relay` still count.
+- The recipes of environments are in `envs/` in the state directory, or where `hub_extra.envs_dir` says, and not beside the installed package. `relay.envs_src` still counts.
+- The file that says when compute units on Colab expire is `colab.balance_file` in `cluster.json`. `hub_extra.colab_tranches_path`, and `colab.tranches_file` in `policy.json`, no longer count. A time without a zone is one of this computer. It was one of UTC+8.
+- x-sched no longer looks for `cluster.json` in the workspace (`XK_WORKSPACE`). `XK_CLUSTER_CONFIG` can name a file anywhere.
+- Copies between nodes are as fast as the connection. There was a limit of 4 MB per second, which no document named. `relay.default_bps` sets one.
 - **The dashboard is new.** It opens in the language of your browser.
   - Timeline: point at a bar to see which job it is, click it to zoom in, and drag to move. Dragging over the ruler, or the wheel with Ctrl, zooms as well. The buttons above show the jobs of one line, and how many GPU hours it had.
   - Rules: your changes are listed with the old and the new value until you apply them. They stay there if the Hub refuses them, and they no longer undo what somebody else has changed meanwhile. Lending a GPU takes effect at once.
@@ -66,7 +76,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `set_gpu_access` and `x-sched ctl gpu-access` refuse nodes, GPUs and states that do not exist. They answered with success, and the GPU that you meant to lend stayed in use. A new setting no longer keeps `evict` from an older one.
 - `x-sched ctl retry` works for a job that waits because a node was ruled out for it. The advice to run it was printed, and the command was refused. For a job whose code was sent with it, it now says that the same code runs again.
 - The log of a job shows where a new run begins. Only what the last run has written counts as the reason of a failure. An `out of memory` of an earlier run could be taken for it.
-- `x-sched ctl stage copy ID --to NODE` and `--to all` copy the data. They asked for a place that does not exist, or for none.
+- `x-sched ctl stage copy ID --to NODE` and `--to all` copy the data. They asked for a place that does not exist, or for none. `all` leaves out the nodes that have it.
 - `x-sched ctl migrate` names the job that does not exist. It said `HTTP Error 400: Bad Request`. `x-sched ctl max-cards --help` says what a limit needs.
 - A new job no longer shows the node, the failures and the log of an older job with the same name.
 - **A second run into the same `# outputs=` no longer stops later `--code .` jobs.** If a job had written a newer result on a node than your copy, every later job of the project failed there. Now the result stays, and the log says so, unless the command names the file.
@@ -108,6 +118,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The MCP tool `cancel_job` cancels the other jobs when one name is wrong.
 - `x-sched why` and `logs` work for jobs with names in any language.
 - **`x-sched run` runs the project you submit from.** Every job ran in the directory where the cluster was first started. From another project, `python train.py` ran the wrong `train.py` or failed. The active virtual or conda environment is used as well. If a node has another version of the files, `x-sched why` and the job's log say which ones.
+- **A large project is sent as a whole.** After 256 modules the rest was left out without a word, and the job failed on the node.
 - **`x-sched ctl submit` no longer leaves out code without a word.** It dropped files if their path contained `token`, `test`, `private`, `keys` or `mimic`, such as `tokenizer.py`, and everything in `tools/`. `--code .` sent nothing. It now also finds `python -m`, settings files on the command line, small text files that the code opens by name, Hydra's `config_path`, and scripts that a shell script starts. Old copies of the results of a job and files that Git ignores stay behind. The submission lists what it sent and what it left out. It cannot see everything that a program opens. Use `--code .` to send the whole project.
 - **Queued jobs no longer undo your edits.** A job from `x-sched ctl submit` unpacked its snapshot when it started, over files that you had changed since or that belonged to another project. A retry of an older snapshot could also run newer code, and an array could change its code between two items.
 - **`# outputs=` works in a new cluster.** Successful jobs ended as `outputs_missing` because the Hub did not know the workspaces of the nodes. On a remote Mac they stayed in `verifying_outputs`. `x-sched why` now says why a check failed.
@@ -129,6 +140,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`disk_floor_gib` and `disk_floors_gib` work.** They had no effect. A node now starts no jobs while the disk of its workspace has less than 1 GiB free, unless you set another limit. `x-sched why` shows both numbers.
 - `# home=` takes the name of a node, and a name that does not exist is rejected. The outputs stayed where the job ran, without a word. If another version of a file is already there, `x-sched why` names it and says how to go on.
 - `# outputs=` works on macOS 14 and earlier, which have no `sha256sum`.
+- Results of more than 5 GB are copied to `# home=`. The job ended as `outputs_missing`, although it had done all its work. `relay.max_sync_bytes` sets a limit.
+- Colab: a second machine starts while the first one is running. The data in `# needs=` is a directory there as on other nodes, with what was in the archive, and `$XK_STAGE_<ID>` names it. Archives were not unpacked where the job looked for them. A job that is cancelled while its data is still on the way no longer starts there. `reap` leaves the machines of other clusters with the same account alone.
+- Google Drive: x-sched gets a new token in time. For about ten minutes of every hour, nodes and Colab got one that had nearly run out. It uses the proxy of your environment, and not one on port 18443 of this machine.
+- `x-sched ctl stage register` knows the pool of a node from `cluster.json`, and `--remote` takes the name of a node. Without `--pool`, it looked for the settings of an agent on this computer. A path that does not exist gives a short message.
+- `x-sched ctl stage pull-run` gets the results of a job from Google Drive. It looked for them in a place where the Hub does not note them, and said that there are none.
+- Alerts from a command, such as a job that a gate has rejected, appear in the dashboard. They did so only in a shell that had read `~/.xkernel/env.sh`.
+- `~` works in the paths of an agent's settings, such as `gpus_file`, and for environments below a `data` directory with `~`.
+- `agent` and `session_id` of the MCP tool `run_job` count more than `# issuer_session=` in the script.
 - When a server refuses the login while x-sched fetches results, the next try is some minutes later. There were three in a row, and many servers lock out an address after a few.
 - A GPU for which `nvidia-smi` prints `[N/A]`, for example with MIG, no longer stops all GPUs of the machine, and neither does a GPU that has failed.
 - One GPU whose memory size `nvidia-smi` does not know no longer hides the other GPUs of a machine.
@@ -151,6 +170,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `examples/single-machine` and `examples/multi-node-lab`. `x-sched init` writes these files.
 - The sections `ui`, `line_rules` and `line_exact` of `cluster.json` are no longer documented, because they had no effect. `line_prefixes` tells the dashboard under which line it shows a job.
 - From the dashboard: the Scheduler Core page, task cards, the daily digest, the disk tab, muting alerts, and the forms for cloud quotas. They needed services that are not part of x-sched.
+- `colab.drive_exclude_restricted_lines` in `cluster.json`, which had no effect.
 - The option `--policy-template` of `x-sched panel`. The dashboard shows the policy of the Hub.
 - The options `--watch-eta` and `--on-timeout` of `xctl submit` and `xctl plan`. They needed a script that is not part of x-sched, and did nothing without it.
 - Code that nothing used: among others `x_sched.kernel.view`, and functions in `resumable_transfer` and `cluster`.

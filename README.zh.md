@@ -220,7 +220,7 @@ x-sched install-agent --claude --codex --cursor
 - **单机多卡成组调度。** `--gpus N` 在同一台主机上原子地预留 `N` 张卡，并导出 `CUDA_VISIBLE_DEVICES`、`XP_GPUS`、`XP_GPU_INDICES`、`MASTER_ADDR`、`MASTER_PORT`，可直接用于 DDP / `torchrun`。
 - **默认宽松，按需收紧。** 新集群使用 `policy_profile: "default"`，直接 `x-sched run` 即可，无需额外的作业头。实验室可以切换到 `warn` 或 `strict-lab`，也可以在 `x_sched/gates/registry.py` 中注册自定义提交检查。
 - **免安装节点 Agent 与滚动自更新。** `x_sched/agent_src/` 经 `scripts/build_agent.py` 确定性地构建成单个纯标准库 `agent.py`，由 Hub 通过 HTTP 下发。Agent 使用 HMAC-SHA256 认证，通过 SHA 校验后的 `os.execv` 自更新且不中断作业；主机内存紧张时优先牺牲纯 CPU 作业以保护 GPU 作业，并监控磁盘余量和共享文件系统卡顿。
-- **弹性算力与跨池中转。** 云端资源池通过 `Provider` 接口接入（`ShellProvider`、`ColabProvider`）。跨池中转按实测带宽在 SSH/NAS 资源池之间搬运代码、检查点和数据集，并做 SHA-256 校验。
+- **弹性算力与跨池中转。** 云端资源池通过 `Provider` 接口接入（`ShellProvider`、`ColabProvider`）。跨池中转按实测带宽在 SSH/NAS 资源池之间搬运代码、检查点和数据集，并做 SHA-256 校验。使用 Colab 需要自备[连接模块](docs/configuration.md#colab)，x-sched 不自带。
 
 </details>
 

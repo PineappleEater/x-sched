@@ -1,14 +1,19 @@
 """Notices and the audit log: files at first, or functions of the user."""
+import io
 import json
 import os
 import sys
+import textwrap
 import time
 import types
 import unittest
+from contextlib import redirect_stdout
 from unittest import mock
 
 from support.home import new_folder
 
+from x_sched import cli
+from x_sched.client import job_spec, user_errors
 from x_sched.gates import gpu_idle_guard, perf_gate
 from x_sched.kernel import hooks
 from x_sched.kernel.schema import header
@@ -38,7 +43,7 @@ class DefaultSinkTests(HooksTestCase):
         self.assertEqual(os.listdir(self.td), [])
 
     def test_configured_dir_receives_jsonl_records(self):
-        hooks.configure(state_dir=self.td)
+        self.assertEqual([hooks.configure(folder) for folder in ('/srv/first', None, self.td)], [None, '/srv/first', None], 'it returns the one before, to go back to')
         self.assertTrue(hooks.notify('job', 'gpu idle', line='line-a', dedup='gpu-idle:x'))
         self.assertTrue(hooks.audit_log('hub', 'family hold', where='gpu-node-a'))
         n, = self.read('notify.jsonl')
@@ -119,6 +124,107 @@ class RegisteredHandlerTests(HooksTestCase):
         os.environ['XK_HOOKS_MODULE'] = 'xs_test_deploy_hooks'
         hooks.notify('job', 'from module')
         self.assertEqual(mod.calls, [('job', 'from module')])
+
+
+class SiteTests(HooksTestCase):
+    """hooks.py in the state directory."""
+
+    def write(self, text):
+        with open(os.path.join(self.td, 'hooks.py'), 'w', encoding='utf-8') as fh:
+            fh.write(textwrap.dedent(text))
+
+    def test_its_functions_are_called(self):
+        self.write("""\
+            import json, os
+            from pathlib import Path
+            CALLS = Path(__file__).with_name('calls')
+
+            def keep(*what):
+                with open(CALLS, 'a') as f:
+                    f.write(json.dumps(what) + '\\n')
+                return 'done'
+
+            def notify(kind, text, **meta):
+                return keep('notify', kind, text, meta)
+
+            def audit_log(actor, text, **meta):
+                return keep('audit_log', actor, text, meta)
+            """)
+        self.assertFalse(hooks.notify('job', 'there is no state directory yet'))
+        hooks.configure(self.td)
+        self.assertEqual((hooks.notify('job', 'GPU idle', line='vision'), hooks.audit_log('hub', 'a hold')), ('done', 'done'))
+        self.assertEqual(self.read('calls'), [['notify', 'job', 'GPU idle', {'line': 'vision'}], ['audit_log', 'hub', 'a hold', {}]])
+        self.assertEqual([a['text'] for a in self.read('notify.jsonl')], ['GPU idle'], 'for the dashboard')
+        self.assertFalse(os.path.exists(os.path.join(self.td, 'audit.jsonl')))
+        hooks.register(notify=lambda kind, text, **meta: 'registered')
+        self.assertEqual((hooks.notify('job', 'x'), hooks.audit_log('hub', 'y')), ('registered', 'done'))
+
+    def test_one_in_the_current_directory_has_nothing_to_do_with_it(self):
+        self.write('raise SystemExit("not for x-sched")')
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(self.td)
+        self.assertFalse(hooks.notify('job', 'there is no state directory'))
+
+    def test_a_change_takes_effect_at_once(self):
+        hooks.configure(self.td)
+        with self.assertNoLogs('x_sched.hooks', 'WARNING'):
+            self.assertIs(hooks.audit_log('hub', 'there is no file yet'), True)
+        for at, answer in ((1_800_000_000, 1), (1_800_000_001, 2), (1_700_000_000, 3)):           # also one that is older, such as a backup
+            self.write(f'from __future__ import annotations\nimport dataclasses\n@dataclasses.dataclass\nclass Entry:\n    n: int\naudit_log = lambda *_, **__: Entry({answer}).n\n')
+            os.utime(os.path.join(self.td, 'hooks.py'), (at, at))
+            self.assertEqual([hooks.audit_log('hub', 'a hold') for _ in range(2)], [answer] * 2)
+        os.remove(os.path.join(self.td, 'hooks.py'))
+        self.assertIs(hooks.audit_log('hub', 'gone'), True)
+        self.assertCountEqual(os.listdir(self.td), ['audit.jsonl'])
+
+    def test_one_with_a_mistake_stops_nothing(self):
+        found = dict(issuer_session='', issuer_label='bob@box', submitted_via='manual')
+        for text in ('def notify(:\n', 'import no_such_module\n', 'notify = audit_log = issuer = 3\n', 'def issuer(found):\n    return {}\n', 'issuer = lambda found, **about: 3\n', 'raise SystemExit(1)\n'):
+            self.write(text)
+            hooks.reset()
+            hooks.configure(self.td)
+            with self.subTest(text), self.assertLogs('x_sched.hooks', 'INFO') as said:
+                self.assertTrue(hooks.notify('job', 'GPU idle'))
+                self.assertTrue(hooks.audit_log('hub', 'a hold'))
+                self.assertEqual(hooks.issuer(found, said='', env={}, card='', line=''), found)
+            self.assertEqual(sum('cannot load' in line or 'hook failed' in line for line in said.output), 0 if '= 3' in text else 1, said.output)
+        self.write('import sys\ndef notify(*_, **__):\n    sys.exit("no token")\naudit_log = notify\n')
+        with self.assertLogs('x_sched.hooks', 'WARNING') as said:
+            self.assertEqual((hooks.notify('job', 'GPU idle'), hooks.audit_log('hub', 'a hold')), (None, None))
+        self.assertEqual([line.count('no token') for line in said.output], [1, 1])
+
+    def test_it_can_say_who_submits_a_job(self):
+        self.write("""\
+            def issuer(found, *, said, env, card, line):
+                if found['issuer_session'].endswith(env['LEAD']):
+                    return dict(issuer_label=f'lead of {line} ({said or card})', submitted_via='card:' + card)
+            """)
+        os.environ.update(XK_STATE_DIR=self.td, LEAD='ses_12345678', XSCHED_SESSION_KEY='opencode:ses_12345678')
+        out = io.StringIO()
+        with redirect_stdout(out):
+            cli.main(['run', '--dry-run', '--json', '--cpu-only', '--line', 'vision', '--header', 'card=exp-7', '--', 'true'])
+        header = json.loads(out.getvalue())['tasks'][0]['header']
+        self.assertEqual([header[k] for k in ('issuer_session', 'issuer_label', 'submitted_via')], ['opencode:ses_12345678', 'lead of vision (exp-7)', 'card:exp-7'])
+        specs = [dict(name='a', script='# issuer_session=codex:ses_12345678\n# line=nlp\n', header={}), dict(name='b', script='', header=dict(issuer='codex:someone-else'))]
+        job_spec.stamp_provenance(specs)
+        self.assertEqual([s['header']['issuer_label'] for s in specs], ['lead of nlp (codex:ses_12345678)', 'Codex(someone-)'])
+
+
+class CommandTests(HooksTestCase):
+    def test_a_command_knows_the_state_directory(self):
+        """Alerts of a gate that says no before the Hub knows of the job are for the dashboard, too. Nobody has to `source env.sh` for that."""
+        os.environ['HOME'] = self.td
+        os.mkdir(os.path.join(self.td, '.xkernel'))
+        seen = []
+        self.assertEqual(user_errors.run_guarded(lambda argv: seen.append(hooks.state_dir()) or hooks.notify('perf_reject', argv[0]), ['x'], wants_json=None), True)
+        self.assertEqual((seen, hooks.state_dir()), ([os.path.join(self.td, '.xkernel')], None))
+        self.assertEqual([a['text'] for a in self.read('.xkernel/notify.jsonl')], ['x'])
+        os.environ.pop('XK_CLUSTER_CONFIG', None)
+        with open(os.path.join(self.td, '.xkernel/cluster.json'), 'w', encoding='utf-8') as fh:
+            json.dump(dict(state_dir='~/big'), fh)
+        os.mkdir(os.path.join(self.td, 'big'))
+        user_errors.run_guarded(lambda argv: hooks.notify('perf_reject', argv[0]), ['y'], wants_json=None)
+        self.assertEqual([a['text'] for a in self.read('big/notify.jsonl')], ['y'])
 
 
 class GateRoutingTests(HooksTestCase):

@@ -31,7 +31,7 @@ from pathlib import Path
 from ..cluster import cluster_json
 from .schema import calib_key, family as task_family
 
-XK = os.path.expanduser(os.environ.get("XK_STATE_DIR", "~/.xkernel"))
+XK = cluster_json.state_dir()
 OUT_DEFAULT = os.path.join(XK, "runstats.json")
 CACHE_DEFAULT = os.path.join(XK, "runstats_cache.json")
 NODES_LEDGER = os.path.join(XK, "runstats_nodes.jsonl")

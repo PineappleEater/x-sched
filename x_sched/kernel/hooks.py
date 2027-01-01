@@ -1,91 +1,101 @@
-"""Pluggable notification and audit hooks.
+"""What x-sched tells people about, and what a site does itself with that.
 
-Gates, the hub and helper tools report noteworthy events through two calls:
+Gates, the Hub and helper tools report noteworthy events through two calls:
 
-* ``notify(kind, text, **meta)`` -- an operator-facing alert (a gate rejected or exempted a submission,
-  a job family keeps failing, a GPU sits idle ...). Common ``meta`` keys: ``line`` (owning project line),
-  ``where`` (host/subsystem), ``digest`` (True = low urgency, may be batched into a daily digest),
-  ``dedup`` (de-duplication key), ``cooldown_min``. The dashboard lists the alerts of the last day.
-* ``audit_log(actor, text, **meta)`` -- an append-only operations log entry ("who changed what and why").
-  Common ``meta`` keys: ``where`` (host/subsystem), ``job``, ``gpu``.
+* ``notify(kind, text, **meta)``: an alert (a gate rejected or exempted a submission, a job family keeps failing, a GPU sits idle ...).
+  Common ``meta`` keys: ``line`` (owning project line), ``where`` (host/subsystem), ``digest`` (True = low urgency, may be batched into a
+  daily digest), ``dedup`` (de-duplication key), ``cooldown_min``. The dashboard lists the alerts of the last day.
+* ``audit_log(actor, text, **meta)``: an entry in the operations log ("who changed what and why"). Common ``meta`` keys: ``where``
+  (host/subsystem), ``job``, ``gpu``.
 
-The default implementation emits a ``logging`` record on the ``x_sched.hooks`` logger and appends one JSON
-object per call to ``notify.jsonl`` / ``audit.jsonl`` in the state directory: the directory passed to
-:func:`configure` (the hub does this with its own directory), else ``$XK_STATE_DIR`` (exported by
-``x-sched up`` / ``env.sh``). Without either, or when the directory does not exist, nothing is written --
-library use and test runs never create files implicitly.
+Each call makes a ``logging`` record on the ``x_sched.hooks`` logger, and appends one JSON object to ``notify.jsonl`` or ``audit.jsonl`` in the
+state directory: the one passed to :func:`configure` (the Hub and the commands do this), else ``$XK_STATE_DIR``. Without either, or when the
+directory does not exist, nothing is written: library use and test runs never create files implicitly.
 
-Deployments plug in their own delivery (chat, e-mail, an existing ops log ...). ``notify.jsonl`` is written
-all the same, because the dashboard reads it. Do so either programmatically::
+A site can have functions of its own, in ``hooks.py`` in the state directory or in the module that ``$XK_HOOKS_MODULE`` names. The file is
+loaded when it is needed, and again when it has changed. Each of these is optional::
 
-    from x_sched.kernel import hooks
-    hooks.register(notify=my_notify, audit_log=my_audit)
+    def notify(kind, text, **meta): ...               # send the alert to a chat or by e-mail as well
+    def audit_log(actor, text, **meta): ...           # write the entry to another log instead of audit.jsonl
+    def issuer(found, *, said, env, card, line): ...  # correct who submits a job: see provenance.py for the fields of `found`
 
-or by pointing ``$XK_HOOKS_MODULE`` at an importable module that defines ``notify(kind, text, **meta)``
-and/or ``audit_log(actor, text, **meta)``; it is imported lazily on first use. Hook failures are logged
-and swallowed: reporting must never break scheduling.
+A program can pass them to :func:`register` instead. One that fails is logged, and the work goes on: reporting must never break scheduling.
 """
 from __future__ import annotations
 
+import contextlib
 import functools
 import importlib
 import json
 import logging
 import os
+import sys
 import threading
 import time
+from types import ModuleType
 from typing import Callable, Optional
 
 log = logging.getLogger('x_sched.hooks')
 
-NotifyFn = Callable[..., object]
-AuditFn = Callable[..., object]
 TAIL_BYTES, DAY_S = 4 << 20, 86400
 
-_LOCK = threading.Lock()
-_STATE = {'dir': None, 'notify': None, 'audit_log': None, 'module_loaded': False}
+_WRITING, _LOADING = threading.Lock(), threading.RLock()
+_STATE: dict[str, Optional[str]] = {'dir': None}
+_REGISTERED: dict[str, Callable] = {}
 
 
-def configure(state_dir: Optional[str] = None) -> None:
-    """Set the directory used by the default JSONL sinks (e.g. the hub's state dir). ``None`` resets it."""
-    _STATE['dir'] = os.path.expanduser(str(state_dir)) if state_dir else None
+def configure(state_dir: Optional[str] = None) -> Optional[str]:
+    """Set the directory of the JSONL files and of hooks.py (e.g. the Hub's state dir). ``None`` resets it. Returns the one before."""
+    before, _STATE['dir'] = _STATE['dir'], os.path.expanduser(str(state_dir)) if state_dir else None
+    return before
 
 
 def state_dir() -> Optional[str]:
-    """Directory of the default JSONL sinks, or None when neither configure() nor $XK_STATE_DIR set one."""
+    """The directory of the JSONL files and of hooks.py, or None when neither configure() nor $XK_STATE_DIR set one."""
     d = _STATE['dir'] or os.environ.get('XK_STATE_DIR')
     return os.path.expanduser(d) if d else None
 
 
-def register(notify: Optional[NotifyFn] = None, audit_log: Optional[AuditFn] = None) -> None:
-    """Install deployment-specific handlers. Passing ``None`` for one keeps its current handler."""
-    if notify is not None:
-        _STATE['notify'] = notify
-    if audit_log is not None:
-        _STATE['audit_log'] = audit_log
+def register(notify: Optional[Callable] = None, audit_log: Optional[Callable] = None, issuer: Optional[Callable] = None) -> None:
+    """Use these functions instead of those in hooks.py. Passing ``None`` for one keeps what there is."""
+    _REGISTERED.update({what: fn for what, fn in dict(notify=notify, audit_log=audit_log, issuer=issuer).items() if fn is not None})
 
 
 def reset() -> None:
-    """Drop registered handlers and the configured state dir (back to the JSONL defaults)."""
-    _STATE.update(dir=None, notify=None, audit_log=None, module_loaded=False)
+    """Forget the registered functions, hooks.py and the configured state dir (back to the JSONL defaults)."""
+    _STATE['dir'] = None
+    _REGISTERED.clear()
+    _site.cache_clear()
 
 
-def _load_module_hooks() -> None:
-    if _STATE['module_loaded']:
-        return
-    _STATE['module_loaded'] = True
-    name = (os.environ.get('XK_HOOKS_MODULE') or '').strip()
-    if not name:
-        return
+@functools.lru_cache(maxsize=1)
+def _site(name: str, path: str, written: int) -> Optional[ModuleType]:
+    """The module `name`, or else the file `path`, as it was `written` last. 0: there is none."""
     try:
-        mod = importlib.import_module(name)
-    except Exception as e:  # noqa: BLE001
-        log.warning('cannot import XK_HOOKS_MODULE=%s: %r', name, e)
-        return
-    if _STATE['notify'] is None and callable(getattr(mod, 'notify', None)):
-        _STATE['notify'] = mod.notify
-    if _STATE['audit_log'] is None and callable(getattr(mod, 'audit_log', None)):
-        _STATE['audit_log'] = mod.audit_log
+        if name:
+            return importlib.import_module(name)
+        if written:
+            module = sys.modules['x_sched_site_hooks'] = ModuleType('x_sched_site_hooks')          # not an import, which could take older bytecode
+            module.__file__ = path
+            with open(path, 'rb') as fh:
+                exec(compile(fh.read(), path, 'exec', dont_inherit=True), module.__dict__)
+            return module
+    except (Exception, SystemExit) as e:  # noqa: BLE001
+        log.warning('cannot load %s: %r', name or path, e)
+    return None
+
+
+def _function(what: str) -> Optional[Callable]:
+    """What this site has for `what`: a registered function, or else one in its module."""
+    if what in _REGISTERED:
+        return _REGISTERED[what]
+    folder, written = state_dir(), 0
+    path = os.path.join(folder, 'hooks.py') if folder else ''
+    with contextlib.suppress(OSError):
+        written = os.stat(path).st_mtime_ns
+    with _LOADING:                                     # the Hub reports from several threads
+        found = getattr(_site((os.environ.get('XK_HOOKS_MODULE') or '').strip(), path, written), what, None)
+    return found if callable(found) else None
 
 
 def _append_jsonl(name: str, rec: dict) -> bool:
@@ -94,7 +104,7 @@ def _append_jsonl(name: str, rec: dict) -> bool:
         return False
     try:
         line = json.dumps(rec, ensure_ascii=False, default=str) + '\n'
-        with _LOCK, open(os.path.join(d, name), 'a', encoding='utf-8') as fh:
+        with _WRITING, open(os.path.join(d, name), 'a', encoding='utf-8') as fh:
             fh.write(line)
         return True
     except OSError as e:
@@ -115,27 +125,35 @@ def default_audit_log(actor: str, text: str, **meta) -> bool:
 
 
 def notify(kind: str, text: str, **meta) -> object:
-    """Record an operator-facing alert (JSONL + logging) and deliver it through the registered handler."""
-    _load_module_hooks()
-    recorded, fn = default_notify(kind, text, **meta), _STATE['notify']
+    """Record an alert, and deliver it with the function of this site. It is recorded all the same, because the dashboard reads the file."""
+    recorded, fn = default_notify(kind, text, **meta), _function('notify')
     if fn is None:
         return recorded
     try:
         return fn(kind, text, **meta)
-    except Exception as e:  # noqa: BLE001
+    except (Exception, SystemExit) as e:  # noqa: BLE001
         log.warning('notify hook failed (%s): %r', kind, e)
         return None
 
 
 def audit_log(actor: str, text: str, **meta) -> object:
-    """Record an operations-log entry through the registered handler (default: JSONL + logging)."""
-    _load_module_hooks()
-    fn = _STATE['audit_log'] or default_audit_log
+    """Record an operations-log entry with the function of this site (default: JSONL + logging)."""
+    fn = _function('audit_log') or default_audit_log
     try:
         return fn(actor, text, **meta)
-    except Exception as e:  # noqa: BLE001
+    except (Exception, SystemExit) as e:  # noqa: BLE001
         log.warning('audit_log hook failed (%s): %r', actor, e)
         return None
+
+
+def issuer(found: dict[str, str], **about) -> dict[str, str]:
+    """Who submits a job: what x-sched has `found`, and what the function of this site says differently."""
+    if fn := _function('issuer'):
+        try:
+            return {**found, **(fn(dict(found), **about) or {})}
+        except (Exception, SystemExit) as e:  # noqa: BLE001
+            log.warning('issuer hook failed: %r', e)
+    return found
 
 
 @functools.lru_cache(maxsize=1)

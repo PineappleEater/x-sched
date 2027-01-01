@@ -53,7 +53,7 @@ class RelayCase(unittest.TestCase):
         self.dirs = {pool: {kind: os.path.join(self.td, pool[5:], kind) for kind in ('work', 'data')} for pool in ('pool:a', 'pool:b')}
         for path in [path for dirs in self.dirs.values() for path in dirs.values()]:
             os.makedirs(path)
-        relay = dict(inline=True, agent_configs=os.path.join(self.td, 'none'), pool_dirs=self.dirs, **self.relay)
+        relay = dict(inline=True, pool_dirs=self.dirs, **self.relay)
         self.hub = new_hub(self.td, **{'pools': {'pool:a': {'ssh': 'host-a'}, 'pool:b': {'ssh': 'host-b'}}, 'line_home': {self.line: 'pool:a'},
                                        'solver': {'allow_stage': True}, 'relay': relay, **self.config})
         self.addCleanup(self.hub.db.con.close)

@@ -2,18 +2,20 @@
 import argparse
 import json
 import os
+import tarfile
 import time
 import unittest
 from pathlib import Path
 from unittest import mock
 
+from support import fake_rclone
 from support.agents import new_agent
 from support.home import new_folder
 from support.hubs import HubCase, new_hub, run_att
 from support.relay import RelayCase, write
 
 from x_sched.client import staging
-from x_sched.kernel import agent as A, hub_why, schema, solver
+from x_sched.kernel import agent as A, hub_why, relay_runner, schema, solver
 from x_sched.kernel.schema import Artifact, Req, Task
 from x_sched.perf_kit import pack_dir_tar_zst, stage_bundle_to_local_tmp
 
@@ -186,58 +188,101 @@ class WhyTests(RelayCase):
 class StageTests(RelayCase):
     line = 'sm'
 
-    def test_stage_register_pool_validation_and_job_env_stage_paths(self):
+    def test_a_pool_that_does_not_exist(self):
+        data = dict(id='images', sha256='ab' * 32, bytes=1024, path='$XP_DATA/stage/images')
         with self.assertRaisesRegex(ValueError, r"unknown pool 'pool:aa'.*pool:a"):
-            self.hub.op_stage(dict(register=dict(id='sots-d3-resp', sha256='ab' * 32, bytes=1024,
-                                                 pool='pool:aa', path='/data/sots-d3')), self.now)
-        self.assertNotIn('sots-d3-resp', self.hub.artifacts)
+            self.hub.op_stage(dict(register=dict(data, pool='pool:aa')), self.now)
+        self.assertNotIn('images', self.hub.artifacts)
+        self.hub.op_stage(dict(register=dict(data, pool='a')), self.now)
+        self.assertEqual(self.hub.replicas['images'], {'pool:a': '$XP_DATA/stage/images'}, 'the name of a node stands for its pool')
 
-        self.hub.op_stage(dict(register=dict(id='sots-d3-resp', sha256='ab' * 32, bytes=1024,
-                                             pool='a', path='$XP_DATA/stage/sots-d3-resp')), self.now)
-        self.assertEqual(self.hub.replicas['sots-d3-resp']['pool:a'], '$XP_DATA/stage/sots-d3-resp')
+    def test_a_job_learns_where_its_data_is(self):
+        self.hub.op_stage(dict(register=dict(id='images', sha256='ab' * 32, bytes=1024, pool='pool:a', path='$XP_DATA/stage/images')), self.now)
+        paths = self.hub.task_stage_paths(self.submit('train', needs=['images']), 'a', 'pool:a')
+        self.assertEqual(paths, {'images': '$XP_DATA/stage/images'})
+        agent = new_agent(os.path.join(self.td, 'agent'), env={'XP_DATA': self.td})
+        env = agent.job_environment(dict(name='train', task='train', attempt='train~1', gpu='0', gpu_gib=4.0, cpu=2, stage_paths=paths,
+                                         wait_stage=['legacy-ds.v1', 'code:deadbeef']))
+        there = {'images': os.path.join(self.td, 'stage/images'), 'legacy-ds.v1': os.path.join(self.td, 'legacy-ds.v1')}
+        self.assertEqual(json.loads(env['XK_STAGE_PATHS']), there)
+        self.assertEqual({k: v for k, v in env.items() if k.startswith('XK_STAGE_') and k != 'XK_STAGE_PATHS'},
+                         {'XK_STAGE_IMAGES': there['images'], 'XK_STAGE_LEGACY_DS_V1': there['legacy-ds.v1']})
 
-        fake_snap = lambda _p: dict(hosts={'node-alpha': {'pool': 'pool:alpha'}}, artifacts={})
-        self.assertEqual(
-            staging.resolve_pool(argparse.Namespace(pool=None, path='phd-data/sm/raw', remote=None, allow_unknown_pool=False), snap_fn=fake_snap),
-            'pool:drive',
-        )
-        self.assertEqual(
-            staging.resolve_pool(argparse.Namespace(pool='auto', path='/data/x', remote='user@node-alpha-direct', allow_unknown_pool=False), snap_fn=fake_snap),
-            'pool:alpha',
-        )
-        # 12-02: client delegates authoritative unknown-pool rejection to hub (which knows shared pools)
-        self.assertEqual(
-            staging.resolve_pool(argparse.Namespace(pool='pool:alph', path='/data/x', remote=None, allow_unknown_pool=False), snap_fn=fake_snap),
-            'pool:alph',
-        )
-        prod_snap = lambda _p: dict(hosts={'hub-host': {'pool': 'pool:hub'}, 'node-a': {'pool': 'pool:alpha'}})
-        for pl in ('pool:hub', 'pool:alpha-shared'):
-            self.assertEqual(staging.resolve_pool(argparse.Namespace(pool=pl, path='/x', remote=None, allow_unknown_pool=False),
-                                                      snap_fn=prod_snap), pl)
-        self.assertEqual(staging.resolve_pool(argparse.Namespace(pool='auto', path='/x', remote='node-a', allow_unknown_pool=False),
-                                                  snap_fn=prod_snap), 'pool:alpha')
+    def test_in_which_pool_a_path_is(self):
+        """`xctl stage register ID PATH` without `--pool`."""
+        nodes = {'laptop': 'pool:local', 'colab': 'pool:drive', 'gpu01': 'pool:lab', '192.0.2.5': 'pool:five', '192.0.2.6': 'pool:six', 'big': 'pool:nas', 'big-2': 'pool:nas'}
+        ssh_of = {'laptop': None, 'colab': None, 'gpu01': 'me@gpu01.lab.example', '192.0.2.5': '192.0.2.5', '192.0.2.6': '192.0.2.6', 'big': 'login', 'big-2': 'login'}
+        with mock.patch.object(staging.hub_api, 'get', lambda path: {'hosts': {node: {'pool': pool} for node, pool in nodes.items()}}), \
+                mock.patch.object(staging.cluster_json, 'ssh_aliases', lambda: ssh_of), mock.patch.object(staging.socket, 'gethostname', lambda: 'GPU01.lab.example'):
+            for path, remote, pool in (('/data/x', None, 'pool:local'), ('/data/x', 'me@gpu01.lab.example', 'pool:lab'), ('/data/x', 'gpu01', 'pool:lab'),
+                                       ('/data/x', 'you@gpu01.lab.example', 'pool:lab'), ('/data/x', '192.0.2.6', 'pool:six'), ('/data/x', 'login', 'pool:nas'),
+                                       ('/data/x', 'laptop', 'pool:local'), ('x-sched/raw.tar', None, 'pool:drive'), ('x-sched/raw.tar', 'gpu01', 'pool:lab')):
+                with self.subTest(path=path, remote=remote):
+                    self.assertEqual(staging.pool_of_path(path, remote), pool)
+            for elsewhere in ('elsewhere', '192.0.2.7', 'gpu01.other.example'):
+                with self.assertRaisesRegex(SystemExit, 'Cannot tell in which pool /data/x is. Add --pool with one of: pool:drive, pool:five, pool:lab, '):
+                    staging.pool_of_path('/data/x', elsewhere)
+            os.makedirs(os.path.join(self.td, 'x-sched/raw'))
+            self.addCleanup(os.chdir, os.getcwd())
+            os.chdir(self.td)
+            self.assertEqual(staging.pool_of_path('x-sched/raw'), 'pool:local', 'a directory here, and not the one on Drive')
+            for ssh_of in ({}, {'gpu01': None}):                          # only the Hub's computer has cluster.json
+                self.assertEqual(staging.pool_of_path('/data/x'), 'pool:lab')
 
-        t = self.submit('sots-p2r2-d3', '#!/usr/bin/env bash\necho "$XK_STAGE_SOTS_D3_RESP"\n',
-                      line='sm', gpu_gib=4.0, needs=['sots-d3-resp'])
-        sp = self.hub.task_stage_paths(t, 'a', 'pool:a')
-        self.assertEqual(sp, {'sots-d3-resp': '$XP_DATA/stage/sots-d3-resp'})
+    def test_data_here_and_on_other_nodes(self):
+        """`xctl stage register ID PATH --remote NODE`, with the name of the node or its SSH host."""
+        folder = Path(self.td, 'sets/images')
+        write(str(folder / 'a.txt'), 'seven b')
+        servers, run = [], relay_runner.Runner.run
 
-        xp_data = os.path.join(self.td, 'xp_data_dir')
-        os.makedirs(xp_data, exist_ok=True)
-        ag = new_agent(os.path.join(self.td, 'agent'), env={'XP_DATA': xp_data})
-        env = ag.job_environment(dict(
-            name='sots-p2r2-d3', task='sots-p2r2-d3', attempt='sots-p2r2-d3~1',
-            gpu='0', gpu_gib=4.0, cpu=2, stage_paths=sp,
-            wait_stage=['legacy-ds.v1', 'code:deadbeef'],
-        ))
-        self.assertEqual(env['XK_STAGE_SOTS_D3_RESP'], os.path.join(xp_data, 'stage/sots-d3-resp'))
-        self.assertEqual(env['XK_STAGE_LEGACY_DS_V1'], os.path.join(xp_data, 'legacy-ds.v1'))
-        self.assertNotIn('XK_STAGE_CODE_DEADBEEF', env)
-        parsed = json.loads(env['XK_STAGE_PATHS'])
-        self.assertEqual(parsed, {
-            'legacy-ds.v1': os.path.join(xp_data, 'legacy-ds.v1'),
-            'sots-d3-resp': os.path.join(xp_data, 'stage/sots-d3-resp'),
-        })
+        def run_here(runner, argv, **how):
+            servers.append(argv[-2] if argv[0] == 'ssh' else None)
+            return run(runner, ['bash', '-c', argv[-1]], **how)
+
+        def register(path, remote=None, **said):
+            usual = dict(id='images', pool='pool:lab', privacy='normal', kind='dataset', whitelist=None, allow_unknown_pool=False, force=False)
+            return staging.register(argparse.Namespace(**{**usual, **said}, path=str(path), remote=remote))
+        with mock.patch.object(staging.cluster_json, 'ssh_aliases', lambda: {'laptop': None, 'gpu01': 'me@gpu01.lab.example'}), \
+                mock.patch.object(relay_runner.Runner, 'run', run_here), mock.patch.object(staging.hub_api, 'post', lambda path, body: body['register']), \
+                mock.patch.object(staging, 'pool_of_path', lambda path, remote: f'the pool of {remote}'):
+            for data in (folder, folder / 'a.txt'):
+                for node in (None, 'gpu01', 'me@gpu01.lab.example', 'elsewhere', 'laptop'):
+                    said = register(data, node)
+                    self.assertEqual((said['path'], said['bytes'], said['sha256']), (os.path.abspath(data), 7, A.tree_sha256(str(data))))
+            self.assertEqual(servers, ['me@gpu01.lab.example', 'me@gpu01.lab.example', 'elsewhere', None] * 2)
+            self.assertEqual([register(folder, 'gpu01', pool=pool)['pool'] for pool in (None, 'auto', 'pool:a')], ['the pool of gpu01', 'the pool of gpu01', 'pool:a'])
+            self.assertRaisesRegex(SystemExit, 'There is no gone on this computer.*--remote NODE', register, 'gone')
+            self.assertRaisesRegex(SystemExit, 'Cannot read gone on gpu01: no such file or directory$', register, 'gone', 'gpu01')
+            with mock.patch.dict(os.environ, HOME=self.td):
+                self.assertEqual(register('~/sets/images', 'gpu01')['path'], os.path.abspath(folder), 'the home directory of that node')
+            self.assertEqual(register('mydata/images.tar/', pool='pool:drive', whitelist='pool:a,pool:b'),
+                             dict(id='images', privacy_tier='normal', kind='dataset', pool='pool:drive', whitelist=['pool:a', 'pool:b'], allow_unknown_pool=False, path='mydata/images.tar', bytes=0, sha256=''))
+            self.assertRaisesRegex(SystemExit, '~/images.tar is a path on this computer. One on Drive', register, '~/images.tar', pool='pool:drive')
+
+    def test_results_that_are_on_drive(self):
+        """`xctl stage pull-run JOB --out DIR`"""
+        drive, program = Path(self.td, 'drive'), fake_rclone.install(self.td, 50)
+        write(os.path.join(self.td, 'out/metrics.json'), '{"acc": 0.9}')
+        (drive / 'runs').mkdir(parents=True)
+        for name, mode in (('a.tar.gz', 'w:gz'), ('b.tar', 'w')):
+            with tarfile.open(drive / 'runs' / name, mode) as packed:
+                packed.add(os.path.join(self.td, 'out'), 'out')
+        job, answer = self.submit('train'), lambda path: hub_why.show(self.hub, path.removeprefix('/v1/task/'))
+        pull = lambda to: staging.pull_run(argparse.Namespace(task='train', out=os.path.join(self.td, to), rclone_conf=None))
+        with mock.patch.object(staging.hub_api, 'get', answer), mock.patch.dict(os.environ, XK_RCLONE=program[0], XK_RCLONE_CONF=program[1], FAKE_DRIVE=str(drive)):
+            for state, said in ((None, '. .*drive_auto_archive_runs'), (dict(state='archiving'), ' yet$'), (dict(state='archive_failed', err='quota'), '. The copy failed: quota$')):
+                job.hdr['drive_archive'] = state
+                self.assertRaisesRegex(SystemExit, f'The outputs of train are not on Google Drive{said}', pull, 'new')
+            for name, to in (('a.tar.gz', 'a'), ('b.tar', 'b')):
+                job.hdr['drive_archive'] = dict(state='archived', path=f'runs/{name}')
+                self.assertEqual(pull(to), dict(task='train', archive=f'runs/{name}', out=os.path.join(self.td, to), ok=True))
+            job.hdr['drive_archive']['path'] = 'runs/gone.tar'
+            self.assertRaisesRegex(SystemExit, 'failed to pull runs/gone.tar', pull, 'gone')
+            with mock.patch.object(staging.google_drive, 'environment', return_value={'HTTPS_PROXY': 'http://proxy:8080'}), mock.patch.object(staging.subprocess, 'run') as run:
+                run.return_value.returncode = 0
+                pull('c')
+            self.assertEqual(run.call_args.kwargs['env'], {'HTTPS_PROXY': 'http://proxy:8080'})
+        self.assertEqual([Path(self.td, to, 'out/metrics.json').read_text() for to in 'ab'], ['{"acc": 0.9}'] * 2)
 
     def test_stage_bundle_refreshes_mtime_and_recovers_from_tmpwatch_eviction(self):
         td = new_folder(self)

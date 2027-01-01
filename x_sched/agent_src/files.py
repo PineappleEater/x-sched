@@ -19,7 +19,7 @@ def fsha(path: str) -> str:
 
 
 def _read_text(path) -> str:
-    with open(path, encoding='utf-8') as f:
+    with open(os.path.expanduser(path), encoding='utf-8') as f:       # the settings of a node name files, too
         return f.read()
 
 
@@ -112,8 +112,7 @@ def tree_sha256(path: str) -> str:
 
 def _read_json(path, default=None):
     try:
-        with open(path) as f:
-            return json.load(f)
+        return json.loads(_read_text(path))
     except (OSError, ValueError):
         return default
 

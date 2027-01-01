@@ -9,6 +9,7 @@ import re
 import sys
 import tarfile
 
+from ..cluster import cluster_json
 from ..kernel import workdir
 from ..kernel.agent import dir_id, link_dir
 from ..kernel.schema import header
@@ -126,7 +127,7 @@ def ship_code(specs, root=None, say=lambda text: print(text, file=sys.stderr)):
             jobs.append((sp, h))
     if not jobs or os.environ.get('XK_NO_CODE_SHIP'):
         return specs
-    has_perf_kit, place = os.path.isdir(os.path.join(root, 'tools', 'perf_kit')), workdir.place(root, work, os.path.join(hub_api.state_dir(), 'places.json'))
+    place = workdir.place(root, work, os.path.join(cluster_json.state_dir(), 'places.json'))
     results = {sp.get('name'): workdir.placed(dict(place=place), h.get('outputs') or ()) for sp, h in jobs}
     results.update(parent_outputs({p for _, h in jobs for p in h.get('after') or () if p not in results}))
     plan, left_out, prefix, cache = [], {}, place and place + '/', {}
@@ -148,8 +149,6 @@ def ship_code(specs, root=None, say=lambda text: print(text, file=sys.stderr)):
         old = {f for f in used['paths'] if f in mine + others or not f.lower().endswith(SOURCE_EXT) and any(
             code_files.below(f, out) for out in (others if f in used['settings'] else mine + others))}
         paths = list(dict.fromkeys(code + small + [f for f in sorted(used['paths'], key=lambda f: f not in used['scripts']) if f not in old]))
-        if has_perf_kit and 'tools/perf_kit' not in paths and code_trace.uses_perf_kit(script, paths, root):
-            paths.append('tools/perf_kit')
         dirs = sorted({os.path.dirname(f) for f in used['paths'] if '/' in f and f.lower().endswith(SOURCE_EXT)})
         plan.append((sp, h, paths, used, dict(chosen=code, inputs=small, skip=mine + others, used=dirs)))
         left_out.update({f: 'below # outputs=' for f in old - used['maybe'] if f not in paths})

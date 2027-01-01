@@ -43,9 +43,9 @@ def placed(decisions):
 def busy_cluster():
     """50 GPUs in 10 nodes, 40 running jobs, and 1,000 that wait, 2 of 9 of them without a GPU."""
     rng = random.Random(7)
-    spec = [('hub-host', 'pool:hub-host', 1, 21, '24g', 16), ('cloud-4gpu', 'pool:4v', 4, 22, '24g', 60), ('vol', 'pool:vol', 8, 79.5, '80g', 96),
-            ('gpu-node-b', 'pool:qian', 6, 22, '24g', 99), ('gpu-cluster', 'pool:gpu-node-c', 8, 32, '32g', 226), ('gpu-node-c', 'pool:gpu-node-c', 2, 136, '141g', 231),
-            ('colab', 'pool:drive', 3, 22, 'l4', 8), ('vol-b', 'pool:vol', 8, 79.5, '80g', 96), ('cloud-4gpu-b', 'pool:4v', 4, 22, '24g', 60),
+    spec = [('hub-host', 'pool:hub-host', 1, 21, '24g', 16), ('cloud-4gpu', 'pool:cloud', 4, 22, '24g', 60), ('a800-node', 'pool:a800', 8, 79.5, '80g', 96),
+            ('gpu-node-b', 'pool:rtx', 6, 22, '24g', 99), ('gpu-cluster', 'pool:gpu-node-c', 8, 32, '32g', 226), ('gpu-node-c', 'pool:gpu-node-c', 2, 136, '141g', 231),
+            ('colab', 'pool:drive', 3, 22, 'l4', 8), ('a800-node-b', 'pool:a800', 8, 79.5, '80g', 96), ('cloud-4gpu-b', 'pool:cloud', 4, 22, '24g', 60),
             ('gpu-cluster-b', 'pool:gpu-node-c', 6, 32, '32g', 226)]
     hosts = [host(name, pool, cores) for name, pool, _, _, _, cores in spec]
     gpus = [gpu(name, i, vram, tier) for name, _, count, vram, tier, _ in spec for i in range(count)]

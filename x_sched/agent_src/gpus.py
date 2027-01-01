@@ -377,7 +377,8 @@ class GpuMixin:
                 row['acquire_cost'] = g['acquire_cost']
             mine = [j for j in self.jobs.values() if idx in _job_gpu_list(j)]
             s = (gs or {}).get(idx)
-            if gs is None or (gs and s is None):
+            # `telemetry_statusfile` has only the machines that are up. The others can be started when a job needs them
+            if gs is None or (gs and s is None and not (mode == 'reserve' and self.cfg.get('telemetry_statusfile'))):
                 row.update(state='down', why='nvidia-smi does not list this GPU' if gs else 'nvidia-smi does not work there'
                            + (f': {self.nvml_mismatch}. A restart of the machine usually helps' if getattr(self, 'nvml_mismatch', None) else ''))
             eff_ext = 0.0

@@ -155,6 +155,7 @@ class PageTests(PageCase):
         for choice in ('[data-metric="running"]', '[data-range="1h"]', '[data-step="60"]'):
             self.page.click("#section-trends " + choice)
             self.wait(f'#section-trends {choice}[aria-pressed="true"]')
+        self.page.until("import('/static/js/state.js').then(({ state }) => state.trends.step === 60 && state.trends.end - state.trends.begin < 4000)")        # the answer
         lines = len(self.texts("#trend-chart .trend-line"))
         self.page.click('#trend-table [data-series="gpu-node-a"] button')
         self.page.until(f"document.querySelectorAll('#trend-chart .trend-line').length === {lines - 1}")

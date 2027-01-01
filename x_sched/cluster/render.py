@@ -11,8 +11,7 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
-from ..gates import profiles as policy_profiles
-from . import cluster_json
+from . import cluster_json, profiles as policy_profiles
 
 
 def scaffold_cluster_doc(
@@ -96,6 +95,10 @@ class _Node:
         return self.said.get("gpus") or {}
 
     @property
+    def runs_on_colab(self) -> bool:
+        return not self.ssh and "colab" in (self.said.get("capabilities") or ())
+
+    @property
     def baseline_cards(self) -> int:
         n = self.said.get("baseline_cards")
         return int(n) if isinstance(n, int) and n > 0 else 0
@@ -143,8 +146,16 @@ def _read(doc: dict) -> _Cluster:
         pool = str(said.get("pool") or ("local" if name == control_host and not ssh else name)).strip()
         slot_mode = said.get("slot_mode") or defaults.get("slot_mode") or ("shared" if ssh else "owned")
         nodes[name] = _Node(name, said, ssh, _pool_id(pool), str(said.get("work") or ("~/workspace" if ssh else hub_work)), str(slot_mode))
-    return _Cluster(doc, Path(doc.get("state_dir") or "~/.xkernel").expanduser().resolve(), control_host, bind_host, hub_port,
+    return _Cluster(doc, cluster_json.state_dir_of(doc), control_host, bind_host, hub_port,
                     8791 if panel_port is None else int(float(panel_port)), hub_work, nodes)
+
+
+def _colab_agent(cluster: _Cluster) -> dict:
+    """What the agent of a node needs that has its jobs run on machines of Google Colab: how to start, use and stop one, and which are up."""
+    command, records = [sys.executable, "-m", "x_sched.kernel.colab"], cluster.state_dir / "colab"
+    return {"gpu_source": "", "gpus_file": str(records / "up.json"), "telemetry_statusfile": str(records / "gpu-status.json"), "release_idle_s": 600,
+            "acquire_cmd": shlex.join([*command, "acquire"]) + " {index}", "release_cmd": shlex.join([*command, "release"]) + " {index}",
+            "exec_wrapper": [*command, "run"]}
 
 
 def _agent_json(cluster: _Cluster, node: _Node) -> dict:
@@ -185,8 +196,9 @@ def _agent_json(cluster: _Cluster, node: _Node) -> dict:
         **{key: said.get(key) for key in ("tier", "gpu_total_gib", "sample_s", "job_machine", "code_sync")},
         "env": {str(k): str(v) for k, v in (said.get("env") or {}).items()},
     }
+    colab = _colab_agent(cluster) if node.runs_on_colab else {}
     # agent_extra: any other setting of the agent, like hub_extra for the Hub
-    return always | {k: v for k, v in if_set.items() if v not in (None, "", [], {})} | (said.get("agent_extra") or {})
+    return always | {k: v for k, v in if_set.items() if v not in (None, "", [], {})} | colab | (said.get("agent_extra") or {})
 
 
 def _read_policy(path: Path) -> dict:
@@ -283,6 +295,7 @@ def _hub_json(cluster: _Cluster, modes: dict[str, str], reconnect: str) -> dict:
         "listen": f"{cluster.bind_host}:{cluster.hub_port}",
         "db": str(cluster.state_dir / "hub.db"),
         "archive_dir": str(cluster.state_dir / "archive"),
+        "code_dir": str(cluster.state_dir / "code"),
         "policy_path": str(cluster.state_dir / "policy.json"),
         "control_host": cluster.control_host,
         "colab_relay_pool": control_pool,
@@ -304,6 +317,8 @@ def _hub_json(cluster: _Cluster, modes: dict[str, str], reconnect: str) -> dict:
     }
     if reconnect and (ssh_of := {name: node.ssh for name, node in nodes.items() if node.ssh}):
         hub.update(revive=dict.fromkeys(ssh_of, reconnect), revive_after_s=75, revive_backoff_s=[15, 300], ssh_of=ssh_of)
+    if doc.get("drive"):
+        hub["drive"] = section("drive")
     if doc.get("booking_quota_group"):
         hub["booking_quota_group"] = str(doc["booking_quota_group"])
     if doc.get("colab_deny_inputs"):
@@ -398,7 +413,8 @@ def render_cluster(doc_or_path: dict | str | os.PathLike[str], dry_run: bool = F
 
 # What x-sched keeps in its state directory. Anything else there means that the directory has another use as well.
 _STATE_DIRS = ("keys", "logs", "pids", "archive", "code")
-_STATE_NAMES = (*_STATE_DIRS, "*.json", "*.jsonl", "*.db*", "*.sqlite*", "*.lock", "env.sh", "agent.py*", "agent-*", "agents", "colab", "git-mirror")
+_STATE_NAMES = (*_STATE_DIRS, "*.json", "*.jsonl", "*.db*", "*.sqlite*", "*.lock", "env.sh", "hooks.py", "agent.py*", "agent-*", "agents", "colab", "efficiency",
+                "envs", "git-mirror", "guard", "_xpool")           # the last one is from 3.4
 
 
 def make_private(state_dir: Path) -> str:

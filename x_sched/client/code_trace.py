@@ -18,6 +18,7 @@ _CODE_STATIC_SKIP_DIRS = frozenset({
     'cache', 'checkpoints', 'ckpt', 'tmp', 'data', '__pycache__', '.git',
 })
 _CODE_STATIC_MAX_BYTES = 1024 * 1024
+MAX_MAYBE = 256                          # so many modules in all, and nobody follows the ones that a job may not need at all
 _STDLIB_NAMES = getattr(sys, 'stdlib_module_names', frozenset({
     'abc', 'argparse', 'ast', 'asyncio', 'base64', 'bisect', 'builtins', 'collections',
     'concurrent', 'contextlib', 'copy', 'csv', 'ctypes', 'dataclasses', 'datetime',
@@ -455,13 +456,14 @@ def _named_files(script, root_abs, cwd=''):
     return {**{kind: list(dict.fromkeys(files)) for kind, files in found.items()}, 'imports': imports}
 
 
-def trace_code(script, root_abs, declared_code=None, siblings=True, max_files=256, cwd='', cache=None):
+def trace_code(script, root_abs, declared_code=None, siblings=True, cwd='', cache=None):
     """Follow a job script to the local code it uses: scripts, settings files, imported modules and small files that they open.
 
     `siblings` adds the other modules next to each script and what they use, in case one is imported in a way that this cannot see. They are
     also in `maybe`. `refused`: {path: why} of files that the code reads and that are not sent. `cache`: a dict that calls for the same
     directory share, to read each file once."""
     out, queue, seen_py, seed_rels, shells, beside, cache = set(), [], set(), [], set(), [], {} if cache is None else cache
+    used = None                                                              # what the command certainly uses, once that is known
 
     def ignored(files):
         if (key := ('ignored', *sorted(files))) not in cache:
@@ -473,7 +475,7 @@ def trace_code(script, root_abs, declared_code=None, siblings=True, max_files=25
         if not nr or code_files.not_code(nr) or not os.path.isfile(os.path.join(root_abs, nr)):
             return
         out.add(nr)
-        if nr.endswith('.py') and nr not in seen_py and len(seen_py) < max_files:
+        if nr.endswith('.py') and nr not in seen_py and (used is None or len(seen_py) < MAX_MAYBE):
             seen_py.add(nr)
             queue.append(nr)
 
@@ -509,7 +511,7 @@ def trace_code(script, root_abs, declared_code=None, siblings=True, max_files=25
                 enqueue(f)
 
     unresolved_raw, broken_sys, read, sure, written, kept = [], [], {}, set(), set(), {}
-    qi, used = 0, None                                                       # what the command certainly uses, once that is known
+    qi = 0
     while qi < len(queue) or used is None:
         if qi == len(queue):
             used = set(out)
@@ -563,11 +565,11 @@ def trace_code(script, root_abs, declared_code=None, siblings=True, max_files=25
                 unresolved=unresolved_raw, broken_sys=broken_sys)
 
 
-def analyze_code_imports(script, root, declared_code=None, max_files=256, cache=None):
+def analyze_code_imports(script, root, declared_code=None, cache=None):
     """Recursively analyze imports, sys.path sibling directories, and small static config files via AST;
     returns dict(paths=[...], scripts=[...], settings=[...], unresolved=[dict(src, module, candidate, hint), ...])."""
     root_abs = os.path.abspath(root or os.getcwd())
-    seen = trace_code(script, root_abs, declared_code, max_files=max_files, cache=cache)
+    seen = trace_code(script, root_abs, declared_code, cache=cache)
     out, seed_rels, unresolved_raw, broken_sys = (seen[k] for k in ('paths', 'seeds', 'unresolved', 'broken_sys'))
     warnings = []
     seen_warn = set()
@@ -654,36 +656,3 @@ def check_code_imports(specs, root=None):
         for u in res['unresolved']:
             warns.append(dict(u, job=name, hint=f"{name}: {u['hint']}"))
     return warns
-
-
-def uses_perf_kit(script, paths, root):
-    """Return True if the job script or any packed .py file references perf_kit, so tools/perf_kit is bundled automatically."""
-    if 'perf_kit' in (script or ''):
-        return True
-    checked = 0
-    for rel in paths or ():
-        p = os.path.join(root, str(rel).strip().strip('/'))
-        if os.path.isfile(p) and p.endswith('.py'):
-            try:
-                if 'perf_kit' in open(p, encoding='utf-8', errors='ignore').read(65536):
-                    return True
-            except OSError:
-                pass
-            checked += 1
-            if checked >= 64:
-                break
-        elif os.path.isdir(p):
-            for d, ds, fs in os.walk(p):
-                ds[:] = [x for x in ds if not code_files.CODE_CACHE.search(os.path.relpath(os.path.join(d, x), root) + '/')]
-                for f in fs:
-                    if not f.endswith('.py'):
-                        continue
-                    try:
-                        if 'perf_kit' in open(os.path.join(d, f), encoding='utf-8', errors='ignore').read(65536):
-                            return True
-                    except OSError:
-                        pass
-                    checked += 1
-                    if checked >= 64:
-                        return False
-    return False

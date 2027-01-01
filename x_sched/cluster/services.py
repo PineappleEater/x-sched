@@ -24,6 +24,7 @@ class Services:
                           "XK_KEY_FILE": str(self.admin_key)}
         # Hub and dashboard are started with `python -m x_sched...`: make the package importable from a plain checkout too. The agent is a single
         # file and does without. Its jobs inherit its variables, and would import the packages that are installed next to x-sched, not their own.
+        # The jobs for Colab do not run here, but the program that sends them does.
         pkg_root = str(Path(__file__).resolve().parents[2])
         inherited = [x for x in self.child_env.get("PYTHONPATH", "").split(os.pathsep) if x and x != pkg_root]
         self.module_env = {**self.child_env, "PYTHONPATH": os.pathsep.join([pkg_root] + inherited)}
@@ -149,7 +150,8 @@ class Services:
                 daemons.stop_and_wait(cur_pid)
             started[h] = 0
             if status != "already_running":
-                started[h], cur_pid = time.time(), daemons.spawn_daemon(cmd, self.logs_dir / f"agent-{h}.log", pid_file, env=self.child_env, digest=digest)
+                env = self.module_env if "colab" in ((ncfg or {}).get("capabilities") or ()) else self.child_env
+                started[h], cur_pid = time.time(), daemons.spawn_daemon(cmd, self.logs_dir / f"agent-{h}.log", pid_file, env=env, digest=digest)
                 job_env.remember(self.state_dir / "agent-env.json", self.child_env)
             agents[h] = {"host": h, "mode": "local", "ok": True, "status": status, "pid": cur_pid}
         return agents, started

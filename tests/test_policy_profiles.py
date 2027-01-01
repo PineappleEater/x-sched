@@ -20,8 +20,8 @@ from support.hubs import new_hub
 
 from x_sched import cli
 from x_sched.client import checks
-from x_sched.cluster import cluster_json, deploy, render
-from x_sched.gates import profiles, registry
+from x_sched.cluster import cluster_json, deploy, profiles, render
+from x_sched.gates import registry
 from x_sched.gates.registry import Gate, GateRegistry, GateResult
 from x_sched.kernel import xctl
 

@@ -6,13 +6,10 @@ import json
 import os
 import re
 
+from ..cluster import cluster_json
+
 _TAG_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]*')
 _SHA256_RE = re.compile(r'[0-9a-f]{64}')
-
-
-def envs_root(cfg: dict) -> str:
-    """Directory holding envs/<tag>/{lock.txt,hosts.json}."""
-    return cfg.get('envs_dir') or os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'envs')
 
 
 def _sha(row: dict) -> str:
@@ -33,7 +30,7 @@ def per_host_lock_sha(cfg: dict, tag: str, host: str = '', expected_path: str = 
     """Verified lock_sha256 of one host from envs/<tag>/hosts.json, then import_machines per_host, or ''."""
     if not host or not tag or not _TAG_RE.fullmatch(str(tag)):
         return ''
-    row = _load(os.path.join(envs_root(cfg), tag, 'hosts.json')).get(host)
+    row = _load(os.path.join(cluster_json.envs_dir(cfg), tag, 'hosts.json')).get(host)
     if isinstance(row, dict) and row.get('status') == 'ok' and _sha(row):
         return _sha(row)
     imp = cfg.get('import_machines')
@@ -60,7 +57,7 @@ def lock_sha(cfg: dict, tag: str, *, host: str = '', expected_path: str = '', ca
     sha = per_host_lock_sha(cfg, tag, host=host, expected_path=expected_path)
     if sha:
         return sha
-    path = os.path.join(envs_root(cfg), tag, 'lock.txt')
+    path = os.path.join(cluster_json.envs_dir(cfg), tag, 'lock.txt')
     cache = {} if cache is None else cache
     try:
         st = os.stat(path)

@@ -1,33 +1,32 @@
 """The Colab machines: start, stop and count them, and keep to the budget of compute units.
 
-sessions.json in the directory of the executor says which ones are up. An outside module talks to Colab itself (`colab.bridge_module` in cluster.json)."""
+sessions.json in the directory of the executor says which ones are up. An outside module talks to Colab itself (`Backend`)."""
 from __future__ import annotations
 
 import contextlib
 import fcntl
+import hashlib
+import importlib
 import json
 import os
-import re
 import signal
+import socket
 import tempfile
 import time
+from datetime import datetime
 from pathlib import Path
 
 from ..cluster import cluster_json
 from . import hooks
 
-WS = Path(__file__).resolve().parents[2]
-STATE = Path(os.environ.get('XK_COLAB_DIR', os.path.expanduser('~/.xkernel/colab')))
-POLICY = Path(os.path.expanduser(os.environ.get('XK_POLICY_FILE')
-                                 or os.path.join(os.environ.get('XK_STATE_DIR') or '~/.xkernel', 'policy.json')))
-BALANCE = WS / '_dashboard/colab-tranches.json'
-CLAIMS = WS / '_xpool/colab-claims'
+SETTINGS = cluster_json.colab_settings()
+STATE = Path(os.environ.get('XK_COLAB_DIR') or os.path.join(cluster_json.state_dir(), 'colab'))
+POLICY = Path(os.path.expanduser(os.environ.get('XK_POLICY_FILE') or os.path.join(cluster_json.state_dir(), 'policy.json')))
 
 # Slot table: index -> (accelerator, usable VRAM GiB, CU/hour).
 SLOTS = {'0': ('L4', 22.0, 1.94), '1': ('L4', 22.0, 1.94), '2': ('A100', 38.0, 6.73)}
 HIGH = ('A100', 'G4', 'H100')
 IDLE_RELEASE_S = 600                    # Release VM after 10 min with no active job or GPU load
-_COLAB_CFG = cluster_json.colab_settings()
 
 
 def now():
@@ -87,7 +86,7 @@ def sessions():
 
 
 def write_gpu_status(s, hb_idx=None, hb=None):
-    """Write measured Colab VM GPU metrics to ~/.xkernel/colab/gpu-status.json for agent telemetry and receipts."""
+    """Write measured Colab VM GPU metrics to gpu-status.json for agent telemetry and receipts."""
     p = STATE / 'gpu-status.json'
     cur = (read_json(p, {}) or {}).get('gpus') or {}
     gpus = {}
@@ -130,22 +129,18 @@ def log_op(what, gpu='', job=''):
     hooks.audit_log('xkernel-colab', what, where='colab', gpu=str(gpu), job=job)
 
 
-_MODULE_NAME = re.compile(r'[A-Za-z_][\w.]*')
-
-
-def _deployment_module(key, default):
-    """Import a deployment-provided helper module named in cluster.json `colab.<key>` (must be on PYTHONPATH)."""
-    import importlib
-    name = str(_COLAB_CFG.get(key) or default)
-    if not _MODULE_NAME.fullmatch(name):
-        raise ImportError(f'invalid colab.{key} module name: {name!r}')
-    return importlib.import_module(name)
-
-
 class Backend:
-    """Thin wrapper around the deployment-provided Colab CLI bridge module (cluster.json colab.bridge_module, default colab_bridge)."""
+    """The connection to Colab: class `ColabBackend` of the module that `colab.bridge_module` in cluster.json names (`colab_bridge` by default).
+    x-sched does not come with one. The module has to be on the PYTHONPATH of the agent, and the class needs the methods that are called here."""
     def __init__(self):
-        self.b = _deployment_module('bridge_module', 'colab_bridge').ColabBackend(WS)
+        name = SETTINGS['bridge_module']
+        try:
+            bridge = importlib.import_module(name)
+        except ModuleNotFoundError as e:
+            if e.name != name.partition('.')[0]:
+                raise
+            raise SystemExit(f'x-sched has no connection to Colab of its own. It needs a Python module {name} for that (docs/configuration.md#colab).') from None
+        self.b = bridge.ColabBackend(Path(os.path.expanduser(cluster_json.hub_work_default())))
 
     def sessions(self):
         return self.b.sessions()
@@ -183,7 +178,7 @@ def gate(idx, live_balance=None, s=None, t=None):
     floor = float(p.get('cu_floor', 100))
     lead_days = float(p.get('exhaust_lead_days', 10.0))
     gpu, _, rate = SLOTS[idx]
-    st = read_json(BALANCE, {}) or {}
+    st = read_json(SETTINGS['balance_file'], {}) or {}
     for tr in st.get('tranches') or ():
         try:
             if float(tr.get('remaining_cu') or 0) <= 1e-6:
@@ -191,11 +186,8 @@ def gate(idx, live_balance=None, s=None, t=None):
             exp_s = str(tr.get('expires_at') or '')
             if not exp_s:
                 continue
-            from datetime import datetime, timedelta, timezone
-            dt = datetime.fromisoformat(exp_s.replace('Z', '+00:00'))
-            if dt.tzinfo is None:
-                dt = dt.replace(tzinfo=timezone(timedelta(hours=8)))
-            if (dt.timestamp() - lead_days * 86400.0 - t) / 86400.0 <= 14.0:
+            ends = datetime.fromisoformat(exp_s.replace('Z', '+00:00')).timestamp()          # without a zone it is the one of this computer
+            if (ends - lead_days * 86400.0 - t) / 86400.0 <= 14.0:
                 floor = 0.0
                 break
         except (ValueError, TypeError):
@@ -219,7 +211,7 @@ def gate(idx, live_balance=None, s=None, t=None):
 def claim_write(ent, line='xkernel', job='(idle, awaiting dispatch)', est_h=12.0, hb=None):
     if not ent.get('endpoint'):
         return
-    p = CLAIMS / (ent['endpoint'] + '.json')
+    p = Path(SETTINGS['claims_dir'], ent['endpoint'] + '.json')
     old = read_json(p, {}) or {}
     prev_hb = old.get('heartbeat') if isinstance(old.get('heartbeat'), dict) else {}
     merged_hb = dict(prev_hb)
@@ -245,13 +237,15 @@ def claim_write(ent, line='xkernel', job='(idle, awaiting dispatch)', est_h=12.0
 
 def claim_drop(ent):
     if ent.get('endpoint'):
-        try:
-            (CLAIMS / (ent['endpoint'] + '.json')).unlink()
-        except FileNotFoundError:
-            pass
+        Path(SETTINGS['claims_dir'], ent['endpoint'] + '.json').unlink(missing_ok=True)
 
 
 # ------------------------------------------------------------------ acquire / release
+def our_mark():
+    """How the names of our machines end. Another cluster may use the same account of Google."""
+    return '-' + hashlib.sha256(f'{socket.gethostname()}:{STATE.resolve()}'.encode()).hexdigest()[:6]
+
+
 def acquire(idx, be=None):
     idx = str(idx)
     if idx not in SLOTS:
@@ -272,7 +266,7 @@ def acquire(idx, be=None):
             print('gate:', why)
             log_op(f'Colab slot {idx} blocked: {why}', idx)
             return 3
-        name = f'xk-colab-{idx}-{int(now())}'
+        name = f'xk-colab-{idx}-{int(now())}{our_mark()}'
         s[idx] = dict(session=name, gpu=gpu, rate=rate, stage='allocating', started=now(), balance_before=u.get('balance_cu'))
         save_sessions(s)
     try:
@@ -397,13 +391,13 @@ def idle_s(ent, t=None):
 
 
 def reap(be=None):
-    """Safety net when hub/agent stops: terminate untracked xk-colab-* sessions and idle or driverless sessions."""
+    """Safety net when hub/agent stops: terminate our sessions that are in no record, and idle or driverless ones."""
     be = be or Backend()
     live = be.sessions()
     s, t, out = sessions(), now(), []
     known = {v['session'] for v in s.values()}
     for x in live:
-        if x['name'].startswith('xk-colab-') and x['name'] not in known:
+        if x['name'].startswith('xk-colab-') and x['name'].endswith(our_mark()) and x['name'] not in known:
             out.append((x['name'], be.stop(x['name'], x.get('endpoint'))))
     for idx, ent in list(s.items()):
         alive = drivers_alive(ent)

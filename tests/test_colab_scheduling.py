@@ -278,7 +278,7 @@ class ProviderTests(unittest.TestCase):
 
         # 2. prepare_run injects Colab script headers, path aliases, drive_inputs, and clears local env fields
         hub.artifacts['ds-pub'] = Artifact('ds-pub', bytes=1024, privacy_tier='normal')
-        hub.replicas['ds-pub'] = {COLAB_POOL: 'gdrive:data/pub@pub_mount'}
+        hub.replicas['ds-pub'] = {COLAB_POOL: 'sets/pub.tar.zst@pub_mount'}
         Path(os.path.join(td, 'helper.txt')).write_text('ok')
         t = Task(
             id='job-1',
@@ -309,7 +309,7 @@ class ProviderTests(unittest.TestCase):
         self.assertEqual(prepared['env'], '')
         self.assertEqual(prepared['env_sha'], '')
         self.assertEqual(prepared['env_path'], '')
-        self.assertEqual(prepared['drive_inputs'], ['gdrive:data/pub:data/pub_mount'])
+        self.assertEqual((prepared['drive_inputs'], prepared['stage_paths']), (['sets/pub.tar.zst:data/pub_mount'], {'ds-pub': 'data/pub_mount'}))
         self.assertIn('helper.txt', prepared['needs_files'])
         self.assertIn('# xk_code=src', prepared['script'])
         self.assertIn('# xk_code_sha=abc123', prepared['script'])

@@ -32,6 +32,7 @@ Parsing rules (`x_sched/kernel/schema.py:header()`):
 |---|---|---|---|
 | `# line=` | `str` | `"unassigned"` | Project line for fair-share weights and `line_home` routing. |
 | `# card=` | `str` | `""` | Optional experiment or tracking tag displayed in the dashboard and alerts. |
+| `# issuer_session=`, `# issuer_label=`, `# submitted_via=` | `str` | found out | Who submits the job, for the dashboard: the coding agent with its session, such as `claude:<session id>`, the same for people to read, and `direct`, `mcp` or `manual`. x-sched takes them from `--issuer` or from the variables that coding agents set. Without either it is your user name. |
 | `# kind=` | `str` | `""` | Workload class: `train-small`, `train-large`, `eval`, `llm-serve`, `cpu`, or `api`. Optional under `policy_profile="default"`; required under `strict-lab`. |
 | `# priority=` | `int` | `5` | Integer priority (lower number = higher priority; typical range `0`–`10`). |
 | `# filler=` | `0 \| 1` | `0` | Marks a low-priority backfill job eligible for preemption by non-filler work. |
@@ -59,7 +60,7 @@ Parsing rules (`x_sched/kernel/schema.py:header()`):
 |---|---|---|---|
 | `# after=` | `list[str]` | `[]` | Upstream task IDs that must finish (`done`) before this task enters the ready queue. |
 | `# dep_local=` | `0 \| 1` | auto | Whether to prefer the parent task's storage pool (`1` by default when `# after=` is set without `# anywhere=`, except for automatically detected pure logic-gate parents). |
-| `# needs=` | `list[str]` | `[]` | Registered dataset or artifact IDs required before launch (staged across pools if missing locally). |
+| `# needs=` | `list[str]` | `[]` | [Registered data](concepts.md#data) that the job reads. It runs on a node that has all of them, or gets copies first. `$XK_STAGE_<ID>` is where they are. |
 | `# workdir=` | `str` | current directory | Directory to run in, like `x-sched run -C`. The node must have it ([details](concepts.md#10-where-a-job-runs)). Cannot be combined with the headers below that name files. |
 | `# venv=` | `str` | active one | Virtual or conda environment to use with `# workdir=` and `x-sched run`. Relative paths start at the job's directory. |
 | `# needs_files=` | `list[str]` | `[]` | Relative paths under `$XP_WORK` required before launch (must not start with `/` or contain `..`). |
@@ -67,7 +68,7 @@ Parsing rules (`x_sched/kernel/schema.py:header()`):
 | `# elastic_yield=` | `0 \| 1` | `0` | The job saves a checkpoint and makes room when somebody else needs the GPU ([details](operations.md#cooperative-checkpoints)). Needs `# resumable=1` and one `# checkpoint_files=`. |
 | `# code=` | `list[str]` | `[]` | Paths to send with the job besides the files that the script uses, relative to the directory you submit from (`.` for the whole project, [details](concepts.md#10-where-a-job-runs)). |
 | `# code_sha=` | `str` | `""` | SHA-256 of an already-uploaded code tarball (usually populated by `xctl submit`). |
-| `# env=` | `str` | `""` | Locked Python environment tag under `envs/<tag>/` (rebuilt or staged automatically as `env:<tag>`). |
+| `# env=` | `str` | `""` | The [environment](concepts.md#environments) to run in: its Python is the first on `PATH`, and `$XP_PY`. |
 | `# outputs=` | `list[str]` | `[]` | Files or directories that the job writes, relative to the directory it runs in. When the job has ended with exit code 0, x-sched looks for a new file in each of them, copies them to `# home=`, and lets jobs that come `--after` this one use them. Files of earlier jobs in the same directory do no harm. Jobs that run at the same time need directories of their own, such as `results/run1`: x-sched copies a directory as it is when a job ends, also files that another job has not finished. If something is missing, the job ends as `outputs_missing`, and `x-sched why` says what. `# outputs=none`: the job writes nothing that matters. |
 | `# output_key=` | `str` | `""` | Optional logical artifact key for task outputs when `# outputs=` is empty. |
 | `# home=` | `str` | `""` | Node (or pool) that gets a copy of the outputs, for example your laptop. If you submitted the job there, they arrive in your project, else in the project's directory in the workspace. x-sched never replaces a file there: if another version exists, `x-sched why` names it and says how to go on. Default: `line_home[line]` in `cluster.json`. Without either, the outputs stay on the node that ran the job. |
@@ -127,6 +128,7 @@ When `agent.py` launches an attempt, it exports the following environment variab
 | `XP_CPU`, `XP_CPU_DECLARED` | `"8"`, `"8"` | Effective granted CPU cores and originally declared cores (also sets `OMP_NUM_THREADS`, `MKL_NUM_THREADS`, `OPENBLAS_NUM_THREADS`, `TORCH_NUM_THREADS`, `OMP_WAIT_POLICY=PASSIVE`, `TOKENIZERS_PARALLELISM=false`). |
 | `XP_WORK`, `XP_MACHINE`, `XP_JOB`, `XP_JOB_BASE` | `"/data/ws"`, `"gpu01"`, `"train-f0"`, `"train-f0"` | Directory the job runs in ([details](concepts.md#10-where-a-job-runs)), host identity, task name, and base job name. |
 | `XK_TASK`, `XK_ATTEMPT` | `"train-f0"`, `"train-f0~1"` | Task ID and current attempt ID. |
+| `XK_STAGE_<ID>`, `XK_STAGE_PATHS` | `XK_STAGE_IMAGES_V2="/data/images"` | Where the data in `# needs=` is on this node. The ID is in capitals, with `_` for other characters (`# needs=images-v2`). `XK_STAGE_PATHS` has all of them as JSON, by their IDs. |
 | `XP_LOCAL_HOST` | `"127.0.0.1"` | Address for a server that only this node uses. On WSL2 with mirrored networking it is `127.0.0.2`. |
 | `XK_YIELD_FILE`, `XK_RESUME_FROM` | paths | Only with `# elastic_yield=1`: the file whose presence asks for a checkpoint, and the checkpoint to continue from, or an empty string ([details](operations.md#cooperative-checkpoints)). |
 | `JOB_PROGRESS`, `XK_CHECKPOINT_FILE`, `XP_PEAK_FILE` | `~/.xkernel/agent-.../progress/...json` | Paths for optional structured progress, checkpoint, and peak-memory reporting. |
@@ -151,5 +153,5 @@ set -euo pipefail
 torchrun --nproc_per_node="${XP_GPUS}" \
   --master_addr="${MASTER_ADDR}" \
   --master_port="${MASTER_PORT}" \
-  src/train.py --config configs/vit.yaml --out runs/vit-ddp-s0
+  src/train.py --config configs/vit.yaml --data "${XK_STAGE_IMAGENET_SUBSET}" --out runs/vit-ddp-s0
 ```

@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tarfile
 
+from ..cluster import cluster_json
 from ..kernel.agent import DATA
 from ..kernel.secret_names import BACKUP, SOURCE_EXT, is_secret, looks_secret
 from . import hub_api
@@ -18,8 +19,8 @@ from . import hub_api
 
 def _code_exclude():
     """`code_exclude` as it is in cluster.json now. A mistake in that file must not send what the user wants to keep here."""
-    path = os.path.expanduser(os.environ.get('XK_CLUSTER_CONFIG') or os.path.join(hub_api.state_dir(), 'cluster.json'))
-    if not os.path.isfile(path):
+    path = cluster_json.find_cluster_config()
+    if path is None:
         return hub_api.client_file().get('code_exclude') or ()
     try:
         return hub_api.read_settings(path, os.stat(path).st_mtime_ns).get('code_exclude') or ()
@@ -169,7 +170,7 @@ def pack_code(paths, root, left_out=None, chosen=(), inputs=(), skip=(), used=()
     file itself or is below a directory in `inputs`, one that only looks like a secret if it is in `chosen`. What is found below a path
     or pattern in `skip` is a result and not packed, except for source code in the directories `used`, such as `models/net.py`.
     `left_out` collects {path: why} of what stays behind."""
-    root_abs, home, state = os.path.abspath(root), os.path.realpath(os.path.expanduser('~')), os.path.join(os.path.realpath(hub_api.state_dir()), '')
+    root_abs, home, state = os.path.abspath(root), os.path.realpath(os.path.expanduser('~')), os.path.join(os.path.realpath(cluster_json.state_dir()), '')
     top, real_dirs = os.path.realpath(root_abs), {}
 
     def reason(rel, named):

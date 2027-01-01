@@ -83,6 +83,15 @@ class MemoryTests(GuardCase):
         self.assertEqual(len(self.log), 1)
         self.assertIn('Marked GPU family idle train: train-f0 @gpu-node-a/0 gpu_busy=0.05', self.log[0])
 
+    def test_the_files_of_version_3_4(self):
+        old = os.path.join(self.ws, '_xpool', 'perf')
+        os.makedirs(old)
+        gpu_idle_guard._write(os.path.join(old, 'perf_auto_holds.json'), {'train': dict(families=['train'])})
+        for _ in range(2):
+            self.tick({})
+            self.assertEqual(self.recall('perf_auto_holds'), {'train': dict(families=['train'])}, 'it still knows which holds are its own')
+            self.assertEqual(os.listdir(self.ws), ['guard'])
+
     def test_old_alerts_are_forgotten(self):
         jobs, tasks = {'a': att('train-f0', None, 21.0)}, {'train-f0': dict(gpu_gib=0, line='vision')}
         self.tick(jobs, tasks=tasks)
