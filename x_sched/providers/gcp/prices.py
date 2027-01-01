@@ -98,9 +98,7 @@ class TaskSpec:
     disk_gb: float = 100.0
     disk_type: str = 'pd-balanced'
     est_egress_gb: float = 2.0
-    privacy_tier: str = 'tier2'
-    is_clinical: bool = False
-    sealed: bool = False
+    privacy_tier: str = 'normal'
     resumable: bool = True
     preferred_regions: tuple[str, ...] = ()
     allowed_accounts: tuple[str, ...] = ()

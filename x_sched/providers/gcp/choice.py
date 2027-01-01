@@ -8,9 +8,6 @@ from typing import Any
 from .budget import AccountConfig, GcpBudgetLedger, day_key, month_key, pacific_date
 from .prices import CostBreakdown, GpuOffering, RegionQuota, TaskSpec, ZoneCapacity, estimate_all_in_cost
 
-ALLOWED_PRIVACY_TIERS = frozenset({'public', 'tier2', 'normal'})
-FORBIDDEN_PRIVACY_TIERS = frozenset({'tier0', 'tier1', 'clinical', 'restricted', 'sealed'})
-
 
 @dataclass(frozen=True)
 class CandidateDecision:
@@ -35,10 +32,7 @@ class RejectionRecord:
 
 
 def check_task_privacy(task: TaskSpec) -> str | None:
-    tier = str(task.privacy_tier or '').strip().lower()
-    if task.is_clinical or task.sealed or tier in FORBIDDEN_PRIVACY_TIERS or tier not in ALLOWED_PRIVACY_TIERS:
-        return f'privacy_tier_blocked: GCP only allows public/Tier-2 non-clinical tasks (got tier={tier!r}, clinical={task.is_clinical}, sealed={task.sealed})'
-    return None
+    return None if task.privacy_tier == 'normal' else f'privacy_tier_blocked: only tasks with the privacy tier `normal` may go to Google Cloud, not {task.privacy_tier!r}'
 
 
 @dataclass(frozen=True)

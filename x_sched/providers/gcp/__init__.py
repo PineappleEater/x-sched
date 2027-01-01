@@ -14,8 +14,8 @@ Safety invariants:
   cloud APIs in dry-run mode.
 - GCP Budgets are alert-only signals (ingested to raise a local spend floor), never hard caps.
 - Projected/future monthly credit refreshes are excluded from spendable balance by default.
-- Spot/preemptible instances, static external IPs, VM service accounts, and Tier-0/1 clinical
-  or sealed tasks are strictly rejected.
+- Spot/preemptible instances, static external IPs and VM service accounts are not used, and
+  tasks with another privacy tier than `normal` stay away.
 """
 from __future__ import annotations
 
@@ -95,15 +95,10 @@ class GcpProvider(Provider):
         self.enabled = bool(enabled)
 
     def eligible(self, task: Any, ctx: dict | None = None) -> str:
-        tier = getattr(task, 'privacy_tier', 'normal')
-        is_clin = bool(getattr(task, 'is_clinical', False))
-        sealed = bool(getattr(task, 'sealed', False))
         spec = TaskSpec(
             task_id=str(getattr(task, 'id', 'task')),
             vram_gib=max(1.0, float(getattr(getattr(task, 'req', None), 'vram', 1.0) or 1.0)),
-            privacy_tier=tier,
-            is_clinical=is_clin,
-            sealed=sealed,
+            privacy_tier=getattr(task, 'privacy_tier', 'normal'),
         )
         pblock = check_task_privacy(spec)
         if pblock:

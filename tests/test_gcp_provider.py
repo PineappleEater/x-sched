@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import types
 import unittest
 from unittest import mock
 
@@ -110,8 +111,17 @@ class GcpProviderTest(unittest.TestCase):
 
         # Provider plugin default-disabled check
         prov = GcpProvider([acc], ledger, dry_run=True, enabled=False)
-        self.assertEqual(prov.eligible(type('T', (), {'id': 't1', 'privacy_tier': 'tier2'})(), {'now': NOW}), 'gcp_provider_disabled_default_safe')
+        self.assertEqual(prov.eligible(type('T', (), {'id': 't1', 'privacy_tier': 'normal'})(), {'now': NOW}), 'gcp_provider_disabled_default_safe')
         self.assertFalse(prov.acquire({'id': 'gcp/0', 'pool': 'pool:gcp'})['ok'])
+
+    def test_restricted_data_never_goes_there(self):
+        acc = _account(enabled=True, dry_run=False, verified=True)
+        prov, ledger = GcpProvider([acc], GcpBudgetLedger(), dry_run=False, enabled=True), GcpBudgetLedger()
+        for tier in ('restricted', 'sealed', '', None):
+            with self.subTest(tier=tier):
+                self.assertIn('privacy_tier_blocked', prov.eligible(types.SimpleNamespace(id='t', privacy_tier=tier), {'now': NOW}))
+                best, _, why = select_gcp_candidate(GcpTaskSpec(task_id='t', vram_gib=10, privacy_tier=tier), [acc], _catalog(), {}, {}, ledger, now=NOW)
+                self.assertEqual((best, [r.category for r in why]), (None, ['privacy_tier_blocked']))
 
     def test_global_gpu_quota_zero_blocks_even_if_region_quota_exists(self):
         acc = _account(enabled=True, dry_run=False, verified=True, global_quota=0)
