@@ -407,18 +407,22 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
         except (OSError, ValueError) as e:
             self.log('machines_reload_failed', error=repr(e)[:200])
 
+    def gpu_slots(self):
+        """The GPUs of this cluster. The database may still have those of a node that was removed."""
+        known = self.cfg.get('pools_of_host')
+        return [s for s in self.slots.values() if s.index is not None and (not known or s.virtual or s.host in known or s.host in self.hosts)]
+
     def slot_caps(self):
+        """The most memory on one GPU that a job can get in each pool, now or when other programs have left the card."""
         caps = {}
-        for s in self.slots.values():
-            if s.index is not None:
-                caps[s.pool] = max(caps.get(s.pool, 0.0), s.vram)
+        for s in self.gpu_slots():
+            caps[s.pool] = max(caps.get(s.pool, 0.0), s.vram, s.cap)
         return caps
 
     def host_gpu_counts(self):
         counts = {}
-        for s in self.slots.values():
-            if s.index is not None:
-                counts[(s.host, s.pool)] = counts.get((s.host, s.pool), 0) + 1
+        for s in self.gpu_slots():
+            counts[(s.host, s.pool)] = counts.get((s.host, s.pool), 0) + 1
         by_pool = {}
         for (_h, pool), n in counts.items():
             by_pool[pool] = max(by_pool.get(pool, 0), n)
@@ -1475,7 +1479,7 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
                     cu.pop(0)
             host_qg = (self.cfg.get('host_quota_groups') or {}).get(host)
             eff_qg = (host_qg if host_qg is not None else hb.get('quota_group', '')) if idx is not None else ''
-            new = dict(tier=c.get('tier', s.tier), vram=float(c.get('limit_gib', 0)), pool=self.hosts[host]['pool'],
+            new = dict(tier=c.get('tier', s.tier), vram=float(c.get('limit_gib', 0)), cap=float(c.get('cap_gib') or 0.0), pool=self.hosts[host]['pool'],
                        acquire_cost=float(c.get('acquire_cost', hb.get('acquire_cost', 0))), boot_s=float(hb.get('boot_s', 0)),
                        quota_group=eff_qg, release_idle_s=float(hb.get('release_idle_s', 600)))
             state = c.get('state', 'up')
@@ -1491,10 +1495,12 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
                     setattr(s, k, v)
                 self.slots[sid] = s
                 self.db.put_slot(s)
-        for sid, s in self.slots.items():
-            if s.host == host and sid not in seen and not s.virtual and s.state != 'down':
+        for s in [s for sid, s in self.slots.items() if s.host == host and sid not in seen and not s.virtual]:      # the node no longer has this GPU
+            if any(s.id in (a.slots or [a.slot]) for a in self.attempts.values() if a.state in ALIVE):
                 s.state = 'down'
-                self.db.put_slot(s)
+            else:
+                del self.slots[s.id]
+                self.db.del_slot(s.id)
 
     def on_event(self, host, ev, now):
         kind, a = ev.get('ev'), self.attempts.get(ev.get('attempt', ''))
@@ -2202,7 +2208,7 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
                 _tk.state = 'running'
                 self.db.put_task(_tk)
                 self.log('TASK_STATE_HEALED_RUNNING', task=_tid)
-        self.eff_state = {}                # Effective slot state seen by solver (reflects policy gpu_access); exported in publish()
+        self.eff_state, self.switched_off = {}, set()      # Effective slot state seen by solver (reflects policy gpu_access); exported in publish()
         busy = collections.Counter(sid for a in running for sid in (a.slots or [a.slot]))
         # Do not immediately refill the yielded GPU while its external user is still there.
         yielding = {a.slot for a in running if a.draining and a.reason.startswith('elastic_yield:')}
@@ -2235,6 +2241,7 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
             pk = (self.cfg.get('host_aliases') or POLICY_HOST).get(s.host, s.host)        # Normalize host alias to canonical policy key
             setting = access.get(pk, {}).get(str(s.index), {}) if s.index is not None else {}
             if setting.get('state', 'use') != 'use':
+                self.switched_off.add(s.id)
                 state = 'reclaim' if setting.get('evict') == 'now' and setting.get('confirmed') is True else 'down'
             mc = ((active_policy.get('machines') or {}).get(pk) or {}).get('max_cards')
             if (mc is not None and s.index is not None and not busy[s.id]
@@ -3104,7 +3111,8 @@ class Hub(PortableHub, HubArrayMixin, HubMetricsMixin):
     _COLAB_AUTH_OR_429 = re.compile(r'\b(?:429|401|403)\b|rate[-_ ]?limit|too many requests|auth[-_ ]?error|invalid_grant|unauthorized', re.I)
 
     def acquire_failed(self, sid, rc, out):
-        s = self.slots[sid]
+        if not (s := self.slots.get(sid)):     # the node no longer has this GPU
+            return
         now = time.time()
         if s.state == 'booting':
             s.state, s.idle_since = 'acquirable', None

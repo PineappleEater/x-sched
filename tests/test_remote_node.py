@@ -1,6 +1,7 @@
 """One person, several machines: a second machine joins a running cluster over SSH and stays usable when settings change.
 
-A fake `ssh` gives the "remote" machine its own home directory. It shares the loopback interface, so no tunnel is needed.
+A fake `ssh` gives the "remote" machine its own home directory. Both share the loopback interface, so on the remote machine the
+port of the Hub is taken, as on a server where someone else runs x-sched.
 """
 from __future__ import annotations
 
@@ -23,9 +24,43 @@ from x_sched.kernel import cluster, xctl
 
 FAKE_SSH = """#!/bin/bash
 for arg in "$@"; do
-  if [ "$arg" = "-N" ]; then exec {python} -c 'import time; time.sleep(600)' "$@"; fi
+  if [ "$arg" = "-N" ]; then exec {python} {tunnel} "$@"; fi
+  if [ "$arg" = "gpu99" ]; then echo "ssh: Could not resolve hostname gpu99" >&2; exit 255; fi
 done
 cd {home} && HOME={home} exec bash -c "${{@: -1}}"
+"""
+
+
+# The file `dead` names a tunnel whose connection is gone although its process is still there.
+TUNNEL = """
+import os, socket, sys, threading
+near, far = sys.argv[sys.argv.index("-R") + 1].split(":127.0.0.1:")
+def dead():
+    try:
+        return open(os.path.join(os.path.dirname(__file__), "dead")).read() == str(os.getpid())
+    except OSError:
+        return False
+def pump(a, b):
+    try:
+        while data := a.recv(65536):
+            if not dead():
+                b.sendall(data)
+        b.shutdown(socket.SHUT_WR)
+    except OSError:
+        pass
+try:
+    server = socket.create_server(("127.0.0.1", int(near)))
+except OSError:
+    sys.exit(f"Error: remote port forwarding failed for listen port {near}")
+while True:
+    a = server.accept()[0]
+    try:
+        b = socket.create_connection(("127.0.0.1", int(far)))
+    except OSError:
+        a.close()
+        continue
+    for pair in ((a, b), (b, a)):
+        threading.Thread(target=pump, args=pair, daemon=True).start()
 """
 
 
@@ -50,7 +85,8 @@ class ClusterCase(unittest.TestCase):
         for d in (self.home, self.remote / "workspace", self.root / "bin"):
             d.mkdir(parents=True)
         self.ssh = self.root / "bin" / "ssh"
-        self.ssh.write_text(FAKE_SSH.format(python=sys.executable, home=self.remote))
+        (self.root / "bin" / "tunnel.py").write_text(TUNNEL)
+        self.ssh.write_text(FAKE_SSH.format(python=sys.executable, home=self.remote, tunnel=self.root / "bin" / "tunnel.py"))
         self.ssh.chmod(0o755)
         os.environ.update(HOME=str(self.home), PATH=f"{self.root / 'bin'}{os.pathsep}{os.environ['PATH']}")
         self.state = self.home / ".xkernel"
@@ -67,6 +103,7 @@ class ClusterCase(unittest.TestCase):
         return path
 
     def up(self, path: Path) -> dict:
+        self.assertNotIn(":18800", json.loads(path.read_text())["hub"]["listen"], "a real cluster may use the default port")
         res = cluster.deploy_cluster(path, wait_s=15)
         self.assertTrue(res["ok"], res)
         return res
@@ -97,6 +134,8 @@ class RemoteNodeTests(ClusterCase):
         added = cluster.add_node_to_cluster("gpu01")["deploy"]
         self.assertEqual(added["nodes_online"], ["box", "gpu01"], "the running Hub must learn about the new node")
         self.assertEqual(added["hub"]["status"], "restarted")
+        near = json.loads(path.read_text())["nodes"]["gpu01"]["tunnel_port"]
+        self.assertGreater(near, int(added["hub"]["url"].rpartition(":")[2]), "the port of the Hub is taken there")
 
         low_limits = dict(mem_floor_gib=0.1, disk_floor_gib=0.1)          # the default would pause a node with a full disk
         res = self.edit(path, lambda doc: doc["nodes"]["gpu01"].update(low_limits))
@@ -167,7 +206,7 @@ class RemoteNodeTests(ClusterCase):
         res = self.edit(path, lambda doc: doc["hub"].update(listen=f"127.0.0.1:{port}"))
         self.assertEqual(res["nodes_online"], ["box", "gpu01"])
         self.assertEqual((res["panel"]["status"], [t["status"] for t in res["tunnels"]]), ("restarted", ["started"]))
-        self.assertIn(f"-R {port}:127.0.0.1:{port} gpu01", cluster._process_command(res["tunnels"][0]["pid"]))
+        self.assertIn(f"-R {near}:127.0.0.1:{port} gpu01", cluster._process_command(res["tunnels"][0]["pid"]))
         self.assertFalse(cluster._pid_alive(again["tunnels"][0]["pid"]), "the tunnel to the old port must not stay behind")
 
         # Revoking the dashboard link: the Hub has to accept the new key.

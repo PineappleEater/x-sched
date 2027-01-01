@@ -231,7 +231,7 @@ class CliHumanOutputTests(unittest.TestCase):
         out = buf.getvalue()
         self.assertEqual(rc, 0)
         self.assertIn("big-run  pending  40 GiB VRAM · 4 CPU · line nlp", out)
-        self.assertIn("gpu-node-a   card has 1 heavy job(s); 1 more in use by others; a GPU frees in ~25m", out)
+        self.assertIn("gpu-node-a   card has 1 heavy job(s) (1 more GPU is not free either); a GPU frees in ~25m", out)
         self.assertIn("✗ workstation  GPUs too small (30 GiB usable < 40 GiB requested)", out)
         self.assertIn("earliest start ~25m", out)
         self.assertNotIn("\033[", out)

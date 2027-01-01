@@ -43,7 +43,8 @@ _EMPTY_LINES = frozenset({"", "other", "xkernel", "none", "unknown"})
 def _candidate_paths(explicit: str | os.PathLike[str] | None = None) -> list[Path]:
     if explicit is not None:
         s = str(explicit).strip()
-        return [] if s.lower() in ("", "none") else [Path(s).expanduser()]
+        p = Path(s).expanduser()
+        return [] if s.lower() in ("", "none") else [p / "cluster.json" if p.is_dir() else p]
     env_cfg = os.environ.get("XK_CLUSTER_CONFIG")
     if env_cfg is not None:
         s = env_cfg.strip()
@@ -370,6 +371,18 @@ def _parse_host_port(listen: str, default_port: int = 18800) -> tuple[str, int]:
     return ("127.0.0.1", default_port)
 
 
+def node_name(ssh_host: str, taken=()) -> str:
+    """`gpu01` for `me@gpu01`: names of nodes are also names of files and pools."""
+    name, full = (re.sub(r"[^a-zA-Z0-9._-]+", "-", s).strip("-") for s in (ssh_host.split("@")[-1], ssh_host))
+    return (full if name in taken else name) or "node"
+
+
+def config_arg(cluster_file: Path) -> str:
+    """What a command that we suggest needs to work on this cluster: nothing, if x-sched finds it by itself."""
+    found = find_cluster_config()
+    return "" if found and found.resolve() == cluster_file.resolve() else f" --config {shlex.quote(str(cluster_file))}"
+
+
 def scaffold_cluster_doc(
     host: str = "workstation",
     nodes: list[str] | tuple[str, ...] = (),
@@ -405,10 +418,11 @@ def scaffold_cluster_doc(
             "baseline_cards": 1,
         }
     }
-    for nd in extra:
-        nodes_doc[nd] = {
+    for nd in dict.fromkeys(extra):
+        name = node_name(nd, nodes_doc)
+        nodes_doc[name] = {
             "ssh": nd,
-            "pool": f"pool:{nd}",
+            "pool": f"pool:{name}",
             "shared_pools": [],
             "work": "~/workspace",
             "slot_mode": "shared",
@@ -447,12 +461,8 @@ def _load_doc_and_source(doc_or_path: dict | str | os.PathLike[str] | None) -> t
         return dict(doc_or_path), None
     p = find_cluster_config(doc_or_path)
     if p is None and doc_or_path is not None:
-        cand = Path(doc_or_path).expanduser()
-        if cand.is_dir() and (cand / "cluster.json").is_file():
-            p = cand / "cluster.json"
-        else:
-            raise ClusterConfigMissing(
-                f"cluster config not found: {doc_or_path}. Check the path, or run `x-sched up` to create the default cluster.")
+        raise ClusterConfigMissing(
+            f"cluster config not found: {doc_or_path}. Check the path, or run `x-sched up` to create the default cluster.")
     if p is None:
         raise ClusterConfigMissing("no cluster.json found. Run `x-sched up` first, or pass the path to cluster.json.")
     return json.loads(p.read_text(encoding="utf-8")), p
@@ -560,7 +570,8 @@ def render_cluster(doc_or_path: dict | str | os.PathLike[str], dry_run: bool = F
 
         remote_root = str(ncfg.get("state_dir") or "~/.xkernel")
         tunnel = bool(ncfg.get("tunnel", not is_local))
-        default_hub_url = f"http://127.0.0.1:{hub_port}" if (is_local or tunnel) else f"http://{bind_host}:{hub_port}"
+        near_port = int(ncfg.get("tunnel_port") or hub_port) if tunnel and not is_local else hub_port
+        default_hub_url = f"http://127.0.0.1:{near_port}" if (is_local or tunnel) else f"http://{bind_host}:{hub_port}"
         hub_url = str(ncfg.get("hub_url") or default_hub_url)
 
         ram_gib = int(ncfg.get("ram_gib") or (24 if is_local else 64))
@@ -627,16 +638,16 @@ def render_cluster(doc_or_path: dict | str | os.PathLike[str], dry_run: bool = F
         cur_m = dict(machines_pol.get(h) or {})
         cur_m.setdefault("label", str(ncfg.get("label") or h))
         cur_m.setdefault("mode", str(ncfg.get("mode") or "balanced"))
-        if "base_cards" not in cur_m and h in host_baseline:
+        gpus_cfg = ncfg.get("gpus") if isinstance(ncfg.get("gpus"), dict) else {}
+        if "base_cards" not in cur_m and h in host_baseline and gpus_cfg:
             cur_m["base_cards"] = host_baseline[h]
         cur_m.setdefault("own_whole", own_whole)
         machines_pol[h] = cur_m
-        gpus_cfg = ncfg.get("gpus") if isinstance(ncfg.get("gpus"), dict) else {}
         dash_machines[h] = {
             "label": cur_m["label"],
             "name": cur_m["label"],
             "subtitle": _machine_subtitle(ncfg, gpus_cfg),
-            "gpu_count": len(gpus_cfg) or int(ncfg.get("baseline_cards") or 0),
+            "gpu_count": len(gpus_cfg),
             "allowed_gpus": [str(x) for x in (ncfg.get("allowed_gpus") if ncfg.get("allowed_gpus") is not None else sorted(gpus_cfg, key=lambda k: (len(str(k)), str(k))))],
             "cpu_total": int(ncfg.get("cpu") or 0) or None,
             "own_whole": bool(cur_m.get("own_whole", own_whole)),
@@ -950,8 +961,12 @@ def manage_tunnels(
     doc_or_path: dict | str | os.PathLike[str],
     action: str = "ensure",
     ssh_bin: str = "ssh",
+    silent: frozenset[str] = frozenset(),
 ) -> list[dict]:
-    """Ensure, check, or stop SSH `-R` reverse tunnels for remote nodes with `tunnel: true`."""
+    """Ensure, check, or stop SSH `-R` reverse tunnels for remote nodes with `tunnel: true`.
+
+    `silent`: nodes that the Hub has not heard from for a while. Their tunnel is started again, because after a laptop has slept
+    the process is still there but its connection is dead."""
     doc, _ = _load_doc_and_source(doc_or_path)
     state_dir = Path(doc.get("state_dir") or "~/.xkernel").expanduser().resolve()
     tunnels_file = state_dir / "tunnels.json"
@@ -972,7 +987,7 @@ def manage_tunnels(
         if not ssh_target or not bool(ncfg.get("tunnel", True)):
             continue
         pid = saved.get(h, 0)
-        spec = f"{hub_port}:127.0.0.1:{hub_port}"
+        spec = f"{int(ncfg.get('tunnel_port') or hub_port)}:127.0.0.1:{hub_port}"
         command = _process_command(pid) if _pid_alive(pid) else ""
         ours = ":127.0.0.1:" in command and ssh_target in command
         alive = ours and spec in command             # otherwise it still forwards an earlier Hub port
@@ -993,7 +1008,7 @@ def manage_tunnels(
             continue
 
         # action == "ensure"
-        if alive:
+        if alive and h not in silent:
             new_saved[h] = pid
             results.append({"node": h, "ssh": ssh_target, "status": "already_up", "pid": pid})
             continue
@@ -1013,22 +1028,47 @@ def manage_tunnels(
         ]
         log_f = state_dir / "logs" / f"tunnel-{h}.log"
         pid_f = state_dir / "pids" / f"tunnel-{h}.pid"
-        new_pid = _spawn_daemon(cmd, log_f, pid_f)
+        at, new_pid = time.time(), _spawn_daemon(cmd, log_f, pid_f)
         time.sleep(0.15)
         if _pid_alive(new_pid):
             new_saved[h] = new_pid
-            results.append({"node": h, "ssh": ssh_target, "status": "started", "pid": new_pid, "forward": spec})
+            results.append({"node": h, "ssh": ssh_target, "status": "started", "pid": new_pid, "forward": spec, "at": at})
         else:
             err = ""
             try:
                 err = log_f.read_text(encoding="utf-8", errors="replace").strip()[-240:]
             except OSError:
                 pass
-            results.append({"node": h, "ssh": ssh_target, "status": "failed", "error": err or "ssh tunnel exited immediately"})
+            results.append({"node": h, "ssh": ssh_target, "status": "failed", "error": err or "ssh tunnel exited immediately", "at": at})
 
-    if state_dir.exists():
+    if state_dir.exists() and new_saved != saved:
         tunnels_file.write_text(json.dumps(new_saved, indent=2) + "\n", encoding="utf-8")
     return results
+
+
+def _tunnel_error(state_dir: Path, node: str) -> str:
+    """The last words of the SSH process that kept the tunnel of this node."""
+    log = state_dir / "logs" / f"tunnel-{node}.log"
+    said = log.read_text(encoding="utf-8", errors="replace").strip().splitlines()[-1:] if log.is_file() else []
+    return said[0][-240:] if said else f"see {log}"
+
+
+def _move_tunnels(cluster_file: Path, nodes: list[str], ssh_bin: str) -> tuple[dict[str, str], dict[str, str]]:
+    """Give nodes another port for their tunnel. Something there holds the one they have: another program, or the remote end of a tunnel
+    that broke off. Return {node: what has changed} and {node: why it cannot work}."""
+    doc = json.loads(cluster_file.read_text(encoding="utf-8"))
+    hub_port = _parse_host_port(str((doc.get("hub") or {}).get("listen") or ""), 18800)[1]
+    moved, stuck = {}, {}
+    for h in nodes:
+        node = doc["nodes"][h]
+        port, free = int(node.get("tunnel_port") or hub_port), probe_host_hardware(str(node["ssh"]), ssh_bin=ssh_bin, port=hub_port).get("free_port")
+        if free == port:
+            stuck[h] = "its SSH server does not let x-sched forward a port. Ask for AllowTcpForwarding in its sshd_config"
+        elif free:
+            node["tunnel_port"], moved[h] = free, f"port {port} is in use there, so its tunnel now uses port {free}"
+    if moved:
+        cluster_file.write_text(json.dumps(doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return moved, stuck
 
 
 _REMOTE_BOOTSTRAP_PY = r"""
@@ -1187,7 +1227,8 @@ def deploy_cluster(
     local_only: bool = False,
     start_panel: bool = True,
     ssh_bin: str = "ssh",
-    wait_s: float = 6.0,
+    wait_s: float = 15.0,
+    _moves: tuple[dict[str, str], ...] = (),
 ) -> dict:
     """Compile `cluster.json` and idempotently bring up Hub, Panel, SSH tunnels, and all Node Agents."""
     doc, src_path = _load_doc_and_source(doc_or_path)
@@ -1238,6 +1279,7 @@ def deploy_cluster(
             break
         time.sleep(0.3)
         found, snap = probe_hub(hub_url, admin_key, timeout=2.0)
+    silent = frozenset(h for h, v in ((snap or {}).get("hosts") or {}).items() if v.get("stale"))
     if found in ("foreign", "busy") and not ours:
         return {**rendered, "ok": False, "error": (
             f"Port {hub_port} is already used by another program. It may be another user's x-sched or an old one of yours. "
@@ -1316,7 +1358,8 @@ def deploy_cluster(
     # 3. Ensure SSH reverse tunnels for remote nodes
     tunnels: list[dict] = []
     if not local_only:
-        tunnels = manage_tunnels(doc, action="ensure", ssh_bin=ssh_bin)
+        tunnels = manage_tunnels(doc, action="ensure", ssh_bin=ssh_bin, silent=silent)
+    started = {t["node"]: t.get("at", 0) for t in tunnels}
 
     # 4. Start local & remote node agents
     agents_out: list[dict] = []
@@ -1328,7 +1371,7 @@ def deploy_cluster(
     for h, ncfg in raw_nodes.items():
         ncfg = dict(ncfg or {})
         ssh_target = str(ncfg.get("ssh") or "").strip()
-        cfg_file = state_dir / f"agent-{h}.json"
+        cfg_file, before = state_dir / f"agent-{h}.json", time.time()
         if not ssh_target:
             os.makedirs(os.path.expanduser(str(ncfg.get("work") or hub_sec.get("work") or "~/workspace")), exist_ok=True)
             pid_file = pids_dir / f"agent-{h}.pid"
@@ -1342,6 +1385,7 @@ def deploy_cluster(
                 _stop_and_wait(cur_pid)
             if status != "already_running":
                 cur_pid = _spawn_daemon(cmd, logs_dir / f"agent-{h}.log", pid_file, env=child_env, digest=digest)
+                started[h] = before
             agents_out.append({"host": h, "mode": "local", "ok": True, "status": status, "pid": cur_pid})
         elif not local_only:
             res = _bootstrap_remote_agent(
@@ -1356,19 +1400,34 @@ def deploy_cluster(
             )
             res["mode"] = "ssh"
             agents_out.append(res)
+            if res.get("status") != "already_running":
+                started[h] = before
 
-    # 5. Wait briefly for expected agents to register heartbeats on Hub
+    # 5. Wait until the Hub hears from the nodes. What it heard before their agent or tunnel was started just now does not count.
     expected = [a["host"] for a in agents_out if a.get("ok")]
-    nodes_online: list[str] = []
     deadline = time.time() + max(0.2, wait_s)
-    while time.time() < deadline:
-        hosts_map = (probe_hub(hub_url, admin_key, timeout=1.0)[1] or {}).get("hosts") or {}
-        nodes_online = sorted(h for h in expected if h in hosts_map)
-        if len(nodes_online) >= len(expected):
+    while True:
+        heard = (probe_hub(hub_url, admin_key, timeout=1.0)[1] or {}).get("hosts") or {}
+        nodes_online = sorted(h for h in expected if h in heard and not heard[h]["stale"] and heard[h]["last"] >= started.get(h, 0))
+        nodes_pending = [h for h in expected if h not in nodes_online]
+        pending_why = {t["node"]: f"the SSH tunnel is down: {_tunnel_error(state_dir, t['node'])}"
+                       for t in (manage_tunnels(doc, action="check", ssh_bin=ssh_bin) if nodes_pending and not local_only else ())
+                       if t["node"] in nodes_pending and t["status"] == "down"}
+        if len(pending_why) == len(nodes_pending) or time.time() >= deadline:
             break
         time.sleep(0.2)
-
-    nodes_pending = [h for h in expected if h not in nodes_online]
+    refused = [h for h, said in pending_why.items() if "forwarding failed" in said]
+    if refused and src_path is not None and len(_moves) < 3:
+        moved, stuck = _move_tunnels(src_path, refused, ssh_bin)
+        pending_why.update(stuck)
+        if moved:                                    # everything that runs stays as it is, and these nodes start with their new port
+            res = deploy_cluster(src_path, start_panel=start_panel, ssh_bin=ssh_bin, wait_s=wait_s, _moves=(*_moves, moved))
+            earlier = {a["host"]: a.get("status") for a in agents_out}
+            for part, status in [(res.get("hub") or {}, hub_status), (res.get("panel") or {}, panel_info["status"]),
+                                 *((a, earlier.get(a["host"])) for a in res.get("agents") or ())]:
+                if part.get("status") == "already_running":
+                    part["status"] = status
+            return res
     if panel_info["status"] in ("started", "restarted"):     # the link has to work when it is printed
         deadline = time.time() + 5.0
         while panel_auth.probe(panel_port, token, login) != "ok" and time.time() < deadline:
@@ -1379,7 +1438,7 @@ def deploy_cluster(
     open_to_others = _make_private(state_dir)        # again, for files the daemons just created
     return {
         "ok": all(a.get("ok", False) for a in agents_out),
-        "warnings": [open_to_others] if open_to_others else [],
+        "warnings": [f"{h}: {said}" for moved in _moves for h, said in moved.items()] + ([open_to_others] if open_to_others else []),
         "state_dir": str(state_dir),
         "cluster_config": str(state_dir / "cluster.json"),
         "env_sh": str(state_dir / "env.sh"),
@@ -1389,6 +1448,7 @@ def deploy_cluster(
         "agents": agents_out,
         "nodes_online": nodes_online,
         "nodes_pending": nodes_pending,
+        "pending_why": pending_why,
         "activate_cmd": f"source {shlex.quote(str(state_dir / 'env.sh'))}",
         "keepalive_cron": f"*/5 * * * * {shlex.quote(sys.executable)} -m x_sched up {shlex.quote(str(state_dir / 'cluster.json'))} >/dev/null 2>&1",
     }
@@ -1424,24 +1484,29 @@ def stop_cluster(doc_or_path: dict | str | os.PathLike[str], ssh_bin: str = "ssh
 
 # ---------------------------------------------------------------- Hardware probe & ergonomic node management
 _PROBE_PY = r"""
-import json, os, shutil, socket, subprocess
-gpus = []
-smi = shutil.which("nvidia-smi") or ("/usr/bin/nvidia-smi" if os.path.isfile("/usr/bin/nvidia-smi") else None)
+import json, os, shutil, socket, subprocess, sys
+gpus, gpu_error, no_size = [], "", []
+smi = shutil.which("nvidia-smi") or next((p for p in ("/usr/bin/nvidia-smi", "/usr/lib/wsl/lib/nvidia-smi") if os.path.isfile(p)), None)
 if smi:
     try:
         r = subprocess.run([smi, "--query-gpu=index,name,memory.total", "--format=csv,noheader,nounits"],
-                           capture_output=True, text=True, timeout=6)
+                           capture_output=True, text=True, timeout=25)      # slow with many GPUs and no persistence mode
         if r.returncode == 0:
             for ln in r.stdout.strip().splitlines():
                 parts = [p.strip() for p in ln.split(",")]
-                if len(parts) >= 3:
+                if len(parts) >= 3 and parts[0].isdigit():
+                    if not parts[2].replace(".", "").isdigit():      # [N/A]: it shares the memory of the machine, or is broken
+                        no_size.append(parts[0])
+                        continue
                     mib = float(parts[2])
                     gib = round(mib / 1024.0, 1)
                     tier = f"{int(round(gib))}g"
-                    gpus.append({"index": parts[0], "name": parts[1], "total_gib": gib,
-                                 "limit_gib": round(max(1.0, gib - 2.0), 1), "tier": tier})
-    except Exception:
-        pass
+                    gpus.append({"index": parts[0], "name": parts[1], "total_gib": gib, "limit_gib": gib, "tier": tier})
+        if not gpus and not no_size:
+            said = [ln for ln in (r.stderr + "\n" + r.stdout).splitlines() if ln.strip() and not ln.split(",")[0].strip().isdigit()]
+            gpu_error = (said or ["it lists no GPU"])[0].strip()[:200]
+    except Exception as e:
+        gpus, gpu_error = [], str(e)[:200]
 ram_gib = None
 try:
     with open("/proc/meminfo", encoding="utf-8") as fh:
@@ -1456,27 +1521,129 @@ except OSError:
             ram_gib = round(int(r.stdout.strip()) / (1024 ** 3), 1)
     except Exception:
         pass
+def used(port):
+    with socket.socket() as s:
+        s.settimeout(0.5)
+        return s.connect_ex(("127.0.0.1", port)) == 0
+port = int(sys.argv[1]) if len(sys.argv) > 1 else 0
+while port and used(port):
+    port += 1
 print(json.dumps({
     "ok": True,
+    "free_port": port,
     "hostname": socket.gethostname().split(".")[0],
     "cpus": os.cpu_count() or 1,
     "ram_gib": ram_gib,
     "gpus": gpus,
+    "gpu_error": gpu_error,
+    "no_size": no_size,
+    "nvidia_smi": smi,
     "work": os.path.join(os.path.expanduser("~"), "workspace"),
     "python": shutil.which("python3") or "python3",
 }))
 """.strip()
 
 
-def probe_host_hardware(ssh_host: str = "", ssh_bin: str = "ssh", timeout: int = 12) -> dict:
-    """Inspect local or remote SSH host hardware (GPUs, CPU cores, RAM, workspace, python3)."""
+def free_port(wanted: int) -> int:
+    """`wanted`, or the next port that no program on this machine listens on."""
+    import socket
+    while wanted < 65535:
+        with socket.socket() as s:
+            s.settimeout(0.5)
+            if s.connect_ex(("127.0.0.1", wanted)) != 0:
+                break
+        wanted += 1
+    return wanted
+
+
+def _hardware_settings(hw: dict) -> dict:
+    """What `cluster.json` records about a machine: without `gpus`, its agent offers no GPU."""
+    out: dict[str, object] = {}
+    if hw.get("cpus"):
+        out["cpu"] = int(hw["cpus"])
+    if hw.get("ram_gib"):
+        out["ram_gib"] = float(hw["ram_gib"])
+    if hw.get("gpus"):
+        out["gpus"] = {
+            str(g["index"]): {
+                "total_gib": float(g["total_gib"]),
+                "limit_gib": float(g["limit_gib"]),
+                "tier": str(g["tier"]),
+                **({"name": str(g["name"])} if g.get("name") else {}),
+            }
+            for g in hw["gpus"]
+        }
+        out["baseline_cards"] = len(hw["gpus"])
+    return out
+
+
+def _update_hardware(node: dict, hw: dict, name: str = "") -> list[str]:
+    """Put what a probe found into the entry of a node. What the user has set lower stays. Return what the user should know.
+    `name`: what to write after `x-sched node add` to run this again."""
+    new, had, notes = _hardware_settings(hw), node.get("gpus") if isinstance(node.get("gpus"), dict) else None, []
+    for key, unit in (("cpu", "CPU cores"), ("ram_gib", "GiB of memory")):
+        if 0 < (own := float(node.get(key) or 0)) < 0.98 * float(new.get(key) or 0):      # the memory varies a little with the kernel
+            notes.append(f"x-sched still uses {own:g} of its {new.pop(key):g} {unit}, as set in cluster.json ({key})")
+    found, cards, no_size = new.pop("gpus", {}), new.pop("baseline_cards", 1), hw.get("no_size") or []
+    if bare := [i for i in no_size if i not in (had or {})]:
+        notes.append(f"x-sched does not use its GPU {', '.join(bare)}, because nvidia-smi does not say how much memory it has")
+    if wrong := hw.get("gpu_error") or ("" if found or not had or hw.get("nvidia_smi") else "it is not installed, or not in the PATH of SSH commands"):
+        notes.append(f"nvidia-smi does not work there: {wrong}. " + (
+            "Its GPUs stay in the cluster. If they are gone for good, remove \"gpus\" from this node in cluster.json" if had
+            else f"So x-sched uses no GPU there. When it works, run: x-sched node add {name}"))
+    elif had is None:
+        node.update({"gpus": found} if found else {}, baseline_cards=cards)
+    else:
+        def same(a, b) -> bool:
+            size = a.get("total_gib") if isinstance(a, dict) else None            # a bare number is a limit
+            return size is None or abs(float(size) - b["total_gib"]) <= 0.5 + 0.05 * b["total_gib"]
+        node["gpus"] = {i: g if i in no_size or same(g, found[i]) else found[i] for i, g in had.items() if i in found or i in no_size}
+        for i, g in node["gpus"].items():                                         # older versions set a limit 2 GiB below the size
+            if g is not had[i] and (limit := float(had[i].get("limit_gib") or 0)) and limit < float(had[i]["total_gib"]) - 2.1:
+                notes.append(f"its GPU {i} now has {g['total_gib']:g} GiB, so your limit of {limit:g} GiB for the old one no longer applies")
+        if gone := sorted(set(had) - set(node["gpus"])):
+            notes.append(f"it has no GPU {', '.join(gone)} any more")
+        if more := sorted(set(found) - set(had)):
+            notes.append(f"x-sched does not use its GPU {', '.join(more)}, which cluster.json does not list. To use all GPUs, remove \"gpus\" from this node there and run this command again")
+        if node.get("baseline_cards"):
+            node["baseline_cards"] = max(1, min(int(node["baseline_cards"]), len(node["gpus"])))
+        if had and not node["gpus"]:                                              # an empty list means: use none
+            del node["gpus"]
+    node.update(new)
+    return notes
+
+
+def probe_nodes(doc: dict, ssh_bin: str = "ssh") -> tuple[dict[str, str], dict[str, str]]:
+    """Record the hardware of all nodes in a new `cluster.json` document.
+
+    Return {node: error} for the nodes that did not answer, and {node: what the user should know} for the others."""
+    from concurrent.futures import ThreadPoolExecutor
+    _, hub_port = _parse_host_port(str(doc["hub"]["listen"]), 18800)
+    nodes, failed, notes = doc["nodes"], {}, {}
+    with ThreadPoolExecutor(max(1, min(16, len(nodes)))) as pool:
+        found = pool.map(lambda n: probe_host_hardware(str(n.get("ssh") or ""), ssh_bin=ssh_bin, port=hub_port if n.get("ssh") else 0), nodes.values())
+        for (name, node), hw in zip(nodes.items(), found):
+            if hw.get("ok"):
+                if said := _update_hardware(node, hw, name + config_arg(Path(doc["state_dir"]).expanduser() / "cluster.json")):
+                    notes[name] = "; ".join(said)
+                if hw.get("free_port", hub_port) not in (0, hub_port):
+                    node["tunnel_port"] = hw["free_port"]
+            else:
+                failed[name] = str(hw.get("error"))
+    return failed, notes
+
+
+def probe_host_hardware(ssh_host: str = "", ssh_bin: str = "ssh", timeout: int = 40, port: int = 0) -> dict:
+    """Inspect local or remote SSH host hardware (GPUs, CPU cores, RAM, workspace, python3).
+
+    `free_port` in the result is `port`, or the next one that no program there uses."""
     if not ssh_host:
-        cmd = [sys.executable, "-c", _PROBE_PY]
+        cmd = [sys.executable, "-c", _PROBE_PY, str(port)]
     else:
         cmd = [
             ssh_bin, "-o", "BatchMode=yes", "-o", "ConnectTimeout=8",
             "-o", "StrictHostKeyChecking=accept-new",
-            ssh_host, f"python3 -c {shlex.quote(_PROBE_PY)}",
+            ssh_host, f"python3 -c {shlex.quote(_PROBE_PY)} {port}",
         ]
     try:
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
@@ -1525,28 +1692,13 @@ def ensure_default_cluster(
         host=local_host,
         nodes=(),
         work=local_work,
+        port=free_port(18800),
+        panel_port=free_port(8791),
         state_dir=str(cluster_file.parent.resolve()),
         policy_profile=policy_profile,
     )
-    if probe_local:
-        hw = probe_host_hardware("")
-        if hw.get("ok"):
-            nd = doc["nodes"][local_host]
-            if hw.get("cpus"):
-                nd["cpu"] = int(hw["cpus"])
-            if hw.get("ram_gib"):
-                nd["ram_gib"] = float(hw["ram_gib"])
-            if hw.get("gpus"):
-                nd["gpus"] = {
-                    str(g["index"]): {
-                        "total_gib": float(g["total_gib"]),
-                        "limit_gib": float(g["limit_gib"]),
-                        "tier": str(g["tier"]),
-                **({"name": str(g["name"])} if g.get("name") else {}),
-                    }
-                    for g in hw["gpus"]
-                }
-                nd["baseline_cards"] = len(hw["gpus"])
+    for name, said in (probe_nodes(doc)[1] if probe_local else {}).items():
+        print(f"{name}: {said}", file=sys.stderr)
     cluster_file.parent.mkdir(parents=True, exist_ok=True)
     cluster_file.write_text(json.dumps(doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     render_cluster(cluster_file)
@@ -1559,84 +1711,97 @@ def add_node_to_cluster(
     config_path: str | os.PathLike[str] | None = None,
     name: str | None = None,
     work: str | None = None,
-    slot_mode: str = "shared",
+    slot_mode: str | None = None,
     probe: bool = True,
     deploy: bool = True,
     dry_run: bool = False,
     ssh_bin: str = "ssh",
 ) -> dict:
-    """Probe a remote SSH host and add it to cluster.json (rendering & optionally deploying immediately)."""
+    """Probe a remote SSH host and add it to cluster.json (rendering & optionally deploying immediately).
+
+    `ssh_host` can also name a node that is already there, which may be this machine. This updates its hardware and the arguments given.
+    Its other settings stay."""
     ssh_host = (ssh_host or "").strip()
     if not ssh_host:
         raise ValueError("ssh_host is required")
-    node_name = (name or ssh_host.split("@")[-1]).strip()
-    node_name = re.sub(r"[^a-zA-Z0-9._-]+", "-", node_name).strip("-") or "node"
-
     hw: dict = {"ok": True, "gpus": [], "cpus": None, "ram_gib": None, "work": "~/workspace"}
+    existing = find_cluster_config(config_path)
+    known = json.loads(existing.read_text(encoding="utf-8")) if existing else {}
+    hub_port = _parse_host_port(str((known.get("hub") or {}).get("listen") or ""), 18800)[1] if known else free_port(18800)
+    nodes = dict(known.get("nodes") or {})
+    same = ssh_host if ssh_host in nodes else next((n for n, c in nodes.items() if c.get("ssh") == ssh_host), "")
+    target = name or same or ssh_host
+    if target not in nodes:
+        target = node_name(target)
+    replaced, before = target in nodes, dict(nodes.get(target) or {})
+    if replaced and (not name and same or not before.get("ssh")):
+        ssh_host = str(before.get("ssh") or "")
+    here, port = replaced and not ssh_host, int(before.get("tunnel_port") or hub_port)
     if probe:
-        hw = probe_host_hardware(ssh_host, ssh_bin=ssh_bin)
+        hw = probe_host_hardware(ssh_host, ssh_bin=ssh_bin, port=0 if here else port)
         if not hw.get("ok"):
-            return {"ok": False, "node": node_name, "ssh": ssh_host, "error": f"SSH probe failed: {hw.get('error')}"}
+            return {"ok": False, "node": target, "ssh": ssh_host, "error": f"SSH probe failed: {hw.get('error')}"}
 
     node_entry: dict[str, object] = {
+        **(before if replaced else {
+            "pool": f"pool:{target}",
+            "shared_pools": [],
+            "work": hw.get("work") or "~/workspace",
+            "slot_mode": "shared",
+            "tunnel": True,
+            "baseline_cards": 1,
+            "extra_path": ["~/.local/bin"],
+        }),
         "ssh": ssh_host,
-        "pool": f"pool:{node_name}",
-        "shared_pools": [],
-        "work": work or hw.get("work") or "~/workspace",
-        "slot_mode": slot_mode,
-        "tunnel": True,
-        "baseline_cards": max(1, len(hw.get("gpus") or ())),
-        "extra_path": ["~/.local/bin"],
+        **({"work": work} if work else {}),
+        **({"slot_mode": slot_mode} if slot_mode else {}),
     }
-    if hw.get("cpus"):
-        node_entry["cpu"] = int(hw["cpus"])
-    if hw.get("ram_gib"):
-        node_entry["ram_gib"] = float(hw["ram_gib"])
-    if hw.get("gpus"):
-        node_entry["gpus"] = {
-            str(g["index"]): {
-                "total_gib": float(g["total_gib"]),
-                "limit_gib": float(g["limit_gib"]),
-                "tier": str(g["tier"]),
-                **({"name": str(g["name"])} if g.get("name") else {}),
-            }
-            for g in hw["gpus"]
-        }
+    notes = _update_hardware(node_entry, hw, target + (config_arg(existing) if existing else "")) if probe else []
+    if here:
+        notes.append(f"this is the machine you are on. To add another one that SSH calls {target}, choose a name: x-sched node add {target} --name NAME")
+    own = any(t["node"] == target and t["status"] == "up" for t in (manage_tunnels(known, "check") if replaced else ()))
+    if probe and not here and not own and hw.get("free_port", port) != port:      # if our own tunnel is up, it is the one that uses the port
+        node_entry["tunnel_port"] = hw["free_port"]      # another program there has it, maybe someone else's x-sched
 
     if dry_run:
         return {
             "ok": True,
             "dry_run": True,
-            "node": node_name,
+            "node": target,
             "ssh": ssh_host,
             "hardware": hw,
             "node_config": node_entry,
+            "warnings": notes,
         }
 
     cluster_file, created = ensure_default_cluster(config_path)
     doc = json.loads(cluster_file.read_text(encoding="utf-8"))
     nodes = dict(doc.get("nodes") or {})
-    replaced = node_name in nodes
-    nodes[node_name] = node_entry
+    nodes[target] = node_entry
     doc["nodes"] = nodes
     cluster_file.write_text(json.dumps(doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     rendered = render_cluster(cluster_file)
 
-    deploy_res = None
+    deploy_res, error = None, ""
     if deploy:
         deploy_res = deploy_cluster(cluster_file, ssh_bin=ssh_bin, start_panel=True)
+        failed = {a["host"]: str(a.get("error") or "its agent did not start") for a in deploy_res.get("agents") or [] if not a.get("ok")}
+        error = str(deploy_res.get("error") or failed.pop(target, ""))
+        notes += [f"{h} did not start: {why}" for h, why in failed.items()] + (deploy_res.get("warnings") or [])
 
+    agent_cfg = json.loads((Path(rendered["state_dir"]) / f"agent-{target}.json").read_text(encoding="utf-8"))
     return {
-        "ok": True if deploy_res is None else bool(deploy_res.get("ok")),
-        "node": node_name,
+        "ok": not error,
+        **({"error": error} if error else {}),
+        "warnings": notes,
+        "node": target,
         "ssh": ssh_host,
-        "pool": node_entry["pool"],
-        "work": node_entry["work"],
-        "slot_mode": slot_mode,
+        **{k: agent_cfg[k] for k in ("pool", "work", "slot_mode")},
         "replaced": replaced,
         "cluster_created": created,
         "cluster_config": str(cluster_file),
         "hardware": hw,
+        "node_config": json.loads(cluster_file.read_text(encoding="utf-8"))["nodes"][target],
         "rendered": rendered,
         "deploy": deploy_res,
     }

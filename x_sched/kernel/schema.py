@@ -215,6 +215,7 @@ class Slot:
     release_idle_s: float = 600.0
     idle_since: float | None = None
     virtual: bool = False
+    cap: float = 0.0             # vram, if no other program used the GPU
 
 
 @dataclass(slots=True)
@@ -480,6 +481,9 @@ class DB:
 
     def put_slot(self, s: Slot):
         self.con.execute('REPLACE INTO slots VALUES(?,?)', (s.id, json.dumps(to_doc(s))))
+
+    def del_slot(self, sid: str):
+        self.con.execute('DELETE FROM slots WHERE id=?', (sid,))
 
     def put_artifact(self, a: Artifact):
         self.con.execute('REPLACE INTO artifacts VALUES(?,?)', (a.id, json.dumps(to_doc(a))))
