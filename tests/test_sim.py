@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import ast
 import contextlib
+import gzip
 import io
 import json
 import time
@@ -290,3 +291,27 @@ class TestSimulator(unittest.TestCase):
         md = out_md.read_text(encoding="utf-8")
         self.assertIn("# x-sched Simulation Report", md)
         self.assertIn("| Metric | Baseline | Compare | Delta |", md)
+
+    def test_mistakes_in_the_command(self):
+        """Each gets one line that says what is wrong. With a time in milliseconds, the simulation would not end."""
+        folder = Path(new_folder(self))
+        for name, text in dict(empty='{"x": 1}', words="hello", nameless='{"type": "task"}', slotless='{"type": "slot"}', ms='{"type": "task", "id": "a", "submit_ts": 1700000000000}',
+                               half='{"type": "task", "id": "a"}\n{oops\n', after='{"type": "task", "id": "a", "after": 5}', settings='{"scoring": ').items():
+            (folder / name).write_text(text)
+        (folder / "cut.gz").write_bytes(gzip.compress(b'{"type": "task", "id": "a"}\n' * 99)[:-9])
+        for args, expected in ((["--trace", "nowhere"], "--trace: cannot read nowhere: No such file"), (["--trace", "empty"], "--trace: empty has no tasks"),
+                               (["--trace", "words"], "--trace: words: line 1 is not JSON"), (["--trace", "half"], "--trace: half: line 2 is not JSON"),
+                               (["--trace", "nameless"], "--trace: nameless: a row has no 'id'"), (["--trace", "slotless"], "a row has no 'slot'"), (["--trace", "ms"], "in milliseconds"),
+                               (["--params", "nowhere"], "--params: cannot read nowhere: No such file"), (["--params", "settings"], "--params: settings is not JSON"),
+                               (["--compare", "{bad"], "--compare: this is not JSON"), (["--params", "[1]"], "--params needs a JSON object"),
+                               (["--params", '{"tier_speed": 5}'], "--params: tier_speed needs a number"), (["--compare", '{"quotas": {"a": "b"}}'], "--compare: quotas needs a number"),
+                               (["--params", '{"round_s": -1}'], "--params: round_s has to be a number of seconds, and not -1"), (["--params", '{"round_s": "x"}'], "not 'x'"),
+                               (["--round-s", "-1"], "--round-s: this has to be a number, 0 or more, and not -1"), (["--until", "nan"], "--until: this has to be a number, 0 or more, and not nan"),
+                               (["--trace", "after"], 'a value of the wrong kind in {"type": "task", "id": "a", "after": 5} ('), (["--trace", "cut.gz"], "cut.gz: the file is damaged, or only a part of it was copied"),
+                               (["--synthetic", "-1"], "--synthetic N must be >= 0")):
+            source = [] if args[0] in ("--trace", "--synthetic") else ["--synthetic", "2"]
+            flag, value = args
+            said = io.StringIO()
+            with self.subTest(args=args), contextlib.redirect_stderr(said), self.assertRaises(SystemExit) as stop:
+                cli.main(["sim", *source, flag, f"{folder}/{value}" if flag == "--trace" or value.isalpha() and value != "nan" else value])
+            self.assertIn(expected, f"{stop.exception.code} {said.getvalue()}".replace(f"{folder}/", ""))

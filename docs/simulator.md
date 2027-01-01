@@ -72,7 +72,7 @@ x-sched sim (--trace FILE | --synthetic N)
 - `--params JSON|FILE`: Baseline configuration overrides (inline JSON object or path to a JSON file). Top-level keys `tier_speed`, `line_weights`, `quotas`, and `round_s` configure the `Snapshot`/engine; all other keys pass directly into `Snapshot.params` (for example `scoring`, `pack`, `stack_heavy`, `over_baseline_s`).
 - `--compare JSON|FILE`: Candidate configuration merged on top of `--params`. Prints a side-by-side comparison table with absolute and percentage deltas.
 - `--until HOURS`: Truncate simulation at `t0 + HOURS * 3600` seconds (in-flight metrics are integrated cleanly up to the horizon).
-- `--round-s SECONDS`: Solver polling interval (default `2.0` seconds). Idle stretches and unchanged queue periods are skipped analytically without wasting solver rounds.
+- `--round-s SECONDS`: Solver polling interval (default `2.0` seconds). With `0` it plans whenever something changes. Idle stretches and unchanged queue periods are skipped analytically without wasting solver rounds.
 - `--out FILE` / `--md FILE`: Export structured JSON or Markdown reports.
 
 ## Trace Format (JSONL)

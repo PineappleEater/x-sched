@@ -63,20 +63,22 @@ class SimConfig:
         `round_s`) and passes all remaining keys directly to `Snapshot.params`.
         """
         raw = dict(raw_params or {})
-        tier_speed = {str(k): float(v) for k, v in (raw.pop("tier_speed", None) or {}).items()}
-        line_weights = {str(k): float(v) for k, v in (raw.pop("line_weights", None) or {}).items()}
-        quotas = {str(k): int(v) for k, v in (raw.pop("quotas", None) or {}).items()}
-        cfg_round = raw.pop("round_s", None)
-        eff_round = float(round_s if round_s is not None else (cfg_round if cfg_round is not None else 2.0))
-        return cls(
-            round_s=eff_round,
-            until_hours=until_hours,
-            params=raw,
-            tier_speed=tier_speed,
-            line_weights=line_weights,
-            quotas=quotas,
-            slowdown_fn=slowdown_fn,
-        )
+
+        def numbers(key: str, kind: type) -> dict:
+            try:
+                return {str(name): kind(value) for name, value in dict(raw.pop(key, None) or {}).items()}
+            except (TypeError, ValueError):
+                raise ValueError(f'{key} needs a number for each name, such as {{"a": 2}}') from None
+
+        tables = dict(tier_speed=numbers("tier_speed", float), line_weights=numbers("line_weights", float), quotas=numbers("quotas", int))
+        given = next(value for value in (round_s, raw.pop("round_s", None), 2.0) if value is not None)
+        try:
+            seconds = float(given)
+        except (TypeError, ValueError):
+            seconds = -1.0
+        if not 0 <= seconds < math.inf:
+            raise ValueError(f"round_s has to be a number of seconds, and not {given!r}")
+        return cls(round_s=seconds, until_hours=until_hours, params=raw, slowdown_fn=slowdown_fn, **tables)
 
 
 @dataclass(slots=True)
