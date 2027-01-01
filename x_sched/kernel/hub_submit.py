@@ -6,9 +6,9 @@ import re
 
 from ..gates import pin_policy as PIN, profiles as policy_profiles
 from ..providers.colab import COLAB_POOL, script_unaliased_abs_paths
-from . import elastic_yield, solver
+from . import elastic_yield, solver, workdir
 from .hub_breaker import held_family_warning
-from .schema import TERMINAL, declares, fam_key, header, task_from_header
+from .schema import HEADER_DEFAULTS, TERMINAL, declares, fam_key, header, header_value, task_from_header
 
 PIN_UNPIN_S = 1800.0      # Auto-soften legacy --machines pins without pin_reason after 30 min ready wait
 
@@ -107,7 +107,9 @@ class HubSubmitMixin:
         h = header(sp.get('script') or '')
         if not declares(sp.get('script') or '', 'max_retries'):
             h['max_retries'] = self.cfg.get('max_retries', 0)
-        h.update({k: v for k, v in (sp.get('header') or {}).items() if v is not None})
+        h.update({k: header_value(k, v) if k in HEADER_DEFAULTS and k not in workdir.LOCATION else v for k, v in (sp.get('header') or {}).items() if v is not None})
+        if not re.fullmatch(r'[\w-]*', h['code_sha'] + h['git_diff_sha']):
+            raise ValueError('code_sha and git_diff_sha are checksums')
         for k in ('kind', 'perf_receipt', 'receipt_gpu_busy'):             # Fold top-level spec metadata into task header
             if sp.get(k) not in (None, '') and not h.get(k):
                 h[k] = sp[k] if k == 'receipt_gpu_busy' else str(sp[k]).strip()

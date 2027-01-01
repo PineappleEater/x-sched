@@ -8,7 +8,7 @@ import sys
 from ..gates import halving
 from ..gates.directives import GATE_KEYS
 from ..kernel import provenance
-from ..kernel.schema import HEADER_DEFAULTS, LISTS, header, meant, norm_pools
+from ..kernel.schema import PACKED, header, header_names, header_value, meant, norm_pools
 
 
 class Several(argparse.Action):
@@ -150,23 +150,20 @@ def plan_halving(raw):
     return out
 
 
-# What a job of a plan can say: all that a script can, except for what x-sched itself puts into the header when it packs the code
-PLAN_FIELDS = tuple(dict.fromkeys(k for k in (*HEADER_DEFAULTS, *GATE_KEYS) if k not in ('code_sha', 'git_commit', 'git_diff_sha', 'code_dir', 'place', 'dir_id', 'dir_files', 'dir_needs')))
+HEADERS = header_names() - set(PACKED)              # what somebody can say about a job in a plan: all that a script can
 
 
 def _plan_header(job):
-    """The header for a job of a plan, with a warning for each name that is probably a mistake."""
+    """The header for a job of a plan, with a warning for each name that is probably a mistake. Raises ValueError."""
     h = {}
     for k, v in job.items():
         if like := meant(k):
             print(f"Warning: plan job {job['name']}: `{k}` has no effect. Did you mean `{like}`?", file=sys.stderr)
-        if k not in PLAN_FIELDS or v in (None, '', []):
-            continue
-        if isinstance(v, bool) or v in ('true', 'false'):
-            v = '1' if v in (True, 'true') else ''
-        h[k] = [x.strip() for x in v.split(',') if x.strip()] if k in LISTS and isinstance(v, str) else v
-    if h.get('pools'):
-        h['pools'] = norm_pools(h['pools'])
+        if k in HEADERS and v not in (None, '', []):
+            try:
+                h[k] = header_value(k, v)
+            except ValueError as e:
+                raise ValueError(f"job {job['name']}: {e}") from None
     return h
 
 

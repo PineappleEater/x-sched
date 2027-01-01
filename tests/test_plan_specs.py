@@ -8,6 +8,7 @@ import unittest
 from support.home import new_folder
 
 from x_sched.client import job_spec
+from x_sched.gates import directives
 from x_sched.kernel.schema import header, task_from_header
 
 
@@ -47,9 +48,28 @@ class PlanSpecsTests(unittest.TestCase):
     def test_a_job_can_say_all_that_a_script_can(self):
         job = {'code': 'src, conf', 'env': 'torch', 'items': 4, 'expect_files': 2, 'outputs': ['out/'], 'vram_strict': True, 'resumable': False, 'anywhere': 'true', 'filler': 1, 'needs': [], 'code_sha': 'x', 'note': 'mine'}
         spec, = job_spec.plan_specs(self.write({'jobs': [{'name': 'a', 'cmd': 'true', **job}]}))
-        self.assertEqual(spec['header'], dict(code=['src', 'conf'], env='torch', items=4, expect_files=2, outputs=['out/'], vram_strict='1', resumable='', anywhere='1', filler=1))
+        self.assertEqual(spec['header'], dict(code=['src', 'conf'], env='torch', items=4, expect_files=2, outputs=['out/'], vram_strict='1', resumable='0', anywhere='1', filler=1))
         task = task_from_header('a', '# resumable=1', {**header('# resumable=1'), **spec['header']}, 0.0)
         self.assertEqual((task.items, task.resumable, task.filler, task.hdr['env'], task.hdr['code']), (4, False, True, 'torch', ['src', 'conf']))
+
+    def test_everything_that_a_script_can_say_is_known(self):
+        job = {**dict.fromkeys(directives.DIRECTIVES, '8'), 'elastic_yield': 1, 'kind': 'eval'}
+        spec, = job_spec.plan_specs(self.write({'jobs': [{'name': 'a', 'cmd': 'true', **job}]}))
+        self.assertEqual({k: str(v) for k, v in spec['header'].items()}, {k: str(v) for k, v in job.items()})
+
+    def test_values_have_the_kind_that_the_hub_expects(self):
+        for name, value, means in (('items', '3', 3), ('max_workers', '2', 2), ('filler', '0', 0), ('filler', True, 1), ('max_retries', False, 0), ('priority', 4.0, 4),
+                                   ('cpu', 0.5, 0.5), ('gpu_gib', '6', 6.0), ('resumable', 'yes', '1'), ('exclusive_gpu', 'True', '1'), ('dep_local', False, '0'), ('dep_local', 0, '0'),
+                                   ('anywhere', 'no', ''), ('anywhere', '0', ''), ('anywhere', 'if it must be', 'if it must be'), ('card', 12, '12'), ('outputs', ['a b', ' c'], ['a b', 'c']),
+                                   ('after', 7, ['7'])):
+            with self.subTest(name=name, value=value):
+                spec, = job_spec.plan_specs(self.write({'jobs': [{'name': 'a', 'cmd': 'true', name: value}]}))
+                found = spec['header'][name]
+                self.assertEqual((found, type(found)), (means, type(means)))
+        for name, value, why in (('env', {'LR': '1'}, 'takes one value.*Variables go into the command'), ('env', ['torch'], 'takes one value'), ('items', 'many', 'not a number'),
+                                 ('items', 2.5, 'not a whole number'), ('items', 10 ** 9, 'out of range'), ('est_h', 'nan', 'not a number'), ('gpu_gib', -1, 'out of range')):
+            with self.subTest(name=name, value=value), self.assertRaisesRegex(ValueError, f"job a: header field {name}.*{why}"):
+                job_spec.plan_specs(self.write({'jobs': [{'name': 'a', 'cmd': 'true', name: value}]}))
 
     def test_names_that_are_probably_mistakes(self):
         known = dict.fromkeys(('clips', 'manifest_clips', 'receipt_clips', 'epochs', 'base_epochs', 'base_packed', 'steps', 'max_steps', 'pin_mode', 'fold', 'note'), '1')
@@ -60,7 +80,7 @@ class PlanSpecsTests(unittest.TestCase):
 
     def test_what_the_gates_ask_for_can_be_said_for_each_job(self):
         plan = {'kind': 'cpu', 'defaults': {'kind': 'eval', 'ckpts': 4}, 'jobs': [{'name': 'a', 'cmd': 'true'}, {'name': 'b', 'cmd': 'true', 'kind': 'train-small', 'packed': 8, 'perf_receipt': 'r.md', 'ckpts': ''}]}
-        self.assertEqual([spec['header'] for spec in job_spec.plan_specs(self.write(plan))], [dict(kind='eval', ckpts=4), dict(kind='train-small', packed=8, perf_receipt='r.md')])
+        self.assertEqual([spec['header'] for spec in job_spec.plan_specs(self.write(plan))], [dict(kind='eval', ckpts='4'), dict(kind='train-small', packed=8, perf_receipt='r.md')])
 
     def test_halving_declarations_follow_fold_expansion(self):
         p = self.write({

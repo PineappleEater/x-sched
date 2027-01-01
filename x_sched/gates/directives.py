@@ -11,8 +11,8 @@ GATE_KEYS = ('kind', 'kind_exempt', 'packed', 'pack_rng', 'pack_exempt', 'ckpts'
              'concurrency', 'concurrency_exempt', 'perf_receipt', 'perf_exempt', 'perf_probe', 'vram_exempt', 'probe_exempt',
              'perf_lint_exempt', 'stream_predictions')
 _SIGNED_PROBE_KEYS = ('perf_runner', 'signed_probe', 'probe_script')
-_SCRIPT_KEYS = GATE_KEYS + ('cpu_phase_ok', 'serial_ok', 'underpacked_waiver') + _SIGNED_PROBE_KEYS
-_DIRECTIVE = re.compile(r'^[ \t]*#[ \t]*(' + '|'.join(_SCRIPT_KEYS) + r')[ \t]*=[ \t]*(.*?)[ \t\r]*$', re.M)
+DIRECTIVES = GATE_KEYS + ('cpu_phase_ok', 'serial_ok', 'underpacked_waiver') + _SIGNED_PROBE_KEYS
+_DIRECTIVE = re.compile(r'^[ \t]*#[ \t]*(' + '|'.join(DIRECTIVES) + r')[ \t]*=[ \t]*(.*?)[ \t\r]*$', re.M)
 _VERSION = re.compile(r'(?:-(?:v|r|c)\d+[a-z]?)+$')        # of a job that is sent again: -v3a, -r30b, -c4
 _SMOKE = re.compile(r'(^|[-_.])smoke($|[-_.])', re.I)
 
@@ -62,7 +62,7 @@ def job_directives(sp, extra=None):
     and then `extra`, which is for the whole submission."""
     d = {}
     for source in (sp.get('header') or {}, dict(reversed(_DIRECTIVE.findall(sp.get('script') or ''))), extra or {}):
-        d = {**{k: str(v) for k, v in source.items() if k in _SCRIPT_KEYS and v not in (None, '')}, **d}
+        d = {**{k: str(v) for k, v in source.items() if k in DIRECTIVES and v not in (None, '')}, **d}
     return d
 
 

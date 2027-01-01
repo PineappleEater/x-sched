@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 import os
 import re
 import sqlite3
@@ -306,6 +307,9 @@ _TEXT = ('why', 'pin_reason', 'output_key', 'anywhere', 'dep_local', 'code_sha',
          'outputs_verify_exempt', 'measured_estimates_exempt', 'inherit_after_outputs', 'after_outputs_exempt',
          'vram_strict', 'ram_strict', 'cpu_strict', 'issuer_session', 'issuer_label', 'submitted_via', 'stream_predictions',
          'workdir', 'venv', 'code_dir', 'place', 'dir_id')
+MAX_ITEMS = 1_000_000              # of an array. The Hub keeps a row for each
+_SWITCHES = ('resumable', 'exclusive_gpu', 'anywhere', 'dep_local')
+PACKED = ('code_sha', 'git_commit', 'git_diff_sha', 'code_dir', 'place', 'dir_id', 'dir_files', 'dir_needs')      # x-sched says this itself when it sends code
 HEADER_DEFAULTS = dict(gpu_gib=0.0, gpus=1, cpu=1, after=[], priority=5, line='', card='', machines=[], needs=[],
                        needs_files=[], resumable='0', filler=0, est_h=0.0, est_s=0.0, exclusive_gpu='0',
                        host_mem_gib=0.0, checkpoint_files=[], sm=0.0, items=0, item_proto='env',
@@ -331,6 +335,12 @@ def declares(text: str, key: str) -> bool:
     return bool(re.search(rf'^\s*#+\s*{key}\s*=', text, re.M))
 
 
+def header_names() -> set[str]:
+    """All headers: those above, and others that only the performance gate or one part of the Hub reads."""
+    from ..gates.directives import DIRECTIVES
+    return {*HEADER_DEFAULTS, *DIRECTIVES, 'elastic_yield', 'no_auto_needs', 'no_default_env'}
+
+
 def header_lines(text: str) -> list[str]:
     """The lines of a script that set a header."""
     return [line for line in text.splitlines() if (m := re.match(r'\s*#+\s*(\w+)\s*=', line)) and m[1] in HEADER_DEFAULTS]
@@ -343,9 +353,7 @@ _OFTEN_MEANT = {**dict.fromkeys(('gpu', 'gpu_mem', 'gpu_memory', 'vram'), 'gpu_g
 def meant(name: str) -> str | None:
     """The header that somebody probably means by `name`, or None if it is one or looks like none."""
     import difflib
-
-    from ..gates.directives import GATE_KEYS
-    known, plain = {*HEADER_DEFAULTS, *GATE_KEYS}, name.lower().replace('-', '_')
+    known, plain = header_names(), name.lower().replace('-', '_')
     if name in known:
         return None
     return _OFTEN_MEANT.get(plain) or next(iter(difflib.get_close_matches(plain, sorted(known), 1, 0.8)), None)
@@ -362,6 +370,35 @@ def misspelled(text: str) -> dict[str, str]:
     return out
 
 
+def header_value(name: str, value):
+    """What a header says if somebody gives it this value, as text or in JSON. Raises ValueError: the Hub cannot plan with a number that is none."""
+    if name in LISTS:
+        items = [x for x in (str(x).strip() for x in (value if isinstance(value, (list, tuple)) else str(value).split(','))) if x]
+        return norm_pools(items) if name == 'pools' else items
+    if isinstance(value, (list, tuple, dict)):
+        raise ValueError(f'header field {name} takes one value, not {json.dumps(value)[:80]}'
+                         + ('. It names a Python environment. Variables go into the command, like A=1 python train.py' if name == 'env' else ''))
+    text = str(int(value) if isinstance(value, bool) else value).strip()
+    if name in _SWITCHES:
+        text = {**dict.fromkeys(('yes', 'true', 'on'), '1'), **dict.fromkeys(('no', 'false', 'off'), '0')}.get(text.lower(), text)
+        return '' if name == 'anywhere' and text == '0' else text
+    if name not in _FLOATS + _INTS:
+        return text
+    try:
+        number = float(text)
+    except ValueError:
+        number = math.nan
+    if not math.isfinite(number):
+        raise ValueError(f'header field {name}={text!r} is not a number')
+    if number < 0 and name not in ('priority', 'max_retries') or abs(number) > 1e12 or name == 'items' and number > MAX_ITEMS:
+        raise ValueError(f'header field {name}={text!r} is out of range')
+    if name in _FLOATS or name == 'cpu' and number % 1:          # a small job can ask for a part of a core
+        return number
+    if number % 1:
+        raise ValueError(f'header field {name}={text!r} is not a whole number')
+    return int(number)
+
+
 def header(text: str) -> dict:
     """Parse `# key=value` script header comments (value = text up to the first whitespace; lists are comma-separated)."""
     h = {k: (list(v) if isinstance(v, list) else v) for k, v in HEADER_DEFAULTS.items()}
@@ -374,20 +411,8 @@ def header(text: str) -> dict:
         k = k.strip()
         if not eq or k not in h:
             continue
-        raw_v = re.sub(r',\s+', ',', v.strip()) if k in LISTS else v.strip()
-        v = raw_v if k in _TEXT else (raw_v.split() or [''])[0]
-        try:
-            if k in LISTS:
-                items = [x.strip() for x in v.split(',') if x.strip()]
-                h[k] = norm_pools(items) if k == 'pools' else items
-            elif k in _FLOATS:
-                h[k] = float(v)
-            elif k in _INTS:
-                h[k] = int(v)
-            else:
-                h[k] = v
-        except ValueError:
-            raise ValueError(f'header field {k}={v!r} is not a number')
+        v = re.sub(r',\s+', ',', v.strip()) if k in LISTS else v.strip()
+        h[k] = header_value(k, v if k in _TEXT else (v.split() or [''])[0])
     return h
 
 

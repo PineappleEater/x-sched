@@ -214,6 +214,20 @@ class ArrayTests(unittest.TestCase):
 
 
 class HubAnswerTests(HubCase):
+    def test_no_header_stops_the_hub(self):
+        """Jobs of others start, whatever somebody writes into the header of a job."""
+        odd = ("", 0, -1, 0.5, 10**30, True, False, "x", "nan", "a b", "\0", [], ["a"], [None], [["a"]], {"a": 1})
+        jobs = [dict(name=f"{name}-{i}", script="true\n", header={"gpu_gib": 1, name: value})
+                for name in sorted(schema.header_names() | {"env_vars", "receipt_gpu_busy"}) for i, value in enumerate(odd)]
+        answer = self.hub.op_submit(jobs, self.now)
+        self.assertEqual({*answer["accepted"], *answer["rejected"]}, {job["name"] for job in jobs})
+        self.assertEqual(self.hub.op_submit([dict(name="good", script="true\n", header={"priority": -5})], self.now)["accepted"], ["good"])
+        self.hub.round(self.now)
+        self.assertIn("good", {a.task for a in self.hub.attempts.values()})
+        for name, value, why in (("priority", "high", "header field priority='high' is not a number"), ("items", 10**7, "out of range"), ("env", {"A": "1"}, "takes one value"),
+                                 ("code_sha", "../x", "checksums")):
+            self.assertIn(why, self.hub.op_submit([dict(name="j", script="true\n", header={name: value})], self.now)["rejected"]["j"][0])
+
     def test_names_of_jobs(self):
         for name in ("a b", "", ".", "..", "x/y", "x" * 161):
             self.assertIn("cannot be the name of a job. Use up to 160 letters, digits and . _ - + @", self.hub.op_submit([dict(name=name, script="true\n")], self.now)["rejected"][name][0])
