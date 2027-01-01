@@ -728,6 +728,7 @@ class Hub(HubUplinkMixin, HubSubmitMixin, HubOpsMixin, HubAttemptsMixin, HubArra
         self.view = dict(ts=now, solve_ms=round(solve_ms, 3), decisions=n_dec, tasks=tasks, attempts=atts, hosts=hosts, offline=offline,
                          slots=slots, staging=[list(k) for k in self.staging], relay=self.relay_view(),
                          drive_leases=self.drive.snapshot(now), agent_sha=self.agent_sha, policy_revision=self.policy.get('revision'),
+                         alerts=hooks.recent_alerts(now),
                          replicas={k: sorted(v) for k, v in self.replicas.items()}, quotas=dict(self.cfg.get('quotas', {})),
                          throughput=[dict(family=f, tier=tr, by_n={str(n): r for n, r in sorted(st.items())}) for (f, tr), st in sorted(self.thru_stats(now).items())])
         try:
