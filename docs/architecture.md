@@ -120,8 +120,8 @@ The class `Hub` has these parts:
 | `hub_metrics.py` | Keeps measurements for 14 days, goodput, advice, `/v1/metrics`, and the comparison of two ways to score |
 | `hub_breaker.py` | `FamilyBreaker`: puts a family on hold when its jobs keep failing in the same way, and resumes it when one succeeds |
 | `hub_drive.py` | `DriveLeaseCoordinator`: how many jobs may write to a cloud drive at the same time, and the pause after an HTTP 429 |
-| `env_locks.py` | Per-host environment identity: verified lock hash from `envs/<tag>/hosts.json` or the machine inventory, else the hash of `lock.txt` |
-| `hooks.py` | Pluggable `notify()` and `audit_log()` hooks with programmatic registration, `$XK_HOOKS_MODULE`, and JSONL sinks (`notify.jsonl`, `audit.jsonl`) |
+| `env_locks.py` | Which version of an [environment](concepts.md#environments) a node has: the hash in its `hosts.json`, else the one of `lock.txt` |
+| `hooks.py` | Alerts and the operations log (`notify.jsonl`, `audit.jsonl`), and the functions of your own in `~/.xkernel/hooks.py` ([details](operations.md#alert-and-audit-hooks)) |
 
 There are two ways to add a part:
 

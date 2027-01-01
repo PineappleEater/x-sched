@@ -73,11 +73,43 @@ A **slot** is the schedulable unit on a host:
 
 An **artifact** (`Artifact` in `x_sched/kernel/schema.py`) is any versioned input or output tracked by the Hub across storage pools:
 
-- `dataset` / `weights` / `thin` / `checkpoint`: registered via `xctl stage register <id> <path> --pool <pool>` and referenced in jobs with `# needs=<id>`.
+- `dataset` / `weights` / `thin` / `checkpoint`: [data that you register](#data).
 - `code:<sha256>`: immutable tarball of source paths declared via `# code=`, uploaded to the Hub and fetched by agents on launch.
 - `work:<task>` and `work-static:<line>:<rel_path>`: job outputs declared via `# outputs=` and static workspace inputs. A job that follows another one runs where the outputs are. With `solver.allow_stage: true` in `cluster.json` the Hub copies them to other nodes instead.
-- `env:<tag>`: reproducible Python environment defined under `envs/<tag>/` (`lock.txt`, `python_version`, `probe.py`, `hosts.json`).
+- `env:<tag>`: a Python [environment](#environments) that x-sched builds from a recipe.
 - **Privacy tiers**: `normal` (may be staged across reachable pools, including `pool:drive`) vs `restricted` (limited to explicit `whitelist` pools; never copied to `pool:drive`).
+
+### Data
+
+`x-sched ctl stage register images-v2 /data/images --remote gpu-node-a` says that this node has the data. Leave out `--remote` for data on this computer, and register every copy, one for each pool. A job with `# needs=images-v2` then runs where the data is, and finds it in `$XK_STAGE_IMAGES_V2`. With [`relay.stage_datasets`](configuration.md#copies-between-nodes) it can also go to other nodes, which get a copy before it starts. `x-sched ctl stage copy images-v2 --to gpu-node-b` makes one now.
+
+### Environments
+
+A job can name an environment with `# env=torch-cu128`, and then runs with the same packages on every node. The recipe is a directory `~/.xkernel/envs/torch-cu128` on the machine of the Hub (`envs_dir` in `hub_extra` is another place for it), with
+
+- `lock.txt`: the packages with their exact versions,
+- `python_version`: for example `3.11`,
+- `probe.py`: a program that fails if the environment does not work,
+- `hosts.json`, if there are nodes where it cannot work: `{"gpu-node-c": {"status": "unsupported"}}`.
+
+`~/.xkernel/envs/build_env.sh` builds all of them. x-sched copies it to the node together with the recipe and calls `bash build_env.sh torch-cu128 DIR`. It has to make `DIR/torch-cu128/bin/python`, and to end with the line `ENV_OK torch-cu128 <SHA-256 of lock.txt>`. This one is for nodes with [uv](https://docs.astral.sh/uv/):
+
+```bash
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/$1"
+env=$2/$1
+sha=$(python3 -c 'import hashlib; print(hashlib.sha256(open("lock.txt", "rb").read()).hexdigest())')
+if ! grep -qsx "lock_sha256=$sha" "$env/.env_ok"; then
+  uv venv --allow-existing --python "$(cat python_version)" "$env"
+  uv pip sync --python "$env/bin/python" lock.txt
+  "$env/bin/python" probe.py
+  echo "lock_sha256=$sha" > "$env/.env_ok"
+fi
+echo "ENV_OK $1 $sha"
+```
+
+`DIR` is `data` of the node in `cluster.json`. Build the environment with `x-sched ctl portable env-build torch-cu128 --pool pool:a800`, or let other nodes build it when a job needs it: `"relay": {"env_auto_build": true}`. One that is already there needs no recipe: `x-sched ctl portable env-register torch-cu128 /data/envs/torch-cu128 --pool pool:a800`.
 
 ## 8. Policy Profiles (`default`, `warn`, `strict-lab`)
 
