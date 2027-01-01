@@ -21,7 +21,7 @@ from unittest import mock
 from x_sched import __version__
 from x_sched import cli as xcli
 from x_sched import mcp_server as mcp
-from x_sched.kernel import cluster as cluster_mod
+from x_sched.cluster import hardware
 from x_sched.kernel import hub as hub_mod
 from x_sched.kernel import hub_http
 from x_sched.kernel import schema as schema_mod
@@ -144,7 +144,7 @@ class McpAndAgentNativeTests(unittest.TestCase):
 
                     # 8) add_node (dry-run with mocked hardware probe)
                     fake_hw = {"ok": True, "hostname": "gpu02", "cpus": 32, "ram_gib": 128.0, "gpus": [], "work": "~/workspace"}
-                    with mock.patch.object(cluster_mod, "probe_host_hardware", return_value=fake_hw):
+                    with mock.patch.object(hardware, "probe_host_hardware", return_value=fake_hw):
                         an, is_err = call_tool("add_node", {"ssh_host": "gpu02", "dry_run": True})
                     self.assertFalse(is_err, an)
                     self.assertTrue(an["ok"])

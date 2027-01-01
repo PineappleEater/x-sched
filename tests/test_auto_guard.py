@@ -12,8 +12,8 @@ from unittest import mock
 
 from x_sched import cli
 from x_sched.client import hub_api
+from x_sched.cluster import daemons, deploy
 from x_sched.gates import auto_guard, gpu_idle_guard as guard
-from x_sched.kernel import cluster
 
 
 class AutoGuardTests(unittest.TestCase):
@@ -134,7 +134,7 @@ class AutoGuardTests(unittest.TestCase):
     def test_cli_opt_out_and_dry_run_do_not_spawn(self):
         result = dict(ok=True, state_dir=str(self.state), hub={"url": "http://127.0.0.1:1"})
         (self.state / "cluster.json").write_text("{}")
-        with mock.patch.object(cluster, "deploy_cluster", return_value=result), \
+        with mock.patch.object(deploy, "deploy_cluster", return_value=result), \
                 mock.patch.object(auto_guard.subprocess, "Popen") as spawn, redirect_stdout(io.StringIO()):
             for flag in ("--dry-run", "--no-guard"):
                 self.assertEqual(cli.main(["up", "--json", flag, str(self.state / "cluster.json")]), 0)
@@ -164,9 +164,9 @@ class AutoGuardTests(unittest.TestCase):
             elif stopped:
                 raise ProcessLookupError(pid)
 
-        with mock.patch.object(cluster, "deploy_cluster", return_value=result), \
+        with mock.patch.object(deploy, "deploy_cluster", return_value=result), \
                 mock.patch.object(auto_guard.subprocess, "Popen", side_effect=inherit_lock) as spawn, \
-                mock.patch.object(cluster, "_process_command", return_value=f"python -m x_sched.gates.auto_guard {self.state}"), \
+                mock.patch.object(daemons, "_process_command", return_value=f"python -m x_sched.gates.auto_guard {self.state}"), \
                 mock.patch.object(os, "kill", side_effect=kill), redirect_stdout(io.StringIO()):
             for expected in ("started", "already_running"):
                 self.assertEqual(cli.main(["up", str(config), "--json"]), 0)

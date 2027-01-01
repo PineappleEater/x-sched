@@ -6,9 +6,9 @@ x-sched consists of a Hub, which decides where jobs run, an agent on every node,
 
 **What you use**
 
-- `x_sched/cli.py`: the `x-sched` command. `cli_cluster.py` has the commands that set up, start and stop a cluster, and `agent_setup.py` has `x-sched install-agent`, which installs the texts in `x_sched/agent/` for coding agents.
+- `x_sched/cli.py`: the `x-sched` command.
 - `x_sched/kernel/xctl.py`: the `xctl` command (`x-sched ctl`) with all low-level operations.
-- `x_sched/mcp_server.py`: the tools for coding agents (`x-sched mcp`).
+- `x_sched/mcp_server.py`: the tools for coding agents (`x-sched mcp`). `x_sched/agent/` has the texts for them, and `install.py`, which is `x-sched install-agent`.
 - `x_sched/client/`: what these three share. It runs on your computer.
   - `hub_api.py`: where the Hub is, and requests to it.
   - `job_command.py` and `job_spec.py`: from a command, from options or from a plan file to a job. `sweep.py`: one job per settings file.
@@ -16,6 +16,11 @@ x-sched consists of a Hub, which decides where jobs run, an agent on every node,
   - `checks.py`: the checks before a job is sent.
   - `staging.py`: registers and copies data (`xctl stage`), and fetches results from the archive.
   - `job_report.py` and `user_errors.py`: why a job waits or failed, and error messages that say what to do.
+- `x_sched/cluster/`: sets up a cluster and keeps it running.
+  - `cli.py`: the commands `up`, `down`, `node`, `status`, `init`, `render` and `tunnel`. `deploy.py`: what they do.
+  - `cluster_json.py`: finds and reads `cluster.json`. `render.py`: makes the settings of the Hub, the agents and the dashboard from it.
+  - `daemons.py`: the processes on this computer. `remote_agent.py`: the agent on another one. `hardware.py`: what a machine has.
+  - `connections.py`: SSH, and the tunnels to the Hub. `silent_nodes.py`: why a node is offline. `reconnect.py`: connects it again.
 - `x_sched/panel/`: the dashboard. `server.py` answers the browser, `static/` is the page, `auth.py` the sign-in, `line_palette.py` the colors of project lines. `demo.py` invents a cluster for `x-sched demo`. `personal.py` is an optional page for private numbers and is off by default.
 
 **The Hub, in `x_sched/kernel/`**
@@ -27,7 +32,6 @@ x-sched consists of a Hub, which decides where jobs run, an agent on every node,
 - `workdir.py`, `job_env.py`, `env_locks.py` and `secret_names.py`: the directory and the environment variables of a job, and files that never leave your computer.
 - `machine_policy.py`, `policy_limits.py`, `vram_truth.py` and `elastic_yield.py`: the rules of a node, temporary limits, how much GPU memory a job really uses, and jobs that make room for others.
 - `runstats.py`, `provenance.py` and `hooks.py`: statistics of finished jobs, who submitted a job, and notifications.
-- `cluster.py` and `reconnect.py`: `cluster.json`, `x-sched up`, `down` and `node`, and the SSH connections to the nodes.
 - `colab.py`: runs one job on a Colab machine. Its counterpart `x_sched/providers/colab.py` decides in the Hub which jobs may go there.
 
 **The agent on the nodes**
@@ -100,7 +104,6 @@ The Hub is divided into these modules:
 | `portable.py` & `relay.py` | Portable output verification, artifact registration, `tar -T` (`ARG_MAX`-safe) cross-pool transfers, SHA-256 verification, and environment builds |
 | `env_locks.py` | Per-host environment identity: verified lock hash from `envs/<tag>/hosts.json` or the machine inventory, else the hash of `lock.txt` |
 | `hooks.py` | Pluggable `notify()` and `audit_log()` hooks with programmatic registration, `$XK_HOOKS_MODULE`, and JSONL sinks (`notify.jsonl`, `audit.jsonl`) |
-| `cluster.py` | Single-file `cluster.json` loader, compiler (`hub.json`, `agent-*.json`, `policy.json`, `env.sh`), SSH reverse-tunnel manager, and remote agent bootstrap |
 
 ### Shadow-Mode Solver Evaluation
 

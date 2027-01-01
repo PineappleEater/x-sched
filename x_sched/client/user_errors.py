@@ -9,7 +9,7 @@ import sys
 import urllib.error
 import urllib.parse
 
-from ..kernel import cluster
+from ..cluster import cluster_json
 from ..kernel.agent import UnverifiedHub
 from . import hub_api
 
@@ -51,7 +51,7 @@ def _no_answer(url: str, exc: BaseException) -> str:
 
 def explain(exc: BaseException) -> str | None:
     """Return a short message with a next step for an expected failure, or None."""
-    if isinstance(exc, (hub_api.NotInitialized, cluster.ClusterConfigMissing, cluster.ClusterConfigError)):
+    if isinstance(exc, (hub_api.NotInitialized, cluster_json.ClusterConfigMissing, cluster_json.ClusterConfigError)):
         return str(exc)
     target = getattr(exc, "hub_target", None)
     if target is None:

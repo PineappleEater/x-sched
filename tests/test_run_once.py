@@ -17,7 +17,7 @@ from test_calib_pin import Base, add_host, run_att, submit
 from x_sched import cli, mcp_server
 from x_sched.client import hub_api, job_command, job_report
 from x_sched.kernel import agent as A
-from x_sched.kernel import cluster, elastic_yield, hub_http, machine_policy, schema
+from x_sched.kernel import elastic_yield, hub_http, machine_policy, schema
 from x_sched.kernel.hub_rerun import EARLY_S
 from x_sched.kernel.schema import Attempt, Req, Slot
 from x_sched.panel import server
@@ -374,11 +374,11 @@ class LentGpuTests(Base):
 
     def test_a_node_with_one_lent_gpu_is_still_in_use(self):
         policy = dict(gpu_access=dict(a={"1": dict(state="lent")}))
-        self.assertTrue(cluster.gpus_all_off(policy, "a"))
-        self.assertFalse(cluster.gpus_all_off(policy, "a", {"0": {}, "1": {}}))
+        self.assertTrue(machine_policy.gpus_all_off(policy, "a"))
+        self.assertFalse(machine_policy.gpus_all_off(policy, "a", {"0": {}, "1": {}}))
         policy["gpu_access"]["a"]["0"] = dict(state="off")
-        self.assertTrue(cluster.gpus_all_off(policy, "a", {"0": {}, "1": {}}))
-        self.assertFalse(cluster.gpus_all_off({}, "a", ["0"]))
+        self.assertTrue(machine_policy.gpus_all_off(policy, "a", {"0": {}, "1": {}}))
+        self.assertFalse(machine_policy.gpus_all_off({}, "a", ["0"]))
         self.access("a", "1", state="lent")
         self.assertFalse(self.hub.host_all_off("a"))
         self.access("a", "0", state="lent")

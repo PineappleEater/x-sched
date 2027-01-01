@@ -14,7 +14,8 @@ from unittest import mock
 
 from x_sched import cli
 from x_sched.client import user_errors
-from x_sched.kernel import agent, cluster, hub_http
+from x_sched.cluster import render
+from x_sched.kernel import agent, hub_http
 
 
 def make_agent(**cfg) -> agent.Agent:
@@ -29,7 +30,7 @@ class DiskTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             state = Path(td) / "state"
             nodes = dict(box=dict(work=f"{td}/work", disk_floor_gib=7, disk_floors_gib={"/data": "50"}), gpu01=dict(ssh="gpu01"))
-            cluster.render_cluster(dict(state_dir=str(state), hub=dict(host="box", listen="127.0.0.1:1"), nodes=nodes))
+            render.render_cluster(dict(state_dir=str(state), hub=dict(host="box", listen="127.0.0.1:1"), nodes=nodes))
             box, gpu01 = (json.loads((state / f"agent-{h}.json").read_text()) for h in ("box", "gpu01"))
         self.assertEqual((box["disk_path"], box["disk_min_gb"], box["extra_disk_floors"]), (f"{td}/work", 7.0, {"/data": 50}))
         self.assertEqual((gpu01["disk_path"], gpu01["disk_min_gb"]), ("~/workspace", 1.0))

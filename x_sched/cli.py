@@ -1,4 +1,4 @@
-"""The `x-sched` command. `cli_cluster.py` has the commands that set up and run a cluster, `kernel/xctl.py` those of `x-sched ctl`."""
+"""The `x-sched` command. `cluster/cli.py` has the commands that set up and run a cluster, `kernel/xctl.py` those of `x-sched ctl`."""
 from __future__ import annotations
 
 import argparse
@@ -14,8 +14,8 @@ from collections import Counter
 from pathlib import Path
 
 from . import __version__
-from .agent_setup import cmd_install_agent, cmd_install_skill
-from .cli_cluster import cmd_down, cmd_init, cmd_node, cmd_render, cmd_status, cmd_tunnel, cmd_up
+from .agent.install import cmd_install_agent, cmd_install_skill
+from .cluster.cli import cmd_down, cmd_init, cmd_node, cmd_render, cmd_status, cmd_tunnel, cmd_up
 from .client import hub_api, job_command, job_report, job_spec, send_code, sweep, user_errors
 from .kernel import job_env, provenance, schema, workdir
 

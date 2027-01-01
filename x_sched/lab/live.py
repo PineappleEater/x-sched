@@ -22,7 +22,8 @@ import threading
 import time
 from pathlib import Path
 
-from ..kernel import cluster as cluster_mod
+from ..cluster import deploy, render
+
 
 PKG_ROOT = Path(__file__).resolve().parent.parent.parent
 
@@ -103,7 +104,7 @@ def build_lab(root: Path, port: int = 18990, panel_port: int = 8799, speed: floa
             "label": hw["label"],
             "env": env,
         }
-    doc = cluster_mod.scaffold_cluster_doc(host="workstation", work=str(paths["work"]), port=port, panel_port=panel_port,
+    doc = render.scaffold_cluster_doc(host="workstation", work=str(paths["work"]), port=port, panel_port=panel_port,
                                            state_dir=str(paths["state"]), cluster_name="demo-lab")
     doc["nodes"] = nodes
     doc["lines"] = dict(LINES)
@@ -112,7 +113,7 @@ def build_lab(root: Path, port: int = 18990, panel_port: int = 8799, speed: floa
     doc["hub_extra"] = {"round_s": 1.0}
     cpath = paths["state"] / "cluster.json"
     cpath.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
-    cluster_mod.render_cluster(cpath)
+    render.render_cluster(cpath)
     return cpath
 
 
@@ -542,7 +543,7 @@ def up(root: Path, port: int, panel_port: int, speed: float, *, seed_hours: int 
     emu = GpuEmulator(root)
     emu.tick()                                               # statusfiles must exist before agents read them
     emu.start()
-    res = cluster_mod.deploy_cluster(cpath, local_only=True, wait_s=10.0)
+    res = deploy.deploy_cluster(cpath, local_only=True, wait_s=10.0)
     return res, emu
 
 
@@ -571,7 +572,7 @@ def kill_jobs(root: Path) -> int:
 def down(root: Path) -> None:
     cpath = lab_paths(root)["state"] / "cluster.json"
     if cpath.is_file():
-        cluster_mod.stop_cluster(cpath)
+        deploy.stop_cluster(cpath)
     kill_jobs(root)
 
 

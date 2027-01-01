@@ -6,7 +6,8 @@ import shlex
 from collections import Counter
 from pathlib import Path
 
-from ..kernel import cluster, workdir
+from ..cluster import cluster_json
+from ..kernel import workdir
 
 
 def latest_attempts(snap: dict) -> dict[str, dict]:
@@ -28,7 +29,7 @@ def job_log(name: str, host: str) -> tuple[str, str]:
     except (OSError, ValueError):
         pass
     try:
-        node = json.loads(cluster.find_cluster_config().read_text(encoding="utf-8"))["nodes"][host] or {}
+        node = json.loads(cluster_json.find_cluster_config().read_text(encoding="utf-8"))["nodes"][host] or {}
         alias, root = str(node.get("ssh") or ""), root or str(node.get("root") or "")
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         pass

@@ -5,7 +5,8 @@ import shlex
 import sys
 from pathlib import Path
 
-from .kernel import cluster as cluster_mod
+from . import cluster_json, connections, daemons, deploy, hardware, render
+
 
 
 def _fmt_hw(node: dict) -> str:
@@ -30,7 +31,7 @@ def _fmt_hw(node: dict) -> str:
 def _next_steps(cluster_file: Path) -> list[str]:
     """What to run after `up`. Other terminals find a cluster outside ~/.xkernel only with its settings."""
     settings = f"source {shlex.quote(str(cluster_file.parent / 'env.sh'))}    # in every terminal where you use this cluster"
-    return [*([settings] if cluster_mod.config_arg(cluster_file) else []), "x-sched run -- python train.py", "x-sched ps"]
+    return [*([settings] if render.config_arg(cluster_file) else []), "x-sched run -- python train.py", "x-sched ps"]
 
 
 def cmd_init(argv: list[str]) -> int:
@@ -67,29 +68,29 @@ def cmd_init(argv: list[str]) -> int:
         state_dir = raw_target.resolve()
         cluster_file = state_dir / "cluster.json"
     if cluster_file.exists():
-        conf = cluster_mod.config_arg(cluster_file)
+        conf = render.config_arg(cluster_file)
         error = (f"{cluster_file} already exists. Edit it and run `x-sched up{conf.replace(' --config', '')}`, or add a machine with "
                  f"`x-sched node add HOST{conf}`. To start over, move the file away first.")
         print(json.dumps(dict(ok=False, error=error), ensure_ascii=False, indent=2) if args.json else error, file=sys.stdout if args.json else sys.stderr)
         return 1
 
     extra_nodes = [n.strip() for n in args.nodes.split(",") if n.strip() and n.strip() != args.host]
-    doc = cluster_mod.scaffold_cluster_doc(
+    doc = render.scaffold_cluster_doc(
         host=args.host,
         nodes=extra_nodes,
         work=args.work,
-        port=cluster_mod.free_port(18800) if args.port is None else args.port,
-        panel_port=cluster_mod.free_port(8791) if args.panel_port is None else args.panel_port,
+        port=daemons.free_port(18800) if args.port is None else args.port,
+        panel_port=daemons.free_port(8791) if args.panel_port is None else args.panel_port,
         state_dir=str(state_dir),
         cluster_name=args.name,
         policy_profile=args.policy_profile,
         gate_mode=args.gate_mode,
     )
-    unknown, notes = ({}, {}) if args.no_probe else cluster_mod.probe_nodes(doc, ssh_bin=args.ssh_bin)
+    unknown, notes = ({}, {}) if args.no_probe else hardware.probe_nodes(doc, ssh_bin=args.ssh_bin)
     cluster_file.parent.mkdir(parents=True, exist_ok=True)
     cluster_file.write_text(json.dumps(doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    rendered = cluster_mod.render_cluster(cluster_file)
-    conf = cluster_mod.config_arg(cluster_file)
+    rendered = render.render_cluster(cluster_file)
+    conf = render.config_arg(cluster_file)
     payload = {
         "ok": True,
         "initialized": str(state_dir),
@@ -135,11 +136,11 @@ def cmd_up(argv: list[str]) -> int:
     cfg_target = args.config
     auto_created = False
     if not args.dry_run:
-        found = cluster_mod.find_cluster_config(cfg_target)
+        found = cluster_json.find_cluster_config(cfg_target)
         if found is None and (cfg_target is None or not Path(cfg_target).expanduser().is_file()):
-            cfg_target, auto_created = cluster_mod.ensure_default_cluster(cfg_target)
+            cfg_target, auto_created = deploy.ensure_default_cluster(cfg_target)
 
-    res = cluster_mod.deploy_cluster(
+    res = deploy.deploy_cluster(
         cfg_target,
         dry_run=args.dry_run,
         local_only=args.local_only,
@@ -148,7 +149,7 @@ def cmd_up(argv: list[str]) -> int:
         wait_s=args.wait,
     )
     if not args.dry_run and res.get("ok") and res.get("hub") and res.get("state_dir"):
-        from .gates import auto_guard
+        from ..gates import auto_guard
         try:
             res["guard"] = auto_guard.ensure(res, disabled=args.no_guard)
         except (ImportError, OSError, ValueError) as exc:
@@ -197,7 +198,7 @@ def cmd_down(argv: list[str]) -> int:
     ap.add_argument("config", nargs="?", default=None, help="Path to cluster.json (default: ~/.xkernel/cluster.json)")
     ap.add_argument("--json", action="store_true", help="Emit machine-readable JSON output")
     args = ap.parse_args(argv)
-    res = cluster_mod.stop_cluster(args.config)
+    res = deploy.stop_cluster(args.config)
     if args.json:
         print(json.dumps(res, ensure_ascii=False, indent=2))
     elif res.get("error"):
@@ -209,7 +210,7 @@ def cmd_down(argv: list[str]) -> int:
 
 
 def cmd_status(argv: list[str]) -> int:
-    from .kernel import xctl as _xctl
+    from ..kernel import xctl as _xctl
     return _xctl.main(["status"] + argv)
 
 
@@ -246,7 +247,7 @@ def cmd_node(argv: list[str]) -> int:
     if args.action in (None, "list", "ls"):
         return cmd_status(["--json"] if getattr(args, "json", False) else [])
     if args.action == "add":
-        res = cluster_mod.add_node_to_cluster(
+        res = deploy.add_node_to_cluster(
             args.ssh_host,
             config_path=args.config,
             name=args.name,
@@ -269,7 +270,7 @@ def cmd_node(argv: list[str]) -> int:
                 print(f"  Note:   {w}")
             if not args.dry_run:
                 print(f"  Pool:   {res.get('pool')} · Mode: {res.get('slot_mode')} · Work: {res.get('work')}")
-                up = "x-sched up" + cluster_mod.config_arg(Path(res["cluster_config"])).replace(" --config", "")
+                up = "x-sched up" + render.config_arg(Path(res["cluster_config"])).replace(" --config", "")
                 if args.no_deploy:
                     print(f"  Status: saved (run `{up}` to deploy)")
                 elif not res["ok"]:
@@ -281,7 +282,7 @@ def cmd_node(argv: list[str]) -> int:
         return 0 if res.get("ok") else 1
     if args.action in ("rm", "remove"):
         try:
-            res = cluster_mod.remove_node_from_cluster(args.name, config_path=args.config, ssh_bin=args.ssh_bin, deploy=not args.no_deploy)
+            res = deploy.remove_node_from_cluster(args.name, config_path=args.config, ssh_bin=args.ssh_bin, deploy=not args.no_deploy)
         except TimeoutError as e:
             res = {"ok": False, "error": str(e)}
         if args.json:
@@ -308,7 +309,7 @@ def cmd_tunnel(argv: list[str]) -> int:
     args = ap.parse_args(argv)
 
     action = "stop" if args.stop else ("check" if args.check else "ensure")
-    res = cluster_mod.manage_tunnels(args.config, action=action, ssh_bin=args.ssh_bin)
+    res = connections.manage_tunnels(args.config, action=action, ssh_bin=args.ssh_bin)
     print(json.dumps({"action": action, "tunnels": res}, ensure_ascii=False, indent=2))
     return 0
 
@@ -318,6 +319,6 @@ def cmd_render(argv: list[str]) -> int:
     ap.add_argument("config", nargs="?", default=None, help="Path to cluster.json (default: ~/.xkernel/cluster.json)")
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args(argv)
-    res = cluster_mod.render_cluster(args.config, dry_run=args.dry_run)
+    res = render.render_cluster(args.config, dry_run=args.dry_run)
     print(json.dumps(res, ensure_ascii=False, indent=2))
     return 0

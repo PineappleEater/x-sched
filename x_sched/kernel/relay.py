@@ -24,8 +24,8 @@ to `deliver(job)`. Pure stdlib; `runner` is injectable for tests.
 from __future__ import annotations
 import hashlib, json, math, os, re, shlex, signal, socket, subprocess, threading, time, unicodedata
 
+from ..cluster import cluster_json, connections
 from . import resumable_transfer as _transfer
-from .cluster import _DENIED, _OWN, _shared
 
 # ------------------------------------------------------------------ Script inference (pure functions)
 _REL = r'[\w.*/-]+'
@@ -437,7 +437,7 @@ class Runner:
         return argv, '', ''
 
     def _own(self, alias):
-        return () if alias in self.use_shared else _OWN
+        return () if alias in self.use_shared else connections._OWN
 
     @staticmethod
     def _close_pipes(p):
@@ -481,8 +481,8 @@ class Runner:
                 out, err = p.communicate(input=input.encode() if input is not None else None, timeout=timeout)
                 rc = p.returncode
                 err_s = err.decode(errors='replace')[-800:]
-                if rc == 255 and _DENIED.search(err_s):      # again at once would only bring the server closer to locking us out
-                    if alias in self.use_shared or _shared('ssh', 'check', alias):
+                if rc == 255 and connections._DENIED.search(err_s):      # again at once would only bring the server closer to locking us out
+                    if alias in self.use_shared or connections._shared('ssh', 'check', alias):
                         return rc, '', err_s
                     self.use_shared.add(alias)
                     return self.run(argv, input, timeout, env)
@@ -717,9 +717,8 @@ class Relay:
         self._eph_until = {}
         # Drive hub mode: when both ends can run rclone and no direct/shared bypass exists,
         # upload directly from source to Drive and download directly on destination.
-        from . import cluster as _cl
         self.drive_hub = bool(rc.get('drive_hub', False))
-        self.local_pools = set(rc.get('local_pools') or _cl.local_pools())
+        self.local_pools = set(rc.get('local_pools') or cluster_json.local_pools())
         self.pools = self.load_pools(cfg, rc)
         self.bw_path = os.path.expanduser(rc.get('bw_file', '~/.xkernel/relay_bw.json')) if not self.inline else None
         self.bw = {}

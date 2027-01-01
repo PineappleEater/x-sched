@@ -14,7 +14,7 @@ from unittest import mock
 
 from x_sched import cli as xcli
 from x_sched.client import hub_api
-from x_sched.kernel import cluster as cluster_mod
+from x_sched.cluster import cluster_json
 from x_sched.lab import live, sim_job
 from x_sched.panel import server as panel
 
@@ -23,10 +23,10 @@ REPO = Path(__file__).resolve().parent.parent
 
 class LiveLabTests(unittest.TestCase):
     def setUp(self):
-        cluster_mod.reset_profile_cache()
+        cluster_json.reset_profile_cache()
 
     def tearDown(self):
-        cluster_mod.reset_profile_cache()
+        cluster_json.reset_profile_cache()
 
     def test_build_lab_renders_emulated_nodes_and_dashboard_config(self):
         with tempfile.TemporaryDirectory() as td:

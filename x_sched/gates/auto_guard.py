@@ -15,7 +15,7 @@ import threading
 import time
 
 from ..client import hub_api
-from ..kernel import cluster
+from ..cluster import cluster_json, daemons
 
 INTERVAL_S = 60
 
@@ -36,14 +36,14 @@ def ensure(deployment: dict, *, disabled: bool = False) -> dict:
     state = Path(deployment["state_dir"])
     config = state / "cluster.json"
     pid_file = state / "pids" / "guard.pid"
-    disabled = disabled or not enabled(cluster.load_cluster_profile(config))
+    disabled = disabled or not enabled(cluster_json.load_cluster_profile(config))
     if disabled and not pid_file.exists():
         return {"status": "disabled"}
     with pid_file.open("a+") as lease:
         try:
             fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            pid = cluster._read_pid(pid_file)
+            pid = daemons._read_pid(pid_file)
             if disabled:
                 if pid > 1:
                     os.kill(pid, signal.SIGTERM)
@@ -87,7 +87,7 @@ def check_once(state: Path) -> None:
 def run(state: Path, stop: threading.Event) -> None:
     while not stop.is_set():
         try:
-            if not enabled(cluster.load_cluster_profile(state / "cluster.json")):
+            if not enabled(cluster_json.load_cluster_profile(state / "cluster.json")):
                 return
             check_once(state)
         except (Exception, SystemExit) as exc:
@@ -104,5 +104,5 @@ if __name__ == "__main__":
         run(state_dir, stopped)
     finally:
         pid_path = state_dir / "pids" / "guard.pid"
-        if cluster._read_pid(pid_path) == os.getpid():
+        if daemons._read_pid(pid_path) == os.getpid():
             pid_path.unlink(missing_ok=True)

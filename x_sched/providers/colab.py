@@ -15,7 +15,7 @@ import tarfile
 import time
 from typing import Any
 
-from ..kernel import cluster as _cluster_mod
+from ..cluster import cluster_json
 from ..kernel.schema import header
 from ..kernel.secret_names import is_secret, looks_secret
 from ..kernel.workdir import placed
@@ -25,14 +25,14 @@ from .shell import ShellProvider
 # ------------------------------------------------------------ Automatic Colab eligibility constants
 COLAB_POOL = 'pool:drive'
 COLAB_AUTO = 'colab_auto'                 # Marker cap for auto-eligible tasks (overflow only, no burn-mode priority)
-COLAB_HELPERS = tuple(_cluster_mod.colab_settings().get('helpers') or ())   # shared helper scripts colab.py ships with every bundle
+COLAB_HELPERS = tuple(cluster_json.colab_settings().get('helpers') or ())   # shared helper scripts colab.py ships with every bundle
 RC_STAGE = 76                             # colab.py exit code for upload/staging failure
 RC_ENV = 79                               # colab.py exit code for remote VM env build/probe failure
 COLAB_STAGE_MAX = 2                       # Consecutive stage failures before alerting
 COLAB_BACKOFF_S, COLAB_BACKOFF_MAX = 600.0, 6 * 3600.0   # Exponential backoff (10m..6h) for transient Colab stage/session errors
-COLAB_RELAY_POOL = _cluster_mod.colab_relay_pool()
+COLAB_RELAY_POOL = cluster_json.colab_relay_pool()
 # Configured reference inputs denied from Colab/Drive (extensible via cfg.colab_deny_inputs)
-COLAB_DENY_INPUTS = _cluster_mod.colab_settings()['deny_inputs']
+COLAB_DENY_INPUTS = cluster_json.colab_settings()['deny_inputs']
 COLAB_MAX_UPLOAD_MIB = 100.0              # Code bundle size limit (overridable via policy colab.max_upload_mib)
 COLAB_BIG = 16 * 2**20                    # Files >=16 MiB go through Drive cache instead of code bundle
 
@@ -330,7 +330,7 @@ class ColabProvider(Provider):
             (self._cfg.get('colab') or {}).get('red_patterns') or (),
             self._cfg.get('colab_red_patterns') or (),
             ((self._policy or {}).get('colab') or {}).get('red_patterns') or (),
-            _cluster_mod.colab_settings().get('extra_red_patterns') or (),
+            cluster_json.colab_settings().get('extra_red_patterns') or (),
         ):
             for x in src:
                 s = str(x or '').strip()

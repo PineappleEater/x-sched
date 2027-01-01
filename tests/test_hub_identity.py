@@ -19,8 +19,8 @@ from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
 
+from x_sched.cluster import cluster_json, connections, daemons, deploy, render
 from x_sched.kernel import agent as A
-from x_sched.kernel import cluster
 from x_sched.panel.auth import login_token, probe
 
 KEY = b"this-cluster"
@@ -150,20 +150,20 @@ class HubProbeTests(unittest.TestCase):
             key = Path(td) / "admin.key"
             key.write_bytes(KEY)
             with serve(lambda sig: (200, BODY, A.sign_reply(KEY, sig, 200, BODY))) as url:
-                self.assertEqual(cluster.probe_hub(url, key), ("ok", {"ok": True}))
-            self.assertEqual(cluster.probe_hub(url, key), ("down", None))
+                self.assertEqual(daemons.probe_hub(url, key), ("ok", {"ok": True}))
+            self.assertEqual(daemons.probe_hub(url, key), ("down", None))
             for status in (200, 401, 404, 500):
                 with self.subTest(status=status), serve(lambda sig, s=status: (s, b"hello", "")) as url:
-                    self.assertEqual(cluster.probe_hub(url, key), ("foreign", None))
+                    self.assertEqual(daemons.probe_hub(url, key), ("foreign", None))
             with socket.create_server(("127.0.0.1", 0)) as silent:             # accepts connections, never answers
                 url = f"http://127.0.0.1:{silent.getsockname()[1]}"
-                self.assertEqual(cluster.probe_hub(url, key, timeout=0.3), ("busy", None))
+                self.assertEqual(daemons.probe_hub(url, key, timeout=0.3), ("busy", None))
 
 
 class ClusterLifecycleTests(unittest.TestCase):
     def setUp(self):
         saved = dict(os.environ)
-        self.addCleanup(lambda: (os.environ.clear(), os.environ.update(saved), cluster.reset_profile_cache()))
+        self.addCleanup(lambda: (os.environ.clear(), os.environ.update(saved), cluster_json.reset_profile_cache()))
         td = tempfile.TemporaryDirectory()
         self.addCleanup(td.cleanup)
         self.root = Path(td.name).resolve()
@@ -171,11 +171,11 @@ class ClusterLifecycleTests(unittest.TestCase):
     def config(self, state: Path) -> Path:
         with socket.create_server(("127.0.0.1", 0)) as s:
             port = s.getsockname()[1]
-        doc = cluster.scaffold_cluster_doc(host="box", work=str(self.root / "work"), port=port, panel_port=0, state_dir=str(state))
+        doc = render.scaffold_cluster_doc(host="box", work=str(self.root / "work"), port=port, panel_port=0, state_dir=str(state))
         doc["nodes"]["box"]["gpu_source"] = "mock:"
         path = self.root / "cluster.json"
         path.write_text(json.dumps(doc))
-        self.addCleanup(cluster.stop_cluster, path)
+        self.addCleanup(deploy.stop_cluster, path)
         return path
 
     def spawn(self, *argv: str) -> subprocess.Popen:
@@ -200,15 +200,15 @@ class ClusterLifecycleTests(unittest.TestCase):
         self.assertEqual(old.stdout.readline().strip(), "ready")
         (state / "pids" / "hub.pid").write_text(str(old.pid))
 
-        up = cluster.deploy_cluster(path, start_panel=False)
+        up = deploy.deploy_cluster(path, start_panel=False)
         self.assertTrue(up["ok"], up)
         self.assertEqual((up["hub"]["status"], up["nodes_online"]), ("restarted", ["box"]))
         self.assertNotEqual(up["hub"]["pid"], old.pid)
-        self.assertEqual(cluster.deploy_cluster(path, start_panel=False)["hub"], dict(up["hub"], status="already_running"))
+        self.assertEqual(deploy.deploy_cluster(path, start_panel=False)["hub"], dict(up["hub"], status="already_running"))
 
-        agent_command = cluster._process_command(up["agents"][0]["pid"])
+        agent_command = daemons._process_command(up["agents"][0]["pid"])
         self.assertIn(str(state / "agent.py"), agent_command)
-        self.assertNotIn(str(cluster.HERE), agent_command, "a local agent must not run, and rewrite, the installed package")
+        self.assertNotIn(str(Path(A.__file__).parent), agent_command, "a local agent must not run, and rewrite, the installed package")
         self.assertEqual([mode(state / p) for p in (".", "keys", "logs", "pids", "agent-box")], [0o700] * 5)
         for name in ("cluster.json", "hub.json", "xctl.json", "hub.db", "agent-box.json"):
             self.assertEqual(mode(state / name), 0o600, name)
@@ -225,8 +225,8 @@ class ClusterLifecycleTests(unittest.TestCase):
                 state.mkdir(mode=0o755)
             if state == project:
                 (state / "train.py").touch()              # used for something else: closing it could lock out colleagues
-            res = cluster.render_cluster(self.config(state))
-            self.assertEqual([mode(state / d) for d in cluster._STATE_DIRS], [0o700] * len(cluster._STATE_DIRS))
+            res = render.render_cluster(self.config(state))
+            self.assertEqual([mode(state / d) for d in render._STATE_DIRS], [0o700] * len(render._STATE_DIRS))
             self.assertEqual((mode(state), len(res["warnings"])), (0o755, 1) if state == project else (0o700, 0), res["warnings"])
         self.assertIn(f"chmod 700 {project}", res["warnings"][0])
 
@@ -237,11 +237,11 @@ class ClusterLifecycleTests(unittest.TestCase):
         with serve(lambda sig: (200, BODY, "")) as url:
             doc["hub"]["listen"] = url.removeprefix("http://")
             path.write_text(json.dumps(doc))
-            up = cluster.deploy_cluster(path, start_panel=False)
+            up = deploy.deploy_cluster(path, start_panel=False)
             self.assertFalse(up["ok"])
             self.assertIn("already used by another program", up["error"])
             self.assertFalse((state / "pids" / "hub.pid").exists())
-            self.assertEqual(cluster.probe_hub(url, state / "keys" / "admin.key")[0], "foreign", "it must still be running")
+            self.assertEqual(daemons.probe_hub(url, state / "keys" / "admin.key")[0], "foreign", "it must still be running")
 
     def test_up_prints_the_sign_in_link_only_for_its_own_panel(self):
         state = self.root / "custom"
@@ -251,13 +251,13 @@ class ClusterLifecycleTests(unittest.TestCase):
             port = int(url.rsplit(":", 1)[1])
             doc["hub"]["panel_port"] = port
             path.write_text(json.dumps(doc))
-            up = cluster.deploy_cluster(path)
+            up = deploy.deploy_cluster(path)
             self.assertEqual((up["ok"], up["panel"]["status"]), (True, "port_in_use"))
             token = login_token((state / "keys" / "panel.key").read_bytes().strip())
             self.assertNotIn(token, json.dumps(up), "the program on that port must not get the token")
 
         def panel(want: str) -> dict:
-            info = cluster.deploy_cluster(path)["panel"]
+            info = deploy.deploy_cluster(path)["panel"]
             self.assertEqual(info["status"], want, info)
             self.assertEqual(probe(port, token, doc["hub"].get("panel_login", True)), "ok", "the link must work when it is printed")
             return info
@@ -272,16 +272,16 @@ class ClusterLifecycleTests(unittest.TestCase):
     def test_down_never_signals_a_reused_pid(self):
         state = self.root / "custom"
         path = self.config(state)
-        cluster.render_cluster(path)
+        render.render_cluster(path)
         other = self.spawn("import time; time.sleep(30)")
         for name in ("hub", "agent-box", "guard", "tunnel-gpu01"):
             (state / "pids" / f"{name}.pid").write_text(str(other.pid))
         doc = json.loads(path.read_text())
         doc["nodes"]["gpu01"] = {"ssh": "gpu01", "work": "~/work"}
         path.write_text(json.dumps(doc))
-        self.assertEqual(cluster.manage_tunnels(path, action="check")[0]["status"], "down")
-        self.assertEqual(cluster.stop_cluster(path)["stopped"], [])
-        self.assertTrue(cluster.remove_node_from_cluster("gpu01", config_path=path)["ok"])
+        self.assertEqual(connections.manage_tunnels(path, action="check")[0]["status"], "down")
+        self.assertEqual(deploy.stop_cluster(path)["stopped"], [])
+        self.assertTrue(deploy.remove_node_from_cluster("gpu01", config_path=path)["ok"])
         self.assertIsNone(other.poll())
         self.assertFalse((state / "pids" / "hub.pid").exists())
 

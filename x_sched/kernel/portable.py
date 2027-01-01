@@ -18,6 +18,7 @@ mutate in-memory hub state (tasks, artifacts, replicas, staging).
 from __future__ import annotations
 import json, os, re, time
 
+from ..cluster import cluster_json
 from . import relay as R
 from .lifecycle import transition_task
 from .runstats import DETERMINISTIC_ERRS, err_kind
@@ -122,9 +123,8 @@ class PortableHub:
 
     def home_pool(self, name):
         """The pool that `# home=` names by itself or by one of its nodes. None if it has no workspace."""
-        from . import cluster
         name, pools = str(name or '').strip(), getattr(getattr(self, 'relay', None), 'pools', None) or {}
-        alias = {**cluster.home_aliases(), **((self.cfg.get('relay') or {}).get('home_alias') or {})}      # Map shared data-only pools to a pool with a work dir
+        alias = {**cluster_json.home_aliases(), **((self.cfg.get('relay') or {}).get('home_alias') or {})}      # Map shared data-only pools to a pool with a work dir
         for pool in ('pool:' + name.removeprefix('pool:'), getattr(self, 'pool_of', {}).get(name)):
             pool = alias.get(pool, pool)
             if pool and (not pools or (pools.get(pool) or {}).get('work')):

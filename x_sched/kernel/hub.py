@@ -9,6 +9,7 @@ latest published snapshot. Usage: python -m x_sched.kernel.hub hub.json
 from __future__ import annotations
 import collections, copy, dataclasses, hashlib, hmac, json, math, os, queue, re, shlex, statistics, subprocess, sys, threading, time, traceback
 
+from ..cluster import cluster_json
 from .lifecycle import transition_task
 from .schema import (
     GPU_CPU_MIN, Req, SlotV, HostV, TaskV, RunV, Snapshot, Attempt, Slot, Artifact, DB, TERMINAL, declares, header,
@@ -48,10 +49,9 @@ SAMPLES_KEEP_S, SAMPLES_FLUSH_S = 14 * 86400.0, 60.0    # Persist calibration/th
 PIN_UNPIN_S = 1800.0      # Auto-soften legacy --machines pins without pin_reason after 30 min ready wait
 from .agent import sign
 from . import hooks
-from . import cluster as _cluster_mod
 
 ALIVE = ('starting', 'running')
-POLICY_HOST, POLICY_TWINS = _cluster_mod.policy_host_maps()
+POLICY_HOST, POLICY_TWINS = cluster_json.policy_host_maps()
 
 DEFAULT_HARD_EXCLUDE = ()
 # Detect scripts directly invoking rclone / Google Drive remotes or configs
@@ -3169,7 +3169,7 @@ class Hub(PortableHub, HubArrayMixin, HubRerunMixin, HubMetricsMixin):
     def host_all_off(self, host):
         """Return True when all GPUs for host are turned off in policy gpu_access (e.g. standby on-demand cloud host)."""
         pk = (self.cfg.get('host_aliases') or POLICY_HOST).get(host, host)
-        return _cluster_mod.gpus_all_off(self.policy, pk, [s.index for s in self.slots.values() if s.host == host and s.index is not None])
+        return machine_policy.gpus_all_off(self.policy, pk, [s.index for s in self.slots.values() if s.host == host and s.index is not None])
 
     def pool_standby_off(self, pool, now=None):
         """Return True if every host mapped to pool has all GPUs off and no fresh heartbeat (suppresses idle SSH probes)."""

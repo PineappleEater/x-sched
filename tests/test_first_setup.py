@@ -17,7 +17,8 @@ from test_remote_node import TUNNEL, ClusterCase, free_port
 
 from x_sched import cli
 from x_sched.client import hub_api, job_report
-from x_sched.kernel import agent, cluster, hub_http, schema
+from x_sched.cluster import connections, daemons, deploy, hardware
+from x_sched.kernel import agent, hub_http, schema
 
 # One card here, two on the remote machine. The file `used` says how many MiB other programs use, and `broken` what nvidia-smi complains about.
 SMI = """#!/bin/bash
@@ -49,8 +50,8 @@ class FirstSetupTests(ClusterCase):
     def test_init_finds_the_hardware_and_does_not_overwrite_a_cluster(self):
         with socket.create_server(("127.0.0.1", 0)) as other:
             port = other.getsockname()[1]
-            self.assertGreater(cluster.free_port(port), port)
-            with mock.patch.object(cluster, "free_port", side_effect=lambda wanted: port if wanted == 18800 else wanted):
+            self.assertGreater(daemons.free_port(port), port)
+            with mock.patch.object(daemons, "free_port", side_effect=lambda wanted: port if wanted == 18800 else wanted):
                 rc, said = self.cli("init", str(self.state), "--host", "box", "--nodes", "gpu01,gpu99", "--work", str(self.root))
         self.assertEqual(rc, 0, said)
         self.assertEqual([len(n.get("gpus") or {}) for n in self.nodes().values()], [1, 2, 0])
@@ -88,7 +89,7 @@ class FirstSetupTests(ClusterCase):
         smi = self.root / "bin" / "nvidia-smi"
         def probe(*lines, rc=0):
             smi.write_text("#!/bin/bash\n" + "".join(f"echo {json.dumps(line)}\n" for line in lines) + f"exit {rc}\n")
-            hw = cluster.probe_host_hardware("")
+            hw = hardware.probe_host_hardware("")
             return [g["index"] for g in hw["gpus"]], hw["no_size"], hw["gpu_error"]
         self.assertEqual(probe("0, A, 24564", "1, B, [N/A]", "2, C, 81559"), (["0", "2"], ["1"], ""))
         self.assertEqual(probe("0, A, [Insufficient Permissions]"), ([], ["0"], ""))
@@ -164,7 +165,7 @@ class FirstSetupTests(ClusterCase):
     def test_what_a_probe_changes(self):
         def after(node: dict, found: int, size: float = 24.0, **hw):
             cards = [{"index": str(i), "total_gib": size, "limit_gib": size, "tier": "24g"} for i in range(found)]
-            return node, " / ".join(cluster._update_hardware(node, {"ok": True, "gpus": cards, "nvidia_smi": "/usr/bin/nvidia-smi", **hw}))
+            return node, " / ".join(hardware._update_hardware(node, {"ok": True, "gpus": cards, "nvidia_smi": "/usr/bin/nvidia-smi", **hw}))
         def card(limit, total=24.0):
             return {"total_gib": total, "limit_gib": limit, "tier": "24g"}
         node, said = after({}, 2, cpus=8, ram_gib=62.7)
@@ -213,7 +214,7 @@ class FirstSetupTests(ClusterCase):
         self.assertIn("Note:   gpu99 did not start: ssh: Could not resolve hostname gpu99", said)
         self.assertIn("Status: deployed & online", said)
         res = {"ok": False, "error": "no space left on device", "agents": []}
-        with mock.patch.object(cluster, "deploy_cluster", return_value=res):
+        with mock.patch.object(deploy, "deploy_cluster", return_value=res):
             rc, said = self.cli("node", "add", "gpu01")
         self.assertEqual(rc, 1)
         self.assertIn("Status: saved, but it did not start: no space left on device\n          When this is fixed, run: x-sched up", said)
@@ -254,7 +255,7 @@ class FirstSetupTests(ClusterCase):
     def test_why_names_what_keeps_a_shared_gpu_or_a_node_busy(self):
         path = self.start(panel=False)
         (self.root / "bin" / "used").write_text("3072")
-        cluster.add_node_to_cluster("gpu01", deploy=False)
+        deploy.add_node_to_cluster("gpu01", deploy=False)
         self.edit(path, lambda doc: doc["nodes"]["gpu01"].update(mem_floor_gib=0.1, disk_floor_gib=0.1, agent_extra=dict(sample_s=0.5)))
         rc, said = self.cli("run", "-n", "shared", "--gpu", "4G", "--node", "gpu01", "--", "true")
         self.assertEqual(rc, 0, said)
@@ -283,7 +284,7 @@ class FirstSetupTests(ClusterCase):
 
     def test_up_gives_a_tunnel_another_port_or_says_why_it_cannot(self):
         path = self.start(panel=False)
-        cluster.add_node_to_cluster("gpu01", deploy=False)
+        deploy.add_node_to_cluster("gpu01", deploy=False)
         other = socket.create_server(("127.0.0.1", 0))                    # the server still holds the port of a tunnel that broke off
         self.addCleanup(other.close)
         taken = other.getsockname()[1]
@@ -298,7 +299,7 @@ class FirstSetupTests(ClusterCase):
         self.assertNotIn("keeps trying", said)
         self.assertNotIn("Warning", self.cli("up", str(path), "--no-guard")[1])
 
-        cluster.manage_tunnels(path, "stop")                              # whoever had the port leaves just now
+        connections.manage_tunnels(path, "stop")                              # whoever had the port leaves just now
         once = self.root / "once"
         (self.root / "bin" / "tunnel.py").write_text(
             f"import os, sys\nif not os.path.exists({str(once)!r}):\n    open({str(once)!r}, 'w').close()\n"
@@ -311,7 +312,7 @@ class FirstSetupTests(ClusterCase):
         for error, delay, said_why in (
                 ("Error: remote port forwarding failed for listen port 1", 0, "its SSH server does not let x-sched forward a port. Ask for AllowTcpForwarding"),
                 ("Connection closed by remote host", 0.5, "the SSH tunnel is down: Connection closed by remote host")):
-            cluster.manage_tunnels(path, "stop")
+            connections.manage_tunnels(path, "stop")
             (self.root / "bin" / "tunnel.py").write_text(f"import sys, time; time.sleep({delay}); sys.exit({error!r})")
             rc, said = self.cli("up", str(path), "--no-guard")
             self.assertIn("Online:    box\n", said)
@@ -321,7 +322,7 @@ class FirstSetupTests(ClusterCase):
 
     def test_up_after_the_laptop_has_slept(self):
         path = self.start(panel=False)
-        cluster.add_node_to_cluster("gpu01", deploy=False)
+        deploy.add_node_to_cluster("gpu01", deploy=False)
         def often(doc):
             doc["hub_extra"] = dict(stale_s=3, round_s=0.5)
             for node in doc["nodes"].values():
@@ -341,9 +342,9 @@ class FirstSetupTests(ClusterCase):
         wait_for("gpu01")
         res = self.up(path)
         self.assertEqual(([t["status"] for t in res["tunnels"]], res["nodes_online"]), (["started"], ["box", "gpu01"]))
-        self.assertFalse(cluster._pid_alive(pid))
+        self.assertFalse(daemons._pid_alive(pid))
 
-        agent_pid = cluster._read_pid(self.state / "pids" / "agent-box.pid")
+        agent_pid = daemons._read_pid(self.state / "pids" / "agent-box.pid")
         os.kill(agent_pid, signal.SIGSTOP)                                # an agent that hangs
         self.addCleanup(os.kill, agent_pid, signal.SIGCONT)
         wait_for("box")
@@ -443,7 +444,7 @@ class GpuReportTests(unittest.TestCase):
         wsl = "/usr/lib/wsl/lib/nvidia-smi"
         with mock.patch.object(agent.shutil, "which", return_value=None), mock.patch.object(agent.os.path, "isfile", side_effect=lambda p: p == wsl):
             self.assertEqual([agent._nvidia_smi_exe(src) for src in ("nvidia-smi:", "nvidia-smi:/opt/smi")], [wsl, "/opt/smi"])
-        self.assertIn(wsl, cluster._PROBE_PY)
+        self.assertIn(wsl, hardware._PROBE_PY)
 
     def test_why_a_node_takes_no_jobs(self):
         def why(age=0, **node):

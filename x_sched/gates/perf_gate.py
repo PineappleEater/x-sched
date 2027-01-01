@@ -22,6 +22,7 @@ import os
 import re
 import sys
 
+from ..cluster import cluster_json
 from ..kernel import hooks
 from . import probe_receipt_gate as _probe_gate
 
@@ -1290,8 +1291,7 @@ def all_gpu_problems(specs, hs, ds, root, tasks=None, now=None, ws=None, batch_g
 def _nas_cp_regex():
     extra = []
     try:
-        from ..kernel import cluster as cl
-        for r in (cl.load_cluster_profile().get('extra_abs_roots') or ()):
+        for r in (cluster_json.load_cluster_profile().get('extra_abs_roots') or ()):
             s = str(r).strip('/')
             if s and '\\' not in s:
                 extra.append(f'/{re.escape(s)}/')

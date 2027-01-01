@@ -3,9 +3,9 @@ import os
 import re
 import sys
 
+from ..cluster import cluster_json
 from ..gates import perf_gate, registry
 from ..gates.perf_gate import GATE_KEYS
-from ..kernel import cluster
 from ..kernel.schema import header
 from . import hub_api
 
@@ -31,7 +31,7 @@ def perf_check(specs, extra=None, dry=False):
     # kind= and receipt_gpu_busy onto each spec so scheduling honors them even under the default profile."""
     hs = perf_gate.merged_headers(specs, header)
     root = os.environ.get('XK_CODE_ROOT') or os.getcwd()
-    mode = cluster.perf_gate_mode()
+    mode = cluster_json.perf_gate_mode()
     prior, tasks, free_cards = 0.0, None, None
     if mode != 'off':
         gpu_h = sum(perf_gate.job_gpu_h(h) for h in hs)
@@ -80,7 +80,7 @@ def perf_check(specs, extra=None, dry=False):
 def pin_check(specs):
     """Validate placement pin policies via x_sched/gates/pin_policy.py according to pin_gate_mode/policy_profile."""
     gate = registry.default_registry().get('pin_policy') or registry.PinPolicyGate()
-    res = gate.check(specs, dict(header_fn=header, pin_gate_mode=cluster.pin_gate_mode()))
+    res = gate.check(specs, dict(header_fn=header, pin_gate_mode=cluster_json.pin_gate_mode()))
     if res.warnings:
         sys.stderr.write(
             '[pin_policy warn] ' + '; '.join(res.warnings[:20])
@@ -95,8 +95,8 @@ def pin_check(specs):
 
 def custom_gates_check(specs, extra=None, dry=False):
     """Run any custom submission gates registered programmatically, via cluster.json/XK_GATES, or entry points."""
-    prof = cluster.load_cluster_profile()
-    pol = cluster.policy_settings(profile=prof)
+    prof = cluster_json.load_cluster_profile()
+    pol = cluster_json.policy_settings(profile=prof)
     root = os.environ.get('XK_CODE_ROOT') or os.getcwd()
     ctx = dict(header_fn=header, root=root, extra=extra, dry=dry, policy=pol, cluster_profile=prof, **pol)
     results = registry.load_configured_gates(profile=prof).run(specs, ctx, skip=('pin_policy', 'perf_gate'))

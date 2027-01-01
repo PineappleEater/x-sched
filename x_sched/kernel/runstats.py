@@ -28,8 +28,8 @@ import subprocess
 import sys
 import time
 
+from ..cluster import cluster_json
 from .schema import family as task_family
-from .cluster import stats_remote as _default_stats_remote
 
 XK = os.path.expanduser(os.environ.get("XK_STATE_DIR", "~/.xkernel"))
 OUT_DEFAULT = os.path.join(XK, "runstats.json")
@@ -537,7 +537,7 @@ def load_stats(path: str = OUT_DEFAULT, remote: str | None = None) -> dict:
         with open(path, encoding="utf-8") as fh:
             return json.load(fh)
     if remote is None:
-        remote = _default_stats_remote()
+        remote = cluster_json.stats_remote()
     if remote in ("", "local", "none"):
         raise FileNotFoundError(path)
     from .remote_exec import ssh_argv

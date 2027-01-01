@@ -21,7 +21,7 @@ from unittest import mock
 
 from x_sched import cli as xcli
 from x_sched.client import hub_api, job_command
-from x_sched.kernel import cluster as cluster_mod
+from x_sched.cluster import hardware
 from x_sched.kernel import hub as hub_mod
 from x_sched.kernel import hub_http
 
@@ -165,7 +165,7 @@ class CliUxTests(unittest.TestCase):
             clean_env = {k: v for k, v in os.environ.items() if k not in ("XK_CLUSTER_CONFIG",)}
             clean_env["XK_STATE_DIR"] = str(sdir)
             with mock.patch.dict(os.environ, clean_env, clear=True), \
-                 mock.patch.object(cluster_mod, "probe_host_hardware", return_value=fake_hw):
+                 mock.patch.object(hardware, "probe_host_hardware", return_value=fake_hw):
                 buf = io.StringIO()
                 with redirect_stdout(buf):
                     rc = xcli.main(["node", "add", "gpu01", "--config", str(cpath), "--no-deploy"])
