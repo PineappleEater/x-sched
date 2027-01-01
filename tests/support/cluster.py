@@ -142,10 +142,14 @@ class ClusterCase(unittest.TestCase):
 
     def hold(self, name: str):
         """Start a job that ends when the returned function is called. Jobs that come `--after` it wait as long as the test needs."""
-        end = self.root / f"{name}.end"
-        run_cli(["run", "--cpu-only", "-n", name, "--", f"until [ -e {end} ]; do sleep 0.1; done"])
-        wait_until(lambda: hub_api.get(f"/v1/task/{name}")["task"]["state"] == "running")
+        began, end = self.root / f"{name}.began", self.root / f"{name}.end"
+        run_cli(["run", "--cpu-only", "-n", name, "--", f"touch {began}; until [ -e {end} ]; do sleep 0.1; done"])
+        wait_until(began.exists)                                     # the Hub says `running` already when it sends the job to the node
         return end.touch
+
+    def attempts(self, name: str) -> list[str]:
+        """Their states. Unlike that of the job, `running` means that the node has started it."""
+        return [a["state"] for a in hub_api.get(f"/v1/task/{name}")["attempts"]]
 
     def finish(self, name: str) -> dict:
         ask = lambda: hub_api.get(f"/v1/task/{name}")
