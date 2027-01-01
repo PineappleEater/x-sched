@@ -85,6 +85,8 @@ class Handler(BaseHTTPRequestHandler):
             self.route()
         except (BrokenPipeError, ConnectionResetError):
             pass
+        except ValueError as e:                      # a number in the address that is none
+            self.js({'error': str(e)}, 400)
 
     def route(self):
         u = urlparse(self.path)

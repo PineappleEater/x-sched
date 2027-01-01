@@ -5,11 +5,10 @@ import json
 import os
 
 from ..kernel import machine_policy
-from ..kernel.schema import ALIVE
+from ..kernel.schema import ALIVE, TERMINAL
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
-TERMINAL = ('done', 'failed', 'cancelled')
 ALERT_CAT = {'family_breaker': 'FB', 'single_thread_gpu': 'ST', 'stale_host': 'OFF', 'probe_failed': 'ENV', 'legacy_pin': 'PIN',
              'cooldown': 'CD', 'acquire_failed': 'ACQ', 'stage_failed': 'STG', 'egress_saturated': 'NET', 'paid_budget': 'CU'}
 
@@ -209,7 +208,7 @@ def queue_rows(snap, live, adapter, now):
         for p in hv.get('pools') or [hv.get('pool')]:
             pools[p].append(adapter.name(h))
     for name, t in tasks.items():
-        if t.get('state') in TERMINAL or name in running or t.get('state') == 'running':
+        if t.get('state') in (*TERMINAL, 'running', 'verifying_outputs') or name in running:
             continue
         after = [p for p in t.get('after') or [] if (tasks.get(p) or {}).get('state') != 'done']
         why = (qr.get(name) or {}).get('reason') or t.get('why') or ''

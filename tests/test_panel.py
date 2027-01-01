@@ -2,9 +2,18 @@
 import json
 import threading
 import unittest
+import urllib.error
 import urllib.request
 
 from x_sched.panel import server as P
+from x_sched.panel.adapter import Adapter, queue_rows
+
+
+class QueueTests(unittest.TestCase):
+    def test_the_queue_has_only_jobs_that_have_not_started(self):
+        states = ("pending", "running", "verifying_outputs", "outputs_missing", "done", "failed", "cancelled")
+        rows = queue_rows({"tasks": {state: {"state": state} for state in states}}, {}, Adapter({}, {}), 0.0)
+        self.assertEqual([r["name"] for r in rows], ["pending"])
 
 
 class PanelDemoTests(unittest.TestCase):
@@ -34,6 +43,13 @@ class PanelDemoTests(unittest.TestCase):
         )
         with urllib.request.urlopen(req, timeout=10) as r:
             return r.status, json.loads(r.read())
+
+    def test_a_bad_number_in_the_address_gets_an_answer(self):
+        for path in ("/api/snapshot?offset=x", "/api/trends?width=wide", "/api/timeline?begin=yesterday"):
+            with self.assertRaises(urllib.error.HTTPError) as e:
+                self._get(path)
+            self.assertEqual(e.exception.code, 400, path)
+            self.assertIn("error", json.loads(e.exception.read()))
 
     def test_index_config_and_bilingual_demo_assets_served(self):
         st, ct, body = self._get("/")

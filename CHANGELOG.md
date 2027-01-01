@@ -112,6 +112,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `x-sched up`, `down` and `node rm` recognize their processes by command line. After a reboot they could take another process with the same PID for an agent, or stop it.
 - **An open dashboard no longer keeps a processor busy.** In English, the page translated itself again after each translation, and every second added one more such loop. After 20 seconds it used a whole core, in the demo too. Now it uses less than a tenth of one.
 - The dashboard counted nodes without a GPU as offline.
+- The dashboard no longer lists a job as waiting for resources while its outputs are checked, or for good if they are missing.
 
 ### Removed
 
