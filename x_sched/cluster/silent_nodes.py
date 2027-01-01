@@ -9,24 +9,23 @@ from pathlib import Path
 from . import cluster_json, connections
 
 
-
 MAX_DENIED = 3                                       # servers lock out addresses after more failed logins
 
 
 def login(ssh_host: str, ssh_bin: str = "ssh") -> str:
     """What SSH says if it cannot log in, or ''. One attempt: servers lock out addresses after a few failures."""
     try:
-        r = connections._ssh(ssh_bin, ssh_host, "true", timeout=20)
+        r = connections.ssh(ssh_bin, ssh_host, "true", timeout=20)
     except subprocess.TimeoutExpired:
         return "SSH did not answer in 20 seconds"
     except OSError as e:
         return str(e)
-    return ((r.stderr.strip() or connections._SILENT).splitlines()[-1].strip()[-240:]) if r.returncode == 255 else ""
+    return ((r.stderr.strip() or connections.SILENT).splitlines()[-1].strip()[-240:]) if r.returncode == 255 else ""
 
 
 def login_result(error: str) -> str:
     """'ok', 'refused' if the server turned us away or may have done so, or 'failed' if it could not be reached."""
-    return "refused" if error == connections._SILENT or connections._DENIED.search(error) else "failed" if error else "ok"
+    return "refused" if error == connections.SILENT or connections.DENIED.search(error) else "failed" if error else "ok"
 
 
 def offline_nodes(state_dir: Path, heard: dict[str, float] | None = None) -> dict[str, dict]:
@@ -50,7 +49,7 @@ def note_offline(state_dir: Path, doc: dict, tried: dict[str, str], denied: dict
     ssh = {h: str(nodes[h]["ssh"]).strip() for h in tried}
     known = {h: {**v, "denied": 0 if v["ssh"] in ssh.values() else v["denied"]} for h, v in offline_nodes(state_dir).items() if h in nodes and h not in tried}
     known.update({h: dict(why=why.rstrip("."), at=time.time(), ssh=ssh[h], denied=denied.get(h, 0)) for h, why in tried.items() if why})
-    cluster_json._replace_json(state_dir / "offline.json", known)
+    cluster_json.replace_json(state_dir / "offline.json", known)
 
 
 def what_next(ssh_host: str, denied: int, watched: bool, off: bool) -> str:

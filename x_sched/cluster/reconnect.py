@@ -14,7 +14,6 @@ from pathlib import Path
 from . import daemons, deploy, silent_nodes
 
 
-
 def reconnect(state_dir: Path, nodes: list[str], ssh_bin: str = "ssh", wait_s: float = 15.0) -> dict[str, str]:
     """Return {node: why it is still offline, or ''} for the nodes that this has tried."""
     with daemons.only_one(state_dir):

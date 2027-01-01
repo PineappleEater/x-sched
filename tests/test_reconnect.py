@@ -123,7 +123,7 @@ class AttemptTests(TempCase):
         res = dict(c=dict(ok=True, status="already_running"), g=dict(ok=False, error=no, login="refused"), h=dict(ok=False, error="disk full", login="ok"))
         boot = lambda host, **kw: dict(host=host, **res.get(host, dict(ok=True, status="started")))
         with mock.patch.object(silent_nodes, "login", side_effect=lambda ssh, ssh_bin: asked.append(ssh) or said.get(ssh, "")), \
-                mock.patch.object(connections, "manage_tunnels", side_effect=tunnels), mock.patch.object(remote_agent, "_bootstrap_remote_agent", side_effect=boot), \
+                mock.patch.object(connections, "manage_tunnels", side_effect=tunnels), mock.patch.object(remote_agent, "bootstrap_remote_agent", side_effect=boot), \
                 mock.patch.object(daemons, "probe_hub", return_value=("ok", dict(hosts=hosts))):
             link = deploy.connect(doc, [], self.state, "http://127.0.0.1:1", ["a", "a2", *"bcdefghik", "k2"], wait_s=0)
         self.assertEqual(sorted(asked), ["me@a", "me@b", "me@d", "me@e", "me@f", "me@k"])
@@ -155,7 +155,7 @@ class SshTests(TempCase):
         calls = self.state / "calls"
         def run(own: str, is_shared: bool, code: int = 255) -> tuple[int, str, list[str]]:
             calls.write_text("")
-            self.addCleanup(connections._USE_SHARED.clear)
+            self.addCleanup(connections.USE_SHARED.clear)
             ssh = self.state / "ssh"
             ssh.write_text(f"""#!/bin/bash
 case "$*" in
@@ -166,7 +166,7 @@ case "$*" in
 esac
 """)
             ssh.chmod(0o755)
-            r = connections._ssh(str(ssh), "host", "true", timeout=20, stdin="hello")
+            r = connections.ssh(str(ssh), "host", "true", timeout=20, stdin="hello")
             return r.returncode, r.stdout, calls.read_text().split()
         self.assertEqual(run("No route to host", True), (255, "", ["own"]))
         self.assertEqual(run("rm: /data: Permission denied", True, code=1), (1, "", ["own"]), "it let us in")
@@ -177,17 +177,17 @@ esac
 
     def test_a_forwarding_that_the_shared_connection_did_not_accept(self):
         doc = dict(state_dir=str(self.state), hub=dict(listen="127.0.0.1:1"), nodes=dict(a=dict(ssh="me@a")))
-        self.addCleanup(connections._USE_SHARED.clear)
-        connections._USE_SHARED.add("me@a")
-        with mock.patch.object(connections, "_shared", side_effect=lambda ssh, what, *args: "no answer" if what == "forward" else ""):
+        self.addCleanup(connections.USE_SHARED.clear)
+        connections.USE_SHARED.add("me@a")
+        with mock.patch.object(connections, "ask_shared", side_effect=lambda ssh, what, *args: "no answer" if what == "forward" else ""):
             self.assertEqual([connections.manage_tunnels(doc, what)[0]["status"] for what in ("ensure", "check", "ensure")], ["failed", "down", "failed"])
-        self.assertEqual(connections._tunnel_error(self.state, "a"), "no answer")
+        self.assertEqual(connections.tunnel_error(self.state, "a"), "no answer")
 
     def test_login_shells(self):
         """csh does not accept line breaks in quotes."""
         script = "import sys\nprint(sys.argv[1:], sys.stdin.read())\n"
         for shell in filter(None, map(shutil.which, ("sh", "bash", "zsh", "csh", "tcsh", "fish"))):
-            r = subprocess.run([shell, "-c", connections._python(sys.executable, script, "a b", "~/x", "$HOME", "it's")], input="hello", capture_output=True, text=True, timeout=20)
+            r = subprocess.run([shell, "-c", connections.python_command(sys.executable, script, "a b", "~/x", "$HOME", "it's")], input="hello", capture_output=True, text=True, timeout=20)
             self.assertEqual(r.stdout, "['a b', '~/x', '$HOME', \"it's\"] hello\n", (shell, r.stderr))
 
 
@@ -215,7 +215,7 @@ class PortTests(TempCase):
         copy.write_text(json.dumps(doc))
         agent.write_text(json.dumps(dict(host="a", hub="http://127.0.0.1:20000")))
         start = lambda: int((self.state / "asked").read_text().split()[-1])
-        move = lambda ssh, tries=0: connections._move_tunnel(doc, [mine, copy], self.state, "a", ssh, tries)
+        move = lambda ssh, tries=0: connections.move_tunnel(doc, [mine, copy], self.state, "a", ssh, tries)
 
         self.assertEqual(move(self.ssh("echo 0 20001")), "free")
         self.assertEqual(move(self.ssh("echo 'ssh: no route' >&2; exit 255")), "ssh: no route")
@@ -247,10 +247,10 @@ class PortTests(TempCase):
             if h == "b":
                 doc["nodes"][h]["tunnel_port"] += 1
             return dict(b="moved", c="free", d="free", e="Permission denied")[h]
-        with mock.patch.object(connections, "manage_tunnels", side_effect=tunnels), mock.patch.object(connections, "_move_tunnel", side_effect=move), \
+        with mock.patch.object(connections, "manage_tunnels", side_effect=tunnels), mock.patch.object(connections, "move_tunnel", side_effect=move), \
                 mock.patch.object(silent_nodes, "login", return_value=""), \
-                mock.patch.object(remote_agent, "_bootstrap_remote_agent", side_effect=lambda host, **kw: dict(host=host, ok=True, status="started")), \
-                mock.patch.object(connections, "_tunnel_error", return_value="Error: remote port forwarding failed for listen port 1"), \
+                mock.patch.object(remote_agent, "bootstrap_remote_agent", side_effect=lambda host, **kw: dict(host=host, ok=True, status="started")), \
+                mock.patch.object(connections, "tunnel_error", return_value="Error: remote port forwarding failed for listen port 1"), \
                 mock.patch.object(daemons, "probe_hub", side_effect=lambda *a, **kw: ("ok", dict(hosts={h: dict(stale=False, last=time.time() + 9) for h in up}))):
             res = deploy.connect(doc, [], self.state, "http://127.0.0.1:1", list("abcde"), wait_s=5)
         self.assertEqual(res["nodes_online"], ["a", "b", "c"])
@@ -275,7 +275,7 @@ class PortTests(TempCase):
             self.assertEqual(r.returncode, 0, r.stderr)
             pids.append(int((root / "pids" / "agent-a.pid").read_text()))
             return json.loads(r.stdout)["status"]
-        self.addCleanup(lambda: [os.kill(p, signal.SIGKILL) for p in set(pids) if daemons._pid_alive(p)])
+        self.addCleanup(lambda: [os.kill(p, signal.SIGKILL) for p in set(pids) if daemons.pid_alive(p)])
         def agent(array: bool = True, lock: bool = True) -> None:
             (home / "agent.lock").write_text(f"{pids[-1]}\n" if lock else "")       # an agent of an earlier version writes nothing there
             (home / "running" / "j.json").write_text(json.dumps(dict(attempt="j~1", array=array)))
@@ -297,7 +297,7 @@ class PortTests(TempCase):
                                          ("ssh: connect to host a port 22: Connection refused", 255, "", "failed"),
                                          ("", 255, "SSH ended without a reason", "refused"), ("", 1, "exit code 1", "ok")):
             ssh = self.ssh(f"cat > /dev/null; printf '%s\\n' {shlex.join(['line 1', said] if said else [''])} >&2; exit {code}")
-            res = remote_agent._bootstrap_remote_agent("a", "me@a", "~/.xkernel", "~/workspace", self.state / "a.key", self.state / "a.json", ssh_bin=ssh)
+            res = remote_agent.bootstrap_remote_agent("a", "me@a", "~/.xkernel", "~/workspace", self.state / "a.key", self.state / "a.json", ssh_bin=ssh)
             self.assertEqual((res["ok"], res["error"], res["login"]), (False, error or said, login))
 
 
@@ -310,7 +310,7 @@ class OpenSshTests(TempCase):
 
     def setUp(self):
         super().setUp()
-        self.addCleanup(connections._USE_SHARED.clear)
+        self.addCleanup(connections.USE_SHARED.clear)
         for name in ("host", "me"):
             subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(self.state / name)], check=True, timeout=20)
         with socket.create_server(("127.0.0.1", 0)) as s:
@@ -367,7 +367,7 @@ class OpenSshTests(TempCase):
         """By default OpenSSH listens on IPv4 and on IPv6 and is content if it gets one of them. The agent on the server uses IPv4."""
         self.tunnel("ensure")
         self.wait(lambda: self.tunnel("check") == "down")
-        self.assertIn("forwarding failed", connections._tunnel_error(self.state, "a"))
+        self.assertIn("forwarding failed", connections.tunnel_error(self.state, "a"))
         self.other.close()
         self.tunnel("ensure")
         self.check_that_it_works()
@@ -379,11 +379,11 @@ class OpenSshTests(TempCase):
         self.addCleanup(other.close)
         mine, theirs = taken.getsockname()[1], other.getsockname()[1]
         self.config.write_text(self.config.read_text() + f"LocalForward {mine} 127.0.0.1:1\nRemoteForward 127.0.0.1:{theirs} 127.0.0.1:1\nExitOnForwardFailure yes\nRequestTTY force\n")
-        r = connections._ssh(str(self.bin), "server", "cat", timeout=20, stdin="hello")
+        r = connections.ssh(str(self.bin), "server", "cat", timeout=20, stdin="hello")
         self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "hello", ""))
         self.tunnel("ensure")
         self.wait(lambda: self.tunnel("check") == "down")                 # its own port is taken as well
-        self.assertIn("forwarding failed", connections._tunnel_error(self.state, "a"))
+        self.assertIn("forwarding failed", connections.tunnel_error(self.state, "a"))
         self.other.close()
         self.tunnel("ensure")
         self.check_that_it_works()
@@ -397,7 +397,7 @@ class OpenSshTests(TempCase):
         self.config.write_text(self.config.read_text().replace("Host server", "Host server serv"))
         self.doc["nodes"]["a"]["ssh"] = "serv"
         self.assertEqual((self.tunnel("check"), self.tunnel("ensure")), ("down", "started"))
-        self.assertFalse(daemons._pid_alive(pid))
+        self.assertFalse(daemons.pid_alive(pid))
         self.check_that_it_works()
 
     def share(self) -> int:
@@ -437,12 +437,12 @@ class OpenSshTests(TempCase):
         self.more.touch()
         self.assertEqual(silent_nodes.login("server", str(self.bin)), "")
         self.assertEqual((self.tunnel("ensure"), self.tunnel("check")), ("failed", "down"))
-        self.assertIn("forwarding failed", connections._tunnel_error(self.state, "a"))
+        self.assertIn("forwarding failed", connections.tunnel_error(self.state, "a"))
         self.other.close()
         self.assertEqual(self.tunnel("ensure"), "shared")
         self.check_that_it_works()
-        connections._USE_SHARED.clear()                                       # the next `x-sched up`
-        self.assertEqual((self.tunnel("check"), list(connections._USE_SHARED)), ("up", ["server"]), "no login that is going to be refused")
+        connections.USE_SHARED.clear()                                       # the next `x-sched up`
+        self.assertEqual((self.tunnel("check"), list(connections.USE_SHARED)), ("up", ["server"]), "no login that is going to be refused")
         self.assertEqual(self.tunnel("ensure", silent=frozenset("a")), "shared")
         self.check_that_it_works()
         self.tunnel("stop")
@@ -529,8 +529,8 @@ class WordsTests(TempCase):
         snap = dict(attempts={str(i): dict(task=f"job-{i % 7}", host="a", state="running") for i in range(9)},
                     tasks={"job-0": task(items=3), "job-1": task(items=3, todo=1), "job-2": task("running"), "next": task(), "other": task(pins=("pool:a", "pool:local")), "any": task(pins=None)})
         config = path.read_text()
-        with mock.patch.object(daemons, "_is_ours", side_effect=lambda pid, *m: m[0] == str(self.state)), mock.patch.object(daemons, "probe_hub", return_value=("ok", snap)), \
-                mock.patch.object(remote_agent, "_stop_remote_agent", return_value=""), mock.patch.object(deploy, "deploy_cluster", return_value=dict(ok=True)), \
+        with mock.patch.object(daemons, "is_ours", side_effect=lambda pid, *m: m[0] == str(self.state)), mock.patch.object(daemons, "probe_hub", return_value=("ok", snap)), \
+                mock.patch.object(remote_agent, "stop_remote_agent", return_value=""), mock.patch.object(deploy, "deploy_cluster", return_value=dict(ok=True)), \
                 mock.patch.object(cluster_json, "reset_profile_cache"):
             notes = deploy.remove_node_from_cluster("a", config_path=path)["warnings"]
             snap["tasks"].update({"job-1": task(items=3), "elsewhere": task(items=3, todo=1, pins=None)})

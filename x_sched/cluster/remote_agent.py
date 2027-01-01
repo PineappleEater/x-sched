@@ -119,7 +119,7 @@ print(json.dumps({"ok": True, "host": payload["host"], "status": status, "pid": 
 """
 
 
-def _bootstrap_remote_agent(
+def bootstrap_remote_agent(
     host: str,
     ssh_target: str,
     remote_state_dir: str,
@@ -139,7 +139,7 @@ def _bootstrap_remote_agent(
         "agent_b64": base64.b64encode(agent_py.read_bytes()).decode("ascii"),
     }
     try:
-        cp = connections._ssh(ssh_bin, ssh_target, connections._python(python_bin, _REMOTE_BOOTSTRAP_PY), timeout=25, stdin=json.dumps(payload))
+        cp = connections.ssh(ssh_bin, ssh_target, connections.python_command(python_bin, _REMOTE_BOOTSTRAP_PY), timeout=25, stdin=json.dumps(payload))
     except subprocess.TimeoutExpired:
         return {"host": host, "ssh": ssh_target, "ok": False, "error": "ssh bootstrap timed out (25s)"}
     except OSError as e:
@@ -150,7 +150,7 @@ def _bootstrap_remote_agent(
             "host": host,
             "ssh": ssh_target,
             "ok": False,
-            "error": (said := ((cp.stderr.strip() or cp.stdout.strip()).splitlines() or [connections._SILENT if cp.returncode == 255 else f"exit code {cp.returncode}"])[-1][-300:]),
+            "error": (said := ((cp.stderr.strip() or cp.stdout.strip()).splitlines() or [connections.SILENT if cp.returncode == 255 else f"exit code {cp.returncode}"])[-1][-300:]),
             "login": silent_nodes.login_result(said) if cp.returncode == 255 else "ok",
         }
     for line in reversed(cp.stdout.strip().splitlines()):
@@ -179,11 +179,11 @@ if os.path.isfile(pid_file):
 """.strip()
 
 
-def _stop_remote_agent(name: str, node: dict, ssh_bin: str) -> str:
+def stop_remote_agent(name: str, node: dict, ssh_bin: str) -> str:
     """Return what went wrong, or ''. The jobs of the agent go on."""
-    remote = connections._python(str(node.get("python") or "python3"), _REMOTE_STOP_PY, str(node.get("state_dir") or "~/.xkernel"), name)
+    remote = connections.python_command(str(node.get("python") or "python3"), _REMOTE_STOP_PY, str(node.get("state_dir") or "~/.xkernel"), name)
     try:
-        r = connections._ssh(ssh_bin, str(node["ssh"]).strip(), remote, timeout=25)
+        r = connections.ssh(ssh_bin, str(node["ssh"]).strip(), remote, timeout=25)
     except (OSError, subprocess.TimeoutExpired) as e:
         return str(e)
     return "" if r.returncode == 0 else (r.stderr.strip() or f"exit code {r.returncode}").splitlines()[-1]

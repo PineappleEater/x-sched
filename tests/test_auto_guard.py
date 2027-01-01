@@ -166,7 +166,7 @@ class AutoGuardTests(unittest.TestCase):
 
         with mock.patch.object(deploy, "deploy_cluster", return_value=result), \
                 mock.patch.object(auto_guard.subprocess, "Popen", side_effect=inherit_lock) as spawn, \
-                mock.patch.object(daemons, "_process_command", return_value=f"python -m x_sched.gates.auto_guard {self.state}"), \
+                mock.patch.object(daemons, "process_command", return_value=f"python -m x_sched.gates.auto_guard {self.state}"), \
                 mock.patch.object(os, "kill", side_effect=kill), redirect_stdout(io.StringIO()):
             for expected in ("started", "already_running"):
                 self.assertEqual(cli.main(["up", str(config), "--json"]), 0)

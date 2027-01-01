@@ -4,14 +4,14 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from . import cluster_json, connections, render
 
 
-
 # ---------------------------------------------------------------- Hardware probe & ergonomic node management
-_PROBE_PY = connections._USED_PY + r"""
+_PROBE_PY = connections.USED_PY + r"""
 import json, os, shutil, subprocess, sys
 gpus, gpu_error, no_size = [], "", []
 smi = shutil.which("nvidia-smi") or next((p for p in ("/usr/bin/nvidia-smi", "/usr/lib/wsl/lib/nvidia-smi") if os.path.isfile(p)), None)
@@ -89,7 +89,7 @@ def _hardware_settings(hw: dict) -> dict:
     return out
 
 
-def _update_hardware(node: dict, hw: dict, name: str = "") -> list[str]:
+def update_hardware(node: dict, hw: dict, name: str = "") -> list[str]:
     """Put what a probe found into the entry of a node. What the user has set lower stays. Return what the user should know.
     `name`: what to write after `x-sched node add` to run this again."""
     new, had, notes = _hardware_settings(hw), node.get("gpus") if isinstance(node.get("gpus"), dict) else None, []
@@ -129,14 +129,13 @@ def probe_nodes(doc: dict, ssh_bin: str = "ssh") -> tuple[dict[str, str], dict[s
     """Record the hardware of all nodes in a new `cluster.json` document.
 
     Return {node: error} for the nodes that did not answer, and {node: what the user should know} for the others."""
-    from concurrent.futures import ThreadPoolExecutor
-    _, hub_port = cluster_json._parse_host_port(str(doc["hub"]["listen"]), 18800)
+    _, hub_port = cluster_json.parse_host_port(str(doc["hub"]["listen"]), 18800)
     nodes, failed, notes = doc["nodes"], {}, {}
     with ThreadPoolExecutor(max(1, min(16, len(nodes)))) as pool:
         found = pool.map(lambda n: probe_host_hardware(str(n.get("ssh") or ""), ssh_bin=ssh_bin, port=hub_port if n.get("ssh") else 0), nodes.values())
         for (name, node), hw in zip(nodes.items(), found):
             if hw.get("ok"):
-                if said := _update_hardware(node, hw, name + render.config_arg(Path(doc["state_dir"]).expanduser() / "cluster.json")):
+                if said := update_hardware(node, hw, name + render.config_arg(Path(doc["state_dir"]).expanduser() / "cluster.json")):
                     notes[name] = "; ".join(said)
                 if hw.get("free_port", hub_port) not in (0, hub_port):
                     node["tunnel_port"] = hw["free_port"]
@@ -152,7 +151,7 @@ def probe_host_hardware(ssh_host: str = "", ssh_bin: str = "ssh", timeout: int =
     if not ssh_host:
         ask = lambda: subprocess.run([sys.executable, "-c", _PROBE_PY, str(port)], capture_output=True, text=True, timeout=timeout)
     else:
-        ask = lambda: connections._ssh(ssh_bin, ssh_host, connections._python("python3", _PROBE_PY, str(port)), timeout, options=("-o", "StrictHostKeyChecking=accept-new"))
+        ask = lambda: connections.ssh(ssh_bin, ssh_host, connections.python_command("python3", _PROBE_PY, str(port)), timeout, options=("-o", "StrictHostKeyChecking=accept-new"))
     try:
         r = ask()
     except (OSError, subprocess.TimeoutExpired) as e:

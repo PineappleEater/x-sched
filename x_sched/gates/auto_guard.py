@@ -43,7 +43,7 @@ def ensure(deployment: dict, *, disabled: bool = False) -> dict:
         try:
             fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            pid = daemons._read_pid(pid_file)
+            pid = daemons.read_pid(pid_file)
             if disabled:
                 if pid > 1:
                     os.kill(pid, signal.SIGTERM)
@@ -104,5 +104,5 @@ if __name__ == "__main__":
         run(state_dir, stopped)
     finally:
         pid_path = state_dir / "pids" / "guard.pid"
-        if daemons._read_pid(pid_path) == os.getpid():
+        if daemons.read_pid(pid_path) == os.getpid():
             pid_path.unlink(missing_ok=True)

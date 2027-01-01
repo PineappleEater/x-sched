@@ -236,7 +236,7 @@ def profile_switch(key: str, profile: dict | None = None) -> bool:
     return bool(policy_profiles.PROFILES[name][key] if own is None else own)
 
 
-def _parse_host_port(listen: str, default_port: int = 18800) -> tuple[str, int]:
+def parse_host_port(listen: str, default_port: int = 18800) -> tuple[str, int]:
     s = (listen or f"127.0.0.1:{default_port}").strip()
     if ":" in s:
         h, p = s.rsplit(":", 1)
@@ -261,7 +261,7 @@ class ClusterConfigMissing(FileNotFoundError):
     """No cluster.json to work from: an expected situation on a fresh machine."""
 
 
-def _load_doc_and_source(doc_or_path: dict | str | os.PathLike[str] | None) -> tuple[dict, Path | None]:
+def load_doc_and_source(doc_or_path: dict | str | os.PathLike[str] | None) -> tuple[dict, Path | None]:
     if isinstance(doc_or_path, dict):
         return dict(doc_or_path), None
     p = find_cluster_config(doc_or_path)
@@ -290,5 +290,5 @@ def replace_file(path: Path, text: str) -> None:
     os.replace(tmp, path)
 
 
-def _replace_json(path: Path, doc: dict) -> None:
+def replace_json(path: Path, doc: dict) -> None:
     replace_file(path, json.dumps(doc, ensure_ascii=False, indent=2) + "\n")

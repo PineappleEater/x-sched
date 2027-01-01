@@ -146,7 +146,7 @@ def _dash_lines(line_weights: dict, doc: dict) -> list[dict]:
 def render_cluster(doc_or_path: dict | str | os.PathLike[str], dry_run: bool = False, ssh_bin: str = "ssh", local_only: bool = False) -> dict:
     """Idempotently compile `cluster.json` into `hub.json`, `policy.json`, `agent-*.json`, `keys/`, and `env.sh`.
     `local_only`: the Hub does not connect to the other nodes on its own."""
-    doc, src_path = cluster_json._load_doc_and_source(doc_or_path)
+    doc, src_path = cluster_json.load_doc_and_source(doc_or_path)
     state_dir = Path(doc.get("state_dir") or "~/.xkernel").expanduser().resolve()
     keys_dir = state_dir / "keys"
 
@@ -154,7 +154,7 @@ def render_cluster(doc_or_path: dict | str | os.PathLike[str], dry_run: bool = F
     defaults = dict(doc.get("defaults") or {})
     ctrl_host = str(hub_sec.get("host") or "workstation").strip()
     listen = str(hub_sec.get("listen") or "127.0.0.1:18800").strip()
-    bind_host, hub_port = cluster_json._parse_host_port(listen, 18800)
+    bind_host, hub_port = cluster_json.parse_host_port(listen, 18800)
     panel_port = int(hub_sec.get("panel_port", 8791))
     hub_work = str(hub_sec.get("work") or "~/workspace")
 
@@ -423,7 +423,7 @@ def render_cluster(doc_or_path: dict | str | os.PathLike[str], dry_run: bool = F
             **({"code_exclude": [re.compile(str(x)).pattern for x in doc["code_exclude"]]} if doc.get("code_exclude") else {}),
         }
         _atomic_json(xctl_cfg_path, xctl_doc)
-        open_to_others = _make_private(state_dir)
+        open_to_others = make_private(state_dir)
         cluster_json.reset_profile_cache()
 
     return {
@@ -451,7 +451,7 @@ _STATE_DIRS = ("keys", "logs", "pids", "archive", "code")
 _STATE_NAMES = (*_STATE_DIRS, "*.json", "*.jsonl", "*.db*", "*.sqlite*", "*.lock", "env.sh", "agent.py*", "agent-*", "agents", "colab", "git-mirror")
 
 
-def _make_private(state_dir: Path) -> str:
+def make_private(state_dir: Path) -> str:
     """Close the state directory to other accounts: it holds job commands, logs and the job database, and shared
     servers often run with umask 022. Return a warning if it has to stay open."""
     for name in _STATE_DIRS:                         # before a daemon creates them with its own umask

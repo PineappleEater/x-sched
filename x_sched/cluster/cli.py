@@ -5,8 +5,9 @@ import shlex
 import sys
 from pathlib import Path
 
+from ..gates import auto_guard
+from ..kernel import xctl
 from . import cluster_json, connections, daemons, deploy, hardware, render
-
 
 
 def _fmt_hw(node: dict) -> str:
@@ -149,7 +150,6 @@ def cmd_up(argv: list[str]) -> int:
         wait_s=args.wait,
     )
     if not args.dry_run and res.get("ok") and res.get("hub") and res.get("state_dir"):
-        from ..gates import auto_guard
         try:
             res["guard"] = auto_guard.ensure(res, disabled=args.no_guard)
         except (ImportError, OSError, ValueError) as exc:
@@ -210,8 +210,7 @@ def cmd_down(argv: list[str]) -> int:
 
 
 def cmd_status(argv: list[str]) -> int:
-    from ..kernel import xctl as _xctl
-    return _xctl.main(["status"] + argv)
+    return xctl.main(["status"] + argv)
 
 
 def cmd_node(argv: list[str]) -> int:

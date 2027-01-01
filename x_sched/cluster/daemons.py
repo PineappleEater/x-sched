@@ -1,6 +1,7 @@
 """The processes on this computer: the Hub, the dashboard, the local agent and the tunnels. Starts them, and finds them again by their PID files."""
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import http.client
 import json
@@ -15,10 +16,11 @@ from contextlib import contextmanager, suppress
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from .. import __version__
 from ..kernel import agent
 
 
-def _pid_alive(pid: int) -> bool:
+def pid_alive(pid: int) -> bool:
     if pid <= 0:
         return False
     try:
@@ -35,7 +37,7 @@ def _pid_alive(pid: int) -> bool:
         return True
 
 
-def _process_command(pid: int) -> str:
+def process_command(pid: int) -> str:
     try:
         return Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\0", b" ").decode("utf-8", "replace")
     except OSError:
@@ -46,33 +48,31 @@ def _process_command(pid: int) -> str:
         return ""
 
 
-def _is_ours(pid: int, *markers: str) -> bool:
+def is_ours(pid: int, *markers: str) -> bool:
     """True if `pid` is alive and is the daemon we started: PIDs are reused, notably after a reboot, so check the command."""
-    return _pid_alive(pid) and any(m in _process_command(pid) for m in markers)
+    return pid_alive(pid) and any(m in process_command(pid) for m in markers)
 
 
-def _stop_and_wait(pid: int, timeout: float = 10.0) -> bool:
+def stop_and_wait(pid: int, timeout: float = 10.0) -> bool:
     try:
         os.kill(pid, signal.SIGTERM)
     except OSError:
-        return not _pid_alive(pid)
+        return not pid_alive(pid)
     deadline = time.time() + timeout
-    while _pid_alive(pid) and time.time() < deadline:
+    while pid_alive(pid) and time.time() < deadline:
         time.sleep(0.1)
-    return not _pid_alive(pid)
+    return not pid_alive(pid)
 
 
-def _start_digest(cmd: list[str], *inputs: bytes) -> str:
+def start_digest(cmd: list[str], *inputs: bytes) -> str:
     """Identify how a daemon is started: the version, its command and the files that it reads only once."""
-    from .. import __version__
-
     h = hashlib.sha256(json.dumps([__version__, *cmd]).encode())
     for data in inputs:
         h.update(hashlib.sha256(data).digest())
     return h.hexdigest()
 
 
-def _is_current(pid_file: Path, digest: str) -> bool:
+def is_current(pid_file: Path, digest: str) -> bool:
     """False if the daemon was started with something else, so that `up` has to restart it."""
     try:
         return pid_file.with_suffix(".started").read_text(encoding="utf-8") == digest
@@ -80,7 +80,7 @@ def _is_current(pid_file: Path, digest: str) -> bool:
         return False
 
 
-def _read_pid(pid_file: Path) -> int:
+def read_pid(pid_file: Path) -> int:
     try:
         return int(pid_file.read_text(encoding="utf-8").strip())
     except (OSError, ValueError):
@@ -101,12 +101,10 @@ def probe_hub(hub_url: str, admin_key_file: Path, timeout: float = 1.5) -> tuple
     `ok`: this cluster's Hub. `down`: nothing listens there. `busy`: something listens but did not answer in time.
     `foreign`: the answer does not prove knowledge of our key, so it is another program, another user's Hub or an old one.
     """
-    from ..kernel.agent import Client, UnverifiedHub
-
     try:
         key = admin_key_file.read_bytes().strip()
-        return "ok", Client(hub_url, "admin", key).call("GET", "/v1/snapshot", timeout=timeout)
-    except (UnverifiedHub, urllib.error.HTTPError, http.client.HTTPException, ValueError):
+        return "ok", agent.Client(hub_url, "admin", key).call("GET", "/v1/snapshot", timeout=timeout)
+    except (agent.UnverifiedHub, urllib.error.HTTPError, http.client.HTTPException, ValueError):
         return "foreign", None
     except OSError as e:
         at = urlsplit(hub_url)
@@ -115,7 +113,7 @@ def probe_hub(hub_url: str, admin_key_file: Path, timeout: float = 1.5) -> tuple
         return ("busy" if isinstance(getattr(e, "reason", e), TimeoutError) else "foreign"), None
 
 
-def _install_local_agent(state_dir: Path) -> Path:
+def install_local_agent(state_dir: Path) -> Path:
     """Local agents run a copy, as remote ones do: self-update rewrites that file and must not edit the installed package."""
     code, dst = Path(agent.__file__).read_bytes(), state_dir / "agent.py"
     if not dst.is_file() or dst.read_bytes() != code:
@@ -125,7 +123,7 @@ def _install_local_agent(state_dir: Path) -> Path:
     return dst
 
 
-def _spawn_daemon(cmd: list[str], log_file: Path, pid_file: Path, env: dict | None = None, digest: str = "") -> int:
+def spawn_daemon(cmd: list[str], log_file: Path, pid_file: Path, env: dict | None = None, digest: str = "") -> int:
     log_file.parent.mkdir(parents=True, exist_ok=True)
     pid_file.parent.mkdir(parents=True, exist_ok=True)
     with open(log_file, "ab") as lf:
@@ -145,7 +143,6 @@ def _spawn_daemon(cmd: list[str], log_file: Path, pid_file: Path, env: dict | No
 @contextmanager
 def only_one(state_dir: Path, wait_s: float = 90.0):
     """One at a time: `x-sched up`, `down`, and the Hub when it connects nodes again. Whoever comes later ends what the Hub has begun."""
-    import fcntl
     pid_file, deadline, tell = state_dir / "pids" / "reconnect.pid", time.time() + wait_s, time.time() + min(2.0, wait_s / 2)
     with open(state_dir / "up.lock", "a", encoding="utf-8") as lock:
         while True:
@@ -155,7 +152,7 @@ def only_one(state_dir: Path, wait_s: float = 90.0):
             except BlockingIOError:
                 if time.time() > deadline:
                     raise TimeoutError("another `x-sched up` is still running. Try again when it has finished") from None
-                if _is_ours(pid := _read_pid(pid_file), "x_sched.cluster.reconnect"):
+                if is_ours(pid := read_pid(pid_file), "x_sched.cluster.reconnect"):
                     with suppress(OSError):          # and its ssh processes, or they go on and start an agent
                         os.killpg(os.getpgid(pid), signal.SIGTERM)
                 elif time.time() > tell:
@@ -167,7 +164,6 @@ def only_one(state_dir: Path, wait_s: float = 90.0):
 
 def free_port(wanted: int) -> int:
     """`wanted`, or the next port that no program on this machine listens on."""
-    import socket
     while wanted < 65535:
         with socket.socket() as s:
             s.settimeout(0.5)

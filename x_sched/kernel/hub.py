@@ -126,7 +126,6 @@ def robust_peak(v, margin):
     return v[int(0.9 * (len(v) - 1))] * 1.2 if len(v) >= 5 else v[-1] * margin
 
 
-
 SYNC_WAIT_STATES = ('measuring',)   # Wait only for output measurement/registration; background home sync does not block downstream
 SYNC_WAIT_MAX_S = 3600   # Default sync gate timeout (60 min) to avoid indefinite waits
 

@@ -206,7 +206,7 @@ class ClusterLifecycleTests(unittest.TestCase):
         self.assertNotEqual(up["hub"]["pid"], old.pid)
         self.assertEqual(deploy.deploy_cluster(path, start_panel=False)["hub"], dict(up["hub"], status="already_running"))
 
-        agent_command = daemons._process_command(up["agents"][0]["pid"])
+        agent_command = daemons.process_command(up["agents"][0]["pid"])
         self.assertIn(str(state / "agent.py"), agent_command)
         self.assertNotIn(str(Path(A.__file__).parent), agent_command, "a local agent must not run, and rewrite, the installed package")
         self.assertEqual([mode(state / p) for p in (".", "keys", "logs", "pids", "agent-box")], [0o700] * 5)

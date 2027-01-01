@@ -349,7 +349,6 @@ def remote_wrap_cmd(cmd: str, timeout: float, tag: str) -> str:
                            tag=tag, kill_after=30)
 
 
-
 def remote_reap_script(tag: str) -> str:
     """Reap timed-out or stalled remote commands owned by our UID matching the tag/PGID."""
     pat = f'[{tag[0]}]{tag[1:]}'
@@ -376,7 +375,7 @@ def remote_reap_script(tag: str) -> str:
 # ------------------------------------------------------------------ Runner
 class Runner:
     """Subprocess/SSH runner (BatchMode) with rate-limited pipe(). It uses a connection that the user's terminals share (ControlMaster) only for
-    servers that refuse one of its own, as cluster._ssh does.
+    servers that refuse one of its own, as x_sched/cluster/connections.py does.
     Each child runs in its own session so aborts kill the whole process group (SIGTERM -> 3s -> SIGKILL)."""
     SSH = ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=20', '-o', 'LogLevel=ERROR', '-o', 'ClearAllForwardings=yes',
            '-o', 'ServerAliveInterval=30']
@@ -437,7 +436,7 @@ class Runner:
         return argv, '', ''
 
     def _own(self, alias):
-        return () if alias in self.use_shared else connections._OWN
+        return () if alias in self.use_shared else connections.OWN
 
     @staticmethod
     def _close_pipes(p):
@@ -481,8 +480,8 @@ class Runner:
                 out, err = p.communicate(input=input.encode() if input is not None else None, timeout=timeout)
                 rc = p.returncode
                 err_s = err.decode(errors='replace')[-800:]
-                if rc == 255 and connections._DENIED.search(err_s):      # again at once would only bring the server closer to locking us out
-                    if alias in self.use_shared or connections._shared('ssh', 'check', alias):
+                if rc == 255 and connections.DENIED.search(err_s):      # again at once would only bring the server closer to locking us out
+                    if alias in self.use_shared or connections.ask_shared('ssh', 'check', alias):
                         return rc, '', err_s
                     self.use_shared.add(alias)
                     return self.run(argv, input, timeout, env)

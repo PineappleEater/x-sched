@@ -9,12 +9,14 @@ import signal
 import socket
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from pathlib import Path
 from urllib.parse import urlsplit
 
 from ..kernel import job_env
 from ..kernel.machine_policy import gpus_all_off
+from ..panel import auth as panel_auth
 from . import cluster_json, connections, daemons, hardware, remote_agent, render, silent_nodes
 
 
@@ -23,7 +25,6 @@ def connect(doc: dict, cluster_files: list[Path], state_dir: Path, hub_url: str,
     """Start the tunnels and agents of remote nodes. Wait until the Hub hears from them, and from the other nodes in `started` ({node: when}).
 
     What the Hub heard before an agent or a tunnel was started does not count. If a login fails, that was the only one to this server."""
-    from concurrent.futures import ThreadPoolExecutor
     tunnels, agents, stuck, free = {}, {}, {}, set()
     each = lambda what, names: dict(zip(names, ThreadPoolExecutor(max(1, min(16, len(names)))).map(what, names)))
     near = lambda h: int(doc["nodes"][h].get("tunnel_port") or urlsplit(hub_url).port)
@@ -38,7 +39,7 @@ def connect(doc: dict, cluster_files: list[Path], state_dir: Path, hub_url: str,
 
     def agent(h: str) -> None:
         before, ncfg = time.time(), doc["nodes"][h]
-        agents[h] = dict(remote_agent._bootstrap_remote_agent(
+        agents[h] = dict(remote_agent.bootstrap_remote_agent(
             host=h,
             ssh_target=str(ncfg["ssh"]).strip(),
             remote_state_dir=str(ncfg.get("state_dir") or "~/.xkernel"),
@@ -63,11 +64,11 @@ def connect(doc: dict, cluster_files: list[Path], state_dir: Path, hub_url: str,
         expected = [*(h for h in started if h not in agents), *(h for h in agents if agents[h].get("ok"))]
         online = sorted(h for h in started if h in heard and not heard[h]["stale"] and heard[h]["last"] >= started[h])
         pending = [h for h in expected if h not in online]
-        why = {t["node"]: stuck.get(t["node"]) or f"the SSH tunnel is down: {connections._tunnel_error(state_dir, t['node'])}"
+        why = {t["node"]: stuck.get(t["node"]) or f"the SSH tunnel is down: {connections.tunnel_error(state_dir, t['node'])}"
                for t in (connections.manage_tunnels(doc, action="check", ssh_bin=ssh_bin, only=pending) if pending else ()) if t["status"] == "down"}
         if refused := [h for h in why if "forwarding failed" in why[h] and h not in stuck and len(ports.get(h, ())) < 4]:
             for h in refused:
-                port, what = near(h), connections._move_tunnel(doc, cluster_files, state_dir, h, ssh_bin, tries=len(ports.get(h, ())))
+                port, what = near(h), connections.move_tunnel(doc, cluster_files, state_dir, h, ssh_bin, tries=len(ports.get(h, ())))
                 if what == "moved":
                     ports.setdefault(h, []).append(port)
                 elif what == "free" and h not in free:       # whoever had the port has just gone
@@ -96,7 +97,7 @@ def deploy_cluster(
     wait_s: float = 15.0,
 ) -> dict:
     """Compile `cluster.json` and idempotently bring up Hub, Panel, SSH tunnels, and all Node Agents."""
-    doc, src_path = cluster_json._load_doc_and_source(doc_or_path)
+    doc, src_path = cluster_json.load_doc_and_source(doc_or_path)
     if dry_run:
         return {**render.render_cluster(doc if src_path is None else src_path, dry_run=True), "stage": "dry_run_complete"}
     state_dir = Path(doc.get("state_dir") or "~/.xkernel").expanduser().resolve()
@@ -104,7 +105,7 @@ def deploy_cluster(
         state_dir.mkdir(mode=0o700, parents=True)
     try:
         with daemons.only_one(state_dir):
-            doc = doc if src_path is None else cluster_json._load_doc_and_source(src_path)[0]      # it may have waited for another `up`
+            doc = doc if src_path is None else cluster_json.load_doc_and_source(src_path)[0]      # it may have waited for another `up`
             return _deploy(doc, src_path, local_only, start_panel, ssh_bin, wait_s)
     except TimeoutError as e:
         return {"ok": False, "error": str(e), "state_dir": str(state_dir), "warnings": []}
@@ -129,7 +130,7 @@ def _deploy(doc: dict, src_path: Path | None, local_only: bool, start_panel: boo
             ),
         }
 
-    bind_host, hub_port = cluster_json._parse_host_port(str(hub_sec.get("listen") or "127.0.0.1:18800"), 18800)
+    bind_host, hub_port = cluster_json.parse_host_port(str(hub_sec.get("listen") or "127.0.0.1:18800"), 18800)
     panel_port = int(hub_sec.get("panel_port", 8791))
     hub_url = rendered["hub_url"]
     admin_key = keys_dir / "admin.key"
@@ -147,9 +148,9 @@ def _deploy(doc: dict, src_path: Path | None, local_only: bool, start_panel: boo
     # 1. Start Hub idempotently
     hub_status = "already_running"
     hub_cmd = [sys.executable, "-m", "x_sched.kernel.hub", str(state_dir / "hub.json")]
-    hub_digest = daemons._start_digest(hub_cmd, (state_dir / "hub.json").read_bytes(), *(k.read_bytes() for k in sorted(keys_dir.glob("*.key"))))
-    hub_pid = daemons._read_pid(pids_dir / "hub.pid")
-    ours = daemons._is_ours(hub_pid, str(state_dir))
+    hub_digest = daemons.start_digest(hub_cmd, (state_dir / "hub.json").read_bytes(), *(k.read_bytes() for k in sorted(keys_dir.glob("*.key"))))
+    hub_pid = daemons.read_pid(pids_dir / "hub.pid")
+    ours = daemons.is_ours(hub_pid, str(state_dir))
     found, snap = daemons.probe_hub(hub_url, admin_key, timeout=0.8)
     for _ in range(5):                               # our own Hub may be starting, stopping or busy
         if found == "ok" or not ours:
@@ -165,20 +166,20 @@ def _deploy(doc: dict, src_path: Path | None, local_only: bool, start_panel: boo
         return {**rendered, "ok": False, "error": (
             f"The Hub (PID {hub_pid}) is running but does not answer. See {logs_dir / 'hub.log'}. "
             "`x-sched down` and then `x-sched up` restarts it; running jobs continue.")}
-    if snap is None or (ours and not daemons._is_current(pids_dir / "hub.pid", hub_digest)):
+    if snap is None or (ours and not daemons.is_current(pids_dir / "hub.pid", hub_digest)):
         # Ours, but another version, on an earlier port, or without the keys and nodes that were added since it started.
         # Running jobs are detached and continue.
-        if ours and not daemons._stop_and_wait(hub_pid):
+        if ours and not daemons.stop_and_wait(hub_pid):
             return {**rendered, "ok": False, "error": f"The running Hub (PID {hub_pid}) did not stop. Stop it, then run `x-sched up` again."}
         snap = None
-        hub_pid = daemons._spawn_daemon(hub_cmd, logs_dir / "hub.log", pids_dir / "hub.pid", env=module_env, digest=hub_digest)
+        hub_pid = daemons.spawn_daemon(hub_cmd, logs_dir / "hub.log", pids_dir / "hub.pid", env=module_env, digest=hub_digest)
         hub_status = "restarted" if ours else "started"
         deadline = time.time() + 8.0
         while time.time() < deadline:
             _, snap = daemons.probe_hub(hub_url, admin_key, timeout=0.8)
             if snap is not None:
                 break
-            if not daemons._pid_alive(hub_pid):
+            if not daemons.pid_alive(hub_pid):
                 break
             time.sleep(0.15)
         if snap is None:
@@ -189,12 +190,9 @@ def _deploy(doc: dict, src_path: Path | None, local_only: bool, start_panel: boo
                 pass
             return {**rendered, "ok": False, "error": f"Hub failed to become ready at {hub_url}: {err_tail}"}
 
-    # 2. Start Panel idempotently (when x_sched.panel is installed and panel_port > 0)
+    # 2. Start Panel idempotently (unless panel_port is 0)
     panel_info: dict = {"status": "disabled"}
-    panel_srv = Path(__file__).resolve().parents[1] / "panel" / "server.py"
-    if start_panel and panel_port > 0 and panel_srv.is_file():
-        from ..panel import auth as panel_auth
-
+    if start_panel and panel_port > 0:
         login = bool(hub_sec.get("panel_login", True))
         token = panel_auth.login_token((keys_dir / "panel.key").read_bytes().strip())
         panel_url = f"http://127.0.0.1:{panel_port}/" + (f"?token={token}" if login else "")
@@ -214,13 +212,13 @@ def _deploy(doc: dict, src_path: Path | None, local_only: bool, start_panel: boo
             panel_cmd.append("--no-login")
         if hub_sec.get("panel_snap_every"):
             panel_cmd += ["--snap-every", str(float(hub_sec["panel_snap_every"]))]
-        panel_digest = daemons._start_digest(panel_cmd, (keys_dir / "panel.key").read_bytes(), nodes_shown)
+        panel_digest = daemons.start_digest(panel_cmd, (keys_dir / "panel.key").read_bytes(), nodes_shown)
 
-        p_pid = daemons._read_pid(pids_dir / "panel.pid")
-        ours = daemons._is_ours(p_pid, str(state_dir))
+        p_pid = daemons.read_pid(pids_dir / "panel.pid")
+        ours = daemons.is_ours(p_pid, str(state_dir))
         found = panel_auth.probe(panel_port, token, login)
-        if ours and (found != "ok" or not daemons._is_current(pids_dir / "panel.pid", panel_digest)):
-            daemons._stop_and_wait(p_pid)                    # an older version, or started with other settings
+        if ours and (found != "ok" or not daemons.is_current(pids_dir / "panel.pid", panel_digest)):
+            daemons.stop_and_wait(p_pid)                    # an older version, or started with other settings
             found = panel_auth.probe(panel_port, token, login)
         if found == "ok":
             panel_info = {"status": "already_running", "url": panel_url, "pid": p_pid}
@@ -229,7 +227,7 @@ def _deploy(doc: dict, src_path: Path | None, local_only: bool, start_panel: boo
                 f"port {panel_port} is already used by another program. Set hub.panel_port in {state_dir / 'cluster.json'} "
                 "to a free port and run `x-sched up` again")}
         else:
-            p_pid = daemons._spawn_daemon(panel_cmd, logs_dir / "panel.log", pids_dir / "panel.pid", env=module_env, digest=panel_digest)
+            p_pid = daemons.spawn_daemon(panel_cmd, logs_dir / "panel.log", pids_dir / "panel.pid", env=module_env, digest=panel_digest)
             panel_info = {"status": "restarted" if ours else "started", "url": panel_url, "pid": p_pid}
 
     # 3. Start the agents on this machine
@@ -246,17 +244,17 @@ def _deploy(doc: dict, src_path: Path | None, local_only: bool, start_panel: boo
         cfg_file = state_dir / f"agent-{h}.json"
         os.makedirs(os.path.expanduser(str((ncfg or {}).get("work") or hub_sec.get("work") or "~/workspace")), exist_ok=True)
         pid_file = pids_dir / f"agent-{h}.pid"
-        cur_pid = daemons._read_pid(pid_file)
-        cmd = [sys.executable, str(daemons._install_local_agent(state_dir)), str(cfg_file)]
-        digest = daemons._start_digest(cmd, cfg_file.read_bytes(), (keys_dir / f"{h}.key").read_bytes())
+        cur_pid = daemons.read_pid(pid_file)
+        cmd = [sys.executable, str(daemons.install_local_agent(state_dir)), str(cfg_file)]
+        digest = daemons.start_digest(cmd, cfg_file.read_bytes(), (keys_dir / f"{h}.key").read_bytes())
         status = "started"
-        if daemons._is_ours(cur_pid, str(cfg_file)):
-            status = "already_running" if daemons._is_current(pid_file, digest) else "restarted"
+        if daemons.is_ours(cur_pid, str(cfg_file)):
+            status = "already_running" if daemons.is_current(pid_file, digest) else "restarted"
         if status == "restarted":                    # it reads its settings once; its jobs keep running and are adopted
-            daemons._stop_and_wait(cur_pid)
+            daemons.stop_and_wait(cur_pid)
         started[h] = 0
         if status != "already_running":
-            started[h], cur_pid = time.time(), daemons._spawn_daemon(cmd, logs_dir / f"agent-{h}.log", pid_file, env=child_env, digest=digest)
+            started[h], cur_pid = time.time(), daemons.spawn_daemon(cmd, logs_dir / f"agent-{h}.log", pid_file, env=child_env, digest=digest)
             job_env.remember(state_dir / "agent-env.json", child_env)
         agents[h] = {"host": h, "mode": "local", "ok": True, "status": status, "pid": cur_pid}
 
@@ -279,11 +277,11 @@ def _deploy(doc: dict, src_path: Path | None, local_only: bool, start_panel: boo
     if panel_info["status"] in ("started", "restarted"):     # the link has to work when it is printed
         deadline = time.time() + 5.0
         while panel_auth.probe(panel_port, token, login) != "ok" and time.time() < deadline:
-            if not daemons._pid_alive(int(panel_info["pid"])):
+            if not daemons.pid_alive(int(panel_info["pid"])):
                 panel_info = {"status": "failed", "error": f"the dashboard exited at once; see {logs_dir / 'panel.log'}"}
                 break
             time.sleep(0.1)
-    open_to_others = render._make_private(state_dir)        # again, for files the daemons just created
+    open_to_others = render.make_private(state_dir)        # again, for files the daemons just created
     return {
         "ok": all(a.get("ok", False) for a in agents_out),
         "warnings": link["moved"] + unseen + ([open_to_others] if open_to_others else []),
@@ -304,7 +302,7 @@ def _deploy(doc: dict, src_path: Path | None, local_only: bool, start_panel: boo
 
 def stop_cluster(doc_or_path: dict | str | os.PathLike[str], ssh_bin: str = "ssh") -> dict:
     """Stop local Panel, local Agents, SSH reverse tunnels, and Hub cleanly (never kills detached user jobs)."""
-    doc, _ = cluster_json._load_doc_and_source(doc_or_path)
+    doc, _ = cluster_json.load_doc_and_source(doc_or_path)
     state_dir = Path(doc.get("state_dir") or "~/.xkernel").expanduser().resolve()
     pids_dir = state_dir / "pids"
     res: dict = {"ok": True, "state_dir": str(state_dir), "stopped": [], "tunnels": []}
@@ -315,8 +313,8 @@ def stop_cluster(doc_or_path: dict | str | os.PathLike[str], ssh_bin: str = "ssh
             for pf in sorted(pids_dir.glob("*.pid")):
                 if pf.name.startswith("tunnel-"):
                     continue
-                pid = daemons._read_pid(pf)
-                if daemons._is_ours(pid, str(state_dir), "x_sched.gates.auto_guard"):
+                pid = daemons.read_pid(pf)
+                if daemons.is_ours(pid, str(state_dir), "x_sched.gates.auto_guard"):
                     try:
                         os.kill(pid, signal.SIGTERM)
                         res["stopped"].append({"service": pf.stem, "pid": pid, "status": "stopped"})
@@ -325,7 +323,7 @@ def stop_cluster(doc_or_path: dict | str | os.PathLike[str], ssh_bin: str = "ssh
                 for f in (pf, pf.with_suffix(".started")):
                     f.unlink(missing_ok=True)
             deadline = time.time() + 10
-            while any(s["status"] == "stopped" and daemons._pid_alive(s["pid"]) for s in res["stopped"]) and time.time() < deadline:
+            while any(s["status"] == "stopped" and daemons.pid_alive(s["pid"]) for s in res["stopped"]) and time.time() < deadline:
                 time.sleep(0.05)                     # the next `up` needs their ports
             res["tunnels"] = connections.manage_tunnels(doc, action="stop", ssh_bin=ssh_bin)
     except TimeoutError as e:
@@ -396,8 +394,8 @@ def add_node_to_cluster(
         raise ValueError("ssh_host is required")
     hw: dict = {"ok": True, "gpus": [], "cpus": None, "ram_gib": None, "work": "~/workspace"}
     existing = cluster_json.find_cluster_config(config_path)
-    known = cluster_json._load_doc_and_source(existing)[0] if existing else {}
-    hub_port = cluster_json._parse_host_port(str((known.get("hub") or {}).get("listen") or ""), 18800)[1] if known else daemons.free_port(18800)
+    known = cluster_json.load_doc_and_source(existing)[0] if existing else {}
+    hub_port = cluster_json.parse_host_port(str((known.get("hub") or {}).get("listen") or ""), 18800)[1] if known else daemons.free_port(18800)
     nodes = dict(known.get("nodes") or {})
     same = ssh_host if ssh_host in nodes else next((n for n, c in nodes.items() if c.get("ssh") == ssh_host), "")
     target = name or same or ssh_host
@@ -426,7 +424,7 @@ def add_node_to_cluster(
         **({"work": work} if work else {}),
         **({"slot_mode": slot_mode} if slot_mode else {}),
     }
-    notes = hardware._update_hardware(node_entry, hw, target + (render.config_arg(existing) if existing else "")) if probe else []
+    notes = hardware.update_hardware(node_entry, hw, target + (render.config_arg(existing) if existing else "")) if probe else []
     if here:
         notes.append(f"this is the machine you are on. To add another one that SSH calls {target}, choose a name: x-sched node add {target} --name NAME")
     own = any(t["node"] == target and t["status"] == "up" for t in (connections.manage_tunnels(known, "check") if replaced else ()))
@@ -445,7 +443,7 @@ def add_node_to_cluster(
         }
 
     cluster_file, created = ensure_default_cluster(config_path)
-    doc, _ = cluster_json._load_doc_and_source(cluster_file)
+    doc, _ = cluster_json.load_doc_and_source(cluster_file)
     nodes = dict(doc.get("nodes") or {})
     nodes[target] = node_entry
     doc["nodes"] = nodes
@@ -486,7 +484,7 @@ def remove_node_from_cluster(
 ) -> dict:
     """Remove a remote node from cluster.json and stop its tunnel. `deploy`: also stop its agent, and tell the running Hub."""
     listed = lambda names: ", ".join(names[:5]) + (f" and {len(names) - 5} more" if len(names) > 5 else "")
-    doc, src_path = cluster_json._load_doc_and_source(config_path)
+    doc, src_path = cluster_json.load_doc_and_source(config_path)
     if src_path is None:
         raise FileNotFoundError("cluster.json path could not be resolved")
     ctrl_host = str((doc.get("hub") or {}).get("host") or "").strip()
@@ -497,7 +495,7 @@ def remove_node_from_cluster(
         return {"ok": False, "error": f"node '{name}' not found in {src_path} (known: {sorted(nodes)})"}
     state_dir = Path(doc.get("state_dir") or "~/.xkernel").expanduser().resolve()
     tpid_f, node, notes = state_dir / "pids" / f"tunnel-{name}.pid", nodes.pop(name), []
-    hub_runs, snap = daemons._is_ours(daemons._read_pid(state_dir / "pids" / "hub.pid"), str(state_dir)), {}
+    hub_runs, snap = daemons.is_ours(daemons.read_pid(state_dir / "pids" / "hub.pid"), str(state_dir)), {}
     if deploy and hub_runs:
         hub_url = json.loads((state_dir / "xctl.json").read_text(encoding="utf-8"))["hub"]
         snap = daemons.probe_hub(hub_url, state_dir / "keys" / "admin.key", timeout=3.0)[1] or {}
@@ -505,11 +503,11 @@ def remove_node_from_cluster(
             rest = " and starts the other items of an array" if any(v["todo"] for t, v in (snap.get("tasks") or {}).items() if t in running) else ""
             notes.append(f"jobs still run there: {listed(running)}. They go on, but x-sched follows them{rest} only if you add the node again")
     with daemons.only_one(state_dir) if state_dir.is_dir() else nullcontext():      # the Hub may be connecting this node
-        if deploy and str((node or {}).get("ssh") or "").strip() and (why := remote_agent._stop_remote_agent(name, node, ssh_bin)):
+        if deploy and str((node or {}).get("ssh") or "").strip() and (why := remote_agent.stop_remote_agent(name, node, ssh_bin)):
             notes.append(f"the agent there could not be stopped: {why}. Without the Hub it starts no jobs")
         connections.manage_tunnels(doc, "stop", ssh_bin=ssh_bin, only=[name])
         tpid_f.unlink(missing_ok=True)
-        doc, _ = cluster_json._load_doc_and_source(src_path)      # it may have been changed while we waited
+        doc, _ = cluster_json.load_doc_and_source(src_path)      # it may have been changed while we waited
         (doc.get("nodes") or {}).pop(name, None)
         src_path.write_text(json.dumps(doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         rendered = render.render_cluster(src_path, ssh_bin=ssh_bin)

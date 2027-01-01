@@ -232,8 +232,8 @@ class RemoteNodeTests(ClusterCase):
         res = self.edit(path, lambda doc: doc["hub"].update(listen=f"127.0.0.1:{port}"))
         self.assertEqual(res["nodes_online"], ["box", "gpu01"])
         self.assertEqual((res["panel"]["status"], [t["status"] for t in res["tunnels"]]), ("restarted", ["started"]))
-        self.assertIn(f"-R 127.0.0.1:{near}:127.0.0.1:{port} gpu01", daemons._process_command(res["tunnels"][0]["pid"]))
-        self.assertFalse(daemons._pid_alive(again["tunnels"][0]["pid"]), "the tunnel to the old port must not stay behind")
+        self.assertIn(f"-R 127.0.0.1:{near}:127.0.0.1:{port} gpu01", daemons.process_command(res["tunnels"][0]["pid"]))
+        self.assertFalse(daemons.pid_alive(again["tunnels"][0]["pid"]), "the tunnel to the old port must not stay behind")
 
         # Revoking the dashboard link: the Hub has to accept the new key.
         (self.state / "keys" / "panel.key").unlink()
@@ -260,10 +260,10 @@ class RemoteNodeTests(ClusterCase):
         self.assertIn("Rejected next: UNKNOWN_POOL: no node or pool named gpu01", out.getvalue())
         self.assertEqual(list(hub_api.get("/v1/snapshot")["hosts"]), ["box"])
         for _ in range(50):
-            if not (daemons._pid_alive(agent) or daemons._pid_alive(tunnel)):
+            if not (daemons.pid_alive(agent) or daemons.pid_alive(tunnel)):
                 break
             time.sleep(0.1)
-        self.assertFalse(daemons._pid_alive(agent) or daemons._pid_alive(tunnel))
+        self.assertFalse(daemons.pid_alive(agent) or daemons.pid_alive(tunnel))
         self.assertFalse((self.remote / ".xkernel" / "pids" / "agent-gpu01.pid").exists())
 
         with redirect_stdout(out), redirect_stderr(out):                  # added again: x-sched follows the job that is still there
@@ -274,7 +274,7 @@ class RemoteNodeTests(ClusterCase):
         with redirect_stdout(out):
             self.assertEqual(cli.main(["node", "rm", "gpu01", "--no-deploy"]), 0)
         self.assertEqual(list(json.loads(path.read_text())["nodes"]), ["box"])
-        self.assertTrue(daemons._pid_alive(int(agent.read_text())))
+        self.assertTrue(daemons.pid_alive(int(agent.read_text())))
         self.assertIn("gpu01", hub_api.get("/v1/snapshot")["hosts"], "nobody has told the Hub")
         path.write_text(doc)
         other = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
@@ -322,7 +322,7 @@ class ReconnectTests(ClusterCase):
         return path
 
     def tunnel(self) -> int:
-        return daemons._read_pid(self.state / "pids" / "tunnel-gpu01.pid")
+        return daemons.read_pid(self.state / "pids" / "tunnel-gpu01.pid")
 
     def hold(self, port: int) -> socket.socket | None:
         try:
@@ -357,7 +357,7 @@ class ReconnectTests(ClusterCase):
         (self.root / "bin" / "dead").write_text(str(slept))
         at = time.time() + 1
         self.wait(lambda: self.tunnel() != slept and self.heard_since(at))
-        self.assertFalse(daemons._pid_alive(slept))
+        self.assertFalse(daemons.pid_alive(slept))
 
         doc = json.loads(path.read_text())
         doc["nodes"]["gpu01"]["label"] = "a change that the user has not applied yet"
@@ -502,7 +502,7 @@ class ReconnectTests(ClusterCase):
         path, ssh = self.pair(), self.ssh.read_text()
         self.set_ssh("#!/bin/bash\nexec sleep 20\n")                # the server does not answer
         os.kill(self.tunnel(), signal.SIGKILL)
-        running = lambda: daemons._is_ours(daemons._read_pid(self.state / "pids" / "reconnect.pid"), str(self.state))
+        running = lambda: daemons.is_ours(daemons.read_pid(self.state / "pids" / "reconnect.pid"), str(self.state))
         self.wait(running)
         self.set_ssh(ssh)
         at = time.time()
@@ -515,7 +515,7 @@ class ReconnectTests(ClusterCase):
         at = time.time()
         deploy.stop_cluster(path)
         self.assertLess(time.time() - at, 5)
-        self.assertFalse(running() or daemons._pid_alive(self.tunnel()))
+        self.assertFalse(running() or daemons.pid_alive(self.tunnel()))
 
     def test_a_node_that_is_removed_while_the_hub_connects_it(self):
         self.pair()

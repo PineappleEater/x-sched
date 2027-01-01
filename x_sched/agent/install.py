@@ -9,7 +9,6 @@ from pathlib import Path
 from ..cluster import cluster_json
 
 
-
 def _install_skills_into(targets: list[Path]) -> list[str]:
     pkg_skills = Path(__file__).resolve().parent / "skills"
     repo_skills = Path(__file__).resolve().parents[2] / "skills"

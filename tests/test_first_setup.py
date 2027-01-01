@@ -165,7 +165,7 @@ class FirstSetupTests(ClusterCase):
     def test_what_a_probe_changes(self):
         def after(node: dict, found: int, size: float = 24.0, **hw):
             cards = [{"index": str(i), "total_gib": size, "limit_gib": size, "tier": "24g"} for i in range(found)]
-            return node, " / ".join(hardware._update_hardware(node, {"ok": True, "gpus": cards, "nvidia_smi": "/usr/bin/nvidia-smi", **hw}))
+            return node, " / ".join(hardware.update_hardware(node, {"ok": True, "gpus": cards, "nvidia_smi": "/usr/bin/nvidia-smi", **hw}))
         def card(limit, total=24.0):
             return {"total_gib": total, "limit_gib": limit, "tier": "24g"}
         node, said = after({}, 2, cpus=8, ram_gib=62.7)
@@ -342,9 +342,9 @@ class FirstSetupTests(ClusterCase):
         wait_for("gpu01")
         res = self.up(path)
         self.assertEqual(([t["status"] for t in res["tunnels"]], res["nodes_online"]), (["started"], ["box", "gpu01"]))
-        self.assertFalse(daemons._pid_alive(pid))
+        self.assertFalse(daemons.pid_alive(pid))
 
-        agent_pid = daemons._read_pid(self.state / "pids" / "agent-box.pid")
+        agent_pid = daemons.read_pid(self.state / "pids" / "agent-box.pid")
         os.kill(agent_pid, signal.SIGSTOP)                                # an agent that hangs
         self.addCleanup(os.kill, agent_pid, signal.SIGCONT)
         wait_for("box")
