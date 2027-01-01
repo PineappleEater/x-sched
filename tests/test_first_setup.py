@@ -13,7 +13,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from unittest import mock
 
 from test_config_rules import _make_hub
-from test_remote_node import ClusterCase, free_port
+from test_remote_node import TUNNEL, ClusterCase, free_port
 
 from x_sched import cli
 from x_sched.kernel import agent, cluster, hub_http, schema, xctl
@@ -294,7 +294,17 @@ class FirstSetupTests(ClusterCase):
         self.assertIn("Online:    box, gpu01", said)
         port = self.nodes()["gpu01"]["tunnel_port"]
         self.assertIn(f"Warning: gpu01: port {taken} is in use there, so its tunnel now uses port {port}", said)
+        self.assertNotIn("keeps trying", said)
         self.assertNotIn("Warning", self.cli("up", str(path), "--no-guard")[1])
+
+        cluster.manage_tunnels(path, "stop")                              # whoever had the port leaves just now
+        once = self.root / "once"
+        (self.root / "bin" / "tunnel.py").write_text(
+            f"import os, sys\nif not os.path.exists({str(once)!r}):\n    open({str(once)!r}, 'w').close()\n"
+            f"    sys.exit('Error: remote port forwarding failed for listen port {port}')\n{TUNNEL}")
+        rc, said = self.cli("up", str(path), "--no-guard")
+        self.assertTrue(once.exists() and "Online:    box, gpu01\n" in said and "Warning" not in said, said)
+        self.assertEqual(self.nodes()["gpu01"]["tunnel_port"], port)
 
         # The Hub knows the node by now. This must not hide that its tunnel is down.
         for error, delay, said_why in (
@@ -436,7 +446,8 @@ class GpuReportTests(unittest.TestCase):
 
     def test_why_a_node_takes_no_jobs(self):
         def why(age=0, **node):
-            return hub_http._paused(dict(dict(last=1000 - age, ram=8.0, hb={}), **node), 1000, 60)
+            hub = mock.Mock(hosts={"gpu01": dict(dict(last=1000 - age, ram=8.0, hb={}), **node)}, base="/nowhere", cfg={})
+            return hub_http._paused(hub, "gpu01", 1000, 60)
         self.assertEqual(why(age=70), "has not reported for 70 s. If the machine is on, `x-sched up` connects it again")
         self.assertIn("for 5 min", why(age=300))
         self.assertIn("for 3 h", why(age=10800))

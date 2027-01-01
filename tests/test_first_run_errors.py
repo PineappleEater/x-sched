@@ -255,6 +255,15 @@ class LiveHubTests(_Cluster):
                 self.assertTrue(cli._wait_for_jobs(["x"], as_json)["x"]["ok"])
             self.assertEqual((err.getvalue(), len(asked)), ("[x] waits: jobs of the family x are on hold: 5 attempts failed the same way\n", 3))
 
+    def test_wait_says_once_that_the_node_has_gone_silent(self):
+        notes = [[], *([f"n1 has not reported for {since}"] for since in ("61 s", "62 s", "2 min", "2 min: no route", "3 min: no route")), [], []]
+        for as_json, said in ((False, ("61 s", "2 min", "2 min: no route")), (True, ())):
+            docs = iter([dict(task=dict(state="running" if i < 7 else "done"), attempts=[dict(id="x~1", rc=0, notes=n)]) for i, n in enumerate(notes)])
+            out, err = io.StringIO(), io.StringIO()
+            with mock.patch.object(xctl, "get", side_effect=lambda path: next(docs)), mock.patch.object(cli.time, "sleep"), redirect_stdout(out), redirect_stderr(err):
+                self.assertEqual(cli._wait_for_jobs(["x"], as_json)["x"], dict(ok=True, name="x", state="done", rc=0))
+            self.assertEqual(err.getvalue(), "".join(f"[x] n1 has not reported for {since}\n" for since in said))
+
     def test_mcp_cancels_the_other_jobs_when_one_name_is_wrong(self):
         self.init()
         hub = self.start_hub()

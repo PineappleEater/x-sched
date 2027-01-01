@@ -14,7 +14,7 @@ Turn a single workstation or a mixed lab of SSH GPU servers into a unified agent
 
 ## Choose the Simplest Topology (No Dedicated Orchestrator Needed)
 - **Setup 1 — Laptop / Workstation Direct (default for solo users)**:
-  Run `x-sched up` on your laptop or main workstation and add remote GPU servers with `x-sched node add <ssh-host>`. Remote jobs keep running safely on the remote agent even if your laptop sleeps; waking up and running `x-sched up` reconnects automatically.
+  Run `x-sched up` on your laptop or main workstation and add remote GPU servers with `x-sched node add <ssh-host>`. Remote jobs keep running on their nodes while your laptop sleeps. After it wakes, the Hub connects to the nodes again on its own.
 - **Setup 2 — Always-On Lab Linux Server (best for teams / 24/7 queues)**:
   Run `x-sched up` once on your most reliable lab Linux host (even a CPU-only login node or one of the GPU servers), then `x-sched node add <other-server>`.
 
@@ -61,7 +61,8 @@ x-sched run --cpu-only --wait -- hostname
 Give the user the Dashboard link that `x-sched up` printed, including its token (if Hub is on a remote server, forward the port first with `ssh -L 8791:127.0.0.1:8791 <hub-host>`). Without the link the Dashboard only shows a sign-in page. Do not post the link anywhere else. Hovering the agent badge next to the job name confirms the agent name and session ID.
 
 ## Day-2 Cheat Sheet
-- **Add / remove a node**: `x-sched node add <host>` / `x-sched node rm <host>`
+- **Add / remove a node**: `x-sched node add <host>` / `x-sched node rm <host>`. `rm` stops the agent there; jobs that still run go on.
+- **A node is offline**: the Hub keeps trying to connect, and `x-sched status` says what went wrong. After three refused logins it stops: fix `ssh <host>`, then run `x-sched up`.
 - **Re-sync after editing `~/.xkernel/cluster.json`**: `x-sched up` (idempotent; preserves running jobs & lending policy)
 - **Stop control plane cleanly (leaves active jobs running)**: `x-sched down`
 - **Enable strict lab efficiency governance (optional)**: `x-sched init --policy-profile strict-lab`

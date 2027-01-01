@@ -20,6 +20,7 @@ import hashlib
 import http.client
 import json
 import os
+import random
 import re
 import secrets
 import shlex
@@ -30,6 +31,7 @@ import subprocess
 import sys
 import time
 import urllib.error
+from contextlib import contextmanager, nullcontext, suppress
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -507,8 +509,9 @@ def _dash_lines(line_weights: dict, doc: dict) -> list[dict]:
     return out
 
 
-def render_cluster(doc_or_path: dict | str | os.PathLike[str], dry_run: bool = False) -> dict:
-    """Idempotently compile `cluster.json` into `hub.json`, `policy.json`, `agent-*.json`, `keys/`, and `env.sh`."""
+def render_cluster(doc_or_path: dict | str | os.PathLike[str], dry_run: bool = False, ssh_bin: str = "ssh", local_only: bool = False) -> dict:
+    """Idempotently compile `cluster.json` into `hub.json`, `policy.json`, `agent-*.json`, `keys/`, and `env.sh`.
+    `local_only`: the Hub does not connect to the other nodes on its own."""
     doc, src_path = _load_doc_and_source(doc_or_path)
     state_dir = Path(doc.get("state_dir") or "~/.xkernel").expanduser().resolve()
     keys_dir = state_dir / "keys"
@@ -710,6 +713,9 @@ def render_cluster(doc_or_path: dict | str | os.PathLike[str], dry_run: bool = F
             **dict(doc.get("solver") or {}),
         },
     }
+    if remote := {h: ssh for h, n in raw_nodes.items() if (ssh := str((n or {}).get("ssh") or "").strip()) and not local_only}:
+        again = shlex.join([sys.executable, "-m", "x_sched.kernel.reconnect", "--ssh-bin", ssh_bin, str(state_dir)]) + " {hosts}"
+        hub_cfg.update(revive=dict.fromkeys(remote, again), revive_after_s=75, revive_backoff_s=[15, 300], ssh_of=remote)
     if doc.get("booking_quota_group"):
         hub_cfg["booking_quota_group"] = str(doc["booking_quota_group"])
     if doc.get("colab_deny_inputs"):
@@ -957,40 +963,78 @@ def _spawn_daemon(cmd: list[str], log_file: Path, pid_file: Path, env: dict | No
     return proc.pid
 
 
+_OWN = ("-o", "ControlMaster=no", "-o", "ControlPath=none")
+_USE_SHARED: set[str] = set()                        # servers that want more than a key
+_DENIED = re.compile(r"permission denied|host key verification failed|identification has changed|authentication fail", re.I)
+
+
+def _ssh(ssh_bin: str, ssh_host: str, command: str, timeout: float, stdin: str = "", options: tuple[str, ...] = ()) -> subprocess.CompletedProcess:
+    """Run a command on another machine, over a connection of our own. The one that the user's terminals share (ControlMaster) hangs after a
+    laptop has slept. It is for servers that do not let us in without it. Ports that the user's configuration forwards are left to the terminals."""
+    run = lambda *own: subprocess.run([ssh_bin, "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "-o", "LogLevel=ERROR", "-o", "ClearAllForwardings=yes",
+                                       *own, *options, ssh_host, command],
+                                      input=stdin, capture_output=True, text=True, timeout=timeout)
+    if ssh_host not in _USE_SHARED:
+        r = run(*_OWN)
+        if r.returncode != 255 or not _DENIED.search(r.stderr) or _shared(ssh_bin, "check", ssh_host):
+            return r
+        _USE_SHARED.add(ssh_host)
+    return run()
+
+
+def _python(python_bin: str, script: str, *args: str) -> str:
+    """A command line that runs a script on another machine. It has no line breaks: csh does not accept them in quotes."""
+    return shlex.join([python_bin, "-c", "import base64, sys; exec(base64.b64decode(sys.argv.pop(1)))", base64.b64encode(script.encode()).decode(), *args])
+
+
+def _shared(ssh_bin: str, what: str, ssh_host: str, *forward: str) -> str:
+    """Ask the connection that the user's terminals share, if there is one. Return '' or what is wrong. This opens no connection.
+    With the user's configuration, `ssh -O cancel` would also end the forwarding of the ports that are listed there."""
+    run = lambda *args: subprocess.run([ssh_bin, *args, ssh_host], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10)
+    try:
+        if not (path := re.search(r"^controlpath (.+)$", run("-G").stdout, re.M)):
+            return "the connection is not shared"
+        r = run("-F", "/dev/null", "-S", path[1], "-O", what, *forward)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return str(e)
+    return "" if r.returncode == 0 else (r.stderr.strip() or "no answer").splitlines()[0][-240:]
+
+
 def manage_tunnels(
     doc_or_path: dict | str | os.PathLike[str],
     action: str = "ensure",
     ssh_bin: str = "ssh",
     silent: frozenset[str] = frozenset(),
+    only: list[str] | None = None,
 ) -> list[dict]:
-    """Ensure, check, or stop SSH `-R` reverse tunnels for remote nodes with `tunnel: true`.
+    """Ensure, check, or stop SSH `-R` reverse tunnels for remote nodes with `tunnel: true` (or those in `only`).
 
     `silent`: nodes that the Hub has not heard from for a while. Their tunnel is started again, because after a laptop has slept
-    the process is still there but its connection is dead."""
+    the process is still there but its connection is dead. A tunnel through the connection that the user's terminals share has no process,
+    and its PID file says so."""
     doc, _ = _load_doc_and_source(doc_or_path)
     state_dir = Path(doc.get("state_dir") or "~/.xkernel").expanduser().resolve()
-    tunnels_file = state_dir / "tunnels.json"
     _, hub_port = _parse_host_port(str((doc.get("hub") or {}).get("listen") or "127.0.0.1:18800"), 18800)
 
-    saved: dict[str, int] = {}
-    if tunnels_file.is_file():
-        try:
-            saved = {k: int(v) for k, v in json.loads(tunnels_file.read_text(encoding="utf-8")).items()}
-        except (OSError, ValueError):
-            saved = {}
-
     results: list[dict] = []
-    new_saved: dict[str, int] = {}
     for h, ncfg in (doc.get("nodes") or {}).items():
         ncfg = dict(ncfg or {})
         ssh_target = str(ncfg.get("ssh") or "").strip()
-        if not ssh_target or not bool(ncfg.get("tunnel", True)):
+        if not ssh_target or not bool(ncfg.get("tunnel", True)) or only is not None and h not in only:
             continue
-        pid = saved.get(h, 0)
-        spec = f"{int(ncfg.get('tunnel_port') or hub_port)}:127.0.0.1:{hub_port}"
+        log_f, pid_f = state_dir / "logs" / f"tunnel-{h}.log", state_dir / "pids" / f"tunnel-{h}.pid"
+        pid, port = _read_pid(pid_f), int(ncfg.get("tunnel_port") or hub_port)
+        spec = f"{port}:127.0.0.1:{hub_port}"
         command = _process_command(pid) if _pid_alive(pid) else ""
-        ours = ":127.0.0.1:" in command and ssh_target in command
-        alive = ours and spec in command             # otherwise it still forwards an earlier Hub port
+        ours = "-o ServerAliveCountMax=3 -R " in command        # also those of earlier versions, but no other `ssh` that has this PID now
+        forward = ["-R", f"127.0.0.1:{spec}"]        # without the address, one of IPv4 and IPv6 is enough for OpenSSH; the agent uses IPv4
+        shared = pid_f.is_file() and pid_f.read_text(encoding="utf-8").strip() == f"shared {spec}"
+        # An earlier one may go to another port or server.
+        alive = ours and spec in command and command.split()[-1] == ssh_target or shared and not _shared(ssh_bin, "check", ssh_target)
+        if alive and log_f.is_file() and re.search(rf"forwarding failed for listen port {port}\b", log_f.read_text(encoding="utf-8", errors="replace")):
+            alive = False
+        if shared and alive:
+            _USE_SHARED.add(ssh_target)
 
         if action == "stop":
             if ours:
@@ -998,40 +1042,47 @@ def manage_tunnels(
                     os.kill(pid, signal.SIGTERM)
                 except OSError:
                     pass
+            elif shared:
+                _shared(ssh_bin, "cancel", ssh_target, *forward)
+                pid_f.unlink()
             results.append({"node": h, "ssh": ssh_target, "status": "stopped", "pid": pid})
             continue
 
         if action == "check":
-            if alive:
-                new_saved[h] = pid
             results.append({"node": h, "ssh": ssh_target, "status": "up" if alive else "down", "pid": pid if alive else 0})
             continue
 
         # action == "ensure"
         if alive and h not in silent:
-            new_saved[h] = pid
             results.append({"node": h, "ssh": ssh_target, "status": "already_up", "pid": pid})
             continue
         if ours:
             _stop_and_wait(pid)
+        if ssh_target in _USE_SHARED:
+            at, error = time.time(), _shared(ssh_bin, "forward", ssh_target, *forward)
+            for file, text in ((pid_f, "" if error else f"shared {spec}"), (log_f, error)):
+                file.parent.mkdir(parents=True, exist_ok=True)
+                file.write_text(f"{text}\n", encoding="utf-8")
+            results.append({"node": h, "ssh": ssh_target, "status": "failed" if error else "shared", "forward": spec, **({"error": error} if error else {}), "at": at})
+            continue
 
         cmd = [
             ssh_bin,
             "-N",
             "-o", "BatchMode=yes",
             "-o", "ConnectTimeout=8",
-            "-o", "ExitOnForwardFailure=yes",
+            *_OWN,                                   # otherwise it ends with the user's terminals, or they with it
+            "-o", "ExitOnForwardFailure=no",         # the user's configuration may forward a port that one of their terminals has; `alive` looks for ours
+            "-o", "LogLevel=INFO",
             "-o", "ServerAliveInterval=30",
             "-o", "ServerAliveCountMax=3",
-            "-R", spec,
+            *forward,
             ssh_target,
         ]
-        log_f = state_dir / "logs" / f"tunnel-{h}.log"
-        pid_f = state_dir / "pids" / f"tunnel-{h}.pid"
+        log_f.unlink(missing_ok=True)                # what it says is about this process only
         at, new_pid = time.time(), _spawn_daemon(cmd, log_f, pid_f)
         time.sleep(0.15)
         if _pid_alive(new_pid):
-            new_saved[h] = new_pid
             results.append({"node": h, "ssh": ssh_target, "status": "started", "pid": new_pid, "forward": spec, "at": at})
         else:
             err = ""
@@ -1040,9 +1091,6 @@ def manage_tunnels(
             except OSError:
                 pass
             results.append({"node": h, "ssh": ssh_target, "status": "failed", "error": err or "ssh tunnel exited immediately", "at": at})
-
-    if state_dir.exists() and new_saved != saved:
-        tunnels_file.write_text(json.dumps(new_saved, indent=2) + "\n", encoding="utf-8")
     return results
 
 
@@ -1053,22 +1101,66 @@ def _tunnel_error(state_dir: Path, node: str) -> str:
     return said[0][-240:] if said else f"see {log}"
 
 
-def _move_tunnels(cluster_file: Path, nodes: list[str], ssh_bin: str) -> tuple[dict[str, str], dict[str, str]]:
-    """Give nodes another port for their tunnel. Something there holds the one they have: another program, or the remote end of a tunnel
-    that broke off. Return {node: what has changed} and {node: why it cannot work}."""
-    doc = json.loads(cluster_file.read_text(encoding="utf-8"))
-    hub_port = _parse_host_port(str((doc.get("hub") or {}).get("listen") or ""), 18800)[1]
-    moved, stuck = {}, {}
-    for h in nodes:
-        node = doc["nodes"][h]
-        port, free = int(node.get("tunnel_port") or hub_port), probe_host_hardware(str(node["ssh"]), ssh_bin=ssh_bin, port=hub_port).get("free_port")
-        if free == port:
-            stuck[h] = "its SSH server does not let x-sched forward a port. Ask for AllowTcpForwarding in its sshd_config"
-        elif free:
-            node["tunnel_port"], moved[h] = free, f"port {port} is in use there, so its tunnel now uses port {free}"
-    if moved:
-        cluster_file.write_text(json.dumps(doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    return moved, stuck
+def _replace_json(path: Path, doc: dict) -> None:
+    """Nobody reads half a file, a file that only the user can read stays that way, and a link stays a link."""
+    path = path.resolve()
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.chmod(tmp, path.stat().st_mode & 0o777 if path.exists() else 0o600)
+    os.replace(tmp, path)
+
+
+_USED_PY = r"""
+import socket
+def used(port):
+    with socket.socket() as s:
+        s.settimeout(0.5)
+        if s.connect_ex(("127.0.0.1", port)) == 0:
+            return True
+    with socket.socket() as s:  # some other program may hold it without listening there
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            s.bind(("127.0.0.1", port))
+        except OSError:
+            return True
+    return False
+"""
+
+_PORT_PY = _USED_PY + r"""
+import sys
+mine, port = int(sys.argv[1]), int(sys.argv[2])
+while used(port):
+    port += 1
+print(int(used(mine)), port)
+"""
+
+
+def _move_tunnel(doc: dict, cluster_files: list[Path], state_dir: Path, h: str, ssh_bin: str, tries: int) -> str:
+    """Give a node another port for its tunnel if something there holds the one it has: another program, or the remote end of a tunnel that
+    broke off. Return 'moved', 'free' if nothing holds it, or what went wrong."""
+    node, hub_port = doc["nodes"][h], _parse_host_port(str((doc.get("hub") or {}).get("listen") or ""), 18800)[1]
+    port = int(node.get("tunnel_port") or hub_port)
+    start = port + random.randrange(1, 100) if tries else hub_port      # others may be looking for a port there at the same moment
+    try:
+        r = _ssh(ssh_bin, str(node["ssh"]).strip(), _python(str(node.get("python") or "python3"), _PORT_PY, str(port), str(start)), timeout=30)
+        taken, free = map(int, r.stdout.split()[-2:])
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return str(e)
+    except ValueError:
+        return (r.stderr.strip() or "no answer").splitlines()[-1]
+    if not taken:
+        return "free"
+    node["tunnel_port"] = free
+    for file in cluster_files:                       # the user may have changed something else in the meantime
+        now = json.loads(file.read_text(encoding="utf-8"))
+        if h in (now.get("nodes") or {}):
+            now["nodes"][h]["tunnel_port"] = free
+            _replace_json(file, now)
+    settings = json.loads((state_dir / f"agent-{h}.json").read_text(encoding="utf-8"))
+    if not node.get("hub_url"):
+        settings["hub"] = f"http://127.0.0.1:{free}"
+        _replace_json(state_dir / f"agent-{h}.json", settings)
+    return "moved"
 
 
 _REMOTE_BOOTSTRAP_PY = r"""
@@ -1093,7 +1185,20 @@ def read(path):
 
 key_p = os.path.join(root, "keys", payload["host"] + ".key")
 cfg_p = os.path.join(root, f"agent-{payload['host']}.json")
-changed = read(key_p) != payload["key_text"] or read(cfg_p) != payload["agent_cfg_text"]
+key, cfg, new = read(key_p), read(cfg_p), payload["agent_cfg_text"]
+changed = key != payload["key_text"] or cfg != new
+
+def finds_hub():  # Only the port of the Hub has changed. This agent looks for it within a minute, and with a restart the items of its arrays would start again
+    try:
+        if key != payload["key_text"] or dict(json.loads(cfg), hub="") != dict(json.loads(new), hub=""):
+            return False
+        home = os.path.expanduser(json.loads(new)["root"])
+        jobs = os.path.join(home, "running")
+        return read(os.path.join(home, "agent.lock")) == "%d\n" % pid and any(
+            json.loads(read(os.path.join(jobs, f)) or "{}").get("array") for f in os.listdir(jobs) if f.endswith(".json"))
+    except (OSError, TypeError, ValueError):
+        return False
+
 with open(key_p, "w", encoding="utf-8") as f:
     f.write(payload["key_text"])
 os.chmod(key_p, 0o600)
@@ -1141,7 +1246,7 @@ def running(pid):
 
 alive = running(pid)
 status = "already_running"
-if alive and changed:  # the agent reads its settings once; its jobs keep running and are adopted
+if alive and changed and not finds_hub():  # it reads its settings once; its jobs keep running and are adopted
     os.kill(pid, signal.SIGTERM)
     for _ in range(100):
         if not running(pid):
@@ -1186,21 +1291,8 @@ def _bootstrap_remote_agent(
         "agent_cfg_text": agent_cfg_file.read_text(encoding="utf-8"),
         "agent_b64": base64.b64encode(agent_py.read_bytes()).decode("ascii"),
     }
-    cmd = [
-        ssh_bin,
-        "-o", "BatchMode=yes",
-        "-o", "ConnectTimeout=10",
-        ssh_target,
-        f"{shlex.quote(python_bin)} -c {shlex.quote(_REMOTE_BOOTSTRAP_PY)}",
-    ]
     try:
-        cp = subprocess.run(
-            cmd,
-            input=json.dumps(payload),
-            text=True,
-            capture_output=True,
-            timeout=25,
-        )
+        cp = _ssh(ssh_bin, ssh_target, _python(python_bin, _REMOTE_BOOTSTRAP_PY), timeout=25, stdin=json.dumps(payload))
     except subprocess.TimeoutExpired:
         return {"host": host, "ssh": ssh_target, "ok": False, "error": "ssh bootstrap timed out (25s)"}
     except OSError as e:
@@ -1211,7 +1303,8 @@ def _bootstrap_remote_agent(
             "host": host,
             "ssh": ssh_target,
             "ok": False,
-            "error": (cp.stderr or cp.stdout or f"rc={cp.returncode}").strip()[-300:],
+            "error": (said := ((cp.stderr.strip() or cp.stdout.strip()).splitlines() or [f"exit code {cp.returncode}"])[-1][-300:]),
+            "login": login_result(said) if cp.returncode == 255 else "ok",
         }
     for line in reversed(cp.stdout.strip().splitlines()):
         try:
@@ -1221,6 +1314,156 @@ def _bootstrap_remote_agent(
     return {"host": host, "ssh": ssh_target, "ok": True, "raw": cp.stdout.strip()[-200:]}
 
 
+@contextmanager
+def only_one(state_dir: Path, wait_s: float = 90.0):
+    """One at a time: `x-sched up`, `down`, and the Hub when it connects nodes again. Whoever comes later ends what the Hub has begun."""
+    import fcntl
+    pid_file, deadline, tell = state_dir / "pids" / "reconnect.pid", time.time() + wait_s, time.time() + min(2.0, wait_s / 2)
+    with open(state_dir / "up.lock", "a", encoding="utf-8") as lock:
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.time() > deadline:
+                    raise TimeoutError("another `x-sched up` is still running. Try again when it has finished") from None
+                if _is_ours(pid := _read_pid(pid_file), "x_sched.kernel.reconnect"):
+                    with suppress(OSError):          # and its ssh processes, or they go on and start an agent
+                        os.killpg(os.getpgid(pid), signal.SIGTERM)
+                elif time.time() > tell:
+                    tell = deadline + 1
+                    print("Waiting for another `x-sched up` to finish", file=sys.stderr, flush=True)
+                time.sleep(0.05)
+        yield
+
+
+MAX_DENIED = 3                                       # servers lock out addresses after more failed logins
+
+
+def login(ssh_host: str, ssh_bin: str = "ssh") -> str:
+    """What SSH says if it cannot log in, or ''. One attempt: servers lock out addresses after a few failures."""
+    try:
+        r = _ssh(ssh_bin, ssh_host, "true", timeout=20)
+    except subprocess.TimeoutExpired:
+        return "SSH did not answer in 20 seconds"
+    except OSError as e:
+        return str(e)
+    return ((r.stderr.strip() or "SSH could not connect").splitlines()[-1].strip()[-240:]) if r.returncode == 255 else ""
+
+
+def login_result(error: str) -> str:
+    """'ok', 'refused' if the server turned us away, or 'failed' if it could not be reached."""
+    return "refused" if _DENIED.search(error) else "failed" if error else "ok"
+
+
+def offline_nodes(state_dir: Path, heard: dict[str, float] | None = None) -> dict[str, dict]:
+    """{node: {why, at, ssh, denied}}: why the last try to connect to a node failed, and how many logins in a row its server has refused.
+    `heard`: when the Hub last heard from each node. What was noted before that no longer matters."""
+    try:
+        known = json.loads((state_dir / "offline.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return {h: v for h, v in known.items() if v["at"] >= (heard or {}).get(h, 0)}
+
+
+def refused_logins(offline: dict[str, dict], ssh_host: str) -> int:
+    """Nodes on the same server share the count."""
+    return max((v["denied"] for v in offline.values() if v["ssh"] == ssh_host), default=0)
+
+
+def note_offline(state_dir: Path, doc: dict, tried: dict[str, str], denied: dict[str, int]) -> None:
+    """Record the result of connecting nodes, {node: what went wrong or ''}, and {node: refused logins in a row}. The newest count holds for a server."""
+    nodes = doc.get("nodes") or {}
+    ssh = {h: str(nodes[h]["ssh"]).strip() for h in tried}
+    known = {h: {**v, "denied": 0 if v["ssh"] in ssh.values() else v["denied"]} for h, v in offline_nodes(state_dir).items() if h in nodes and h not in tried}
+    known.update({h: dict(why=why.rstrip("."), at=time.time(), ssh=ssh[h], denied=denied.get(h, 0)) for h, why in tried.items() if why})
+    _replace_json(state_dir / "offline.json", known)
+
+
+def gpus_all_off(policy: dict, name: str) -> bool:
+    """Whether the user has switched off or lent all GPUs of a machine."""
+    cards = (policy.get("gpu_access") or {}).get(name) or {}
+    return bool(cards) and all((v or {}).get("state", "use") != "use" for v in cards.values() if isinstance(v, dict))
+
+
+def what_next(ssh_host: str, denied: int, watched: bool, off: bool) -> str:
+    """Who does what about a node that does not report. `watched`: the Hub connects it again on its own."""
+    if off and watched:
+        return "All its GPUs are switched off in the dashboard, so x-sched does not connect it"
+    if denied >= MAX_DENIED:
+        return f"x-sched has stopped trying. When `ssh {ssh_host}` works without a password, run `x-sched up`"
+    return "x-sched keeps trying to connect" if watched else "If the machine is on, `x-sched up` connects it again"
+
+
+def connect(doc: dict, cluster_files: list[Path], state_dir: Path, hub_url: str, nodes: list[str], *, ssh_bin: str = "ssh",
+            silent: frozenset[str] = frozenset(), started: dict[str, float] | None = None, wait_s: float = 15.0) -> dict:
+    """Start the tunnels and agents of remote nodes. Wait until the Hub hears from them, and from the other nodes in `started` ({node: when}).
+
+    What the Hub heard before an agent or a tunnel was started does not count. If a login fails, that was the only one to this server."""
+    from concurrent.futures import ThreadPoolExecutor
+    tunnels, agents, stuck, free = {}, {}, {}, set()
+    each = lambda what, names: dict(zip(names, ThreadPoolExecutor(max(1, min(16, len(names)))).map(what, names)))
+    near = lambda h: int(doc["nodes"][h].get("tunnel_port") or urlsplit(hub_url).port)
+    ports: dict[str, list[int]] = {}                 # those that were taken
+    hosts = lambda: (probe_hub(hub_url, state_dir / "keys" / "admin.key", timeout=1.0)[1] or {}).get("hosts") or {}
+    known, ssh = hosts(), {h: str(doc["nodes"][h]["ssh"]).strip() for h in nodes}
+    down = {t["node"] for t in manage_tunnels(doc, action="check", ssh_bin=ssh_bin, only=nodes) if t["status"] == "down"}
+    started = {**dict.fromkeys(set(nodes) - down, 0), **(started or {})}
+    said = each(lambda s: login(s, ssh_bin), sorted({ssh[h] for h in nodes if h in down or known.get(h, {"stale": True})["stale"] or [*ssh.values()].count(ssh[h]) > 1}))
+    failed = {h: said[ssh[h]] for h in nodes if said.get(ssh[h])}
+    agents = {h: dict(host=h, ssh=ssh[h], mode="ssh", ok=False, error=why, login=login_result(why)) for h, why in failed.items()}
+
+    def agent(h: str) -> None:
+        before, ncfg = time.time(), doc["nodes"][h]
+        agents[h] = dict(_bootstrap_remote_agent(
+            host=h,
+            ssh_target=str(ncfg["ssh"]).strip(),
+            remote_state_dir=str(ncfg.get("state_dir") or "~/.xkernel"),
+            work_dir=str(ncfg.get("work") or "~/workspace"),
+            key_file=state_dir / "keys" / f"{h}.key",
+            agent_cfg_file=state_dir / f"agent-{h}.json",
+            ssh_bin=ssh_bin,
+            python_bin=str(ncfg.get("python") or "python3"),
+        ), mode="ssh")
+        if agents[h].get("ok") and agents[h].get("status") != "already_running":
+            started[h] = before
+
+    def start(names: list[str]) -> None:
+        for t in manage_tunnels(doc, action="ensure", ssh_bin=ssh_bin, silent=silent, only=names):
+            tunnels[t["node"]], started[t["node"]] = t, t.get("at", 0)
+        each(agent, names)
+
+    start([h for h in nodes if h not in failed])
+    deadline = time.time() + max(0.2, wait_s)
+    while True:
+        heard = hosts()
+        expected = [*(h for h in started if h not in agents), *(h for h in agents if agents[h].get("ok"))]
+        online = sorted(h for h in started if h in heard and not heard[h]["stale"] and heard[h]["last"] >= started[h])
+        pending = [h for h in expected if h not in online]
+        why = {t["node"]: stuck.get(t["node"]) or f"the SSH tunnel is down: {_tunnel_error(state_dir, t['node'])}"
+               for t in (manage_tunnels(doc, action="check", ssh_bin=ssh_bin, only=pending) if pending else ()) if t["status"] == "down"}
+        if refused := [h for h in why if "forwarding failed" in why[h] and h not in stuck and len(ports.get(h, ())) < 4]:
+            for h in refused:
+                port, what = near(h), _move_tunnel(doc, cluster_files, state_dir, h, ssh_bin, tries=len(ports.get(h, ())))
+                if what == "moved":
+                    ports.setdefault(h, []).append(port)
+                elif what == "free" and h not in free:       # whoever had the port has just gone
+                    free.add(h)
+                else:
+                    stuck[h] = what if what != "free" else ("its SSH server does not let x-sched forward a port. Ask for AllowTcpForwarding in its "
+                                                                 f"sshd_config, and if PermitListen is set there, for 127.0.0.1:{port}")
+            if again := [h for h in refused if h not in stuck]:      # everything else stays as it is
+                start(again)
+                deadline = time.time() + max(0.2, wait_s)
+        elif len(why) == len(pending) or time.time() >= deadline:
+            break
+        else:
+            time.sleep(0.2)
+    return dict(tunnels=list(tunnels.values()), agents=[agents[h] for h in nodes], nodes_online=online, nodes_pending=pending, pending_why=why,
+                logins={h: agents[h].get("login", "ok") for h in nodes},
+                moved=[f"{h}: port {taken[0]} is in use there, so its tunnel now uses port {near(h)}" for h, taken in ports.items()])
+
+
 def deploy_cluster(
     doc_or_path: dict | str | os.PathLike[str],
     dry_run: bool = False,
@@ -1228,14 +1471,24 @@ def deploy_cluster(
     start_panel: bool = True,
     ssh_bin: str = "ssh",
     wait_s: float = 15.0,
-    _moves: tuple[dict[str, str], ...] = (),
 ) -> dict:
     """Compile `cluster.json` and idempotently bring up Hub, Panel, SSH tunnels, and all Node Agents."""
     doc, src_path = _load_doc_and_source(doc_or_path)
-    rendered = render_cluster(doc if src_path is None else src_path, dry_run=dry_run)
     if dry_run:
-        return {**rendered, "stage": "dry_run_complete"}
+        return {**render_cluster(doc if src_path is None else src_path, dry_run=True), "stage": "dry_run_complete"}
+    state_dir = Path(doc.get("state_dir") or "~/.xkernel").expanduser().resolve()
+    if not state_dir.is_dir():
+        state_dir.mkdir(mode=0o700, parents=True)
+    try:
+        with only_one(state_dir):
+            doc = doc if src_path is None else _load_doc_and_source(src_path)[0]      # it may have waited for another `up`
+            return _deploy(doc, src_path, local_only, start_panel, ssh_bin, wait_s)
+    except TimeoutError as e:
+        return {"ok": False, "error": str(e), "state_dir": str(state_dir), "warnings": []}
 
+
+def _deploy(doc: dict, src_path: Path | None, local_only: bool, start_panel: bool, ssh_bin: str, wait_s: float) -> dict:
+    rendered = render_cluster(doc if src_path is None else src_path, ssh_bin=ssh_bin, local_only=local_only)
     state_dir = Path(rendered["state_dir"])
     keys_dir = state_dir / "keys"
     pids_dir = state_dir / "pids"
@@ -1355,79 +1608,49 @@ def deploy_cluster(
             p_pid = _spawn_daemon(panel_cmd, logs_dir / "panel.log", pids_dir / "panel.pid", env=child_env, digest=panel_digest)
             panel_info = {"status": "restarted" if ours else "started", "url": panel_url, "pid": p_pid}
 
-    # 3. Ensure SSH reverse tunnels for remote nodes
-    tunnels: list[dict] = []
-    if not local_only:
-        tunnels = manage_tunnels(doc, action="ensure", ssh_bin=ssh_bin, silent=silent)
-    started = {t["node"]: t.get("at", 0) for t in tunnels}
-
-    # 4. Start local & remote node agents
-    agents_out: list[dict] = []
+    # 3. Start the agents on this machine
     raw_nodes = dict(doc.get("nodes") or {})
     if not raw_nodes:
         ctrl = str(hub_sec.get("host") or "workstation").strip()
         raw_nodes = {ctrl: {"ssh": "", "work": str(hub_sec.get("work") or "~/workspace")}}
-
+    remote = [] if local_only else [h for h, n in raw_nodes.items() if str((n or {}).get("ssh") or "").strip()]
+    agents: dict[str, dict] = {}
+    started: dict[str, float] = {}
     for h, ncfg in raw_nodes.items():
-        ncfg = dict(ncfg or {})
-        ssh_target = str(ncfg.get("ssh") or "").strip()
-        cfg_file, before = state_dir / f"agent-{h}.json", time.time()
-        if not ssh_target:
-            os.makedirs(os.path.expanduser(str(ncfg.get("work") or hub_sec.get("work") or "~/workspace")), exist_ok=True)
-            pid_file = pids_dir / f"agent-{h}.pid"
-            cur_pid = _read_pid(pid_file)
-            cmd = [sys.executable, str(_install_local_agent(state_dir)), str(cfg_file)]
-            digest = _start_digest(cmd, cfg_file.read_bytes(), (keys_dir / f"{h}.key").read_bytes())
-            status = "started"
-            if _is_ours(cur_pid, str(cfg_file)):
-                status = "already_running" if _is_current(pid_file, digest) else "restarted"
-            if status == "restarted":                # it reads its settings once; its jobs keep running and are adopted
-                _stop_and_wait(cur_pid)
-            if status != "already_running":
-                cur_pid = _spawn_daemon(cmd, logs_dir / f"agent-{h}.log", pid_file, env=child_env, digest=digest)
-                started[h] = before
-            agents_out.append({"host": h, "mode": "local", "ok": True, "status": status, "pid": cur_pid})
-        elif not local_only:
-            res = _bootstrap_remote_agent(
-                host=h,
-                ssh_target=ssh_target,
-                remote_state_dir=str(ncfg.get("state_dir") or "~/.xkernel"),
-                work_dir=str(ncfg.get("work") or "~/workspace"),
-                key_file=keys_dir / f"{h}.key",
-                agent_cfg_file=cfg_file,
-                ssh_bin=ssh_bin,
-                python_bin=str(ncfg.get("python") or "python3"),
-            )
-            res["mode"] = "ssh"
-            agents_out.append(res)
-            if res.get("status") != "already_running":
-                started[h] = before
+        if str((ncfg or {}).get("ssh") or "").strip():
+            continue
+        cfg_file = state_dir / f"agent-{h}.json"
+        os.makedirs(os.path.expanduser(str((ncfg or {}).get("work") or hub_sec.get("work") or "~/workspace")), exist_ok=True)
+        pid_file = pids_dir / f"agent-{h}.pid"
+        cur_pid = _read_pid(pid_file)
+        cmd = [sys.executable, str(_install_local_agent(state_dir)), str(cfg_file)]
+        digest = _start_digest(cmd, cfg_file.read_bytes(), (keys_dir / f"{h}.key").read_bytes())
+        status = "started"
+        if _is_ours(cur_pid, str(cfg_file)):
+            status = "already_running" if _is_current(pid_file, digest) else "restarted"
+        if status == "restarted":                    # it reads its settings once; its jobs keep running and are adopted
+            _stop_and_wait(cur_pid)
+        started[h] = 0
+        if status != "already_running":
+            started[h], cur_pid = time.time(), _spawn_daemon(cmd, logs_dir / f"agent-{h}.log", pid_file, env=child_env, digest=digest)
+        agents[h] = {"host": h, "mode": "local", "ok": True, "status": status, "pid": cur_pid}
 
-    # 5. Wait until the Hub hears from the nodes. What it heard before their agent or tunnel was started just now does not count.
-    expected = [a["host"] for a in agents_out if a.get("ok")]
-    deadline = time.time() + max(0.2, wait_s)
-    while True:
-        heard = (probe_hub(hub_url, admin_key, timeout=1.0)[1] or {}).get("hosts") or {}
-        nodes_online = sorted(h for h in expected if h in heard and not heard[h]["stale"] and heard[h]["last"] >= started.get(h, 0))
-        nodes_pending = [h for h in expected if h not in nodes_online]
-        pending_why = {t["node"]: f"the SSH tunnel is down: {_tunnel_error(state_dir, t['node'])}"
-                       for t in (manage_tunnels(doc, action="check", ssh_bin=ssh_bin) if nodes_pending and not local_only else ())
-                       if t["node"] in nodes_pending and t["status"] == "down"}
-        if len(pending_why) == len(nodes_pending) or time.time() >= deadline:
-            break
-        time.sleep(0.2)
-    refused = [h for h, said in pending_why.items() if "forwarding failed" in said]
-    if refused and src_path is not None and len(_moves) < 3:
-        moved, stuck = _move_tunnels(src_path, refused, ssh_bin)
-        pending_why.update(stuck)
-        if moved:                                    # everything that runs stays as it is, and these nodes start with their new port
-            res = deploy_cluster(src_path, start_panel=start_panel, ssh_bin=ssh_bin, wait_s=wait_s, _moves=(*_moves, moved))
-            earlier = {a["host"]: a.get("status") for a in agents_out}
-            for part, status in [(res.get("hub") or {}, hub_status), (res.get("panel") or {}, panel_info["status"]),
-                                 *((a, earlier.get(a["host"])) for a in res.get("agents") or ())]:
-                if part.get("status") == "already_running":
-                    part["status"] = status
-            return res
+    # 4. Connect the other nodes, and wait until the Hub hears from all of them
+    link = connect(doc, [p for p in (src_path, state_dir / "cluster.json") if p], state_dir, hub_url, remote, ssh_bin=ssh_bin, silent=silent, started=started, wait_s=wait_s)
+    agents.update({a["host"]: a for a in link["agents"]})
+    agents_out = [agents[h] for h in raw_nodes if h in agents]
+    offline = {h: why for h in remote if h not in link["nodes_online"]
+               and (why := link["pending_why"].get(h) or ("" if agents[h].get("ok") else str(agents[h].get("error"))))}
+    ssh = {h: str(doc["nodes"][h]["ssh"]).strip() for h in remote}
+    unseen = [f"{h} works, but x-sched could not {'update its agent' if link['logins'][h] == 'ok' else 'log in to it'}: {str(agents[h].get('error')).rstrip('.')}"
+              + ("" if link["logins"][h] == "ok" else f". If its connection breaks, it stays offline until `ssh {ssh[h]}` works without a password")
+              for h in remote if h in link["nodes_online"] and not agents[h].get("ok")]
+    # The user sees now that the login was refused. The Hub does not try that again, or it would do so after each `up` in a crontab.
+    denied = {h: dict(ok=0, failed=refused_logins(offline_nodes(state_dir), ssh[h]), refused=MAX_DENIED)[link["logins"][h]] for h in remote}
+    note_offline(state_dir, doc, {h: offline.get(h, "") for h in remote}, denied)
+    hub_cfg, policy = (json.loads(Path(rendered[name]).read_text(encoding="utf-8")) for name in ("hub_json", "policy_json"))
+    next_step = lambda h: what_next(ssh[h], denied[h], h in hub_cfg.get("revive", {}),
+                                    gpus_all_off(policy, (hub_cfg.get("host_aliases") or {}).get(h, h)))
     if panel_info["status"] in ("started", "restarted"):     # the link has to work when it is printed
         deadline = time.time() + 5.0
         while panel_auth.probe(panel_port, token, login) != "ok" and time.time() < deadline:
@@ -1438,17 +1661,17 @@ def deploy_cluster(
     open_to_others = _make_private(state_dir)        # again, for files the daemons just created
     return {
         "ok": all(a.get("ok", False) for a in agents_out),
-        "warnings": [f"{h}: {said}" for moved in _moves for h, said in moved.items()] + ([open_to_others] if open_to_others else []),
+        "warnings": link["moved"] + unseen + ([open_to_others] if open_to_others else []),
         "state_dir": str(state_dir),
         "cluster_config": str(state_dir / "cluster.json"),
         "env_sh": str(state_dir / "env.sh"),
         "hub": {"status": hub_status, "url": hub_url, "pid": hub_pid},
         "panel": panel_info,
-        "tunnels": tunnels,
+        "tunnels": link["tunnels"],
         "agents": agents_out,
-        "nodes_online": nodes_online,
-        "nodes_pending": nodes_pending,
-        "pending_why": pending_why,
+        "nodes_online": link["nodes_online"],
+        "nodes_pending": link["nodes_pending"],
+        "offline": {h: f"{why.rstrip('.')}. {next_step(h)}" for h, why in offline.items()},
         "activate_cmd": f"source {shlex.quote(str(state_dir / 'env.sh'))}",
         "keepalive_cron": f"*/5 * * * * {shlex.quote(sys.executable)} -m x_sched up {shlex.quote(str(state_dir / 'cluster.json'))} >/dev/null 2>&1",
     }
@@ -1459,32 +1682,35 @@ def stop_cluster(doc_or_path: dict | str | os.PathLike[str], ssh_bin: str = "ssh
     doc, _ = _load_doc_and_source(doc_or_path)
     state_dir = Path(doc.get("state_dir") or "~/.xkernel").expanduser().resolve()
     pids_dir = state_dir / "pids"
-    stopped: list[dict] = []
-
-    if pids_dir.is_dir():
-        for pf in sorted(pids_dir.glob("*.pid")):
-            if pf.name.startswith("tunnel-"):
-                continue
-            pid = _read_pid(pf)
-            if _is_ours(pid, str(state_dir), "x_sched.gates.auto_guard"):
-                try:
-                    os.kill(pid, signal.SIGTERM)
-                    stopped.append({"service": pf.stem, "pid": pid, "status": "stopped"})
-                except OSError as e:
-                    stopped.append({"service": pf.stem, "pid": pid, "status": "error", "error": str(e)})
-            for f in (pf, pf.with_suffix(".started")):
-                f.unlink(missing_ok=True)
-
-    tunnels = manage_tunnels(doc, action="stop", ssh_bin=ssh_bin)
-    deadline = time.time() + 10
-    while any(s["status"] == "stopped" and _pid_alive(s["pid"]) for s in stopped) and time.time() < deadline:
-        time.sleep(0.05)                             # the next `up` needs their ports
-    return {"ok": True, "state_dir": str(state_dir), "stopped": stopped, "tunnels": tunnels}
+    res: dict = {"ok": True, "state_dir": str(state_dir), "stopped": [], "tunnels": []}
+    if not pids_dir.is_dir():
+        return res
+    try:
+        with only_one(state_dir):                    # the Hub may be connecting a node again
+            for pf in sorted(pids_dir.glob("*.pid")):
+                if pf.name.startswith("tunnel-"):
+                    continue
+                pid = _read_pid(pf)
+                if _is_ours(pid, str(state_dir), "x_sched.gates.auto_guard"):
+                    try:
+                        os.kill(pid, signal.SIGTERM)
+                        res["stopped"].append({"service": pf.stem, "pid": pid, "status": "stopped"})
+                    except OSError as e:
+                        res["stopped"].append({"service": pf.stem, "pid": pid, "status": "error", "error": str(e)})
+                for f in (pf, pf.with_suffix(".started")):
+                    f.unlink(missing_ok=True)
+            deadline = time.time() + 10
+            while any(s["status"] == "stopped" and _pid_alive(s["pid"]) for s in res["stopped"]) and time.time() < deadline:
+                time.sleep(0.05)                     # the next `up` needs their ports
+            res["tunnels"] = manage_tunnels(doc, action="stop", ssh_bin=ssh_bin)
+    except TimeoutError as e:
+        res.update(ok=False, error=str(e))
+    return res
 
 
 # ---------------------------------------------------------------- Hardware probe & ergonomic node management
-_PROBE_PY = r"""
-import json, os, shutil, socket, subprocess, sys
+_PROBE_PY = _USED_PY + r"""
+import json, os, shutil, subprocess, sys
 gpus, gpu_error, no_size = [], "", []
 smi = shutil.which("nvidia-smi") or next((p for p in ("/usr/bin/nvidia-smi", "/usr/lib/wsl/lib/nvidia-smi") if os.path.isfile(p)), None)
 if smi:
@@ -1521,10 +1747,6 @@ except OSError:
             ram_gib = round(int(r.stdout.strip()) / (1024 ** 3), 1)
     except Exception:
         pass
-def used(port):
-    with socket.socket() as s:
-        s.settimeout(0.5)
-        return s.connect_ex(("127.0.0.1", port)) == 0
 port = int(sys.argv[1]) if len(sys.argv) > 1 else 0
 while port and used(port):
     port += 1
@@ -1638,15 +1860,11 @@ def probe_host_hardware(ssh_host: str = "", ssh_bin: str = "ssh", timeout: int =
 
     `free_port` in the result is `port`, or the next one that no program there uses."""
     if not ssh_host:
-        cmd = [sys.executable, "-c", _PROBE_PY, str(port)]
+        ask = lambda: subprocess.run([sys.executable, "-c", _PROBE_PY, str(port)], capture_output=True, text=True, timeout=timeout)
     else:
-        cmd = [
-            ssh_bin, "-o", "BatchMode=yes", "-o", "ConnectTimeout=8",
-            "-o", "StrictHostKeyChecking=accept-new",
-            ssh_host, f"python3 -c {shlex.quote(_PROBE_PY)} {port}",
-        ]
+        ask = lambda: _ssh(ssh_bin, ssh_host, _python("python3", _PROBE_PY, str(port)), timeout, options=("-o", "StrictHostKeyChecking=accept-new"))
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        r = ask()
     except (OSError, subprocess.TimeoutExpired) as e:
         return {"ok": False, "error": str(e)}
     if r.returncode != 0:
@@ -1807,13 +2025,43 @@ def add_node_to_cluster(
     }
 
 
+_REMOTE_STOP_PY = r"""
+import os, signal, subprocess, sys
+root, host = os.path.expanduser(sys.argv[1]), sys.argv[2]
+pid_file = os.path.join(root, "pids", "agent-%s.pid" % host)
+if os.path.isfile(pid_file):
+    with open(pid_file) as f:
+        pid = int(f.read())
+    try:
+        with open("/proc/%d/cmdline" % pid, "rb") as f:
+            said = f.read().decode("utf-8", "replace")
+    except OSError:
+        said = subprocess.run(["ps", "-ww", "-o", "command=", "-p", str(pid)], stdout=subprocess.PIPE, universal_newlines=True).stdout
+    if os.path.join(root, "agent-%s.json" % host) in said:  # after a reboot the PID may belong to another process
+        os.kill(pid, signal.SIGTERM)
+    os.remove(pid_file)
+""".strip()
+
+
+def _stop_remote_agent(name: str, node: dict, ssh_bin: str) -> str:
+    """Return what went wrong, or ''. The jobs of the agent go on."""
+    remote = _python(str(node.get("python") or "python3"), _REMOTE_STOP_PY, str(node.get("state_dir") or "~/.xkernel"), name)
+    try:
+        r = _ssh(ssh_bin, str(node["ssh"]).strip(), remote, timeout=25)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return str(e)
+    return "" if r.returncode == 0 else (r.stderr.strip() or f"exit code {r.returncode}").splitlines()[-1]
+
+
 def remove_node_from_cluster(
     name: str,
     *,
     config_path: str | os.PathLike[str] | None = None,
     ssh_bin: str = "ssh",
+    deploy: bool = True,
 ) -> dict:
-    """Remove a remote node from cluster.json, stop its tunnel if running, and re-render configs."""
+    """Remove a remote node from cluster.json and stop its tunnel. `deploy`: also stop its agent, and tell the running Hub."""
+    listed = lambda names: ", ".join(names[:5]) + (f" and {len(names) - 5} more" if len(names) > 5 else "")
     doc, src_path = _load_doc_and_source(config_path)
     if src_path is None:
         raise FileNotFoundError("cluster.json path could not be resolved")
@@ -1823,22 +2071,29 @@ def remove_node_from_cluster(
     nodes = dict(doc.get("nodes") or {})
     if name not in nodes:
         return {"ok": False, "error": f"node '{name}' not found in {src_path} (known: {sorted(nodes)})"}
-    # Stop tunnel for this node if running
     state_dir = Path(doc.get("state_dir") or "~/.xkernel").expanduser().resolve()
-    tpid_f = state_dir / "pids" / f"tunnel-{name}.pid"
-    if tpid_f.is_file():
-        pid = _read_pid(tpid_f)
-        if _is_ours(pid, ":127.0.0.1:"):
-            try:
-                os.kill(pid, signal.SIGTERM)
-            except OSError:
-                pass
-        try:
-            tpid_f.unlink()
-        except OSError:
-            pass
-    nodes.pop(name, None)
-    doc["nodes"] = nodes
-    src_path.write_text(json.dumps(doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    rendered = render_cluster(src_path)
-    return {"ok": True, "removed": name, "cluster_config": str(src_path), "hosts": rendered["hosts"]}
+    tpid_f, node, notes = state_dir / "pids" / f"tunnel-{name}.pid", nodes.pop(name), []
+    hub_runs, snap = _is_ours(_read_pid(state_dir / "pids" / "hub.pid"), str(state_dir)), {}
+    if deploy and hub_runs:
+        hub_url = json.loads((state_dir / "xctl.json").read_text(encoding="utf-8"))["hub"]
+        snap = probe_hub(hub_url, state_dir / "keys" / "admin.key", timeout=3.0)[1] or {}
+        if running := sorted({a["task"] for a in (snap.get("attempts") or {}).values() if a["host"] == name and a["state"] in ("starting", "running")}):
+            rest = " and starts the other items of an array" if any(v["todo"] for t, v in (snap.get("tasks") or {}).items() if t in running) else ""
+            notes.append(f"jobs still run there: {listed(running)}. They go on, but x-sched follows them{rest} only if you add the node again")
+    with only_one(state_dir) if state_dir.is_dir() else nullcontext():      # the Hub may be connecting this node
+        if deploy and str((node or {}).get("ssh") or "").strip() and (why := _stop_remote_agent(name, node, ssh_bin)):
+            notes.append(f"the agent there could not be stopped: {why}. Without the Hub it starts no jobs")
+        manage_tunnels(doc, "stop", ssh_bin=ssh_bin, only=[name])
+        tpid_f.unlink(missing_ok=True)
+        doc, _ = _load_doc_and_source(src_path)      # it may have been changed while we waited
+        (doc.get("nodes") or {}).pop(name, None)
+        src_path.write_text(json.dumps(doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        rendered = render_cluster(src_path, ssh_bin=ssh_bin)
+    if snap:
+        left = set(json.loads(Path(rendered["hub_json"]).read_text(encoding="utf-8"))["pools"])
+        if jobs := sorted(t for t, v in (snap.get("tasks") or {}).items()
+                          if v["state"] == "pending" and t not in running and v.get("pins") and not left.intersection(v["pins"])):
+            notes.append(f"jobs that may only run there wait: {listed(jobs)}. Cancel them, or add the node again")
+    res = deploy_cluster(src_path, ssh_bin=ssh_bin) if deploy and hub_runs else {"ok": True}
+    return {"ok": True, "removed": name, "cluster_config": str(src_path), "hosts": rendered["hosts"],
+            "warnings": notes + ([str(res["error"])] if res.get("error") else [])}

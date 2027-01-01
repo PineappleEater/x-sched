@@ -1651,6 +1651,8 @@ def cmd_status(a):
         # Booked resources reflect solver accounting (calibrated from family stats and live P95*1.15 after warmup)
         acct = f" · host RAM booked {ram:.0f}/{hv['ram']:.0f}G" if hv.get('ram') else ''
         print(f"{h:12s} {hv['pool']:14s} heartbeat {fmt_age(hv['last'])}{flag}{acct}")
+        if h in (v.get('offline') or {}):
+            print(f"  {v['offline'].pop(h)}")
         for sid, s in sorted(v['slots'].items()):
             if s['host'] == h:
                 on = [x for x in run if x['slot'] == sid]
@@ -1658,6 +1660,8 @@ def cmd_status(a):
                 bk = sum((x.get('booked') or {}).get('vram', 0) for x in on)
                 bk = f" booked {bk:5.1f}G" if on and s['index'] is not None else ''
                 print(f"  {sid:16s} {s['tier']:5s} {s['vram']:6.1f}G {s['state']:10s}{bk} {', '.join(jobs) or ('idle ' + fmt_age(s['idle_since']))}")
+    for h, why in sorted((v.get('offline') or {}).items()):
+        print(f'{h:12s} {why}')
     c = {}
     for t in v['tasks'].values():
         c[t['state']] = c.get(t['state'], 0) + 1

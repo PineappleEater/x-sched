@@ -276,7 +276,6 @@ class ClusterLifecycleTests(unittest.TestCase):
         other = self.spawn("import time; time.sleep(30)")
         for name in ("hub", "agent-box", "guard", "tunnel-gpu01"):
             (state / "pids" / f"{name}.pid").write_text(str(other.pid))
-        (state / "tunnels.json").write_text(json.dumps({"gpu01": other.pid}))
         doc = json.loads(path.read_text())
         doc["nodes"]["gpu01"] = {"ssh": "gpu01", "work": "~/work"}
         path.write_text(json.dumps(doc))
