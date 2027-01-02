@@ -5,7 +5,7 @@ All notable changes to `x-sched` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [3.5.0] - Unreleased
+## [3.5.0] - 2027-01-02
 
 ### Security
 
@@ -28,6 +28,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `~/.xkernel/hooks.py`: functions of your own that send alerts to a chat, keep the operations log somewhere else, or correct who submits a job ([Operations](docs/operations.md#alert-and-audit-hooks)).
 - `drive` in `cluster.json`: the name of your Google Drive in rclone, the directory in it for x-sched, and a proxy. [Configuration](docs/configuration.md#8-copies-between-nodes-google-drive-and-colab) now describes the settings for copies between nodes, for Drive and for Colab, and [Concepts](docs/concepts.md#environments) how to write the recipe of an environment for `# env=`.
 - A node for Colab needs only its GPUs and `colab` in `capabilities`. `x-sched up` adds the commands that start, use and stop the machines.
+- `x_sched.perf_kit.train_runner` (`PinBumpArena` with a 2 GiB auto-sync-and-wrap cap, `ZeroSyncGuard`, and signed Kineto `run_perf_probe`) and `x_sched.gates.probe_receipt_gate` for verifying signed probe receipts and VRAM dead-zone evidence (`kind=llm-serve` jobs use the serving receipt gate by default).
+- `x_sched.perf_kit.pagecache_warm` (`warm_mmap_pagecache`) and idle IO priority (`ionice -c3` / `nice -n 19`) during `stage register` checksum scans.
+- Shared `x_sched.kernel.vram_truth` effective VRAM calculation mirrored into the standalone node agent preflight.
 
 ### Changed
 

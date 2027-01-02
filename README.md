@@ -63,11 +63,9 @@ Slurm and Kubernetes need an admin and root on every node. `tmux` plus a group c
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
-pip install "git+https://github.com/PineappleEater/x-sched.git"
+pip install x-sched
 x-sched demo --live                    # optional: real Hub + panel + 4 agents on your laptop, emulated GPUs
 ```
-
-This page describes version 3.5.0, which is not on [PyPI](https://pypi.org/project/x-sched/) yet. `pip install x-sched` still installs 3.4.1, without much of this and without the [recent fixes](CHANGELOG.md).
 
 Open the printed URL (default http://127.0.0.1:8799) and press Ctrl+C to stop the demo. Its 15 GPUs and workload are emulated. Use Python 3.10+.
 
